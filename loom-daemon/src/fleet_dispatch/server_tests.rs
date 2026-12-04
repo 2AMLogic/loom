@@ -74,6 +74,25 @@ fn open_server(node_name: &str) -> Arc<Server<StaticIdentity>> {
     s
 }
 
+/// An open server whose pool registers the accounts the key-mark tests use.
+fn open_key_server(node_name: &str) -> Arc<Server<StaticIdentity>> {
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(
+            identity(node_name),
+            clock.clone() as Arc<dyn Clock>,
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_account_registry(|provider, account| {
+            matches!((provider, account), ("zai", "agent-7" | "agent-8") | ("openai", "agent-7"))
+        }),
+    );
+    clock.set(91);
+    s
+}
+
 async fn listen<I: Identity>(server: Arc<Server<I>>) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1804,4 +1823,429 @@ async fn a_refresh_naming_another_host_is_refused() {
         .tokens_refresh(A, json!({"host_id": B}).to_string().as_bytes())
         .await;
     assert_eq!(reply.status, 403);
+}
+
+// -----------------------------------------------------------------
+// #16596: the scoped API-key exchange — `POST /v1/key-marks` reports
+// what a host saw of a pooled key, `POST /v1/key-marks-read` reads the
+// fleet's observations back, before any heartbeat.
+// -----------------------------------------------------------------
+
+use crate::api_keys_pool::bad_marks::test_clock;
+
+const T0: u64 = 1_800_000_000;
+
+/// Pin the captain's wall clock to `unix` until the guard drops: the
+/// exchange's deadlines are Unix instants, and the [`ManualClock`] above
+/// only measures uptime.
+fn pinned_wall(unix: u64) -> test_clock::Pin {
+    test_clock::pin(unix)
+}
+
+/// One observation of `zai/agent-7`: `resets_at` only on a failure.
+fn observation(kind: &str, observed_at: u64, resets_at: Option<u64>) -> Value {
+    let mut observation = json!({
+        "provider": "zai",
+        "account": "agent-7",
+        "kind": kind,
+        "observed_at": observed_at
+    });
+    if let Some(resets_at) = resets_at {
+        observation["resets_at"] = json!(resets_at);
+    }
+    observation
+}
+
+fn with(mut observation: Value, field: &str, value: Value) -> Value {
+    observation[field] = value;
+    observation
+}
+
+/// A model-scoped observation of `zai/agent-7`.
+fn scoped(class: &str, kind: &str, observed_at: u64, resets_at: Option<u64>) -> Value {
+    with(observation(kind, observed_at, resets_at), "model_class", json!(class))
+}
+
+fn key_report(host: &str, observations: Value) -> Value {
+    json!({"host_id": host, "observations": observations})
+}
+
+/// `host` reports `observations` through the captain; the answer's
+/// `(accepted, discarded)`.
+fn report(s: &Server<StaticIdentity>, host: &str, observations: &[Value]) -> (u32, u32) {
+    let body = key_report(host, json!(observations)).to_string();
+    let (reply, call) = s.handle(host, KEY_MARKS_PATH, body.as_bytes());
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!((call.endpoint.as_str(), call.result), (KEY_MARKS_PATH, "ok"));
+    let answer: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(answer["server_epoch"], json!("epoch-test"));
+    let count = |key: &str| u32::try_from(answer[key].as_u64().unwrap()).unwrap();
+    (count("accepted"), count("discarded"))
+}
+
+/// What `host` reads through the captain: the live observations.
+fn read(s: &Server<StaticIdentity>, host: &str) -> Vec<Value> {
+    let body = json!({"host_id": host}).to_string();
+    let (reply, call) = s.handle(host, KEY_MARKS_READ_PATH, body.as_bytes());
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!((call.endpoint.as_str(), call.result), (KEY_MARKS_READ_PATH, "ok"));
+    let answer: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(answer["server_epoch"], json!("epoch-test"));
+    answer["observations"].as_array().unwrap().clone()
+}
+
+fn find<'a>(records: &'a [Value], provider: &str, account: &str, class: Option<&str>) -> &'a Value {
+    records
+        .iter()
+        .find(|r| {
+            r["provider"] == provider
+                && r["account"] == account
+                && r["model_class"].as_str() == class
+        })
+        .unwrap_or_else(|| panic!("no record for {provider}/{account}/{class:?}: {records:?}"))
+}
+
+/// #16596 AC1: a roster host publishes a mark and another host reads the
+/// accepted mark at once — before either sends a heartbeat. A publishes
+/// through the real listener (the ack it gets is the captain's 200) and B
+/// reads through the captain; then the other way round.
+#[tokio::test]
+async fn a_report_is_readable_by_another_host_before_any_heartbeat() {
+    let _wall = pinned_wall(T0);
+    let s = open_key_server("node-a");
+    let addr = listen(Arc::clone(&s)).await;
+
+    let body = key_report(A, json!([observation("exhausted", T0, Some(T0 + 3_600))]));
+    let (status, ack) = post(addr, KEY_MARKS_PATH, &body).await;
+    assert_eq!(status, 200, "{ack}");
+    assert_eq!(ack, json!({"server_epoch": "epoch-test", "accepted": 1, "discarded": 0}));
+    let records = read(&s, B);
+    assert_eq!(
+        records,
+        vec![json!({
+            "provider": "zai",
+            "account": "agent-7",
+            "kind": "exhausted",
+            "resets_at": T0 + 3_600,
+            "observed_at": T0,
+            "reported_by": A
+        })],
+        "the verified caller is the reporter"
+    );
+    // Neither host sent a heartbeat: the dispatch table knows neither.
+    assert!(s.table.lock().unwrap().host(A).is_none());
+    assert!(s.table.lock().unwrap().host(B).is_none());
+
+    // The other way round: B reports through the captain, A reads over the
+    // wire and sees B's recovery with the order it claims.
+    assert_eq!(report(&s, B, &[observation("recovered", T0 + 50, None)]), (1, 0));
+    let (status, answer) = post(addr, KEY_MARKS_READ_PATH, &json!({"host_id": A})).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["observations"].as_array().unwrap().len(), 1);
+    assert_eq!(answer["observations"][0]["kind"], json!("recovered"));
+    assert_eq!(answer["observations"][0]["reported_by"], json!(B));
+    assert_eq!(answer["observations"][0]["observed_at"], json!(T0 + 50));
+    assert!(answer["observations"][0].get("resets_at").is_none());
+}
+
+/// #16596: with the Unix clock under the test's control, a mark is live
+/// immediately before its absolute reset and gone at the reset instant, for
+/// both kinds — and replaying the lapsed evidence holds nothing.
+#[test]
+fn a_mark_is_live_immediately_before_its_reset_and_gone_at_the_instant() {
+    for kind in ["exhausted", "rate_limited"] {
+        let wall = pinned_wall(T0);
+        let s = open_key_server("node-a");
+        let failure = observation(kind, T0, Some(T0 + 120));
+        assert_eq!(report(&s, A, std::slice::from_ref(&failure)), (1, 0));
+
+        wall.set(T0 + 119);
+        let records = read(&s, B);
+        assert_eq!(records.len(), 1, "{kind}: one second before the reset");
+        assert_eq!(records[0]["resets_at"], json!(T0 + 120));
+
+        wall.set(T0 + 120);
+        assert!(read(&s, B).is_empty(), "{kind}: at the reset instant");
+        assert_eq!(
+            report(&s, A, std::slice::from_ref(&failure)),
+            (0, 1),
+            "{kind}: lapsed evidence holds nothing"
+        );
+        assert!(read(&s, A).is_empty());
+    }
+}
+
+/// #16596: a second provider with the same account label, a second account
+/// and a second model class are separate scopes — a mark or a recovery on
+/// one leaves the others as they were.
+#[test]
+fn providers_accounts_and_model_classes_are_independent_scopes() {
+    let _wall = pinned_wall(T0);
+    let s = open_key_server("node-a");
+    let other_provider =
+        with(observation("exhausted", T0, Some(T0 + 100)), "provider", json!("openai"));
+    let other_account =
+        with(observation("exhausted", T0, Some(T0 + 100)), "account", json!("agent-8"));
+    assert_eq!(
+        report(
+            &s,
+            A,
+            &[
+                other_provider,
+                other_account,
+                scoped("glm-5.4", "exhausted", T0, Some(T0 + 100)),
+                scoped("glm-5.3-flash", "rate_limited", T0, Some(T0 + 60)),
+            ]
+        ),
+        (4, 0)
+    );
+    let records = read(&s, B);
+    assert_eq!(records.len(), 4);
+    assert_eq!(find(&records, "openai", "agent-7", None)["kind"], json!("exhausted"));
+    assert_eq!(find(&records, "zai", "agent-8", None)["kind"], json!("exhausted"));
+    assert_eq!(find(&records, "zai", "agent-7", Some("glm-5.4"))["kind"], json!("exhausted"));
+    assert_eq!(
+        find(&records, "zai", "agent-7", Some("glm-5.3-flash"))["kind"],
+        json!("rate_limited")
+    );
+    assert!(
+        records.iter().all(|r| !(r["provider"] == "zai"
+            && r["account"] == "agent-7"
+            && r.get("model_class").is_none())),
+        "no account-wide observation was reported: {records:?}"
+    );
+
+    // A recovery on one class clears that class only.
+    assert_eq!(report(&s, B, &[scoped("glm-5.4", "recovered", T0 + 5, None)]), (1, 0));
+    let records = read(&s, A);
+    assert_eq!(records.len(), 4);
+    assert_eq!(find(&records, "zai", "agent-7", Some("glm-5.4"))["kind"], json!("recovered"));
+    assert_eq!(
+        find(&records, "zai", "agent-7", Some("glm-5.3-flash"))["kind"],
+        json!("rate_limited")
+    );
+    assert_eq!(find(&records, "openai", "agent-7", None)["kind"], json!("exhausted"));
+
+    // Account-wide: a failure with no class is its own scope, above the
+    // classes, and so is its recovery.
+    assert_eq!(
+        report(&s, A, &[observation("exhausted", T0 + 6, Some(T0 + 7 * 24 * 3_600))]),
+        (1, 0)
+    );
+    assert_eq!(read(&s, B).len(), 5);
+    assert_eq!(report(&s, B, &[observation("recovered", T0 + 10, None)]), (1, 0));
+    let records = read(&s, A);
+    assert_eq!(find(&records, "zai", "agent-7", None)["kind"], json!("recovered"));
+    assert_eq!(
+        find(&records, "zai", "agent-7", Some("glm-5.3-flash"))["kind"],
+        json!("rate_limited"),
+        "an account-wide recovery leaves a class's own mark alone"
+    );
+}
+
+/// #16596 AC2: a failure, a later success from B, then the original failure
+/// again. Both read the recovery and the replay leaves the key clear. A
+/// still newer failure stays active with its original deadline through a
+/// replay of B's success and an empty report. Account-wide and model-scoped.
+#[test]
+fn a_recovery_clears_a_failure_and_replays_and_empty_reports_change_nothing() {
+    let _wall = pinned_wall(T0);
+    let s = open_key_server("node-a");
+
+    let failure = observation("exhausted", T0, Some(T0 + 3_600));
+    assert_eq!(report(&s, A, std::slice::from_ref(&failure)), (1, 0));
+    assert_eq!(report(&s, B, &[observation("recovered", T0 + 10, None)]), (1, 0));
+    for host in [A, B] {
+        let records = read(&s, host);
+        assert_eq!(records.len(), 1, "{host}");
+        assert_eq!(records[0]["kind"], json!("recovered"), "{host}");
+        assert_eq!(records[0]["reported_by"], json!(B));
+        assert_eq!(records[0]["observed_at"], json!(T0 + 10));
+    }
+    assert_eq!(
+        report(&s, A, std::slice::from_ref(&failure)),
+        (0, 1),
+        "the original failure again"
+    );
+    assert_eq!(read(&s, A)[0]["kind"], json!("recovered"));
+
+    assert_eq!(
+        report(&s, A, &[observation("exhausted", T0 + 20, Some(T0 + 500))]),
+        (1, 0),
+        "a still newer failure"
+    );
+    assert_eq!(
+        report(&s, B, &[observation("recovered", T0 + 10, None)]),
+        (0, 1),
+        "B's success replayed"
+    );
+    assert_eq!(report(&s, B, &[]), (0, 0), "an empty report");
+    let records = read(&s, B);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["kind"], json!("exhausted"));
+    assert_eq!(records[0]["resets_at"], json!(T0 + 500));
+    assert_eq!(records[0]["reported_by"], json!(A));
+
+    // The same story on one model class.
+    let class_failure = scoped("glm-5.4", "rate_limited", T0, Some(T0 + 60));
+    assert_eq!(report(&s, A, std::slice::from_ref(&class_failure)), (1, 0));
+    assert_eq!(report(&s, B, &[scoped("glm-5.4", "recovered", T0 + 5, None)]), (1, 0));
+    assert_eq!(report(&s, A, &[class_failure]), (0, 1));
+    let glm: Vec<_> = read(&s, A)
+        .into_iter()
+        .filter(|r| r["model_class"] == json!("glm-5.4"))
+        .collect();
+    assert_eq!(glm.len(), 1);
+    assert_eq!(glm[0]["kind"], json!("recovered"));
+    assert_eq!(glm[0]["reported_by"], json!(B));
+}
+
+/// #16596 AC3: a mismatched reporting host, an unregistered account, an
+/// invalid explicit scope and an oversized request are refused, and each
+/// refused write leaves the prior observations intact — including the
+/// valid observations that shared a refused report.
+#[tokio::test]
+async fn rejected_writes_leave_prior_observations_intact() {
+    let _wall = pinned_wall(T0);
+    let s = open_key_server("node-a");
+    let addr = listen(Arc::clone(&s)).await;
+    assert_eq!(report(&s, A, &[observation("exhausted", T0, Some(T0 + 3_600))]), (1, 0));
+    let before = read(&s, B);
+    assert_eq!(before.len(), 1);
+
+    // The caller is A (loopback); the body names B.
+    let mismatched = key_report(B, json!([observation("recovered", T0 + 5, None)]));
+    let (status, body) = post(addr, KEY_MARKS_PATH, &mismatched).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["server_epoch"], json!("epoch-test"));
+
+    // A valid observation of another scope rides every refused report: it
+    // must not be applied either.
+    let spare = with(observation("recovered", T0 + 5, None), "account", json!("agent-8"));
+    for (what, faulty, field) in [
+        (
+            "an unregistered account",
+            with(observation("recovered", T0 + 5, None), "account", json!("../etc")),
+            "observations[1].account",
+        ),
+        (
+            "a well-formed account that is not registered",
+            with(observation("recovered", T0 + 5, None), "account", json!("never-registered")),
+            "observations[1].account",
+        ),
+        (
+            "an uppercase account label",
+            with(observation("recovered", T0 + 5, None), "account", json!("Agent-7")),
+            "observations[1].account",
+        ),
+        (
+            "an invalid provider",
+            with(observation("recovered", T0 + 5, None), "provider", json!("Zai")),
+            "observations[1].provider",
+        ),
+        (
+            "an invalid explicit scope",
+            with(observation("exhausted", T0, Some(T0 + 60)), "model_class", json!("has space")),
+            "observations[1].model_class",
+        ),
+        (
+            "an empty explicit scope",
+            with(observation("exhausted", T0, Some(T0 + 60)), "model_class", json!("")),
+            "observations[1].model_class",
+        ),
+        (
+            "a failure without a reset",
+            observation("exhausted", T0, None),
+            "observations[1].resets_at",
+        ),
+        (
+            "a recovery with a reset",
+            observation("recovered", T0 + 5, Some(T0 + 60)),
+            "observations[1].resets_at",
+        ),
+        (
+            "an unknown kind",
+            with(observation("recovered", T0 + 5, None), "kind", json!("quota_nuked")),
+            "",
+        ),
+    ] {
+        let body = key_report(A, json!([spare, faulty]));
+        let (status, answer) = post(addr, KEY_MARKS_PATH, &body).await;
+        assert_eq!(status, 400, "{what}: {answer}");
+        if !field.is_empty() {
+            let error = answer["error"].as_str().unwrap();
+            assert!(error.contains(field), "{what}: {error}");
+            assert!(!error.contains("../etc"), "{what}: the value is never echoed: {error}");
+        }
+        assert_eq!(read(&s, B), before, "{what}");
+    }
+    // Too many observations.
+    let many = key_report(A, json!(vec![observation("recovered", T0 + 5, None); 65]));
+    let (status, answer) = post(addr, KEY_MARKS_PATH, &many).await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(read(&s, B), before);
+
+    // The listener's own limits: oversized, malformed, and POST only.
+    let (status, body) = raw(
+        addr,
+        format!(
+            "POST {KEY_MARKS_PATH} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        ),
+    )
+    .await;
+    assert_eq!((status, body["server_epoch"].clone()), (413, json!("epoch-test")));
+    let (status, _) = raw(
+        addr,
+        format!("POST {KEY_MARKS_READ_PATH} HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}"),
+    )
+    .await;
+    assert_eq!(status, 400, "a read without host_id");
+    let (status, _) = raw(addr, format!("GET {KEY_MARKS_PATH} HTTP/1.1\r\n\r\n")).await;
+    assert_eq!(status, 405);
+    assert_eq!(read(&s, B), before);
+
+    // Still serving, and the read is served to the wire too.
+    let (status, answer) = post(addr, KEY_MARKS_READ_PATH, &json!({"host_id": A})).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["observations"], json!(before));
+    let (status, hb) = post(addr, "/v1/heartbeat", &hb_body(A, json!([]), 1)).await;
+    assert_eq!(status, 200, "{hb}");
+}
+
+/// #16596 AC3: an old worker never calls the exchange, and its heartbeat
+/// and claims get exactly the answers an old captain gave.
+#[tokio::test]
+async fn an_old_worker_heartbeats_and_claims_against_the_extended_captain_unchanged() {
+    let s = open_server("node-a");
+    let addr = listen(Arc::clone(&s)).await;
+    let (status, hb) = post(addr, "/v1/heartbeat", &hb_body(A, json!([]), 4)).await;
+    assert_eq!((status, hb), (200, json!({"server_epoch": "epoch-test", "grace": false})));
+    let (status, grant) = post(addr, "/v1/claim", &claim_body(A, 7, "builder")).await;
+    assert_eq!(status, 200, "{grant}");
+    assert_eq!(grant["granted"], json!(true));
+    assert_eq!(grant["ttl_s"], json!(1200));
+    let mut keys: Vec<_> = grant.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["assignment_id", "granted", "server_epoch", "ttl_s"],
+        "no exchange field rides a claim: {grant}"
+    );
+    // The exchange stays empty until a host of this build reports.
+    assert!(read(&s, B).is_empty());
+}
+
+/// The exchange is soft state like the rest of the captain: a restart
+/// starts it empty, and a host's report is simply accepted again.
+#[test]
+fn a_restarted_captain_starts_the_exchange_empty() {
+    let _wall = pinned_wall(T0);
+    let first = open_key_server("node-a");
+    let failure = observation("exhausted", T0, Some(T0 + 3_600));
+    assert_eq!(report(&first, A, std::slice::from_ref(&failure)), (1, 0));
+    let second = open_key_server("node-a");
+    assert!(read(&second, B).is_empty());
+    assert_eq!(report(&second, A, &[failure]), (1, 0));
+    assert_eq!(read(&second, B).len(), 1);
 }
