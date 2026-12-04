@@ -69,10 +69,36 @@ fn narrowing_equivalent_and_renamed_jobs_do_not_widen() {
     assert_eq!(widens(&base, &head), vec!["token:issues: read -> write"]);
 }
 
+/// Decide one modified workflow from its base and head text.
+fn decide_workflow(base: &str, head: &str) -> Verdict {
+    let list = entries(serde_json::json!([
+        {"filename": ".github/workflows/ci.yml", "status": "modified", "patch": "@@\n+x\n"}
+    ]));
+    let (base, head) = (base.to_string(), head.to_string());
+    decide_files(&list, move |_| Ok(base.clone()), move |_| Ok(head.clone()))
+}
+
+fn is_unreadable(v: &Verdict) -> bool {
+    matches!(v, Verdict::Unreadable(why) if why.contains("default workflow permissions"))
+}
+
 #[test]
-fn default_token_to_explicit_write_is_not_counted_twice() {
-    // The base ran on the (permissive) default; an explicit `contents: write` is no wider.
-    assert!(widens(JOB, &format!("permissions: {{contents: write}}\n{JOB}")).is_empty());
+fn an_inherited_default_token_is_compared_under_both_repository_defaults() {
+    // Base on the unknown default, head explicit write: no wider if the default is permissive,
+    // a real increase if it is read-only. The answer depends on the default: unreadable.
+    let explicit_write = format!("permissions: {{contents: write}}\n{JOB}");
+    assert!(is_unreadable(&decide_workflow(JOB, &explicit_write)));
+    // Explicit read is no wider under either default.
+    let explicit_read = format!("permissions: {{contents: read}}\n{JOB}");
+    assert_eq!(decide_workflow(JOB, &explicit_read), Verdict::NoWidening);
+    // A scope the restrictive default lacks entirely.
+    let issues = format!("permissions: {{issues: read}}\n{JOB}");
+    assert!(is_unreadable(&decide_workflow(JOB, &issues)));
+    // Dropping an explicit block for the default widens under both: definite.
+    let wide = decide_workflow(&explicit_read, JOB);
+    assert!(matches!(wide, Verdict::Widening(_)), "{wide:?}");
+    // Both sides on the default: unchanged.
+    assert_eq!(decide_workflow(JOB, JOB), Verdict::NoWidening);
 }
 
 // ---- workflows: credentials beside the token
@@ -339,9 +365,12 @@ const MINT_BASE: &str = "jobs:\n  pin:\n    runs-on: x\n    permissions: {conten
 fn app_token_minting_inputs_are_compared() {
     let dropped =
         MINT_BASE.replace("          repositories: ${{ github.event.repository.name }}\n", "");
-    assert!(widens(MINT_BASE, &dropped)
-        .iter()
-        .any(|w| w.starts_with("new mint-repository:*")));
+    // No `repositories` input means the current repository: the same target.
+    assert!(widens(MINT_BASE, &dropped).is_empty());
+    // With an `owner` and no list, the token spans every repository of that owner.
+    let all_of_owner = format!("{dropped}          owner: SomeOrg\n");
+    let got = widens(MINT_BASE, &all_of_owner);
+    assert!(got.contains(&"new mint-repository:@all-of:someorg".to_string()), "{got:?}");
     let raised = format!("{MINT_BASE}          permission-administration: write\n");
     assert_eq!(widens(MINT_BASE, &raised), vec!["mint:administration: none -> write"]);
     let owner = format!("{MINT_BASE}          owner: someorg\n");
@@ -401,6 +430,65 @@ fn removing_the_last_grant_keyword_still_widens() {
     let base_read =
         |_: &str| Ok(r#"{"name":"fleet-dispatch","permissions":{"contents":"read"}}"#.to_string());
     assert!(matches!(decide_files(&list, base_read, read), Verdict::Widening(_)));
+}
+
+fn mint(with: &str) -> String {
+    format!(
+        "jobs:\n  pin:\n    runs-on: x\n    permissions: {{contents: read}}\n    steps:\n      - uses: actions/create-github-app-token@v1\n        with:\n{with}"
+    )
+}
+
+#[test]
+fn equivalent_app_token_repository_targets_do_not_widen() {
+    let one = mint("          permission-contents: read\n          repositories: loom, 2am\n");
+    for same in [
+        "          permission-contents: read\n          repositories: 2AM,loom\n",
+        "          permission-contents: read\n          repositories: |\n            loom\n            2am\n            loom\n",
+    ] {
+        assert!(widens(&one, &mint(same)).is_empty(), "{same}");
+    }
+    // The current repository, named by expression or left implicit, is one target.
+    let implicit = mint("          permission-contents: read\n");
+    let named = mint(
+        "          permission-contents: read\n          repositories: ${{   github.event.repository.name }}\n",
+    );
+    assert!(widens(&implicit, &named).is_empty());
+    assert!(widens(&named, &implicit).is_empty());
+    // A different, wider target still widens.
+    let more =
+        mint("          permission-contents: read\n          repositories: loom, 2am, extra\n");
+    assert_eq!(widens(&one, &more), vec!["new mint-repository:extra"]);
+}
+
+#[test]
+fn an_app_token_that_stops_stating_permissions_inherits_the_installation() {
+    let explicit = mint("          permission-contents: read\n");
+    let inherited = mint("          app-id: 1\n");
+    // Explicit -> inherited: the installation's permissions are unavailable.
+    let v = decide_workflow(&explicit, &inherited);
+    assert!(matches!(&v, Verdict::Unreadable(why) if why.contains("installation")), "{v:?}");
+    // Inherited -> explicit narrows; inherited on both sides is unchanged.
+    assert_eq!(decide_workflow(&inherited, &explicit), Verdict::NoWidening);
+    assert_eq!(decide_workflow(&inherited, &inherited), Verdict::NoWidening);
+    // A first token that inherits is a new credential of unstated width.
+    let none = "jobs: {a: {permissions: {contents: read}}}\n";
+    let v = decide_workflow(none, &inherited);
+    assert!(matches!(v, Verdict::Widening(_)), "{v:?}");
+}
+
+#[test]
+fn an_unparseable_head_cannot_prove_a_restriction_survived() {
+    let list = entries(serde_json::json!([
+        {"filename": ".github/app-token-request.json", "status": "modified",
+         "patch": "@@\n-  \"permissions\": {\"contents\": \"read\"}\n"}
+    ]));
+    let base = |_: &str| Ok(r#"{"name":"x","permissions":{"contents":"read"}}"#.to_string());
+    let broken = |_: &str| Ok("{ \"name\": ".to_string());
+    assert!(matches!(decide_files(&list, base, broken), Verdict::Unreadable(_)));
+    // Neither side declares a grant: the unparseable file is irrelevant.
+    let plain = |_: &str| Ok(r#"{"name":"x"}"#.to_string());
+    assert_eq!(decide_files(&list, plain, broken), Verdict::NoWidening);
+    assert_eq!(decide_files(&list, broken, broken), Verdict::NoWidening);
 }
 
 #[test]

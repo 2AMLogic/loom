@@ -14,8 +14,15 @@
 //!
 //! - **GitHub Actions workflows** (`.github/workflows/*.yml|yaml`), structurally. Each job's
 //!   effective `GITHUB_TOKEN` grant is its own `permissions`, else the workflow's, else the
-//!   repository default, which is unknown here and so counts as `write` on every scope (the
-//!   permissive default). `write-all` / `read-all` are a level on every scope. The file's grant is
+//!   repository default. That default is not readable here (the settings API needs admin), so the
+//!   file is compared under both readings, permissive (`write` everywhere) and restrictive
+//!   (`contents`, `packages`, `metadata` read): a widening under both is a widening, none under
+//!   both is none, and a difference means the answer depends on the default and is **unreadable**
+//!   (exit 3). `write-all` / `read-all` are a level on every scope. A `create-github-app-token`
+//!   step is a token of its own: its `permission-*` inputs are its grant, one with none inherits
+//!   the whole installation (unreadable when a token that stated its own now inherits), and its
+//!   repository target is the current repository, the `repositories` list (case, separators and
+//!   order ignored), or, with only an `owner`, every repository of that owner. The file's grant is
 //!   the per-scope maximum over its jobs, so renaming or splitting a job changes nothing. Beside
 //!   the token: every evaluated `secrets` reference (`${{ secrets.NAME }}`, a bracket lookup, the
 //!   bare context, `secrets: inherit`; the built-in `secrets.GITHUB_TOKEN` excepted), each job
@@ -123,9 +130,22 @@ pub struct Grants {
     /// Every map path of a structural config, so a removed restriction is only read as one when
     /// the map that held it still exists.
     containers: BTreeSet<String>,
+    /// App-token steps that state their permissions (`permission-<scope>` inputs).
+    mint_explicit: u32,
+    /// App-token steps that state none, so the token inherits every permission of the App's
+    /// installation, which is not readable here.
+    mint_inherit: u32,
+    /// Set when a grant-keyword-free config did not parse. Harmless when the other side declares
+    /// nothing, but it cannot show that a restriction the other side declared survived.
+    unparsed: Option<String>,
 }
 
 impl Grants {
+    /// Whether the text declared any grant, restriction or resource.
+    fn is_grant_bearing(&self) -> bool {
+        !self.scopes.is_empty() || !self.resources.is_empty() || !self.restrictions.is_empty()
+    }
+
     fn raise(&mut self, scope: String, level: Level) {
         let entry = self.scopes.entry(scope).or_insert(Level::None);
         if level > *entry {
@@ -149,6 +169,11 @@ impl Grants {
 pub fn widenings(base: &Grants, head: &Grants) -> Vec<String> {
     let mut out = Vec::new();
     for (scope, &level) in &head.scopes {
+        // A base token that inherits the whole installation already holds whatever an explicit
+        // `permission-*` request can name.
+        if scope.starts_with("mint:") && base.mint_inherit > 0 {
+            continue;
+        }
         let before = base.effective(scope);
         if level > before {
             out.push(format!("{scope}: {} -> {}", before.name(), level.name()));
@@ -175,12 +200,78 @@ pub fn widenings(base: &Grants, head: &Grants) -> Vec<String> {
     for resource in head.resources.difference(&base.resources) {
         out.push(format!("new {resource}"));
     }
+    // A minted token with no stated permissions inherits the whole installation; with no token
+    // minted before, that is a new credential of unstated width.
+    if head.mint_inherit > 0 && base.mint_inherit == 0 && base.mint_explicit == 0 {
+        out.push("new App token inheriting the installation's permissions".into());
+    }
     for (path, parent) in &base.restrictions {
         if !head.restrictions.contains_key(path) && head.containers.contains(parent) {
             out.push(format!("removed restriction {path}"));
         }
     }
     out
+}
+
+/// Whether the head's App tokens may inherit more than the base stated: a token stopped stating
+/// its permissions (an explicit one was converted), or one was added beside explicit-only tokens.
+fn inherits_unknown_installation(base: &Grants, head: &Grants) -> bool {
+    let converted =
+        head.mint_inherit > base.mint_inherit && head.mint_explicit < base.mint_explicit;
+    let added_beside = base.mint_inherit == 0 && base.mint_explicit > 0 && head.mint_inherit > 0;
+    converted || added_beside
+}
+
+/// The result of comparing two files' grants across every unavailable default.
+#[derive(Debug, PartialEq, Eq)]
+enum Cmp {
+    Widens(Vec<String>),
+    Same,
+    /// The answer depends on something this verb cannot read.
+    Unknown(String),
+}
+
+/// Compare a file's grants under each reading of the repository's default workflow permissions
+/// (`[permissive, restrictive]`). A widening under both is a widening; none under both is none;
+/// a difference between them means the answer depends on a setting the verb cannot read.
+fn compare(base: &[Grants; 2], head: &[Grants; 2]) -> Cmp {
+    if let Some(why) = &head[0].unparsed {
+        if base[0].is_grant_bearing() {
+            return Cmp::Unknown(format!(
+                "the head does not parse ({why}) and the base declared grants"
+            ));
+        }
+    }
+    let permissive = widenings(&base[0], &head[0]);
+    let restrictive = widenings(&base[1], &head[1]);
+    if !permissive.is_empty() && !restrictive.is_empty() {
+        return Cmp::Widens(permissive);
+    }
+    if permissive.is_empty() != restrictive.is_empty() {
+        let shown = |v: &[String]| {
+            if v.is_empty() {
+                "no widening".to_string()
+            } else {
+                v.join("; ")
+            }
+        };
+        return Cmp::Unknown(format!(
+            "the answer depends on the repository's default workflow permissions, which are \
+             unavailable (permissive default: {}; restrictive default: {})",
+            shown(&permissive),
+            shown(&restrictive)
+        ));
+    }
+    // An App token that stopped stating its permissions inherits the installation's, which may
+    // exceed what the base stated.
+    if inherits_unknown_installation(&base[0], &head[0]) {
+        return Cmp::Unknown(
+            "a minted App token now inherits the installation's permissions, which are \
+             unavailable, and the base stated its own"
+                .into(),
+        );
+    }
+    Cmp::Same
 }
 
 // ---------------------------------------------------------------- YAML
@@ -317,10 +408,28 @@ fn parse_perm(node: Option<&Y>) -> Result<Perm, String> {
     }
 }
 
-fn apply_perm(perm: &Perm, grants: &mut Grants) {
+/// One reading of the repository's default `GITHUB_TOKEN` permissions, a setting the verb cannot
+/// read (the settings API needs admin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoDefault {
+    /// Write on every scope.
+    Permissive,
+    /// `contents`, `packages` and `metadata` read; every other scope none.
+    Restrictive,
+}
+
+const RESTRICTIVE_DEFAULT_SCOPES: &[&str] = &["contents", "metadata", "packages"];
+
+fn apply_perm(perm: &Perm, default: RepoDefault, grants: &mut Grants) {
     match perm {
-        // The repository default token: unknown here, so the permissive default.
-        Perm::Unspecified => grants.raise("token:*".into(), Level::Write),
+        Perm::Unspecified => match default {
+            RepoDefault::Permissive => grants.raise("token:*".into(), Level::Write),
+            RepoDefault::Restrictive => {
+                for name in RESTRICTIVE_DEFAULT_SCOPES {
+                    grants.raise(format!("token:{name}"), Level::Read);
+                }
+            }
+        },
         Perm::All(level) => grants.raise("token:*".into(), *level),
         Perm::Scopes(scopes) => {
             for (name, level) in scopes {
@@ -365,6 +474,15 @@ fn collect_triggers(on: &Y, grants: &mut Grants) {
 /// A one-line reason when the workflow cannot be read as a workflow (unparseable YAML, no `jobs`
 /// map, an unrecognized `permissions` value).
 pub fn workflow_grants(text: &str) -> Result<Grants, String> {
+    workflow_grants_under(text, RepoDefault::Permissive)
+}
+
+/// [`workflow_grants`] under one reading of the repository's default token permissions.
+///
+/// # Errors
+///
+/// As [`workflow_grants`].
+pub fn workflow_grants_under(text: &str, default: RepoDefault) -> Result<Grants, String> {
     let root = parse_yaml(text)?;
     let Y::Map(pairs) = &root else {
         return Err("workflow is not a mapping".into());
@@ -384,9 +502,9 @@ pub fn workflow_grants(text: &str) -> Result<Grants, String> {
         } else {
             &own
         };
-        apply_perm(effective, &mut grants);
+        apply_perm(effective, default, &mut grants);
         let mut job_grants = Grants::default();
-        apply_perm(effective, &mut job_grants);
+        apply_perm(effective, default, &mut job_grants);
         grants
             .jobs
             .insert(scalar(job_key).unwrap_or_else(|| "?".into()), job_grants);
@@ -431,7 +549,9 @@ fn collect_token_minting(job: &Y, grants: &mut Grants) {
         if !(uses.contains("app-token") || uses.contains("github-app")) {
             continue;
         }
-        let mut restricted = false;
+        let mut states_permissions = false;
+        let mut repositories: BTreeSet<String> = BTreeSet::new();
+        let mut owner: Option<String> = None;
         if let Some(Y::Map(inputs)) = step.get("with") {
             for (k, v) in inputs {
                 let (Y::Str(key), Some(value)) = (k, scalar(v)) else {
@@ -439,26 +559,74 @@ fn collect_token_minting(job: &Y, grants: &mut Grants) {
                 };
                 let key = key.trim().to_ascii_lowercase().replace('_', "-");
                 if let Some(name) = key.strip_prefix("permission-") {
+                    states_permissions = true;
                     if let Some(level) = Level::parse(&value) {
                         grants.raise(format!("mint:{name}"), level);
                     }
                 } else if matches!(key.as_str(), "repositories" | "repository") {
-                    restricted = true;
-                    for repo in value.split(|c: char| c.is_whitespace() || c == ',') {
-                        if !repo.is_empty() {
-                            grants.resources.insert(format!("mint-repository:{repo}"));
-                        }
-                    }
-                } else if key == "owner" {
+                    repositories.extend(
+                        collapse_expressions(&value)
+                            .split(|c: char| c.is_whitespace() || c == ',')
+                            .filter(|r| !r.is_empty())
+                            .map(mint_repository_name),
+                    );
+                } else if key == "owner" && !value.is_empty() {
                     grants.resources.insert(format!("mint-owner:{value}"));
+                    owner = Some(value.to_ascii_lowercase());
                 }
             }
         }
-        if !restricted {
-            grants
-                .resources
-                .insert("mint-repository:* (no `repositories` input)".into());
+        // With no permission inputs the token carries every permission of the installation.
+        if states_permissions {
+            grants.mint_explicit += 1;
+        } else {
+            grants.mint_inherit += 1;
         }
+        // With no `repositories` input the token spans the current repository, or, when an
+        // `owner` is named, every repository of that owner's installation: two different targets.
+        if repositories.is_empty() {
+            repositories.insert(match owner {
+                Some(o) => format!("@all-of:{o}"),
+                None => CURRENT_REPOSITORY.to_string(),
+            });
+        }
+        for repo in repositories {
+            grants.resources.insert(format!("mint-repository:{repo}"));
+        }
+    }
+}
+
+/// `text` with the whitespace inside each `${{ … }}` removed, so a list split on whitespace keeps
+/// an expression whole.
+fn collapse_expressions(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("${{") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find("}}").map_or(tail.len(), |e| e + 2);
+        out.extend(tail[..end].chars().filter(|c| !c.is_whitespace()));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The normalized name of the repository the workflow runs in.
+const CURRENT_REPOSITORY: &str = "@current";
+
+/// One `repositories` entry in a canonical form: case-folded, and the expressions that evaluate
+/// to the current repository's name are that repository.
+fn mint_repository_name(raw: &str) -> String {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if matches!(compact.as_str(), "${{github.event.repository.name}}") {
+        CURRENT_REPOSITORY.to_string()
+    } else {
+        compact
     }
 }
 
@@ -572,9 +740,11 @@ pub fn config_grants(text: &str) -> Result<Grants, String> {
     if !CONFIG_KEYWORDS.iter().any(|k| text.contains(k)) {
         // No grant key, so nothing to grant, but the maps still exist: a removed restriction is
         // only read as one when its enclosing map survives, which parsing (not the keyword gate)
-        // decides. An unparseable keyword-free file stays quiet.
-        if let Ok(root) = parse_yaml(text) {
-            walk_config(&root, "", &mut grants);
+        // decides. An unparseable keyword-free file declares nothing, but the failure is
+        // recorded: `compare` needs it when the other side declared a restriction.
+        match parse_yaml(text) {
+            Ok(root) => walk_config(&root, "", &mut grants),
+            Err(why) => grants.unparsed = Some(why),
         }
         return Ok(grants);
     }
@@ -844,11 +1014,15 @@ fn kind(path: &str) -> Kind {
     Kind::Lines
 }
 
-fn grants_of(kind: Kind, text: &str) -> Result<Grants, String> {
+/// A file's grants under `[permissive, restrictive]` readings of the repository default.
+fn grants_of(kind: Kind, text: &str) -> Result<[Grants; 2], String> {
     match kind {
-        Kind::Workflow => workflow_grants(text),
-        Kind::Config => config_grants(text),
-        Kind::Lines | Kind::Skip => Ok(Grants::default()),
+        Kind::Workflow => Ok([
+            workflow_grants_under(text, RepoDefault::Permissive)?,
+            workflow_grants_under(text, RepoDefault::Restrictive)?,
+        ]),
+        Kind::Config => config_grants(text).map(|g| [g.clone(), g]),
+        Kind::Lines | Kind::Skip => Ok([Grants::default(), Grants::default()]),
     }
 }
 
@@ -907,18 +1081,22 @@ where
                  path: &str,
                  read: &mut dyn FnMut(&str) -> Result<String, String>| {
                     if !present || !structural(k) {
-                        return Ok(Grants::default());
+                        return Ok([Grants::default(), Grants::default()]);
                     }
                     read(path).and_then(|text| grants_of(k, &text))
                 };
             let base = side(e.status != "added", base_kind, base_path, &mut read_base);
             let head = side(e.status != "removed", head_kind, &e.filename, &mut read_head);
             match (base, head) {
-                (Ok(b), Ok(h)) => found.extend(
-                    widenings(&b, &h)
-                        .into_iter()
-                        .map(|w| format!("{}: {w}", e.filename)),
-                ),
+                (Ok(b), Ok(h)) => match compare(&b, &h) {
+                    Cmp::Widens(ws) => {
+                        found.extend(ws.into_iter().map(|w| format!("{}: {w}", e.filename)));
+                    }
+                    Cmp::Unknown(why) => {
+                        unreadable.get_or_insert(format!("{}: {why}", e.filename));
+                    }
+                    Cmp::Same => {}
+                },
                 (Err(why), _) => {
                     unreadable.get_or_insert(format!("{base_path} at the merge base: {why}"));
                 }
