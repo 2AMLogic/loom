@@ -243,9 +243,6 @@ struct FakeForge {
     body: String,
     writes: Vec<String>,
     fail_read: bool,
-    /// The head `head` answers (#16798); `None` is a forge that does not say.
-    head: Option<String>,
-    head_reads: usize,
 }
 
 impl BodyForge for FakeForge {
@@ -260,49 +257,21 @@ impl BodyForge for FakeForge {
         self.writes.push(body.to_string());
         Ok(())
     }
-    fn head(&mut self, _number: u64) -> Option<String> {
-        self.head_reads += 1;
-        self.head.clone()
-    }
 }
 
-/// #16798: a PR's rung is stamped with the head the step ended at, so the
-/// next draw at another head lifts it; an issue's rung costs no head read,
-/// and a forge that does not answer the head writes the rung unstamped.
 #[test]
-fn record_stamps_a_pr_rung_with_its_head() {
+fn record_stamps_only_the_reported_pr_decision() {
     let head = "79219f91aa6cc9b41d3bb79a619789a655248539";
-    let mut forge = FakeForge {
-        body: "Body.".into(),
-        head: Some(head.into()),
-        ..FakeForge::default()
-    };
-    let r = record(&mut forge, 7943, StepRole::ChampionMerge, t0()).unwrap();
-    assert_eq!(r.head.as_deref(), Some(head));
-    assert_eq!(forge.head_reads, 1);
-    let stamped = parse(&forge.body);
-    assert_eq!(stamped, vec![r.clone()]);
-    assert!(!r.binds_at(Some("bdd091e260b59ff9a246355cb44eaf24b40d2908")));
-    assert!(r.binds_at(Some(head)));
-
-    let mut issue_forge = FakeForge::default();
-    let r = record(&mut issue_forge, 7352, StepRole::ChampionPromote, t0()).unwrap();
-    assert_eq!((r.head, issue_forge.head_reads), (None, 0), "an issue has no head to read");
-
-    let mut silent = FakeForge {
-        body: "Body.".into(),
-        ..FakeForge::default()
-    };
-    let r = record(&mut silent, 7362, StepRole::ChampionMerge, t0()).unwrap();
-    assert_eq!(
-        (r.head.clone(), silent.head_reads),
-        (None, 1),
-        "unreadable: the rung is written all the same"
-    );
-    assert!(
-        r.binds_at(Some("a997bad5b1dd0aff89ab2f5b064ee26b376ea532")),
-        "and keeps the time-only rule"
-    );
+    for (step, reported, expected) in [
+        (StepRole::ChampionMerge, Some(head), Some(head)),
+        (StepRole::ChampionMerge, None, None),
+        (StepRole::ChampionPromote, Some(head), None),
+    ] {
+        let mut forge = FakeForge::default();
+        let r = record(&mut forge, 7, step, t0(), reported).unwrap();
+        assert_eq!(r.head.as_deref(), expected);
+        assert_eq!(parse(&forge.body), vec![r]);
+    }
 }
 
 #[test]
@@ -311,7 +280,7 @@ fn record_and_clear_go_through_the_forge() {
         body: "Body.".into(),
         ..FakeForge::default()
     };
-    let r = record(&mut forge, 12, StepRole::ChampionPromote, t0()).unwrap();
+    let r = record(&mut forge, 12, StepRole::ChampionPromote, t0(), None).unwrap();
     assert_eq!(r.rung, 0);
     assert_eq!(due(&forge.body, StepRole::ChampionPromote, t0()), Some(r.next));
 
@@ -325,5 +294,5 @@ fn record_and_clear_go_through_the_forge() {
     assert_eq!(forge.writes.len(), 2);
 
     forge.fail_read = true;
-    assert!(record(&mut forge, 12, StepRole::ChampionPromote, t0()).is_err());
+    assert!(record(&mut forge, 12, StepRole::ChampionPromote, t0(), None).is_err());
 }

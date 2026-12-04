@@ -736,15 +736,21 @@ fn a_restored_ledger_drops_the_forge_ladder_mirror() {
 
 /// #16798: the mirror this host keeps of a forge rung goes with the rung. A
 /// PR whose rung was written against a head it has left is drawn, so
-/// [`OutcomeLedger::snapshot_unmirrored`] drops that one window; the
+/// [`OutcomeLedger::snapshot_at_heads`] drops that one window; the
 /// write-failure fallback, another PR's mirror and every other brake on the
 /// pair stay.
 #[test]
 fn a_lifted_pr_drops_its_ladder_mirror_and_nothing_else() {
     let now = t0();
     let mut l = OutcomeLedger::default();
-    l.arm(7943, StepRole::ChampionMerge, now + mins(120), CooldownCause::ForgeLadder, now);
-    l.arm(7362, StepRole::ChampionMerge, now + mins(300), CooldownCause::ForgeLadder, now);
+    let rung = super::super::reeval_ladder::Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 4,
+        next: now + mins(240),
+        head: Some("aaaaaaa".into()),
+    };
+    l.mirror_ladder(7943, &rung, now);
+    l.mirror_ladder(7362, &rung, now);
     l.arm(
         9,
         StepRole::ChampionMerge,
@@ -757,12 +763,17 @@ fn a_lifted_pr_drops_its_ladder_mirror_and_nothing_else() {
     assert_eq!(plain.len(), 4);
     assert_eq!(plain.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
     assert_eq!(
-        l.snapshot_unmirrored(now, &HashSet::new()),
+        l.snapshot_at_heads(now, &HashMap::new()),
         plain,
         "nothing lifted: the plain query"
     );
 
-    let q = l.snapshot_unmirrored(now, &HashSet::from([7943, 9]));
+    let heads = HashMap::from([
+        (7943, "bbbbbbb".into()),
+        (9, "bbbbbbb".into()),
+        (7362, "aaaaaaa".into()),
+    ]);
+    let q = l.snapshot_at_heads(now, &heads);
     assert_eq!(q.len(), 3);
     assert!(
         !q.is_cooling(7943, StepRole::ChampionMerge, now),
@@ -779,6 +790,41 @@ fn a_lifted_pr_drops_its_ladder_mirror_and_nothing_else() {
     assert!(q.is_cooling(9, StepRole::Judge, now), "another step's brake on the PR stays");
     assert_eq!(q.cause(9, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadderFallback));
     assert_eq!(q.cause(9, StepRole::Judge), Some(CooldownCause::Noop));
+}
+
+#[test]
+fn a_shorter_captain_hold_survives_a_mirror_lift_and_restart() {
+    let now = t0();
+    let step = StepRole::ChampionMerge;
+    let rung = super::super::reeval_ladder::Reeval {
+        step,
+        rung: 4,
+        next: now + mins(240),
+        head: Some("aaaaaaa".into()),
+    };
+    let heads = HashMap::from([(7, "bbbbbbb".into())]);
+    for mirror_first in [true, false] {
+        let mut ledger = OutcomeLedger::default();
+        if mirror_first {
+            ledger.mirror_ladder(7, &rung, now);
+        }
+        ledger.arm(7, step, now + mins(10), CooldownCause::CaptainHold, now);
+        if !mirror_first {
+            ledger.mirror_ladder(7, &rung, now);
+        }
+        let at = now + chrono::Duration::seconds(1);
+        let active = ledger.snapshot_at_heads(at, &heads);
+        assert_eq!(active.cause(7, step), Some(CooldownCause::CaptainHold));
+        assert_eq!(active.until(7, step), Some(now + mins(10)));
+        let mut restarted = OutcomeLedger::default();
+        restarted.restore(ledger.persisted(at), at);
+        assert_eq!(restarted.snapshot(at), active);
+        assert!(!ledger.snapshot_at_heads(now + mins(11), &heads).is_cooling(
+            7,
+            step,
+            now + mins(11)
+        ));
+    }
 }
 
 /// The forge ladder's windows join the draw's query by [`StepCooldowns::insert`],

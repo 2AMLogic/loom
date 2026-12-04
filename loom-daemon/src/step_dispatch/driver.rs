@@ -8,7 +8,7 @@
 //! step spawn, and returns the [`TickReport`] every tick consumer (the tick
 //! line, the summary, the dispatch plan, `pick.decision`) reads.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -95,7 +95,20 @@ pub fn shape_pool(
     };
     if listing.fixes_only {
         weighing.pool.retain(|c| {
-            c.item.lane == Lane::RedMain || !matches!(c.step, Step::Builder | Step::ChampionMerge)
+            if c.item.lane == Lane::RedMain
+                || !matches!(c.step, Step::Builder | Step::ChampionMerge)
+            {
+                return true;
+            }
+            *weighing.excluded.entry(Exclusion::RedMainOnly).or_default() += 1;
+            weighing
+                .excluded_items
+                .push(super::item_draw::ExcludedItem {
+                    item: c.item.clone(),
+                    exclusion: Exclusion::RedMainOnly,
+                    gate_until: None,
+                });
+            false
         });
     }
     held
@@ -470,84 +483,84 @@ impl StepDriver {
         repo: &str,
         now: DateTime<Utc>,
         gathered: &super::gather::Gathered,
-        cooldowns: &crate::step_dispatch::outcome_ledger::StepCooldowns,
+        cooldowns: &super::outcome_ledger::StepCooldowns,
         weighing: &super::item_draw::Weighing,
+        mut emit: impl FnMut(u32, &str),
     ) {
         use crate::step_role::StepRole;
-        use chrono::SecondsFormat;
-
-        fn say(
-            last: &mut HashMap<(String, u32), String>,
-            decided: &mut HashSet<(String, u32)>,
-            repo: &str,
-            pr: u32,
-            gate: String,
-        ) {
-            let key = (repo.to_string(), pr);
-            if last.insert(key.clone(), gate.clone()).as_ref() != Some(&gate) {
-                log::info!("work_finder: {repo}: #{pr} {gate}");
-            }
-            decided.insert(key);
-        }
+        use crate::work_finder::step_item::ItemState;
 
         let head_of = |pr: u32| gathered.heads.get(&pr).map_or("unknown", String::as_str);
-        let decided = &mut HashSet::new();
-        for (pr, rung) in &gathered.ladder_lifted {
-            say(
-                &mut self.champion_gates,
-                decided,
-                repo,
-                *pr,
-                format!(
-                    "champion_merge at head {}: re-evaluation ladder rung {} was written at head {} \
-                     and does not hold it there — drawable now (#16798)",
-                    head_of(*pr),
-                    rung.rung,
-                    rung.head.as_deref().unwrap_or("-"),
-                ),
-            );
-        }
+        let mut gates = HashMap::new();
         for e in &weighing.excluded_items {
-            if e.exclusion != Exclusion::CoolingDown
-                || e.item
-                    .step()
-                    .is_none_or(|s| StepRole::from(s) != StepRole::ChampionMerge)
-            {
+            let Some(pr) = e.item.pr else { continue };
+            // A classifier pass has no step or target, but still names the PR.
+            let champion = match e.item.step() {
+                Some(step) => StepRole::from(step) == StepRole::ChampionMerge,
+                None if e.item.state == ItemState::SharedPr => false,
+                None => {
+                    matches!(e.item.state, ItemState::Approved | ItemState::Held)
+                        || gathered.reevals.contains_key(&pr)
+                }
+            };
+            if !champion {
                 continue;
             }
-            let pr = e.item.target().unwrap_or_default();
-            // This host's ledger says why it armed the window; the forge
-            // ladder's entries carry no cause, so its rung is named instead.
-            let reason = match cooldowns.cause(pr, StepRole::ChampionMerge) {
-                Some(cause) => format!("{cause} cooldown", cause = cause.as_str()),
-                None => match gathered.reevals.get(&pr) {
-                    Some(rung) if e.gate_until == Some(rung.due_at(now)) => format!(
-                        "re-evaluation ladder rung {} (written {})",
-                        rung.rung,
-                        rung.head
-                            .as_deref()
-                            .unwrap_or("before rungs recorded heads")
+            let reason = if e.exclusion == Exclusion::CoolingDown {
+                let cause = match cooldowns.cause(pr, StepRole::ChampionMerge) {
+                    Some(cause) => format!("{} cooldown", cause.as_str()),
+                    None => gathered
+                        .reevals
+                        .get(&pr)
+                        .filter(|r| {
+                            r.binds_at(gathered.heads.get(&pr).map(String::as_str))
+                                && Some(r.due_at(now)) == e.gate_until
+                        })
+                        .map_or_else(
+                            || "cooldown".into(),
+                            |r| format!("re-evaluation ladder rung {}", r.rung),
+                        ),
+                };
+                match e.gate_until {
+                    Some(until) => format!(
+                        "{cause} holds until {}",
+                        until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                     ),
-                    _ => "cooldown".to_string(),
-                },
+                    None => cause,
+                }
+            } else {
+                e.exclusion.as_str().to_owned()
             };
-            say(
-                &mut self.champion_gates,
-                decided,
-                repo,
+            gates.insert(
                 pr,
-                format!(
-                    "champion_merge not drawn at head {head}: {reason} holds until {until} (#16798)",
-                    head = head_of(pr),
-                    until = e
-                        .gate_until
-                        .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
-                        .unwrap_or_default(),
-                ),
+                format!("champion_merge not drawn at head {}: {reason} (#16798)", head_of(pr)),
             );
         }
+        for c in &weighing.pool {
+            if StepRole::from(c.step) != StepRole::ChampionMerge {
+                continue;
+            }
+            let pr = c.target();
+            if let Some(rung) = gathered
+                .reevals
+                .get(&pr)
+                .filter(|r| !r.binds_at(gathered.heads.get(&pr).map(String::as_str)))
+            {
+                gates.entry(pr).or_insert_with(|| format!(
+                    "champion_merge eligible at head {}: re-evaluation ladder rung {} was written at head {} (#16798)",
+                    head_of(pr), rung.rung, rung.head.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
         self.champion_gates
-            .retain(|key, _| key.0 != repo || decided.contains(key));
+            .retain(|(slug, pr), _| slug != repo || gates.contains_key(pr));
+        for (pr, gate) in gates {
+            let key = (repo.to_string(), pr);
+            if self.champion_gates.get(&key) != Some(&gate) {
+                emit(pr, &gate);
+                self.champion_gates.insert(key, gate);
+            }
+        }
     }
 
     /// Report this tick's capacity to the work-request loop and, when it is
@@ -774,15 +787,11 @@ impl StepDriver {
             if journal_state {
                 reevals.insert(idx, gathered.reevals.clone());
             }
-            // #16798: a PR whose forge rung was written against a head it has
-            // left is drawn this tick; the mirror of that rung this host
-            // keeps must not hold it instead.
-            let lifted: HashSet<u32> = gathered.ladder_lifted.iter().map(|(pr, _)| *pr).collect();
             let (mut cooldowns, mut claims) = {
                 let reg = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (reg.step_cooldowns_unmirrored(now, &lifted), reg.draw_claims())
+                (reg.step_cooldowns_at_heads(now, &gathered.heads), reg.draw_claims())
             };
             // #13026: read each tick, so a change needs no roll.
             claims.merge_concurrency = crate::config_resolver::champion_merge_concurrency(root);
@@ -801,7 +810,6 @@ impl StepDriver {
                 cooldowns,
             };
             let mut weighing = weigh(&gathered.inputs, &ctx, &ItemWeights::for_root(root));
-            self.note_champion_gate(&repo, now, &gathered, &ctx.cooldowns, &weighing);
             // #7456: an item pinned to other hosts never entered the pool;
             // name each, as the retired finder's step 0b did (#16248).
             for e in weighing
@@ -840,6 +848,16 @@ impl StepDriver {
             // items leave the pool.
             let in_flight = claims.items.len();
             let held = shape_pool(&mut weighing, &claims, listing);
+            self.note_champion_gate(
+                &repo,
+                now,
+                &gathered,
+                &ctx.cooldowns,
+                &weighing,
+                |pr, gate| {
+                    log::info!("work_finder: {repo}: #{pr} {gate}");
+                },
+            );
             // #13029: the merge lane's per-PR waits, from what the shape just did.
             crate::observability::lane_wait::observe(&repo, &weighing, &claims);
             if held > 0 {

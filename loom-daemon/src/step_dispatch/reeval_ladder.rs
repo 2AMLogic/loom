@@ -106,7 +106,7 @@ pub struct Reeval {
     /// Not re-evaluated before this.
     pub next: DateTime<Utc>,
     /// The PR head the rung was written against (#16798): `None` for an
-    /// issue's rung, a head the forge did not answer, or a marker written
+    /// issue's rung, an outcome without an evaluated head, or a marker written
     /// before rungs were head-scoped.
     pub head: Option<String>,
 }
@@ -135,20 +135,22 @@ impl Reeval {
     /// SHA on either side matches by prefix.
     #[must_use]
     pub fn binds_at(&self, head: Option<&str>) -> bool {
-        match (&self.head, head) {
-            (Some(written), Some(now)) => {
-                head_sha(written).is_none() || crate::verdict_gate::same_sha(written, now)
-            }
-            _ => true,
-        }
+        !self.step.acts_on_pr() || head_matches(self.head.as_deref(), head)
     }
 }
 
-/// `v` as a head SHA a marker may carry: 7 to 40 hex digits, else `None`.
+pub(super) fn head_matches(written: Option<&str>, current: Option<&str>) -> bool {
+    match (written, current) {
+        (Some(a), Some(b)) if valid_sha(a) && valid_sha(b) => crate::verdict_gate::same_sha(a, b),
+        _ => true,
+    }
+}
+
+/// Whether a marker can carry this SHA (7 to 40 hex digits).
 /// The marker is a wire format written into a body, so nothing else is ever
 /// put there.
-fn head_sha(v: &str) -> Option<String> {
-    ((7..=40).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.to_string())
+pub(super) fn valid_sha(v: &str) -> bool {
+    (7..=40).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn marker_re() -> &'static Regex {
@@ -173,7 +175,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
                     .ok()
                     .map(|t| t.with_timezone(&Utc));
             }
-            Some(("head", v)) => head = head_sha(v),
+            Some(("head", v)) => head = valid_sha(v).then(|| v.to_string()),
             _ => {}
         }
     }
@@ -257,7 +259,7 @@ pub fn strip(body: &str, step: StepRole) -> Option<String> {
 
 /// Advance `step`'s ladder in `body` at `now`: the next rung after the one
 /// recorded (rung 0 when none is), due `now + rung_delay(rung)`. A PR's rung
-/// records `head`, the head the step ended at (#16798); anything that is not
+/// records `head`, the head Champion evaluated (#16798); anything that is not
 /// a SHA records none. Returns the new body and the record written.
 #[must_use]
 pub fn advance(
@@ -278,7 +280,7 @@ pub fn advance(
         step,
         rung,
         next: now + delay,
-        head: head.and_then(head_sha),
+        head: head.filter(|v| valid_sha(v)).map(str::to_owned),
     };
     let base = strip(body, step).unwrap_or_else(|| body.to_string());
     let base = base.trim_end_matches('\n');
@@ -295,13 +297,6 @@ pub fn advance(
 pub trait BodyForge {
     fn body(&mut self, number: u64) -> Result<String, String>;
     fn set_body(&mut self, number: u64, body: &str) -> Result<(), String>;
-    /// The current head of PR `number` (#16798), or `None` when the forge
-    /// does not answer or it is not a PR: a rung then records no head and
-    /// keeps the time-only rule.
-    fn head(&mut self, number: u64) -> Option<String> {
-        let _ = number;
-        None
-    }
 }
 
 impl<F: crate::operator_decision::cli::Forge> BodyForge for F {
@@ -310,9 +305,6 @@ impl<F: crate::operator_decision::cli::Forge> BodyForge for F {
     }
     fn set_body(&mut self, number: u64, body: &str) -> Result<(), String> {
         crate::operator_decision::cli::Forge::set_body(self, number, body)
-    }
-    fn head(&mut self, number: u64) -> Option<String> {
-        crate::operator_decision::cli::Forge::head(self, number)
     }
 }
 
@@ -333,9 +325,8 @@ impl std::fmt::Display for RecordError {
 }
 
 /// Advance the ladder on the forge: read `item`'s body fresh, write the next
-/// rung. A PR's rung also records the head the PR is at now (#16798), read
-/// once more; a head the forge does not answer records none and never fails
-/// the write. Returns the record written.
+/// rung using the head reported by the hold decision. A later push can
+/// change the PR before settlement, so only that decision supplies a SHA.
 ///
 /// # Errors
 ///
@@ -346,17 +337,18 @@ pub fn record<F: BodyForge + ?Sized>(
     item: u32,
     step: StepRole,
     now: DateTime<Utc>,
+    evaluated_head: Option<&str>,
 ) -> Result<Reeval, RecordError> {
     let head = if step.acts_on_pr() {
-        forge.head(u64::from(item))
+        evaluated_head
     } else {
         None
     };
     let body = forge.body(u64::from(item)).map_err(|error| RecordError {
-        attempted: advance("", step, now, head.as_deref()).1,
+        attempted: advance("", step, now, head).1,
         error,
     })?;
-    let (new_body, rec) = advance(&body, step, now, head.as_deref());
+    let (new_body, rec) = advance(&body, step, now, head);
     forge
         .set_body(u64::from(item), &new_body)
         .map_err(|error| RecordError {

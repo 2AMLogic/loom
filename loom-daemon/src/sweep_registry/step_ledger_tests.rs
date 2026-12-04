@@ -15,8 +15,6 @@ const DAY: u64 = 24 * 3600;
 struct FakeForge {
     body: String,
     writes: usize,
-    /// The head `head` answers (#16798); `None` is a forge that does not say.
-    head: Option<String>,
 }
 
 impl BodyForge for FakeForge {
@@ -27,9 +25,6 @@ impl BodyForge for FakeForge {
         self.body = body.to_string();
         self.writes += 1;
         Ok(())
-    }
-    fn head(&mut self, _number: u64) -> Option<String> {
-        self.head.clone()
     }
 }
 
@@ -167,42 +162,47 @@ fn a_champion_verdict_clears_the_ladder() {
         .is_cooling(30, StepRole::ChampionMerge, now));
 }
 
-/// #16798: a `held` PR step writes its rung with the head the PR is at, and
-/// the draw's query for a PR lifted off that head drops the local mirror of
-/// the rung with it. The plain query, and the query for any other PR, keep it.
+/// A push between the hold decision and settlement must not delay the new head.
 #[test]
-fn a_held_pr_rung_names_its_head_and_its_mirror_lifts_with_it() {
+fn settlement_binds_each_mirror_to_its_own_decision() {
     let dir = tempdir().unwrap();
     let mut reg = registry(dir.path());
-    let head = "79219f91aa6cc9b41d3bb79a619789a655248539";
-    let mut forge = FakeForge {
-        body: "Body.".into(),
-        head: Some(head.into()),
-        ..FakeForge::default()
+    let mut forge = FakeForge::default();
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let step = StepRole::ChampionMerge;
+    let heads = HashMap::from([(7, b.to_owned())]);
+    let mut hold = |reg: &mut SweepRegistry, head: &str, moved: bool| {
+        let line = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}");
+        let decision =
+            crate::step_dispatch::outcome_ledger::parse_outcome_line(&line, step, 7).unwrap();
+        let mut held = run(7, step, OutcomeClass::Noop, "held", 60);
+        held.outcome = crate::step_dispatch::outcome_ledger::classify(
+            Some(&decision),
+            Some(crate::step_dispatch::outcome_ledger::PostState {
+                moved,
+                ..Default::default()
+            }),
+        );
+        reg.record_step_outcome(&held, &mut forge);
+        forge.body.clone()
     };
-    reg.record_step_outcome(
-        &run(7943, StepRole::ChampionMerge, OutcomeClass::Noop, "held", 60),
-        &mut forge,
-    );
-    let written = reeval_ladder::parse(&forge.body);
-    assert_eq!(written.len(), 1);
-    assert_eq!(written[0].head.as_deref(), Some(head));
-    assert!(written[0].binds_at(Some(head)));
-    assert!(!written[0].binds_at(Some("bdd091e260b59ff9a246355cb44eaf24b40d2908")));
-
+    let cached_a = hold(&mut reg, a, false);
+    let old = reeval_ladder::parse(&cached_a).pop().unwrap();
+    assert_eq!(old.head.as_deref(), Some(a));
+    assert!(!old.binds_at(Some(b)));
     let now = Utc::now();
-    let plain = reg.step_cooldowns(now);
-    assert!(plain.is_cooling(7943, StepRole::ChampionMerge, now));
-    assert_eq!(plain.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
     assert!(!reg
-        .step_cooldowns_unmirrored(now, &HashSet::from([7943]))
-        .is_cooling(7943, StepRole::ChampionMerge, now));
-    assert!(reg
-        .step_cooldowns_unmirrored(now, &HashSet::new())
-        .is_cooling(7943, StepRole::ChampionMerge, now));
-    assert!(reg
-        .step_cooldowns_unmirrored(now, &HashSet::from([7362]))
-        .is_cooling(7943, StepRole::ChampionMerge, now));
+        .step_cooldowns_at_heads(now, &heads)
+        .is_cooling(7, step, now));
+
+    let current_b = hold(&mut reg, b, true);
+    assert_eq!(reeval_ladder::parse(&current_b)[0].head.as_deref(), Some(b));
+    // The listing can still carry cached_a. Its lift at B cannot lift B's
+    // newer local mirror, even before the listing includes current_b.
+    let local = reg.step_cooldowns_at_heads(now, &heads);
+    assert_eq!(local.cause(7, step), Some(CooldownCause::ForgeLadder));
+    assert!(local.is_cooling(7, step, now));
 }
 
 /// The ladder goes on the forge; locally only up to 24 h,

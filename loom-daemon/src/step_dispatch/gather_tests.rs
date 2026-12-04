@@ -187,7 +187,7 @@ fn ladder_state_reads_rung_and_next_for_both_artifacts() {
         ),
     ];
     let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-    let state = ladder_state(&rows, t(pr_next) - chrono::Duration::minutes(30));
+    let state = ladder_state(&rows, t(pr_next) - chrono::Duration::minutes(30), &HashMap::new());
     assert_eq!((state[&70].rung, state[&70].next), (2, t(pr_next)));
     assert_eq!((state[&71].rung, state[&71].next), (3, t(issue_next)));
     assert!(!state.contains_key(&72));
@@ -384,7 +384,7 @@ mod ladder_head_scope {
         let now = heads(&[(KLT_PR, KLT_HEAD), (UI_PR, UI_HEAD)]);
         // The rung on each body is not due yet ...
         for r in &rows {
-            let rec = ladder_state(std::slice::from_ref(r), incident())
+            let rec = ladder_state(std::slice::from_ref(r), incident(), &now)
                 .remove(&r.number)
                 .unwrap();
             assert!(rec.next > incident(), "rung {} is not due yet", rec.rung);
@@ -394,12 +394,6 @@ mod ladder_head_scope {
             ladder_due(&rows, incident(), &now).is_empty(),
             "no due time: neither rung binds at these heads"
         );
-        let lifted: Vec<(u32, u32)> = ladder_lifted(&rows, incident(), &now)
-            .iter()
-            .map(|(pr, rec)| (*pr, rec.rung))
-            .collect();
-        assert_eq!(lifted, vec![(KLT_PR, 7), (UI_PR, 6)]);
-
         let w = gate(&rows, &markers, &now);
         let steps: Vec<(u32, Step)> = w.pool.iter().map(|c| (c.target(), c.step)).collect();
         assert_eq!(
@@ -409,6 +403,32 @@ mod ladder_head_scope {
             "both are drawn for Champion this tick"
         );
         assert_eq!(w.excluded.get(&Exclusion::CoolingDown), None);
+    }
+
+    #[test]
+    fn a_later_old_head_marker_cannot_hide_a_current_delay() {
+        let current = Reeval {
+            step: StepRole::ChampionMerge,
+            rung: 2,
+            next: incident() + chrono::Duration::hours(1),
+            head: Some(KLT_HEAD.into()),
+        };
+        let old = Reeval {
+            rung: 4,
+            next: incident() + chrono::Duration::hours(4),
+            head: Some(KLT_HELD_AT.into()),
+            ..current.clone()
+        };
+        let heads = heads(&[(KLT_PR, KLT_HEAD)]);
+        for (first, last) in [(&current, &old), (&old, &current)] {
+            let body = format!("{}\n{}", render(first), render(last));
+            let rows = [row(KLT_PR, &["loom:pr"], &body, true)];
+            assert_eq!(
+                ladder_due(&rows, incident(), &heads),
+                vec![(KLT_PR, current.step, current.next)]
+            );
+            assert_eq!(ladder_state(&rows, incident(), &heads)[&KLT_PR], current);
+        }
     }
 
     /// The lift is the head's alone. A rung binds while the PR stays at the
@@ -449,7 +469,6 @@ mod ladder_head_scope {
                 .map(|(n, r, _)| (*n, *r))
                 .collect();
             assert_eq!(due, every_due, "heads {heads:?}");
-            assert!(ladder_lifted(&rows, incident(), heads).is_empty(), "heads {heads:?}");
         }
         // Heads moved: the stamped rung lets go; the unstamped one and the
         // issue's, which name no head, bind as before.
@@ -464,11 +483,6 @@ mod ladder_head_scope {
                 (7352, StepRole::ChampionPromote)
             ]
         );
-        let lifted: Vec<u32> = ladder_lifted(&rows, incident(), &moved)
-            .iter()
-            .map(|(pr, _)| *pr)
-            .collect();
-        assert_eq!(lifted, vec![KLT_PR]);
         // At home the stamped rung is the gate, naming when it lifts ...
         let stamped_rows = [stamped];
         let held = gate(&stamped_rows, &HashMap::new(), &at_home);

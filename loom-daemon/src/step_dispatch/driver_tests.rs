@@ -143,6 +143,92 @@ fn a_fixes_only_listing_keeps_the_steps_that_add_no_code() {
     assert_eq!(steps(&fix), before, "red-main fixes keep every step");
 }
 
+#[test]
+fn the_final_champion_gate_is_reported_once_per_transition() {
+    use super::super::gather::Gathered;
+    use super::super::item_draw::ExcludedItem;
+    use super::super::outcome_ledger::{CooldownCause, OutcomeLedger};
+    use super::super::reeval_ladder::Reeval;
+    use crate::step_role::StepRole;
+    use crate::work_finder::step_item::Verdict;
+
+    let mut driver = StepDriver::default();
+    let repo = "acme/one";
+    let now = Utc::now();
+    let until = now + chrono::Duration::minutes(10);
+    let step = StepRole::ChampionMerge;
+    let gathered = Gathered {
+        heads: HashMap::from([(60, "bbbbbbb".into())]),
+        reevals: HashMap::from([(
+            60,
+            Reeval {
+                step,
+                rung: 4,
+                next: until,
+                head: Some("aaaaaaa".into()),
+            },
+        )]),
+        ..Gathered::default()
+    };
+    let mut ledger = OutcomeLedger::default();
+    ledger.arm(60, step, until, CooldownCause::CaptainHold, now);
+    let windows = ledger.snapshot(now);
+    let pool = workspace(0, repo, &forge()).weighing;
+    let mut excluded = pool.clone();
+    let pos = excluded
+        .pool
+        .iter()
+        .position(|c| c.item.pr == Some(60))
+        .unwrap();
+    let champion = excluded.pool.remove(pos).item;
+    let mut tick = |w: &super::super::item_draw::Weighing| {
+        let mut messages = Vec::new();
+        driver.note_champion_gate(repo, now, &gathered, &windows, w, |pr, line| {
+            if pr == 60 {
+                messages.push(line.to_owned());
+            }
+        });
+        messages
+    };
+    for reason in [
+        Exclusion::Pass(PassReason::QueueMembershipUnknown),
+        Exclusion::CoolingDown,
+    ] {
+        let mut item = champion.clone();
+        if let Exclusion::Pass(r) = reason {
+            item.verdict = Verdict::Pass(r);
+        }
+        excluded.excluded_items.push(ExcludedItem {
+            item,
+            exclusion: reason,
+            gate_until: (reason == Exclusion::CoolingDown).then_some(until),
+        });
+        let lines = tick(&excluded);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("not drawn at head bbbbbbb"));
+        assert!(lines[0].contains(if reason == Exclusion::CoolingDown {
+            "captain_hold"
+        } else {
+            "queue_membership_unknown"
+        }));
+        assert!(tick(&excluded).is_empty());
+        excluded.excluded_items.pop();
+    }
+    assert!(tick(&pool)[0].contains("eligible at head bbbbbbb"));
+    assert!(tick(&pool).is_empty());
+    let mut red = pool;
+    shape_pool(
+        &mut red,
+        &DrawClaims::default(),
+        ListingState {
+            fixes_only: true,
+            ..fresh()
+        },
+    );
+    assert!(tick(&red)[0].contains("red_main_only"));
+    assert!(tick(&red).is_empty());
+}
+
 /// #13367: a direct-mode repo keeps its configured merge limit, whatever its
 /// eligible debt; only queue mode applies the demand rule.
 #[test]

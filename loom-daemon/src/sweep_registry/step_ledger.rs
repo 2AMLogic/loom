@@ -34,7 +34,7 @@
 //! history and this host's own windows.
 //!
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -118,7 +118,13 @@ impl SweepRegistry {
                         .arm(item, step, until, CooldownCause::FastFail, now);
                 }
             }
-            Effect::ForgeLadder => match reeval_ladder::record(forge, item, step, now) {
+            Effect::ForgeLadder => match reeval_ladder::record(
+                forge,
+                item,
+                step,
+                now,
+                run.outcome.evaluated_head.as_deref(),
+            ) {
                 Ok(r) => {
                     // #16798: a PR's rung names the head it was written at.
                     let head = r.head.as_deref().unwrap_or("-");
@@ -127,8 +133,7 @@ impl SweepRegistry {
                         r.rung,
                         r.next
                     );
-                    self.step_ledger
-                        .arm(item, step, r.next, CooldownCause::ForgeLadder, now);
+                    self.step_ledger.mirror_ladder(item, &r, now);
                 }
                 // A failed write (#12516): hold the rung the marker would
                 // have got, locally and across a restart, and count the run
@@ -317,17 +322,14 @@ impl SweepRegistry {
         self.step_ledger.snapshot(now)
     }
 
-    /// [`Self::step_cooldowns`] without the forge-ladder mirror of the
-    /// `lifted` PRs (#16798): their forge rung was written against a head
-    /// they have left, so the rung this host mirrored locally must not hold
-    /// them after the forge's own no longer does.
+    /// The draw's local cooldowns, with ladder mirrors scoped to the listed PR heads.
     #[must_use]
-    pub fn step_cooldowns_unmirrored(
+    pub fn step_cooldowns_at_heads(
         &self,
         now: DateTime<Utc>,
-        lifted: &HashSet<u32>,
+        heads: &HashMap<u32, String>,
     ) -> StepCooldowns {
-        self.step_ledger.snapshot_unmirrored(now, lifted)
+        self.step_ledger.snapshot_at_heads(now, heads)
     }
 
     /// The ledger's counters.
