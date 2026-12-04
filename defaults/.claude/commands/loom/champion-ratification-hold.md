@@ -166,7 +166,7 @@ rt_key_text() {
 rt_decision() {
   if [ "$RT_EE" = request-changes ] && [ "$RT_GATE" != - ]; then
     case "$RT_GATE" in
-      self-author) printf 'the EE key requested changes, but its reviewer session is an author of this PR (2am#388), so Champion does not route it to Doctor' ;;
+      self-author) printf 'the EE key requested changes and a reviewer is an author of this PR (2am#388)' ;;
       same-session) printf 'the EE key requested changes, but both keys name one session (2am#378), so Champion does not route it to Doctor' ;;
       *) printf 'the EE key requested changes, but a release gate (`%s`) withholds the handoff' "$RT_GATE" ;;
     esac

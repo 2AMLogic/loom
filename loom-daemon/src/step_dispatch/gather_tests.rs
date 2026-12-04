@@ -711,7 +711,6 @@ mod held_at_head {
         };
         let hold = notice(&stamp(&[]));
         let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
-        let pending = format!("{hold}\n<!-- champion:ratification-doctor-pending -->");
         let routed = format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-doctor head={HEAD} -->");
         let held = &["loom:pr", "loom:blocked"];
         let champion = Verdict::Step(Step::ChampionHoldReevaluate);
@@ -736,12 +735,16 @@ mod held_at_head {
             draw_ratification(held, &[&hold, &key.replace("#5", "#6")]),
             Verdict::Pass(PassReason::HeldAtHead)
         );
-        // A first-tick rejection can precede every hold record. The newly
-        // posted retry notice must not suppress the next attempt at this SHA.
-        assert_eq!(draw_ratification(held, &[&key, &pending]), champion);
+        // On a first-tick or late rejection, the retry marker wakes Champion
+        // even when the notice records the current reviews at this SHA.
+        let retry =
+            |notice: &str| format!("{notice}\n<!-- champion:ratification-doctor-pending -->");
+        let first_pending = retry(&notice(&stamp(&[&key])));
+        assert_eq!(draw_ratification(held, &[&key, &first_pending]), champion);
+        let pending = retry(&seen);
         assert_eq!(draw_ratification(held, &[&hold, &key, &pending]), champion);
         assert_eq!(
-            draw_ratification(&["loom:changes-requested"], &[&key, &pending, &routed]),
+            draw_ratification(&["loom:changes-requested"], &[&key, &first_pending, &routed]),
             Verdict::Step(Step::Doctor)
         );
     }

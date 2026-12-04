@@ -476,6 +476,7 @@ pub enum Episode {
     /// A hold notice stands; `head` is the head it recorded.
     Held {
         head: Option<String>,
+        /// Champion must retry the Doctor handoff while this hold still stands.
         retry_pending: bool,
     },
     /// A person released it at `head`.
@@ -506,7 +507,9 @@ pub(super) fn latest_episode<'a>(
     let ep = if notice.starts_with(HOLD_MARKER) {
         Episode::Held {
             head,
-            retry_pending: handoff_pending(notice),
+            retry_pending: notice
+                .lines()
+                .any(|line| line == "<!-- champion:ratification-doctor-pending -->"),
         }
     } else if notice.starts_with(CLEARED_MARKER) {
         Episode::None
@@ -518,15 +521,6 @@ pub(super) fn latest_episode<'a>(
         Episode::Released { head }
     };
     Some((ep, notice))
-}
-
-/// A retry notice keeps the ratification hold standing and asks the dispatcher
-/// to draw Champion again even though the held head has not moved.
-pub(super) fn handoff_pending(body: &str) -> bool {
-    body.starts_with(HOLD_MARKER)
-        && body
-            .lines()
-            .any(|l| l == "<!-- champion:ratification-doctor-pending -->")
 }
 
 /// A release records its source on a dedicated line. Ignore prose quoting it.

@@ -189,10 +189,10 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
         let c = c.as_ref();
         is_operator_release(c) || c.contains(crate::claim_reconciliation::VERDICT_MARKER_PREFIX)
     });
-    let body = trusted[at].as_ref();
-    if released || ratification::handoff_pending(body) {
+    if released {
         return None;
     }
+    let body = trusted[at].as_ref();
     let head = crate::merge_pr::hold_state::recorded_head(body)?;
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }

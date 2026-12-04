@@ -246,10 +246,10 @@ check 1 "$(grep -c '^| Market | `uncompetitive` | - |$' "$T/last_body" || true)"
 EE=legacy EE_URL=$EE_URL tick hold 0
 check 1 "$(grep -c "^| EE | posted, but its marker is legacy and carries no verdict | $EE_URL |\$" "$T/last_body" || true)" "hold: a legacy marker is shown as one, not as a verdict"
 # A gate withholds the handoff: the hold stands and the notice says why.
-EE=request-changes EE_URL=$EE_URL GATE=self-author tick hold 0
-check "COMMENT:ratification-hold;$PARK" "$WRITES" "gate: a self-authored ee key does not route — held for the operator"
+EE=request-changes EE_URL=$EE_URL MARKET=competitive GATE=self-author tick hold 0
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "gate: a reviewer who authored the PR keeps it held for the operator"
 check 1 "$(grep -c '^| EE | `request-changes` | '"$EE_URL"' |$' "$T/last_body" || true)" "gate: the ee verdict is still shown"
-check 1 "$(grep -c 'its reviewer session is an author of this PR (2am#388), so Champion does not route it to Doctor' "$T/last_body" || true)" "gate: the notice names the self-author gate"
+check 1 "$(grep -Fc 'the EE key requested changes and a reviewer is an author of this PR (2am#388)' "$T/last_body" || true)" "gate: the notice covers authorship by either reviewer"
 EE=request-changes EE_URL=$EE_URL GATE=same-session tick hold 0
 check "COMMENT:ratification-hold;$PARK" "$WRITES" "gate: two keys from one session do not route — held for the operator"
 check 1 "$(grep -c 'both keys name one session (2am#378), so Champion does not route it to Doctor' "$T/last_body" || true)" "gate: the notice names the same-session gate"
