@@ -21,9 +21,10 @@
 #   6. Two fresh leases but NO uncommitted changes: not consulted, proceeds.
 #   7. A refused strict Builder leaves the owner's in-progress commit usable.
 #   8. Strict fresh creation still recovers an interrupted add.
-#   9. Owned reuse recovers an abandoned lock when liveness can be checked.
+#   9. Owned reuse refuses a locked checkout and explains how to retry.
 #  10. Owned reuse preserves a live commit through a symlinked root.
-#  11. Same-basename worktrees keep their locks on refused recovery.
+#  11. Same-basename worktrees keep their locks on refused reuse.
+#  12. A Git commit starting after lock inspection finishes with its index intact.
 #
 # Needs a BUILT loom-daemon (wired in the "Native Port Suites" CI job, which
 # downloads the shared build first); FAILS rather than skips without one.
@@ -218,7 +219,7 @@ else
     fail "strict creation failed to recover the interrupted add: $(cat "$TMP/out8")"
 fi
 
-echo "Test 9: owned reuse recovers an abandoned index.lock; a live writer's lock is kept"
+echo "Test 9: owned reuse refuses even an abandoned lock until its owner clears it"
 cat > "$TMP/owner-lease" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1 $2" == "lease ensure" ]]; then echo OWNED; exit 0; fi
@@ -238,20 +239,20 @@ for mode in ordinary sparse full; do
     rc=0
     ./.loom/scripts/worktree.sh --json 404 --require-ownership ${margs[@]+"${margs[@]}"} \
         >"$TMP/out9" 2>"$TMP/err9" || rc=$?
-    if [[ ! -d /proc/self/fd ]]; then
-        if [[ "$rc" == 1 && -f "$lock" ]] \
-            && jq -e '.success == false and .error == "WORKTREE_LOCK_HELD"' "$TMP/out9" >/dev/null \
-            && grep -q 'Let the running git command finish and retry' "$TMP/err9"; then
-            pass "$mode reuse preserved the lock and explained how to retry without /proc"
-        else
-            fail "$mode reuse failed to protect the lock without /proc (rc=$rc): $(cat "$TMP/out9" "$TMP/err9")"
-        fi
-    elif [[ "$rc" == 0 && ! -e "$lock" ]] && git -C "$wt" add "lock-$mode.txt"; then
-        pass "$mode reuse cleared the abandoned lock; git add works"
+    if [[ "$rc" == 1 && -f "$lock" ]] \
+        && jq -e '.success == false and .error == "WORKTREE_LOCK_HELD"' "$TMP/out9" >/dev/null \
+        && grep -Fq "$lock" "$TMP/err9" && grep -q 'retry' "$TMP/err9"; then
+        pass "$mode reuse preserved the lock and explained how to retry"
     else
-        fail "$mode reuse left the owner without a usable index (rc=$rc): $(cat "$TMP/out9" "$TMP/err9")"
+        fail "$mode reuse failed to refuse or identify the lock (rc=$rc): $(cat "$TMP/out9" "$TMP/err9")"
     fi
     rm -f -- "$lock"
+    if ./.loom/scripts/worktree.sh --json 404 --require-ownership ${margs[@]+"${margs[@]}"} >"$TMP/retry9" \
+        && jq -e '.success == true' "$TMP/retry9" >/dev/null && git -C "$wt" add "lock-$mode.txt"; then
+        pass "$mode reuse and git add succeeded once the abandoned lock was cleared"
+    else
+        fail "$mode reuse or git add failed after the lock was cleared"
+    fi
 done
 # A live writer: a process holding the lock file open.
 touch "$lock"
@@ -267,8 +268,7 @@ rm -f -- "$lock"
 
 echo "Test 10: owned reuse keeps a live git commit's index.lock through a symlinked root"
 # Same pre-commit trick as Test 7: Git holds index.lock (fd closed) while the
-# hook runs reuse via a symlink to the repository. Only the git writer's
-# physical cwd identifies it, so a logical-path comparison would miss it.
+# hook runs reuse via a symlink to the repository.
 lease_line host-x sweep-a > "$TMP/leases.ndjson"
 ./.loom/scripts/worktree.sh 405 >/dev/null 2>&1
 wt=.loom/worktrees/issue-405
@@ -317,12 +317,74 @@ for mode in ordinary sparse full; do
         grep -qx sibling "$sibling_admin/$lock" && grep -qx target "$target_admin/$lock" || intact=false
     done
     if [[ "$rc" == 1 && "$intact" == true ]] \
-        && jq -e '.success == false and .error == "WORKTREE_LOCK_UNRECOVERED"' "$TMP/out11" >/dev/null \
+        && jq -e '.success == false and .error == "WORKTREE_LOCK_HELD"' "$TMP/out11" >/dev/null \
         && grep -Fq "$target_admin" "$TMP/err11"; then
         pass "$mode reuse identified the locked target and preserved both sets of locks"
     else
         fail "$mode reuse mishandled locks in same-basename worktrees (rc=$rc): $(cat "$TMP/out11" "$TMP/err11")"
     fi
+done
+
+echo "Test 12: a commit taking index.lock after inspection keeps its index"
+./.loom/scripts/worktree.sh 407 >/dev/null 2>&1
+export LATE_WORKTREE="$PWD/.loom/worktrees/issue-407"
+admin="$(git -C "$LATE_WORKTREE" rev-parse --absolute-git-dir)"
+echo initial > "$LATE_WORKTREE/late.txt"
+git -C "$LATE_WORKTREE" add late.txt
+git -C "$LATE_WORKTREE" commit -qm initial
+
+# Interleave a commit at the first native cleanup or lock release after
+# inspection. Run that exact native call in pre-commit while Git owns
+# index.lock. On refusal this is just Loom releasing its own worktree lock.
+mkdir "$TMP/late-hooks"
+cat > "$TMP/late-lease" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+case "$1 ${2:-}" in
+    'worktree-cleanup 407'|'worktree-lock release')
+        if [[ ! -e "$TMP/late-call" ]]; then
+            printf '%s\0' "$@" > "$TMP/late-call"
+            # In the replacement case the previous holder releases its lock
+            # just before the new commit takes the same name.
+            if [[ "$LATE_LOCK" == index.lock ]]; then rm -- "$LATE_ADMIN/$LATE_LOCK"; fi
+            git -C "$LATE_WORKTREE" -c core.hooksPath="$TMP/late-hooks" commit -qam "$LATE_MODE" >"$TMP/late-log" 2>&1
+            touch "$TMP/commit-succeeded"
+            exit 0
+        fi
+        ;;
+esac
+exec "$TMP/owner-lease" "$@"
+EOF
+cat > "$TMP/late-hooks/pre-commit" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ -f "$LATE_ADMIN/index.lock" ]]
+while read -r var; do unset "$var"; done < <(git rev-parse --local-env-vars)
+cd "$TEST_REPO"
+xargs -0 "$LOOM_DAEMON_BIN" < "$TMP/late-call"
+EOF
+chmod +x "$TMP/late-lease" "$TMP/late-hooks/pre-commit"
+for mode in ordinary sparse full; do
+    case "$mode" in sparse) margs=(--sparse docs) ;; full) margs=(--full) ;; *) margs=() ;; esac
+    # Exercise a different lock appearing, and the inspected name changing hands.
+    observed=gitdir.lock
+    [[ "$mode" != full ]] || observed=index.lock
+    touch "$admin/$observed"
+    echo "$mode" > "$LATE_WORKTREE/late.txt"
+    rm -f "$TMP/late-call" "$TMP/commit-succeeded" "$TMP/late-log"
+    rc=0
+    LOOM_DAEMON_SELF_BIN="$TMP/late-lease" LATE_ADMIN="$admin" LATE_LOCK="$observed" LATE_MODE="$mode" \
+        ./.loom/scripts/worktree.sh --json 407 --require-ownership ${margs[@]+"${margs[@]}"} \
+        >"$TMP/out12" 2>"$TMP/err12" || rc=$?
+    if [[ "$rc" == 1 && -f "$TMP/commit-succeeded" ]] \
+        && jq -e '.success == false and .error == "WORKTREE_LOCK_HELD"' "$TMP/out12" >/dev/null \
+        && [[ "$(git -C "$LATE_WORKTREE" show HEAD:late.txt)" == "$mode" ]] \
+        && git -C "$LATE_WORKTREE" diff --cached --quiet HEAD --; then
+        pass "$mode reuse preserved the later commit and its index"
+    else
+        fail "$mode reuse or concurrent commit failed (rc=$rc): $(cat "$TMP/out12" "$TMP/err12" "$TMP/late-log")"
+    fi
+    rm -f -- "$admin/$observed"
 done
 
 echo ""

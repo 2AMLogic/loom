@@ -1637,7 +1637,7 @@ WORKTREE_PATH="$WORKTREE_ROOT_DIR/issue-$ISSUE_NUMBER"
 
 # A live checkout's index.lock can belong to an in-progress git commit.
 # Strict reuse must leave it to its owner, including on a co-occupancy or
-# readiness refusal. Still recover stale locks and unregistered partial adds.
+# readiness refusal. Strict creation can still recover an interrupted add.
 if ! _wt_builder_strict || {
     [[ ! -e "$WORKTREE_PATH/.loom-managed" && ! -e "$WORKTREE_PATH/.loom-unclaimed" ]] &&
         ! git rev-parse --resolve-git-dir "$WORKTREE_PATH/.git" >/dev/null 2>&1
@@ -1885,8 +1885,7 @@ _wt_reuse_ownership() {
     _wt_lease_claim_owned || _own_rc=$?
     [[ "$_own_rc" -eq 0 ]] || _wt_ownership_refusal "$_own_rc"
     _WT_REUSE_LEASED=true
-    # Ownership is now positive, so an abandoned lock is the owner's to recover.
-    _wt_reuse_recover_locks
+    _wt_reuse_check_locks
 }
 
 # Print a strict-reuse refusal (human text, or the --json document) and exit 1.
@@ -1917,64 +1916,22 @@ _wt_reuse_registration_check() {
         "The directory was left in place. Confirm it is abandoned, then recover per .loom/docs/troubleshooting.md, section \"Builder worktree ownership is not ready\" (#14438)."
 }
 
-# True (0) when a process may still be writing in the checkout: it holds one of
-# the lock files open, or is a git process whose cwd is inside the worktree.
-# Unknown counts as live: with no /proc to read, no lock is ever taken from a
-# possible writer.
-_wt_lock_has_live_writer() {
-    local _admin="$1" _lock _p _t _c _wt_phys
-    [[ -d /proc/self/fd ]] || return 0
-    # /proc links resolve physically; compare against physical paths so a
-    # symlinked repo or worktree root cannot hide a live writer. Unresolvable
-    # counts as live.
-    _admin="$(cd "$_admin" 2>/dev/null && pwd -P)" || return 0
-    _wt_phys="$(cd "$WORKTREE_PATH" 2>/dev/null && pwd -P)" || return 0
-    for _p in /proc/[0-9]*; do
-        [[ -d "$_p" ]] || continue
-        for _t in "$_p"/fd/*; do
-            [[ -L "$_t" ]] || continue
-            _c="$(readlink "$_t" 2>/dev/null || true)"
-            for _lock in index.lock HEAD.lock gitdir.lock; do
-                [[ "$_c" != "$_admin/$_lock" ]] || return 0
-            done
-        done
-        [[ "$(cat "$_p/comm" 2>/dev/null || true)" == git* ]] || continue
-        _c="$(readlink "$_p/cwd" 2>/dev/null || true)"
-        case "$_c" in "$_wt_phys"|"$_wt_phys"/*) return 0 ;; esac
-    done
-    return 1
-}
-
-# After ownership is confirmed: recover an abandoned index/HEAD/gitdir lock so
-# the checkout handed over is usable (`git add` works), keep a live writer's
-# lock, and refuse -- actionably -- when the lock cannot safely be cleared.
-_wt_reuse_recover_locks() {
-    local _admin _common _lock _present=false
-    _admin="$(git -C "$WORKTREE_PATH" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
-    for _lock in index.lock HEAD.lock gitdir.lock; do
-        [[ ! -e "$_admin/$_lock" ]] || _present=true
-    done
-    [[ "$_present" == "true" ]] || return 0
-    # worktree-cleanup takes a numeric issue and addresses its unsuffixed
-    # admin directory. Git adds a suffix when another checkout has the same
-    # basename, and the daemon drops leading zeros from the issue number.
-    # Delegate only when both names identify the same directory.
-    if [[ "$ISSUE_NUMBER" == 0?* ]] || ! _common="$(git rev-parse --git-common-dir)" ||
-        [[ ! "$_admin" -ef "$_common/worktrees/issue-$ISSUE_NUMBER" ]]; then
+# A Builder lease does not exclude Git writers. Even a lock that looks
+# abandoned can change hands between inspection and unlink. On strict reuse
+# leave Git's locks in place; crash cleanup is for an interrupted add.
+_wt_reuse_check_locks() {
+    local _admin _lock
+    if ! _admin="$(git -C "$WORKTREE_PATH" rev-parse --absolute-git-dir 2>/dev/null)" || [[ ! -x "$_admin" ]]; then
         _wt_reuse_refusal WORKTREE_LOCK_UNRECOVERED \
-            "Builder reuse refused: issue-number cleanup cannot safely target the locks in $_admin." \
-            "Check for active Git commands in $WORKTREE_PATH before clearing any abandoned lock in $_admin, then retry."
+            "Builder reuse refused: cannot inspect Git locks for $WORKTREE_PATH." \
+            "Check that Git can access the worktree's administrative directory, then retry."
     fi
-    if _wt_lock_has_live_writer "$_admin"; then
-        _wt_reuse_refusal WORKTREE_LOCK_HELD \
-            "Builder reuse refused: a git lock in $_admin may belong to a live writer (or liveness could not be checked); it was left in place." \
-            "Let the running git command finish and retry. If none is running, remove the lock yourself: rm -f '$_admin'/{index,HEAD,gitdir}.lock"
-    fi
-    cleanup_partial_worktree_state "$ISSUE_NUMBER" || true
-    for _lock in index.lock HEAD.lock gitdir.lock; do
-        [[ ! -e "$_admin/$_lock" ]] || _wt_reuse_refusal WORKTREE_LOCK_UNRECOVERED \
-            "Builder reuse refused: abandoned lock $_admin/$_lock could not be cleared (worktree-cleanup unavailable or failed)." \
-            "Remove it by hand once no git process runs in $WORKTREE_PATH: rm -f '$_admin/$_lock'"
+    for _lock in "$_admin/index.lock" "$_admin/HEAD.lock" "$_admin/gitdir.lock"; do
+        if [[ -e "$_lock" || -L "$_lock" ]]; then
+            _wt_reuse_refusal WORKTREE_LOCK_HELD \
+                "Builder reuse refused: found Git lock $_lock." \
+                "Let the running Git operation finish and retry. If the lock persists, stop Git writers for this checkout and clear the abandoned lock before retrying."
+        fi
     done
 }
 
