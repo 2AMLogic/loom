@@ -57,6 +57,7 @@ pub use config_get::{dispatch as config_get_dispatch, ConfigArgs};
 pub use telemetry::telemetry_hold_transitions::build_query as hold_transitions_query;
 mod daemon_start;
 mod daemon_update;
+mod dco_gate;
 pub(crate) mod dep_classify;
 pub(crate) mod dep_recheck;
 pub mod dispatch;
