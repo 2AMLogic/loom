@@ -20,9 +20,23 @@
 //!   self-release path skips it: the hold's own marker ([`HOLD_MARKER`]) is
 //!   what [`super::standing_hold`] reads, and [`super::HoldKind::Ratification`]
 //!   outranks the other holds there.
-//! - It is released by a **person's comment** ([`release_due`]), never by the
+//! - It is released by a **person's comment** ([`release_due`]) or by the
+//!   **two reviewer keys** approving the current head (#16711), never by the
 //!   label's absence (the critical-file hold's #9016 rule is deliberately NOT
 //!   reused): a hand-removed `loom:blocked` is re-asserted by the next tick.
+//!
+//! # Ratified by the keys (#16711)
+//!
+//! Operator ruling 2026-12-03 (#16708): the EE and market keys are enough to
+//! ratify by merge, without operator sign-off; the operator keeps a 24-hour
+//! **post-merge veto** (`defaults/docs/ratification-lane.md`). When both
+//! trusted keys approve the PR's current head
+//! ([`crate::role_runner::ratification_gate::evaluate_gate`]), [`decide`]
+//! answers [`Action::Keys`]: the tick records [`RELEASED_MARKER`] with a
+//! [`KEYS_LINE`] at this head — the same released state every reader already
+//! honours — and continues to the other criteria. A separate standing hold
+//! (merge-risk, critical-file, a permission increase) is not waived. A push
+//! re-arms, since the keys name the old head.
 //!
 //! The marker strings are a wire format: they live in comments on open PRs.
 
@@ -37,6 +51,11 @@ pub const HOLD_MARKER: &str = "<!-- champion:ratification-hold -->";
 pub const CLEARED_MARKER: &str = "<!-- champion:ratification-hold-cleared -->";
 /// A trusted person released the hold (`clear the hold — …`).
 pub const RELEASED_MARKER: &str = "<!-- champion:ratification-release-respected -->";
+/// The second line of a [`RELEASED_MARKER`] notice the keys released
+/// (#16711), followed by ` head=<sha> -->`. The notice still opens with
+/// [`RELEASED_MARKER`], so every reader of the released state is unchanged;
+/// this line tells the keys' release from a person's when auditing a veto.
+pub const KEYS_LINE: &str = "<!-- champion:ratification-keys-pass";
 /// The park record `reason` of the hold.
 pub const HOLD_REASON: &str = "champion ratification hold";
 
@@ -449,6 +468,9 @@ pub enum Action {
     Stands,
     /// A person released it: post [`RELEASED_MARKER`], remove `loom:blocked`.
     Release,
+    /// Both trusted keys approve this head (#16711): post [`RELEASED_MARKER`]
+    /// with [`KEYS_LINE`], remove `loom:blocked` unless another hold stands.
+    Keys,
     /// The head no longer declares it: post [`CLEARED_MARKER`], remove the label.
     Clear,
 }
@@ -461,6 +483,7 @@ impl Action {
             Action::Hold => "hold",
             Action::Stands => "stands",
             Action::Release => "release",
+            Action::Keys => "keys",
             Action::Clear => "clear",
         }
     }
@@ -481,11 +504,17 @@ impl Action {
 /// newest `champion:hold-state` record at the old head and the release was
 /// refused forever.
 ///
+/// `keys_pass` is whether both trusted keys approve **this** head (#16711).
+/// When they do, a held or never-held PR answers [`Action::Keys`] instead of
+/// `Hold`/`Stands`: no operator sign-off, no pre-merge delay. A person's
+/// pending release still answers `Release` (their act is recorded as theirs).
+/// Keys that do not pass at this head change nothing.
+///
 /// A [`Verdict::Unreadable`] cannot reach `decide` from the CLI: the verb
 /// fails closed on it first (#13932). If one arrives anyway, it falls through
-/// to `Hold`/`Stands` — fail closed, never a silent pass.
+/// to `Hold`/`Stands` — fail closed, never a silent pass, whatever the keys.
 #[must_use]
-pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str) -> Action {
+pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str, keys_pass: bool) -> Action {
     let ep = episode(comments);
     if let Episode::Released { head: Some(h) } = &ep {
         if h == head {
@@ -496,6 +525,7 @@ pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str) -> Action {
         (Verdict::Clear, Episode::None) => Action::None,
         (Verdict::Clear, _) => Action::Clear,
         (_, Episode::Held { .. }) if release_due(comments) => Action::Release,
+        (Verdict::Hold(_), _) if keys_pass => Action::Keys,
         // A repeat tick is quiet only at the head the standing notice records.
         (_, Episode::Held { head: Some(h) }) if h == head => Action::Stands,
         // A moved head (or a legacy notice with none): re-arm with a fresh

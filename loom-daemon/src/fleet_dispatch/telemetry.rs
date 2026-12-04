@@ -43,7 +43,7 @@ use crate::telemetry::trace::{SpanName, SpanRecord, SpanStatus, TraceAttributes,
 /// Span attribute keys the call span carries beyond the lifecycle allowlist.
 /// Listed in [`crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS`] and the
 /// gateway collector's `keep_keys`.
-pub const KEYS: [&str; 19] = [
+pub const KEYS: [&str; 20] = [
     "loom.fleet_dispatch.side",
     "loom.fleet_dispatch.host",
     "loom.fleet_dispatch.endpoint",
@@ -63,6 +63,7 @@ pub const KEYS: [&str; 19] = [
     "loom.fleet_dispatch.holder_assignment_id",
     "loom.fleet_dispatch.merge_slot_holder",
     "loom.fleet_dispatch.hold_ms",
+    "loom.fleet_dispatch.hold_kind",
 ];
 
 /// `loom.fleet_dispatch.endpoint` of the span the captain emits when an
@@ -97,6 +98,9 @@ pub struct HoldFacts {
     pub set_by_outcome: String,
     /// The assignment whose release set the hold.
     pub set_by_assignment_id: String,
+    /// The step kind the hold stored inputs for (#16722); `None` for a
+    /// time-only hold.
+    pub kind: Option<String>,
 }
 
 /// One call, as the span reports it.
@@ -198,6 +202,9 @@ pub fn span(call: &Call, started_at: DateTime<Utc>, seq: u64) -> SpanRecord {
             "loom.fleet_dispatch.hold_set_by_assignment_id".into(),
             hold.set_by_assignment_id.clone(),
         );
+        if let Some(kind) = &hold.kind {
+            a.insert("loom.fleet_dispatch.hold_kind".into(), kind.clone());
+        }
     }
     if let Some(ms) = call.hold_ms {
         a.insert("loom.fleet_dispatch.hold_ms".into(), ms.to_string());
@@ -247,6 +254,15 @@ impl Counters {
         *self
             .refusals
             .entry(("claim", super::server::NO_PROGRESS_REASON.to_string()))
+            .or_default() += 1;
+    }
+
+    /// Count a claim refused because its inputs are unchanged since the last
+    /// no-progress run (#16722), under its own reason.
+    pub fn claim_unchanged(&mut self) {
+        *self
+            .refusals
+            .entry(("claim", super::server::UNCHANGED_REASON.to_string()))
             .or_default() += 1;
     }
 
@@ -443,6 +459,7 @@ mod tests {
             rung: 2,
             set_by_outcome: "noop".into(),
             set_by_assignment_id: "a-9".into(),
+            kind: Some("champion_hold_reevaluate".into()),
         });
         let at: DateTime<Utc> = "2026-10-17T12:00:00Z".parse().unwrap();
         let s = span(&call, at, 1);
@@ -453,6 +470,10 @@ mod tests {
         assert_eq!(attr("loom.fleet_dispatch.hold_rung").as_deref(), Some("2"));
         assert_eq!(attr("loom.fleet_dispatch.hold_set_by_outcome").as_deref(), Some("noop"));
         assert_eq!(attr("loom.fleet_dispatch.hold_set_by_assignment_id").as_deref(), Some("a-9"));
+        assert_eq!(
+            attr("loom.fleet_dispatch.hold_kind").as_deref(),
+            Some("champion_hold_reevaluate")
+        );
         assert_eq!(attr("loom.fleet_dispatch.held_by"), None, "a hold names no host");
         assert_eq!(attr("loom.fleet_dispatch.holder_assignment_id"), None);
         assert!(s.validate().is_ok());

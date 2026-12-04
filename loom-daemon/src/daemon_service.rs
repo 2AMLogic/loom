@@ -217,6 +217,11 @@ pub(crate) async fn run_daemon() -> Result<()> {
     // Setup logging to ~/.loom/daemon.log
     setup_logging()?;
 
+    // #16591: record `/proc/self/smaps_rollup` alongside fresh in-process
+    // jemalloc counters at startup so every daemon lifetime has an early
+    // baseline in `daemon.log`.
+    loom_daemon::allocator::log_snapshot("startup");
+
     // Check tmux
     check_tmux_installed()?;
 
@@ -282,15 +287,14 @@ pub(crate) async fn run_daemon() -> Result<()> {
 
     // Start the background maintenance threads the activity module owns:
     // (1) transcript token ingestion (Issue #8059; on by default since #8477
-    // — see that module's doc for why). This is the only writer
-    // `resource_usage` has on a dispatch-driven host — the IPC
-    // `GetTerminalOutput` path a `claude -p` sweep never traverses is the
-    // other one; (2) since #8758, the scheduled raw-transcript archive pass
-    // (opt-in via `autonomous.transcriptArchive`). For both, `sweep_workspace`
-    // is read only to resolve the `autonomous.*` config block — the passes
-    // themselves are workspace-independent, reading every project's
-    // transcripts under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Handles
-    // dropped, threads run on.
+    // — see that module's doc for why). On a daemon host this is the only
+    // writer `resource_usage` has: the terminal-output scraper that was the
+    // other one was retired in #15568. (2) Since #8758, the scheduled
+    // raw-transcript archive pass (opt-in via `autonomous.transcriptArchive`).
+    // For both, `sweep_workspace` is read only to resolve the `autonomous.*`
+    // config block — the passes themselves are workspace-independent, reading
+    // every project's transcripts under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`.
+    // Handles dropped, threads run on.
     let (_ingest_handle, _transcript_archive_handle) =
         activity::start_maintenance_threads(&db_path, &sweep_workspace);
 
@@ -627,9 +631,9 @@ pub(crate) async fn run_daemon() -> Result<()> {
     //
     // Best-effort and never fatal — see `startup_adoption`'s module docs.
     {
-        let roots = loom_daemon::workspace_registry::WorkspaceRegistry::load_default()
-            .unwrap_or_default()
-            .effective_roots(&sweep_workspace);
+        let roots = loom_daemon::workspace_registry::WorkspaceRegistry::load_effective_roots(
+            &sweep_workspace,
+        );
         let _ = loom_daemon::startup_adoption::seed_capacity_from_journal(&workspace_pool, &roots);
     }
 
@@ -1494,6 +1498,13 @@ pub(crate) async fn run_daemon() -> Result<()> {
     });
 
     log::info!("Loom daemon starting...");
+    // #16591: periodic `allocator:` line pairing `/proc/self` RSS/anonymous
+    // memory with refreshed jemalloc `stats.*` byte counters (`0` disables).
+    loom_daemon::allocator::spawn_monitor(loom_daemon::allocator::monitor_interval(
+        std::env::var(loom_daemon::allocator::MONITOR_INTERVAL_ENV)
+            .ok()
+            .as_deref(),
+    ));
     server.run().await?;
 
     Ok(())

@@ -93,7 +93,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::bad_marks::{self, BadMark};
-use super::classify::{classify, mark_scope_class, provider_lines, Classification};
+use super::classify::{mark_scope_class, provider_lines, rate_limit_is_terminal, Classification};
 use super::reset;
 
 /// Prefix of the line `worker_spawn::run` writes before handing off to a
@@ -103,6 +103,8 @@ pub const LAUNCH_RECORD_PREFIX: &str = "# LOOM_LAUNCH ";
 /// The parts of a `# LOOM_LAUNCH` record this module acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRecord {
+    /// Harness named by the selected launch record.
+    pub runtime: Option<String>,
     /// `credentialSource`: `pool`, `env`, `gateway` (#9473) or `none`.
     pub credential_source: String,
     /// `credentialProvider` — the **pool namespace** (`zai`), not the
@@ -131,6 +133,13 @@ pub struct LaunchFeedback {
     /// The model class the mark was scoped to, or `None` for account-wide.
     pub model_class: Option<String>,
     pub classification: Classification,
+    /// Whether the OpenCode launch **ended on** a rate limit it never recovered from
+    /// (#16599): [`super::classify::rate_limit_is_terminal`] over the ordered
+    /// lines after the selected record. `false` whenever `classification` is not
+    /// [`Classification::RateLimited`], and always on the in-run watcher's
+    /// feedback (`apply_mark`), which is handed filtered text and reads no
+    /// ordering.
+    pub terminal_rate_limit: bool,
     /// The mark recorded. `None` when the classification must not bad-mark
     /// (a credential failure) — the feedback is still returned so the caller
     /// can log it.
@@ -220,6 +229,7 @@ fn credential_fields(body: &str) -> Option<LaunchRecord> {
             .map(str::to_string)
     };
     Some(LaunchRecord {
+        runtime: string("runtime"),
         credential_source: string("credentialSource").unwrap_or_default(),
         provider: string("credentialProvider"),
         account: string("credentialAccount"),
@@ -241,14 +251,17 @@ pub fn classify_launch_log(
     exit_code: Option<i32>,
 ) -> Option<(LaunchRecord, Classification)> {
     classify_launch_with_evidence(contents, anchor, exit_code)
-        .map(|(record, classification, _)| (record, classification))
+        .map(|(record, classification, ..)| (record, classification))
 }
 
-fn classify_launch_with_evidence(
-    contents: &str,
+/// The launch's classification with the two texts behind it: its provider
+/// lines ([`provider_lines`], the reset-horizon evidence) and its raw output
+/// in order, which [`classify::rate_limit_is_terminal`] reads.
+fn classify_launch_with_evidence<'a>(
+    contents: &'a str,
     anchor: &str,
     exit_code: Option<i32>,
-) -> Option<(LaunchRecord, Classification, String)> {
+) -> Option<(LaunchRecord, Classification, String, &'a str)> {
     // Guard 3: a completed run is not evidence about an allowance.
     if exit_code == Some(0) {
         return None;
@@ -262,8 +275,9 @@ fn classify_launch_with_evidence(
     }
     // Guard 5: classification, reset and scope all use this launch's provider lines.
     let provider_text = provider_lines(output);
-    let classification = classify(&provider_text, exit_code.unwrap_or(1))?;
-    Some((record, classification, provider_text))
+    let classification =
+        super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1))?;
+    Some((record, classification, provider_text, output))
 }
 
 /// The hook: classify `contents` and, when it names a pool account that ran
@@ -301,10 +315,23 @@ pub fn ingest_launch_log_since(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    let (record, classification, provider_text) =
+    let (record, classification, provider_text, output) =
         classify_launch_with_evidence(contents, anchor, exit_code)?;
     let evidence_at = evidence_at.unwrap_or_else(bad_marks::epoch_now);
-    apply_mark_at(workspace, record, classification, &provider_text, "the launch log", evidence_at)
+    // Only OpenCode's stream has the event shapes the ordered scan understands.
+    let terminal_rate_limit = classification == Classification::RateLimited
+        && record.runtime.as_deref() == Some("opencode")
+        && rate_limit_is_terminal(output);
+    let mut feedback = apply_mark_at(
+        workspace,
+        record,
+        classification,
+        &provider_text,
+        "the launch log",
+        evidence_at,
+    )?;
+    feedback.terminal_rate_limit = terminal_rate_limit;
+    Some(feedback)
 }
 
 /// Record the bad mark `classification` implies for a pool-selected
@@ -370,6 +397,7 @@ pub fn apply_mark_at(
             account,
             model_class,
             classification,
+            terminal_rate_limit: false,
             mark: None,
         });
     }
@@ -388,6 +416,7 @@ pub fn apply_mark_at(
                 account,
                 model_class,
                 classification,
+                terminal_rate_limit: false,
                 mark: None,
             });
         }
@@ -412,6 +441,7 @@ pub fn apply_mark_at(
             account,
             model_class,
             classification,
+            terminal_rate_limit: false,
             mark: None,
         });
     }
@@ -468,6 +498,7 @@ pub fn apply_mark_at(
         account,
         model_class,
         classification,
+        terminal_rate_limit: false,
         mark,
         detail,
     })

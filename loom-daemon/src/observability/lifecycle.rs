@@ -1158,6 +1158,15 @@ pub fn execution_adopted(root: &Path, execution: &str) {
 }
 
 pub fn child_exited(root: &Path, execution: &str, result: &str) {
+    child_exited_with_log(root, execution, result, None);
+}
+
+pub(crate) fn child_exited_with_log(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    log: Option<&Path>,
+) {
     super::agent_relay::end_execution(execution);
     let store = TraceStore::new(root);
     if let Ok(saved) = TraceStore::load(&store.path(root, execution)) {
@@ -1165,11 +1174,19 @@ pub fn child_exited(root: &Path, execution: &str, result: &str) {
             &Journal::for_context(&store.path(root, execution)),
             &saved.context,
             result,
+            log,
+            false,
         );
     }
 }
 
-fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
+fn finish_owned_runtime(
+    journal: &Journal,
+    root: &TraceContext,
+    result: &str,
+    log: Option<&Path>,
+    opencode_only: bool,
+) {
     let Ok(active) = journal.active() else {
         return;
     };
@@ -1186,25 +1203,48 @@ fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
         if span.record.name == SpanName::RuntimeRun
             && owner.is_some_and(|pid| pid > 0 && pid == span.owner_pid)
         {
+            let opencode = span
+                .record
+                .attributes
+                .get("loom.runtime")
+                .is_some_and(|r| r == "opencode");
+            if opencode_only && !opencode {
+                continue;
+            }
             let status = if result == "success" {
                 SpanStatus::Ok
             } else {
                 SpanStatus::Error
             };
+            let exited_at = Utc::now();
             let mut finish = attributes(&[
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
+            if opencode && status == SpanStatus::Error {
+                let class = match result {
+                    "timeout" => "timeout-ceiling",
+                    "signal" => "killed-by-signal",
+                    _ => log
+                        .and_then(|path| opencode::terminal_class(&span.record.context, path))
+                        .unwrap_or(UNCLASSIFIED),
+                };
+                finish.insert(FAILURE_CLASS.into(), class.into());
+            }
             finish.extend(host.clone());
-            let _ = journal.finish(&span, Utc::now(), status, finish);
+            let _ = journal.finish(&span, exited_at, status, finish);
         }
     }
 }
 
 pub fn role_child_exited(result: &str) {
+    role_child_exited_with_log(result, None);
+}
+
+pub(crate) fn role_child_exited_with_log(result: &str, log: Option<&Path>) {
     ROLE_CONTEXT.with(|slot| {
         if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
-            finish_owned_runtime(&span.journal, span.context(), result);
+            finish_owned_runtime(&span.journal, span.context(), result, log, result == "timeout");
         }
     });
 }
@@ -1560,6 +1600,7 @@ pub fn role_invocation_classified(
 
 pub mod git_facts;
 pub mod judge_tick;
+pub(crate) mod opencode;
 pub mod role_draw;
 mod role_failure;
 pub mod role_runtime;

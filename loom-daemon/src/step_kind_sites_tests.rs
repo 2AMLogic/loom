@@ -28,7 +28,7 @@ fn rust_sources_under(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// A test-only source file: `*_tests.rs`, `tests.rs`, anything under a
 /// `tests/` directory, or the registry's `test_support.rs`. Not any path that
-/// merely contains "test" (`test_parser.rs` is production code).
+/// merely contains "test".
 fn is_test_file(rel: &str) -> bool {
     let rel = rel.replace('\\', "/");
     rel.ends_with("_tests.rs")

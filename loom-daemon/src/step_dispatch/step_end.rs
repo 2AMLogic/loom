@@ -123,11 +123,11 @@ fn seat_dirty_line(text: &str) -> Option<outcome_ledger::StepOutcome> {
 }
 
 /// The run the ledger records for `step`, given its post-state read. A step
-/// whose provider feedback said its api-key seat was exhausted
-/// (`step.provider_exhausted`, #13966) records a refusal
-/// ([`outcome_ledger::PROVIDER_EXHAUSTED`]) whatever the forge post-state:
-/// the launch died on an empty seat, so the pair arms no cooldown and the
-/// run is not counted for the repeat cap.
+/// whose provider feedback said its api-key seat refused the launch
+/// (`step.provider_refusal`, #13966, #16599) records that refusal
+/// ([`outcome_ledger::PROVIDER_EXHAUSTED`] / [`outcome_ledger::RATE_LIMITED`])
+/// whatever the forge post-state: the launch died on the provider, so the
+/// pair arms no cooldown and the run is not counted for the repeat cap.
 ///
 /// No cancel carve-out is needed here, unlike the two `step_failure`s: the
 /// flag is set only by the exit-time provider feedback, which the cancel
@@ -139,13 +139,28 @@ pub fn run_of(
     line: Option<&outcome_ledger::StepOutcome>,
     post: Option<PostState>,
 ) -> StepRun {
-    let outcome = if step.provider_exhausted {
+    let outcome = if let Some(refusal) = step.provider_refusal {
         outcome_ledger::StepOutcome::new(
             outcome_ledger::OutcomeClass::Refused,
-            outcome_ledger::PROVIDER_EXHAUSTED,
+            refusal.ledger_reason(),
         )
     } else {
         let outcome = outcome_ledger::classify(line, post);
+        // #16599: `rate_limited` is daemon-synthesized from exit-time provider
+        // evidence (`step.provider_refusal`), never an outcome-line token. A
+        // session that merely *reports* it (a forge rate limit, say) must not
+        // earn the uncharged exemption, so the reported refusal keeps the
+        // ordinary state-refusal handling under a reason of its own.
+        let outcome = if outcome.class == outcome_ledger::OutcomeClass::Refused
+            && outcome.reason == outcome_ledger::RATE_LIMITED
+        {
+            outcome_ledger::StepOutcome::new(
+                outcome_ledger::OutcomeClass::Refused,
+                outcome_ledger::REPORTED_RATE_LIMITED,
+            )
+        } else {
+            outcome
+        };
         // #14634: the observed classification gap. A step whose launcher
         // rejected its preflight (exit 78, no outcome line, nothing else
         // moved the item) classifies `failed`/`unclassified` — the receipt
@@ -260,6 +275,12 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         // head is the `ci_pending` no-op's wait, spent before the session:
         // the same refusal cooldown, so the PR is asked once per cooldown.
         crate::sweep_registry::step_spawn::CI_PENDING_REASON => Some("ci_pending"),
+        // #16588: a Champion merge step refused at spawn because no
+        // host-checkout session could take it — the same short cooldown, so
+        // the PR is asked once per cooldown and placed elsewhere.
+        crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON => {
+            Some(outcome_ledger::BROKER_UNAVAILABLE)
+        }
         _ => None,
     }
 }
@@ -501,7 +522,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(21 * 60),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -659,7 +680,7 @@ mod tests {
             log_path: dir.path().join("step.log"),
             ran_for: std::time::Duration::from_secs(60),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -697,7 +718,7 @@ mod tests {
             log_path: dir.path().join("step.log"),
             ran_for: std::time::Duration::from_secs(1),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -732,7 +753,7 @@ mod tests {
             log_path: log.clone(),
             ran_for: std::time::Duration::from_secs(60),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -794,7 +815,7 @@ mod tests {
             log_path: log.clone(),
             ran_for: std::time::Duration::from_secs(60),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -841,7 +862,7 @@ mod tests {
                 log_path: log.clone(),
                 ran_for: std::time::Duration::from_secs(60),
                 timed_out: false,
-                provider_exhausted: false,
+                provider_refusal: None,
                 launch_rejection: None,
                 sandbox_unavailable: false,
                 attempt: ended::AttemptEvidence::default(),
@@ -876,7 +897,7 @@ mod tests {
             // Minutes in: past the fast-fail window an ordinary death needs.
             ran_for: std::time::Duration::from_secs(9 * 60),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence {
@@ -920,7 +941,7 @@ mod tests {
         // An exhaustion the dead session's text resembled does not outrank
         // the kernel's kill: the pair must back off, not retry at once.
         let mut exhausted = step.clone();
-        exhausted.provider_exhausted = true;
+        exhausted.provider_refusal = Some(ended::ProviderRefusal::Exhausted);
         assert_eq!(
             run_of(&exhausted, None, Some(post)).outcome.reason,
             outcome_ledger::MEMORY_CEILING
@@ -944,35 +965,30 @@ mod tests {
         outcome_ledger::classify(line, Some(post))
     }
 
-    /// #13966: a step whose provider feedback said its api-key seat was
-    /// exhausted records a refusal, not a run — the fast-fail ladder and the
-    /// repeat cap never see it, and no item cooldown is armed.
+    /// #16599: a session's own reported `refused` / `rate_limited` is not
+    /// exit-time provider evidence: it keeps the ordinary state-refusal
+    /// handling, never the uncharged exemption.
     #[test]
-    fn a_provider_exhausted_step_records_a_refusal_that_charges_nothing() {
+    fn a_reported_rate_limited_refusal_is_not_exempt() {
         let step = EndedStep {
-            sweep_id: "step-builder-13966-1".into(),
-            item: 13966,
+            sweep_id: "step-builder-16599-1".into(),
+            item: 16599,
             role: StepRole::Builder,
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(80),
             timed_out: false,
-            provider_exhausted: true,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
         };
-        // The post-state of a crashed step (claim restored, item unchanged)
-        // would classify `failed`; the exhaustion override wins.
+        let line = outcome_ledger::StepOutcome::new(
+            outcome_ledger::OutcomeClass::Refused,
+            outcome_ledger::RATE_LIMITED,
+        );
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);
-        assert!(post.claim_held, "fixture: a crashed step's shape");
-        let run = run_of(&step, None, Some(post));
-        assert_eq!(run.outcome.class, OutcomeClass::Refused);
-        assert_eq!(run.outcome.reason, outcome_ledger::PROVIDER_EXHAUSTED);
-        // And the refusal charges nothing: not a repeat-cap run, and not the
-        // state-refusal effect either, whose second identical refusal in a
-        // row arms a doubling window.
-        assert!(!outcome_ledger::counts_as_run(&run.outcome));
-        assert_eq!(
+        let run = run_of(&step, Some(&line), Some(post));
+        assert_ne!(
             outcome_ledger::effect_of(
                 StepRole::Builder,
                 &run.outcome,
@@ -981,19 +997,81 @@ mod tests {
             ),
             outcome_ledger::Effect::Uncharged
         );
-        // Measured on the ledger itself, across consecutive exhaustions (the
-        // shape of a multi-seat outage, each launch discovering the next
-        // seat): the pair is never cooling, whatever the count.
-        let mut ledger = outcome_ledger::OutcomeLedger::default();
-        let t0 = chrono::Utc::now();
-        for k in 0..6 {
-            let at = t0 + chrono::Duration::minutes(k);
-            let rec = ledger.record(run.item, run.step, &run.outcome, run.ran_for, at);
-            assert_eq!(rec.effect, outcome_ledger::Effect::Uncharged, "exhaustion {k}");
-            assert_eq!(rec.cooling_until, None, "exhaustion {k} armed a window");
-            assert_eq!(ledger.cooling_cause(run.item, run.step, at), None, "exhaustion {k}");
-            assert!(!rec.repeat_capped, "exhaustion {k} counted as a run");
+    }
+
+    /// #13966 / #16599: a step whose provider feedback said its api-key seat
+    /// refused the launch — exhausted, or rate-limited past recovery — records
+    /// that refusal under its own token, not a run: the fast-fail ladder and
+    /// the repeat cap never see it, no item cooldown is armed, and the
+    /// refusal streak does not either. Checked for a fast death and a slow
+    /// one (a rate limit after useful work).
+    #[test]
+    fn a_provider_refused_step_records_a_refusal_that_charges_nothing() {
+        for (refusal, reason) in [
+            (ended::ProviderRefusal::Exhausted, outcome_ledger::PROVIDER_EXHAUSTED),
+            (ended::ProviderRefusal::RateLimited, outcome_ledger::RATE_LIMITED),
+        ] {
+            for ran_for in [
+                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(80),
+            ] {
+                let step = EndedStep {
+                    sweep_id: "step-builder-13966-1".into(),
+                    item: 13966,
+                    role: StepRole::Builder,
+                    log_path: "/nonexistent".into(),
+                    ran_for,
+                    timed_out: false,
+                    provider_refusal: Some(refusal),
+                    launch_rejection: None,
+                    sandbox_unavailable: false,
+                    attempt: ended::AttemptEvidence::default(),
+                };
+                // The post-state of a crashed step (claim restored, item
+                // unchanged) would classify `failed`; the refusal wins.
+                let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);
+                assert!(post.claim_held, "fixture: a crashed step's shape");
+                let run = run_of(&step, None, Some(post));
+                assert_eq!(run.outcome.class, OutcomeClass::Refused, "{refusal:?}");
+                assert_eq!(run.outcome.reason, reason, "{refusal:?}");
+                // And the refusal charges nothing: not a repeat-cap run, and
+                // not the state-refusal effect either, whose second identical
+                // refusal in a row arms a doubling window.
+                assert!(!outcome_ledger::counts_as_run(&run.outcome), "{refusal:?}");
+                assert_eq!(
+                    outcome_ledger::effect_of(
+                        StepRole::Builder,
+                        &run.outcome,
+                        run.ran_for,
+                        &outcome_ledger::LedgerConfig::default(),
+                    ),
+                    outcome_ledger::Effect::Uncharged,
+                    "{refusal:?} after {ran_for:?}"
+                );
+                // Measured on the ledger itself, across consecutive refusals
+                // (the shape of a multi-seat outage, each launch discovering
+                // the next seat): the pair is never cooling, whatever the count.
+                let mut ledger = outcome_ledger::OutcomeLedger::default();
+                let t0 = chrono::Utc::now();
+                for k in 0..6 {
+                    let at = t0 + chrono::Duration::minutes(k);
+                    let rec = ledger.record(run.item, run.step, &run.outcome, run.ran_for, at);
+                    assert_eq!(rec.effect, outcome_ledger::Effect::Uncharged, "{refusal:?} {k}");
+                    assert_eq!(rec.cooling_until, None, "{refusal:?} {k} armed a window");
+                    assert_eq!(
+                        ledger.cooling_cause(run.item, run.step, at),
+                        None,
+                        "{refusal:?} {k}"
+                    );
+                    assert!(!rec.repeat_capped, "{refusal:?} {k} counted as a run");
+                }
+            }
         }
+        // The two tokens are distinct: a rate limit is never recorded as an
+        // exhaustion, or the reverse.
+        assert_ne!(outcome_ledger::RATE_LIMITED, outcome_ledger::PROVIDER_EXHAUSTED);
+        assert_eq!(ended::ProviderRefusal::RateLimited.ledger_reason(), "rate_limited");
+        assert_eq!(ended::ProviderRefusal::Exhausted.ledger_reason(), "provider_exhausted");
     }
 
     /// #14455: a Curator step whose Codex sandbox ran nothing records
@@ -1008,7 +1086,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(20),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: true,
             attempt: ended::AttemptEvidence::default(),
@@ -1051,7 +1129,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(20),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: true,
             attempt: ended::AttemptEvidence::default(),
@@ -1069,7 +1147,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(60),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -1095,7 +1173,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(7),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: rejection,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -1163,7 +1241,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(9),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: rejection,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence {
@@ -1213,7 +1291,7 @@ mod tests {
         let with_line = run_of(&step(None, true, status(78)), Some(&line), Some(post));
         assert_eq!(with_line.outcome.reason, "no_pr");
         let mut exhausted = step(None, true, status(78));
-        exhausted.provider_exhausted = true;
+        exhausted.provider_refusal = Some(ended::ProviderRefusal::Exhausted);
         assert_eq!(
             run_of(&exhausted, None, Some(post)).outcome.reason,
             outcome_ledger::PROVIDER_EXHAUSTED
@@ -1240,7 +1318,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(600),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: Some("preflight_credential"),
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -1264,7 +1342,7 @@ mod tests {
         assert_eq!(verdict.outcome.class, OutcomeClass::Verdict);
         // Provider exhaustion keeps its own refusal.
         let exhausted = EndedStep {
-            provider_exhausted: true,
+            provider_refusal: Some(ended::ProviderRefusal::Exhausted),
             ..base.clone()
         };
         let run = run_of(&exhausted, None, Some(held));
@@ -1326,7 +1404,7 @@ mod tests {
             log_path: "/nonexistent".into(),
             ran_for: std::time::Duration::from_secs(240),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
@@ -1367,7 +1445,7 @@ mod tests {
             log_path: log.clone(),
             ran_for: std::time::Duration::from_secs(60),
             timed_out: false,
-            provider_exhausted: false,
+            provider_refusal: None,
             launch_rejection: None,
             sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),

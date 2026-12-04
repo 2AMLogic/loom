@@ -1945,3 +1945,25 @@ fn is_carriable_gates_name_reason_and_deadline() {
     assert!(!remote_hold("a", "plan_exhausted", now + MAX_EXHAUSTION_RESET_HORIZON_SECS + 1)
         .is_carriable(now));
 }
+
+/// The reasons are named when there are any, and an empty list is spelled out
+/// rather than left as a dangling `: ` (issue #16458).
+#[test]
+fn no_healthy_account_error_names_reasons_only_when_there_are_any() {
+    let mut error = NoHealthyAccountError {
+        provider: AccountProvider::Codex,
+        reasons: vec![
+            "alice=reauth_required".to_string(),
+            "bob=disabled".to_string(),
+        ],
+    };
+    assert_eq!(
+        error.to_string(),
+        "no healthy Codex account is available: alice=reauth_required, bob=disabled"
+    );
+    error.reasons.clear();
+    assert_eq!(
+        error.to_string(),
+        "no healthy Codex account is available (no eligible accounts)"
+    );
+}

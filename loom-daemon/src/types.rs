@@ -1,4 +1,3 @@
-use crate::activity::ActivityEntry;
 use crate::errors::DaemonError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +18,13 @@ pub type SweepId = String;
 #[serde(tag = "type", content = "payload")]
 pub enum Request {
     Ping,
+    /// Read fresh in-process jemalloc counters from the running daemon (#16591).
+    ///
+    /// Answered synchronously from `handle_request` with
+    /// [`Response::AllocatorStats`], carrying the daemon's own PID alongside the
+    /// refreshed `stats.*` values so `allocator-probe` can verify it is pairing
+    /// counters with `/proc` figures from the exact same process.
+    AllocatorStats,
     /// Ask the daemon for the absolute path of its primary workspace root
     /// (#14534): the directory where the credential refresh publishes every
     /// owner's App `GH_CONFIG_DIR`. A CLI process launched outside the unit
@@ -41,20 +47,8 @@ pub enum Request {
         id: TerminalId,
         data: String,
     },
-    GetTerminalOutput {
-        id: TerminalId,
-        start_byte: Option<usize>,
-    },
     CheckSessionHealth {
         id: TerminalId,
-    },
-    GetTerminalActivity {
-        id: TerminalId,
-        limit: usize,
-    },
-    /// Get the current git commit hash for a directory
-    GetCurrentCommit {
-        working_dir: String,
     },
     // ========================================================================
     // Sweep Registry Requests (Issue #3452 — Phase A of #3449)
@@ -535,6 +529,13 @@ pub enum Request {
 #[serde(tag = "type", content = "payload")]
 pub enum Response {
     Pong,
+    /// Result of [`Request::AllocatorStats`] (#16591): the daemon's PID and its
+    /// refreshed in-process jemalloc counters (`None` when the binary was not
+    /// built with jemalloc as its global allocator, e.g. macOS).
+    AllocatorStats {
+        pid: u32,
+        stats: Option<crate::allocator::JemallocStats>,
+    },
     /// Result of [`Request::GetPrimaryWorkspaceRoot`] (#14534): the daemon's
     /// absolute primary workspace root, and nothing else.
     PrimaryWorkspaceRoot {
@@ -546,10 +547,6 @@ pub enum Response {
     TerminalList {
         terminals: Vec<TerminalInfo>,
     },
-    TerminalOutput {
-        output: String,
-        byte_count: usize,
-    },
     /// Response from `SendInput` with tracking info for git changes
     InputSent {
         input_id: i64,
@@ -557,13 +554,6 @@ pub enum Response {
     },
     SessionHealth {
         has_session: bool,
-    },
-    TerminalActivity {
-        entries: Vec<ActivityEntry>,
-    },
-    /// Response with current git commit hash
-    CurrentCommit {
-        commit: Option<String>,
     },
     Success,
     // ========================================================================

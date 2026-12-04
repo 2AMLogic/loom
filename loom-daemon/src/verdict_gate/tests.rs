@@ -38,6 +38,7 @@ fn input<'a>(
         issues: Some(&[]),
         own_sweep: None,
         acknowledged: &[],
+        own_runtime: None,
     }
 }
 
@@ -1252,5 +1253,112 @@ fn a_foreign_issue_is_refused_by_repository_and_number() {
             && m.contains("api repos/OWNER/REPO/issues/16495 --jq .body")
             && !m.contains("loom#")),
         "{d:?}"
+    );
+}
+
+// --- #16709: a same-head approval from another known runtime ---------------
+
+fn attributed(c: Value, runtime: &str, session: &str) -> Value {
+    let mut c = c;
+    let body = format!(
+        "{}\n<!-- loom:verdict-runtime runtime={runtime} session={session} -->",
+        c["body"].as_str().unwrap()
+    );
+    c["body"] = json!(body);
+    c
+}
+
+#[test]
+fn an_approval_from_another_runtime_is_not_deduped() {
+    let l = labels(&["loom:review-requested"]);
+    let fresh = [attributed(
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        "claude",
+        "step-judge-7-1",
+    )];
+    let mut i = input(VerdictKind::Approved, Some(&fresh), Some(&l), "");
+    i.own_runtime = Some("codex");
+    let d = decide(&i);
+    assert!(matches!(&d, Decision::Proceed(m) if m.contains("independent review")), "{d:?}");
+}
+
+#[test]
+fn the_pre_16709_dedupe_holds_whenever_either_runtime_is_unknown_or_equal() {
+    let l = labels(&["loom:review-requested"]);
+    let claude = [attributed(
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        "claude",
+        "step-judge-7-1",
+    )];
+    let legacy = [comment(HEAD, "approved", "2026-10-06T13:44:00Z")];
+    let unknown = [attributed(
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        "unknown",
+        "step-judge-7-1",
+    )];
+    for (comments, own) in [
+        (&claude[..], Some("claude")),
+        (&claude[..], None),
+        (&legacy[..], Some("codex")),
+        (&unknown[..], Some("codex")),
+    ] {
+        let mut i = input(VerdictKind::Approved, Some(comments), Some(&l), "");
+        i.own_runtime = own;
+        let d = decide(&i);
+        assert!(matches!(d, Decision::Dedupe(_)), "{own:?}: {d:?}");
+    }
+    // Changes-requested keeps its dedupe across runtimes: it needs no second review.
+    let cr = [attributed(
+        comment(HEAD, "changes-requested", "2026-10-06T13:44:00Z"),
+        "claude",
+        "step-judge-7-1",
+    )];
+    let mut i = input(VerdictKind::ChangesRequested, Some(&cr), Some(&l), "");
+    i.own_runtime = Some("codex");
+    assert!(matches!(decide(&i), Decision::Dedupe(_)));
+}
+
+#[test]
+fn a_concurrent_approval_from_another_runtime_is_never_withdrawn() {
+    let both = vec![
+        with_id(
+            attributed(
+                comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
+                "claude",
+                "step-judge-7-1",
+            ),
+            100,
+            "host-a",
+        ),
+        with_id(
+            attributed(
+                comment(HEAD, "approved", "2026-10-06T13:46:01Z"),
+                "codex",
+                "step-judge-7-2",
+            ),
+            101,
+            "host-b",
+        ),
+    ];
+    assert_eq!(
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&both)),
+        Reconciled::Stable
+    );
+    // The same two on one runtime still arbitrate by lowest id.
+    let same: Vec<Value> = both
+        .iter()
+        .map(|c| {
+            let b = c["body"]
+                .as_str()
+                .unwrap()
+                .replace("runtime=codex", "runtime=claude");
+            let mut c = c.clone();
+            c["body"] = json!(b);
+            c
+        })
+        .collect();
+    assert_eq!(
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&same)),
+        Reconciled::Duplicate(101)
     );
 }

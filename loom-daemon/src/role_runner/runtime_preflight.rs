@@ -217,7 +217,15 @@ pub(crate) fn check(
         // statically-admitted runtime entirely cannot borrow that runtime's
         // verdict, and launching the unlisted runtime anyway would route
         // around the operator's configuration.
-        gate(admission)?;
+        // A host-only placement failure belongs to this preference walk.
+        // The static runtime can be an unlisted Claude with no token pool.
+        let broker_refused = resolution.skipped.iter().any(|skip| {
+            matches!(&skip.reason, crate::runtime_preference::resolve::SkipReason::NotAdmitted { detail, .. }
+                if detail.contains(crate::forge_merge_queue::status_route::HOST_BROKER_CONTAINMENT_NOTE))
+        });
+        if !broker_refused {
+            gate(admission)?;
+        }
         note_pre_spawn_skip(logs, role, &exhausted);
         return Err(RoleTickOutcome::RuntimeRejected(RuntimeRejection {
             role: role.to_string(),
@@ -582,7 +590,12 @@ fn codex_health_exhausted_reason(state: &CodexPoolState) -> String {
 /// test of it — depend on a tool that is a de-facto prerequisite of the whole
 /// `.loom/scripts/` surface anyway: a host missing `jq` cannot run a Loom
 /// spawn adapter at all, so the divergence is unreachable in practice.
-fn adapter_account_provider(root: &Path, runtime: &str, adapter: &Path) -> String {
+///
+/// `pub(crate)` since #15975: `worker_spawn` asks the same question to decide
+/// whether the Claude pool is the one an unpinned launch draws from, so the
+/// launcher's draw and the adapter's `tokens select --provider` read the
+/// manifest through one lookup.
+pub(crate) fn adapter_account_provider(root: &Path, runtime: &str, adapter: &Path) -> String {
     let file = format!("{runtime}.json");
     let beside_adapter = adapter
         .parent()

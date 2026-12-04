@@ -29,13 +29,17 @@
 //!    distinguishes *failed* from *found-nothing* exactly like
 //!    [`super::forge::LeaseProbe`] does for the Builder lease (#7591).
 //! 2. **The claim's age**, from the label's own most recent `labeled`
-//!    timeline event ([`super::forge::fetch_claim_labeled_at`], the #4618
-//!    lesson: never the issue's aggregate `updated_at`, which any comment
-//!    bumps), gated by [`crate::claim_liveness::stale_after_minutes`] for
-//!    `loom:curating` — the registry's 45-minute threshold, the SAME
-//!    threshold `claim-staleness.sh` arbitrates the agent-side double-claim
-//!    race with. One threshold, both surfaces; the daemon never strips a
-//!    claim the agent-side arbitration window still protects.
+//!    timeline event (the #4618 lesson: never the issue's aggregate
+//!    `updated_at`, which any comment bumps), gated by
+//!    [`crate::claim_liveness::stale_after_minutes`] for `loom:curating` —
+//!    the registry's 45-minute threshold, the SAME threshold
+//!    `claim-staleness.sh` arbitrates the agent-side double-claim race with.
+//!    One threshold, both surfaces; the daemon never strips a claim the
+//!    agent-side arbitration window still protects. The pass reads it from
+//!    the label's whole `labeled`/`unlabeled` history
+//!    ([`super::forge::fetch_claim_label_history`]), because the newest
+//!    application alone cannot tell the current claim from an earlier one
+//!    (#16614, [`classify_pre_label_lease`]).
 //! 3. **The current labels**, from the discovery listing (and re-read fresh
 //!    immediately before any write).
 //!
@@ -43,10 +47,14 @@
 //! released, expired or yielded during the current claim (the attended
 //! Curator path of `curator.md` takes no lease, and `claim-staleness.sh`
 //! owns that case), AND the label has been
-//! stale past the arbitration threshold. Everything else — a live lease,
-//! an unverifiable read, no record, an unknown age, a fresh claim, a frozen
-//! issue — keeps the claim untouched. [#11743] applies: a `loom:frozen`
-//! issue gets no write at all, not even the claim removal.
+//! stale past the arbitration threshold. "During the current claim" is the
+//! forge's own order: a record the forge observed after the label was
+//! applied, or — only when there is none — a record the label history
+//! places inside the current claim ([`classify_pre_label_lease`]). Everything
+//! else — a live lease, an unverifiable read, no record, a record of an
+//! earlier claim, an unknown age, a fresh claim, a frozen issue — keeps the
+//! claim untouched. [#11743] applies: a `loom:frozen` issue gets no write at
+//! all, not even the claim removal.
 //!
 //! The Curator claim adds only `loom:curating`. Release that same label
 //! with a single-label DELETE. The step selector already draws an ordinary
@@ -82,6 +90,7 @@ use crate::sweep_registry::step_lease_owner::{
     earliest_live_holder, parse_role_lease, RoleLeaseKind, RoleLeaseRow,
 };
 
+use super::forge::{self, ClaimLabelEvent};
 use super::gh_call;
 
 /// The claim label this pass reconciles (also
@@ -128,6 +137,10 @@ pub(super) enum CuratorLeaseEvidence {
     /// No trusted lease evidence for this claim. The attended Curator path
     /// takes no lease, and `claim-staleness.sh` arbitrates that case on the next dispatch.
     Absent,
+    /// A trusted record exists but cannot be placed in the current claim:
+    /// the `loom:curating` label history is unreadable, inconsistent, or
+    /// leaves the order of a removal and the record unknown (#16614).
+    ClaimBoundaryUnknown,
 }
 
 impl std::fmt::Display for CuratorLeaseEvidence {
@@ -149,6 +162,11 @@ impl std::fmt::Display for CuratorLeaseEvidence {
                 "curator_lease=absent (no trusted role=curator record for this claim — not evidence of \
                  abandonment; claim-staleness.sh owns the no-lease case)"
             ),
+            Self::ClaimBoundaryUnknown => write!(
+                f,
+                "curator_lease=unknown (a trusted role=curator record predates the label and the \
+                 loom:curating history cannot place it in the current claim — kept, #16614)"
+            ),
         }
     }
 }
@@ -156,9 +174,13 @@ impl std::fmt::Display for CuratorLeaseEvidence {
 /// Classify one issue's trusted Curator-lease records. Pure; the liveness
 /// rule (in-TTL `Lease` record not followed by a later yield of the same
 /// identity) is [`earliest_live_holder`]'s, reused rather than restated.
+/// `history` is the claim label's `labeled`/`unlabeled` events
+/// ([`forge::fetch_claim_label_history`]), consulted only when no record
+/// postdates the label ([`classify_pre_label_lease`]).
 pub(super) fn classify_curator_lease(
     rows: &[RoleLeaseRow],
     claim_labeled_at: DateTime<Utc>,
+    history: Option<&[ClaimLabelEvent]>,
     now: DateTime<Utc>,
     ttl_minutes: f64,
 ) -> CuratorLeaseEvidence {
@@ -181,18 +203,143 @@ pub(super) fn classify_curator_lease(
     // Any live holder protects the claim. A stale record can authorize removal only
     // if the forge observed it after this label was applied. Events within the
     // same second have no known ordering.
-    rows.iter()
+    let after_label = rows
+        .iter()
         .filter(|r| r.updated_at > claim_labeled_at)
         .filter(|r| of_role(r))
-        .max_by_key(|r| (r.updated_at, r.id))
-        .map_or(CuratorLeaseEvidence::Absent, |newest| {
+        .max_by_key(|r| (r.updated_at, r.id));
+    match after_label {
+        Some(newest) => {
             let age_minutes = age_of(newest);
             match parse_role_lease(&newest.body).map(|p| p.kind) {
                 Some(RoleLeaseKind::Released) => CuratorLeaseEvidence::Released { age_minutes },
                 Some(RoleLeaseKind::Yield) => CuratorLeaseEvidence::Yielded,
                 _ => CuratorLeaseEvidence::Expired { age_minutes },
             }
-        })
+        }
+        None => classify_pre_label_lease(rows, claim_labeled_at, history, now, ttl),
+    }
+}
+
+/// Where the current `loom:curating` claim begins, from the label's own
+/// history (#16614).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimStart {
+    /// The history is readable, chronological, alternates, and ends with the
+    /// application the decision is about. `removed_at` names the removal
+    /// that ended the previous claim; `None` for a first claim.
+    After { removed_at: Option<DateTime<Utc>> },
+    /// An unreadable, empty, out-of-order or non-alternating history, or one
+    /// that does not end in that application.
+    Unknown,
+}
+
+/// Establish the current claim's boundary from its label history. Pure.
+fn claim_start(history: Option<&[ClaimLabelEvent]>, claim_labeled_at: DateTime<Utc>) -> ClaimStart {
+    use ClaimStart as S;
+    let Some(events) = history else {
+        return S::Unknown;
+    };
+    let Some((first, last)) = events.first().zip(events.last()) else {
+        return S::Unknown;
+    };
+    let consistent = first.labeled
+        && last.labeled
+        && last.at == claim_labeled_at
+        && events
+            .windows(2)
+            .all(|w| w[0].at <= w[1].at && w[0].labeled != w[1].labeled);
+    if !consistent {
+        return S::Unknown;
+    }
+    // Alternation makes the event before the final application the removal
+    // that ended the previous claim, when there was one.
+    let removed_at = events
+        .iter()
+        .rev()
+        .nth(1)
+        .filter(|e| !e.labeled)
+        .map(|e| e.at);
+    S::After { removed_at }
+}
+
+/// The pre-label fallback (#16614). The dispatch path takes the lease
+/// **before** the Curator session applies `loom:curating`
+/// (`sweep_registry/step_spawn/lease.rs`, #11906), so a step that dies
+/// before its first renewal leaves a trusted `Lease` record older than the
+/// label — never renewed, never released. Read as absent, that stranded 13
+/// fleet claims for weeks behind a record that was in fact dead.
+///
+/// Such a record is evidence for the current claim only when the label's
+/// own history ties it to that claim:
+///
+/// - the history establishes the claim's boundary ([`claim_start`]);
+/// - the newest trusted record lies strictly after the removal that ended
+///   the previous claim (when there was one) and strictly before this
+///   application — a same-second tie at either edge has no known order;
+/// - it is a `Lease` that no later yield names and whose TTL still covered
+///   the application.
+///
+/// Then it is [`CuratorLeaseEvidence::Expired`]: nothing renewed, released
+/// or yielded it across the claim. A record of an earlier claim, one
+/// released, yielded or aged out before the application, leaves the claim
+/// with no lease evidence ([`CuratorLeaseEvidence::Absent`]: the attended
+/// label-only path, `claim-staleness.sh`'s). Anything the history cannot
+/// establish keeps the claim ([`CuratorLeaseEvidence::ClaimBoundaryUnknown`]).
+/// Pure.
+fn classify_pre_label_lease(
+    rows: &[RoleLeaseRow],
+    claim_labeled_at: DateTime<Utc>,
+    history: Option<&[ClaimLabelEvent]>,
+    now: DateTime<Utc>,
+    ttl: chrono::Duration,
+) -> CuratorLeaseEvidence {
+    use CuratorLeaseEvidence as E;
+    let newest = rows
+        .iter()
+        .filter_map(|r| parse_role_lease(&r.body).map(|p| (r, p)))
+        .filter(|(_, p)| p.role == ROLE)
+        .max_by_key(|(r, _)| (r.updated_at, r.id));
+    let Some((newest, record)) = newest else {
+        return E::Absent;
+    };
+    let removed_at = match claim_start(history, claim_labeled_at) {
+        ClaimStart::After { removed_at } => removed_at,
+        ClaimStart::Unknown => return E::ClaimBoundaryUnknown,
+    };
+    let at = newest.updated_at;
+    // Strictly inside the current claim: after the removal that ended the
+    // previous one, before this application. A same-second tie at either
+    // edge has no known order and cannot authorize removal.
+    if at == claim_labeled_at || removed_at.is_some_and(|r| r == at) {
+        return E::ClaimBoundaryUnknown;
+    }
+    if removed_at.is_some_and(|r| r > at) {
+        return E::Absent;
+    }
+    match record.kind {
+        RoleLeaseKind::Lease if at + ttl > claim_labeled_at => {
+            // The liveness rule's yield check (`earliest_live_holder`): a
+            // later yield of the same identity ended this lease.
+            let yielded = rows.iter().any(|y| {
+                parse_role_lease(&y.body).is_some_and(|q| {
+                    q.kind == RoleLeaseKind::Yield
+                        && y.id > newest.id
+                        && q.host == record.host
+                        && q.sweep == record.sweep
+                })
+            });
+            if yielded {
+                return E::Absent;
+            }
+            E::Expired {
+                age_minutes: (now - at).num_seconds() as f64 / 60.0,
+            }
+        }
+        // Released or yielded before the application, or a lease whose TTL
+        // had already ended by then: not this claim's lease.
+        _ => E::Absent,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -204,7 +351,9 @@ pub(super) fn classify_curator_lease(
 /// another Curator's claim. (The unreadable-lease case is refused by the
 /// forge-side caller BEFORE the decision, never an enum arm here — the same
 /// place [`super::forge::LeaseProbe::ReadFailed`] is handled for the
-/// building pass.)
+/// building pass. An unreadable label history is dropped the same way; only
+/// a history that is inconsistent, or ties a record to the claim boundary,
+/// reaches the decision, as [`Self::ClaimBoundaryUnknown`].)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum CuratingKeepReason {
     /// `loom:frozen`: no write at all, not even the claim removal (#11743).
@@ -213,6 +362,9 @@ pub(super) enum CuratingKeepReason {
     LeaseLive { age_minutes: f64 },
     /// No trusted lease record exists (the attended path takes none).
     NoLeaseRecord,
+    /// A trusted record predates the label and the label history cannot
+    /// place it in the current claim (#16614).
+    ClaimBoundaryUnknown,
     /// The claim's `labeled` timestamp could not be read.
     ClaimAgeUnknown,
     /// The claim is younger than the arbitration threshold
@@ -262,6 +414,7 @@ pub(super) fn decide_curating_claim(
             return A::Keep(K::LeaseLive { age_minutes });
         }
         CuratorLeaseEvidence::Absent => return A::Keep(K::NoLeaseRecord),
+        CuratorLeaseEvidence::ClaimBoundaryUnknown => return A::Keep(K::ClaimBoundaryUnknown),
         // Released / Expired / Yielded fall through to the age gate.
         _ => {}
     }
@@ -393,6 +546,14 @@ fn fetch_curator_lease_read(
     }
 }
 
+/// The claim's most recent application from its label history — the value
+/// [`forge::fetch_claim_labeled_at`] returns, from the read this pass makes
+/// instead (#16614). `None` when the history is unreadable or names no
+/// application.
+fn latest_application(history: Option<&[ClaimLabelEvent]>) -> Option<DateTime<Utc>> {
+    history?.iter().filter(|e| e.labeled).map(|e| e.at).max()
+}
+
 /// One reconciliation pass over one workspace's open `loom:curating`
 /// claims. Best-effort and bounded exactly like the issue-side building
 /// pass: any `gh` failure for one issue is logged at `warn` and skipped,
@@ -439,8 +600,8 @@ pub(super) fn reconcile_curating_claims(gh_bin: &Path, root: &Path) {
         if !labels.iter().any(|label| label == CLAIM) || crate::work_finder::is_frozen(&labels) {
             continue;
         }
-        let Some(labeled_at) = super::forge::fetch_claim_labeled_at(gh_bin, root, number, CLAIM)
-        else {
+        let history = forge::fetch_claim_label_history(gh_bin, root, number, CLAIM);
+        let Some(labeled_at) = latest_application(history.as_deref()) else {
             continue;
         };
         if (now - labeled_at).num_seconds() as f64 / 60.0 < stale_minutes {
@@ -505,7 +666,9 @@ struct CurrentRelease {
 
 /// Recheck the same claim and read current trusted lease evidence just
 /// before a write. A new claim, renewed lease, uncertain read or frozen
-/// item keeps the claim discoverable for another pass.
+/// item keeps the claim discoverable for another pass. The label history is
+/// re-read here too: a removal or a new application since discovery moves
+/// the claim boundary the decision rests on (#16614).
 fn read_current_release(
     gh_bin: &Path,
     root: &Path,
@@ -514,7 +677,7 @@ fn read_current_release(
     stale_minutes: f64,
     ttl_minutes: f64,
 ) -> Option<CurrentRelease> {
-    let labels = match super::forge::issue_label_names(gh_bin, root, issue) {
+    let labels = match forge::issue_label_names(gh_bin, root, issue) {
         Ok(labels) => labels,
         Err(error) => {
             log::warn!(
@@ -528,8 +691,8 @@ fn read_current_release(
     if !labels.iter().any(|label| label == CLAIM) || crate::work_finder::is_frozen(&labels) {
         return None;
     }
-    let labeled_at = super::forge::fetch_claim_labeled_at(gh_bin, root, issue, CLAIM);
-    if labeled_at != Some(expected_labeled_at) {
+    let history = forge::fetch_claim_label_history(gh_bin, root, issue, CLAIM);
+    if latest_application(history.as_deref()) != Some(expected_labeled_at) {
         return None;
     }
     let CuratorLeaseRead::Records {
@@ -545,8 +708,9 @@ fn read_current_release(
         return None;
     };
     let now = Utc::now();
-    let lease = classify_curator_lease(&rows, expected_labeled_at, now, ttl_minutes);
-    match decide_curating_claim(&labels, labeled_at, lease, now, stale_minutes) {
+    let lease =
+        classify_curator_lease(&rows, expected_labeled_at, history.as_deref(), now, ttl_minutes);
+    match decide_curating_claim(&labels, Some(expected_labeled_at), lease, now, stale_minutes) {
         CuratingAction::Keep(reason) => {
             log::debug!(
                 "claim_reconciliation: keeping {CLAIM} on #{issue} in {} — {reason:?} ({lease}) (#14816)",

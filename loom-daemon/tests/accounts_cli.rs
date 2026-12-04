@@ -465,6 +465,7 @@ struct RegistryFixture {
     _dir: tempfile::TempDir,
     shared_root: std::path::PathBuf,
     profiles: std::path::PathBuf,
+    empty_bin: std::path::PathBuf,
 }
 
 impl RegistryFixture {
@@ -472,7 +473,9 @@ impl RegistryFixture {
         let dir = tempfile::tempdir().unwrap();
         let shared_root = dir.path().join("home");
         let profiles = shared_root.join(".loom").join("codex-profiles");
+        let empty_bin = dir.path().join("empty-bin");
         std::fs::create_dir_all(profiles.join("alpha")).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
         std::fs::write(profiles.join("alpha/auth.json"), "{}").unwrap();
         std::fs::write(
             shared_root.join(".loom").join("accounts.json"),
@@ -483,6 +486,7 @@ impl RegistryFixture {
             _dir: dir,
             shared_root,
             profiles,
+            empty_bin,
         }
     }
 
@@ -495,6 +499,22 @@ impl RegistryFixture {
             .env("LOOM_SHARED_ACCOUNTS_ROOT", &self.shared_root)
             .output()
             .unwrap()
+    }
+
+    /// `tokens select --provider codex` for `workspace`, hermetic to the host
+    /// running the test (issue #16458): `PATH` is pinned to an empty directory
+    /// so a host `codex` cannot answer the sandbox probe for the bare-metal
+    /// seat `alpha`, and `LOOM_CODEX_SANDBOX` is unset.
+    fn tokens_select(&self, workspace: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
+        command
+            .args(["tokens", "select", "--provider", "codex", "--workspace"])
+            .arg(workspace)
+            .env("LOOM_CODEX_PROFILE_ROOT", &self.profiles)
+            .env("LOOM_SHARED_ACCOUNTS_ROOT", &self.shared_root)
+            .env("PATH", &self.empty_bin)
+            .env_remove("LOOM_CODEX_SANDBOX");
+        command
     }
 
     fn shared_registry(&self) -> String {
@@ -649,12 +669,9 @@ fn shared_disable_is_honored_from_both_kinds_of_workspace() {
         assert!(!repo.path().join(".loom/accounts.json").exists());
         assert_eq!(std::fs::read_to_string(&local).unwrap(), original);
         for root in [repo.path(), other.path()] {
-            let draw = std::process::Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
-                .args(["tokens", "select", "--provider", "codex", "--workspace"])
-                .arg(root)
+            let draw = fixture
+                .tokens_select(root)
                 .env("LOOM_ROLE", "curator")
-                .env("LOOM_CODEX_PROFILE_ROOT", &fixture.profiles)
-                .env("LOOM_SHARED_ACCOUNTS_ROOT", &fixture.shared_root)
                 .output()
                 .unwrap();
             assert_eq!(
@@ -684,12 +701,9 @@ fn tokens_select_names_the_skipped_seat_for_guarded_roles() {
     let fixture = RegistryFixture::new();
     let repo = tempfile::tempdir().unwrap();
     for role in ["builder", "doctor", "champion", "judge", "curator"] {
-        let draw = std::process::Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
-            .args(["tokens", "select", "--provider", "codex", "--workspace"])
-            .arg(repo.path())
+        let draw = fixture
+            .tokens_select(repo.path())
             .env("LOOM_ROLE", role)
-            .env("LOOM_CODEX_PROFILE_ROOT", &fixture.profiles)
-            .env("LOOM_SHARED_ACCOUNTS_ROOT", &fixture.shared_root)
             .output()
             .unwrap();
         assert_eq!(draw.status.success(), role == "curator");
@@ -697,6 +711,10 @@ fn tokens_select_names_the_skipped_seat_for_guarded_roles() {
             let stderr = String::from_utf8_lossy(&draw.stderr);
             assert!(
                 stderr.contains(&format!("Skipping Codex account alpha for {role}")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("no healthy Codex account is available (no eligible accounts)"),
                 "{stderr}"
             );
         }

@@ -76,17 +76,6 @@ pub(crate) fn ready(root: &Path, profile: &Path) -> bool {
     .ready
 }
 
-/// The enabled shared profiles whose guard is not ready for this workspace.
-pub fn unready_profiles(root: &Path) -> Result<Vec<String>, String> {
-    use crate::tokens_pool::{account_inventory_quiet, AccountProvider};
-    Ok(account_inventory_quiet(root, AccountProvider::Codex)
-        .map_err(|error| format!("the Codex account inventory could not be read: {error}"))?
-        .into_iter()
-        .filter(|account| account.enabled && !ready(root, &account.credential_reference))
-        .map(|account| account.id.name)
-        .collect())
-}
-
 /// Restrict the draw before health and liveness ranking. A health fallback
 /// can only widen to accounts which passed the same guard and repo checks.
 pub(crate) fn select(

@@ -2,11 +2,13 @@
 //! listener (no credential header), and endpoint resolution.
 
 use super::*;
+use std::path::{Path, PathBuf};
 
 fn reader(endpoint: &str) -> TelemetryReader {
     TelemetryReader {
         endpoint: endpoint.to_string(),
         timeout: std::time::Duration::from_secs(10),
+        headers_file: None,
     }
 }
 
@@ -173,4 +175,217 @@ fn endpoint_config_reads_the_env_then_the_config_and_names_retired_keys() {
     );
     assert_eq!(retired_only.endpoint, None);
     assert_eq!(EndpointConfig::resolve(&serde_json::json!({}), None), EndpointConfig::default());
+}
+
+// --- headers file (#16173) -------------------------------------------------
+
+/// Write `text` as a headers file in `dir` with exactly `mode`.
+#[cfg(unix)]
+fn headers_file(dir: &Path, text: &str, mode: u32) -> PathBuf {
+    named_headers_file(dir, "telemetry-reader-headers", text, mode)
+}
+
+#[cfg(unix)]
+fn named_headers_file(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    // Explicit, so the test does not depend on the process umask.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn authed(endpoint: &str, path: PathBuf) -> TelemetryReader {
+    TelemetryReader {
+        headers_file: Some(path),
+        ..reader(endpoint)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn headers_from_an_owner_only_file_are_sent_with_the_sql_and_params_intact() {
+    let shapes = [
+        (
+            "# Cloudflare Access pair\nCF-Access-Client-Id: id-123.access\nCF-Access-Client-Secret: sec-456\n",
+            vec![("cf-access-client-id", "id-123.access"), ("cf-access-client-secret", "sec-456")],
+        ),
+        ("Authorization: Bearer tok-789\n", vec![("authorization", "Bearer tok-789")]),
+    ];
+    for (text, expected) in shapes {
+        let dir = tempfile::tempdir().unwrap();
+        let path = headers_file(dir.path(), text, 0o600);
+        let (base, server) = one_shot("200 OK", "{\"n\":1}\n");
+        let sql = "SELECT count() AS n FROM t WHERE x = {v:String} FORMAT JSONEachRow";
+        let got = authed(&base, path)
+            .post_with(sql, &[("v".to_string(), "1".to_string())])
+            .unwrap();
+        assert_eq!(got, "{\"n\":1}\n");
+        let seen = server.join().unwrap();
+        assert_eq!(seen.request_line, "POST /v1/query?param_v=1 HTTP/1.1");
+        assert_eq!(seen.body, sql, "the statement is still the body, unaltered");
+        for (name, value) in expected {
+            assert!(
+                seen.headers
+                    .contains(&(name.to_string(), value.to_string())),
+                "{name} missing from {:?}",
+                seen.headers
+            );
+        }
+        let content_type: Vec<_> = seen
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "content-type")
+            .collect();
+        assert_eq!(content_type.len(), 1, "{:?}", seen.headers);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_headers_file_never_reaches_the_network_or_echoes_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("sub");
+    std::fs::create_dir(&nested).unwrap();
+    // A directory that is itself a repository checkout.
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+
+    let cases: Vec<(&str, PathBuf, &str)> = vec![
+        (
+            "x-clickhouse-key",
+            named_headers_file(dir.path(), "key", "X-ClickHouse-Key: s3cret-ch\n", 0o600),
+            "x-clickhouse-key",
+        ),
+        (
+            "x-clickhouse-user, any case",
+            named_headers_file(
+                dir.path(),
+                "user",
+                "x-CLICKHOUSE-user: s3cret-ch\nAuthorization: Bearer s3cret-b\n",
+                0o600,
+            ),
+            "x-clickhouse-user",
+        ),
+        (
+            "inside a repository",
+            named_headers_file(repo.path(), "repo", "Authorization: Bearer s3cret-b\n", 0o600),
+            "outside every repository",
+        ),
+        (
+            "parent-directory traversal",
+            nested.join("..").join(
+                named_headers_file(
+                    dir.path(),
+                    "traversal",
+                    "Authorization: Bearer s3cret-b\n",
+                    0o600,
+                )
+                .file_name()
+                .unwrap(),
+            ),
+            "parent-directory traversal",
+        ),
+        (
+            "group-readable",
+            named_headers_file(dir.path(), "loose", "Authorization: Bearer s3cret-b\n", 0o644),
+            "group or others",
+        ),
+        ("missing", dir.path().join("absent"), "could not read headers file"),
+        (
+            "malformed",
+            named_headers_file(dir.path(), "malformed", "s3cret-bare-line-with-no-colon\n", 0o600),
+            "no colon found",
+        ),
+    ];
+    for (label, path, expected) in cases {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let Err(ReadError::Unavailable(why)) = authed(&base, path).post_with("SELECT 1", &[])
+        else {
+            panic!("{label}: must be refused as Unavailable");
+        };
+        assert!(why.contains(expected), "{label}: {why}");
+        assert!(!why.contains("s3cret"), "{label}: secret echoed: {why}");
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "{label}: no request may be made"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_endpoint_is_vetted_before_the_headers_file_is_opened() {
+    // The file does not exist: reaching it would say "could not read", so the
+    // endpoint refusal below proves the file was never opened.
+    let absent = PathBuf::from("/nonexistent-loom-dir/telemetry-reader-headers");
+    for (endpoint, expected) in [
+        ("http://10.0.0.5:14341", "https endpoint"),
+        ("https://reader.example.com", "placeholder host"),
+    ] {
+        let Err(ReadError::Unavailable(why)) =
+            authed(endpoint, absent.clone()).post_with("SELECT 1", &[])
+        else {
+            panic!("{endpoint} must be refused");
+        };
+        assert!(why.contains(expected), "{endpoint}: {why}");
+        assert!(!why.contains("could not read"), "{endpoint}: {why}");
+    }
+}
+
+#[test]
+fn no_headers_file_sends_no_authentication_header() {
+    // Pinned beside the authenticated case: `None` keeps #11357's behavior.
+    let (base, server) = one_shot("200 OK", "ok");
+    assert!(reader(&base).headers_file.is_none());
+    reader(&base).post_with("SELECT 1", &[]).unwrap();
+    let seen = server.join().unwrap();
+    assert!(
+        seen.headers
+            .iter()
+            .all(|(k, _)| k != "authorization" && !k.starts_with("cf-access")),
+        "{:?}",
+        seen.headers
+    );
+}
+
+#[test]
+fn headers_file_resolves_env_then_config_and_retired_keys_stay_ignored() {
+    let config = serde_json::json!({
+        "telemetry": {"signoz": {
+            "endpoint": "https://reader.example:14341",
+            "headersFile": " /home/me/.config/loom/from-config ",
+            "user": "reader",
+            "keyFile": "/k",
+            "credentialFile": "/c"
+        }},
+        "autonomous": {"eta": {"fleetRefresh": {"signoz": {}}}}
+    });
+    let from_config = EndpointConfig::resolve_with_headers(&config, None, None);
+    assert_eq!(
+        from_config.headers_file.as_deref(),
+        Some(Path::new("/home/me/.config/loom/from-config"))
+    );
+    // headersFile is read, so it is not reported; the retired keys still are.
+    assert_eq!(
+        from_config.ignored,
+        [
+            "telemetry.signoz.user",
+            "telemetry.signoz.keyFile",
+            "telemetry.signoz.credentialFile",
+            "autonomous.eta.fleetRefresh.signoz"
+        ]
+    );
+    let env = EndpointConfig::resolve_with_headers(&config, None, Some(" /run/from-env "));
+    assert_eq!(env.headers_file.as_deref(), Some(Path::new("/run/from-env")));
+    // A blank environment value is unset.
+    let blank = EndpointConfig::resolve_with_headers(&config, None, Some("  "));
+    assert_eq!(blank.headers_file, from_config.headers_file);
+    // `resolve` reads no headers environment and still defaults to none.
+    assert_eq!(EndpointConfig::resolve(&serde_json::json!({}), None).headers_file, None);
+    let blank_config = serde_json::json!({"telemetry": {"signoz": {"headersFile": "  "}}});
+    assert_eq!(EndpointConfig::resolve(&blank_config, None).headers_file, None);
 }
