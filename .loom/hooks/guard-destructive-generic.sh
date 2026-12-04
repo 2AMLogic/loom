@@ -2811,7 +2811,8 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
         # A named parameter with an empty or literal default is one operand.
         # Mask it only in the probe for test boundaries. The cwd trackers
         # still classify command words from the original segments.
-        gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*(:?-[[:alnum:][:blank:]_.\/:,%@=+-]*)?\}/, "var", p)
+        # A prefix or suffix strip (${path##*/}, ${file%.sh}) is also one operand.
+        gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*(:?-[[:alnum:][:blank:]_.\/:,%@=+-]*|(##?|%%?)[[:alnum:]_.\/:,@=+*?-]*)?\}/, "var", p)
         if (p ~ /[\\`]|\$[({]|[<>]\(|<</) break
         gsub(/"[^"]*"|\047[^\047]*\047/, "word", p)
         if (p ~ /["\047#]/) break
@@ -2854,7 +2855,9 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
             first = 0
         }
         op = qsplit_op[i]
-        if (op != "&&" && op != "||" && op != "\n" && !(kind == "arith" && (op == "&" || op == "|"))) first = 0
+        # A bare | inside an open [[ ]] can only be a regex alternation, as in
+        # =~ ^(build|test)$ -- qsplit cut the expression there, so keep going.
+        if (op != "&&" && op != "||" && op != "\n" && !((kind == "arith" && op == "&") || op == "|" && (kind == "arith" || kind == "test"))) first = 0
     }
     return buf
 }
@@ -5744,7 +5747,7 @@ parse_force_ops() {
             # a word this scan cannot resolve (c$()d, ${C:-c}d, a cd behind a
             # group or conditional) makes the cwd UNKNOWN, which the caller
             # turns into an ask instead of judging a stale cwd.
-            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(seg)
+            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(mask_ws(seg))
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]

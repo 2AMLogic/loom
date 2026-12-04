@@ -388,6 +388,8 @@ for condition in \
     'mode=build; [[ -n "${mode:-}" && "$mode" == build ]]' \
     '[[ "${mode-build}" == build || "${mode:-test}" == test ]]' \
     'mode=build; [[ -z "$mode" || "$mode" == build ]]' \
+    'mode=build; [[ -n "$mode" && "$mode" =~ ^(build|test)$ ]]' \
+    'path=bin/loom; [[ "${path##*/}" == loom && "$path" == bin/* ]]' \
     'count=1; (( 1 && $count ))' \
     'count=1; (( ($count + 1) && ($count || 0) ))' \
     'mode=build; if [[ -n "$mode" && "$mode" == build ]]; then true; fi'; do
@@ -415,6 +417,11 @@ assert_allow_env "a condition with its own redirection preserves cwd for the nex
     "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt && printf ok > second.txt' "$PEER_WT1"
 assert_deny_env "a condition still checks its own redirection in the main checkout" \
     "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt' "$PEER_REPO"
+mkdir -p "$PEER_WT1/Tool Suite" && ln -sf /usr/bin/true "$PEER_WT1/Tool Suite/check"
+assert_allow_env "a quoted executable path with a space preserves the working directory for a write" \
+    "$PEER_PIN" '"./Tool Suite/check" && printf ok > notes.txt' "$PEER_WT1"
+LOOM_FORCE_SCOPE=protected assert_allow_env "a quoted executable path with a space keeps an own-branch push allowed" \
+    "$PEER_PIN" '"./Tool Suite/check" && git push --force-with-lease origin feature/issue-1' "$PEER_WT1"
 assert_allow_env "a quoted external executable path preserves the working directory" \
     "$PEER_PIN" 'tool=true; "/usr/bin/$tool" && printf ok > notes.txt' "$PEER_WT1"
 
