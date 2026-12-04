@@ -73,13 +73,21 @@ impl Tools {
 set -e
 echo "$*" >> '{}'
 if [ "$1" = api ] && [ -f '{}' ]; then cat '{}'; exit 0; fi
+head_remote=${{FIXTURE_PR_REMOTE:-origin}}
+case "$1 $2 $3" in
+'config get git_protocol') echo https; exit 0 ;;
+# gh's protocol need not be the transport origin uses: a same-repository push
+# must use origin's own URL, so the gh-derived one here is unusable.
+'repo view fixture.test/base/repo') echo /nonexistent/gh-derived-base.git; exit 0 ;;
+'repo view fixture.test/fork/repo') echo "${{FIXTURE_FORK_URL:?}}"; exit 0 ;;
+esac
 if [ "$1 $2 $3" = 'pr view 1' ]; then
     base=$(cat '{}')
     [ -n "$base" ]
-    head=$(git ls-remote origin refs/heads/feature/x | cut -f1)
+    head=$(git ls-remote "$head_remote" refs/heads/feature/x | cut -f1)
     base_sha=$(git ls-remote origin "refs/heads/$base" | cut -f1)
     [ ! -f '{}' ] || base_sha=$(cat '{}')
-    printf '1\tOPEN\tfeature/x\t%s\t%s\t%s\n' "$head" "$base" "$base_sha"
+    printf '1\tOPEN\tfeature/x\t%s\t%s\t%s\t%s\n' "$head" "$base" "$base_sha" "${{FIXTURE_PR_REPO:-fixture.test/base/repo}}"
     exit 0
 fi
 echo 'HTTP 403: Resource not accessible' >&2; exit 1
@@ -364,7 +372,8 @@ fn bash_in(tools: &Tools, dir: &Path, script: &str, extra: &[(&str, &str)]) -> O
     let mut cmd = Command::new("bash");
     cmd.arg("-c").arg(script).current_dir(dir);
     tools.apply(&mut cmd);
-    cmd.env("GIT_AUTHOR_NAME", "t")
+    cmd.env("PR_REPO", "fixture.test/base/repo")
+        .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@t")
         .env("GIT_COMMITTER_NAME", "t")
         .env("GIT_COMMITTER_EMAIL", "t@t");
@@ -542,6 +551,126 @@ fn doctor_conflict_recipe_repairs_the_stacked_base_and_leaves_parent_untouched()
     assert!(ok(&work, &["ls-remote", "origin", "refs/heads/feature/issue-10"]).starts_with(&parent));
 }
 
+/// Run the shipped push blocks with origin still pointing at the base. Both repositories
+/// have the same branch at the same commit, so even a push to the wrong one would succeed.
+///
+/// Two fork checkout shapes: a named `fork` remote with tracking, and the one
+/// `gh pr checkout` leaves for a fork (branch remote and pushRemote set to the
+/// fork's URL, no remote-tracking ref, no `origin/feature/x`). In the second
+/// shape the discard guard has no `@{push}` and no `origin/<branch>` to fall
+/// back on, so it answers only because the push block names the head it
+/// replaces with `--old`.
+#[test]
+fn doctor_repairs_only_the_fork_head_and_stops_if_its_repository_is_unavailable() {
+    for (heading, mode, url_valued) in [
+        ("### Pin the lease", "merge", false),
+        ("### PR Has Merge Conflicts", "rebase", false),
+        ("### Pin the lease", "merge", true),
+        ("### PR Has Merge Conflicts", "rebase", true),
+    ] {
+        let tools = Tools::new();
+        let (tmp, origin, work, claim) = merge_only_fixture(&tools);
+        advance_main_without_conflict(&tmp);
+        let fork = tmp.path().join("fork.git");
+        ok(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                origin.to_str().unwrap(),
+                fork.to_str().unwrap(),
+            ],
+        );
+        let fork_url = fork.to_str().unwrap();
+        if url_valued {
+            for (key, value) in [
+                ("branch.feature/x.remote", fork_url),
+                ("branch.feature/x.pushRemote", fork_url),
+                ("branch.feature/x.merge", "refs/heads/feature/x"),
+            ] {
+                ok(&work, &["config", key, value]);
+            }
+            ok(&work, &["update-ref", "-d", "refs/remotes/origin/feature/x"]);
+            for probe in ["@{push}", "refs/remotes/origin/feature/x"] {
+                assert!(
+                    !git(&work, &["rev-parse", "--verify", "-q", probe])
+                        .status
+                        .success(),
+                    "the fork shape leaves the guard no {probe} to fall back on"
+                );
+            }
+        } else {
+            ok(&work, &["remote", "add", "fork", fork_url]);
+            ok(&work, &["fetch", "-q", "fork"]);
+            ok(&work, &["branch", "--set-upstream-to=fork/feature/x"]);
+        }
+        ok(&work, &["commit", "-q", "--allow-empty", "-m", "repair"]);
+
+        let block = prompt_block(heading);
+        let push = block
+            .split("\nloom-daemon forge wait-checks")
+            .next()
+            .unwrap();
+        let script = format!(
+            "set -e\nN=1\nCLAIM_HEAD_SHA={claim}\n{}\n{push}",
+            prompt_block("### Verify the pin")
+        );
+        let repair = ok(&work, &["rev-parse", "HEAD"]);
+        let hook = fork.join("hooks/pre-receive");
+        for (identity, writable) in [
+            ("fixture.test/unknown/repo", true),
+            ("fixture.test/fork/repo", false),
+            ("fixture.test/fork/repo", true),
+        ] {
+            // Each attempt starts from the same verified checkout, even in rebase mode.
+            ok(&work, &["reset", "--hard", &repair]);
+            write_executable(
+                &hook,
+                if writable {
+                    "#!/bin/sh\nexit 0\n"
+                } else {
+                    "#!/bin/sh\nexit 1\n"
+                },
+            );
+            let should_push = identity == "fixture.test/fork/repo" && writable;
+            let out = bash_in(
+                &tools,
+                &work,
+                &script,
+                &[
+                    ("LOOM_BRANCH_UPDATE_STRATEGY", mode),
+                    ("FIXTURE_PR_REMOTE", fork_url),
+                    ("FIXTURE_FORK_URL", fork_url),
+                    ("FIXTURE_PR_REPO", identity),
+                ],
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.success(),
+                should_push,
+                "{mode} url_valued={url_valued} {identity}: {stderr}"
+            );
+            if should_push {
+                assert!(
+                    !stderr.contains("rebase-guard gave no answer"),
+                    "{mode} url_valued={url_valued}: the guard must answer for a fork: {stderr}"
+                );
+            }
+            let expected = if should_push {
+                ok(&work, &["rev-parse", "HEAD"])
+            } else {
+                claim.clone()
+            };
+            assert_eq!(ok(&fork, &["rev-parse", "refs/heads/feature/x"]), expected);
+            assert_eq!(ok(&origin, &["rev-parse", "refs/heads/feature/x"]), claim);
+            if should_push {
+                assert_ne!(expected, claim);
+            }
+        }
+    }
+}
+
 #[test]
 fn doctor_update_recipes_stop_before_merging_when_pr_snapshot_is_unreadable() {
     let tools = Tools::new();
@@ -692,7 +821,8 @@ fn apply(tools: &Tools, repo: &Path, args: &[&str]) -> Ran {
         .args(args)
         .current_dir(repo);
     tools.apply(&mut cmd);
-    cmd.env("GIT_AUTHOR_NAME", "t")
+    cmd.env("PR_REPO", "fixture.test/base/repo")
+        .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@t")
         .env("GIT_COMMITTER_NAME", "t")
         .env("GIT_COMMITTER_EMAIL", "t@t");

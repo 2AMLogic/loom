@@ -26,10 +26,10 @@
 
 use super::super::REAP_GH_TIMEOUT_ENV;
 use super::DOCKER_BIN_ENV;
+use crate::env_test_support::EnvGuard;
 use crate::sweep_registry::test_support::{fixture_registry, wait_for_condition};
 use crate::sweep_registry::BeginCancel;
-use crate::types::{SweepInfo, SweepKind, SweepState};
-use chrono::Utc;
+use crate::types::{SweepInfo, SweepKind};
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -58,24 +58,6 @@ const FAKE_CONTAINER: &str = "deadbeef9c01";
 
 /// Discovery timeout the test pins (seconds); must exceed [`HANG_GUARD_MS`].
 const PINNED_GH_TIMEOUT_SECS: &str = "300";
-
-/// Restores (or removes) an env var on drop, including on panic.
-struct EnvRestore(&'static str, Option<std::ffi::OsString>);
-impl EnvRestore {
-    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let prev = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self(key, prev)
-    }
-}
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        match &self.1 {
-            Some(v) => std::env::set_var(self.0, v),
-            None => std::env::remove_var(self.0),
-        }
-    }
-}
 
 /// Write a fake docker CLI that records every invocation's argv and, for `ps`,
 /// blocks until `<dir>/release` exists before reporting [`FAKE_CONTAINER`]
@@ -114,25 +96,7 @@ fn invocations(dir: &Path) -> String {
 /// `pgid: None` plus no retained `Child` handle means `signal_sweep` degrades
 /// to single-PID delivery — it can never reach the test process's own group.
 fn entry(sweep_id: &str, issue: u32, pid: u32, log_path: PathBuf) -> SweepInfo {
-    SweepInfo {
-        pgid: None,
-        sweep_id: sweep_id.to_string(),
-        kind: SweepKind::Issue(issue),
-        pid,
-        token_name: "unknown".into(),
-        runtime: "unknown".into(),
-        runtime_source: None,
-        log_path,
-        idempotency_key: None,
-        started_at: Utc::now(),
-        state: SweepState::Running,
-        latest_phase: None,
-        pr_number: None,
-        model: None,
-        effort: None,
-        depends_on: None,
-        repo: None,
-    }
+    SweepInfo::test_fixture(sweep_id, SweepKind::Issue(issue), pid, log_path)
 }
 
 /// A stalled `docker ps` must not delay the host SIGTERM, must not hold the
@@ -149,9 +113,9 @@ fn stalled_docker_discovery_delays_neither_sigterm_nor_unrelated_reads() {
     std::fs::create_dir_all(&fake_dir).unwrap();
     let fake = stalling_docker(&fake_dir);
     // SAFETY-of-scope: restored on drop; see `#[serial]` above.
-    let _docker_env = EnvRestore::set(DOCKER_BIN_ENV, &fake);
+    let _docker_env = EnvGuard::set(DOCKER_BIN_ENV, &fake);
     // Keep production's 5s discovery budget out of the test (see module doc).
-    let _timeout_env = EnvRestore::set(REAP_GH_TIMEOUT_ENV, PINNED_GH_TIMEOUT_SECS);
+    let _timeout_env = EnvGuard::set(REAP_GH_TIMEOUT_ENV, PINNED_GH_TIMEOUT_SECS);
 
     let (registry, _record_log) = fixture_registry(dir.path());
     let registry = Arc::new(Mutex::new(registry));
@@ -214,6 +178,8 @@ fn stalled_docker_discovery_delays_neither_sigterm_nor_unrelated_reads() {
     let (begin_tx, begin_rx) = mpsc::channel::<()>();
     let (finish_tx, finish_rx) = mpsc::channel();
     let canceller = thread::spawn(move || {
+        // test: the arms only destructure or panic; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         let (pid, kind, started_at) = match reg_a.lock().unwrap().begin_cancel(&target_a, GRACE) {
             Ok(BeginCancel::Signalled {
                 pid,

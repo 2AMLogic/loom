@@ -267,6 +267,8 @@ fn is_word_char(c: char) -> bool {
 
 pub(super) fn run(check: Check) -> ! {
     let mut input = Vec::new();
+    // audited (#16431): a StdinLock, not a mutex; the arms only scan the buffered bytes
+    #[allow(clippy::significant_drop_in_scrutinee)]
     let result = match io::stdin()
         .lock()
         .take(MAX_WORKFLOW_BYTES as u64 + 1)

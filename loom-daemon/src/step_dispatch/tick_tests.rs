@@ -785,6 +785,33 @@ fn a_missing_role_command_reads_as_workspace_commands_missing() {
     assert_eq!(disposition_of("workspace_commands_missing"), Qd::WorkspaceCommandsMissing);
 }
 
+/// #16709: a second-review Judge step refused because the draw admitted an
+/// excluded runtime (`runtime_excluded`) is a host constraint, like
+/// `runtime_rejected`: on a single-runtime host it waits for another runtime
+/// or host, and never counts as a dispatch error.
+#[test]
+fn a_runtime_excluded_refusal_is_a_host_constraint_not_an_error() {
+    assert_eq!(disposition_of("runtime_excluded"), Qd::HostConstraint);
+    assert_eq!(disposition_of("runtime_excluded"), disposition_of("runtime_rejected"));
+    assert_eq!(refusal_skip("runtime_excluded"), PickSkipReason::Quota);
+    let rows: Vec<RestIssue> = (1..=4)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, "runtime_excluded")),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.report.errors, 0, "an excluded runtime is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::HostConstraint)
+            && r.detail.as_deref() == Some("runtime_excluded")));
+}
+
 fn many(n: u32) -> Vec<RestIssue> {
     (1..=n)
         .map(|i| row(i, &["loom:triage"], "", false))

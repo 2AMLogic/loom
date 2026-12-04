@@ -52,16 +52,22 @@
 #      install on stderr + in the hook error log. This is the single most likely
 #      real-world breakage (#7416/#7423-class drift) and it now costs ZERO
 #      coverage — the guard still makes the decision it always would have.
-#   4. The repo carries no copy, but the machine-level checkout has one →
+#   4. `.loom/hooks` is a DANGLING symlink        → report it, and for
+#      PreToolUse DENY, naming the link's missing target. A linked install
+#      (consumer `.loom/hooks` → a host-level install) whose target is gone is
+#      a workspace that expects guards and has none — not the "migrated,
+#      copy-free" case rung 5 exists for, which never has a `.loom/hooks`
+#      entry at all (#16394).
+#   5. The repo carries no copy, but the machine-level checkout has one →
 #      either the user-scope wiring already runs it (then exit 0 quietly — it is
 #      covered, and firing here too would double-report every decision), or it
 #      does not, in which case run the machine-level copy and report.
-#   4b. Neither, but the repo keeps its own copy of this hook under
+#   5b. Neither, but the repo keeps its own copy of this hook under
 #      `.loom-project/hooks/` (#16396) → run that. Last before the deny, so it
 #      only ever serves a hook Loom does not ship (e.g. a customized
 #      guard-readonly-dirs.sh): a shipped one was already found at rung 1, 3
-#      or 4.
-#   5. Nothing anywhere → the workspace expects a guard and has none:
+#      or 5.
+#   6. Nothing anywhere → the workspace expects a guard and has none:
 #      **PreToolUse → DENY** (see the decision note below); any other event →
 #      report loudly on stderr + log and allow, because those events have no
 #      deny channel at all.
@@ -77,18 +83,20 @@
 #     evidence than "I asked and could not classify"; it must not be treated
 #     more permissively.
 #   * The wedge objection is answered by the ladder, not waved away. The
-#     objection to fail-closed is that it can brick a workspace. Rungs 3 and 4
+#     objection to fail-closed is that it can brick a workspace. Rungs 3 and 5
 #     above remove the two recoverable breakages from the deny path entirely —
 #     a lost `+x` and a migrated (copy-free) repo both keep full coverage and
-#     never deny. What is left is a genuinely absent guard, i.e. an install that
-#     is broken badly enough that stopping is the correct outcome for a safety
-#     control.
+#     never deny. What is left is a genuinely absent guard — no copy anywhere,
+#     or a `.loom/hooks` link pointing at an install that is not there — i.e. an
+#     install that is broken badly enough that stopping is the correct outcome
+#     for a safety control.
 #   * A silent allow is unfalsifiable; a deny is self-reporting. The deny reason
 #     names the missing path and the exact repair command, so the failure
 #     announces itself instead of being discovered after the damage.
 #
-# Escape hatch: `LOOM_GUARD_WIRING_FAILOPEN=1` in the environment downgrades rung
-# 5's deny to the same loud warn-and-allow the non-PreToolUse events get. It is
+# Escape hatch: `LOOM_GUARD_WIRING_FAILOPEN=1` in the environment downgrades the
+# PreToolUse denies of rungs 4 and 6 to the same loud warn-and-allow the
+# non-PreToolUse events get. It is
 # deliberately an ENVIRONMENT variable and deliberately NOT a `guards.*` config
 # key: a config key lives in a committed file, so a single PR could restore the
 # silent-allow hole for everyone, which is the exact failure mode this file
@@ -161,8 +169,11 @@ HOOK="$ROOT/.loom/hooks/$NAME"
 MACHINE_HOOK="$LOOM_HOME_DIR/defaults/hooks/$NAME"
 
 # ---------- rung 1: the normal path ----------
+# Every rung that runs the hook passes LOOM_PROJECT_ROOT, so the hook's logs
+# land in the consumer whatever directory the hook itself was loaded from —
+# under a linked install that directory is a read-only host tree (#16394).
 if [[ -x "$HOOK" ]]; then
-    exec "$HOOK"
+    LOOM_PROJECT_ROOT="$ROOT" exec "$HOOK"
 fi
 
 # ---------- rung 2: not a Loom workspace -> silent allow (unchanged) ----------
@@ -228,14 +239,36 @@ emit_deny() {
 # reported and one `chmod +x` from gone.
 if [[ -r "$HOOK" ]]; then
     report "$HOOK is not executable (lost its +x bit). Running it via 'bash' so the hook still applies. Repair: chmod +x '$HOOK' (or run .loom/scripts/check-guards-installed.sh --fix)."
-    exec bash "$HOOK"
+    LOOM_PROJECT_ROOT="$ROOT" exec bash "$HOOK"
 fi
 
-# ---------- rung 4: fall back to the machine-level checkout ----------
+# ---------- rung 4: a dangling `.loom/hooks` symlink is a broken install ----------
+#
+# `-L` without `-d`: the entry exists, so the workspace opted into per-repo
+# hooks, but what it points at is not there — a linked install on a host whose
+# install is gone. Nothing under it can run (rungs 1 and 3 already failed), and
+# falling through to the machine-level copy would relocate the coverage this
+# repo believes it has, so it is reported and — for PreToolUse — denied, naming
+# the missing target so the repair is obvious. The `readlink` result is
+# JSON-escaped by json_escape() on the way into the decision, and the log line
+# goes to $ROOT/.loom/logs, which a linked consumer keeps in the repo (#16394).
+if [[ -L "$ROOT/.loom/hooks" && ! -d "$ROOT/.loom/hooks" ]]; then
+    TARGET="$(readlink "$ROOT/.loom/hooks" 2>/dev/null)" || TARGET=""
+    MSG="$NAME cannot run: $ROOT/.loom/hooks is a dangling symlink${TARGET:+ whose target is missing: $TARGET}. This workspace has a .loom/ directory, so it expects Loom's hooks to be present — a link to a missing install is a broken install, not an opt-out. Repair: restore the install the link points at (or re-run scripts/install-loom.sh), then restart Claude Code."
+
+    report "$MSG"
+
+    if [[ "$EVENT" == "PreToolUse" && "${LOOM_GUARD_WIRING_FAILOPEN:-0}" != "1" ]]; then
+        emit_deny "Loom guard hook $MSG  (Set LOOM_GUARD_WIRING_FAILOPEN=1 in the session's environment to downgrade this deny to a warning.)"
+    fi
+    exit 0
+fi
+
+# ---------- rung 5: fall back to the machine-level checkout ----------
 #
 # A repo migrated to machine-level hooks (Epic #3835 Phase 6) carries NO
 # `.loom/hooks/` copies by design; if a stale project-level entry survives the
-# migration, rung 5 would deny a workspace whose guards are in fact running
+# migration, rung 6 would deny a workspace whose guards are in fact running
 # perfectly from the user-scope wiring. So when the machine-level copy is
 # runnable, this rung covers both shapes:
 #
@@ -261,7 +294,7 @@ if [[ -r "$MACHINE_HOOK" ]]; then
     LOOM_PROJECT_ROOT="$ROOT" exec bash "$MACHINE_HOOK"
 fi
 
-# ---------- rung 4b: a consumer-owned hook under .loom-project/hooks/ ----------
+# ---------- rung 5b: a consumer-owned hook under .loom-project/hooks/ ----------
 #
 # The repo's OWN hook — a customized copy of guard-readonly-dirs.sh.template,
 # wired here by hand — lives in the consumer-owned `.loom-project/hooks/`
@@ -283,7 +316,7 @@ if [[ -r "$PROJECT_HOOK" ]]; then
     exec bash "$PROJECT_HOOK"
 fi
 
-# ---------- rung 5: nothing anywhere ----------
+# ---------- rung 6: nothing anywhere ----------
 
 MSG="$NAME is not installed in this Loom workspace (looked for '$HOOK' and '$MACHINE_HOOK'). This workspace has a .loom/ directory, so it expects Loom's hooks to be present — a missing hook here is a broken install, not an opt-out. Repair: re-run scripts/install-loom.sh (or .loom/scripts/check-guards-installed.sh to see the full picture), then restart Claude Code."
 

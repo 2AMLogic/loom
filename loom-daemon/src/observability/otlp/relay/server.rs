@@ -2,7 +2,10 @@
 //!
 //! Hand-rolled over [`tokio::net::TcpListener`] for the same reason
 //! `worker_spawn::egress_proxy::server` and `serve` are: the daemon has no
-//! HTTP framework, and three `POST` paths do not justify adding one.
+//! HTTP framework, and three `POST` paths do not justify adding one. The
+//! framing itself — head, `Content-Length`, `chunked` — is
+//! [`crate::http1_frame`], shared with the egress proxy; what is this
+//! module's is who may speak and what is done with what they send.
 //!
 //! # What a request must be
 //!
@@ -51,6 +54,7 @@ use tokio::net::{TcpListener, TcpStream};
 use super::super::transport::Signal;
 use super::forward::{Batch, RelayQueue};
 use super::sanitize::{self, Encoding};
+use crate::http1_frame::{read_body, read_head, FrameError, Head, MissingLength};
 use crate::observability::agent_relay::Relay;
 
 /// Per-request bounds.
@@ -273,6 +277,17 @@ impl Refusal {
     }
 }
 
+impl From<FrameError> for Refusal {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::Closed => Refusal::Closed,
+            FrameError::BadRequest => Refusal::BadRequest,
+            FrameError::LengthRequired => Refusal::LengthRequired,
+            FrameError::TooLarge => Refusal::TooLarge,
+        }
+    }
+}
+
 /// What an authenticated request head established.
 struct Admitted {
     head: Head,
@@ -284,8 +299,8 @@ struct Admitted {
 
 /// Read the head and authenticate it. Nothing of the body is read.
 async fn admit(stream: &mut TcpStream, receiver: &Receiver) -> Result<Admitted, Refusal> {
-    let (head, leftover) = read_head(stream, receiver.limits.max_head).await?;
-    let head = Head::parse(&head).ok_or(Refusal::BadRequest)?;
+    let (raw, leftover) = read_head(stream, receiver.limits.max_head).await?;
+    let head = Head::parse(&raw).ok_or(Refusal::BadRequest)?;
     let signal = match head.path() {
         "/v1/logs" => Signal::Logs,
         "/v1/metrics" => Signal::Metrics,
@@ -296,18 +311,17 @@ async fn admit(stream: &mut TcpStream, receiver: &Receiver) -> Result<Admitted, 
         return Err(Refusal::MethodNotAllowed);
     }
     // Attribution: the token, and only the token, names the session.
-    let bound = head
-        .bearer()
+    let bound = bearer(&head)
         .and_then(|token| receiver.relay.authorize(token))
         .ok_or(Refusal::Unauthorized)?;
     if head
-        .header("content-encoding")?
+        .single_header("content-encoding")?
         .is_some_and(|value| !value.trim().eq_ignore_ascii_case("identity"))
     {
         return Err(Refusal::UnsupportedMedia);
     }
     let encoding = head
-        .header("content-type")?
+        .single_header("content-type")?
         .and_then(Encoding::from_content_type)
         .ok_or(Refusal::UnsupportedMedia)?;
     Ok(Admitted {
@@ -333,7 +347,7 @@ async fn handle(stream: &mut TcpStream, receiver: &Receiver) -> Result<Encoding,
     } = admitted;
     let body = tokio::time::timeout(
         receiver.limits.read_timeout,
-        read_body(stream, &head, leftover, receiver.limits.max_body),
+        read_body(stream, &head, leftover, receiver.limits.max_body, MissingLength::RequireLength),
     )
     .await
     .map_err(|_| Refusal::Timeout)??;
@@ -386,187 +400,12 @@ async fn handle(stream: &mut TcpStream, receiver: &Receiver) -> Result<Encoding,
     Ok(encoding)
 }
 
-/// A parsed request head. Header names are lower-cased.
-struct Head {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-}
-
-impl Head {
-    fn parse(raw: &str) -> Option<Self> {
-        let mut lines = raw.split("\r\n");
-        let mut parts = lines.next()?.split(' ');
-        let method = parts.next().filter(|m| !m.is_empty())?.to_string();
-        let target = parts.next().filter(|t| !t.is_empty())?.to_string();
-        if !parts.next()?.starts_with("HTTP/1.") || parts.next().is_some() {
-            return None;
-        }
-        let mut headers = Vec::new();
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            let (name, value) = line.split_once(':')?;
-            if name.is_empty() || name.contains(|c: char| c.is_ascii_whitespace()) {
-                return None;
-            }
-            headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
-        }
-        Some(Head {
-            method,
-            target,
-            headers,
-        })
-    }
-
-    /// The target's path, without a query.
-    fn path(&self) -> &str {
-        self.target.split('?').next().unwrap_or_default()
-    }
-
-    /// The single value of `name`, `None` when absent. A repeated header is
-    /// refused: which copy wins is exactly the ambiguity request smuggling
-    /// needs.
-    fn header(&self, name: &str) -> Result<Option<&str>, Refusal> {
-        let mut values = self
-            .headers
-            .iter()
-            .filter(|(header, _)| header == name)
-            .map(|(_, value)| value.as_str());
-        let first = values.next();
-        if values.next().is_some() {
-            return Err(Refusal::BadRequest);
-        }
-        Ok(first)
-    }
-
-    /// The `Authorization: Bearer` credential, when there is exactly one.
-    fn bearer(&self) -> Option<&str> {
-        let value = self.header("authorization").ok()??;
-        let (scheme, token) = value.split_once(' ')?;
-        let token = token.trim();
-        (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
-    }
-}
-
-/// Read up to the blank line that ends the head. Returns the head and any
-/// body bytes that arrived with it.
-async fn read_head(stream: &mut TcpStream, max_head: usize) -> Result<(String, Vec<u8>), Refusal> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        if let Some(end) = find(&buffer, b"\r\n\r\n") {
-            let head = String::from_utf8(buffer.get(..end).unwrap_or_default().to_vec())
-                .map_err(|_| Refusal::BadRequest)?;
-            let leftover = buffer.get(end + 4..).unwrap_or_default().to_vec();
-            return Ok((head, leftover));
-        }
-        if buffer.len() > max_head {
-            return Err(Refusal::TooLarge);
-        }
-        let read = stream.read(&mut chunk).await.map_err(|_| Refusal::Closed)?;
-        if read == 0 {
-            return Err(Refusal::Closed);
-        }
-        buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
-    }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-/// Read more of the request into `buffer`.
-async fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Result<(), Refusal> {
-    let mut chunk = [0u8; 16 * 1024];
-    let read = stream.read(&mut chunk).await.map_err(|_| Refusal::Closed)?;
-    if read == 0 {
-        return Err(Refusal::Closed);
-    }
-    buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
-    Ok(())
-}
-
-/// Read the body, never buffering more than `max_body` of it. A declared
-/// length over the cap is refused before anything is read.
-async fn read_body(
-    stream: &mut TcpStream,
-    head: &Head,
-    leftover: Vec<u8>,
-    max_body: usize,
-) -> Result<Vec<u8>, Refusal> {
-    let length = head.header("content-length")?;
-    match head.header("transfer-encoding")? {
-        Some(encoding) => {
-            // Both framings at once is ambiguous; anything but plain
-            // `chunked` is a coding this receiver does not implement.
-            if length.is_some() || !encoding.eq_ignore_ascii_case("chunked") {
-                return Err(Refusal::BadRequest);
-            }
-            read_chunked(stream, leftover, max_body).await
-        }
-        None => {
-            let length: usize = length
-                .ok_or(Refusal::LengthRequired)?
-                .parse()
-                .map_err(|_| Refusal::BadRequest)?;
-            if length > max_body {
-                return Err(Refusal::TooLarge);
-            }
-            let mut body = leftover;
-            while body.len() < length {
-                fill(stream, &mut body).await?;
-            }
-            body.truncate(length);
-            Ok(body)
-        }
-    }
-}
-
-/// Decode a `chunked` body, capped at `max_body` decoded bytes. Trailers are
-/// not read: nothing after the terminating chunk is needed.
-async fn read_chunked(
-    stream: &mut TcpStream,
-    mut buffer: Vec<u8>,
-    max_body: usize,
-) -> Result<Vec<u8>, Refusal> {
-    /// A chunk-size line longer than this is not a chunk-size line.
-    const MAX_SIZE_LINE: usize = 256;
-    let mut body = Vec::new();
-    loop {
-        let line_end = loop {
-            if let Some(end) = find(&buffer, b"\r\n") {
-                break end;
-            }
-            if buffer.len() > MAX_SIZE_LINE {
-                return Err(Refusal::BadRequest);
-            }
-            fill(stream, &mut buffer).await?;
-        };
-        let line = std::str::from_utf8(buffer.get(..line_end).unwrap_or_default())
-            .map_err(|_| Refusal::BadRequest)?;
-        let size = line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size, 16).map_err(|_| Refusal::BadRequest)?;
-        buffer.drain(..line_end + 2);
-        if size == 0 {
-            return Ok(body);
-        }
-        if size > max_body.saturating_sub(body.len()) {
-            return Err(Refusal::TooLarge);
-        }
-        // `size` is bounded by `max_body` here, so this cannot overflow.
-        while buffer.len() < size + 2 {
-            fill(stream, &mut buffer).await?;
-        }
-        body.extend_from_slice(buffer.get(..size).unwrap_or_default());
-        if buffer.get(size..size + 2) != Some(b"\r\n".as_slice()) {
-            return Err(Refusal::BadRequest);
-        }
-        buffer.drain(..size + 2);
-    }
+/// The `Authorization: Bearer` credential, when there is exactly one.
+fn bearer(head: &Head) -> Option<&str> {
+    let value = head.single_header("authorization").ok()??;
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// Write a response and close. A success answers in the request's own

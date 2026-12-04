@@ -204,9 +204,7 @@ impl DaemonPauseHost {
     }
 
     fn roots(&self) -> Vec<PathBuf> {
-        crate::workspace_registry::WorkspaceRegistry::load_default()
-            .unwrap_or_default()
-            .effective_roots(&self.fallback_root)
+        crate::workspace_registry::WorkspaceRegistry::load_effective_roots(&self.fallback_root)
     }
 }
 

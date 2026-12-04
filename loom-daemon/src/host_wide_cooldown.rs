@@ -25,6 +25,18 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Why a pass still inside its cooldown window is deferred: the seconds since
+/// the last run, or `None` when the pass is eligible (first run, backwards
+/// clock step or the exact boundary).
+pub(crate) fn deferred_reason(
+    last: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    min_interval_secs: u64,
+) -> Option<String> {
+    active_since_secs(last, now, min_interval_secs)
+        .map(|since| format!("a pass ran {since}s ago (cooldown {min_interval_secs}s)"))
+}
+
 /// One timestamp for a pass that walks host-wide resources.
 pub(crate) struct HostWideCooldown {
     last_evaluated_at: Mutex<Option<DateTime<Utc>>>,
@@ -74,14 +86,17 @@ impl PerRepoCooldown {
         }
     }
 
+    fn last_run(&self, repo_root: &Path) -> Option<DateTime<Utc>> {
+        lock(&self.last_run).get(repo_root).copied()
+    }
+
     pub(crate) fn active_since_secs(
         &self,
         repo_root: &Path,
         now: DateTime<Utc>,
         min_interval_secs: u64,
     ) -> Option<i64> {
-        let last = lock(&self.last_run).get(repo_root).copied();
-        active_since_secs(last, now, min_interval_secs)
+        active_since_secs(self.last_run(repo_root), now, min_interval_secs)
     }
 
     pub(crate) fn deferred_reason(
@@ -90,8 +105,7 @@ impl PerRepoCooldown {
         now: DateTime<Utc>,
         min_interval_secs: u64,
     ) -> Option<String> {
-        self.active_since_secs(repo_root, now, min_interval_secs)
-            .map(|since| format!("a pass ran {since}s ago (cooldown {min_interval_secs}s)"))
+        deferred_reason(self.last_run(repo_root), now, min_interval_secs)
     }
 
     pub(crate) fn record(&self, repo_root: &Path, now: DateTime<Utc>) {
@@ -175,6 +189,22 @@ mod tests {
             assert_eq!(pass.active_since_secs(repo, now, 60), None);
         }
         assert_eq!(pass.active_since_secs(repo, t(0), 0), None);
+    }
+
+    #[test]
+    fn deferred_reason_names_the_seconds_only_while_the_window_is_active() {
+        let pass = PerRepoCooldown::new();
+        let repo = Path::new("repo");
+        assert_eq!(deferred_reason(None, t(0), 60), None);
+        pass.record(repo, t(0));
+        let reason = "a pass ran 30s ago (cooldown 60s)";
+        assert_eq!(deferred_reason(Some(t(0)), t(30), 60).as_deref(), Some(reason));
+        assert_eq!(pass.deferred_reason(repo, t(30), 60).as_deref(), Some(reason));
+        for now in [t(60), t(61), t(-1)] {
+            assert_eq!(deferred_reason(Some(t(0)), now, 60), None);
+            assert_eq!(pass.deferred_reason(repo, now, 60), None);
+        }
+        assert_eq!(deferred_reason(Some(t(0)), t(30), 0), None);
     }
 
     #[test]

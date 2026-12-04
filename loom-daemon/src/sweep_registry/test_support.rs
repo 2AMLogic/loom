@@ -86,6 +86,10 @@ pub(crate) fn touch_sweep_command(workspace: &Path) {
     let dir = workspace.join(".claude").join("commands").join("loom");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("sweep.md"), "# /loom:sweep (test fixture)\n").unwrap();
+    let scripts = workspace.join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("worktree.sh"), crate::install_compat::STRICT_BUILDER_CAPABILITY)
+        .unwrap();
     install_runtime_admission_fixture(workspace);
 }
 
@@ -556,25 +560,12 @@ pub(crate) fn insert_clean_exit_running(
     let sweep_id = format!("sweep-issue-{issue}-no-progress-{seq}");
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(issue),
             pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-        },
+            registry.compute_log_path(issue),
+        ),
     );
     registry.children.insert(sweep_id.clone(), child);
     sweep_id
@@ -674,23 +665,13 @@ pub(crate) fn insert_running_at(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid: std::process::id(), // any live-looking pid; list() never probes liveness
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                std::process::id(), // any live-looking pid; list() never probes liveness
+                registry.compute_log_path(issue),
+            )
         },
     );
     sweep_id
@@ -714,23 +695,13 @@ pub(crate) fn insert_running_with_pid_at(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                pid,
+                registry.compute_log_path(issue),
+            )
         },
     );
     sweep_id
@@ -778,23 +749,13 @@ pub(crate) fn insert_dead_running_at(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                2_147_483_640, // ~i32::MAX, almost certainly dead
+                registry.compute_log_path(issue),
+            )
         },
     );
     sweep_id
@@ -1220,26 +1181,17 @@ pub(crate) fn insert_terminal_issue(
     reg.entries.insert(
         sid.to_string(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sid.to_string(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_log_path(issue),
-            idempotency_key: None,
-            started_at: Utc::now(),
             state: SweepState::Exited {
                 code: None,
                 at: Utc::now(),
             },
-            latest_phase: None,
             pr_number: pr,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sid.to_string(),
+                SweepKind::Issue(issue),
+                2_147_483_640,
+                reg.compute_log_path(issue),
+            )
         },
     );
 }
@@ -2133,8 +2085,9 @@ pub(crate) fn posted_lease_yield(gh_calls: &str) -> bool {
 
 /// Like [`lease_order_dispatch_registry`], but its fake `gh` ALSO answers the
 /// two forge reads [`crate::claim_reconciliation::forge::reconcile_workspace`]
-/// needs — `gh api --include <listing-url>` ([`crate::forge_listing::list_issues_cached`],
-/// which `list_building_issues` wraps) and the `.../comments` lease query
+/// needs — `gh api --include <listing-url>`
+/// ([`crate::forge_listing::list_issues_only_cached_as`], which
+/// `list_building_issues` wraps) and the `.../comments` lease query
 /// ([`crate::claim_reconciliation::forge::fetch_freshest_lease_updated_at`];
 /// since #9548 it reads the same NDJSON, author included, as
 /// [`super::guards::SweepRegistry::read_lease_comments`], so one store answers
@@ -2299,23 +2252,13 @@ pub(crate) fn insert_dead_running_entry(reg: &mut SweepRegistry, issue: u32, swe
     reg.entries.insert(
         sweep_id.to_string(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.to_string(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_641,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_log_path(issue),
-            idempotency_key: None,
             started_at: Utc::now() - chrono::Duration::seconds(5),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.to_string(),
+                SweepKind::Issue(issue),
+                2_147_483_641,
+                reg.compute_log_path(issue),
+            )
         },
     );
 }
