@@ -350,7 +350,7 @@ impl Fixture {
             docs_worktree: self.wt.clone(),
             gh_program: self.writable.gh.clone(),
             knobs: self.knobs(),
-            pressure: PoolPressure::At(0.0),
+            read_pressure: |_| PoolPressure::At(0.0),
         }
     }
 
@@ -981,7 +981,9 @@ fn a_tick_with_a_delta_commits_rechecks_pushes_and_opens_the_pr_with_the_rendere
 #[serial_test::serial]
 fn nothing_staged_releases_the_lock_and_never_reads_pressure() {
     let fx = Fixture::new();
-    let (result, out) = run(&fx.env());
+    let mut env = fx.env();
+    env.read_pressure = |_| panic!("empty tick read pool pressure");
+    let (result, out) = run(&env);
     result.unwrap();
 
     assert_eq!(out, "No document changes to commit.\n");
@@ -1227,7 +1229,7 @@ fn pressure_inside_the_ceiling_discards_the_diff_and_defers() {
     ));
     fx.edit("WORK_LOG.md", edited_work_log());
     let mut env = fx.env();
-    env.pressure = PoolPressure::At(0.75);
+    env.read_pressure = |_| PoolPressure::At(0.75);
     let (result, out) = run(&env);
     result.unwrap();
 
@@ -1271,7 +1273,7 @@ fn pressure_past_the_ceiling_files_anyway() {
     ));
     fx.edit("WORK_LOG.md", edited_work_log());
     let mut env = fx.env();
-    env.pressure = PoolPressure::At(0.99);
+    env.read_pressure = |_| PoolPressure::At(0.99);
     let (result, out) = run(&env);
     result.unwrap();
     assert!(out.contains("-- filing anyway."), "{out}");

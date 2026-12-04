@@ -41,9 +41,9 @@
 #   guide_docs_pr_hook <body>
 #       Installs an executable .loom/docs-post-stage.sh with <body> as its code.
 #
-#   guide_docs_pr_run [docs-worktree]
-#       Runs the verb from the workspace root, as the role runner starts a
-#       tick. Captures stdout+stderr in GDP_OUT and the exit status in GDP_RC.
+#   guide_docs_pr_run [docs-worktree] [caller-directory]
+#       Runs the verb from the caller directory (default: workspace root).
+#       Captures stdout+stderr in GDP_OUT and the exit status in GDP_RC.
 #
 # Hermetic: no forge, no network, no credential. `gh` is the stub through
 # LOOM_GH_BIN, the token pool is an empty fixture directory through
@@ -202,7 +202,7 @@ guide_docs_pr_run() {
     GDP_RC=0
     # shellcheck disable=SC2034
     GDP_OUT="$(
-        cd "$GDP_ROOT" &&
+        cd "${2:-$GDP_ROOT}" &&
             env -u LOOM_REPO -u GH_REPO LOOM_WORKTREE_ROOT= LOOM_CONFIG_DEFAULTS_FILE= \
                 LOOM_GH_BIN="$GDP_ROOT/.git/loom-write-scope/gh" \
                 LOOM_INSTALLATION_SNAPSHOT=0 LOOM_WRITE_SCOPE_CACHE_DIR="$GDP_ROOT/.git/loom-write-scope/cache" \

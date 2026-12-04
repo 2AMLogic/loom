@@ -241,6 +241,36 @@ for knob in LOOM_GUIDE_POOL_PRESSURE_THRESHOLD LOOM_GUIDE_POOL_PRESSURE_MAX_DEFE
     lock release || exit 1
 done
 
+echo "Test 13: Step 5 uses the owning workspace from a subdirectory"
+rearm
+git -C "$GDP_WT" restore WORK_LOG.md || exit 1
+mkdir -p "$GDP_ROOT/notes"
+echo '{"guide":{"docsMaintenance":{"pinnedPaths":["README.md"]}}}' > "$GDP_ROOT/.loom/config.json"
+echo "pending evidence change" >> "$GDP_WT/README.md"
+lock acquire || exit 1
+guide_docs_pr_run "../.loom/worktrees/docs-guide" "$GDP_ROOT/notes"
+assert_eq "0" "$GDP_RC" "a relative Guide worktree path resolves from the caller"
+assert_contains "$GDP_OUT" "No document changes to commit." "a pinned edit alone leaves the tick empty"
+assert_eq "" "$(staged)" "the pinned README stays out of the commit"
+assert_eq " M README.md" "$(git -C "$GDP_WT" status --porcelain --untracked-files=no)" "the pinned edit stays in the worktree"
+assert_eq "0" "$(grep -c '^gh:pr create' "$GDP_CALLS")" "no PR is opened for a pinned edit"
+if lock acquire; then
+    pass "the next tick can acquire the workspace lock"
+else
+    fail "the workspace lock is still held after the empty tick"
+fi
+echo "publish this update" >> "$GDP_WT/WORK_PLAN.md"
+guide_docs_pr_run "$GDP_WT" "$GDP_ROOT/notes"
+assert_eq "0" "$GDP_RC" "an absolute Guide worktree path also works from the subdirectory"
+assert_eq "WORK_PLAN.md" "$(staged)" "the tick publishes only the unpinned document"
+assert_contains "$(cat "$GDP_CALLS")" "telemetry:record --pr 123" "the workspace telemetry script records the PR"
+if lock acquire; then
+    pass "the publishing tick released the workspace lock"
+else
+    fail "the workspace lock is still held after publishing"
+fi
+lock release || exit 1
+
 echo ""
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 [[ "$TESTS_FAILED" -eq 0 ]]

@@ -168,7 +168,8 @@ pub(crate) struct CreateDocsPrArgs {
 
 impl CreateDocsPrArgs {
     pub(crate) fn run(self) -> Result<()> {
-        let root = std::env::current_dir().context("resolve the working directory")?;
+        let root =
+            crate::repo_root::find_repo_root_from_cwd().context("locate the Guide workspace")?;
         with_lock_release(&root, &mut std::io::stdout().lock(), |log| {
             let config = DocsMaintenanceConfig::load(&root);
             let knobs = Knobs::resolve(|key| std::env::var(key).ok(), &config)?;
@@ -180,7 +181,7 @@ impl CreateDocsPrArgs {
                 docs_worktree,
                 gh_program: crate::write_scope::default_gh(),
                 knobs,
-                pressure: pool_pressure(&root),
+                read_pressure: pool_pressure,
             };
             run_steps(&env, log)
         })
@@ -192,7 +193,7 @@ impl CreateDocsPrArgs {
 /// fixture so nothing here reads process-global state.
 #[derive(Debug, Clone)]
 pub(crate) struct DocsPrEnv {
-    /// The tick's working directory: the workspace root holding
+    /// The owning workspace root holding
     /// `.loom/config.json` and the `.loom/scripts/` the verb calls.
     pub(crate) root: PathBuf,
     /// `--docs-worktree`: the Guide docs worktree.
@@ -200,8 +201,8 @@ pub(crate) struct DocsPrEnv {
     /// The same executable probes write permission and performs the forge calls.
     pub(crate) gh_program: PathBuf,
     pub(crate) knobs: Knobs,
-    /// The pool-pressure reading for this run.
-    pub(crate) pressure: PoolPressure,
+    /// Read the workspace's ranking only after staging finds a change.
+    pub(crate) read_pressure: fn(&Path) -> PoolPressure,
 }
 
 /// The `guide.docsMaintenance` settings and test seams the verb honours,
@@ -498,7 +499,8 @@ fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
 
     // Below the threshold there is nothing to decide and the merge clock is
     // never read.
-    if let Some(reason) = pressure_reason(env.pressure, env.knobs.pool_pressure_threshold) {
+    let pressure = (env.read_pressure)(&env.root);
+    if let Some(reason) = pressure_reason(pressure, env.knobs.pool_pressure_threshold) {
         match pressure_verdict(
             reason,
             last_docs_merge_epoch(env),
@@ -569,8 +571,7 @@ fn ensure_docs_worktree(root: &Path, docs_worktree: &Path) -> Result<()> {
             docs_worktree.display()
         );
     }
-    let workspace = crate::repo_root::find_repo_root(root).context("locate the Guide workspace")?;
-    let worktrees = crate::worktree_root::worktree_root_readable(&workspace);
+    let worktrees = crate::worktree_root::worktree_root_readable(root);
     // Resolve the parent only: a docs-guide symlink to a sibling is not the slot.
     let slot = worktrees
         .canonicalize()
@@ -578,7 +579,7 @@ fn ensure_docs_worktree(root: &Path, docs_worktree: &Path) -> Result<()> {
         .join("docs-guide");
     if docs_worktree != slot
         || !docs_worktree.join(".git").is_file()
-        || !crate::worktree_ops::clean::registered_worktree_paths(&workspace)
+        || !crate::worktree_ops::clean::registered_worktree_paths(root)
             .is_some_and(|paths| paths.contains(docs_worktree))
     {
         bail!(
