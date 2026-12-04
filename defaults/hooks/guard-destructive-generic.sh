@@ -9168,9 +9168,18 @@ _extract_rm_targets_scan() {
     }
     # A definition replaces the operands and directory recorded for its name.
     # Calls seen before this header have already emitted their operands.
-    function define_fn(name,   frame, depth, body_off) {
+    function define_fn(name,   frame, depth, body_off, sc) {
+        # The caller shell keeps its binding until a replacement runs there:
+        # a definition inside a function body or a subshell shadows it only
+        # for that scope. A body is installed in the caller when the
+        # enclosing function is called (install_fn); a subshell definition
+        # is dropped when the subshell closes.
+        sc = def_scope()
+        if (sc != "") shadow_save(sc, name)
         delete fn_tok[name]
         delete fn_base[name]
+        delete pend_list[name]
+        fn_def[name] = 1
 
         # Plain groups share the enclosing shell. Only a brace-bodied
         # function can leave its new definition and directory in the caller.
@@ -9186,7 +9195,70 @@ _extract_rm_targets_scan() {
         if (body_off && cdlink && !cdunres && curcwd ~ /^\//)
             fn_base[name] = curcwd
     }
+    # Scope a definition made here takes effect in, or "" for the top-level
+    # shell. "F:<n>": the body of brace frame n. "S:<n>": subshell level n
+    # (a subshell-bodied function, or a ( ) group, even inside a body).
+    function def_scope(   frame, esd) {
+        esd = sdepth + lead
+        frame = fdepth
+        while (frame > 0 && fn_kind[frame] == "g") frame--
+        if (frame > 0 && fn_kind[frame] == "b" && esd == fn_sd[frame]) return "F:" frame
+        if (esd > 0) return "S:" esd
+        return ""
+    }
+    # A binding is the recorded operands, call directory and pending nested
+    # definitions of one function name, saved to / loaded from a named slot.
+    function bind_save(slot, name) {
+        if (name in fn_tok) { B_ht[slot, name] = 1; B_t[slot, name] = fn_tok[name] } else B_ht[slot, name] = 0
+        if (name in fn_base) { B_hb[slot, name] = 1; B_b[slot, name] = fn_base[name] } else B_hb[slot, name] = 0
+        B_hd[slot, name] = (name in fn_def)
+        if (name in pend_list) { B_hp[slot, name] = 1; B_p[slot, name] = pend_list[name] } else B_hp[slot, name] = 0
+    }
+    function bind_load(slot, name) {
+        if (B_ht[slot, name]) fn_tok[name] = B_t[slot, name]; else delete fn_tok[name]
+        if (B_hb[slot, name]) fn_base[name] = B_b[slot, name]; else delete fn_base[name]
+        if (B_hd[slot, name]) fn_def[name] = 1; else delete fn_def[name]
+        if (B_hp[slot, name]) pend_list[name] = B_p[slot, name]; else delete pend_list[name]
+    }
+    # Remember the binding a scope found, the first time it redefines name.
+    function shadow_save(sc, name) {
+        if ((sc, name) in sh_has) return
+        sh_has[sc, name] = 1
+        sh_list[sc] = sh_list[sc] " " name
+        bind_save(sc, name)
+    }
+    # Close a scope: put back every binding it shadowed. A brace body keeps
+    # what it defined as pending on its own name (owner), for install_fn.
+    function shadow_restore(sc, owner,   n, arr, i, nm) {
+        n = split(sh_list[sc], arr, " ")
+        for (i = 1; i <= n; i++) {
+            nm = arr[i]
+            delete sh_has[sc, nm]
+            # A name with no earlier binding has nothing to preserve: its
+            # definition stays in force (the conservative reading).
+            if (!B_hd[sc, nm]) continue
+            if (owner != "") {
+                bind_save("P:" owner, nm)
+                if (index(" " pend_list[owner] " ", " " nm " ") == 0) pend_list[owner] = pend_list[owner] " " nm
+            }
+            bind_load(sc, nm)
+        }
+        delete sh_list[sc]
+    }
+    # A call of owner runs its body in the calling shell: the definitions
+    # the body makes now take effect there.
+    function install_fn(owner,   n, arr, i, nm, sc) {
+        if (!(owner in pend_list)) return
+        n = split(pend_list[owner], arr, " ")
+        for (i = 1; i <= n; i++) {
+            nm = arr[i]
+            sc = def_scope()
+            if (sc != "") shadow_save(sc, nm)
+            bind_load("P:" owner, nm)
+        }
+    }
     function pop_fn() {
+        if (fn_kind[fdepth] == "b") shadow_restore("F:" fdepth, fn_name[fdepth])
         # A plain group runs its body: a cd inside it really moved the
         # directory, so its `}` keeps the #15169 rule instead of restoring.
         if (fn_kind[fdepth] != "g" || off == fn_off[fdepth]) {
@@ -9404,12 +9476,14 @@ _extract_rm_targets_scan() {
                 # relative rm operands resolve in THIS directory, not the one
                 # in effect where the body was written.
                 wd = seg; sub(/[ \t].*$/, "", wd)
+                if (wd != "") install_fn(wd)
                 if (wd != "" && (wd in fn_tok)) replay_fn(wd)
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
                 curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
                 off = st_off[sdepth]
+                shadow_restore("S:" sdepth, "")
                 sdepth--
             }
             # A subshell-bodied definition closes with the `)` of the subshell

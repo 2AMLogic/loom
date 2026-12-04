@@ -407,6 +407,21 @@ assert_allow "#16365+#16191: a subshell-bodied function does not move the caller
     'g() { :; }; f() ( cd /usr && g() { rm -f x; }; ); f; g' "$REPO_ROOT"
 assert_allow "#16365+#16191: a cd confined to a nested subshell does not move the enclosing body" \
     'g() { :; }; f() { (cd /usr && g() { rm -f x; }; :); }; f; g' "$REPO_ROOT"
+# The calling shell keeps its binding until a replacement runs in it (judge
+# finding on 61b7551ba): a header inside a body that is only defined, or
+# inside a subshell, must not replace the caller operands.
+assert_allow "#16365: a nested redefinition in a never-called body keeps the caller binding" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: the same redefinition takes effect once the body has been called" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; configure; g' '/usr/fixture-note$' "$REPO_ROOT"
+assert_allow "#16365: a call of the old binding before the body runs stays harmless" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; g; cd /usr && g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a subshell redefinition leaves the parent binding in force" \
+    'g() { rm -f a; }; (g() { :; }); cd /usr && g' '/usr/a$' "$REPO_ROOT"
+assert_allow "#16365: a subshell redefinition does not reach the parent" \
+    'g() { :; }; (g() { rm -f a; }); cd /usr && g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a call inside the subshell sees its own redefinition" \
+    '( g() { rm -f a; }; cd /usr && g )' '/usr/a$' "$REPO_ROOT"
 # Row 2 (false deny): a second `name() { … }` header resets the record.
 assert_allow "#16365: a redefined function does not replay the operands of its first body" \
     'f() { rm -f local-note; }; f() { echo x; }; cd /usr && f' "$REPO_ROOT"
