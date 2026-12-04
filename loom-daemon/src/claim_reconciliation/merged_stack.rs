@@ -1,23 +1,20 @@
-//! Stacked children of a parent that merged outside `merge-pr.sh` (#14903,
-//! child of #14900): the daemon-side counterpart of the shell's post-merge
-//! stacked reconcile, for a merge the shell never made — and for the children
-//! the shell's own pass deferred because a Builder was still active.
+//! The daemon reconciles stacked children of any merged parent it observes,
+//! whether the merge came from `merge-pr.sh`, a merge queue, or the forge UI
+//! (#14903, #14905).
 //!
 //! # The gap this closes
 //!
-//! `merge-pr.sh` brackets every merge it makes with stacked-child care: the
-//! pre-merge guard pins the parent tip to `refs/loom/parent/<branch>`
-//! ([`crate::merge_pr::stacked_children`]), the post-merge pass rebases or
-//! defers each child ([`crate::merge_pr::stacked_reconcile`]), and the
-//! pre-delete pass retargets every remaining child before the branch ref is
-//! removed ([`crate::merge_pr::retarget_children`]). A merge made directly on
-//! the forge — GitHub's own merge button, a queue-merged PR, a human — runs
-//! none of that. With `delete_branch_on_merge` the branch and the child
-//! relationship vanish synchronously inside the merge call: GitHub retargets
-//! each open child onto the parent's own base, but nothing rebases it, so the
-//! child still carries the parent's (now squash-merged) commits on top of a
-//! base that already contains their content. Without auto-delete the children
-//! keep targeting a branch whose PR is merged and will never advance.
+//! Before an attended merge, `merge-pr.sh` pins the stacked parent's tip to
+//! `refs/loom/parent/<branch>` ([`crate::merge_pr::stacked_children`]).
+//! Before deleting the branch, the script retargets any remaining children
+//! ([`crate::merge_pr::retarget_children`]). If no daemon watches the
+//! workspace, the script tells the operator to run
+//! `./.loom/scripts/reconcile-stack.sh <child-pr> <parent-branch>` for each child.
+//!
+//! With `delete_branch_on_merge`, GitHub moves each open child onto the
+//! parent's base when it deletes the branch. After a squash merge, the child
+//! still carries the original parent commits. If the branch survives, a
+//! child can still target it after the parent's PR has merged.
 //!
 //! This pass runs inside the per-workspace reconciliation tick, AFTER
 //! [`super::pass_loop::merge_observation`] so a merge observed this tick is
@@ -40,9 +37,7 @@
 //!   commits or one of the best common ancestors with the default branch —
 //!   while the merge commit is not an ancestor of it: exactly the state "was
 //!   stacked on that parent, has not been replayed onto the merged default
-//!   branch". A child that already contains the merge commit has been
-//!   reconciled (by the shell, by hand, or by an earlier tick) and is left
-//!   alone.
+//!   branch". A child that already contains the merge commit needs no replay.
 //!
 //! # Parent-tip evidence: preserve or positively recover
 //!
@@ -57,25 +52,23 @@
 //! ancestry check ([`super::orphan_stack_git::guarded_replay`]) is what makes
 //! a wrong boundary refuse rather than replay the wrong range.
 //!
-//! # Defer vs retarget-before-delete — the distinction is kept
+//! # Child rebases and base changes
 //!
-//! The shell's two decisions stay exactly where they were, and this pass
-//! keeps them apart the same way: a Builder-active child
-//! ([`crate::merge_pr::reconcile::child_route`] + [`route_with_lease`], the
-//! stacked-reconcile decision) gets its rebase DEFERRED and one comment; a
-//! child whose base must move gets a RETARGET. This pass never deletes a
-//! branch ref, so the shell's pre-delete guard — including its unanswered
-//! final child query keeping the branch — remains the only path that can.
+//! In rebase mode, this pass uses [`crate::merge_pr::reconcile::child_route`]
+//! and [`crate::merge_pr::reconcile::route_with_lease`] to defer a child with
+//! an active Builder and post one deferral comment. In merge mode it only
+//! retargets children that still use the parent branch as their base.
+//! Separately, the shell's pre-delete guard keeps the parent branch if it
+//! cannot confirm that all children have been retargeted.
 //!
-//! # Idempotency and overlap with the shell
+//! # Idempotency
 //!
 //! A restacked child contains the merge commit afterwards, so no record
 //! matches it again (no duplicate push); a retargeted child's base is the
-//! default branch, so the still-based discovery no longer matches it. The
-//! deferral comment is deduplicated against BOTH bodies — this pass's and the
-//! shell's byte-frozen [`crate::merge_pr::reconcile::defer_comment`], which
-//! share their heading and hand command — so a shell deferral followed by a
-//! tick (or vice versa) posts one comment, not two. A push whose retarget
+//! default branch, so the still-based discovery no longer matches it.
+//! Before posting a deferral, the daemon looks for the heading and manual
+//! command shared by its own comment and the retired shell's
+//! [`crate::merge_pr::reconcile::defer_comment`]. A push whose retarget
 //! failed leaves a pushed marker naming the new head, and the next tick
 //! retries the retarget alone instead of misreading the rebased branch as a
 //! rewritten parent (the #12769 shape).
@@ -94,11 +87,12 @@
 //! role-runner shard the orphan pass takes (#10634).
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::open_pr_listing::RestPull;
 use super::orphan_stack as orphan;
 use super::orphan_stack_git as git;
+use super::stack_reconcile::{self, GhStackForge, StackForgeOps};
 use crate::branch_update::Strategy;
 use crate::merge_pr::reconcile::{
     child_route, issue_from_branch, route_with_lease, LeaseState, Route,
@@ -108,9 +102,8 @@ use crate::merge_pr::stacked_children::{is_stackable_parent_branch, pin_ref, try
 /// Kill switch for this pass (`0`/`false`/`no`/`off` disables). Defaults ON.
 pub const MERGED_STACK_ENABLED_ENV: &str = "LOOM_MERGED_STACK_RECONCILE";
 
-/// Prefix of the marker on a deferral comment (this pass's own; the shell's
-/// byte-frozen deferral is matched by content instead — see
-/// [`defer_already_posted`]).
+/// Marker for this pass's deferral comments. [`defer_already_posted`] also
+/// recognizes deferrals left by the retired shell implementation.
 pub const DEFERRED_MARKER_PREFIX: &str = "<!-- loom:merged-stack deferred";
 
 /// Prefix of the marker on the comment that reports a successful restack.
@@ -128,15 +121,12 @@ pub const PUSHED_MARKER_PREFIX: &str = "<!-- loom:merged-stack pushed";
 pub const FLAGGED_MARKER_PREFIX: &str = "<!-- loom:merged-stack flagged";
 
 /// How many stack levels above a restacked child are replayed in one pass.
-pub const MAX_CASCADE_DEPTH: usize = 8;
+pub const MAX_CASCADE_DEPTH: usize = stack_reconcile::MAX_CASCADE_DEPTH;
 
 /// Is this pass enabled? See [`MERGED_STACK_ENABLED_ENV`].
 #[must_use]
 pub fn merged_stack_enabled() -> bool {
-    match std::env::var(MERGED_STACK_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(MERGED_STACK_ENABLED_ENV)
 }
 
 /// The recorded identity of one merged parent, from whichever discovery
@@ -214,43 +204,30 @@ pub fn deferred_marker(parent: u32, branch: &str) -> String {
 /// it names it as the pushed head.
 #[must_use]
 pub fn pushed_marker(parent: u32, old_head: &str, new_head: &str) -> String {
-    format!("{PUSHED_MARKER_PREFIX} parent={parent} old={old_head} new={new_head} -->")
+    stack_reconcile::pushed_marker(PUSHED_MARKER_PREFIX, parent, old_head, new_head)
 }
 
 /// If an earlier pass already pushed this child's replay and only its retarget
 /// failed, the head it had before that push.
 #[must_use]
 pub fn pushed_earlier(bodies: &[String], parent: u32, head: &str) -> Option<String> {
-    let suffix = format!(" new={head} -->");
-    let prefix = format!("{PUSHED_MARKER_PREFIX} parent={parent} old=");
-    bodies.iter().find_map(|b| {
-        b.lines().find_map(|l| {
-            let old = l.trim().strip_prefix(&prefix)?.strip_suffix(&suffix)?;
-            (!old.is_empty() && !old.contains(' ')).then(|| old.to_string())
-        })
-    })
+    stack_reconcile::pushed_earlier(PUSHED_MARKER_PREFIX, bodies, parent, head)
 }
 
 /// The marker line for a flag on `head` caused by parent PR `parent`.
 #[must_use]
 pub fn flagged_marker(parent: u32, head: &str) -> String {
-    format!("{FLAGGED_MARKER_PREFIX} parent={parent} head={head} -->")
+    stack_reconcile::flagged_marker(FLAGGED_MARKER_PREFIX, parent, head)
 }
 
 /// Has this pass already flagged the child at `head` for `parent`?
 #[must_use]
 pub fn already_flagged(bodies: &[String], parent: u32, head: &str) -> bool {
-    bodies
-        .iter()
-        .any(|b| b.contains(&flagged_marker(parent, head)))
+    stack_reconcile::already_flagged(FLAGGED_MARKER_PREFIX, bodies, parent, head)
 }
 
-/// Was this child already deferred for `parent_branch` — by this pass OR by
-/// the shell's byte-frozen `defer_comment`? Both bodies carry the heading
-/// `## Stacked parent merged — reconciliation deferred` and the hand command
-/// `./.loom/scripts/reconcile-stack.sh <pr> <parent_branch>`, and those two
-/// lines are the key: content, not authorship, is what overlap dedupe needs
-/// (script-then-tick and tick-then-script must converge on one comment).
+/// Checks for an existing deferral for this child and parent branch. Both the
+/// daemon and legacy shell comments carry the same heading and manual command.
 #[must_use]
 pub fn defer_already_posted(bodies: &[String], parent_branch: &str, child_pr: u32) -> bool {
     let command = format!("./.loom/scripts/reconcile-stack.sh {child_pr} {parent_branch}");
@@ -272,6 +249,17 @@ pub enum FlagReason {
     NotLoomBranch,
     /// The replay could not run or its result was refused.
     Refused(String),
+}
+
+impl From<stack_reconcile::CascadeFlag> for FlagReason {
+    fn from(flag: stack_reconcile::CascadeFlag) -> Self {
+        match flag {
+            stack_reconcile::CascadeFlag::Conflict(paths) => Self::Conflict(paths),
+            stack_reconcile::CascadeFlag::ParentRewritten => Self::ParentRewritten,
+            stack_reconcile::CascadeFlag::NotLoomBranch => Self::NotLoomBranch,
+            stack_reconcile::CascadeFlag::Refused(why) => Self::Refused(why),
+        }
+    }
 }
 
 /// Everything a flag comment interpolates.
@@ -494,9 +482,8 @@ pub fn retargeted_comment_body(parent: u32, parent_branch: &str, default_branch:
     )
 }
 
-/// The deferral comment body. Same heading and hand command as the shell's
-/// byte-frozen `defer_comment` — that overlap is what
-/// [`defer_already_posted`] dedupes on.
+/// Builds a deferral with the heading and manual command that
+/// [`defer_already_posted`] also recognizes in legacy shell comments.
 #[must_use]
 pub fn defer_comment_body(
     child_issue: &str,
@@ -571,16 +558,6 @@ pub struct MergedStats {
     pub flagged: usize,
     /// Children left for a later tick (a gate, an unknown, a transient failure).
     pub skipped: usize,
-}
-
-/// What one restack attempt produced.
-enum Restack {
-    /// Published; the new head.
-    Done(String),
-    /// Must be flagged.
-    Flag(FlagReason),
-    /// Nothing published; worth retrying on a later tick.
-    Transient(String),
 }
 
 /// One pass over `open` for the repository checked out at `repo`. `records`
@@ -989,31 +966,42 @@ fn process_child(
     // A branch pushed by an earlier pass whose retarget then failed is
     // already replayed: only the retarget is retried (#12769 shape), and the
     // cascade must not re-run against an already-published head.
-    let (old_head, attempt, replayed_now) = match pushed_earlier(&bodies, parent.pr, head) {
-        Some(old) => (old, Restack::Done(head.to_string()), false),
+    let (old_head, outcome, replayed_now) = match pushed_earlier(&bodies, parent.pr, head) {
+        Some(old) => (old, git::ReplayOutcome::Pushed(head.to_string()), false),
         None => (
             head.to_string(),
-            restack(repo, child.number, branch, head, &onto, &parent.head),
+            git::guarded_replay(
+                repo,
+                &git::ReplayRequest {
+                    pr: child.number,
+                    branch,
+                    head,
+                    onto: &onto,
+                    upstream: &parent.head,
+                    scratch: &scratch_path(repo, child.number),
+                    pass: "merged stack",
+                },
+            ),
             true,
         ),
     };
     let head = old_head.as_str();
-    match attempt {
-        Restack::Done(new_head) => {
+    match outcome {
+        git::ReplayOutcome::Pushed(new_head) => {
             if replayed_now {
                 stats.restacked += 1;
                 // The grandchildren follow the push even when the retarget
                 // below fails — the branch is already published.
-                cascade(
+                let this_repo = repo_identity.as_ref().and_then(Option::as_deref);
+                cascade_children(
                     forge,
                     repo,
                     open,
-                    &repo_identity.clone().flatten(),
+                    this_repo,
                     default_branch,
                     child,
                     head,
                     &new_head,
-                    1,
                     stats,
                 );
             }
@@ -1075,10 +1063,13 @@ fn process_child(
                 );
             }
         }
-        Restack::Flag(reason) => {
-            flag(forge, &flag_ctx(child, parent, default_branch, &parent.head), &reason, stats);
-        }
-        Restack::Transient(e) => {
+        git::ReplayOutcome::Refused(r) => flag(
+            forge,
+            &flag_ctx(child, parent, default_branch, &parent.head),
+            &FlagReason::from(stack_reconcile::CascadeFlag::from(r)),
+            stats,
+        ),
+        git::ReplayOutcome::Transient(e) => {
             log::info!(
                 "claim_reconciliation (merged stack): PR #{} not restacked this tick: {e}",
                 child.number
@@ -1115,172 +1106,70 @@ fn flag_ctx<'a>(
     }
 }
 
-/// Replay `upstream..head` of `branch` onto `onto`, guard it, and publish it
-/// ([`git::guarded_replay`]) in this pass's scratch worktree, in terms of
-/// this pass's flag and retry handling.
-fn restack(repo: &Path, pr: u32, branch: &str, head: &str, onto: &str, upstream: &str) -> Restack {
-    let scratch = repo.join(format!(".loom/worktrees/merged-restack-pr-{pr}"));
-    match git::guarded_replay(
-        repo,
-        &git::ReplayRequest {
-            pr,
-            branch,
-            head,
-            onto,
-            upstream,
-            scratch: &scratch,
-            pass: "merged stack",
-        },
-    ) {
-        git::ReplayOutcome::Pushed(new_head) => Restack::Done(new_head),
-        git::ReplayOutcome::Transient(e) => Restack::Transient(e),
-        git::ReplayOutcome::Refused(git::ReplayRefusal::ParentRewritten) => {
-            Restack::Flag(FlagReason::ParentRewritten)
-        }
-        git::ReplayOutcome::Refused(git::ReplayRefusal::Conflict(paths)) => {
-            Restack::Flag(FlagReason::Conflict(paths))
-        }
-        git::ReplayOutcome::Refused(git::ReplayRefusal::Guard(g)) => {
-            Restack::Flag(FlagReason::Refused(g.reason()))
-        }
-    }
+fn scratch_path(repo: &Path, pr: u32) -> PathBuf {
+    repo.join(format!(".loom/worktrees/merged-restack-pr-{pr}"))
 }
 
-/// Replay every open PR stacked on `child` from `old_head` onto `new_head`
-/// (base unchanged), under the same ownership, lease and ancestry rules.
-/// `this_repo` is this repository's resolved `owner/name`.
 #[allow(clippy::too_many_arguments)]
-fn cascade(
+fn cascade_children(
     forge: &impl MergedForge,
     repo: &Path,
     open: &[RestPull],
-    this_repo: &Option<String>,
+    this_repo: Option<&str>,
     default_branch: &str,
     child: &RestPull,
     old_head: &str,
     new_head: &str,
-    depth: usize,
     stats: &mut MergedStats,
 ) {
-    let Some(child_branch) = child.head_ref.as_deref() else {
-        return;
-    };
-    for g in open
-        .iter()
-        .filter(|p| p.state == "open" && p.number != child.number)
-        .filter(|p| p.base_ref.as_deref() == Some(child_branch))
-    {
-        let head = g.head_sha.as_deref().unwrap_or_default();
-        let branch = g.head_ref.as_deref().unwrap_or_default();
-        let ctx = FlagContext {
-            pr: g.number,
-            branch,
-            head,
-            parent_pr: child.number,
-            parent_branch: child_branch,
-            upstream: old_head,
+    let counts = stack_reconcile::cascade(
+        child,
+        old_head,
+        new_head,
+        &mut stack_reconcile::Cascade {
+            repo,
+            open,
+            this_repo,
             default_branch,
-            retarget_to: None,
-            cascade_onto: Some(new_head),
-        };
-        let reason = if depth > MAX_CASCADE_DEPTH {
-            Some(FlagReason::Refused(format!(
-                "the stack above #{} is deeper than {MAX_CASCADE_DEPTH} levels",
-                child.number
-            )))
-        } else {
-            match orphan::gate(g) {
-                Some(orphan::Skip::Held) => {
-                    log::warn!(
-                        "claim_reconciliation (merged stack): PR #{} is stacked on rewritten #{} \
-                         but carries a hold label — not touched",
-                        g.number,
-                        child.number
-                    );
-                    stats.skipped += 1;
-                    continue;
-                }
-                Some(orphan::Skip::NoHead) => Some(FlagReason::Refused(
-                    "its head branch or head commit is not usable".to_string(),
-                )),
-                Some(orphan::Skip::InFlight) => Some(FlagReason::Refused(
-                    "an agent is working on it (loom:reviewing / loom:treating)".to_string(),
-                )),
-                None => match orphan::head_owner(g, default_branch, this_repo.as_deref()) {
-                    // A sync PR from the default branch into the rewritten
-                    // child: nothing of its own to replay.
-                    orphan::HeadOwner::DefaultBranch => {
-                        log::debug!(
-                            "claim_reconciliation (merged stack): PR #{}'s head is \
-                             '{default_branch}' — not a stacked child, skipped",
-                            g.number
-                        );
-                        continue;
-                    }
-                    orphan::HeadOwner::Foreign | orphan::HeadOwner::Unknown => {
-                        Some(FlagReason::NotLoomBranch)
-                    }
-                    orphan::HeadOwner::Loom => None,
-                },
-            }
-        };
-        // A live (or unreadable) lease on the grandchild's issue means a
-        // Builder may be pushing to its branch: never race it.
-        let reason = match reason {
-            None if lease_blocks(forge, branch) => Some(FlagReason::Refused(
-                "its issue lease is held, so a Builder may be pushing to it".to_string(),
-            )),
-            other => other,
-        };
-        if let Some(reason) = reason {
-            flag(forge, &ctx, &reason, stats);
-            continue;
-        }
-        match restack(repo, g.number, branch, head, new_head, old_head) {
-            Restack::Done(g_new) => {
-                stats.cascaded += 1;
-                log::info!(
-                    "claim_reconciliation (merged stack): PR #{} (stacked on #{}) replayed onto \
-                     {new_head}, pushed {g_new} leased to {head} (#14903)",
-                    g.number,
-                    child.number
+            pass: "merged stack",
+            issue_tag: "#14903",
+            scratch_path,
+            issue_lease_blocks: &|i| {
+                matches!(forge.lease(i), LeaseState::Held | LeaseState::Unknown)
+            },
+            on_cascaded: &mut |s, g_new| {
+                let body = cascaded_comment_body(
+                    s.parent_pr,
+                    s.parent_branch,
+                    s.head,
+                    g_new,
+                    s.new_parent_head,
                 );
-                if let Err(e) = forge.comment(
-                    g.number,
-                    &cascaded_comment_body(child.number, child_branch, head, &g_new, new_head),
-                ) {
+                if let Err(e) = forge.comment(s.pr, &body) {
                     log::warn!(
                         "claim_reconciliation (merged stack): PR #{}: cascade comment failed: {e}",
-                        g.number
+                        s.pr
                     );
                 }
-                cascade(
-                    forge,
-                    repo,
-                    open,
-                    this_repo,
+            },
+            on_flag: &mut |s, r| {
+                let ctx = FlagContext {
+                    pr: s.pr,
+                    branch: s.branch,
+                    head: s.head,
+                    parent_pr: s.parent_pr,
+                    parent_branch: s.parent_branch,
+                    upstream: s.old_parent_head,
                     default_branch,
-                    g,
-                    head,
-                    &g_new,
-                    depth + 1,
-                    stats,
-                );
-            }
-            // The discovery query will not see this PR again once the child
-            // reconciled, so a transient failure here is flagged, not retried.
-            Restack::Flag(r) => flag(forge, &ctx, &r, stats),
-            Restack::Transient(e) => flag(forge, &ctx, &FlagReason::Refused(e), stats),
-        }
-    }
-}
-
-/// Does the issue behind `branch` have a held or unreadable lease?
-fn lease_blocks(forge: &impl MergedForge, branch: &str) -> bool {
-    let Some(issue) = issue_from_branch(branch).and_then(|n| n.parse::<u32>().ok()) else {
-        return false;
-    };
-    matches!(forge.lease(issue), LeaseState::Held | LeaseState::Unknown)
+                    retarget_to: None,
+                    cascade_onto: Some(s.new_parent_head),
+                };
+                flag(forge, &ctx, &r.into(), stats);
+            },
+        },
+    );
+    stats.cascaded += counts.cascaded;
+    stats.skipped += counts.skipped;
 }
 
 /// Comment first (so a failed post is retried next tick: no marker yet), and
@@ -1302,6 +1191,14 @@ fn flag(
     );
 }
 
+/// The telemetry names the merged pass's shared forge calls are booked under.
+static STACK_FORGE_OPS: StackForgeOps = StackForgeOps {
+    parent_lookup: "merged_stack.parent_lookup",
+    comments: "merged_stack.comments",
+    retarget: "merged_stack.retarget",
+    comment: "merged_stack.comment",
+};
+
 /// The live forge, through the claim-reconciliation `gh` facade.
 pub struct GhMergedForge<'a> {
     pub gh_bin: &'a Path,
@@ -1309,45 +1206,18 @@ pub struct GhMergedForge<'a> {
 }
 
 impl GhMergedForge<'_> {
-    fn api_write(&self, op: &'static str, args: &[&str]) -> Result<(), String> {
-        let out = super::gh_call::output(
-            super::gh_call::write(op, self.gh_bin, self.root)
-                .args(["api"])
-                .args(args),
-        )
-        .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(super::gh_call::stderr(&out))
-        }
+    fn shared(&self) -> GhStackForge<'_> {
+        GhStackForge::new(self.gh_bin, self.root, &STACK_FORGE_OPS)
     }
 }
 
 impl MergedForge for GhMergedForge<'_> {
     fn newest_closed_pr_for_head(&self, branch: &str) -> Result<Option<orphan::ParentPr>, String> {
-        let path = format!(
-            "repos/{{owner}}/{{repo}}/pulls?head={{owner}}:{branch}&state=closed&per_page=100"
-        );
-        let out = super::gh_call::output(
-            super::gh_call::read("merged_stack.parent_lookup", self.gh_bin, self.root)
-                .args(["api", &path]),
-        )
-        .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(super::gh_call::stderr(&out));
-        }
-        orphan::parse_newest_closed(&out.stdout, branch)
+        self.shared().newest_closed_pr_for_head(branch)
     }
 
     fn trusted_comments(&self, pr: u32) -> Option<Vec<String>> {
-        crate::merge_pr::sequence::fetch_trusted_bodies_as(
-            "merged_stack.comments",
-            &self.gh_bin.to_string_lossy(),
-            self.root,
-            "{owner}/{repo}",
-            pr,
-        )
+        self.shared().trusted_comments(pr)
     }
 
     fn issue_labels(&self, issue: u32) -> String {
@@ -1376,40 +1246,27 @@ impl MergedForge for GhMergedForge<'_> {
     }
 
     fn lease(&self, issue: u32) -> LeaseState {
-        use super::forge::LeaseProbe;
-        match super::forge::fetch_freshest_lease_updated_at(self.gh_bin, self.root, issue) {
-            LeaseProbe::Found(at) => {
-                if super::lease_is_fresh(at, chrono::Utc::now(), super::resolve_lease_ttl_minutes())
-                {
-                    LeaseState::Held
-                } else {
-                    LeaseState::NoneFresh
-                }
-            }
-            LeaseProbe::NotFound => LeaseState::NoneFresh,
-            LeaseProbe::ReadFailed => LeaseState::Unknown,
+        match self.shared().issue_lease_fresh(issue) {
+            Some(true) => LeaseState::Held,
+            Some(false) => LeaseState::NoneFresh,
+            None => LeaseState::Unknown,
         }
     }
 
     fn strategy(&self) -> Strategy {
-        let nwo = std::env::var("LOOM_REPO").ok();
-        crate::branch_update::resolve(Some(self.root), nwo.as_deref(), true).strategy
+        self.shared().strategy()
     }
 
     fn repository(&self) -> Option<String> {
-        crate::worktree_ops::gh::resolve_owner_repo(self.root).map(|(o, r)| format!("{o}/{r}"))
+        self.shared().repository()
     }
 
     fn retarget(&self, pr: u32, base: &str) -> Result<(), String> {
-        let path = format!("repos/{{owner}}/{{repo}}/pulls/{pr}");
-        let field = format!("base={base}");
-        self.api_write("merged_stack.retarget", &["-X", "PATCH", &path, "-f", &field])
+        self.shared().retarget(pr, base)
     }
 
     fn comment(&self, pr: u32, body: &str) -> Result<(), String> {
-        let path = format!("repos/{{owner}}/{{repo}}/issues/{pr}/comments");
-        let field = format!("body={body}");
-        self.api_write("merged_stack.comment", &["-X", "POST", &path, "-f", &field])
+        self.shared().comment(pr, body)
     }
 }
 
@@ -1423,32 +1280,10 @@ pub(super) fn reconcile(
     if !merged_stack_enabled() {
         return MergedStats::default();
     }
-    // One host per workspace writes (#10634's shard, as the orphan pass
-    // uses): two daemons racing the same child would both read, and the
-    // loser's lease would fail, but both would comment.
-    if !crate::role_shard::decide(root).admits_role_tick() {
+    let Some((default_branch, open)) =
+        stack_reconcile::prepare_reconcile("merged stack", gh_bin, root, prefetched)
+    else {
         return MergedStats::default();
-    }
-    let Some(default_branch) = crate::worktree_cli::default_branch::resolve(root) else {
-        log::debug!(
-            "claim_reconciliation (merged stack): {}: default branch unknown — pass skipped",
-            root.display()
-        );
-        return MergedStats::default();
-    };
-    let listed;
-    let open = match prefetched {
-        Some(rows) => rows,
-        None => match super::open_pr_listing::list_open_prs(gh_bin, root) {
-            Ok(rows) => {
-                listed = rows;
-                &listed[..]
-            }
-            Err(e) => {
-                log::warn!("claim_reconciliation (merged stack): {}: {e}", root.display());
-                return MergedStats::default();
-            }
-        },
     };
     let store = super::pass_loop::merge_observation::RecordStore::for_root(root);
     let records: Vec<merge_observation_record::Record> = store
@@ -1464,7 +1299,7 @@ pub(super) fn reconcile(
         .collect();
     let parents = parents_from_records(&records);
     let stats =
-        reconcile_with(&GhMergedForge { gh_bin, root }, root, &default_branch, open, &parents);
+        reconcile_with(&GhMergedForge { gh_bin, root }, root, &default_branch, &open, &parents);
     if stats != MergedStats::default() {
         log::info!(
             "claim_reconciliation (merged stack): {}: {} child(ren) of merged parents, {} \

@@ -384,9 +384,8 @@ fn a_refusal_horizon_survives_into_the_row_and_out_of_selection() {
     );
     let log = format!("sweep_id=current\n# LOOM_ACCOUNT name=work\n{refusal}\n");
 
-    let reset_at = crate::tokens_pool::codex_reset::exhaustion_reset_horizon(
+    let reset_at = crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in(
         &log,
-        "sweep_id=current",
         TerminalClassification::TokenExhausted,
     )
     .expect("the captured refusal wording names a horizon");
@@ -590,7 +589,10 @@ fn ranking_uses_only_account_local_rollouts_for_reports_and_holds() {
         health::record_availability_at(
             workspace.path(),
             &alpha,
-            AvailabilityOutcome::Exhausted { until },
+            AvailabilityOutcome::Exhausted {
+                until,
+                observed_at: now_epoch - 600,
+            },
             AVAILABILITY_PROVENANCE,
             now_epoch - 600,
         )
@@ -663,6 +665,50 @@ fn selection_lands_on_the_healthy_account_after_the_probe_marks_the_other() {
 
 #[test]
 #[serial]
+fn rereading_an_exhausted_rollout_preserves_its_observation_time() {
+    let (workspace, profiles) = two_account_workspace();
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let timestamp = "2026-09-21T10:00:00Z";
+    let observed = timestamp.parse::<DateTime<Utc>>().unwrap();
+    write_rollout(
+        &profiles.path().join("alpha"),
+        "rollout-a.jsonl",
+        &[rollout_line(timestamp, 100.0, 100.0)],
+    );
+    let options = CheckOptions {
+        write_ranking: true,
+        live: false,
+    };
+    let epoch = u64::try_from(observed.timestamp()).unwrap();
+    for elapsed in [1, 120] {
+        run_check(workspace.path(), options, observed + chrono::Duration::seconds(elapsed))
+            .unwrap();
+        let holds = health::live_codex_holds(workspace.path(), epoch + 120).unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].learned_at, Some(epoch));
+        assert_eq!(holds[0].cooldown_until, epoch + 86400);
+    }
+
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "alpha".into(),
+    };
+    health::record_availability_at(
+        workspace.path(),
+        &id,
+        AvailabilityOutcome::Available {
+            observed_at: epoch + 60,
+        },
+        "quota",
+        epoch + 121,
+    )
+    .unwrap();
+    run_check(workspace.path(), options, observed + chrono::Duration::seconds(122)).unwrap();
+    assert!(health::live_codex_holds(workspace.path(), epoch + 122).is_none());
+}
+
+#[test]
+#[serial]
 fn both_accounts_exhausted_produces_the_codex_scoped_refusal() {
     let (workspace, profiles) = two_account_workspace();
     for name in ["alpha", "beta"] {
@@ -729,7 +775,10 @@ fn a_newer_headroom_reading_releases_a_probe_written_hold() {
     health::record_availability_at(
         workspace.path(),
         &id,
-        AvailabilityOutcome::Exhausted { until: 5_000 },
+        AvailabilityOutcome::Exhausted {
+            until: 5_000,
+            observed_at: 1_000,
+        },
         AVAILABILITY_PROVENANCE,
         1_000,
     )
@@ -789,7 +838,10 @@ fn an_availability_reading_never_shortens_an_existing_hold_or_clears_a_reauth_on
     health::record_availability_at(
         workspace.path(),
         &id,
-        AvailabilityOutcome::Exhausted { until: 9_000 },
+        AvailabilityOutcome::Exhausted {
+            until: 9_000,
+            observed_at: 1_000,
+        },
         AVAILABILITY_PROVENANCE,
         1_000,
     )
@@ -797,7 +849,10 @@ fn an_availability_reading_never_shortens_an_existing_hold_or_clears_a_reauth_on
     health::record_availability_at(
         workspace.path(),
         &id,
-        AvailabilityOutcome::Exhausted { until: 3_000 },
+        AvailabilityOutcome::Exhausted {
+            until: 3_000,
+            observed_at: 1_100,
+        },
         AVAILABILITY_PROVENANCE,
         1_100,
     )
@@ -895,4 +950,157 @@ fn slot_by_duration_keeps_the_position_of_a_window_with_no_stated_length() {
     let (short, long) = slot_by_duration(Some(w(0.1)), Some(w(0.2)));
     assert_eq!(short.map(|w| w.used_fraction), Some(0.1));
     assert_eq!(long.map(|w| w.used_fraction), Some(0.2));
+}
+
+// ---------------------------------------------------------------------------
+// --live reset credits (#16308)
+// ---------------------------------------------------------------------------
+
+/// A live transport that answers each host-managed profile with its own
+/// app-server reply, and refuses the container seam.
+struct HostReplies(std::collections::HashMap<String, String>);
+
+impl crate::tokens_pool::codex_probe::ProbeTransport for HostReplies {
+    fn host_program(
+        &self,
+        profile: &Path,
+        _: &str,
+    ) -> Result<crate::tokens_pool::session_lifecycle::ExecOutput> {
+        let name = profile.file_name().and_then(|n| n.to_str()).unwrap();
+        Ok(crate::tokens_pool::session_lifecycle::ExecOutput {
+            success: true,
+            unavailable: false,
+            timed_out: false,
+            exit_code: Some(0),
+            output: self.0[name].clone(),
+        })
+    }
+
+    fn container_program(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<crate::tokens_pool::session_lifecycle::ExecOutput>> {
+        panic!("a host-managed profile is probed on the host")
+    }
+}
+
+/// A live reply: an authenticated account, then an id-3 reply whose `result`
+/// is `result` — the shape codex-cli 0.171.0 answers, with
+/// `rateLimitResetCredits` beside `rateLimits` (#16308).
+fn live_reply(result: &str) -> String {
+    format!(
+        "{{\"id\":2,\"result\":{{\"account\":{{\"type\":\"chatgpt\"}}}}}}\n\
+         {{\"id\":3,\"result\":{result}}}\n"
+    )
+}
+
+/// A used 5 h window resetting after the tests' `now`, as a live `result`;
+/// `reset_credits` is appended beside `rateLimits` where the CLI puts it.
+fn measured_result(reset_credits: &str) -> String {
+    format!(
+        r#"{{"rateLimits":{{"primary":{{"usedPercent":10,"windowDurationMins":300,"resetsAt":1798264504}}}}{reset_credits}}}"#
+    )
+}
+
+/// `accounts check --live --json`'s account rows, by name.
+fn live_rows(
+    workspace: &Path,
+    profiles: &Path,
+    replies: &[(&str, String)],
+) -> serde_json::Map<String, serde_json::Value> {
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles);
+    let transport = HostReplies(
+        replies
+            .iter()
+            .map(|(name, reply)| ((*name).to_string(), reply.clone()))
+            .collect(),
+    );
+    let now = at(1_789_984_860);
+    let (report, _) = run_check_with(
+        workspace,
+        CheckOptions {
+            live: true,
+            ..CheckOptions::default()
+        },
+        now,
+        &transport,
+    )
+    .unwrap();
+    report.to_json_at(now)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["name"].as_str().unwrap().to_string(), row.clone()))
+        .collect()
+}
+
+#[test]
+#[serial]
+fn a_live_check_reports_each_accounts_reset_credits_and_earliest_expiry() {
+    let (workspace, profiles) = two_account_workspace();
+    // alpha: two available credits, the later one listed first.
+    const EXPIRES: i64 = 1_798_264_504;
+    let alpha = live_reply(&measured_result(&format!(
+        r#","rateLimitResetCredits":{{"availableCount":2,"credits":[{{"id":"c-secret-1","status":"available","expiresAt":{},"title":"Full reset","description":"private text"}},{{"id":"c-secret-2","status":"available","expiresAt":{}}}]}}"#,
+        EXPIRES + 90_000,
+        EXPIRES
+    )));
+    // beta: no credit available — a measured zero, so no expiry.
+    let beta = live_reply(&measured_result(
+        r#","rateLimitResetCredits":{"availableCount":0,"credits":[]}"#,
+    ));
+    let rows = live_rows(workspace.path(), profiles.path(), &[("alpha", alpha), ("beta", beta)]);
+    assert_eq!(rows["alpha"]["status"], "available");
+    assert_eq!(rows["alpha"]["reset_credits"], serde_json::json!(2));
+    assert_eq!(rows["alpha"]["reset_credit_expires_at"], serde_json::json!(EXPIRES));
+    assert_eq!(rows["beta"]["reset_credits"], serde_json::json!(0));
+    assert!(rows["beta"].get("reset_credit_expires_at").is_none());
+    // The credits' own details never reach the output.
+    let text = serde_json::Value::Object(rows).to_string();
+    for private in ["secret", "Full reset", "private text"] {
+        assert!(!text.contains(private), "{text}");
+    }
+}
+
+#[test]
+#[serial]
+fn reset_credit_keys_are_absent_when_unknown_and_on_the_rollout_path() {
+    let (workspace, profiles) = two_account_workspace();
+    // alpha: an older CLI whose reply carries no `rateLimitResetCredits`.
+    let older_cli = live_reply(&measured_result(""));
+    // beta: signed out, so the limits read errors and nothing is known.
+    let signed_out =
+        "{\"id\":2,\"result\":{\"account\":null}}\n{\"id\":3,\"error\":{\"code\":-32600}}\n"
+            .to_string();
+    let rows =
+        live_rows(workspace.path(), profiles.path(), &[("alpha", older_cli), ("beta", signed_out)]);
+    assert_eq!(rows["alpha"]["status"], "available");
+    assert_eq!(rows["beta"]["status"], STATUS_UNKNOWN);
+    for row in rows.values() {
+        assert!(row.get("reset_credits").is_none(), "{row}");
+        assert!(row.get("reset_credit_expires_at").is_none(), "{row}");
+    }
+    // The rollout path has no credit data: the keys stay absent, not `0`.
+    write_rollout(
+        &profiles.path().join("alpha"),
+        "rollout-a.jsonl",
+        &[rollout_line("2026-09-21T10:00:00Z", 3.0, 1.0)],
+    );
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let now = at(1_789_984_860);
+    let (report, _) = run_check_with(
+        workspace.path(),
+        CheckOptions::default(),
+        now,
+        &HostReplies(std::collections::HashMap::new()),
+    )
+    .unwrap();
+    let json = report.to_json_at(now);
+    assert_eq!(json["accounts"][0]["name"], "alpha");
+    assert_eq!(json["accounts"][0]["status"], "available");
+    for row in json["accounts"].as_array().unwrap() {
+        assert!(row.get("reset_credits").is_none(), "{row}");
+        assert!(row.get("reset_credit_expires_at").is_none(), "{row}");
+    }
 }

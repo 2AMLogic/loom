@@ -46,15 +46,15 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-# guide.md is shipped (installed at .claude/commands/loom/guide.md), so
+# guide.md is shipped (installed at .claude/commands/loom/guide-documents.md), so
 # resolve it the way each layout actually lays it out: the installed path
 # first (consumer repos, and Loom's own dogfooded checkout), falling back
 # to the defaults/ source-tree path (a bare source checkout with no
 # .claude/commands/loom/ copy yet). See issue #6194 / #6241.
-if [[ -f "$REPO_ROOT/.claude/commands/loom/guide.md" ]]; then
-    GUIDE_MD="$REPO_ROOT/.claude/commands/loom/guide.md"
+if [[ -f "$REPO_ROOT/.claude/commands/loom/guide-documents.md" ]]; then
+    GUIDE_MD="$REPO_ROOT/.claude/commands/loom/guide-documents.md"
 else
-    GUIDE_MD="$REPO_ROOT/defaults/.claude/commands/loom/guide.md"
+    GUIDE_MD="$REPO_ROOT/defaults/.claude/commands/loom/guide-documents.md"
 fi
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
@@ -112,10 +112,12 @@ assert_grep '\*UNSTABLE\*' "$GUIDE_MD" \
     "the WARNING case matches UNSTABLE (checks failing)"
 assert_grep 'false/\*' "$GUIDE_MD" \
     "the WARNING case matches mergeable=false (GitHub boolean conflict)"
-# Step 1's list line itself must be unchanged — test-guide-docs-pr-race.sh
-# extracts it verbatim (#5615/#7354); #13897 only adds the state read.
-assert_grep 'OPEN_DOCS_PR=\$\("\$GH_READ" pr list --state open --limit 100 --json number,headRefName' "$GUIDE_MD" \
-    "Step 1's open-docs-PR list check is unchanged (race-suite compatibility)"
+# Step 1's read goes through find_open_docs_pr() -- the one PAGED open-docs-PR
+# check both Guide steps share (#15841), replacing the page-one-only
+# `--limit 100` list read. #13897 only adds the state read on the PR it
+# returns; Test 4 below executes this `if [ -n ... ]` skip block verbatim.
+assert_grep '^if ! OPEN_DOCS_PR="\$\(find_open_docs_pr "\$GH_READ"\)"; then' "$GUIDE_MD" \
+    "Step 1's open-docs-PR list check reads through find_open_docs_pr with \$GH_READ (race-suite compatibility)"
 
 # ---------------------------------------------------------------------------
 # Test 2: docs_pinned_paths(), sourced verbatim and executed against config

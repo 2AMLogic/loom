@@ -367,27 +367,37 @@ deny9870 "catastrophic (#9870): gh issue comment --body-file - <<'EOF' still den
 # extractor errors. The extractor once held an unescaped "/" inside a /regex/
 # bracket expression, which BWK awk rejects (rc 2, no output) -> zero candidates
 # -> "inert" -> FIFO/symlink sinks silently allowed on macOS.
-EXTRACT9870=$(sed -n '/^heredoc_filesink_candidate_targets() {/,/^}/p;/^heredoc_filesink_targets_are_inert() {/,/^}/p' "$GUARD")
-run9870_fn() { # <PATH-prefix> <command-text> -> prints "rc=<n> out=<...>" from a subshell
-    # shellcheck disable=SC2034 # CWD is read by the eval-extracted guard functions
-    ( PATH="$1:$PATH"; CWD=/tmp; eval "$EXTRACT9870"; heredoc_filesink_targets_are_inert "$2" >/dev/null 2>&1; echo "rc=$?" )
-}
-CAND9870=$(PATH="$PATH"; eval "$EXTRACT9870"; heredoc_filesink_candidate_targets "$(hd9870 "cat > /tmp/loom-fifo-9870 <<'EOF'" body EOF)" 2>&1)
-TOTAL=$((TOTAL + 1))
-if [[ "$CAND9870" == "/tmp/loom-fifo-9870" ]]; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: sink extractor prints the target on this host's awk (#9870 review)"
-else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: sink extractor prints the target on this host's awk (#9870 review)"; echo "  Got: $CAND9870"
-fi
+#
+# Both properties are pinned through the guard's VERDICT, not by extracting the
+# sink helpers by name (#16469): the helper names are this guard's internals,
+# and a suite that evals them aborts (rc 127) against any guard that implements
+# the behaviour under other names. The same input is allowed by a working awk
+# (absent target = inert sink, masked) and denied by a broken one, so the deny
+# is the sink proof refusing, not a blanket fail-closed.
+mkfifo "$TEST_REPO/awk9870.fifo"
+deny9870 "catastrophic (#9870 review): the FIFO-sink deny holds on this host's awk" \
+    "$(hd9870 "cat > $TEST_REPO/awk9870.fifo <<'EOF'" "never run $P9870_REPO" "EOF")"
+rm -f "$TEST_REPO/awk9870.fifo"
 BADAWK9870=$(mktemp -d); printf '#!/bin/sh\nexit 2\n' >"$BADAWK9870/awk"; chmod +x "$BADAWK9870/awk"
-GOT9870=$(run9870_fn "$BADAWK9870" "$(hd9870 "cat > /tmp/loom-absent-9870 <<'EOF'" body EOF)")
-rm -rf "$BADAWK9870"
+run9870_badawk() { # <command-text> -> the guard's decision with a failing awk first on PATH
+    make_input "$1" | PATH="$BADAWK9870:$PATH" "$GUARD" 2>&1 || true
+}
+GOT9870=$(run9870_badawk "$(hd9870 "cat > $TEST_REPO/awk9870-absent <<'EOF'" "never run $P9870_REPO" "EOF")" \
+    | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
 TOTAL=$((TOTAL + 1))
-if [[ "$GOT9870" == "rc=1" ]]; then
+if [[ "$GOT9870" == "deny" ]]; then
     PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"; echo "  Got: $GOT9870"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor makes the sink proof fail closed (#9870 review)"; echo "  Got: ${GOT9870:-allow}"
 fi
+GOT9870=$(run9870_badawk "ls" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+TOTAL=$((TOTAL + 1))
+if [[ -z "$GOT9870" || "$GOT9870" == "allow" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a failing awk extractor does not make the guard deny everything (ls still allows)"; echo "  Got: $GOT9870"
+fi
+rm -rf "$BADAWK9870"
 
 echo ""
 

@@ -10,6 +10,9 @@ struct FakeRunner {
     containers: Mutex<HashMap<String, ContainerState>>,
     busy: Mutex<HashMap<String, bool>>,
     creates: Mutex<Vec<(String, String, PathBuf, PathBuf)>>,
+    extra_mounts: Mutex<Vec<Vec<ExtraMount>>>,
+    probe_output: Mutex<Option<String>>,
+    probed_images: Mutex<Vec<String>>,
     /// The `daemon_root` each `create` received (issue #10103).
     daemon_roots: Mutex<Vec<PathBuf>>,
     stops: Mutex<Vec<String>>,
@@ -75,7 +78,16 @@ impl FakeRunner {
     }
 }
 
-impl session_image::BundleProbe for FakeRunner {}
+impl session_image::BundleProbe for FakeRunner {
+    fn run_image_script(&self, image: &str, _script: &str) -> Result<String> {
+        self.probed_images.lock().unwrap().push(image.to_string());
+        self.probe_output
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("this container runner cannot probe images"))
+    }
+}
 
 impl ContainerRunner for FakeRunner {
     fn inspect(&self, container: &str) -> Result<Option<ContainerState>> {
@@ -89,10 +101,14 @@ impl ContainerRunner for FakeRunner {
         codex_home: &Path,
         workspace: &Path,
         daemon_root: &Path,
-        _extra_mounts: &[ExtraMount],
+        extra_mounts: &[ExtraMount],
     ) -> Result<()> {
         let mut roots = self.daemon_roots.lock().unwrap();
         roots.push(daemon_root.to_path_buf());
+        self.extra_mounts
+            .lock()
+            .unwrap()
+            .push(extra_mounts.to_vec());
         self.creates.lock().unwrap().push((
             container.to_string(),
             image.to_string(),
@@ -268,6 +284,73 @@ fn start_resumes_a_stopped_but_present_container() {
     // same observable "running" outcome either way.
     let status = lifecycle.start("alice").unwrap();
     assert!(status.running);
+}
+
+/// #14500: an operator `accounts session start` is a state change the seat's
+/// sandbox hold (`sandbox_seat_hold`, #14455) cannot outlive. A session the
+/// operator just (re)started may well run commands, so the seat is drawable
+/// again at once instead of idling until the hold aged out — on each start
+/// path an operator takes: a fresh `create`, and the idempotent reuse of a
+/// session that is already running.
+#[test]
+#[serial]
+fn start_releases_the_seats_sandbox_hold() {
+    use super::super::health::inventory_health_snapshot;
+    use super::super::sandbox_seat_hold::hold_seat;
+    let (workspace, root, _env) = setup();
+    import_account(workspace.path(), root.path(), "alice");
+    let inventory = inventory(workspace.path());
+    let id = crate::tokens_pool::AccountId {
+        provider: AccountProvider::Codex,
+        name: "alice".into(),
+    };
+    let now = crate::script_helpers::now_epoch_secs();
+    let lifecycle = SessionLifecycle::new(workspace.path(), FakeRunner::default(), None);
+    for reuse in [false, true] {
+        assert!(hold_seat(workspace.path(), &id, 600, now).unwrap());
+        assert!(!inventory_health_snapshot(workspace.path(), &inventory, now)
+            .unwrap()
+            .is_empty());
+        if reuse {
+            lifecycle.runner.seed_running(&container_name("alice"));
+        }
+        assert!(lifecycle.start("alice").unwrap().running);
+        assert!(
+            inventory_health_snapshot(workspace.path(), &inventory, now)
+                .unwrap()
+                .is_empty(),
+            "an operator start must release the seat's sandbox hold"
+        );
+    }
+}
+
+/// The session reconciler's start is not an operator's decision (#10453): a
+/// container it brings back on its own says nothing about the seat's sandbox,
+/// so the hold stays and ages out as designed (#14500).
+#[test]
+#[serial]
+fn the_reconcilers_start_leaves_the_seats_sandbox_hold_alone() {
+    use super::super::health::inventory_health_snapshot;
+    use super::super::sandbox_seat_hold::hold_seat;
+    let (workspace, root, _env) = setup();
+    import_account(workspace.path(), root.path(), "alice");
+    let inventory = inventory(workspace.path());
+    let id = crate::tokens_pool::AccountId {
+        provider: AccountProvider::Codex,
+        name: "alice".into(),
+    };
+    let now = crate::script_helpers::now_epoch_secs();
+    assert!(hold_seat(workspace.path(), &id, 600, now).unwrap());
+    let lifecycle = SessionLifecycle::new(workspace.path(), FakeRunner::default(), None);
+    assert!(
+        lifecycle
+            .start_unless_held("alice", None, &|| false, UndoLock::Take(None))
+            .unwrap()
+            .running
+    );
+    assert!(!inventory_health_snapshot(workspace.path(), &inventory, now)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -959,6 +1042,7 @@ fn run_args_for(roots: &[PathBuf]) -> Vec<String> {
         roots,
         &[PathBuf::from("/home/u/loom-daemon/.loom/gh-config")],
         &[],
+        Some("2048m"),
     )
 }
 
@@ -1002,6 +1086,91 @@ fn host_session_run_args_restart_unless_stopped() {
         "exactly one restart policy: {args:?}"
     );
     assert!(at < args.len() - 1, "the policy precedes the image: {args:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #16274: a session container gets the same `--memory` cap as a
+// contained sweep worker, from the same rule — never a second sizing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn host_session_run_args_cap_memory_and_swap_from_the_hardened_preamble() {
+    // One value for both flags: `--memory-swap` equal to `--memory` is how
+    // docker denies a container swap, so the cap is its real ceiling.
+    let args = run_args_for(&[PathBuf::from("/home/u/GitHub/loom")]);
+    let at = args
+        .iter()
+        .position(|a| a == "--security-opt")
+        .expect("the hardened preamble is present");
+    assert_eq!(
+        args.iter()
+            .skip(at + 2)
+            .take(4)
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["--memory", "2048m", "--memory-swap", "2048m"],
+        "the cap follows the preamble, before any mount: {args:?}"
+    );
+    assert_eq!(
+        args.iter().filter(|a| *a == "--memory").count(),
+        1,
+        "exactly one memory cap: {args:?}"
+    );
+    assert!(at + 4 < args.len() - 1, "the cap precedes the image: {args:?}");
+}
+
+#[test]
+fn host_session_run_args_without_a_memory_cap_emit_no_memory_flag() {
+    // `None` is the unbounded shape, and it emits neither flag — never a
+    // dangling `--memory`. Only a caller that resolved no value produces it;
+    // the production rule below always yields one.
+    let args =
+        host_session_run_args("c", "img", Path::new("/p"), Path::new("/ws"), &[], &[], &[], None);
+    assert!(!args.iter().any(|a| a == "--memory" || a == "--memory-swap"), "{args:?}");
+}
+
+#[test]
+#[serial]
+fn session_memory_limit_is_the_worker_containment_rule() {
+    // The rule behind `docker run --memory` for a contained sweep worker
+    // (`worker_spawn::containment::resolve_memory`): env override → config
+    // override → computed host share.
+    for key in [
+        "LOOM_SWEEP_CONTAINER_MEMORY",
+        "LOOM_SWEEP_INFLIGHT_SWEEPS",
+        "LOOM_SWEEP_CONTAINER_RESERVED_MEMORY_MB",
+    ] {
+        std::env::remove_var(key);
+    }
+    // The private defaults tier is off unless pointed at a file.
+    std::env::set_var("LOOM_CONFIG_DEFAULTS_FILE", "");
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join(".loom")).unwrap();
+
+    // Unconfigured: the worker rule's own answer, whatever the host — a
+    // session is always capped, by the same computation.
+    let computed = session_memory_limit(workspace.path()).expect("a session is always capped");
+    assert_eq!(
+        Some(computed),
+        crate::worker_spawn::containment::resolve_memory(&serde_json::json!({})),
+        "no second sizing rule"
+    );
+
+    // The existing config override applies to session containers.
+    std::fs::write(
+        workspace.path().join(".loom/config.json"),
+        r#"{"runtimes":{"containment":{"memory":"3g"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(session_memory_limit(workspace.path()).as_deref(), Some("3g"));
+
+    // The existing env override outranks it.
+    std::env::set_var("LOOM_SWEEP_CONTAINER_MEMORY", "7g");
+    assert_eq!(session_memory_limit(workspace.path()).as_deref(), Some("7g"));
+
+    std::env::remove_var("LOOM_SWEEP_CONTAINER_MEMORY");
+    std::env::remove_var("LOOM_CONFIG_DEFAULTS_FILE");
 }
 
 #[test]
@@ -1085,6 +1254,7 @@ fn host_session_run_args_mount_extra_read_only_and_label_them() {
         &[PathBuf::from("/home/u/GitHub/loom")],
         &[],
         &mounts,
+        Some("2048m"),
     );
     let joined = args.join(" ");
     assert!(joined.contains("type=bind,src=/opt/pdk,dst=/opt/pdk,readonly"), "{joined}");
@@ -1215,6 +1385,7 @@ fn gh_credential_dirs_mounts_only_daemon_owned_app_token_dirs() {
         std::slice::from_ref(&repo),
         &gh_credential_dirs(std::slice::from_ref(&repo), None),
         &[],
+        Some("2048m"),
     );
     let token = repo.join(".loom/gh-config").display().to_string();
     assert!(args.contains(&format!("{token}:{token}:ro")), "{args:?}");
@@ -1517,6 +1688,190 @@ fn extra_mount_targets_may_not_be_relative_and_may_not_overlap_each_other() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("overlapping"), "{err}");
+}
+
+/// Issue #14112: the stock session image follows the daemon's release tag.
+#[test]
+fn release_images_follow_the_daemon_version_and_are_recognised_by_repository() {
+    use super::super::session_lifecycle::{
+        image_reference, is_release_image, release_session_image, DAEMON_RELEASE_TAG,
+        DEFAULT_SESSION_IMAGE, LEGACY_SESSION_IMAGE_REPOSITORY, SESSION_IMAGE_REPOSITORY,
+    };
+    assert_eq!(release_session_image("0.20.41"), "ghcr.io/2amlogic/loom-worker-session:0.20.41");
+    assert_eq!(SESSION_IMAGE_REPOSITORY, "ghcr.io/2amlogic/loom-worker-session");
+    assert_eq!(LEGACY_SESSION_IMAGE_REPOSITORY, "ghcr.io/rjwalters/loom-worker-session");
+    // The running daemon's release image is its own version's tag: what the
+    // release workflow publishes, never the mutable `:latest`.
+    assert_eq!(
+        release_session_image(DAEMON_RELEASE_TAG),
+        format!("{SESSION_IMAGE_REPOSITORY}:{DAEMON_RELEASE_TAG}")
+    );
+    assert_ne!(release_session_image(DAEMON_RELEASE_TAG), DEFAULT_SESSION_IMAGE);
+    assert!(DEFAULT_SESSION_IMAGE.starts_with(SESSION_IMAGE_REPOSITORY));
+
+    for stock in [
+        "ghcr.io/2amlogic/loom-worker-session:latest",
+        "ghcr.io/2amlogic/loom-worker-session:0.20.41",
+        "ghcr.io/2amlogic/loom-worker-session:0.20.41@sha256:305364f5",
+        "ghcr.io/2amlogic/loom-worker-session",
+        "ghcr.io/rjwalters/loom-worker-session:latest",
+    ] {
+        assert!(is_release_image(stock), "{stock}");
+    }
+    for other in [
+        "ghcr.io/2amlogic/loom-worker-session-eda:2026-11-01",
+        "ghcr.io/2amlogic/loom-worker-session-eda@sha256:0123abcd",
+        "ghcr.io/2amlogic/loom-worker:latest",
+        "ghcr.io/rjwalters/loom-worker:latest",
+        "example/session:pinned",
+        "loom-worker-session:latest",
+        "",
+    ] {
+        assert!(!is_release_image(other), "{other}");
+    }
+    assert_eq!(image_reference("r/s:0.19.1209@sha256:305364f5"), "r/s:0.19.1209");
+    assert_eq!(image_reference("r/s:0.19.1209"), "r/s:0.19.1209");
+}
+
+#[test]
+fn host_session_run_args_preserve_exact_argument_order() {
+    let extra = vec![ExtraMount {
+        host: PathBuf::from("/opt/pdk"),
+        container: PathBuf::from("/opt/pdk"),
+    }];
+    let args = host_session_run_args(
+        "loom-codex-session-alice",
+        "img:tag",
+        Path::new("/profiles/alice"),
+        Path::new("/home/u/GitHub"),
+        &[PathBuf::from("/home/u/GitHub/loom")],
+        &[PathBuf::from("/home/u/loom-daemon/.loom/gh-config")],
+        &extra,
+        Some("2048m"),
+    );
+    let expected_extra_label = format!(
+        "loom.extra-mounts={}",
+        crate::tokens_pool::session_image::extra_mounts_label_json(&extra)
+    );
+    assert_eq!(
+        args,
+        vec![
+            "run",
+            "-d",
+            "--name",
+            "loom-codex-session-alice",
+            "--restart",
+            "unless-stopped",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
+            "-v",
+            "/profiles/alice:/home/loom/.codex-profile",
+            "--mount",
+            "type=bind,src=/profiles/alice/hooks.json,dst=/home/loom/.codex-profile/hooks.json,readonly",
+            "--mount",
+            "type=bind,src=/profiles/alice/config.toml,dst=/home/loom/.codex-profile/config.toml,readonly",
+            "--mount",
+            "type=bind,src=/profiles/alice/loom-codex-hooks.json,dst=/home/loom/.codex-profile/loom-codex-hooks.json,readonly",
+            "-v",
+            "/home/u/GitHub/loom:/home/u/GitHub/loom",
+            "-v",
+            "/home/u/loom-daemon/.loom/gh-config:/home/u/loom-daemon/.loom/gh-config:ro",
+            "--mount",
+            "type=bind,src=/opt/pdk,dst=/opt/pdk,readonly",
+            "--label",
+            "loom.workspace=/home/u/GitHub",
+            "--label",
+            "loom.session-posture=container-boundary-v1",
+            "--label",
+            expected_extra_label.as_str(),
+            "img:tag",
+        ]
+    );
+}
+
+#[test]
+#[serial]
+fn start_verifies_configured_override_image_before_creating_and_skips_mismatch() {
+    let override_image = format!("ghcr.io/example/session@sha256:{}", "b".repeat(64));
+    let extra = vec![ExtraMount {
+        host: PathBuf::from("/opt/pdk"),
+        container: PathBuf::from("/opt/pdk"),
+    }];
+    let config = SessionImageConfig {
+        image: Some(override_image.clone()),
+        extra_mounts: extra.clone(),
+        object_mirrors: false,
+    };
+
+    // 1. Matching configured override with a failing bundle probe prevents
+    //    creation and leaves the profile unadopted.
+    {
+        let (workspace, root, _env) = setup();
+        import_account(workspace.path(), root.path(), "alice");
+        let failing = SessionLifecycle::new(
+            workspace.path(),
+            FakeRunner::default(),
+            Some(override_image.clone()),
+        )
+        .with_session_config(Some(config.clone()));
+        let err = failing.start("alice").unwrap_err();
+        assert!(err.to_string().contains("configured override image"), "{err:#}");
+        assert_eq!(*failing.runner.probed_images.lock().unwrap(), vec![override_image.clone()]);
+        assert!(failing.runner.creates.lock().unwrap().is_empty());
+        assert!(!is_session_managed(&root.path().join("alice")));
+    }
+
+    // 2. Matching configured override with an intact bundle verifies and creates
+    //    with the configured extra mounts.
+    {
+        let (workspace, root, _env) = setup();
+        import_account(workspace.path(), root.path(), "alice");
+        let runner = FakeRunner::default();
+        *runner.probe_output.lock().unwrap() =
+            Some(super::session_image::tests::intact_probe_output());
+        let verified =
+            SessionLifecycle::new(workspace.path(), runner, Some(override_image.clone()))
+                .with_session_config(Some(config.clone()));
+        verified.start("alice").unwrap();
+        assert_eq!(*verified.runner.probed_images.lock().unwrap(), vec![override_image]);
+        assert_eq!(verified.runner.creates.lock().unwrap().len(), 1);
+        assert_eq!(*verified.runner.extra_mounts.lock().unwrap(), vec![extra.clone()]);
+        assert!(is_session_managed(&root.path().join("alice")));
+    }
+
+    // 3. Explicit `--image` differing from the configured override skips the
+    //    bundle check while still carrying `extra_mounts`.
+    {
+        let (workspace, root, _env) = setup();
+        import_account(workspace.path(), root.path(), "alice");
+        let explicit = SessionLifecycle::new(
+            workspace.path(),
+            FakeRunner::default(),
+            Some("img:explicit".into()),
+        )
+        .with_session_config(Some(config));
+        explicit.start("alice").unwrap();
+        assert!(explicit.runner.probed_images.lock().unwrap().is_empty());
+        assert_eq!(explicit.runner.creates.lock().unwrap()[0].1, "img:explicit");
+        assert_eq!(*explicit.runner.extra_mounts.lock().unwrap(), vec![extra]);
+    }
+
+    // 4. Absent configured image skips the bundle check.
+    {
+        let (workspace, root, _env) = setup();
+        import_account(workspace.path(), root.path(), "alice");
+        let unconfigured = SessionLifecycle::new(workspace.path(), FakeRunner::default(), None)
+            .with_session_config(Some(SessionImageConfig::default()));
+        unconfigured.start("alice").unwrap();
+        assert!(unconfigured.runner.probed_images.lock().unwrap().is_empty());
+        assert_eq!(unconfigured.runner.creates.lock().unwrap().len(), 1);
+    }
 }
 
 #[path = "session_lifecycle_controls_tests.rs"]

@@ -13,6 +13,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 
 use crate::observability::lifecycle::role_draw;
+use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::StepDrawTerms;
@@ -75,6 +76,7 @@ pub struct StepDispatch<'a> {
     /// attempt is the role draw's escalation count (1 + consecutive failed
     /// attempts), unrelated to `draw_attempt` above, the item redraw count.
     pub role_draw: Option<&'a RoleDrawRecord>,
+    pub ci_gate: Option<&'a CiGateReading>,
 }
 
 /// Selected versus launched model of a spawned step. Distinct on purpose: a
@@ -83,8 +85,10 @@ pub struct StepDispatch<'a> {
 pub struct StepModels<'a> {
     /// The model the role draw's pick named, if it named one.
     pub selected: Option<&'a str>,
-    /// The `--model` the child was launched with; `None` when the runtime
-    /// picks its own.
+    /// The model the child was launched with (#16148): the `--model` the
+    /// dispatch handed over, else — for a native harness, which adds the flag
+    /// itself — the model its selected profile resolves. `None` when neither
+    /// names one (an adapter left on its CLI's own default).
     pub launched: Option<&'a str>,
     /// The model the launch was configured for, before any selection-time
     /// fallback (#13873); `None` when no model was resolved. Equal to
@@ -189,7 +193,7 @@ pub fn span(step: &StepDispatch<'_>, repo: Option<(&str, &str)>, at: DateTime<Ut
         }
         if let Some(retry) = captain.retry_after_s {
             attributes.insert("loom.dispatch.retry_after_s".into(), retry.to_string());
-            if step.reason == "captain_cooldown" {
+            if matches!(step.reason, "captain_cooldown" | "skipped_unchanged") {
                 attributes.insert(
                     "loom.dispatch.hold_until".into(),
                     crate::fleet_dispatch::telemetry::hold_until(at, retry),
@@ -215,6 +219,18 @@ pub fn span(step: &StepDispatch<'_>, repo: Option<(&str, &str)>, at: DateTime<Ut
     }
     if let Some(draw) = step.role_draw {
         attributes.extend(role_draw::step_attributes(draw));
+    }
+    if let Some(reading) = step.ci_gate {
+        let facts = &reading.facts;
+        if let Some(head) = &reading.head {
+            attributes.insert("loom.step.ci_head_sha".into(), head.clone());
+        }
+        attributes.insert("loom.step.ci_state".into(), facts.state_token().into());
+        attributes.insert("loom.step.ci_settled_red".into(), facts.settled_red.to_string());
+        attributes.insert("loom.step.ci_check_runs".into(), facts.check_runs.to_string());
+        attributes.insert("loom.step.ci_statuses".into(), facts.statuses.to_string());
+        attributes.insert("loom.step.ci_pending_rows".into(), facts.pending_rows.to_string());
+        attributes.insert("loom.step.ci_cache_hit".into(), facts.cache_hit.to_string());
     }
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     SpanRecord {
@@ -274,6 +290,7 @@ mod tests {
             runtime: Some("claude"),
             effort: Some("high"),
             role_draw: None,
+            ci_gate: None,
         }
     }
 
@@ -329,6 +346,141 @@ mod tests {
         let none = super::span(&judge(RESULT_SPAWNED, "ok"), None, Utc::now());
         assert!(!none.attributes.contains_key("loom.step.model_selected"));
         assert!(!none.attributes.contains_key("loom.step.model_launched"));
+    }
+
+    #[test]
+    fn a_judge_step_span_carries_the_ci_gate_reading_through_the_allowlist() {
+        use crate::judge_backstop::CiState;
+        use crate::pr_planning::{CiGateFacts, CiGateReading};
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        let reading = |state, settled_red, cache_hit| CiGateReading {
+            head: Some(HEAD.to_string()),
+            facts: CiGateFacts {
+                state: Some(state),
+                settled_red,
+                check_runs: 102,
+                statuses: 2,
+                pending_rows: 1,
+                cache_hit,
+                ..CiGateFacts::default()
+            },
+        };
+        for (result, reason, settled_red) in [
+            (RESULT_SPAWNED, "ok", true),
+            (RESULT_REFUSED, "ci_pending", false),
+        ] {
+            let gate = reading(CiState::Young, settled_red, false);
+            let emitted = span(
+                &StepDispatch {
+                    ci_gate: Some(&gate),
+                    ..judge(result, reason)
+                },
+                Some(("acme/w", "private")),
+                Utc::now(),
+            );
+            assert_eq!(emitted.clone().bounded(), emitted, "every gate key survives export");
+            assert_eq!(emitted.attributes["loom.dispatch.admission_result"], result);
+            assert_eq!(emitted.attributes["loom.dispatch.reason"], reason);
+            assert_eq!(emitted.attributes["loom.step.ci_head_sha"], HEAD);
+            assert_eq!(emitted.attributes["loom.step.ci_state"], "young");
+            assert_eq!(emitted.attributes["loom.step.ci_settled_red"], settled_red.to_string());
+            assert_eq!(emitted.attributes["loom.step.ci_check_runs"], "102");
+            assert_eq!(emitted.attributes["loom.step.ci_statuses"], "2");
+            assert_eq!(emitted.attributes["loom.step.ci_pending_rows"], "1");
+            assert_eq!(emitted.attributes["loom.step.ci_cache_hit"], "false");
+        }
+
+        let hit = reading(CiState::Young, false, true);
+        let hit_span = span(
+            &StepDispatch {
+                ci_gate: Some(&hit),
+                ..judge(RESULT_REFUSED, "ci_pending")
+            },
+            None,
+            Utc::now(),
+        );
+        assert_eq!(hit_span.attributes["loom.step.ci_cache_hit"], "true");
+        assert_eq!(hit_span.attributes["loom.step.ci_check_runs"], "102", "the original counts");
+        assert_eq!(hit_span.attributes["loom.step.ci_state"], "young", "the original state");
+
+        let unresolved = CiGateReading::default();
+        let unread_span = span(
+            &StepDispatch {
+                ci_gate: Some(&unresolved),
+                ..judge(RESULT_SPAWNED, "ok")
+            },
+            None,
+            Utc::now(),
+        );
+        assert!(!unread_span.attributes.contains_key("loom.step.ci_head_sha"));
+        assert_eq!(unread_span.attributes["loom.step.ci_state"], "unread");
+        assert_eq!(unread_span.attributes["loom.step.ci_settled_red"], "false");
+        assert_eq!(unread_span.attributes["loom.step.ci_check_runs"], "0");
+        assert_eq!(unread_span.attributes["loom.step.ci_statuses"], "0");
+        assert_eq!(unread_span.attributes["loom.step.ci_pending_rows"], "0");
+        assert_eq!(unread_span.attributes["loom.step.ci_cache_hit"], "false");
+
+        let resolved = CiGateReading {
+            head: Some(HEAD.to_string()),
+            ..CiGateReading::default()
+        };
+        let kept_span = span(
+            &StepDispatch {
+                ci_gate: Some(&resolved),
+                ..judge(RESULT_SPAWNED, "ok")
+            },
+            None,
+            Utc::now(),
+        );
+        assert_eq!(kept_span.attributes["loom.step.ci_head_sha"], HEAD, "a resolved head is kept");
+
+        let before_the_gate = span(&judge(RESULT_REFUSED, "roll_paused"), None, Utc::now());
+        assert!(before_the_gate
+            .attributes
+            .keys()
+            .all(|key| !key.starts_with("loom.step.ci_")));
+    }
+
+    /// #16148: every runtime's step span names the model that launched. An
+    /// OpenCode step names its profile's model (the launch carries it as
+    /// `launched`, no `--model` having been handed over), and a Claude or
+    /// Codex step the model handed to its adapter; the draw's own selection
+    /// stays apart, and a launch that resolved none leaves the key absent.
+    #[test]
+    fn a_step_span_names_the_launched_model_for_every_runtime() {
+        for (runtime, launched) in [
+            ("opencode", "glm-5.4"),
+            ("claude", "sonnet"),
+            ("codex", "gpt-5.3-codex"),
+        ] {
+            let step = StepDispatch {
+                models: Some(StepModels {
+                    selected: None,
+                    launched: Some(launched),
+                    configured: None,
+                    fallback: None,
+                }),
+                runtime: Some(runtime),
+                ..judge(RESULT_SPAWNED, "ok")
+            };
+            let span = span(&step, None, Utc::now());
+            assert_eq!(span.attributes["loom.runtime"], runtime);
+            assert_eq!(span.attributes["loom.step.model_launched"], launched);
+            assert!(!span.attributes.contains_key("loom.step.model_selected"));
+            assert_eq!(span.clone().bounded().attributes["loom.step.model_launched"], launched);
+        }
+        let unresolved = StepDispatch {
+            models: Some(StepModels {
+                selected: None,
+                launched: None,
+                configured: None,
+                fallback: None,
+            }),
+            runtime: Some("codex"),
+            ..judge(RESULT_SPAWNED, "ok")
+        };
+        let span = span(&unresolved, None, Utc::now());
+        assert!(!span.attributes.contains_key("loom.step.model_launched"));
     }
 
     /// #13873: the span names the configured model, and — when a

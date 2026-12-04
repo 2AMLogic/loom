@@ -126,19 +126,11 @@ pub fn read_rate_limit_breaker_config(repo_root: &Path) -> RateLimitBreakerConfi
 
 /// Env override for [`RATE_LIMIT_BREAKER_ENABLE_ENV`].
 fn env_enabled() -> Option<bool> {
-    match std::env::var(RATE_LIMIT_BREAKER_ENABLE_ENV) {
-        Ok(v) => {
-            Some(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        }
-        Err(_) => None,
-    }
+    crate::env_flag::env_flag(RATE_LIMIT_BREAKER_ENABLE_ENV)
 }
 
 fn env_fallback_cooldown_secs() -> Option<u64> {
-    std::env::var(RATE_LIMIT_BREAKER_FALLBACK_COOLDOWN_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(RATE_LIMIT_BREAKER_FALLBACK_COOLDOWN_ENV)
 }
 
 /// Resolve the full [`RateLimitBreakerConfig`] with precedence **env > config
@@ -344,8 +336,10 @@ impl RateLimitSnapshot {
 // Shared runtime handle + process-global registration
 // ============================================================================
 
-/// Thread-safe breaker handle: gh error arms feed failures in via
-/// [`observe_failure`](Self::observe_failure); polling loops call
+/// Thread-safe breaker handle: gh error arms report failures through
+/// [`report::report_failure`] (via [`global_observe_failure`] /
+/// [`global_observe_failure_ctx`], which wrap [`Self::trip`] in the classify /
+/// storm-guard / attribution contract); polling loops call
 /// [`observe_tick`](Self::observe_tick) (lazy release) then
 /// [`is_suppressed`](Self::is_suppressed) before doing any forge work.
 #[derive(Debug)]
@@ -370,34 +364,6 @@ impl SharedRateLimitBreaker {
     #[must_use]
     pub fn config(&self) -> RateLimitBreakerConfig {
         self.config
-    }
-
-    /// Fold one observed gh failure into the breaker. Returns the `Tripped`
-    /// transition when `error_text` carries a rate-limit signature and the
-    /// breaker was Closed; `None` when the text is unrelated, the breaker is
-    /// disabled, or a cooldown is already running (re-trips while cooling are
-    /// absorbed silently — the window already covers them).
-    ///
-    /// `budget` is the caller-supplied probe result ([`forge::probe_budget_ctx`]);
-    /// passing it in keeps the network side effect outside the lock and makes
-    /// the trip path fully testable.
-    pub fn observe_failure(
-        &self,
-        error_text: &str,
-        source: &str,
-        budget: Option<BudgetSnapshot>,
-        now: DateTime<Utc>,
-    ) -> Option<Transition> {
-        if !self.config.enabled || !indicates_rate_limit(error_text) {
-            return None;
-        }
-        // Only THIS trip's reading counts (#8997): a previous trip's cached
-        // budget carries a long-past reset and must never set a new window.
-        let (ev, reading_trusted) = evidence::from_probe(error_text, budget.as_ref(), now);
-        if let Some(b) = budget.filter(|_| reading_trusted) {
-            self.lock().last_budget = Some(b);
-        }
-        self.trip(source, &ev, now)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BreakerRuntime> {
@@ -1143,12 +1109,7 @@ mod tests {
         assert!(!breaker.is_suppressed(t(0)));
 
         let transition = breaker
-            .observe_failure(
-                "GraphQL: API rate limit already exceeded for user ID 1",
-                "work_finder",
-                Some(budget(4000, 3000, 0, 700)),
-                t(0),
-            )
+            .trip("work_finder", &evidence::ResetEvidence::Probe { reset: t(700) }, t(0))
             .unwrap();
         assert_eq!(transition.kind, TransitionKind::Tripped);
         assert_eq!(transition.until, Some(t(700)));
@@ -1168,53 +1129,52 @@ mod tests {
     fn retrips_while_cooling_are_absorbed() {
         let breaker = SharedRateLimitBreaker::new(enabled_config());
         breaker
-            .observe_failure("API rate limit exceeded", "work_finder", None, t(0))
+            .trip("work_finder", &evidence::ResetEvidence::Fallback { reason: "test" }, t(0))
             .unwrap();
         // A second failure during the window must not extend or re-log.
         assert!(breaker
-            .observe_failure("API rate limit exceeded", "claim_reconciliation", None, t(10))
+            .trip(
+                "claim_reconciliation",
+                &evidence::ResetEvidence::Fallback { reason: "test" },
+                t(10)
+            )
             .is_none());
         assert_eq!(breaker.snapshot(t(10)).trips_total, 1);
     }
 
-    #[test]
-    fn unrelated_errors_never_trip() {
-        let breaker = SharedRateLimitBreaker::new(enabled_config());
-        assert!(breaker
-            .observe_failure("gh: Not Found (HTTP 404)", "work_finder", None, t(0))
-            .is_none());
-        assert!(!breaker.is_suppressed(t(1)));
-    }
+    struct FixedProbe(Option<BudgetSnapshot>);
 
-    #[test]
-    fn disabled_breaker_never_suppresses() {
-        let breaker = SharedRateLimitBreaker::new(RateLimitBreakerConfig {
-            enabled: false,
-            fallback_cooldown_secs: 900,
-        });
-        assert!(breaker
-            .observe_failure("API rate limit exceeded", "work_finder", None, t(0))
-            .is_none());
-        assert!(!breaker.is_suppressed(t(1)));
-        assert!(breaker.observe_tick(t(1)).is_none());
+    impl report::BudgetProbe for FixedProbe {
+        fn probe(
+            &self,
+            _ctx: &report::FailureContext,
+            _now: DateTime<Utc>,
+        ) -> Option<BudgetSnapshot> {
+            self.0
+        }
     }
 
     #[test]
     fn snapshot_reflects_cooldown_and_budget() {
-        let breaker = SharedRateLimitBreaker::new(enabled_config());
+        let breaker = Arc::new(SharedRateLimitBreaker::new(enabled_config()));
         let snap = breaker.snapshot(t(0));
         assert_eq!(snap.phase, BreakerPhase::Closed);
         assert!(!snap.suppressed);
         assert_eq!(snap.trips_total, 0);
 
-        breaker
-            .observe_failure(
-                "API rate limit exceeded",
-                "epic_supervisor",
-                Some(budget(4000, 3000, 0, 700)),
-                t(0),
-            )
-            .unwrap();
+        let handle = report::BreakerHandle {
+            breaker: Arc::clone(&breaker),
+            probe: Arc::new(FixedProbe(Some(budget(4000, 3000, 0, 700)))),
+            mode: report::ProbeMode::Inline,
+        };
+        report::report_failure(
+            &handle,
+            "API rate limit exceeded",
+            "epic_supervisor",
+            report::FailureContext::default(),
+            t(0),
+        )
+        .unwrap();
         let snap = breaker.snapshot(t(1));
         assert_eq!(snap.phase, BreakerPhase::Cooldown);
         assert!(snap.suppressed);

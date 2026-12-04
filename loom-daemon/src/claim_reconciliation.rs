@@ -289,10 +289,8 @@ use crate::sweep_journal::{self, JournalEntry, SweepJournal};
 
 /// Env var to disable the startup reconciliation pass entirely (kill switch,
 /// not a feature gate — this is corrective crash recovery in the same spirit
-/// as the daemon's existing unconditional stale-claim release in
-/// `activity::release_stale_claims` and `SweepRegistry::reconstruct`, so it
-/// defaults to ON). `0`/`false`/`no`/`off` disables; anything else (including
-/// unset) leaves it enabled.
+/// as `SweepRegistry::reconstruct`, so it defaults to ON). `0`/`false`/`no`/
+/// `off` disables; anything else (including unset) leaves it enabled.
 pub const RECONCILE_ENABLED_ENV: &str = "LOOM_STALE_CLAIM_RECONCILE";
 
 /// Env var overriding the no-record staleness threshold, in hours.
@@ -350,10 +348,7 @@ pub const DEFAULT_SAFEHOUSE_RECONCILE_INTERVAL_SECS: u64 = 1800;
 /// should prefer.
 #[must_use]
 pub fn resolve_reconcile_interval() -> Duration {
-    let secs = std::env::var(RECONCILE_INTERVAL_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&v| v > 0)
+    let secs = crate::env_flag::env_positive(RECONCILE_INTERVAL_ENV)
         .unwrap_or(DEFAULT_RECONCILE_INTERVAL_SECS);
     Duration::from_secs(secs.max(MIN_RECONCILE_INTERVAL_SECS))
 }
@@ -372,11 +367,7 @@ pub fn resolve_reconcile_interval() -> Duration {
 /// Always clamped up to [`MIN_RECONCILE_INTERVAL_SECS`] regardless of source.
 #[must_use]
 pub fn resolve_reconcile_interval_for(root: &Path) -> Duration {
-    if let Some(secs) = std::env::var(RECONCILE_INTERVAL_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-    {
+    if let Some(secs) = crate::env_flag::env_positive::<u64>(RECONCILE_INTERVAL_ENV) {
         return Duration::from_secs(secs.max(MIN_RECONCILE_INTERVAL_SECS));
     }
     let safehouse_enabled = crate::safehouse::resolve_config(root).enabled;
@@ -398,10 +389,7 @@ pub fn resolve_reconcile_interval_for(root: &Path) -> Duration {
 /// Resolve whether the startup reconciliation pass is enabled.
 #[must_use]
 pub fn reconciliation_enabled() -> bool {
-    match std::env::var(RECONCILE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(RECONCILE_ENABLED_ENV)
 }
 
 /// Resolve the no-record staleness threshold (hours) from
@@ -1306,20 +1294,14 @@ pub const VERDICT_MARKER_PREFIX: &str = "<!-- loom:verdict-sha sha=";
 /// Is the stale-verdict backstop enabled? See [`VERDICT_STALENESS_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_staleness_enabled() -> bool {
-    match std::env::var(VERDICT_STALENESS_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_STALENESS_ENABLED_ENV)
 }
 
 /// Is the unmarked-verdict anchoring remediation enabled? See
 /// [`VERDICT_ANCHOR_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_anchoring_enabled() -> bool {
-    match std::env::var(VERDICT_ANCHOR_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_ANCHOR_ENABLED_ENV)
 }
 
 /// Which terminal review verdict a [`VerdictPr`] carries.
@@ -1867,9 +1849,7 @@ pub fn run_reconciliation_pass(fallback_root: &Path, is_startup: bool) {
         );
         return;
     }
-    let workspace_registry =
-        crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     let pass_kind = if is_startup { "startup" } else { "periodic" };
     let pass_loop::ReconciliationPassStats {
@@ -2058,14 +2038,15 @@ pub mod merge_sequence;
 pub mod review_conflict;
 
 /// Retarget open PRs stacked on a parent closed unmerged (#12760) — and the
-/// scratch-worktree git mechanics it shares with [`merged_stack`] — sibling
-/// files.
+/// scratch-worktree git mechanics and descendant-cascade/marker helpers it
+/// shares with [`merged_stack`] — sibling files.
 pub mod orphan_stack;
 pub(crate) mod orphan_stack_git;
+mod stack_reconcile;
 
 /// Retarget the stacked children of a parent that merged outside
 /// `merge-pr.sh` — including the ones GitHub already retargeted (#14903) —
-/// a sibling of [`orphan_stack`] reusing its git mechanics.
+/// a sibling of [`orphan_stack`] reusing its git mechanics and cascade walk.
 pub mod merged_stack;
 
 /// The per-repo loop of one reconciliation pass, plus the #8953 mid-pass
@@ -2170,24 +2151,48 @@ pub mod forge {
     /// manufacturing a false failure — consistent with this module's
     /// existing best-effort convention (mirrors `reclaim_pr`'s own
     /// best-effort label re-fetch).
-    pub(crate) fn reclaim(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
-        reclaim_edit(gh_bin, root, issue)?;
-        verify_reclaim_labels(gh_bin, root, issue)
+    /// Issue #16162: the `body` is what the caller's release read already
+    /// carried. When it marks the issue a tracker, the edit is claim-only —
+    /// `loom:issue` is not re-added — and there is no second half to confirm.
+    pub(crate) fn reclaim(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
+        if reclaim_edit(gh_bin, root, issue, body)? {
+            verify_reclaim_labels(gh_bin, root, issue, body)
+        } else {
+            Ok(())
+        }
     }
 
-    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    /// `Ok(true)` when the edit re-added `loom:issue`; `Ok(false)` when the
+    /// tracker guard (Issue #16162) kept it claim-only.
+    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32, body: Option<&str>) -> Result<bool> {
         let n = issue.to_string();
-        let out = gh_call::output(
-            gh_call::write("claim.issue_reclaim", gh_bin, root)
-                .args(["issue", "edit", &n, "--remove-label", "loom:building"])
-                .args(["--add-label", "loom:issue"])
-                .args(gh_call::loom_repo_flag()),
-        )?;
+        let readd = !crate::step_dispatch::gather::tracker_restore_veto(
+            "claim_reconciliation: reclaim",
+            root,
+            issue,
+            body,
+        );
+        let mut cmd = gh_call::write("claim.issue_reclaim", gh_bin, root).args([
+            "issue",
+            "edit",
+            &n,
+            "--remove-label",
+            "loom:building",
+        ]);
+        if readd {
+            cmd = cmd.args(["--add-label", "loom:issue"]);
+        }
+        let out = gh_call::output(cmd.args(gh_call::loom_repo_flag()))?;
         if !out.status.success() {
             let (root, err) = (root.display(), gh_call::stderr(&out));
             return Err(anyhow!("gh issue edit failed for #{issue} in {root}: {err}"));
         }
-        Ok(())
+        Ok(readd)
     }
 
     /// Fetch `issue`'s current label names (best-effort). Mirrors
@@ -2232,7 +2237,12 @@ pub mod forge {
 
     /// Post-mutation verification for [`reclaim`] (#6263) — see its doc
     /// comment for the full rationale. Bounded to exactly one retry.
-    fn verify_reclaim_labels(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    fn verify_reclaim_labels(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
         match reclaim_labels_confirmed(gh_bin, root, issue) {
             Ok(true) => return Ok(()),
             Ok(false) => {
@@ -2255,7 +2265,7 @@ pub mod forge {
 
         // Bounded retry: exactly one. Re-issuing --remove-label/--add-label
         // is idempotent for whichever half already landed.
-        reclaim_edit(gh_bin, root, issue).with_context(|| {
+        reclaim_edit(gh_bin, root, issue, body).with_context(|| {
             format!("retry of partial reclaim for #{issue} in {} failed", root.display())
         })?;
 
@@ -2729,6 +2739,64 @@ pub mod forge {
             .max()
     }
 
+    /// One `labeled` / `unlabeled` event of a claim label on an item's
+    /// timeline, oldest first.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ClaimLabelEvent {
+        /// `true` for a `labeled` event, `false` for `unlabeled`.
+        pub labeled: bool,
+        pub at: DateTime<Utc>,
+    }
+
+    /// Every `labeled` / `unlabeled` event of `label` on `number`'s timeline,
+    /// oldest first (Issue #16614). [`fetch_claim_labeled_at`] keeps only the
+    /// applications, so two claims can share one `labeled_at`; the removals
+    /// between them are what tells a current claim from an earlier one.
+    /// `None` when the read failed or an event's kind or time is unreadable —
+    /// callers keep the claim.
+    pub(crate) fn fetch_claim_label_history(
+        gh_bin: &Path,
+        root: &Path,
+        number: u32,
+        label: &str,
+    ) -> Option<Vec<ClaimLabelEvent>> {
+        let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/timeline?per_page=100");
+        let jq = format!(
+            r#".[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "{label}") | {{event, created_at}}"#
+        );
+        let out = gh_call::ok_stdout(gh_call::read("claim.pr_timeline", gh_bin, root).args([
+            "api",
+            &path,
+            "--paginate",
+            "--jq",
+            &jq,
+        ]))?;
+        parse_claim_label_history(&out)
+    }
+
+    /// Parse the history read (one record per event; `--paginate` re-runs the
+    /// filter per page, Issue #4637). `None` on a malformed record or an
+    /// event whose kind or time cannot be read: an incomplete history is not
+    /// evidence.
+    pub(crate) fn parse_claim_label_history(stdout: &[u8]) -> Option<Vec<ClaimLabelEvent>> {
+        crate::comment_trust::records::parse_records(stdout)?
+            .iter()
+            .map(|e| {
+                let labeled = match e.get("event").and_then(serde_json::Value::as_str) {
+                    Some("labeled") => true,
+                    Some("unlabeled") => false,
+                    _ => return None,
+                };
+                Some(ClaimLabelEvent {
+                    labeled,
+                    at: DateTime::parse_from_rfc3339(e.get("created_at")?.as_str()?)
+                        .ok()?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
     /// Outcome of probing the forge for a claim's lease-record freshness
     /// (Issue #7591). Deliberately distinguishes "the forge was consulted and
     /// answered" (`Found`/`NotFound`) from "the forge was NOT successfully
@@ -3057,7 +3125,17 @@ pub mod forge {
         crate::comment_trust::TrustPolicy::for_root(root).trusted_bodies(&out)
     }
 
-    fn list_verdict_prs(gh_bin: &Path, root: &Path, kind: VerdictKind) -> Result<Vec<VerdictPr>> {
+    struct ListedVerdict {
+        pr: VerdictPr,
+        held_repair: bool,
+        updated_at: Option<String>,
+    }
+
+    fn list_verdict_prs(
+        gh_bin: &Path,
+        root: &Path,
+        kind: VerdictKind,
+    ) -> Result<Vec<ListedVerdict>> {
         let label = kind.label();
         let rows = super::open_pr_listing::list_with_label(gh_bin, root, label)?;
         Ok(rows
@@ -3130,15 +3208,21 @@ pub mod forge {
                 } else {
                     None
                 };
-                VerdictPr {
-                    number: r.number,
-                    kind,
-                    head_sha: r.head_sha,
-                    marker_sha,
-                    marker_scan_ok,
-                    on_hold,
-                    invalidation_recorded,
-                    operator_send_back,
+                let held_repair = kind == VerdictKind::Approved
+                    && crate::doctor_handback::held_review::candidate(&r.labels);
+                ListedVerdict {
+                    pr: VerdictPr {
+                        number: r.number,
+                        kind,
+                        head_sha: r.head_sha,
+                        marker_sha,
+                        marker_scan_ok,
+                        on_hold,
+                        invalidation_recorded,
+                        operator_send_back,
+                    },
+                    held_repair,
+                    updated_at: r.updated_at,
                 }
             })
             .collect())
@@ -3162,7 +3246,7 @@ pub mod forge {
     /// staleness behavior of every already-marked verdict is untouched; an
     /// unmarked APPROVAL is re-queued instead of anchored (#9258).
     ///
-    /// # Held PRs are NOT covered by this pass (pre-existing, #8900 scope note)
+    /// # Parked PRs retain their hold (#8900, #14714)
     ///
     /// "Runs on the periodic tick regardless" is true of every PR this pass can
     /// *see*, and a PR on an explicit hold (`loom:operator`, `loom:blocked`,
@@ -3179,8 +3263,9 @@ pub mod forge {
     /// `verdict-staleness-guard.sh --clear`, which judge.md / doctor.md /
     /// champion-pr-merge.md do run over held PRs and which shells out to
     /// `loom-daemon forge disable-auto-merge --audit-comment --hold <label>`.
-    /// Do not "fix" this by making the daemon pass write to held PRs without
-    /// deciding that question on its own merits first.
+    /// The separate held Doctor recovery acts only on a recorded, verified
+    /// exact-head repair. It retains the park and leaves ordinary hold behavior
+    /// and preventive disarm to the existing routes.
     ///
     /// Returns [`VerdictReconcileStats`] summed across both verdict labels.
     pub fn reconcile_pr_verdicts(gh_bin: &Path, root: &Path) -> VerdictReconcileStats {
@@ -3222,7 +3307,26 @@ pub mod forge {
             };
             stats.checked += prs.len();
 
-            for pr in prs {
+            for listed in prs {
+                let pr = listed.pr;
+                if let Some(head) = pr.head_sha.as_deref().filter(|_| listed.held_repair) {
+                    use crate::cli::forge_verdict_cmd::held_review::recover;
+                    use crate::doctor_handback::held_review::Outcome;
+                    let key =
+                        super::read_cache::key(root, pr.number, head, listed.updated_at.as_deref());
+                    super::read_cache::NO_HELD_INTENT.get_or(key, || {
+                        match recover(gh_bin, root, pr.number, head) {
+                            Outcome::NoIntent => return Some(()),
+                            Outcome::Requeued => stats.invalidated += 1,
+                            Outcome::Interrupted => log::warn!(
+                                "claim_reconciliation: held Doctor repair for PR #{} remains pending",
+                                pr.number
+                            ),
+                            Outcome::Ineligible => {}
+                        }
+                        None
+                    });
+                }
                 match decide_verdict(&pr) {
                     VerdictAction::Invalidate {
                         marker_sha,

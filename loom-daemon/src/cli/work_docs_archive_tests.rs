@@ -290,6 +290,62 @@ fn duplicate_entry_fails_check() {
 }
 
 #[test]
+fn duplicate_closed_status_inside_bold_fails_check() {
+    let mut s = String::from(PREAMBLE);
+    s.push_str("### 2026-10-16\n- **Issue #1009 (closed)**: first\n\n");
+    s.push_str("### 2026-10-15\n- **Issue #1009 (closed)**: second\n\n");
+    let dir = setup(&s);
+    let err = check(&RootArgs {
+        root: dir.path().to_path_buf(),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Issue #1009"), "{err}");
+}
+
+#[test]
+fn duplicate_across_both_closed_spellings_fails_check() {
+    let mut s = String::from(PREAMBLE);
+    s.push_str("### 2026-10-16\n- **Issue #1009 (closed)**: first\n\n");
+    s.push_str("### 2026-10-15\n- **Issue #1009** (closed): second\n\n");
+    let dir = setup(&s);
+    let err = check(&RootArgs {
+        root: dir.path().to_path_buf(),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Issue #1009"), "{err}");
+}
+
+#[test]
+fn bullet_key_accepts_closed_status_inside_bold() {
+    assert_eq!(bullet_key("- **Issue #1302 (closed)**: x"), Some("Issue #1302".into()));
+    assert_eq!(bullet_key("- **Issue #1302** (closed): x"), Some("Issue #1302".into()));
+    assert_eq!(bullet_key("- **Issue #5 (open)**: x"), None);
+    assert_eq!(
+        bullet_key("- **PR #5**: handles `- **Issue #1302 (closed)**` text"),
+        Some("PR #5".into())
+    );
+}
+
+#[test]
+fn closed_status_inside_bold_is_counted_across_a_rotation() {
+    let mut s = String::from(PREAMBLE);
+    s.push_str(&section("2026-10-16", 9));
+    s.push_str("### 2026-07-02\n- **PR #6**: title 6\n- **Issue #1006 (closed)**: bug 6\n\n");
+    let dir = setup(&s);
+    let root = dir.path();
+    run(root).unwrap();
+    let report = check(&RootArgs {
+        root: root.to_path_buf(),
+    })
+    .unwrap();
+    assert!(report.contains("4 entries unique"), "{report}");
+    let jul = read(root, "work_log/WORK_LOG_2026-07.md");
+    assert!(jul.contains("- **Issue #1006 (closed)**: bug 6"), "{jul}");
+}
+
+#[test]
 fn dry_run_writes_nothing() {
     let dir = setup(&sample());
     let before = read(dir.path(), "WORK_LOG.md");

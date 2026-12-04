@@ -23,9 +23,11 @@
 //! claimant's behalf: it stops its renewer, rewrites its lease marker to
 //! `loom:pr-lease-released`, and for a Judge whose PR is still waiting for a
 //! verdict it writes the same no-verdict record a release would, plus
-//! `reaped=timeout`. The record is written unconditionally on CI state: a
-//! pass that burned the whole ceiling is exactly the pass the backstop exists
-//! to count.
+//! `reaped=timeout` — and, since #15967, for a Doctor whose PR is unmoved at
+//! its lease's head the same no-change record. The record is written
+//! unconditionally on CI state: a pass that burned the whole ceiling is
+//! exactly the pass the backstop exists to count, toward the windowed hold
+//! and toward the per-head bound alike.
 //!
 //! The reap runs immediately after the termination, while the dead lease is
 //! still live (renewed at most one renewal interval ago), so no peer can have
@@ -59,18 +61,35 @@ pub const REASON_LAUNCH_REJECTED: &str = "launch_rejected";
 /// exhausted (#13966, #14951): the run died on the provider, not on the PR.
 pub const REASON_PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 
-/// Whether a reap `reason` says the run never reached a review: the seat
-/// refused it (`seat_busy`), its launch was rejected, or the provider was
-/// exhausted. Such a pass reviewed nothing, so a Judge's reap writes no
-/// no-verdict record for it (#14951); the backstop bounds re-runs of a Judge
-/// that *ran* and ended without a verdict (`exited`, `timeout`), not a runtime
-/// fault that is unrelated to the PR.
+/// The reap reason of a step whose launch ended on its provider's rate
+/// limit (#16599): like an exhausted seat (#13966), the run died on the
+/// provider, not on the PR — whether or not the model was reached first.
+/// The ledger's own token, so the release and the reap never disagree.
+pub const REASON_RATE_LIMITED: &str = crate::step_dispatch::outcome_ledger::RATE_LIMITED;
+
+/// The reap reason of a step whose own terminal record said its seat's
+/// sandbox refused every tool call (#14455, #16163): the session exited 0
+/// having run nothing, so the PR was never reviewed. The ledger's own token,
+/// so the release and the reap never disagree about one step.
+pub const REASON_SANDBOX_UNAVAILABLE: &str =
+    crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+
+/// Whether a reap `reason` says the run ended on a fault that is not the
+/// PR's: the seat refused it (`seat_busy`), its launch was rejected, the
+/// provider was exhausted or rate-limited, or its sandbox refused every
+/// tool call. Such a pass reviewed nothing the PR is answerable for, so a
+/// Judge's reap writes no no-verdict record for it (#14951, #16163,
+/// #16599); the backstop bounds re-runs of a Judge that *ran* and ended
+/// without a verdict (`exited`, `timeout`), not a runtime fault that is
+/// unrelated to the PR.
 #[must_use]
 pub fn reason_never_reviewed(reason: &str) -> bool {
     matches!(
         reason,
         REASON_LAUNCH_REJECTED
             | REASON_PROVIDER_EXHAUSTED
+            | REASON_RATE_LIMITED
+            | REASON_SANDBOX_UNAVAILABLE
             | crate::session_exec::refusal::SEAT_BUSY_REASON
     )
 }
@@ -308,7 +327,7 @@ impl Reaper {
         if self.held().is_empty() {
             return 0;
         }
-        let bin = match crate::daemon_bin_resolve::resolve_daemon_bin() {
+        let bin = match daemon_bin() {
             Ok(bin) => bin,
             Err(e) => {
                 log::warn!("pr_lease_reap: {e}; the run's PR leases age out at the TTL");
@@ -319,6 +338,53 @@ impl Reaper {
         self.reap(&bin, reason, |cmd| {
             crate::credential_preflight::apply_gh_config_for_root(cmd, &root);
         })
+    }
+}
+
+/// The binary [`Reaper::reap_with_daemon`] runs: this daemon's own
+/// ([`crate::daemon_bin_resolve::resolve_daemon_bin`]), or the stand-in a
+/// test installed (`daemon_bin_for_test`).
+fn daemon_bin() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(bin) = test_daemon_bin() {
+        return Ok(bin);
+    }
+    crate::daemon_bin_resolve::resolve_daemon_bin()
+}
+
+#[cfg(test)]
+static TEST_DAEMON_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn test_daemon_bin() -> Option<PathBuf> {
+    TEST_DAEMON_BIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Run every [`Reaper::reap_with_daemon`] through `bin` until the returned
+/// guard drops (tests). The real binary is the test harness, which has no
+/// `lease pr` verb, so a test that means to read the reap's own argv — its
+/// `--reason`, as `end_step` picks it — hands in a recording script instead.
+#[cfg(test)]
+pub(crate) fn daemon_bin_for_test(bin: PathBuf) -> TestDaemonBin {
+    *TEST_DAEMON_BIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bin);
+    TestDaemonBin
+}
+
+/// The guard [`daemon_bin_for_test`] returns: restores the real resolution.
+#[cfg(test)]
+pub(crate) struct TestDaemonBin;
+
+#[cfg(test)]
+impl Drop for TestDaemonBin {
+    fn drop(&mut self) {
+        *TEST_DAEMON_BIN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

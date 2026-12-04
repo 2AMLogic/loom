@@ -14,6 +14,10 @@ pub mod dispatch;
 mod docker;
 pub mod export;
 mod forge_auth;
+mod git_relay;
+#[cfg(test)]
+mod git_relay_tests;
+mod image_roll;
 mod lease;
 mod lifecycle;
 mod mirror;
@@ -32,11 +36,12 @@ pub mod transport;
 mod volume_usage;
 mod worker_setup;
 
+pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;
 pub(crate) use lifecycle::ConfiguredSeatMissing;
 pub use lifecycle::{
     check_binding, configured, converge, rebind, recover, registered_repositories, registrations,
-    run_job, session_recover, start, status, stop, Converged,
+    roll, run_job, session_recover, start, status, stop, Converged, ImageUnavailable, Rolled,
 };
 /// The read-authority proof contract for host mirror admission (#14716):
 /// the stable grant a store pins, the verified credential a proof carries,
@@ -265,6 +270,11 @@ pub struct Status {
     /// The image the session container was created from, as Docker reports it
     /// (#14451); `None` while there is no container.
     pub image: Option<String>,
+    /// The image this daemon expects the seat to run (#14112): the override
+    /// recorded at its last operator `start`, else the release image for a
+    /// seat in either stock repository, else the running image. With neither a
+    /// container nor a recorded override the expected image is unknown.
+    pub expected_image: Option<String>,
     /// The read-only extra mounts the session is validated against (#14451).
     /// Also under `config.extra_mounts`; empty without the setting.
     pub extra_mounts: Vec<ExtraMount>,
@@ -280,6 +290,16 @@ pub struct Status {
 }
 
 impl Status {
+    /// The running and expected references to display when the seat's image differs.
+    pub(crate) fn image_difference(&self) -> Option<(&str, &str)> {
+        let running = self.image.as_deref()?;
+        let expected = self.expected_image.as_deref()?;
+        // Docker can append a digest to a requested tag. When the expected
+        // reference itself pins a digest, only an exact match satisfies it.
+        (running != expected && super::session_lifecycle::image_reference(running) != expected)
+            .then_some((running, expected))
+    }
+
     pub(crate) fn state_label(&self) -> &'static str {
         if self.running {
             "running"
@@ -538,11 +558,25 @@ fn load(dir: &Path) -> Result<Config> {
 }
 
 fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("state parent")?)?;
-    file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .context("state parent")?;
+    let meta = std::fs::metadata(parent)
+        .with_context(|| format!("private workspace state directory {}", parent.display()))?;
+    anyhow::ensure!(
+        meta.is_dir(),
+        "private workspace state parent is not a directory: {}",
+        parent.display()
+    );
+    crate::fs_util::write_atomic(
+        path,
+        &serde_json::to_vec_pretty(value)?,
+        crate::fs_util::AtomicOpts {
+            private: true,
+            sync_dir: true,
+        },
+    )?;
     Ok(())
 }
 

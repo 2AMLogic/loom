@@ -425,6 +425,102 @@ fn a_genuine_provider_signal_still_bad_marks_after_the_transcript_narrowing() {
     assert!(feedback.mark.is_some(), "{}", feedback.detail);
 }
 
+/// #16599: the feedback says whether the rate limit **ended** the launch,
+/// read in order from the selected launch's own output. An earlier launch's
+/// 429 in the same region is not this one's, an exit-0 run is no evidence,
+/// and the flag is never set for any other classification.
+#[test]
+fn a_rate_limit_is_terminal_only_in_the_selected_launch_of_a_failed_run() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let tmp = workspace(&["alpha"]);
+    let feedback = |harness_output: &str, exit: Option<i32>| {
+        ingest_launch_log(
+            tmp.path(),
+            &log("pool", Some("alpha"), "glm-5.3-flash", harness_output),
+            ANCHOR,
+            exit,
+        )
+    };
+
+    // Terminal: the refusal is the launch's first and last provider word.
+    let first = feedback(CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(1)).unwrap();
+    assert_eq!(first.classification, Classification::RateLimited);
+    assert!(first.terminal_rate_limit, "{}", first.detail);
+
+    // Recovered from: a model step follows the banner. Same classification,
+    // same short mark — but not what ended the run.
+    let recovered = feedback(
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{{\"type\":\"text\",\"text\":\"done\"}}"),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(recovered.classification, Classification::RateLimited);
+    assert!(!recovered.terminal_rate_limit, "{}", recovered.detail);
+    assert!(recovered.mark.is_some(), "the seat still takes the short mark");
+
+    // An exit-0 run is never evidence about an allowance (guard 3).
+    assert!(feedback(CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(0)).is_none());
+
+    // An earlier launch's refusal in the same region: the selected (last)
+    // record's own output names no rate limit, so there is no opinion at all.
+    let earlier = format!(
+        "{ANCHOR}\n{}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}\nError: connection reset by peer\n",
+        launch_line("pool", Some("alpha"), "glm-5.3-flash"),
+        launch_line("pool", Some("alpha"), "glm-5.3-flash"),
+    );
+    assert!(ingest_launch_log(tmp.path(), &earlier, ANCHOR, Some(1)).is_none());
+
+    // Other classifications never carry the flag.
+    let exhausted = feedback("Error: insufficient balance", Some(1)).unwrap();
+    assert_eq!(exhausted.classification, Classification::Exhausted);
+    assert!(!exhausted.terminal_rate_limit);
+    let refused = feedback(CAPTURED_OPENCODE_AUTH_EVENT, Some(1)).unwrap();
+    assert_eq!(refused.classification, Classification::CredentialFailure);
+    assert!(!refused.terminal_rate_limit);
+}
+
+/// #16599: a structured 429 in the same launch never masks a stronger cause,
+/// in either order — quota exhaustion and a credential failure both outrank it.
+#[test]
+fn a_structured_429_never_masks_exhaustion_or_a_credential_failure() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_WEEKLY_LIMIT_EVENT;
+    let tmp = workspace(&["alpha"]);
+    let s429 = r#"{"type":"error","error":{"status":429}}"#;
+    let prose401 = "Error: HTTP 401 Unauthorized";
+    let classify_of = |output: String| {
+        ingest_launch_log(
+            tmp.path(),
+            &log("pool", Some("alpha"), "glm-5.3-flash", &output),
+            ANCHOR,
+            Some(1),
+        )
+        .unwrap()
+    };
+    for output in [
+        format!("{CAPTURED_ZAI_WEEKLY_LIMIT_EVENT}\n{s429}"),
+        format!("{s429}\n{CAPTURED_ZAI_WEEKLY_LIMIT_EVENT}"),
+    ] {
+        let f = classify_of(output.clone());
+        assert_eq!(f.classification, Classification::Exhausted, "{output}");
+        assert!(!f.terminal_rate_limit, "{output}");
+    }
+    for output in [format!("{prose401}\n{s429}"), format!("{s429}\n{prose401}")] {
+        let f = classify_of(output.clone());
+        assert_eq!(f.classification, Classification::CredentialFailure, "{output}");
+        assert!(!f.terminal_rate_limit, "{output}");
+    }
+}
+
+#[test]
+fn a_kimi_tool_message_cannot_supply_an_opencode_terminal_refusal() {
+    let tmp = workspace(&["alpha"]);
+    let kimi_launch = launch_line("pool", Some("alpha"), "kimi").replace("opencode", "kimi");
+    let quoted = r#"{"role":"tool","tool_call_id":"c1","content":"HTTP 429 Too Many Requests"}"#;
+    let input = format!("{ANCHOR}\n{kimi_launch}\n{quoted}");
+    let feedback = ingest_launch_log(tmp.path(), &input, ANCHOR, Some(1));
+    assert!(!feedback.is_some_and(|f| f.terminal_rate_limit));
+}
+
 /// #8424 item 3 through the automatic path: the mark is scoped to the model
 /// the launch record names, so the same account stays selectable for another
 /// model class.
@@ -476,6 +572,101 @@ fn without_a_usable_model_the_automatic_mark_is_account_wide() {
     }
 }
 
+/// 2026-11-16T16:49:39Z / 11:07:07Z — the captures' own `date` headers, so
+/// the provider-named reset instants are still in the future (#15572).
+const ZAI_WEEKLY_SEEN: u64 = 1_794_847_779;
+const ZAI_FIVE_HOUR_SEEN: u64 = 1_794_827_227;
+
+/// #15572 AC1 through the log path: a weekly/monthly refusal seen on class
+/// `glm-5.3-flash` is the account's, so the mark carries no `modelClass` and
+/// selection skips the account for a *different* class too.
+#[test]
+fn a_weekly_refusal_in_a_launch_log_marks_the_account_wide() {
+    let _clock = bad_marks::test_clock::pin(ZAI_WEEKLY_SEEN);
+    let tmp = workspace(&["alpha", "beta"]);
+    let contents = log(
+        "pool",
+        Some("alpha"),
+        "glm-5.3-flash",
+        crate::api_keys_pool::classify::CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+    );
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert_eq!(feedback.classification, Classification::Exhausted);
+    assert_eq!(feedback.model_class, None);
+    assert!(feedback.detail.contains("account-wide"), "{}", feedback.detail);
+    let mark = feedback.mark.expect("marked");
+    assert_eq!(mark.model_class, None, "{mark:?}");
+
+    for class in [None, Some("glm-5.3-flash"), Some("glm-5.4")] {
+        assert!(active(tmp.path(), "alpha", class).is_some(), "{class:?}");
+    }
+    // A launch for the other class no longer re-selects the weekly-capped account.
+    let chosen = select::select_api_key_for(
+        tmp.path(),
+        PROVIDER,
+        Some("LOOM_TEST_KEY_8424"),
+        Some("glm-5.4"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(chosen.name, "beta");
+}
+
+/// #15572 AC2: the 5-hour refusal keeps the launch's class scope (existing
+/// behaviour, pinned), so the account stays selectable for another class.
+#[test]
+fn a_five_hour_refusal_in_a_launch_log_stays_class_scoped() {
+    let _clock = bad_marks::test_clock::pin(ZAI_FIVE_HOUR_SEEN);
+    let tmp = workspace(&["alpha"]);
+    let contents = log(
+        "pool",
+        Some("alpha"),
+        "glm-5.3-flash",
+        crate::api_keys_pool::classify::CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT,
+    );
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert_eq!(feedback.classification, Classification::Exhausted);
+    assert_eq!(feedback.model_class.as_deref(), Some("glm-5.3-flash"));
+    assert_eq!(feedback.mark.unwrap().model_class.as_deref(), Some("glm-5.3-flash"));
+    assert!(active(tmp.path(), "alpha", Some("glm-5.3-flash")).is_some());
+    assert!(active(tmp.path(), "alpha", Some("glm-5.4")).is_none());
+}
+
+/// #15572 AC4: a class mark already on the account is not cleared by the new
+/// account-wide weekly mark — both are recorded — and health reports the
+/// account `exhausted`.
+#[test]
+fn a_weekly_mark_coexists_with_an_existing_class_mark() {
+    let _clock = bad_marks::test_clock::pin(ZAI_WEEKLY_SEEN);
+    let tmp = workspace(&["alpha"]);
+    let root = pool_root(tmp.path());
+    bad_marks::mark_bad_for_class(
+        &root,
+        PROVIDER,
+        "alpha",
+        "earlier 5-hour refusal",
+        Some(30 * 86_400),
+        Some("glm-5"),
+    )
+    .unwrap();
+    let contents = log(
+        "pool",
+        Some("alpha"),
+        "glm-5.3-flash",
+        crate::api_keys_pool::classify::CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+    );
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert!(feedback.mark.is_some(), "{}", feedback.detail);
+
+    let marks = bad_marks::read_marks(&root, PROVIDER).unwrap();
+    let scopes: Vec<Option<&str>> = marks.iter().map(|m| m.model_class.as_deref()).collect();
+    assert!(scopes.contains(&Some("glm-5")), "class mark was cleared: {scopes:?}");
+    assert!(scopes.contains(&None), "no account-wide mark written: {scopes:?}");
+
+    let health = select::health(tmp.path(), Some(PROVIDER)).unwrap();
+    assert_eq!(health[0].exhausted, 1, "{health:?}");
+}
+
 /// The last launch record in a region wins: a re-dispatch inside one sweep
 /// must mark the account the failing launch actually used.
 #[test]
@@ -490,6 +681,40 @@ fn the_last_launch_record_in_the_region_wins() {
     assert_eq!(feedback.account, "beta");
     assert!(active(tmp.path(), "alpha", None).is_none());
     assert!(active(tmp.path(), "beta", None).is_some());
+}
+
+#[test]
+fn a_retry_uses_only_its_own_refusal_and_reset() {
+    use crate::api_keys_pool::classify::{
+        CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT, CAPTURED_ZAI_RATE_LIMIT_EVENT,
+        CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+    };
+
+    let _clock = bad_marks::test_clock::pin(ZAI_FIVE_HOUR_SEEN);
+    let class = "glm-5.3-flash";
+    let retry = format!(
+        "{}\n{}\n",
+        log("pool", Some("alpha"), class, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT),
+        launch_line("pool", Some("beta"), class),
+    );
+    assert!(classify_launch_log(&retry, ANCHOR, Some(1)).is_none());
+
+    // The five-hour capture resets after 171s. The rate limit names no
+    // reset, so beta gets its default 60s even though alpha named a reset.
+    for (event, classification, cooldown) in [
+        (CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT, Classification::Exhausted, 171),
+        (CAPTURED_ZAI_RATE_LIMIT_EVENT, Classification::RateLimited, 60),
+    ] {
+        let tmp = workspace(&["alpha", "beta"]);
+        let contents = format!("{retry}{event}\n");
+        let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+        assert_eq!(feedback.account, "beta");
+        assert_eq!(feedback.classification, classification);
+        let mark = active(tmp.path(), "beta", Some(class)).expect("class mark for beta");
+        assert_eq!(mark.model_class.as_deref(), Some(class));
+        assert_eq!(mark.resets_at, Some(ZAI_FIVE_HOUR_SEEN + cooldown));
+        assert!(active(tmp.path(), "beta", Some("glm-5.4")).is_none());
+    }
 }
 
 /// Marking an account that is no longer registered fails the write, and that

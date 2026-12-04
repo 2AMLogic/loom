@@ -359,12 +359,14 @@ pub fn admission_attributes(outcome: &crate::role_runner::RoleTickOutcome) -> Tr
             if crate::role_tick_telemetry::is_session_down_reason(reason) =>
         {
             attrs.insert("loom.admission.reason".into(), "session-down".into());
+            insert_refused_seat(&mut attrs, reason);
         }
         // #10364: so is a refusal because the container lacks the workdir mount.
         RoleTickOutcome::Failure(reason)
             if crate::role_tick_telemetry::is_session_mount_stale_reason(reason) =>
         {
             attrs.insert("loom.admission.reason".into(), "session-mount-stale".into());
+            insert_refused_seat(&mut attrs, reason);
         }
         // #10640: any other failure was admitted and launched — no admission
         // reason; its cause is the `loom.failure_class` stamped on the close.
@@ -405,6 +407,13 @@ pub fn admission_attributes(outcome: &crate::role_runner::RoleTickOutcome) -> Tr
         }
     }
     attrs
+}
+
+/// #15291: the seat a Codex session refusal names, beside its admission reason.
+fn insert_refused_seat(attrs: &mut TraceAttributes, reason: &str) {
+    if let Some(seat) = crate::role_tick_telemetry::session_refusal_account(reason) {
+        attrs.insert(super::llm_account::CODEX_KEY.into(), seat.to_owned());
+    }
 }
 
 fn insert_u64(attrs: &mut TraceAttributes, key: &str, value: Option<u64>) {
@@ -705,25 +714,11 @@ pub(crate) fn checkpoint_workspace(root: &Path) -> PathBuf {
     if root.canonicalize().ok().as_ref() == Some(&candidate) {
         return candidate;
     }
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    if let Ok(crate::proc_exec::Completion::Exited(output)) =
-        crate::proc_exec::run_bounded(command, std::time::Duration::from_secs(2))
-    {
-        if output.status.success() {
-            if let Ok(path) = std::str::from_utf8(&output.stdout) {
-                if Path::new(path.trim())
-                    .parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .as_ref()
-                    == Some(&candidate)
-                {
-                    return candidate;
-                }
-            }
-        }
+    let primary = crate::git_utils::git_common_dir_bounded(root, std::time::Duration::from_secs(2))
+        .and_then(|common| common.parent().map(Path::to_path_buf))
+        .and_then(|p| p.canonicalize().ok());
+    if primary.as_ref() == Some(&candidate) {
+        return candidate;
     }
     root.to_owned()
 }
@@ -1120,12 +1115,16 @@ pub fn finish_execution_observing(
     Some(saved.context)
 }
 
+/// Spawn `command` through `crate::proc_exec::spawn`, so in `--lib` test
+/// builds a `spawn_bin` script a sibling test thread is still writing is
+/// waited for (#15013) rather than reported here as a failed execution
+/// (#16375); production keeps the plain spawn.
 pub fn spawn_child(
     command: &mut Command,
     root: &Path,
     execution: &str,
 ) -> std::io::Result<std::process::Child> {
-    match command.spawn() {
+    match crate::proc_exec::spawn(command) {
         Ok(child) => {
             child_spawned(root, execution, child.id());
             Ok(child)
@@ -1159,6 +1158,15 @@ pub fn execution_adopted(root: &Path, execution: &str) {
 }
 
 pub fn child_exited(root: &Path, execution: &str, result: &str) {
+    child_exited_with_log(root, execution, result, None);
+}
+
+pub(crate) fn child_exited_with_log(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    log: Option<&Path>,
+) {
     super::agent_relay::end_execution(execution);
     let store = TraceStore::new(root);
     if let Ok(saved) = TraceStore::load(&store.path(root, execution)) {
@@ -1166,11 +1174,19 @@ pub fn child_exited(root: &Path, execution: &str, result: &str) {
             &Journal::for_context(&store.path(root, execution)),
             &saved.context,
             result,
+            log,
+            false,
         );
     }
 }
 
-fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
+fn finish_owned_runtime(
+    journal: &Journal,
+    root: &TraceContext,
+    result: &str,
+    log: Option<&Path>,
+    opencode_only: bool,
+) {
     let Ok(active) = journal.active() else {
         return;
     };
@@ -1187,25 +1203,48 @@ fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
         if span.record.name == SpanName::RuntimeRun
             && owner.is_some_and(|pid| pid > 0 && pid == span.owner_pid)
         {
+            let opencode = span
+                .record
+                .attributes
+                .get("loom.runtime")
+                .is_some_and(|r| r == "opencode");
+            if opencode_only && !opencode {
+                continue;
+            }
             let status = if result == "success" {
                 SpanStatus::Ok
             } else {
                 SpanStatus::Error
             };
+            let exited_at = Utc::now();
             let mut finish = attributes(&[
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
+            if opencode && status == SpanStatus::Error {
+                let class = match result {
+                    "timeout" => "timeout-ceiling",
+                    "signal" => "killed-by-signal",
+                    _ => log
+                        .and_then(|path| opencode::terminal_class(&span.record.context, path))
+                        .unwrap_or(UNCLASSIFIED),
+                };
+                finish.insert(FAILURE_CLASS.into(), class.into());
+            }
             finish.extend(host.clone());
-            let _ = journal.finish(&span, Utc::now(), status, finish);
+            let _ = journal.finish(&span, exited_at, status, finish);
         }
     }
 }
 
 pub fn role_child_exited(result: &str) {
+    role_child_exited_with_log(result, None);
+}
+
+pub(crate) fn role_child_exited_with_log(result: &str, log: Option<&Path>) {
     ROLE_CONTEXT.with(|slot| {
         if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
-            finish_owned_runtime(&span.journal, span.context(), result);
+            finish_owned_runtime(&span.journal, span.context(), result, log, result == "timeout");
         }
     });
 }
@@ -1561,6 +1600,7 @@ pub fn role_invocation_classified(
 
 pub mod git_facts;
 pub mod judge_tick;
+pub(crate) mod opencode;
 pub mod role_draw;
 mod role_failure;
 pub mod role_runtime;
@@ -1568,9 +1608,12 @@ pub mod role_target;
 pub mod roll_interruption;
 pub use role_failure::{
     note_role_failure, pre_launch, step, RoleFailure, EXIT_CODE, FAILURE_CLASS,
-    ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, UNCLASSIFIED, UNCLASSIFIED_PRE_LAUNCH,
-    UNCLASSIFIED_STEP,
+    MEMORY_CEILING_CLASS, ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, SCOPE_LIMIT_BYTES,
+    SCOPE_PEAK_BYTES, UNCLASSIFIED, UNCLASSIFIED_PRE_LAUNCH, UNCLASSIFIED_STEP,
 };
 
+#[cfg(test)]
+#[path = "lifecycle/role_model_tests.rs"]
+mod role_model_tests;
 #[cfg(test)]
 mod tests;

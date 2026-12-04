@@ -175,6 +175,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 "verdict_invalid",
                 "verdict_placeholder",
                 "post_failed",
+                "verdict_too_long",
             ] {
                 let count = count(&format!("loom.ratification.{key}.{class}"));
                 if class == "posted" {
@@ -192,6 +193,9 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         // The attempt bound's counts travel the wire too (#15315).
         assert_eq!(count("loom.ratification.capped"), 0);
         assert_eq!(count("loom.ratification.deferred"), 0);
+        // And what the tick read (#15864).
+        assert_eq!(count("loom.ratification.settled"), 0);
+        assert_eq!(count("loom.ratification.read"), 0);
     }
     assert_eq!(
         nonzero,

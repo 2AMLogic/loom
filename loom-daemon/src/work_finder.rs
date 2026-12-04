@@ -155,8 +155,10 @@ mod recheck_interval;
 pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
+pub use tick_line::STALL_LINE_MARKER;
 mod tick_report;
 mod tick_summary;
+mod tick_watchdog;
 mod tracking_parent;
 pub mod vi_cap;
 pub mod workspace_draw;
@@ -1572,19 +1574,13 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
 /// Env override for the tick interval — `None` when unset, zero, or
 /// unparseable (a zero-interval busy loop is never useful).
 fn env_interval_secs() -> Option<u64> {
-    std::env::var(WORK_FINDER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(WORK_FINDER_INTERVAL_ENV)
 }
 
 /// Env override for the max-concurrency ceiling — `None` when unset, zero, or
 /// unparseable (a zero cap would dispatch nothing, defeating the loop).
 fn env_max_concurrent() -> Option<usize> {
-    std::env::var(WORK_FINDER_MAX_CONCURRENT_ENV)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(WORK_FINDER_MAX_CONCURRENT_ENV)
 }
 
 /// Resolve the tick interval from [`WORK_FINDER_INTERVAL_ENV`], falling back to
@@ -1618,10 +1614,9 @@ pub use config::{
 /// change).
 #[must_use]
 pub fn resolve_enabled(config: &WorkFinderConfig) -> bool {
-    if let Ok(v) = std::env::var(WORK_FINDER_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(WORK_FINDER_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve the tick interval with precedence **env > config > default**.
@@ -1798,6 +1793,11 @@ pub fn spawn_multi_work_finder_task(
     configured_max::log_loop_start(interval, configured_max);
     // #12222: about daemon start (spawned during `run_daemon` startup).
     let spawned_at = std::time::Instant::now();
+    let host_id = crate::sweep_registry::host_identity();
+    let process_id = crate::observability::ops::busy_slots::reporting_process_id();
+    // #16434: a dedicated thread watches the tick record from outside the
+    // loop's runtime and locks, so a tick that never completes is logged.
+    let watch = tick_watchdog::spawn(&host_id, process_id);
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
@@ -1849,8 +1849,6 @@ pub fn spawn_multi_work_finder_task(
         let mut idle_trigger = crate::role_runner::IdleTrigger::new();
         let mut was_rate_limited = false;
         let mut step_driver = crate::step_dispatch::driver::StepDriver::default();
-        let host_id = crate::sweep_registry::host_identity();
-        let process_id = crate::observability::ops::busy_slots::reporting_process_id();
         let mut previous_published = None;
         loop {
             let wait_started = Instant::now();
@@ -1858,6 +1856,7 @@ pub fn spawn_multi_work_finder_task(
             let began = Instant::now();
             let (number, tick_budget) =
                 crate::step_dispatch::gather_budget::begin_tick(&fallback_root);
+            let _tick = watch.begin(number, tick_budget, tick_watchdog::PRE_SPAN_ALLOWANCE);
             let timing = tick_line::TickTiming {
                 number,
                 host_id: &host_id,

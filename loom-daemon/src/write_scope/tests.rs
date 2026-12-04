@@ -642,16 +642,17 @@ fn daemon_write_paths_are_scoped() {
             "claim_reconciliation/orphan_stack.rs",
             Via(
                 PASS,
-                "orphan-stack pass (#12760): base retarget PATCH, conflict label, flag \
-                 comment; its scratch-worktree push (orphan_stack_git.rs) rides the same gate",
+                "orphan-stack pass (#12760): conflict label add/remove; its scratch-worktree \
+                 push (orphan_stack_git.rs) rides the same gate",
             ),
         ),
         (
-            "claim_reconciliation/merged_stack.rs",
+            "claim_reconciliation/stack_reconcile.rs",
             Via(
                 PASS,
-                "merged-stack pass (#14903): base retarget PATCH and reconcile comments; its \
-                 scratch-worktree push (orphan_stack_git.rs) rides the same gate",
+                "stack passes (#12760, #14903): the base retarget PATCH and comment POST both \
+                 orphan_stack and merged_stack share; their scratch-worktree pushes \
+                 (orphan_stack_git.rs) ride the same gate",
             ),
         ),
         (
@@ -697,6 +698,7 @@ fn daemon_write_paths_are_scoped() {
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
+        ("step_dispatch/review_lane_park.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",
@@ -842,6 +844,7 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("cli/forge_action.rs", Gated),
         ("cli/forge_verdict_cmd.rs", ShellVetted("post-verdict.sh")),
+        ("cli/forge_verdict_cmd/held_review.rs", Gated),
         ("role_runner/launch.rs", Gated),
         // #10832: gives back the claim label a role run a roll could not
         // resume had taken; `release_claim` gates on the root itself.
@@ -852,13 +855,18 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("operator_decision/cli.rs", Gated),
         ("cli/labels_migrate.rs", Gated),
-        (
-            "cli/labels_migrate_holds.rs",
-            Via("cli/labels_migrate.rs", "labels migrate --holds, gated by its write_gate"),
-        ),
         ("cli/curation_complete.rs", Gated),
         ("cli/labels_undeclared.rs", Gated),
         ("cli/pr_lease.rs", Gated),
+        (
+            "cli/pr_lease/backstop.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
+                 `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
+                 `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
         ("cli/lease_release.rs", Gated),
         (
             "fleet/drain_reset.rs",
@@ -1087,7 +1095,9 @@ fn daemon_write_paths_are_scoped() {
 
                 let shared = std::fs::read_to_string(src.join("script_helpers/mod.rs")).unwrap();
                 let body = resolve_repo_body(&shared);
-                let origin = body.find(r#"["remote", "get-url", "origin"]"#);
+                // The origin read is the shared cached `git remote get-url
+                // origin` (#16638); it must still come before the gh fallback.
+                let origin = body.find("git_utils::origin_url_bounded(dir");
                 let fallback = body.find(r#"["repo", "view""#);
                 assert!(
                     matches!((origin, fallback), (Some(origin), Some(fallback)) if origin < fallback),

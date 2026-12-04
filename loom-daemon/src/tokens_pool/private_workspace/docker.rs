@@ -117,12 +117,20 @@ pub(super) fn inspect_id(id: &str) -> Result<Option<Value>> {
 }
 
 pub(super) fn validate(config: &Config, state: &Value) -> Result<()> {
-    validate_settings(config, state)?;
-    validate_volume(config)?;
-    validate_ownership(config)
+    validate_replacing(config, state, None)
 }
 
-fn validate_ownership(config: &Config) -> Result<()> {
+pub(super) fn validate_replacing(
+    config: &Config,
+    state: &Value,
+    retained: Option<&str>,
+) -> Result<()> {
+    validate_settings(config, state)?;
+    validate_volume(config)?;
+    validate_ownership(config, retained)
+}
+
+fn validate_ownership(config: &Config, retained: Option<&str>) -> Result<()> {
     let mut sources = vec![
         config.volume.clone(),
         config.profile.to_string_lossy().into_owned(),
@@ -139,7 +147,14 @@ fn validate_ownership(config: &Config) -> Result<()> {
             "--format",
             "{{.Names}}",
         ])?;
-        if peers.lines().any(|peer| peer != config.container) {
+        for peer in peers.lines().filter(|peer| *peer != config.container) {
+            // Only the roll that holds this account's lease may share attachments
+            // with the exact container it stopped. No other peer is permissible.
+            if let Some(id) = retained {
+                if inspect(peer)?.is_some_and(|s| s["Id"] == id && s["State"]["Running"] == false) {
+                    continue;
+                }
+            }
             bail!("private workspace or account profile is attached to another container; refuse shared ownership");
         }
     }
@@ -721,9 +736,35 @@ pub(super) fn image_present_with(image: &str, timeout: Duration) -> Result<()> {
         .with_context(|| format!("recorded session image {image} is not available locally"))
 }
 
+/// Make sure `image` is on hand before a seat is torn down to be recreated
+/// from it (#14112): present locally, else pulled within the `pull` budget.
+/// Unlike [`image_present`], which only ever checks (recovery never pulls),
+/// this obtains the image a daemon roll has just published.
+///
+/// # Errors
+/// Docker cannot be asked, or the pull fails.
+pub(super) fn ensure_image(image: &str) -> Result<()> {
+    match image_present(image) {
+        Ok(()) => Ok(()),
+        Err(error) if error.downcast_ref::<docker_cli::DockerTimedOut>().is_some() => Err(error),
+        Err(error) => {
+            log::debug!("session image {image} is not on hand ({error:#}); pulling it");
+            command(&["pull", image])
+                .with_context(|| format!("pulling session image {image} failed"))?;
+            image_present(image)
+        }
+    }
+}
+
 pub(super) fn create(config: &Config, image: &str) -> Result<()> {
+    create_replacing(config, image, None)
+}
+
+pub(crate) const REPLACES_LABEL: &str = "loom.roll-replaces";
+
+pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&str>) -> Result<()> {
     let volumes = command(&["volume", "ls", "--format", "{{.Name}}"])?;
-    if volumes.lines().any(|name| name == config.volume) {
+    if retained.is_some() || volumes.lines().any(|name| name == config.volume) {
         validate_volume(config)?;
     } else {
         command(&[
@@ -761,7 +802,7 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
             ROOT,
         ])?;
     }
-    validate_ownership(config)?;
+    validate_ownership(config, retained)?;
     // `--restart unless-stopped` (#14912): on a session-only host no daemon
     // runs the reconcile pass, so Docker's own policy is what returns the
     // seat after an engine restart or host reboot — the same policy the
@@ -782,6 +823,22 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
         "ALL".into(),
         "--security-opt".into(),
         "no-new-privileges".into(),
+    ];
+    // The same cap every other session container carries (#16274): the
+    // worker-containment rule, with `--memory-swap` equal so the cap is the
+    // real ceiling. A private-clone seat lives for days, so an unbounded one
+    // can take the host with it. The profile dir holds no repo config, so the
+    // host-tier override (`LOOM_SWEEP_CONTAINER_MEMORY`, private defaults) and
+    // the computed host share are what size it.
+    if let Some(memory) = super::super::session_lifecycle::session_memory_limit(&config.profile) {
+        args.extend([
+            "--memory".into(),
+            memory.clone(),
+            "--memory-swap".into(),
+            memory,
+        ]);
+    }
+    args.extend([
         "--tmpfs".into(),
         "/tmp:rw,nosuid,nodev,size=512m".into(),
         "--mount".into(),
@@ -796,7 +853,7 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
         format!("loom.account={}", config.account),
         "--label".into(),
         format!("loom.repository={}", config.repository),
-    ];
+    ]);
     // Read-only binds over the profile's own control files. They must already
     // exist on the host: `provision_controls` below is what guarantees that,
     // and it runs before this in a container that does NOT carry these binds
@@ -838,6 +895,9 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
             "--env".into(),
             format!("GH_CONFIG_DIR={GH_CONFIG}"),
         ]);
+    }
+    if let Some(id) = retained {
+        args.extend(["--label".into(), format!("{REPLACES_LABEL}={id}")]);
     }
     // The configured extra mounts, always read-only (#14451). Their JSON is
     // labelled only when there are any, so an unconfigured create is
@@ -1019,6 +1079,31 @@ fn observe_control(id: &str) -> Result<bundle::Report> {
         .context("private control endpoint is not the supported protocol; update the session image")
 }
 
+/// Whether the RUNNING container's own `loom-daemon` supports the
+/// sealed-registration launch path (#15397). A private session container is
+/// not recreated when the host daemon rolls (#14112), so its image may
+/// predate sealed support; this asks the binary that would have to run it,
+/// addressed by immutable ID like every other worker probe. Fails closed:
+/// an exec that cannot run — including the unknown-subcommand refusal of an
+/// older image — unparseable output, or anything but an explicit `true`
+/// reads as unsupported, so the host never admits `Trust::Sealed` on the
+/// container's behalf.
+pub(super) fn supports_sealed_trust(id: &str) -> bool {
+    let Ok(output) = command(&[
+        "exec",
+        id,
+        "loom-daemon",
+        "private-workspace",
+        "capabilities",
+    ]) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&output)
+        .ok()
+        .and_then(|report| report["sealed_trust"].as_bool())
+        .unwrap_or(false)
+}
+
 /// Verify the session's versioned control boundary and return the identity to
 /// bind to the account lease. Every claim in the report is re-derived inside
 /// the container from the image-owned bundle, and its view of the account
@@ -1062,7 +1147,20 @@ pub(super) fn prepare_target(
 ) -> Result<String> {
     // Resolved per exec (#13916): an App installation token outlives no job.
     let auth = forge_auth::ExecAuth::resolve(workspace, &target.repository);
-    prepare_with(config, target, id, branch, &auth)
+    // A relay Git route for this repository (#14935), resolved per exec the
+    // same way: the Git-enabled profile's key is read, never cached in
+    // state. A configured route that cannot be read refuses preparation —
+    // the direct fetch it exists to replace must not run silently.
+    let relay = git_relay::RelayRoute::resolve(workspace, &target.repository)?;
+    if let Some(relay) = &relay {
+        log::info!(
+            "private session {}: preparing {} with Git reads relayed through {}",
+            config.account,
+            target.repository,
+            relay.host()
+        );
+    }
+    prepare_with(config, target, id, branch, &auth, relay.as_ref())
 }
 
 /// Drive one clone's `private-workspace recover` verb under the job's auth
@@ -1136,11 +1234,15 @@ pub(super) fn recover_target(
 pub(super) fn seat_reclaim(
     config: &Config,
     max_age_secs: i64,
+    clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
     grace_secs: i64,
     auth: &forge_auth::ExecAuth,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
+    let clone_max_age = clone_max_age_secs.to_string();
+    let clone_remove_after = clone_remove_after_secs.to_string();
     let grace = grace_secs.to_string();
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
     for name in auth.names() {
@@ -1155,6 +1257,10 @@ pub(super) fn seat_reclaim(
         &config.account,
         "--max-age-secs",
         &max_age,
+        "--clone-max-age-secs",
+        &clone_max_age,
+        "--clone-remove-after-secs",
+        &clone_remove_after,
         "--grace-secs",
         &grace,
     ]);
@@ -1229,6 +1335,7 @@ pub(super) fn prepare_with(
     id: &str,
     branch: Option<&str>,
     auth: &forge_auth::ExecAuth,
+    relay: Option<&git_relay::RelayRoute>,
 ) -> Result<String> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", target.repository);
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
@@ -1238,6 +1345,15 @@ pub(super) fn prepare_with(
     // our captured output.
     for name in auth.names() {
         args.extend(["--env", name]);
+    }
+    // The relay route rides the same bare-name mechanism (#14935): its two
+    // variables reach this exec alone, never the container's persisted
+    // environment, and the key never reaches argv or a log.
+    let mut child_env = auth.child_env();
+    if let Some(relay) = relay {
+        args.extend(["--env", git_relay::RELAY_URL_ENV]);
+        args.extend(["--env", git_relay::RELAY_HEADER_ENV]);
+        child_env.extend(relay.env());
     }
     args.extend([
         &config.container,
@@ -1266,7 +1382,7 @@ pub(super) fn prepare_with(
     if let Some(objects) = bound_mirror.as_deref() {
         args.extend(["--mirror-objects", objects]);
     }
-    let output = command_env(&args, &auth.child_env(), EXEC_TIMEOUT).context("private workspace endpoint failed; use a current session image supporting private-workspace protocol")?;
+    let output = command_env(&args, &child_env, EXEC_TIMEOUT).context("private workspace endpoint failed; use a current session image supporting private-workspace protocol")?;
     prepare_result(&output, |path| {
         log::info!(
             "private session {}: reaped finished-PR worktree {path} in {}",
@@ -1321,6 +1437,62 @@ mod prepare_tests {
             assert_eq!(error.to_string(), "private workspace preparation refused: seat_dirty");
             assert_eq!(reported, paths.unwrap_or_default());
         }
+    }
+}
+
+/// #15397: the sealed-trust capability probe fails closed on anything but an
+/// explicit `true` from the RUNNING container's own binary — including the
+/// nonzero exit an older image's clap produces for the unknown subcommand —
+/// and addresses the container by its immutable ID.
+#[cfg(test)]
+mod capabilities_probe_tests {
+    use super::*;
+
+    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn with_fake(
+        handler: impl FnMut(&[&str]) -> anyhow::Result<String> + 'static,
+    ) -> docker::fake::Guard {
+        docker::fake::install(Box::new(handler))
+    }
+
+    #[test]
+    fn the_probe_addresses_the_container_id_and_reads_sealed_trust() {
+        let _fake = with_fake(|args| {
+            assert_eq!(
+                args,
+                [
+                    "exec",
+                    ID,
+                    "loom-daemon",
+                    "private-workspace",
+                    "capabilities"
+                ],
+                "the probe must address the immutable container id"
+            );
+            Ok("{\"sealed_trust\":true}".into())
+        });
+        assert!(supports_sealed_trust(ID));
+    }
+
+    #[test]
+    fn the_probe_fails_closed_on_everything_but_true() {
+        for body in [
+            "{\"sealed_trust\":false}",
+            "not json at all",
+            "{\"sealed_trust\":null}",
+            "{\"sealed_trust\":\"true\"}",
+            "",
+        ] {
+            let _fake = with_fake(move |_| Ok(body.to_owned()));
+            assert!(!supports_sealed_trust(ID), "{body}");
+        }
+        // A failed exec — the unknown-subcommand refusal of a pre-#15397
+        // image included — reads as unsupported, never as an error.
+        let _failed = with_fake(|_| bail!("fake Docker: unknown subcommand"));
+        assert!(!supports_sealed_trust(ID));
+        // No engine reachable at all: still unsupported, not an error.
+        assert!(!supports_sealed_trust(ID));
     }
 }
 

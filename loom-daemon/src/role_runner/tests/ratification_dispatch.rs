@@ -174,6 +174,66 @@ fn a_withheld_pin_failure_for_one_key_leaves_the_other_dispatched() {
     assert!(r.calls.is_empty());
 }
 
+/// #15928: the lane's plain reads are `Hygiene` reads. With every reader at
+/// its headroom reserve the router sheds them — no request — and each fails
+/// closed: a shed pin resolution, instruction fetch or head content is an
+/// `Err` carrying the shed marker, a shed visibility is `None` (the market
+/// prompt then reads as public), and `dispatch` over a shed pin fails the key
+/// closed as `AttemptFailure::Pin` without launching a session.
+#[test]
+fn a_shed_plain_read_fails_closed_and_a_shed_pin_launches_nothing() {
+    use crate::forge_identity::{ExhaustCause, ReadClass, RouteDecision};
+    use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+    use crate::gh_invocation::test_routing::{install, seen, TestRouting};
+    use crate::role_runner::ratification_dispatch::{
+        read_raw, AttemptFailure, GhInstructionSource,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let _routing = install(TestRouting {
+        decision: RouteDecision::Exhausted {
+            until: std::time::SystemTime::now() + std::time::Duration::from_secs(900),
+            cause: ExhaustCause::Budget,
+        },
+        env: DeriveEnv::default(),
+        checkout: CwdAnswer::Sole("owner/repo".into()),
+    });
+    let src = GhInstructionSource { root: root.path() };
+
+    let err = src.fetch(&pin("ee.md", EE_SHA)).unwrap_err();
+    assert!(err.contains("could not resolve keys/instructions@"), "{err}");
+    assert!(err.contains("loom-shed"), "{err}");
+    let err = read_raw(root.path(), "repos/keys/instructions/contents/ee.md?ref=x").unwrap_err();
+    assert!(err.contains("loom-shed"), "{err}");
+    assert_eq!(src.repo_is_private("owner/repo"), None, "a shed visibility is not a guess");
+    let asked: Vec<_> = seen()
+        .into_iter()
+        .map(|s| (s.op, s.class, s.shed))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("ratification.pin_commit", ReadClass::Hygiene, true),
+            ("ratification.raw", ReadClass::Hygiene, true),
+            ("ratification.repo_private", ReadClass::Hygiene, true),
+        ]
+    );
+
+    let mut r = Recorder::default();
+    let d = dispatch(
+        Some(&pin("ee.md", EE_SHA)),
+        Some(&pin("market.md", MKT_SHA)),
+        "owner/repo",
+        PR_REF,
+        &src,
+        &mut r,
+    );
+    assert!(matches!(d.ee, Some(KeyOutcome::FailedClosed(_))));
+    assert!(matches!(d.market, Some(KeyOutcome::FailedClosed(_))));
+    assert_eq!(d.failure(Key::Ee), Some(&AttemptFailure::Pin));
+    assert_eq!(d.failure(Key::Market), Some(&AttemptFailure::Pin));
+    assert!(r.calls.is_empty(), "no session is launched on a shed pin");
+}
+
 /// Issue #13749: the production runner rejects a role name that
 /// `resolve_and_admit` does not know, which the `Recorder` stub never
 /// exercised. This runner applies the real admission to each role name the
@@ -242,7 +302,9 @@ fn lane_sessions_pass_real_runtime_admission() {
 // ---- #15315: Loom's output contract and the echoed prompt ---------------------
 
 use super::ratification_markers::{EE_TEMPLATE, MARKET_TEMPLATE};
-use crate::role_runner::ratification_dispatch::{build_prompt, lane_contract, strip_prompt_echo};
+use crate::role_runner::ratification_dispatch::{
+    build_prompt, lane_contract, strip_prompt_echo, tree_access_guidance,
+};
 use crate::role_runner::ratification_lane::{parse_review, ReviewError};
 
 const KEYS: [Key; 2] = [Key::Ee, Key::Market];
@@ -298,6 +360,67 @@ fn lane_contract_never_carries_a_heading_or_a_verdict_line() {
         let block = format!("{} fixture\n{contract}\n", key.review_heading());
         let e = parse_review(key, &block).unwrap_err().to_string();
         assert!(e.contains("no **Overall verdict:** line"), "{key:?}: {e}");
+    }
+}
+
+/// #16371: a lane session starts in the workspace's primary checkout, so the
+/// prompt must say how to read the PR's tree without moving it. Pinned: the
+/// note names the isolated review worktree and the read-only shapes, forbids
+/// the three branch-switching commands and the commit there, sits after the PR
+/// line and before the output contract (which stays last), and, like the
+/// contract (critique A4), carries no review heading, verdict label or verdict
+/// token of either key.
+#[test]
+fn tree_access_guidance_names_the_isolated_read_and_forbids_the_switch() {
+    let note = tree_access_guidance();
+    for needle in [
+        "primary checkout",
+        "./.loom/scripts/pr-worktree.sh",
+        "git fetch origin pull/<N>/head",
+        "git show <sha>:<path>",
+        "git diff origin/main...<sha>",
+        "`git checkout <branch>`",
+        "`git switch`",
+        "`pr checkout`",
+        "`git commit`",
+    ] {
+        assert!(note.contains(needle), "note lacks {needle}: {note}");
+    }
+    for key in KEYS {
+        for k in KEYS {
+            assert!(!note.contains(k.review_heading()), "{key:?} has {k:?}'s heading");
+        }
+        assert!(!note.contains(&other(key).review_heading()[3..]), "{key:?}");
+        for token in key.allowed_tokens() {
+            assert!(!note.contains(token), "{key:?} note names verdict word {token}");
+        }
+    }
+    assert!(!note.contains("**Overall verdict:**"));
+    assert!(note.is_ascii(), "the prompt text stays ASCII like the contract");
+    for key in KEYS {
+        for public in [false, true] {
+            let prompt = build_prompt(key, "INSTR", PR_REF, public);
+            let note_at = prompt.find(&note).unwrap();
+            assert!(
+                prompt.find(&format!("PR: {PR_REF}")).unwrap() < note_at,
+                "{key:?}: note before PR line"
+            );
+            if public {
+                assert!(
+                    note_at < prompt.find(PUBLIC_SOURCES_ONLY).unwrap(),
+                    "{key:?}: note after public line"
+                );
+            }
+            let contract_at = prompt.find(&lane_contract(key)).unwrap();
+            assert!(note_at < contract_at, "{key:?}: note after the contract");
+            assert!(prompt.trim_end().ends_with(&lane_contract(key)), "{key:?}/{public}");
+        }
+    }
+    // The real dispatch carries it, both keys, exactly once.
+    let src = Src::ok(Some(false));
+    let (_, r) = run(&src, &pin("ee.md", EE_SHA), &pin("market.md", MKT_SHA));
+    for call in &r.calls {
+        assert_eq!(call.1.matches(note.as_str()).count(), 1, "{}", call.0);
     }
 }
 

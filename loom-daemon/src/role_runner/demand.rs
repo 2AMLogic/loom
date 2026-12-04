@@ -593,8 +593,8 @@ pub fn record_listing(ledger: &DemandLedger, root: &Path, label: &str, rows: &[R
 /// Counts `root`'s open `loom:pr` rows. `Err` records nothing.
 pub type DemandProbe = Arc<dyn Fn(&Path) -> Result<usize, String> + Send + Sync>;
 
-/// The production merge-debt probe: one ETag-cached `loom:pr` listing (a free
-/// `304` when nothing changed), under caller [`DEMAND_CALLER`]. Operator-held
+/// The production merge-debt probe: all ETag-cached pages of `loom:pr`,
+/// under caller [`DEMAND_CALLER`]. Operator-held
 /// PRs are not counted ([`count_axis_rows`]).
 #[must_use]
 pub fn forge_merge_probe() -> DemandProbe {
@@ -603,7 +603,7 @@ pub fn forge_merge_probe() -> DemandProbe {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map_or_else(|| PathBuf::from(crate::gh_invocation::gh_bin()), PathBuf::from);
-        crate::forge_listing::list_issues_cached_as(
+        let listed = crate::forge_listing::list_issues_cached_all_as(
             DEMAND_CALLER,
             &gh_bin,
             Some(root),
@@ -611,16 +611,27 @@ pub fn forge_merge_probe() -> DemandProbe {
             DebtAxis::Merge.label(),
             "open",
         )
-        .map(|rows| {
-            // #10212: the same rows, kept for the champion tick's `pick.decision`.
-            crate::observability::pick_decision::record_gate_listing(
-                root,
-                DebtAxis::Merge.label(),
-                &rows,
-            );
-            count_axis_rows(DebtAxis::Merge, &rows)
-        })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+        let rows = match listed {
+            Ok(rows) => rows,
+            Err(e) => {
+                // #16179: the failed read is named on the champion tick's
+                // `pick.decision`, not silent.
+                crate::observability::pick_decision::record_gate_listing_failure(
+                    root,
+                    DebtAxis::Merge.label(),
+                    &e,
+                );
+                return Err(e);
+            }
+        };
+        // #10212: the same rows, kept for the champion tick's `pick.decision`.
+        crate::observability::pick_decision::record_gate_listing(
+            root,
+            DebtAxis::Merge.label(),
+            &rows,
+        );
+        Ok(count_axis_rows(DebtAxis::Merge, &rows))
     })
 }
 

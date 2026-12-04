@@ -134,7 +134,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::script_helpers::log_filter::strip_ansi;
-use crate::sweep_registry::{self, SweepRegistryConfig};
+use crate::sweep_registry::{self, reaper::send_group_signal, SweepRegistryConfig};
 use crate::types::{RoleLastTick, RoleOnIdlePromotionStatus, RoleTickRecord};
 use crate::workspace_registry::{filter_missing_roots, WorkspaceRegistry};
 
@@ -1093,7 +1093,7 @@ use launch::run_role_with_timeout;
 /// evidence is never treated as "the host is loaded". Either outcome carries
 /// the same log-tail detail (AC2: distinguishing which phase — e.g. mid-test
 /// vs. still starting up — the invocation was in when the ceiling hit).
-fn terminate_timed_out(
+pub(crate) fn terminate_timed_out(
     child: &mut Child,
     pid: u32,
     script: &Path,
@@ -1102,20 +1102,22 @@ fn terminate_timed_out(
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
-    loop {
+    let observed_exit = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break true,
             Ok(None) => {
                 if grace_start.elapsed() >= TERMINATE_GRACE {
                     send_group_signal(pid, 9);
                     let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                    break child.wait().is_ok();
                 }
                 std::thread::sleep(INVOCATION_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => break false,
         }
+    };
+    if observed_exit {
+        crate::observability::lifecycle::role_child_exited("timeout");
     }
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
@@ -1131,36 +1133,6 @@ fn terminate_timed_out(
             script.display()
         )),
     }
-}
-
-/// Send `sig` to the process GROUP led by `pgid` (mirrors
-/// `sweep_registry::send_group_signal` — duplicated here in miniature rather
-/// than exposed cross-module, since this module's only need is "best-effort
-/// tear down a timed-out invocation", not the full cancel-lifecycle
-/// bookkeeping `sweep_registry` owns). `pgid == 0` is rejected: `kill(0,
-/// sig)` would target the *daemon's own* group.
-#[cfg(unix)]
-fn send_group_signal(pgid: u32, sig: i32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let Ok(pgid_t): Result<i32, _> = pgid.try_into() else {
-        return false;
-    };
-    // SAFETY: kill(2) with a negative pid targets the process group; this is
-    // a documented POSIX signal-delivery call with no memory-safety concerns.
-    unsafe { extern_kill(-pgid_t, sig) == 0 }
-}
-
-#[cfg(not(unix))]
-fn send_group_signal(_pgid: u32, _sig: i32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn extern_kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Read the full contents of `path` (a role's own log file), for failure-
@@ -1557,8 +1529,7 @@ pub fn resolve_enabled(config: &RoleRunnerConfig) -> bool {
 /// it is.
 #[must_use]
 pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledSource) {
-    if let Ok(v) = std::env::var(ROLE_RUNNER_ENABLE_ENV) {
-        let enabled = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    if let Some(enabled) = crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV) {
         return (enabled, EnabledSource::Env);
     }
     match config.enabled {
@@ -1581,8 +1552,7 @@ pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledS
 /// WARN in this module) name the true cause instead.
 #[must_use]
 pub fn host_env_override() -> Option<bool> {
-    let v = std::env::var(ROLE_RUNNER_ENABLE_ENV).ok()?;
-    Some(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV)
 }
 
 /// Compute which [`DEFAULT_ROLES`] entries are absent from an explicit
@@ -2088,11 +2058,7 @@ pub fn resolve_interval_for_role_with_source(
     spec: &RoleSpec,
     config: &RoleRunnerConfig,
 ) -> (Duration, IntervalSource) {
-    if let Some(secs) = std::env::var(ROLE_RUNNER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-    {
+    if let Some(secs) = crate::env_flag::env_positive(ROLE_RUNNER_INTERVAL_ENV) {
         return (Duration::from_secs(secs), IntervalSource::Env);
     }
     if let Some(secs) = config.interval_secs {
@@ -2209,10 +2175,7 @@ pub fn log_role_runner_disabled(repo_root: &Path, config: &RoleRunnerConfig) {
 /// forbidden from producing anything.
 #[must_use]
 pub fn resolve_architect_max_proposals(config: &RoleRunnerConfig) -> u64 {
-    std::env::var(ARCHITECT_MAX_PROPOSALS_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(ARCHITECT_MAX_PROPOSALS_ENV)
         .or(config.architect_max_proposals)
         .unwrap_or(DEFAULT_ARCHITECT_MAX_PROPOSALS)
 }
@@ -2261,10 +2224,7 @@ pub fn default_max_concurrent() -> usize {
 /// alone, bound how many agents this daemon can have running.
 #[must_use]
 pub fn resolve_max_concurrent(config: &RoleRunnerConfig) -> usize {
-    std::env::var(ROLE_RUNNER_MAX_CONCURRENT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(ROLE_RUNNER_MAX_CONCURRENT_ENV)
         .or(config.max_concurrent)
         .unwrap_or_else(default_max_concurrent)
 }
@@ -2904,8 +2864,7 @@ pub fn observe_and_fire_idle(
             let tick_start = Instant::now();
             let joined = tokio::task::spawn_blocking(move || {
                 let mut runner = ScriptRoleInvocationRunner::new(run_root.clone());
-                // Cross-host collision detection (#4623) — detection only.
-                invoke_with_collision_probe(&mut runner, &run_root, name, &prompt, interval).outcome
+                run_idle_invocation(&mut runner, &run_root, name, &prompt, interval)
             })
             .await;
             let elapsed = tick_start.elapsed();
@@ -2967,11 +2926,79 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
     let outcome = runner.invoke(role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    let invocation = invocation::InvocationOutcome::capture(outcome, runner);
+    invocation::InvocationOutcome::capture(outcome, runner)
+}
+
+/// Run one idle-triggered role tick on the blocking thread and close its
+/// telemetry (#15910): the collision-probed invocation, then the durable
+/// `role_tick.outcome` record and the `loom.runtime.usage` /
+/// `loom.runtime.usage_missing` span under the tick's `loom.role_attempt`
+/// root — the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Before this helper the idle path
+/// kept only `.outcome` and discarded the trace, so an `onIdle` role (hermit,
+/// architect) reached the store as `loom.role_attempt` roots and
+/// `loom.runtime.run` spans that no usage record of either kind and no
+/// `role_tick.outcome` record ever named. Returns the outcome for
+/// [`log_outcome_for_root`].
+///
+/// **Must run on a blocking thread** ([`invoke_with_collision_probe`] shells
+/// out to `gh`; the emit scans transcripts and appends to journals).
+fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
+    runner: &mut R,
+    root: &Path,
+    role: &'static str,
+    prompt: &str,
+    interval: Duration,
+) -> RoleTickOutcome {
+    let started_at = begin_role_tick();
+    let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
     if role == "champion" {
         ratification_lane::tick_for_root(root, runner);
     }
-    invocation
+    close_role_tick(root, role, started_at, invocation)
+}
+
+/// Capture what a tick's close-of-tick telemetry needs **before** its launch
+/// (#15910, #15920), on the thread that runs the invocation: the start
+/// instant the usage read attributes by, and a clean slate for the gate
+/// listing the tick reads, so a listing an earlier tick on this thread read
+/// never rides this tick's `pick.decision`. Paired with `close_role_tick`
+/// after the invocation.
+fn begin_role_tick() -> chrono::DateTime<chrono::Utc> {
+    let started_at = chrono::Utc::now();
+    crate::observability::pick_decision::clear_gate_listings();
+    started_at
+}
+
+/// Close one role tick's telemetry (#15910, #15920) from the full invocation
+/// — the runner's `ResolvedLaunch`, `RoleTrace` and unlaunched failure, never
+/// just the outcome: the durable `role_tick.outcome` record and the
+/// `loom.runtime.usage` / `loom.runtime.usage_missing` span under the tick's
+/// `loom.role_attempt` root, the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Returns the outcome for the
+/// caller.
+///
+/// Best-effort: the emit logs and swallows its own write failures, so a
+/// telemetry hiccup never changes the outcome a caller reports. **Blocking**
+/// (the emit scans transcripts and appends to journals).
+fn close_role_tick(
+    root: &Path,
+    role: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    invocation: invocation::InvocationOutcome,
+) -> RoleTickOutcome {
+    crate::role_tick_telemetry::emit_for_tick_correlated(
+        root,
+        role,
+        started_at,
+        &invocation.outcome,
+        invocation.resolved,
+        invocation.trace,
+        invocation.unlaunched,
+    );
+    invocation.outcome
 }
 
 /// Render a caught panic payload (`Box<dyn Any + Send>`, as produced by
@@ -3313,14 +3340,11 @@ pub(crate) fn spawn_multi_role_task_with(
                 continue;
             }
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "role_runner: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "role_runner",
+                module_path!(),
+                &fallback_root,
+            );
             // Skip registered roots whose directory no longer exists on disk
             // (#4326) so a dangling entry cannot burn every tick forever —
             // warn-and-skip, never auto-remove (`loom-daemon status` flags it,
@@ -3847,10 +3871,13 @@ use skip_counters::{
 pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
-// `role_runner/ratification_lane.rs`.
+// `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
+// `role_runner/ratification_gate.rs` (#15870).
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
+pub mod ratification_gate;
 pub mod ratification_lane;
+pub mod ratification_settled;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

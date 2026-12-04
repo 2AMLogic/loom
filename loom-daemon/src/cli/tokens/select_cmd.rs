@@ -9,6 +9,20 @@ use anyhow::{anyhow, Result};
 
 use super::resolve_tokens_workspace;
 use crate::shell_quote::shell_quote;
+use std::path::Path;
+
+/// Set by `spawn-claude.sh` on the one `tokens select` that draws a launch's
+/// seat (#15418), so that draw is carried back to the launch's open
+/// `loom.runtime.run` span. Only the adapter's own launch-time call sets it:
+/// a manual `tokens select`, and `claude-wrapper.sh`'s mid-run rotation
+/// reselect, draw a seat the launch did not start on and must not be recorded.
+const FOR_LAUNCH_ENV: &str = "LOOM_TOKENS_SELECT_FOR_LAUNCH";
+
+fn record_launch_seat(workspace: &Path, account: &str) {
+    if std::env::var_os(FOR_LAUNCH_ENV).is_some_and(|value| !value.is_empty()) {
+        crate::observability::llm_account::record_drawn_seat(workspace, "claude", account);
+    }
+}
 
 /// Parsed `tokens select` arguments. A struct rather than six positional
 /// parameters so the call site stays readable and a future flag cannot be
@@ -40,7 +54,7 @@ pub(crate) struct SelectArgs {
 /// exits the process with `EX_CONFIG` (78) rather than returning, preserving
 /// the exit code `spawn-claude.sh` keys on.
 pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
-    use crate::tokens_pool::{bad_tokens, select};
+    use crate::tokens_pool::select;
 
     let SelectArgs {
         workspace,
@@ -74,10 +88,7 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
             role.as_deref(),
             |_| true,
         )?;
-        let directory = match &selected.binding {
-            crate::tokens_pool::AccountBinding::CodexHome { directory } => directory,
-            _ => unreachable!("Codex selection returned a non-Codex binding"),
-        };
+        let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
         if export {
             println!("export CODEX_HOME={}", shell_quote(&directory.display().to_string()));
             println!(
@@ -111,44 +122,21 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
         return Ok(());
     }
     debug_assert_eq!(provider, crate::tokens_pool::AccountProvider::Claude);
-    if auto_unpin {
-        if let Some(msg) = crate::tokens_pool::maybe_auto_unpin(&ws) {
-            eprintln!("{msg}");
-        }
-    }
-    // Routine `.bad_tokens` hygiene (#4643). `cleanup_bad_tokens` had
-    // zero callers in the whole tree, so pools accumulated expired
-    // exhaustion entries forever (the live shared pool still held
-    // days-old lines). Selection is the routine path every spawn takes,
-    // and pruning is behavior-neutral — `is_bad` already ignores
-    // aged-out entries — so this only bounds the file. Best-effort:
-    // never let a cleanup failure block a spawn, and no lock is taken
-    // at all when there is nothing to prune.
-    let _ = bad_tokens::cleanup_bad_tokens(&ws, bad_tokens::DEFAULT_CLEANUP_MAX_AGE_SECS);
-    // Two orthogonal narrowings, combined in one call:
-    // - `--model` (#8058) narrows the `.bad_tokens` skip to the model class
-    //   this spawn will actually run. `None`, or a model the classifier does
-    //   not recognize, degrades to account-wide selection — selection must
-    //   never fail closed on a model name it does not know.
-    // - `--role` (#8146) is the prompt-cache affinity key's second half, and
-    //   only ever *reorders* accounts the tiers already found eligible.
-    // Both `None` is bit-for-bit the pre-#8058/#8146 `select_token` path, as
-    // is any role on a pool with affinity unconfigured.
-    // `--pin-account` (#14981) replaces the draw with one named account and
-    // fails closed (no fallback to another account) when it cannot be used.
-    let selection = match pin_account.as_deref() {
-        Some(pin) => {
-            let class = model
-                .as_deref()
-                .and_then(|m| bad_tokens::model_class_of(m.trim()));
-            select::select_pinned_token(&ws, pin, class.as_deref())
-        }
-        None => {
-            select::select_token_for_model_and_role(&ws, None, model.as_deref(), role.as_deref())
-        }
-    };
+    // #15975: the launcher draws an unpinned Claude launch's seat itself, through
+    // this same function, so the adapter's `tokens select` and that draw ask
+    // the pool for exactly the same thing.
+    let selection = select::select_launch_seat(
+        &ws,
+        select::LaunchSeatRequest {
+            model: model.as_deref(),
+            role: role.as_deref(),
+            pin_account: pin_account.as_deref(),
+            auto_unpin,
+        },
+    );
     match selection {
         Ok(sel) => {
+            record_launch_seat(&ws, &sel.name);
             if export {
                 if no_key {
                     println!(

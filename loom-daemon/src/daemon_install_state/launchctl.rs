@@ -4,6 +4,7 @@
 //! grows when the LOADED-but-not-running branch (#8086) is added.
 
 use super::{probe_output, PROBE_TIMEOUT};
+use crate::restart_verify::parse_launchctl_pid;
 use std::process::Command;
 
 /// Current uid via `id -u`. Bounded by [`PROBE_TIMEOUT`]; a hung `id` degrades
@@ -18,8 +19,10 @@ pub(super) fn current_uid() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Parse `launchctl print <domain>/<label>` output for a live pid — mirrors
-/// the watchdog's `awk -F'= ' '/^[[:space:]]*pid = /{...; print $2; exit}'`.
+/// Parse `launchctl print <domain>/<label>` output for a live pid — through
+/// [`crate::restart_verify::parse_launchctl_pid`], the one `pid = ` parser in
+/// the crate (#15853; the watchdog's `awk -F'= ' '/^[[:space:]]*pid = /{...;
+/// print $2; exit}'`).
 /// `domain` is an already-resolved launchd domain (see
 /// [`resolve_launchd_domain_detailed`]) — the caller resolves it once and
 /// reuses it for both this probe and any human-readable detail string,
@@ -46,10 +49,9 @@ pub(super) struct LaunchctlProbe {
     pub(super) pid: Option<u32>,
 }
 
-pub(super) fn launchctl_probe(domain: &str, label: &str) -> LaunchctlProbe {
-    let service = format!("{domain}/{label}");
+fn launchctl_probe_service(service: &str) -> LaunchctlProbe {
     let mut cmd = Command::new("launchctl");
-    cmd.args(["print", &service]);
+    cmd.args(["print", service]);
     let Some(output) = probe_output(cmd, PROBE_TIMEOUT) else {
         return LaunchctlProbe {
             loaded: false,
@@ -62,23 +64,24 @@ pub(super) fn launchctl_probe(domain: &str, label: &str) -> LaunchctlProbe {
             pid: None,
         };
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut pid = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("pid = ") {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(p) = digits.parse::<u32>() {
-                pid = Some(p);
-                break;
-            }
-        }
+    LaunchctlProbe {
+        loaded: true,
+        pid: parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout)),
     }
-    LaunchctlProbe { loaded: true, pid }
+}
+
+pub(super) fn launchctl_probe(domain: &str, label: &str) -> LaunchctlProbe {
+    launchctl_probe_service(&format!("{domain}/{label}"))
 }
 
 pub(super) fn launchctl_pid(domain: &str, label: &str) -> Option<u32> {
     launchctl_probe(domain, label).pid
+}
+
+/// One `launchctl print <service>` probe, folded straight down to a pid (or
+/// `None` on any failure — absent job, absent binary, timeout).
+pub(crate) fn launchctl_pid_for_service(service: &str) -> Option<u32> {
+    launchctl_probe_service(service).pid
 }
 
 /// [`resolve_launchd_domain_detailed`]'s result, carrying enough detail for
@@ -94,17 +97,17 @@ pub(super) fn launchctl_pid(domain: &str, label: &str) -> Option<u32> {
 /// unreachable" from "a transient hang/flake within `PROBE_TIMEOUT`" —
 /// folding a flaky probe into a permanent domain choice for the rest of the
 /// call previously produced false negatives (#4694).
-pub(super) struct DomainResolution {
+pub(crate) struct DomainResolution {
     /// The primary domain to probe. `None` only when the uid itself is
     /// undeterminable.
-    pub(super) domain: Option<String>,
+    pub(crate) domain: Option<String>,
     /// The `gui/<uid>` domain that was skipped because its reachability probe
     /// came back non-success, when that is why `domain` is `user/<uid>`.
     /// `Some` only in that exact case — never when an explicit
     /// `LOOM_LAUNCHD_DOMAIN` override was honored (AC6: no cross-check
     /// fallback for an explicit override) and never when `gui/<uid>` was
     /// itself the resolved domain (nothing was skipped).
-    pub(super) fallback_check_domain: Option<String>,
+    pub(crate) fallback_check_domain: Option<String>,
 }
 
 /// Resolve the launchd domain to probe in, mirroring
@@ -128,7 +131,7 @@ pub(crate) fn launchd_domain(override_value: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-pub(super) fn resolve_launchd_domain_detailed(override_value: Option<&str>) -> DomainResolution {
+pub(crate) fn resolve_launchd_domain_detailed(override_value: Option<&str>) -> DomainResolution {
     if let Some(explicit) = override_value.filter(|s| !s.is_empty()) {
         return DomainResolution {
             domain: Some(explicit.to_string()),

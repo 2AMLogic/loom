@@ -613,6 +613,43 @@ fn an_allowed_bare_effort_and_a_qualified_pin_are_forwarded_verbatim() {
     );
 }
 
+// ---- #16148: a native step names the model its profile launches ------------
+
+/// The reported gap, at the step-launch site: a native pick hands over no
+/// `--model` (the profile's own model launches), so `loom.step.model_launched`
+/// was absent for every OpenCode step. The launch now carries that model as
+/// what launched — the one the child's own `select` resolves from the same
+/// arguments — while a Claude pick keeps the model handed over and carries no
+/// profile model.
+#[test]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
+fn a_native_step_names_its_profile_model_as_the_launched_one() {
+    let native = tempfile::tempdir().unwrap();
+    let _env1 = Environment::isolated(native.path());
+    let config = native_profile_effort_config(json!({}));
+    let launch = builder_launch(native.path(), &config).unwrap();
+    assert_eq!(launch.admission.admitted.unwrap().runtime, "opencode");
+    assert_eq!(launch.model, None, "a native launch hands over no --model");
+    let selected = profiles::select(
+        "opencode",
+        &Options {
+            profile: Some("strict-zai".to_string()),
+            ..Options::default()
+        },
+        &config,
+    )
+    .unwrap();
+    assert_eq!(launch.profile_model.as_deref(), Some(selected.model.as_str()));
+
+    let claude = tempfile::tempdir().unwrap();
+    let _env2 = Environment::isolated(claude.path());
+    let config = draw_config_for("builder", "sonnet", json!({"claude": 100}));
+    let launch = builder_launch(claude.path(), &config).unwrap();
+    assert_eq!(launch.admission.admitted.unwrap().runtime, "claude");
+    assert_eq!(launch.model.as_deref(), Some("sonnet"));
+    assert_eq!(launch.profile_model, None, "an adapter runs the --model it was handed");
+}
+
 // ---- #14634: the observed Builder refusal, judged by the launcher's select ----
 
 /// `#14634` fixture at the incident's values: a bare `opencode` draw whose
@@ -800,15 +837,15 @@ fn a_configured_role_model_on_claude_and_a_drawn_native_pin_are_forwarded_verbat
 }
 
 #[test]
-#[serial_test::serial(loom_shared_tokens_dir_env)]
 #[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
 fn judge_recovers_from_claude_exhaustion_on_codex() {
     judge_pool_recovery("codex");
 }
 
 #[test]
-#[serial_test::serial(loom_shared_tokens_dir_env)]
 #[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
 fn judge_recovers_from_claude_exhaustion_on_gemini() {
     judge_pool_recovery("opencode");
 }
@@ -837,6 +874,8 @@ fn judge_draw(root: &Path, registry: &Mutex<SweepRegistry>, pr: u32) -> Option<u
         now,
         build_backoff_engaged: false,
         pool_exhausted_roles: probe_exhausted_roles(root, registry, now).0,
+        parked_roles: Default::default(),
+        host_id: "host-a".into(),
         workspace_idx: 0,
         cooldowns: registry.lock().unwrap().step_cooldowns(now),
     };

@@ -2,13 +2,14 @@
 //! **is** the act that ratifies a spec or decision record.
 //!
 //! A chip repo's target spec or decision record can say "ratified on merge" /
-//! "ratified only on human merge approval". Merging such a PR decides
-//! something that belongs to the operator, and every mechanical merge
-//! criterion can pass on it (2AMLogic/sky130-dsp-fft#6 would have merged in
-//! the 2026-10-20 shadow run). This module is the mechanical detector plus the
-//! hold's state machine; `champion-ratification-hold.md` is the tick that
-//! applies [`decide`]'s answer, `defaults/docs/ratification-hold.md` the
-//! rationale.
+//! "ratified only on human merge approval", or, with a status line, require the
+//! two reviewer keys and the flip to `Ratified` of its own PR before that PR
+//! merges (#15430). Merging such a PR decides something that belongs to the
+//! operator, and every mechanical merge criterion can pass on it
+//! (2AMLogic/sky130-dsp-fft#6 would have merged in the 2026-10-20 shadow run).
+//! This module is the mechanical detector plus the hold's state machine;
+//! `champion-ratification-hold.md` is the tick that applies [`decide`]'s
+//! answer, `defaults/docs/ratification-hold.md` the rationale.
 //!
 //! # What makes it a *hard* hold
 //!
@@ -19,11 +20,27 @@
 //!   self-release path skips it: the hold's own marker ([`HOLD_MARKER`]) is
 //!   what [`super::standing_hold`] reads, and [`super::HoldKind::Ratification`]
 //!   outranks the other holds there.
-//! - It is released by a **person's comment** ([`release_due`]), never by the
+//! - It is released by a **person's comment** ([`release_due`]) or by the
+//!   **two reviewer keys** approving the current head (#16711), never by the
 //!   label's absence (the critical-file hold's #9016 rule is deliberately NOT
 //!   reused): a hand-removed `loom:blocked` is re-asserted by the next tick.
 //!
+//! # Ratified by the keys (#16711)
+//!
+//! Operator ruling 2026-12-03 (#16708): the EE and market keys are enough to
+//! ratify by merge, without operator sign-off; the operator keeps a 24-hour
+//! **post-merge veto** (`defaults/docs/ratification-lane.md`). When both
+//! trusted keys approve the PR's current head
+//! ([`crate::role_runner::ratification_gate::evaluate_gate`]), [`decide`]
+//! answers [`Action::Keys`]: the tick records [`RELEASED_MARKER`] with a
+//! [`KEYS_LINE`] at this head — the same released state every reader already
+//! honours — and continues to the other criteria. A separate standing hold
+//! (merge-risk, critical-file, a permission increase) is not waived. A push
+//! re-arms, since the keys name the old head.
+//!
 //! The marker strings are a wire format: they live in comments on open PRs.
+
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -34,6 +51,11 @@ pub const HOLD_MARKER: &str = "<!-- champion:ratification-hold -->";
 pub const CLEARED_MARKER: &str = "<!-- champion:ratification-hold-cleared -->";
 /// A trusted person released the hold (`clear the hold — …`).
 pub const RELEASED_MARKER: &str = "<!-- champion:ratification-release-respected -->";
+/// The second line of a [`RELEASED_MARKER`] notice the keys released
+/// (#16711), followed by ` head=<sha> -->`. The notice still opens with
+/// [`RELEASED_MARKER`], so every reader of the released state is unchanged;
+/// this line tells the keys' release from a person's when auditing a veto.
+pub const KEYS_LINE: &str = "<!-- champion:ratification-keys-pass";
 /// The park record `reason` of the hold.
 pub const HOLD_REASON: &str = "champion ratification hold";
 
@@ -62,6 +84,23 @@ pub const DEFAULT_PHRASES: [&str; 3] = [
 pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified)\b";
 /// "ratif…" within one clause of a merge / approval / operator.
 const CLAUSE: &str = r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator)\b";
+
+/// Complete denials and deferrals in proposed decision records. Both anchors
+/// matter: a qualifier or a second declaration makes the passage ambiguous.
+static EXPLICIT_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\A(?:",
+        r"(?:it\s+is\s+)?not\s+ratified\s+by\s+merging\s+this\s+pr",
+        r"|(?:this\s+pr\s+)?does\s+not\s+ratify\s+on\s+merge",
+        r"|(?:it\s+is\s+not\s+ratified,\s+and\s+)?",
+        r"merging\s+(?:this\s+pr|the\s+pr\s+that\s+carries\s+it)\s+does\s+not\s+ratify\s+it",
+        r"(?:\s+or\s+complete\s+t[0-9]+\s+item\s+[0-9]+)?",
+        r"|ratification\s+is\s+a\s+separate(?:,\s+operator-approved)?\s+pr",
+        r"(?:\s+that\s+flips\s+this\s+status\s+line)?",
+        r")\z",
+    ))
+    .expect("static deferral regex")
+});
 
 /// The repo's additions to the detector (`champion.ratificationPaths`,
 /// `champion.ratificationPhrases`). Additive only.
@@ -123,6 +162,16 @@ fn compile(pat: &str) -> Regex {
         .expect("an escaped literal is always a valid regex")
 }
 
+/// The text immediately before a period can end in a Markdown list marker.
+/// Allow indentation, block quotes and enclosing list markers on the same line.
+fn ends_in_list_ordinal(passage: &str) -> bool {
+    let line = passage.rsplit(['\r', '\n']).next().unwrap_or(passage);
+    line.ends_with(|c: char| c.is_ascii_digit())
+        && line.bytes().all(|b| {
+            b.is_ascii_digit() || matches!(b, b' ' | b'\t' | b'>' | b'-' | b'+' | b'.' | b')')
+        })
+}
+
 /// Whether the file (or the name it was renamed from) is a spec/decision path.
 #[must_use]
 pub fn is_candidate(f: &ChangedFile, cfg: &Config) -> bool {
@@ -140,10 +189,53 @@ pub fn is_candidate(f: &ChangedFile, cfg: &Config) -> bool {
         })
 }
 
-/// Whether `content` declares that merging ratifies it. Markdown emphasis and
-/// code ticks are dropped first (`ratified **on merge**`); a phrase inside a
-/// fence or quote still counts: a false hold costs one operator comment, a
-/// false pass ratifies a spec.
+/// #15430: the reviewer pair a record can require of its own PR — the lane's
+/// two keys, or the "two independent reviews" of the chip repos' rule. A plain
+/// `two reviews` or `two code reviews` is an ordinary review request.
+/// #15456: `key(s)` names the pair by itself, so up to two words may sit
+/// between it and `both` / `two` (`two keys`, `both ratification keys`,
+/// `both of the keys`), and the named pair needs no quantifier (`the EE and
+/// market keys`). `review(s)` keeps its closed adjective set. `independent
+/// review` matches in the singular too: the false hold costs one operator
+/// comment.
+const KEY_REVIEWS: &str = concat!(
+    r"\b(?:",
+    r"both\s+(?:(?:independent|reviewer|key)\s+)*(?:keys?|reviews?)",
+    r"|two\s+(?:(?:independent|key|reviewer)\s+)+",
+    r"(?:ee\s+and\s+market\s+)?(?:keys?|reviews?|reviewers?)",
+    r"|independent\s+(?:ee\s+and\s+market\s+)?",
+    r"(?:reviewer\s+)?(?:keys?|reviews?|reviewers?)",
+    r"|(?:both|two)\s+(?:\w+\s+){0,2}keys?",
+    r"|(?:the\s+)?ee\s+and\s+market\s+(?:\w+\s+){0,2}keys?",
+    r")\b",
+);
+
+/// #15430: the record's own PR — its merge, or the PR named as such. A
+/// "separate" or "later" PR is a deferral, not this PR.
+const OWN_PR: &str = concat!(
+    r"\b(?:merges?|merging|merged)\b",
+    r"|\bthis\s+PR\b",
+    r"|\b(?:that|the|its|their|this)\s+(?:same\s+|own\s+|record's\s+own\s+)PR\b",
+);
+
+/// Whether one paragraph of `text` (emphasis already stripped) requires the
+/// reviewer pair of the record's own PR: a ratification word, [`KEY_REVIEWS`]
+/// and [`OWN_PR`] together. Paragraphs, not lines: the policy reads the same
+/// however it is soft-wrapped.
+fn requires_key_reviews(text: &str) -> bool {
+    let ratif = compile(r"ratif\w*");
+    let pair = compile(KEY_REVIEWS);
+    let own_pr = compile(OWN_PR);
+    compile(r"\n\s*\n")
+        .split(text)
+        .any(|p| ratif.is_match(p) && pair.is_match(p) && own_pr.is_match(p))
+}
+
+/// Whether `content` declares that merging ratifies it, or that the record
+/// requires the reviewer pair of its own PR before it merges. Markdown
+/// emphasis and code ticks are dropped first (`ratified **on merge**`); a
+/// phrase inside a fence or quote still counts: a false hold costs one
+/// operator comment, a false pass ratifies a spec.
 #[must_use]
 pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     let text: String = content
@@ -157,7 +249,52 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     if phrases.map(compile).any(|re| re.is_match(&text)) {
         return true;
     }
-    compile(STATUS).is_match(&text) && compile(CLAUSE).is_match(&text)
+    let status = compile(STATUS);
+    if !status.is_match(&text) {
+        return false;
+    }
+    // #15430: a record that requires the reviewer pair of its own PR.
+    if requires_key_reviews(&text) {
+        return true;
+    }
+    let clause = compile(CLAUSE);
+    let holds = |previous: &str, passage: &str| {
+        if !clause.is_match(passage) {
+            return false;
+        }
+        if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
+            return true;
+        }
+        // A word-final dot can belong to an abbreviation ("Acme Inc. this PR ...").
+        // An ordered list marker ("1. This PR ...") can likewise separate a
+        // denial from the condition introducing the list.
+        let previous = previous.trim();
+        (previous.ends_with(char::is_alphabetic) || ends_in_list_ordinal(previous))
+            && !status
+                .find_iter(previous)
+                .any(|m| m.end() == previous.len())
+            && !EXPLICIT_DEFERRAL.is_match(previous)
+    };
+    let mut previous = "";
+    let mut start = 0;
+    for (dot, _) in text.match_indices('.') {
+        let before = &text[start..dot];
+        let after = &text[dot + 1..];
+        // Keep ellipses (including spaced ones) and dots inside tokens such
+        // as item 5.1 in the passage, so a condition on either side survives.
+        if before.trim_end().ends_with('.')
+            || after.trim_start().starts_with('.')
+            || !(after.is_empty() || after.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        if holds(previous, before) {
+            return true;
+        }
+        previous = before;
+        start = dot + 1;
+    }
+    holds(previous, &text[start..])
 }
 
 /// Scan a PR's change list. Only files the PR adds, modifies or renames count:
@@ -331,6 +468,9 @@ pub enum Action {
     Stands,
     /// A person released it: post [`RELEASED_MARKER`], remove `loom:blocked`.
     Release,
+    /// Both trusted keys approve this head (#16711): post [`RELEASED_MARKER`]
+    /// with [`KEYS_LINE`], remove `loom:blocked` unless another hold stands.
+    Keys,
     /// The head no longer declares it: post [`CLEARED_MARKER`], remove the label.
     Clear,
 }
@@ -343,6 +483,7 @@ impl Action {
             Action::Hold => "hold",
             Action::Stands => "stands",
             Action::Release => "release",
+            Action::Keys => "keys",
             Action::Clear => "clear",
         }
     }
@@ -363,11 +504,17 @@ impl Action {
 /// newest `champion:hold-state` record at the old head and the release was
 /// refused forever.
 ///
+/// `keys_pass` is whether both trusted keys approve **this** head (#16711).
+/// When they do, a held or never-held PR answers [`Action::Keys`] instead of
+/// `Hold`/`Stands`: no operator sign-off, no pre-merge delay. A person's
+/// pending release still answers `Release` (their act is recorded as theirs).
+/// Keys that do not pass at this head change nothing.
+///
 /// A [`Verdict::Unreadable`] cannot reach `decide` from the CLI: the verb
 /// fails closed on it first (#13932). If one arrives anyway, it falls through
-/// to `Hold`/`Stands` — fail closed, never a silent pass.
+/// to `Hold`/`Stands` — fail closed, never a silent pass, whatever the keys.
 #[must_use]
-pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str) -> Action {
+pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str, keys_pass: bool) -> Action {
     let ep = episode(comments);
     if let Episode::Released { head: Some(h) } = &ep {
         if h == head {
@@ -378,6 +525,7 @@ pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str) -> Action {
         (Verdict::Clear, Episode::None) => Action::None,
         (Verdict::Clear, _) => Action::Clear,
         (_, Episode::Held { .. }) if release_due(comments) => Action::Release,
+        (Verdict::Hold(_), _) if keys_pass => Action::Keys,
         // A repeat tick is quiet only at the head the standing notice records.
         (_, Episode::Held { head: Some(h) }) if h == head => Action::Stands,
         // A moved head (or a legacy notice with none): re-arm with a fresh

@@ -12,6 +12,14 @@
 //! Counters are never estimated: the span has none. A run whose usage *was*
 //! read keeps its usage span and gets no missing span.
 //!
+//! Two of the reasons look alike and are not (#16148). `no_session_id` says
+//! the daemon captured no native session id and found nothing attributable —
+//! a session may well have run. `no_model_session` says the launch's own
+//! output was read, its event stream was legible, and no event named a
+//! session: no model session started, so there is no usage to read. Without
+//! the second, a fleet's ticks that legitimately ran no model read as
+//! "usage missing".
+//!
 //! Not coverable: a run with no persisted trace context has nowhere to hang a
 //! span, and a span with a fresh root would break the no-random-trace-id policy
 //! (`trace-identity.md`). That case is a `log::warn!` at the emit site.
@@ -28,11 +36,18 @@ pub enum UsageMissing {
     /// native session ids are unknown. The registry can still know the runtime.
     NoStepLog,
     /// The step's log names no native session id (the child died before its
-    /// event stream emitted one) and the directory + window read found
-    /// nothing. For a role tick the "own log" is its latest per-role-log
-    /// slice (#14664); a Codex run whose ids WERE captured reports the
-    /// store/session reasons below instead, from the by-id read.
+    /// event stream emitted one, or the stream was not captured legibly) and
+    /// the directory + window read found nothing. A session may have run;
+    /// only [`Self::NoModelSession`] rules one out. For a role tick the "own
+    /// log" is its latest per-role-log slice (#14664); a Codex run whose ids
+    /// WERE captured reports the store/session reasons below instead, from the
+    /// by-id read.
     NoSessionId,
+    /// No model session started (#16148): the launch's own output was read
+    /// and the harness's event stream was legible, yet no event named a
+    /// session. Nothing to read — as against [`Self::NoSessionId`], where no
+    /// id was captured and a session may have run.
+    NoModelSession,
     /// Candidate usage data was unavailable (absent, unreadable or locked
     /// past the bounded wait).
     StoreUnreadable,
@@ -53,6 +68,7 @@ impl UsageMissing {
         match self {
             Self::NoStepLog => "no_step_log",
             Self::NoSessionId => "no_session_id",
+            Self::NoModelSession => "no_model_session",
             Self::StoreUnreadable => "store_unreadable",
             Self::SessionNotFound => "session_not_found",
             Self::NoUsageTokens => "no_usage_tokens",

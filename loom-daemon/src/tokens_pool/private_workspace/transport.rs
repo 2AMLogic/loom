@@ -66,6 +66,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
                 JobKind::Role,
                 None,
                 &format!("manual-{}", uuid::Uuid::new_v4()),
+                dispatch::ForgeNeed::of_role(&std::env::var("LOOM_ROLE").unwrap_or_default()),
             )?
             .context("private profile was not selected")?,
         )
@@ -271,6 +272,7 @@ const FORWARDED_CONTEXT: &[&str] = &[
     "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
     "LOOM_LEASE_HOST_ID",
     "LOOM_LEASE_PUBLISH_HOSTNAME",
+    "LOOM_MERGE_QUEUE_BROKER_REQUIRED",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
@@ -438,6 +440,7 @@ mod tests {
             "LOOM_SWEEP_LEASE_RENEW_DISPATCHED=20",
             "LOOM_LEASE_HOST_ID=fleet-host-7",
             "LOOM_LEASE_PUBLISH_HOSTNAME=1",
+            "LOOM_MERGE_QUEUE_BROKER_REQUIRED=acme/repo",
             "GIT_AUTHOR_NAME=fleet-bot[bot]",
             "GIT_AUTHOR_EMAIL=1+fleet-bot[bot]@users.noreply.example.invalid",
             "GIT_COMMITTER_NAME=fleet-bot[bot]",
@@ -559,6 +562,11 @@ mod tests {
         let stale = forge_auth::published_owner_workspace(owner);
         let fresh_dir =
             crate::credential_preflight::github_app_gh_config_dir_for_owner(primary.path(), owner);
+        let stale_dir =
+            crate::credential_preflight::github_app_gh_config_dir_for_owner(stale.path(), owner);
+        let stale_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        forge_auth::stamp_hosts_yml(&stale_dir, stale_time);
+        forge_auth::stamp_hosts_yml(&fresh_dir, stale_time + std::time::Duration::from_secs(60));
         let checkout = primary.path().as_os_str().to_owned();
         let seen = std::cell::RefCell::new(None);
         let resolve = |root: &Path, repository: &str| {

@@ -10,8 +10,9 @@
 //!
 //! 1. **It is already captured, per launch.** `worker_spawn::attach_log`
 //!    points the harness's stdout at the launch's own `--log` file — a sweep's
-//!    `.loom/logs/sweep-issue-<N>.log`, a role tick's `role-<role>.log` — the
-//!    same capture #8448's toolless verdict and #8556's tap accounting read.
+//!    `.loom/logs/sweep-issue-<N>.log`, a role tick's `role-<role>.log`, a
+//!    dispatched step's `step-<role>-<item>.log` — the same capture #8448's
+//!    toolless verdict and #8556's tap accounting read.
 //!    The file is per issue / per role, so it attributes by construction,
 //!    with no directory matching at all.
 //! 2. **The session store is private and short-lived.** A guarded (role-tagged)
@@ -29,8 +30,9 @@
 //!
 //! [`read_log`] is the only function in this module that touches the
 //! filesystem, and it refuses any path [`is_launch_log_path`] rejects: only a
-//! `sweep-issue-<N>.log` or `role-<role>.log` directly under a `.loom/logs/`
-//! directory. `tests::the_only_file_open_in_this_module_is_the_guarded_log_reader`
+//! `sweep-issue-<N>.log`, `role-<role>.log` or `step-<role>-<item>.log`
+//! directly under a `.loom/logs/` directory.
+//! `tests::the_only_file_open_in_this_module_is_the_guarded_log_reader`
 //! pins that against this module's own **source text**, not only its behavior,
 //! so a future edit that adds a second open, or names Pi's auth store, fails a
 //! test that says why. Every open is read-only (`File::open`).
@@ -118,40 +120,7 @@ const USAGE_EVENT: &str = "message_end";
 /// The stream's header line type (`{"type":"session","version":3,"id":…}`).
 const SESSION_HEADER: &str = "session";
 
-/// Whether `path` is a Loom launch log this reader may open: a
-/// `sweep-issue-<digits>.log` or `role-<name>.log` whose parent directory is
-/// `logs` inside a `.loom` directory. Everything else — Pi's own state tree
-/// included — is refused before any open.
-#[must_use]
-pub fn is_launch_log_path(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let in_loom_logs = parent.file_name().is_some_and(|n| n == "logs")
-        && parent
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == ".loom");
-    if !in_loom_logs {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let Some(stem) = name.strip_suffix(".log") else {
-        return false;
-    };
-    if let Some(issue) = stem.strip_prefix("sweep-issue-") {
-        return !issue.is_empty() && issue.bytes().all(|b| b.is_ascii_digit());
-    }
-    if let Some(role) = stem.strip_prefix("role-") {
-        return !role.is_empty()
-            && role
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    }
-    false
-}
+pub use crate::launch_record::is_launch_log_path;
 
 /// Read a launch log, or `None` when `path` is not one ([`is_launch_log_path`])
 /// or cannot be read. The single file open in this module.

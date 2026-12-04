@@ -15,12 +15,18 @@
 //! for that design decision). Keeping them behind one call keeps the reaper's
 //! own call site unchanged.
 //!
-//! The Codex half is the only production caller of
-//! `tokens_pool::record_terminal_for_model_with_reset`, and the sole producer for
-//! #8058 Phase 2's class-scoped `class_cooldowns` marks.
+//! The Codex half's validate-then-write core is
+//! [`apply_codex_terminal_feedback`], shared with the role-tick seam
+//! (`role_runner::provider_health_feedback`, #8443) so a sweep, a step and a
+//! role tick all persist a terminal record the same way (#15824: #14121 and
+//! #14141 each landed in one of the two copies only). Through that one function
+//! both remain the only production callers of
+//! `tokens_pool::record_terminal_for_model_with_reset`, and the sole producers
+//! for #8058 Phase 2's class-scoped `class_cooldowns` marks.
 
 use super::*;
-use crate::tokens_pool::codex_reset::exhaustion_reset_horizon;
+use crate::sweep_registry::step_spawn::ended::ProviderRefusal;
+use crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in;
 
 /// One live sweep's in-run watcher and the mark it wrote, if any (#11286).
 struct InRunWatch {
@@ -48,6 +54,126 @@ fn forget_in_run_watch(sweep_id: &str) -> (Option<crate::api_keys_pool::BadMark>
         .map_or((None, None), |entry| (entry.mark, entry.evidence_at))
 }
 
+/// The Codex validate-then-write core both dispatch surfaces share — the
+/// sweep/step path ([`SweepRegistry::apply_provider_health_feedback`]) and
+/// the role-tick path (`role_runner::provider_health_feedback`). One function,
+/// so a change to what a terminal record means for account health cannot land
+/// in one copy and miss the other (#15824).
+///
+/// `result` is the record parsed out of `region`, the caller's own bounded
+/// dispatch section, and `expected_account` the account that dispatch is
+/// known to have spawned against (the sweep path's captured `token_name`, a
+/// role tick's `# LOOM_ACCOUNT` line) — so a stale or malformed record can
+/// never claim a hold for an account the dispatch did not actually use.
+/// `caller` prefixes every log line and `subject` names the dispatch in it.
+///
+/// A `SANDBOX_UNAVAILABLE` record also holds that verified seat (#14455,
+/// #14500) before the persist — for both sweeps and role ticks — so the next
+/// draw passes the broken seat over until the hold ages out, a dispatch on it
+/// succeeds, or an operator restarts its session.
+pub(crate) fn apply_codex_terminal_feedback(
+    workspace_root: &Path,
+    result: &TerminalResult,
+    region: &str,
+    expected_account: &str,
+    exit_code: Option<i32>,
+    caller: &str,
+    subject: &str,
+) {
+    if result.provider != AccountProvider::Codex
+        || result.account != expected_account
+        || exit_code.is_some_and(|code| code != result.exit_code)
+    {
+        log::warn!("{caller}: ignored mismatched Codex terminal feedback for {subject}");
+        return;
+    }
+    // #14121: a v3 terminal record names the pinned model the adapter dropped
+    // before exec (spawn-codex.sh's ChatGPT-plan guard). Surface it here so a
+    // configured-but-ignored model is visible in the daemon log without
+    // reading the adapter's own WARN lines.
+    if let Some(requested) = &result.requested_model {
+        log::warn!(
+            "{caller}: spawn-codex dropped the pinned model '{requested}' before exec (issue #14121); the run proceeded on the profile's default model"
+        );
+    }
+    // #14141: a v4 record names the effort and service tier the adapter
+    // actually applied; log them so a configured-but-ignored speed setting is
+    // visible next to the account-health outcome. Informational only.
+    if result.effort.is_some() || result.tier.is_some() {
+        log::info!(
+            "{caller}: spawn-codex applied effort={} tier={} for {subject}",
+            result.effort.as_deref().unwrap_or("none"),
+            result.tier.as_deref().unwrap_or("none"),
+        );
+    }
+    let id = AccountId {
+        provider: result.provider,
+        name: result.account.clone(),
+    };
+    // #8539: the provider's own reset horizon, when its refusal named one.
+    // Read from the same region, gated on the adapter's classification —
+    // see `tokens_pool::codex_reset` for why the text may only ever say
+    // *when* a hold ends, never *whether* there is one.
+    let reset_at = exhaustion_reset_horizon_in(region, result.category);
+    // #9013 item 4: captured *before* the persist call — `health.rs`'s
+    // `ReauthRequired` hold is sticky, so a classification recorded while
+    // it was already set writes no new hold, and a mark for one would
+    // over-count. See `pool_marks::record_codex` for the full rationale.
+    let already_reauth_required = tokens_pool::account_health(workspace_root, &id)
+        .ok()
+        .flatten()
+        .is_some_and(|health| health.reason == tokens_pool::HealthReason::ReauthRequired);
+    if result.category == tokens_pool::TerminalClassification::SandboxUnavailable {
+        hold_sandbox_unavailable_seat(workspace_root, caller, subject, &id);
+    }
+    tokens_pool::sandbox_seat_hold::observe_terminal(workspace_root, &id, result.category, region);
+    match tokens_pool::record_terminal_for_model_with_reset(
+        workspace_root,
+        &id,
+        result.category,
+        result.model.as_deref(),
+        reset_at,
+        "spawn-codex:v1",
+    ) {
+        // #8931: the reason-classified mark, emitted only once persisted.
+        Ok(()) => crate::observability::ops::pool_marks::record_codex(
+            result.category,
+            already_reauth_required,
+        ),
+        Err(error) => {
+            log::warn!("{caller}: failed to persist Codex terminal feedback for {subject}: {error}")
+        }
+    }
+}
+
+/// #14455/#14500: a sandbox that ran nothing holds THIS seat, not the runtime
+/// and not the account's credentials: the next draw passes it over (in-process
+/// walk and the `tokens select` child alike, through the shared profile) until
+/// the hold ages out, a dispatch on it succeeds, or an operator restarts its
+/// session.
+fn hold_sandbox_unavailable_seat(
+    workspace_root: &Path,
+    caller: &str,
+    subject: &str,
+    id: &AccountId,
+) {
+    let secs = crate::runtime_preference::sandbox_hold::hold_secs();
+    let now = crate::script_helpers::now_epoch_secs();
+    match crate::tokens_pool::sandbox_seat_hold::hold_seat(workspace_root, id, secs, now) {
+        Ok(true) => log::warn!(
+            "{caller}: {subject} ran no tool call on Codex seat {}: sandbox \
+             unavailable, seat held {secs}s (#14455)",
+            id.name
+        ),
+        Ok(false) => {}
+        Err(error) => log::warn!(
+            "{caller}: failed to hold Codex seat {} after {subject}'s sandbox \
+             refused every command: {error} (#14455)",
+            id.name
+        ),
+    }
+}
+
 impl SweepRegistry {
     /// Persist provider health before any reaper retry/failover decision.
     pub(crate) fn apply_provider_health_feedback(
@@ -70,51 +196,18 @@ impl SweepRegistry {
         let Ok(contents) = std::fs::read_to_string(&info.log_path) else {
             return;
         };
-        let anchor = format!("sweep_id={sweep_id}");
-        let Some(result) = parse_terminal_result_after(&contents, &anchor) else {
+        let Some((result, region)) = dispatch_terminal_result(&contents, sweep_id) else {
             return;
         };
-        if result.provider != AccountProvider::Codex
-            || result.account != info.token_name
-            || exit_code.is_some_and(|code| code != result.exit_code)
-        {
-            log::warn!("sweep_registry: ignored mismatched Codex terminal feedback for {sweep_id}");
-            return;
-        }
-        let id = AccountId {
-            provider: result.provider,
-            name: result.account,
-        };
-        // #8539: the provider's own reset horizon, when its refusal named one.
-        // Read from the same region, gated on the adapter's classification —
-        // see `tokens_pool::codex_reset` for why the text may only ever say
-        // *when* a hold ends, never *whether* there is one.
-        let reset_at = exhaustion_reset_horizon(&contents, &anchor, result.category);
-        // #9013 item 4: captured *before* the persist call — `health.rs`'s
-        // `ReauthRequired` hold is sticky, so a classification recorded while
-        // it was already set writes no new hold, and a mark for one would
-        // over-count. See `pool_marks::record_codex` for the full rationale.
-        let already_reauth_required = tokens_pool::account_health(&self.config.workspace_root, &id)
-            .ok()
-            .flatten()
-            .is_some_and(|health| health.reason == tokens_pool::HealthReason::ReauthRequired);
-        match tokens_pool::record_terminal_for_model_with_reset(
+        apply_codex_terminal_feedback(
             &self.config.workspace_root,
-            &id,
-            result.category,
-            result.model.as_deref(),
-            reset_at,
-            "spawn-codex:v1",
-        ) {
-            // #8931: the reason-classified mark, emitted only once persisted.
-            Ok(()) => crate::observability::ops::pool_marks::record_codex(
-                result.category,
-                already_reauth_required,
-            ),
-            Err(error) => log::warn!(
-                "sweep_registry: failed to persist Codex terminal feedback for {sweep_id}: {error}"
-            ),
-        }
+            &result,
+            region,
+            &info.token_name,
+            exit_code,
+            "sweep_registry",
+            sweep_id,
+        );
     }
 
     /// The native-runtime half (#8424 item 1): ingest this sweep's own region
@@ -139,10 +232,30 @@ impl SweepRegistry {
         // same evidence resolves the deadline already written instead of
         // `exit time + window` (which would extend the hold and re-count).
         let (live_mark, evidence_at) = forget_in_run_watch(sweep_id);
-        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_at_since(
+        let Ok(contents) = std::fs::read_to_string(log_path) else {
+            return;
+        };
+        // #16599: read only this dispatch's own section of an append-mode log.
+        // `rfind("sweep_id=<id>")` takes the last mention to EOF, so a tool
+        // result echoing the id hides the current launch and a later dispatch's
+        // refusal can be read as this one's. A log with dispatch headers none
+        // of which names this sweep carries no evidence about it.
+        let (region, anchor) = match crate::step_dispatch::outcome_ledger::dispatch_section(
+            &contents,
+            sweep_id.as_str(),
+        ) {
+            crate::step_dispatch::outcome_ledger::DispatchSection::Section(text) => {
+                (text, String::new())
+            }
+            crate::step_dispatch::outcome_ledger::DispatchSection::Absent => return,
+            crate::step_dispatch::outcome_ledger::DispatchSection::Headerless(text) => {
+                (text, format!("sweep_id={sweep_id}"))
+            }
+        };
+        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_since(
             &self.config.workspace_root,
-            log_path,
-            &format!("sweep_id={sweep_id}"),
+            region,
+            &anchor,
             exit_code,
             evidence_at,
         ) else {
@@ -150,15 +263,33 @@ impl SweepRegistry {
         };
         // #13966: a step whose launch died on an exhausted seat carries that
         // fact to its own end, so the release says `provider_exhausted` and
-        // the item is charged nothing. Only a step's end consumes it; an
-        // issue sweep's feedback notes nothing.
-        if feedback.classification == crate::api_keys_pool::classify::Classification::Exhausted
-            && self
+        // the item is charged nothing. #16599: so does a step whose launch
+        // ended on a rate limit the harness never recovered from — a
+        // transient 429 the harness retried past is not the run's outcome,
+        // which is why the classification alone is not enough and only the
+        // terminal reading (`terminal_rate_limit`) counts. Only a step's end
+        // consumes it; an issue sweep's feedback notes nothing.
+        let refusal = match feedback.classification {
+            crate::api_keys_pool::classify::Classification::Exhausted => {
+                Some(ProviderRefusal::Exhausted)
+            }
+            crate::api_keys_pool::classify::Classification::RateLimited
+                if feedback.terminal_rate_limit =>
+            {
+                Some(ProviderRefusal::RateLimited)
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            if self
                 .entries
                 .get(sweep_id)
                 .is_some_and(|info| matches!(info.kind, SweepKind::Step { .. }))
-        {
-            crate::sweep_registry::step_spawn::capture::note_step_provider_exhaustion(sweep_id);
+            {
+                crate::sweep_registry::step_spawn::capture::note_step_provider_refusal(
+                    sweep_id, refusal,
+                );
+            }
         }
         // `record_api_key` counts only a `Some` mark, so an exit that finds
         // the hold lapsed (`mark: None`) is not counted either.

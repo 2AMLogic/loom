@@ -29,9 +29,27 @@
 //! operator ask ([`escalate`]), once per hold. Rescue refs, and the
 //! `loom-rescue-` stash entries they are paired with, are pruned after
 //! [`retain`] (#13977).
+//!
+//! Two more things a fleet checkout was left stranded by (#16000), both on
+//! either path — the stranded one and the repair's:
+//!
+//! * **A stale `index.lock`.** Empty and 30 minutes old, it is nobody's: a
+//!   `git` killed between writing it and renaming the index over it, and one
+//!   three days old held every write in a checkout for days. It is removed
+//!   (`lock-removed`), and never while a `git` is alive in the repository.
+//! * **A tracked change that is not Loom's.** A person's or an agent's work,
+//!   and it holds the checkout as before — but not for good. Once the hold has
+//!   stood for [`escalate_after`], the age at which it would otherwise become
+//!   an operator ask, [`rescue_dirty`] saves it — `git diff HEAD --binary` to
+//!   `<git dir>/loom-rescue-<ts>.patch`, outside the work tree, and a
+//!   `loom-rescue-<ts>` stash — and the checkout is repaired as a clean one.
+//!   A session that edits a primary checkout has already broken the contract;
+//!   keeping its edits out of the way is the safe outcome, and losing them is
+//!   not one of the options.
 
 mod classify;
 mod managed;
+pub(super) mod origin;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,7 +58,9 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDateTime, Utc};
 
 use self::classify::{Plan, Verdict};
-use super::{git, CheckoutReport, CheckoutState, Env, Level, Memory, Net, Transition};
+use super::{
+    external_change, git, CheckoutReport, CheckoutState, Env, Level, Memory, Net, Transition,
+};
 
 /// The prefix every rescue ref lives under.
 pub(super) const RESCUE_PREFIX: &str = "refs/loom/rescue/";
@@ -49,6 +69,11 @@ pub(super) const RESCUE_PREFIX: &str = "refs/loom/rescue/";
 /// message is exactly this prefix plus the timestamp, so a stash entry's age
 /// is readable from its own name.
 const STASH_PREFIX: &str = "loom-rescue-";
+
+/// The last pass's verdict on a checkout, and when that state began: how long
+/// its hold has stood (#16000). `None`: no pass has reported it yet, so
+/// nothing is rescued on a first sight or after a restart.
+pub(super) type Held = Option<(CheckoutState, DateTime<Utc>)>;
 
 const ESCALATE_ENV: &str = "LOOM_CHECKOUT_ESCALATE_AFTER_MINUTES";
 const REREPORT_ENV: &str = "LOOM_CHECKOUT_REREPORT_AFTER_MINUTES";
@@ -108,13 +133,14 @@ fn writable(env: &Env<'_>, root: &Path) -> Option<super::MoveHold> {
     (env.hold)(root)
 }
 
-/// Repair `root` if everything blocking its fast-forward is Loom's.
-pub(super) fn heal(env: &Env<'_>, root: &Path, branch: &str, net: &mut Net) {
+/// Repair `root` if everything blocking its fast-forward is Loom's, or is a
+/// tracked change old enough to save (#16000).
+pub(super) fn heal(env: &Env<'_>, root: &Path, branch: &str, held: Held, net: &mut Net) {
     let Some(gd) = classify::git_dir(env, root) else {
         return;
     };
-    rehome(env, root, branch, &gd, net);
-    let plan = match classify::classify(env, root, branch, &gd) {
+    rehome(env, root, branch, &gd, held, net);
+    let plan = match classify::classify(env, root, branch, &gd, held) {
         Verdict::Clean => None,
         Verdict::Leave(why) => {
             log::debug!("checkout_ff: {}: self-heal: left alone: {why}", root.display());
@@ -142,13 +168,15 @@ pub(super) fn heal(env: &Env<'_>, root: &Path, branch: &str, net: &mut Net) {
     }
     prune_rescue_stashes(root, &expired_stashes, env.bound(git::LOCAL_TIMEOUT), net);
     if let Some(plan) = plan {
-        if let Err(e) = repair(env, root, branch, &plan, net) {
+        if let Err(e) = repair(env, root, branch, &gd, &plan, net) {
             say(
                 net,
                 root,
                 "repair-failed",
                 Level::Warn,
-                format!("stopped, checkout left as is: {e}"),
+                format!(
+                    "stopped: {e} (no commit was moved; a tracked change may already be saved)"
+                ),
             );
         }
     }
@@ -157,9 +185,11 @@ pub(super) fn heal(env: &Env<'_>, root: &Path, branch: &str, net: &mut Net) {
 /// A checkout left on another branch, or detached, whose HEAD holds nothing
 /// that is not on `origin/<branch>` or a pull request's head — open or merged
 /// (#13588, #14973) — goes back on `branch`; the rules after this fast-forward
-/// it. Anything in doubt is left, and reported as `wrong-branch` as before.
-fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, net: &mut Net) {
-    let strand = match classify::stranded(env, root, branch, gd) {
+/// it. A stale `index.lock` is cleared and a tracked change old enough to
+/// save is saved on the way (#16000). Anything else in doubt is left, and
+/// reported as `wrong-branch` as before.
+fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, held: Held, net: &mut Net) {
+    let strand = match classify::stranded(env, root, branch, gd, held) {
         Ok(Some(strand)) => strand,
         Ok(None) => return,
         Err(why) => {
@@ -172,6 +202,7 @@ fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, net: &mut Net) {
     let Some(_hold) = writable(env, root) else {
         return;
     };
+    let ts = stamp((env.clock)());
     let result = (|| -> Result<(), String> {
         // A rescue ref already at this HEAD is the same way back, so reuse it
         // rather than making one per pass (#13835): the checkout below can
@@ -181,7 +212,7 @@ fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, net: &mut Net) {
         let rescue = match existing_rescue_ref(root, &strand.head) {
             Some(found) => found,
             None => {
-                let made = rescue_ref(root, &stamp((env.clock)()), "", &strand.head)?;
+                let made = rescue_ref(root, &ts, "", &strand.head)?;
                 say(
                     net,
                     root,
@@ -192,6 +223,13 @@ fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, net: &mut Net) {
                 made
             }
         };
+        // The lock first: the stash and the checkout both write the index.
+        if let Some((lock, age_min)) = &strand.lock {
+            remove_lock(lock, *age_min, root, net)?;
+        }
+        if !strand.dirty.is_empty() {
+            rescue_dirty(root, gd, &ts, &strand.dirty, net)?;
+        }
         let own = format!("refs/heads/{branch}");
         let exists =
             git::ok(root, &["rev-parse", "--verify", "--quiet", &own], git::LOCAL_TIMEOUT).is_ok();
@@ -213,9 +251,30 @@ fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, net: &mut Net) {
         // `origin/<branch>`; the clause would read "(0 commit(s) ...)" (#13835).
         let carried = if strand.unique == 0 {
             String::new()
+        } else if strand.parked {
+            format!(" (parked {} unpushed commit(s); branch {} kept)", strand.unique, was)
         } else {
             format!(" ({} commit(s) only on a PR)", strand.unique)
         };
+        if strand.parked {
+            if let Some(parked_branch) = strand.from.as_deref() {
+                let to_sha =
+                    git::ok(root, &["rev-parse", "HEAD"], git::LOCAL_TIMEOUT).unwrap_or_default();
+                let record =
+                    external_change::branch_parked_record(&external_change::ParkedBranch {
+                        root,
+                        host: &external_change::host(),
+                        branch: parked_branch,
+                        default_branch: branch,
+                        rescue_ref: &rescue,
+                        unpushed_commits: strand.unique as u64,
+                        from_sha: &strand.head,
+                        to_sha: &to_sha,
+                        at: (env.clock)(),
+                    });
+                net.parked_branch = Some(record);
+            }
+        }
         say(
             net,
             root,
@@ -231,7 +290,7 @@ fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, net: &mut Net) {
             root,
             "repair-failed",
             Level::Warn,
-            format!("stopped, checkout left as is: {e}"),
+            format!("stopped: {e} (no commit was moved; a tracked change may already be saved)"),
         );
     }
 }
@@ -285,13 +344,90 @@ fn rescue_ref(root: &Path, ts: &str, suffix: &str, sha: &str) -> Result<String, 
     Err("no free rescue ref name".to_string())
 }
 
-fn remove_lock(plan: &Plan, root: &Path, net: &mut Net) -> Result<(), String> {
-    let Some(lock) = &plan.lock else {
-        return Ok(());
-    };
+/// Remove a stale, empty `index.lock` and say so. Nothing else is touched, so
+/// a failure after it leaves the checkout as it was minus a file nobody held.
+fn remove_lock(lock: &Path, age_min: u64, root: &Path, net: &mut Net) -> Result<(), String> {
     std::fs::remove_file(lock).map_err(|e| format!("could not remove {}: {e}", lock.display()))?;
-    let what = format!("removed stale empty {} ({} min old)", lock.display(), plan.lock_age_min);
-    say(net, root, "lock-removed", Level::Warn, what);
+    say(
+        net,
+        root,
+        "lock-removed",
+        Level::Warn,
+        format!("removed stale empty {} ({age_min} min old)", lock.display()),
+    );
+    Ok(())
+}
+
+/// An existing `loom-rescue-*.patch` in `gd` holding exactly `bytes`.
+fn same_rescue_patch(gd: &Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(gd)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("loom-rescue-") && n.ends_with(".patch"))
+                && std::fs::read(p).is_ok_and(|have| have == bytes)
+        })
+}
+
+/// Save every tracked change in `dirty` before a checkout moves (#16000), the
+/// way the hand repair did: `git diff HEAD --binary` to a file in the git
+/// dir — outside the work tree, so no checkout or reset touches it — then
+/// `stash push` of those paths as `loom-rescue-<ts>`, on the same 14-day
+/// window as the rescue refs. Two copies on purpose: pruning a stash discards
+/// its diff, and the patch is what is left. The patch is written first, so a
+/// stash that fails stops the repair before the reset with nothing lost,
+/// whatever state the tree is then in. Untracked files are neither's.
+fn rescue_dirty(
+    root: &Path,
+    gd: &Path,
+    ts: &str,
+    dirty: &[String],
+    net: &mut Net,
+) -> Result<(), String> {
+    let hooks_off = ["core.hooksPath=/dev/null"];
+    let patch = gd.join(format!("loom-rescue-{ts}.patch"));
+    // No external diff or textconv driver: the bytes are what `git apply` needs.
+    let diff = git::run(
+        root,
+        &hooks_off,
+        &["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"],
+        git::MERGE_TIMEOUT,
+    )?;
+    if !diff.status.success() {
+        return Err(format!("git diff HEAD failed: {}", git::stderr(&diff)));
+    }
+    // A stash that keeps failing re-runs this every pass on the same dirt, so
+    // a patch already holding these exact bytes is reused, not written again:
+    // nothing prunes the patches, and one per pass would grow without bound.
+    let patch = match same_rescue_patch(gd, &diff.stdout) {
+        Some(found) => found,
+        None => {
+            std::fs::write(&patch, &diff.stdout)
+                .map_err(|e| format!("could not write {}: {e}", patch.display()))?;
+            patch
+        }
+    };
+    let name = format!("{STASH_PREFIX}{ts}");
+    let mut args = vec!["stash", "push", "--quiet", "-m", name.as_str(), "--"];
+    args.extend(dirty.iter().map(String::as_str));
+    let out = git::run(root, &hooks_off, &args, git::MERGE_TIMEOUT)?;
+    if !out.status.success() {
+        return Err(format!(
+            "git stash failed, the changes are saved in {}: {}",
+            patch.display(),
+            git::stderr(&out)
+        ));
+    }
+    say(
+        net,
+        root,
+        "rescued",
+        Level::Warn,
+        format!("saved {} tracked path(s) to {} and stash {name}", dirty.len(), patch.display()),
+    );
     Ok(())
 }
 
@@ -299,6 +435,7 @@ fn repair(
     env: &Env<'_>,
     root: &Path,
     branch: &str,
+    gd: &Path,
     plan: &Plan,
     net: &mut Net,
 ) -> Result<(), String> {
@@ -315,7 +452,10 @@ fn repair(
     };
 
     if !plan.reset {
-        return remove_lock(plan, root, net);
+        return match &plan.lock {
+            Some(lock) => remove_lock(lock, plan.lock_age_min, root, net),
+            None => Ok(()),
+        };
     }
     // 1. The way back, before anything changes.
     let head = git::ok(root, &["rev-parse", "HEAD"], git::LOCAL_TIMEOUT)?;
@@ -330,30 +470,26 @@ fn repair(
 
     // 2. A stale lock would fail the stash.
     if let Some(lock) = &plan.lock {
-        std::fs::remove_file(lock)
-            .map_err(|e| format!("could not remove {}: {e}", lock.display()))?;
-        say(
-            net,
-            root,
-            "lock-removed",
-            Level::Warn,
-            format!("removed stale empty {} ({} min old)", lock.display(), plan.lock_age_min),
-        );
+        remove_lock(lock, plan.lock_age_min, root, net)?;
     }
 
-    // 3. Dirty Loom paths, kept.
+    // 3. Dirty paths, kept.
     if plan.op.is_none() && !plan.dirty.is_empty() {
-        let name = format!("{STASH_PREFIX}{ts}");
-        let mut args = vec!["stash", "push", "--quiet", "-m", name.as_str(), "--"];
-        args.extend(plan.dirty.iter().map(String::as_str));
-        write(&args)?;
-        say(
-            net,
-            root,
-            "stash",
-            Level::Info,
-            format!("stashed {} path(s) as {name}", plan.dirty.len()),
-        );
+        if plan.rescue_dirty {
+            rescue_dirty(root, gd, &ts, &plan.dirty, net)?;
+        } else {
+            let name = format!("{STASH_PREFIX}{ts}");
+            let mut args = vec!["stash", "push", "--quiet", "-m", name.as_str(), "--"];
+            args.extend(plan.dirty.iter().map(String::as_str));
+            write(&args)?;
+            say(
+                net,
+                root,
+                "stash",
+                Level::Info,
+                format!("stashed {} path(s) as {name}", plan.dirty.len()),
+            );
+        }
     }
 
     // 4. The operation.
@@ -552,11 +688,13 @@ pub struct Ledger {
     said: HashMap<PathBuf, (DateTime<Utc>, DateTime<Utc>)>,
 }
 
-/// The holds the self-heal does not clear: a person's or an agent's work.
+/// The holds the self-heal does not clear: a person's or an agent's work, or a
+/// remote fetch that keeps failing past the threshold (#16000).
 fn is_hold(state: CheckoutState) -> bool {
     matches!(
         state,
         CheckoutState::MidOperation
+            | CheckoutState::FetchFailed
             | CheckoutState::Ahead
             | CheckoutState::Diverged
             | CheckoutState::Dirty
@@ -567,6 +705,9 @@ fn is_hold(state: CheckoutState) -> bool {
 /// The command that clears `report`'s hold, once a person has looked.
 fn command(report: &CheckoutReport) -> String {
     let root = report.root.display();
+    if report.state == CheckoutState::FetchFailed {
+        return format!("inspect with `git -C {root} remote -v && git -C {root} fetch origin`");
+    }
     let branch = report.branch.as_deref().unwrap_or("<default>");
     let abort = ["rebase", "merge", "cherry-pick"]
         .iter()
@@ -629,10 +770,11 @@ pub(super) fn escalate(
 /// checkout topic) per interval, so the hold can be counted. Every state that
 /// declines to fast-forward is re-reported, with the same severity
 /// [`Memory::record`] gave its entry (`Info` for a plain `behind`).
-/// The line names how far behind the checkout is and why it is held; for
-/// `wrong-branch` it also names why this pass's self-heal declined the rehome
-/// (`left`, #14973): the refusal was `debug`-only before, so `not repaired`
-/// repeated indefinitely without ever saying the reason.
+/// The line names how far behind the checkout is and why it is held, and why
+/// this pass's self-heal declined to repair it (`left`): the rehome's reason
+/// for a `wrong-branch` hold (#14973), and since #16000 the repair path's for
+/// every other one — a `dirty` or `diverged` hold used to be said again
+/// without ever naming the path the self-heal would not touch.
 pub(super) fn rereport(
     ledger: &mut Ledger,
     report: &CheckoutReport,
@@ -661,15 +803,12 @@ pub(super) fn rereport(
     // The rehome's own refusal ("stays off `<branch>`: why") says more about a
     // wrong-branch hold than the repair-path refusal after it; either is
     // better than silence.
-    let why = (report.state == CheckoutState::WrongBranch)
-        .then(|| {
-            left.iter()
-                .rev()
-                .find(|e| e.starts_with(&format!("{prefix}stays off ")))
-                .or_else(|| left.iter().rev().find(|e| e.starts_with(&prefix)))
-                .map(|e| &e[prefix.len()..])
-        })
-        .flatten();
+    let why = left
+        .iter()
+        .rev()
+        .find(|e| e.starts_with(&format!("{prefix}stays off ")))
+        .or_else(|| left.iter().rev().find(|e| e.starts_with(&prefix)))
+        .map(|e| &e[prefix.len()..]);
     let detail = report.detail.as_deref().unwrap_or(match report.state {
         CheckoutState::WrongBranch => "off the default branch",
         _ => "no detail",

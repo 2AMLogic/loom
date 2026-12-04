@@ -36,7 +36,7 @@
 //! # Forge cost (Issue #9253)
 //!
 //! The label counts come from the disk-persistent REST + ETag listing
-//! ([`crate::forge_listing::list_issues_cached_persistent`]), so an unchanged
+//! ([`crate::forge_listing::list_issues_cached_persistent_as`]), so an unchanged
 //! root answers them with free `304`s. What REST cannot serve stays on
 //! GraphQL — the merged-in-window search, and `mergeable` for held PRs (only
 //! when any exist) — so an unchanged root costs at most ~2 billable calls.
@@ -626,10 +626,7 @@ pub const DEFAULT_FETCH_CONCURRENCY: usize = 4;
 /// The per-root fan-out bound: `LOOM_PIPELINE_FETCH_CONCURRENCY` when it is a
 /// positive integer, else [`DEFAULT_FETCH_CONCURRENCY`].
 fn fetch_concurrency() -> usize {
-    std::env::var("LOOM_PIPELINE_FETCH_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
+    crate::env_flag::env_positive("LOOM_PIPELINE_FETCH_CONCURRENCY")
         .unwrap_or(DEFAULT_FETCH_CONCURRENCY)
 }
 

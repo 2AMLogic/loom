@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::*;
 
@@ -51,7 +51,7 @@ fn parents_from_records_keeps_stackable_pinnable_records_newest_first() {
 
 #[test]
 fn defer_dedupe_matches_both_this_pass_and_the_shell_body() {
-    // The shell's byte-frozen deferral (stacked_reconcile's defer_comment).
+    // The shell's byte-frozen deferral (the retired stacked-reconcile verb's defer_comment).
     let shell = crate::merge_pr::reconcile::defer_comment("905", "7", "feature/issue-904", "T");
     assert!(defer_already_posted(std::slice::from_ref(&shell), "feature/issue-904", 7));
     // This pass's own body.
@@ -105,110 +105,11 @@ fn flag_marker_is_keyed_by_parent_and_head() {
 
 // --- the pass, on real repositories -----------------------------------------
 
-use crate::test_git_helpers::{commit_file, configure, run};
+use crate::test_git_helpers::{commit_file, run, StackFixture as Fixture};
 
 const A: &str = "feature/issue-901";
 const B: &str = "feature/issue-902";
 const C: &str = "feature/issue-903";
-
-/// origin + an "author" clone that builds the stack + the clone the pass
-/// runs in (which never checked out any of the stack's branches).
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    origin: PathBuf,
-    author: PathBuf,
-    repo: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let origin = tmp.path().join("origin.git");
-        let author = tmp.path().join("author");
-        let repo = tmp.path().join("repo");
-        run(
-            tmp.path(),
-            &[
-                "init",
-                "-q",
-                "--bare",
-                "--initial-branch=main",
-                origin.to_str().unwrap(),
-            ],
-        );
-        std::fs::create_dir_all(&author).unwrap();
-        run(&author, &["init", "-q", "--initial-branch=main"]);
-        configure(&author);
-        commit_file(&author, "base.txt", "base\n", "base");
-        run(&author, &["remote", "add", "origin", origin.to_str().unwrap()]);
-        run(&author, &["push", "-q", "origin", "main"]);
-        Self {
-            _tmp: tmp,
-            origin,
-            author,
-            repo,
-        }
-    }
-
-    /// Commit `file` on a new branch `name` off `from` in the author clone,
-    /// push it, and record it as PR `pr`'s head (`refs/pull/<pr>/head`).
-    fn branch(&self, name: &str, from: &str, pr: u32, file: &str, body: &str) -> String {
-        run(&self.author, &["checkout", "-q", "-B", name, from]);
-        let sha = commit_file(&self.author, file, body, &format!("{name}: {file}"));
-        run(&self.author, &["push", "-q", "-f", "origin", &format!("{name}:{name}")]);
-        run(
-            &self.author,
-            &[
-                "push",
-                "-q",
-                "-f",
-                "origin",
-                &format!("{name}:refs/pull/{pr}/head"),
-            ],
-        );
-        sha
-    }
-
-    /// Move origin's main forward with `file` — the squash merge, whose SHA
-    /// differs from the parent's pre-merge tip by construction.
-    fn advance_main(&self, file: &str, body: &str) -> String {
-        run(&self.author, &["checkout", "-q", "main"]);
-        let sha = commit_file(&self.author, file, body, &format!("main: {file}"));
-        run(&self.author, &["push", "-q", "origin", "main"]);
-        sha
-    }
-
-    /// The clone the pass runs in, made after the stack exists.
-    fn clone_repo(&self) {
-        run(
-            self.origin.parent().unwrap(),
-            &[
-                "clone",
-                "-q",
-                self.origin.to_str().unwrap(),
-                self.repo.to_str().unwrap(),
-            ],
-        );
-        configure(&self.repo);
-    }
-
-    fn origin_rev(&self, rev: &str) -> String {
-        run(&self.origin, &["rev-parse", rev])
-    }
-
-    fn origin_files(&self, rev: &str) -> Vec<String> {
-        run(&self.origin, &["ls-tree", "--name-only", rev])
-            .lines()
-            .map(str::to_string)
-            .collect()
-    }
-
-    fn origin_count(&self, range: &str) -> usize {
-        run(&self.origin, &["rev-list", "--count", range])
-            .parse()
-            .unwrap()
-    }
-}
 
 /// The repository the fake forge says it is; [`open_pr`] heads live in it.
 const REPO: &str = "acme/widgets";
@@ -614,10 +515,8 @@ fn a_child_cut_from_a_mid_branch_parent_commit_does_not_match() {
     assert_ne!(a1, a2);
 }
 
-/// A Builder-active child (loom:building + a live lease) gets its rebase
-/// DEFERRED with one comment and nothing pushed — the stacked-reconcile
-/// decision — and neither this pass's nor the shell's earlier deferral is
-/// duplicated on a later tick.
+/// When a Builder holds the child's lease, two ticks leave its head and base
+/// in place and post the manual reconciliation command just once.
 #[test]
 fn builder_active_child_defers_once_and_pushes_nothing() {
     let fx = Fixture::new();
@@ -669,8 +568,8 @@ fn builder_active_child_defers_once_and_pushes_nothing() {
     assert_eq!(fx.origin_rev(B), b);
 }
 
-/// The deferral the SHELL's own post-merge pass posted suppresses this pass's
-/// deferral too — script-then-tick converges on one comment (overlap).
+/// A deferral left by the retired shell pass suppresses a duplicate on the
+/// next daemon tick.
 #[test]
 fn a_shell_deferral_suppresses_the_daemon_deferral() {
     let fx = Fixture::new();
@@ -1096,8 +995,7 @@ fn a_replay_the_rebase_guard_empties_is_flagged_and_nothing_is_pushed() {
     assert_eq!(worktree_count(&fx.repo), 1, "the scratch worktree is removed");
 }
 
-/// An already-reconciled child (rebased by the shell or by hand after the
-/// merge) contains the merge commit and is left entirely alone.
+/// A child that already contains the merge commit needs no further restack.
 #[test]
 fn an_already_reconciled_child_is_untouched() {
     let fx = Fixture::new();
@@ -1106,7 +1004,7 @@ fn an_already_reconciled_child_is_untouched() {
     fx.clone_repo();
     let squash = fx.advance_main("a.txt", "parent\n");
     run(&fx.author, &["push", "-q", "origin", "--delete", A]);
-    // The shell's reconcile-stack.sh already replayed the child onto main.
+    // Model an operator who already replayed the child onto main.
     run(&fx.author, &["checkout", "-q", "-B", B, "main"]);
     commit_file(&fx.author, "b.txt", "child\n", "child rebased");
     run(&fx.author, &["push", "-q", "-f", "origin", &format!("{B}:{B}")]);

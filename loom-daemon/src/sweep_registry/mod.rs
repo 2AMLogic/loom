@@ -84,6 +84,7 @@ use crate::tokens_pool::bad_tokens;
 use crate::tokens_pool::{self, AccountId, AccountProvider, TerminalClassification};
 use crate::types::{Event, SweepId, SweepInfo, SweepKind, SweepOutcome, SweepState};
 use crate::{quarantine_reconciliation, sweep_journal, sweep_outcomes};
+use brake_knobs::*;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -114,6 +115,7 @@ pub use crate::telemetry::DispatchOrigin;
 // `generate_sweep_id` lives with the `SweepKind` it names (model.rs) — moved out
 // of this file; re-exported for the existing callers.
 pub use model::generate_sweep_id;
+mod brake_knobs;
 mod config_paths;
 mod decline_cooldown;
 mod dispatch;
@@ -377,6 +379,21 @@ impl SweepRegistryConfig {
             .join("loom")
             .join("sweep.md")
             .exists()
+    }
+
+    /// An old installed prompt may never pass the strict worktree argument.
+    /// Refuse the Builder dispatch before its claim in such a workspace.
+    fn check_builder_worktree(
+        &self,
+    ) -> Result<(), crate::workspace_hold::WorkspaceHeldDispatchError> {
+        crate::install_compat::require_builder_worktree(
+            &self.workspace_root.join(".loom/scripts/worktree.sh"),
+        )
+        .map_err(|detail| crate::workspace_hold::WorkspaceHeldDispatchError {
+            workspace: self.workspace_root.clone(),
+            kind: crate::workspace_hold::HoldKind::InstallIncompatible,
+            detail,
+        })
     }
 
     /// The workspace file holding `role`'s slash command (`/loom:<role>`).

@@ -297,7 +297,18 @@ fn a_rate_limited_reader_download_withdraws_the_reader_and_never_runs_on_the_wri
         vec![(
             APP.to_string(),
             REPO.to_string(),
-            Failure::rate_limited(crate::forge_bucket_book::Resource::Core)
+            Failure::RateLimited {
+                resource: crate::forge_bucket_book::Resource::Core,
+                reset: None,
+                secondary: false,
+                retry_after: None,
+                remaining: None,
+                graphql_primary_message: false,
+                // `api_failure` rebuilds the failure from the error's
+                // detail: the status it names, the text that said so.
+                http_status: Some(403),
+                evidence: crate::forge_identity::Evidence::Text,
+            },
         )]
     );
 }

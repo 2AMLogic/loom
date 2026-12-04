@@ -152,10 +152,7 @@ pub const SOURCE_PASS: &str = "pass";
 /// Is this pass enabled? See [`MERGE_SEQUENCE_ENABLED_ENV`].
 #[must_use]
 pub fn merge_sequence_enabled() -> bool {
-    match std::env::var(MERGE_SEQUENCE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(MERGE_SEQUENCE_ENABLED_ENV)
 }
 
 /// The soft-hold expiry bound, in hours.

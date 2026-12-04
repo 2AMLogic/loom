@@ -465,6 +465,7 @@ struct RegistryFixture {
     _dir: tempfile::TempDir,
     shared_root: std::path::PathBuf,
     profiles: std::path::PathBuf,
+    empty_bin: std::path::PathBuf,
 }
 
 impl RegistryFixture {
@@ -472,7 +473,9 @@ impl RegistryFixture {
         let dir = tempfile::tempdir().unwrap();
         let shared_root = dir.path().join("home");
         let profiles = shared_root.join(".loom").join("codex-profiles");
+        let empty_bin = dir.path().join("empty-bin");
         std::fs::create_dir_all(profiles.join("alpha")).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
         std::fs::write(profiles.join("alpha/auth.json"), "{}").unwrap();
         std::fs::write(
             shared_root.join(".loom").join("accounts.json"),
@@ -483,6 +486,7 @@ impl RegistryFixture {
             _dir: dir,
             shared_root,
             profiles,
+            empty_bin,
         }
     }
 
@@ -495,6 +499,22 @@ impl RegistryFixture {
             .env("LOOM_SHARED_ACCOUNTS_ROOT", &self.shared_root)
             .output()
             .unwrap()
+    }
+
+    /// `tokens select --provider codex` for `workspace`, hermetic to the host
+    /// running the test (issue #16458): `PATH` is pinned to an empty directory
+    /// so a host `codex` cannot answer the sandbox probe for the bare-metal
+    /// seat `alpha`, and `LOOM_CODEX_SANDBOX` is unset.
+    fn tokens_select(&self, workspace: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
+        command
+            .args(["tokens", "select", "--provider", "codex", "--workspace"])
+            .arg(workspace)
+            .env("LOOM_CODEX_PROFILE_ROOT", &self.profiles)
+            .env("LOOM_SHARED_ACCOUNTS_ROOT", &self.shared_root)
+            .env("PATH", &self.empty_bin)
+            .env_remove("LOOM_CODEX_SANDBOX");
+        command
     }
 
     fn shared_registry(&self) -> String {
@@ -649,12 +669,9 @@ fn shared_disable_is_honored_from_both_kinds_of_workspace() {
         assert!(!repo.path().join(".loom/accounts.json").exists());
         assert_eq!(std::fs::read_to_string(&local).unwrap(), original);
         for root in [repo.path(), other.path()] {
-            let draw = std::process::Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
-                .args(["tokens", "select", "--provider", "codex", "--workspace"])
-                .arg(root)
+            let draw = fixture
+                .tokens_select(root)
                 .env("LOOM_ROLE", "curator")
-                .env("LOOM_CODEX_PROFILE_ROOT", &fixture.profiles)
-                .env("LOOM_SHARED_ACCOUNTS_ROOT", &fixture.shared_root)
                 .output()
                 .unwrap();
             assert_eq!(
@@ -684,12 +701,9 @@ fn tokens_select_names_the_skipped_seat_for_guarded_roles() {
     let fixture = RegistryFixture::new();
     let repo = tempfile::tempdir().unwrap();
     for role in ["builder", "doctor", "champion", "judge", "curator"] {
-        let draw = std::process::Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
-            .args(["tokens", "select", "--provider", "codex", "--workspace"])
-            .arg(repo.path())
+        let draw = fixture
+            .tokens_select(repo.path())
             .env("LOOM_ROLE", role)
-            .env("LOOM_CODEX_PROFILE_ROOT", &fixture.profiles)
-            .env("LOOM_SHARED_ACCOUNTS_ROOT", &fixture.shared_root)
             .output()
             .unwrap();
         assert_eq!(draw.status.success(), role == "curator");
@@ -697,6 +711,10 @@ fn tokens_select_names_the_skipped_seat_for_guarded_roles() {
             let stderr = String::from_utf8_lossy(&draw.stderr);
             assert!(
                 stderr.contains(&format!("Skipping Codex account alpha for {role}")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("no healthy Codex account is available (no eligible accounts)"),
                 "{stderr}"
             );
         }
@@ -793,6 +811,510 @@ fn accounts_list_reports_a_private_clone_accounts_registered_repositories() {
         "{human_stdout}"
     );
     assert!(!human_stdout.contains("image="), "{human_stdout}");
+}
+
+// =========================================================================
+// Spending a reset credit (issue #16348)
+// =========================================================================
+
+/// One session-managed account and a fake docker for `accounts reset-credit
+/// consume`. The fake records its whole argv, answers `inspect` with a
+/// running container (or "No such container" when `container_missing`), and
+/// answers `exec` by program: the consume gets `consume_reply`, each probe
+/// gets the next of `reads` (the last repeats).
+#[cfg(unix)]
+struct ResetCreditFixture {
+    _dir: tempfile::TempDir,
+    home: std::path::PathBuf,
+    workspace: std::path::PathBuf,
+    profiles: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    calls: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+const ACCOUNT_KNOWN: &str = r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#;
+
+/// A live weekly window at `percent`% with `credits` reset credits.
+#[cfg(unix)]
+fn limits(percent: u64, credits: u64) -> Vec<String> {
+    vec![
+        ACCOUNT_KNOWN.to_string(),
+        format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":{percent}.0,"windowDurationMins":10080,"resetsAt":4852000000}},"secondary":null}},"rateLimitResetCredits":{{"availableCount":{credits},"credits":null}}}}}}"#
+        ),
+    ]
+}
+
+#[cfg(unix)]
+impl ResetCreditFixture {
+    fn new(reads: &[Vec<String>], consume_reply: &str, container_missing: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        let profiles = dir.path().join("profiles");
+        let bin = dir.path().join("bin");
+        for dir in [
+            home.clone(),
+            workspace.join(".loom"),
+            profiles.join("alice"),
+            bin.clone(),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(profiles.join("alice/auth.json"), "{}").unwrap();
+        std::fs::write(
+            profiles.join("alice/.session-managed.json"),
+            r#"{"schema_version":1,"container_name":"loom-codex-session-alice","adopted_at_unix":0}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".loom/accounts.json"),
+            r#"{"version":1,"accounts":[{"provider":"codex","name":"alice","credential_kind":"codex_home","credential_reference":"alice","enabled":true}]}"#,
+        )
+        .unwrap();
+
+        let calls = dir.path().join("docker-calls");
+        let inspect = if container_missing {
+            r#"echo "No such container" >&2; exit 1"#
+        } else {
+            r#"printf 'abc123\ttrue\tfalse\t2026-11-21T00:00:00Z\tsession-image:1\t\t\n'"#
+        };
+        let print = |lines: &[String]| {
+            lines
+                .iter()
+                .map(|line| format!("'{line}'"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut script = vec![
+            "#!/bin/sh".to_string(),
+            r#"printf '%s\n' "$*" >> "$CALLS""#.to_string(),
+            "case \"$1\" in".to_string(),
+            "  --version) exit 0 ;;".to_string(),
+            format!("  inspect) {inspect} ;;"),
+            "  exec)".to_string(),
+            "    case \"$*\" in".to_string(),
+            format!("      *rateLimitResetCredit/consume*) printf '%s\\n' '{consume_reply}' ;;"),
+            "      *)".to_string(),
+            // `/bin/cat`, not `cat`: the fake inherits the test's one-entry PATH.
+            "        n=$(/bin/cat \"$CALLS.reads\" 2>/dev/null || echo 0)".to_string(),
+            "        n=$((n + 1))".to_string(),
+            "        echo \"$n\" > \"$CALLS.reads\"".to_string(),
+            "        case \"$n\" in".to_string(),
+        ];
+        for (index, read) in reads.iter().enumerate() {
+            script.push(format!("          {}) printf '%s\\n' {} ;;", index + 1, print(read)));
+        }
+        let last = print(reads.last().expect("at least one probe reply"));
+        script.push(format!("          *) printf '%s\\n' {last} ;;"));
+        script.push("        esac ;;".to_string());
+        script.push("    esac ;;".to_string());
+        script.push("esac".to_string());
+        let script = script.join("\n") + "\n";
+        let docker = bin.join("docker");
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        Self {
+            _dir: dir,
+            home,
+            workspace,
+            profiles,
+            bin,
+            calls,
+        }
+    }
+
+    /// `accounts reset-credit consume` against the fixture's registry, with
+    /// the account and flags left to the test.
+    fn command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
+        cmd.args(["accounts", "--workspace"])
+            .arg(&self.workspace)
+            .args(["reset-credit", "consume"])
+            .env("HOME", &self.home)
+            .env("PATH", &self.bin)
+            .env("LOOM_CODEX_PROFILE_ROOT", &self.profiles)
+            .env("LOOM_SHARED_ACCOUNTS_ROOT", self.home.join("shared"))
+            .env("LOOM_DOCKER_BIN", self.bin.join("docker"))
+            .env("CALLS", &self.calls);
+        cmd
+    }
+
+    /// Every docker invocation, as the fake recorded its argv.
+    fn invocations(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The `docker exec` invocations: one per program the daemon ran inside
+    /// the container.
+    fn execs(&self) -> Vec<String> {
+        self.invocations()
+            .into_iter()
+            .filter(|line| line.starts_with("exec "))
+            .collect()
+    }
+
+    /// The execs that carried the consume request.
+    fn consumes(&self) -> Vec<String> {
+        self.execs()
+            .into_iter()
+            .filter(|line| line.contains("rateLimitResetCredit/consume"))
+            .collect()
+    }
+
+    /// A second invocation of the command starts its probes from the first
+    /// reply again (the fake hands `reads` out in order, once per fixture).
+    fn restart_probes(&self) {
+        let _ = std::fs::remove_file(format!("{}.reads", self.calls.display()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_spends_inside_the_session_container_and_exits_zero() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(100, 1), limits(0, 0)],
+        r#"{"id":2,"result":{"outcome":"reset"}}"#,
+        false,
+    );
+    let output = fixture
+        .command()
+        .args(["--json", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["account"], "alice", "{report}");
+    assert_eq!(report["provider"], "codex", "{report}");
+    assert_eq!(report["outcome"], "reset", "{report}");
+    assert_eq!(report["sent"], true, "{report}");
+    assert_eq!(report["before"]["reset_credits"], 1, "{report}");
+    assert_eq!(report["before"]["weekly_used_fraction"], 1.0, "{report}");
+    assert_eq!(report["after"]["reset_credits"], 0, "{report}");
+    let key = report["idempotency_key"].as_str().expect("a generated key");
+    assert!(
+        key.len() == 36 && key.chars().filter(|c| *c == '-').count() == 4,
+        "a UUID: {key}"
+    );
+    // Said before anything was sent, so a killed process still leaves it.
+    assert!(stderr.contains(&format!("idempotency key: {key}")), "stderr: {stderr}");
+    // The consume ran in the account's container, exactly once, under that key.
+    let consumes = fixture.consumes();
+    assert_eq!(consumes.len(), 1, "{consumes:?}");
+    assert!(
+        consumes[0].starts_with("exec loom-codex-session-alice sh -c "),
+        "{}",
+        consumes[0]
+    );
+    assert!(consumes[0].contains(&format!(r#""idempotencyKey":"{key}""#)), "{}", consumes[0]);
+    let execs = fixture.execs();
+    assert_eq!(execs.len(), 3, "pre-read, consume, re-probe: {execs:?}");
+    let probes: Vec<&String> = execs
+        .iter()
+        .filter(|exec| !exec.contains("rateLimitResetCredit/consume"))
+        .collect();
+    assert_eq!(probes.len(), 2, "pre-read and re-probe: {execs:?}");
+    assert!(
+        probes
+            .iter()
+            .all(|exec| exec.contains(r#""method":"account/rateLimits/read""#)),
+        "both probes are the probe program: {execs:?}"
+    );
+    assert!(
+        fixture
+            .invocations()
+            .iter()
+            .all(|line| line.starts_with("inspect ") || line.starts_with("exec ")),
+        "nothing else reached docker: {:?}",
+        fixture.invocations()
+    );
+    for secret in ["creditId", "accessToken", "@", "auth.json"] {
+        assert!(!stdout.contains(secret) && !stderr.contains(secret), "{secret}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_text_names_the_outcome_the_readings_and_a_supplied_key() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(100, 1), limits(0, 0)],
+        r#"{"id":2,"result":{"outcome":"reset"}}"#,
+        false,
+    );
+    let output = fixture
+        .command()
+        .args(["--idempotency-key", "retry-key_1", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains(
+            "codex/alice: reset — a reset credit was spent and the eligible windows were reset"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("before: weekly 100.0% used (resets "), "{stdout}");
+    assert!(stdout.contains(", 1 reset credit available"), "{stdout}");
+    assert!(stdout.contains("after:  weekly 0.0% used (resets "), "{stdout}");
+    assert!(stdout.contains("no reset credit available"), "{stdout}");
+    assert!(!stdout.contains("idempotency key"), "the key is stderr's: {stdout}");
+    assert!(stderr.contains("idempotency key: retry-key_1"), "{stderr}");
+    let consumes = fixture.consumes();
+    assert_eq!(consumes.len(), 1, "{consumes:?}");
+    assert!(consumes[0].contains(r#""idempotencyKey":"retry-key_1""#), "{}", consumes[0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_refuses_without_sending_when_no_credit_is_available() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(100, 0)],
+        r#"{"id":2,"result":{"outcome":"reset"}}"#,
+        false,
+    );
+    let output = fixture.command().arg("alice").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains(
+            "codex/alice: refused — the account holds no available reset credit; nothing was \
+             sent (pass --force to attempt anyway)"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("before: weekly 100.0% used (resets "),
+        "the reading that refused is shown: {stdout}"
+    );
+    assert!(stdout.contains("no reset credit available"), "{stdout}");
+    assert!(!stdout.contains("after:"), "{stdout}");
+    assert_eq!(fixture.execs().len(), 1, "the pre-read only: {:?}", fixture.execs());
+    assert!(fixture.consumes().is_empty(), "nothing was sent");
+
+    // `--force` bypasses the refusal.
+    fixture.restart_probes();
+    let output = fixture
+        .command()
+        .args(["--force", "--json", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["outcome"], "reset");
+    assert_eq!(fixture.consumes().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_refuses_while_the_weekly_window_is_below_its_limit() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(43, 1)],
+        r#"{"id":2,"result":{"outcome":"reset"}}"#,
+        false,
+    );
+    let output = fixture
+        .command()
+        .args(["--json", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "refused", "{report}");
+    assert_eq!(report["detail"], "weekly_not_at_limit", "{report}");
+    assert_eq!(report["sent"], false, "{report}");
+    assert_eq!(report["after"], serde_json::Value::Null, "{report}");
+    assert!(fixture.consumes().is_empty(), "nothing was sent");
+
+    fixture.restart_probes();
+    let output = fixture.command().arg("alice").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("weekly window is at 43.0% used, below the 99.0% a reset is for"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_reports_session_unavailable_and_sends_nothing_without_a_container() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(100, 1), limits(0, 0)],
+        r#"{"id":2,"result":{"outcome":"reset"}}"#,
+        true,
+    );
+    let output = fixture
+        .command()
+        .args(["--force", "--json", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "session_unavailable", "{report}");
+    assert_eq!(report["sent"], false, "{report}");
+    assert!(report["before"].is_null() && report["after"].is_null(), "{report}");
+    assert!(fixture.execs().is_empty(), "no program ran: {:?}", fixture.invocations());
+    let invocations = fixture.invocations();
+    assert_eq!(invocations.len(), 1, "one inspect, and that is all: {invocations:?}");
+    assert!(invocations[0].starts_with("inspect "), "{invocations:?}");
+    assert!(invocations[0].ends_with(" loom-codex-session-alice"), "{invocations:?}");
+
+    let output = fixture.command().arg("alice").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("codex/alice: session_unavailable — nothing was attempted"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_reports_unknown_and_the_key_to_retry_with() {
+    // The consume's program answers nothing: no reply within the bound.
+    let fixture = ResetCreditFixture::new(&[limits(100, 1), limits(0, 0)], "", false);
+    let output = fixture
+        .command()
+        .args(["--idempotency-key", "attempt-7", "--json", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "unknown", "{report}");
+    assert_eq!(report["detail"], "no_reply", "{report}");
+    assert_eq!(report["sent"], true, "{report}");
+    assert_eq!(report["idempotency_key"], "attempt-7", "{report}");
+    assert_eq!(report["after"]["reset_credits"], 0, "the re-probe still ran: {report}");
+    assert_eq!(fixture.consumes().len(), 1, "sent once, never retried here");
+    assert_eq!(fixture.execs().len(), 3, "{:?}", fixture.execs());
+
+    fixture.restart_probes();
+    let output = fixture
+        .command()
+        .args(["--idempotency-key", "attempt-7", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains(
+            "codex/alice: unknown — the consume was sent and no answer established the result \
+             (no_reply); retry with --idempotency-key attempt-7"
+        ),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_reports_an_older_cli_as_unsupported() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(100, 1), limits(0, 0)],
+        r#"{"id":2,"error":{"code":-32601,"message":"method not found"}}"#,
+        false,
+    );
+    let output = fixture
+        .command()
+        .args(["--json", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "unsupported", "{report}");
+    assert_eq!(report["sent"], true, "{report}");
+    assert!(report["after"].is_null(), "no method, nothing to re-probe: {report}");
+    assert_eq!(fixture.execs().len(), 2, "{:?}", fixture.execs());
+
+    fixture.restart_probes();
+    let output = fixture.command().arg("alice").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            "codex/alice: unsupported — this Codex CLI has no \
+             `account/rateLimitResetCredit/consume`; nothing was spent"
+        ),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_rejects_an_idempotency_key_outside_the_charset_before_any_exec() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(100, 1), limits(0, 0)],
+        r#"{"id":2,"result":{"outcome":"reset"}}"#,
+        false,
+    );
+    for key in ["a'b", "a b", "$(id)", "", &"k".repeat(129)] {
+        let output = fixture
+            .command()
+            .args(["--idempotency-key", key, "alice"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{key:?}: {stderr}");
+        assert!(stderr.contains("idempotency key"), "{key:?}: {stderr}");
+    }
+    assert!(
+        !fixture.calls.exists(),
+        "no docker ran for a refused key: {:?}",
+        fixture.invocations()
+    );
+    // The longest accepted key is passed through verbatim.
+    let key = "k".repeat(128);
+    let output = fixture
+        .command()
+        .args(["--idempotency-key", &key, "--json", "alice"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert!(
+        fixture.consumes()[0].contains(&format!(r#""idempotencyKey":"{key}""#)),
+        "{}",
+        fixture.consumes()[0]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_credit_consume_names_an_unknown_account_and_refuses_other_providers() {
+    let fixture = ResetCreditFixture::new(
+        &[limits(100, 1)],
+        r#"{"id":2,"result":{"outcome":"reset"}}"#,
+        false,
+    );
+    let output = fixture.command().arg("nobody").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Codex account \"nobody\" does not exist"), "{stderr}");
+
+    let output = fixture
+        .command()
+        .args(["--provider", "claude", "alice"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("provider \"claude\" is not supported"), "{stderr}");
+    assert!(!fixture.calls.exists(), "neither reached docker: {:?}", fixture.invocations());
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

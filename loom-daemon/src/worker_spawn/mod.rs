@@ -15,7 +15,13 @@ pub mod launch_outcome;
 // #9473: route opted-in API-key profiles through the host's LLM gateway;
 // `pub(crate)` so the daemon's dispatch surfaces can call `guard_dispatch`.
 pub(crate) mod llm_gateway;
-mod opencode_version;
+// #14370: route a launch that names a registered OpenCode seat into that
+// seat's persistent container through the session-exec transport.
+pub(crate) mod opencode_seat;
+// `pub(crate)` since #14370: the OpenCode seat's image check
+// (`tokens_pool::opencode_seat::verify_image_cli`) admits an image's CLI
+// through the same parser the launch-time probe uses, never a second one.
+pub(crate) mod opencode_version;
 mod phase_run;
 mod profile_check;
 pub(crate) mod profiles;
@@ -307,6 +313,14 @@ impl LaunchStage {
 /// diagnostics stay on local stderr and out of receipts and telemetry.
 pub const LAUNCH_REJECTED_MARKER: &str = "# LOOM_LAUNCH_REJECTED ";
 
+/// Private worker-to-adapter handoff naming the `loom-daemon` executable that
+/// selected this launch (#15532). `spawn-worker.sh` sets it for any worker
+/// build that predates the `current_exe()` handoff (every release cut before
+/// it shipped, from the `0.20.41` pool floor on); direct `loom-daemon
+/// spawn-worker` sets its own `current_exe()` for `agy` and scrubs the
+/// variable from every other runtime.
+const AGY_WORKER_DAEMON_BIN_ENV: &str = "LOOM_SPAWN_WORKER_DAEMON_BIN";
+
 /// The ledger outcome reason for a rejected preflight whose boundary is
 /// proven (the marker exists) but untyped (no stage, or a stage this build
 /// does not know).
@@ -343,30 +357,258 @@ fn nonempty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// Mirror only spawn-codex's model precedence. In particular, a prompt or
-/// config value that looks like `--model` is data, and `--` ends adapter flags.
-fn codex_adapter_model(args: &[std::ffi::OsString]) -> Option<String> {
-    let mut model = nonempty_env("LOOM_MODEL").or_else(|| nonempty_env("LOOM_CODEX_MODEL"));
+/// Account selection needs only these two facts from the Codex adapter argv.
+/// Values that look like flags are data, and `--` ends the adapter flags.
+fn codex_adapter_args(args: &[std::ffi::OsString]) -> (Option<&str>, bool) {
+    let mut model = None;
+    let mut headless = nonempty_env("LOOM_RESUME_SESSION_ID").is_some();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(arg) = arg.to_str() else { continue };
         match arg {
             "--" => break,
-            "-m" | "--model" => model = args.next().and_then(|s| s.to_str()).map(str::to_owned),
-            "-p" | "--prompt" | "--effort" | "-s" | "--sandbox" | "-c" | "--config" => {
+            "--help" | "-h" => return (model, false),
+            "-m" | "--model" => model = args.next().and_then(|s| s.to_str()),
+            "-p" | "--prompt" => headless = args.next().is_some(),
+            "--effort" | "-s" | "--sandbox" | "-c" | "--config" => {
                 args.next();
             }
+            _ if arg.starts_with("--prompt=") || arg.starts_with("-p=") => headless = true,
             _ => {
                 if let Some(value) = arg
                     .strip_prefix("--model=")
                     .or_else(|| arg.strip_prefix("-m="))
                 {
-                    model = Some(value.to_owned());
+                    model = Some(value);
                 }
             }
         }
     }
-    model
+    (model, headless)
+}
+
+/// Identify a binding the caller already pinned. An inherited name by itself
+/// cannot identify a seat: a nested launch may still select a different one.
+fn inherited_codex_account(root: &Path) -> Option<String> {
+    use crate::tokens_pool::{account_inventory_quiet, AccountProvider};
+    if std::env::var_os("LOOM_SPAWN_NO_EXPORT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("LOOM_ACCOUNT_PROVIDER").is_some_and(|p| !p.is_empty() && p != "codex")
+    {
+        return None;
+    }
+    let home = ["LOOM_CODEX_HOME", "CODEX_HOME"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+    // An account's credential directory can have a different registry name.
+    // An arbitrary home outside the inventory supplies no public identity.
+    let registered = |home: PathBuf| {
+        let path = home.canonicalize().ok()?;
+        account_inventory_quiet(root, AccountProvider::Codex)
+            .ok()?
+            .into_iter()
+            .find(|account| account.credential_reference == path)
+            .map(|account| account.id.name)
+    };
+    if let Some(home) = home {
+        if nonempty_env("LOOM_PRIVATE_LEASE_FD").is_some() {
+            // A prepared private dispatch supplied the name, home and lease together.
+            return nonempty_env("LOOM_ACCOUNT_NAME");
+        }
+        return registered(home);
+    }
+    let profile = nonempty_env("LOOM_CODEX_PROFILE")?;
+    crate::tokens_pool::paths::codex_profile_root()
+        .and_then(|dir| registered(dir.join(&profile)))
+        .or(Some(profile))
+}
+
+/// The value of `key` as the child `command` will see it: set on the child
+/// explicitly, explicitly removed from it, or — otherwise — inherited from
+/// this process unchanged by `exec`.
+fn child_env(command: &Command, key: &str) -> Option<std::ffi::OsString> {
+    match command.get_envs().find(|(name, _)| *name == key) {
+        Some((_, value)) => value.map(std::ffi::OsStr::to_os_string),
+        None => std::env::var_os(key),
+    }
+}
+
+/// The two names under which `spawn-claude.sh` takes its "explicit credential"
+/// skip and draws no seat of its own (`LOOM_SPAWN_NO_EXPORT`, or a
+/// `CLAUDE_CODE_OAUTH_TOKEN`): whether the child's effective environment
+/// carries a non-empty one. An empty value is no bypass, exactly as the
+/// adapter's `-z` test reads it.
+fn claude_seat_pinned_by_caller(command: &Command) -> bool {
+    ["LOOM_SPAWN_NO_EXPORT", "CLAUDE_CODE_OAUTH_TOKEN"]
+        .into_iter()
+        .any(|key| child_env(command, key).is_some_and(|value| !value.is_empty()))
+}
+
+/// The Claude account a launch is already pinned to, read off the environment
+/// the child will see. `spawn-claude.sh` draws a seat of its own unless the
+/// caller handed over an explicit credential (`LOOM_SPAWN_NO_EXPORT`, or a
+/// `CLAUDE_CODE_OAUTH_TOKEN`) — the same two names its own gate checks — so
+/// only then does a `LOOM_TOKEN_NAME` describe the seat the child runs on. A
+/// name this process merely inherited may be one the pool is about to refuse
+/// (#15418): it identifies nothing until the draw is known to be skipped.
+/// Since #15975 the launcher's own draw pins the seat the same way, so a
+/// launch that drew here reads its seat through this too.
+fn pinned_claude_account(command: &Command) -> Option<String> {
+    claude_seat_pinned_by_caller(command)
+        .then(|| child_env(command, "LOOM_TOKEN_NAME"))
+        .flatten()
+        .and_then(|value| value.into_string().ok())
+}
+
+/// The ambient Anthropic credential names `spawn-claude.sh` scrubs before it
+/// draws a seat (#10413): Claude Code reads an API-key variable ahead of the
+/// OAuth token the pool supplies, so one inherited from the spawning shell
+/// would silently shadow the chosen account.
+const ANTHROPIC_CREDENTIAL_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// #15975: draw an unpinned Claude launch's seat HERE, in the launcher, and
+/// pin it on the child — the Codex launcher draw's counterpart (#15334).
+///
+/// Until now `spawn-claude.sh` drew the token itself, after this process had
+/// accepted the preflight and exec'd, so the closed `loom.runtime.preflight`
+/// span could never name the seat. The launcher now makes that draw with the
+/// inputs the adapter would have passed to `tokens select`, through the very
+/// function that command runs ([`crate::tokens_pool::select::select_launch_seat`]),
+/// and hands the result over as an explicit credential, so the adapter takes
+/// its existing skip and cannot draw a second seat.
+///
+/// Every gate of the adapter's own selection block is reproduced, none
+/// dropped:
+///
+/// 1. **`accountProvider`** — the adapter selects from the runtime manifest's
+///    provider; only the `claude` pool is launcher-drawn, any other value
+///    leaves the adapter exactly as it was.
+/// 2. **An explicit credential** (`LOOM_SPAWN_NO_EXPORT`, `CLAUDE_CODE_OAUTH_TOKEN`)
+///    skips the adapter's block, so it skips this draw: a caller that pinned
+///    is byte-identical to before.
+/// 3. **A contained copy, a seat or a private clone** owns its own draw (the
+///    adapter inside the boundary): the launcher stands down, as
+///    `opencode_seat::route` does on the same three names.
+/// 4. **The `ANTHROPIC_*` scrub** (#10413) lives inside the adapter's block,
+///    which a pinned token now skips — so it is done here, loudly and by name.
+/// 5. **`--auto-unpin`**, the **`--model`** class (an explicit flag over
+///    `LOOM_MODEL`, exactly the adapter's precedence), **`--pin-account`**
+///    from `LOOM_RESUME_ACCOUNT` (fail-closed, never another account) and the
+///    **`LOOM_ROLE`** affinity key all reach the pool through
+///    `select_launch_seat`, the one implementation `tokens select` runs.
+///
+/// A draw that cannot be honoured refuses the launch **closed**, at
+/// [`LaunchStage::Credential`], before the preflight is accepted: an empty
+/// pool, an account-wide exhaustion, or a resume pin on an unusable account
+/// each end here with exit `78` (`EX_CONFIG`, the code the adapter exits
+/// with) rather than falling through to a second draw.
+///
+/// The seat is also written to `log` under the `# LOOM_ACCOUNT name=` marker
+/// the adapter prints on its own draw: the daemon reads that line back off
+/// the launch log to attribute the run (#3802), to clear the empty-pool
+/// brake (#6614) and to mark an exhausted account bad (#4122), so a
+/// launcher-drawn seat must surface identically. The marker carries the
+/// account name only — never the token.
+fn draw_claude_seat(
+    root: &Path,
+    command: &mut Command,
+    args: &[std::ffi::OsString],
+    log: &mut dyn Write,
+) -> Result<(), LaunchError> {
+    // Everything below is read the way the adapter reads it: off the
+    // environment the child will run in, not this process's own.
+    let env = |key: &str| {
+        child_env(command, key)
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+    };
+    let contained = [
+        "LOOM_SPAWN_CONTAINERIZED",
+        crate::tokens_pool::claude_seat::ACTIVE_ENV,
+        "LOOM_PRIVATE_LEASE_FD",
+    ]
+    .iter()
+    .any(|key| env(key).is_some());
+    if crate::role_runner::runtime_preflight::adapter_account_provider(
+        root,
+        "claude",
+        Path::new(command.get_program()),
+    ) != "claude"
+        || claude_seat_pinned_by_caller(command)
+        || contained
+    {
+        return Ok(());
+    }
+    let ambient: Vec<&str> = ANTHROPIC_CREDENTIAL_ENV
+        .into_iter()
+        .filter(|key| env(key).is_some())
+        .collect();
+    let role = env("LOOM_ROLE");
+    let pin_account = env("LOOM_RESUME_ACCOUNT");
+    for key in ANTHROPIC_CREDENTIAL_ENV {
+        command.env_remove(key);
+    }
+    if !ambient.is_empty() {
+        writeln!(
+            log,
+            "spawn-worker: unsetting ambient {} — they would shadow the pool token drawn for \
+             spawn-claude.sh (Claude Code precedence: API-key env > OAuth-token env > keychain; \
+             #10413)",
+            ambient.join(" ")
+        )
+        .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+    }
+    // The same precedence the adapter resolves its `--model` by, read off the
+    // argv this process hands over: an explicit flag wins, then `LOOM_MODEL`.
+    let (model, _) = adapter_launch_facts("claude", args);
+    let refused = |detail: String| {
+        LaunchError::config(format!(
+            "Claude account selection failed (drawn by the launcher for spawn-claude.sh, EX_CONFIG \
+             78): {detail}"
+        ))
+        .with_stage(LaunchStage::Credential)
+    };
+    let workspace = crate::cli::tokens::resolve_tokens_workspace(&root.display().to_string())
+        .map_err(|error| refused(error.to_string()))?;
+    let selected = crate::tokens_pool::select::select_launch_seat(
+        &workspace,
+        crate::tokens_pool::select::LaunchSeatRequest {
+            model: model.as_deref(),
+            role: role.as_deref(),
+            pin_account: pin_account.as_deref(),
+            auto_unpin: true,
+        },
+    )
+    .map_err(|error| refused(error.0))?;
+    if selected.key.is_empty() {
+        return Err(refused(format!(
+            "token selection returned an empty key for account '{}'",
+            selected.name
+        )));
+    }
+    // What `eval "$(tokens select --export)"` leaves in the adapter's own
+    // environment: the credential, the seat's name, and its upstream identity
+    // when the pool's manifest carries one.
+    command
+        .env("CLAUDE_CODE_OAUTH_TOKEN", &selected.key)
+        .env("LOOM_TOKEN_NAME", &selected.name);
+    if let Some(upstream_id) = selected.upstream_id {
+        command.env("LOOM_ACCOUNT_UPSTREAM_ID", upstream_id);
+    }
+    writeln!(
+        log,
+        "spawn-worker: claude account={} (mode={}; drawn by the launcher for spawn-claude.sh, #15975)\n\
+         {}{}",
+        selected.name,
+        selected.mode,
+        crate::sweep_registry::crash_signals::ACCOUNT_LOG_MARKER,
+        selected.name
+    )
+    .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+    Ok(())
 }
 
 /// The `--model`/`--effort` a legacy adapter launch resolves, read off the
@@ -376,7 +618,7 @@ fn codex_adapter_model(args: &[std::ffi::OsString]) -> Option<String> {
 /// Beyond that tier the adapter picks its own, so an absent value stays
 /// absent rather than being filled with a configured guess. `--` ends
 /// adapter flags, and a prompt or config value that looks like a flag is
-/// data, mirroring `codex_adapter_model`'s scan. For codex an explicit
+/// data, mirroring `codex_adapter_args`' scan. For codex an explicit
 /// `-c model_reasoning_effort=` is the highest-precedence effort (#14414).
 fn adapter_launch_facts(
     runtime: &str,
@@ -423,8 +665,7 @@ fn codex_effort(
 /// split on its first `@`; an empty base falls through to the next source
 /// (its suffix is discarded), an empty suffix means no effort. Deliberately
 /// not `model_tiers::base_of`, which lower-cases and would change the
-/// recorded model. `codex_adapter_model` stays raw on purpose: containment
-/// admission wants the value as configured.
+/// recorded model. Private workspace admission takes the raw configured model.
 fn codex_env_model_split(sources: [Option<&str>; 2]) -> (Option<String>, Option<String>) {
     for value in sources.into_iter().flatten() {
         let (base, suffix) = value.split_once('@').unwrap_or((value, ""));
@@ -538,18 +779,11 @@ fn workspace(scripts: Option<&Path>) -> Result<PathBuf, LaunchError> {
     if let Some(root) = std::env::var_os("LOOM_WORKSPACE").filter(|v| !v.is_empty()) {
         return Ok(root.into());
     }
-    let mut git = Command::new("git");
-    git.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    if let Ok(crate::proc_exec::Completion::Exited(output)) =
-        crate::proc_exec::run_bounded(git, std::time::Duration::from_secs(5))
+    if let Some(parent) =
+        crate::git_utils::git_common_dir_bounded(Path::new("."), std::time::Duration::from_secs(5))
+            .and_then(|common| common.parent().map(Path::to_path_buf))
     {
-        if output.status.success() {
-            if let Ok(text) = std::str::from_utf8(&output.stdout) {
-                if let Some(parent) = Path::new(text.trim()).parent() {
-                    return Ok(parent.into());
-                }
-            }
-        }
+        return Ok(parent);
     }
     scripts
         .and_then(Path::parent)
@@ -855,6 +1089,11 @@ fn run_preflight(
     // arm below and is served here, in place of the `exec`. Declared out here
     // because the arm's `selection` (and everything it resolved) dies with it.
     let mut native_prepared: Option<egress_proxy::Prepared> = None;
+    // #15418: the API-key pool account a native harness's (or a pooled
+    // tier-3 adapter's) credential ladder resolved for the child — the seat
+    // the launch's spans name. Hoisted for the same reason: it is resolved
+    // inside the arm below and would die with it.
+    let mut pool_account: Option<String> = None;
     let mut command = if let Some(harness) = Harness::parse(&runtime) {
         let options =
             Options::parse(&args.args).map_err(|e| e.or_stage(LaunchStage::WorkerOptions))?;
@@ -948,6 +1187,71 @@ fn run_preflight(
         let gateway = llm_gateway::plan(&runtime, &selection, &config)
             .map_err(|e| e.or_stage(LaunchStage::GatewayPlan))?;
 
+        // #14370: a launch that names a registered OpenCode seat (the identity
+        // pair `LOOM_ACCOUNT_PROVIDER=opencode` + `LOOM_ACCOUNT_NAME`) runs in
+        // that seat's persistent container instead. Decided here — after
+        // admission and profile selection, before the ephemeral containment
+        // and prompt expansion below, both of which must happen inside the
+        // seat, against its own directories — and handed to the seat transport
+        // (`session-exec opencode-seat`), which re-runs this dispatcher inside
+        // the container exactly as the ephemeral shape re-runs it.
+        if let opencode_seat::Route::Seat(name) = opencode_seat::route(&runtime)? {
+            if gateway.is_some() {
+                return Err(LaunchError::config(
+                    "this launch names an OpenCode seat but its model profile is routed through \
+                     the LLM gateway, which a seat does not support yet; unset LOOM_ACCOUNT_PROVIDER \
+                     to launch on the host, or drop the profile from LOOM_LLM_GATEWAY_PROFILES \
+                     (#9473)",
+                )
+                .with_stage(LaunchStage::Containment));
+            }
+            // The credential must travel in the exec's process environment: a
+            // host-side substitution proxy would never be reached from the seat.
+            // Armed exactly when the uncontained path would arm one
+            // (`egress_proxy::prepare_scoped`): the toggle on, and a profile
+            // that declares a proxy. A declaration under a flag-off toggle is
+            // not an armed proxy and must not refuse the seat.
+            if egress_proxy::enabled(&config) && selection.credential_proxy.is_some() {
+                return Err(LaunchError::config(
+                    "this launch names an OpenCode seat but its model profile turns on credential \
+                     substitution (credentialProxy), which a seat does not support: the credential \
+                     must travel in the exec's process environment. Unset LOOM_ACCOUNT_PROVIDER to \
+                     launch on the host",
+                )
+                .with_stage(LaunchStage::Containment));
+            }
+            // The seat holds its own login in its data directory; a host
+            // snapshot would be copied over it by the in-container provisioning.
+            if std::env::var_os("LOOM_NATIVE_AUTH_FILE").is_some_and(|value| !value.is_empty()) {
+                return Err(LaunchError::config(format!(
+                    "this launch names OpenCode seat {name:?} but LOOM_NATIVE_AUTH_FILE is set: \
+                     the seat holds its own login and an external snapshot would overwrite it. \
+                     Unset it, or launch on the host"
+                ))
+                .with_stage(LaunchStage::Containment));
+            }
+            let daemon =
+                crate::daemon_bin_resolve::resolve_daemon_bin().map_err(LaunchError::config)?;
+            let mut command =
+                opencode_seat::exec_command(&daemon, root, &selection, &args.args, &|name| {
+                    nonempty_env(name).is_some()
+                });
+            let mut log = attach_log(&mut command, options.log.as_deref())
+                .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
+            writeln!(
+                log,
+                "spawn-worker: opencode seat={name} (from LOOM_ACCOUNT_PROVIDER)\n\
+                 # LOOM_SEAT seat={name} container={} containment={}",
+                crate::tokens_pool::opencode_seat::container_name(&name),
+                crate::tokens_pool::opencode_seat::CONTAINMENT,
+            )
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+            log.flush().map_err(|e| {
+                LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
+            })?;
+            return exec(command);
+        }
+
         // Per-sweep ephemeral containment (issue #8403). Decided here, after
         // admission and profile selection (so a misconfigured launch still
         // fails fast on the host) but BEFORE prompt expansion and binding
@@ -1006,6 +1310,7 @@ fn run_preflight(
             )
             .map_err(|e| e.or_stage(LaunchStage::Containment))?;
             llm_gateway::scrub(&mut command);
+            command.env_remove(AGY_WORKER_DAEMON_BIN_ENV);
             let mut log = attach_log(&mut command, options.log.as_deref())
                 .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
             writeln!(log, "{}", profile.dispatch_marker())
@@ -1052,6 +1357,9 @@ fn run_preflight(
             (None, None) => credential::resolve(root, &selection)
                 .map_err(|e| e.or_stage(LaunchStage::Credential))?,
         };
+        // An account name only when the pool decided (`Source::Pool`); a
+        // credential from the environment, the gateway or nothing names none.
+        pool_account = credential.account.clone();
         // #15527: the contained OpenCode proxy handoff, validated before the
         // prompt is expanded or the harness provisioned. Any invalid or
         // conflicting handoff stops the launch here.
@@ -1203,6 +1511,15 @@ fn run_preflight(
         }
         let mut command = Command::new(runner);
         command.args(&adapter_args);
+        if runtime == "agy" {
+            let worker_exe = std::env::current_exe().map_err(|e| {
+                LaunchError::config(format!(
+                    "cannot resolve running loom-daemon executable for agy floor check: {e}"
+                ))
+                .with_stage(LaunchStage::LaunchPrep)
+            })?;
+            command.env(AGY_WORKER_DAEMON_BIN_ENV, worker_exe);
+        }
         // #14945: a tier-3 runtime whose manifest declares `credentialPool`
         // (the Antigravity `agy` pilot) draws its key from the API-key pool
         // HERE, in the worker process that exec's the runner — the process
@@ -1236,6 +1553,7 @@ fn run_preflight(
                 // value never touches argv, and the record below names the
                 // account, never the key.
                 command.env(&declaration.env_var, &selected.credential.value);
+                pool_account = Some(selected.name.clone());
                 if env_model.is_none() {
                     if let Some(model) = &model {
                         command.env("LOOM_MODEL", model);
@@ -1281,18 +1599,24 @@ fn run_preflight(
     // and not a native harness either, which holds a routed key only under
     // its own provider-key variable (`llm_gateway::Route::credential`).
     llm_gateway::scrub(&mut command);
+    if runtime != "agy" {
+        command.env_remove(AGY_WORKER_DAEMON_BIN_ENV);
+    }
+    let mut codex_account = None;
     let private_selection = if runtime == "codex"
-        && std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none()
+        && std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none_or(|fd| fd.is_empty())
         && nonempty_env("LOOM_CODEX_NO_EXEC").is_none()
     {
         // Legacy adapters own their argv contract, including interactive and
         // Codex-specific options. Read selection metadata without imposing the
         // native harness parser's mandatory prompt or restricted flag list.
-        let model = codex_adapter_model(&args.args);
+        let (explicit_model, headless) = codex_adapter_args(&args.args);
+        let env_models = [nonempty_env("LOOM_MODEL"), nonempty_env("LOOM_CODEX_MODEL")];
+        let model = explicit_model.or_else(|| env_models.iter().find_map(Option::as_deref));
         let owner = format!("worker-{}", uuid::Uuid::new_v4());
         let admission = nonempty_env("LOOM_ROLE")
             .map(|role| crate::runtime_admission::resolve_and_admit(root, &role, Some("codex")));
-        match admission {
+        let prepared = match admission {
             // #8787: a role refused ONLY for native repository isolation may
             // run on verified private-clone containment, through the one
             // selection that proved it. Every other rejection still fails
@@ -1305,7 +1629,7 @@ fn run_preflight(
                         &role,
                         Some("codex"),
                         rejection,
-                        model.as_deref(),
+                        model,
                         crate::tokens_pool::private_workspace::JobKind::Role,
                         None,
                         &owner,
@@ -1320,24 +1644,102 @@ fn run_preflight(
                 return Err(LaunchError::config(rejection.diagnostic())
                     .with_stage(LaunchStage::RoleAdmission))
             }
-            _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare(
+            _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare_as(
                 root,
                 &runtime,
-                model.as_deref(),
+                model,
                 crate::tokens_pool::private_workspace::JobKind::Role,
                 None,
                 &owner,
+                crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(
+                    &nonempty_env("LOOM_ROLE").unwrap_or_default(),
+                ),
             )
             .map_err(|e| {
                 LaunchError::config(e.to_string()).with_stage(LaunchStage::WorkspaceAdmission)
             })?,
+        };
+        if prepared.is_none()
+            && headless
+            && crate::role_runner::runtime_preflight::adapter_uses_codex_pool(
+                root,
+                &runtime,
+                Path::new(command.get_program()),
+            )
+            && crate::fs_util::find_executable_on_path("jq").is_some()
+        {
+            // The same guarded, model-aware draw as `tokens select`. Pin its
+            // binding on the child so spawn-codex.sh cannot draw a second seat
+            // after the accepted preflight and run have been recorded.
+            let (env_model, _) = codex_env_model_split(env_models.each_ref().map(Option::as_deref));
+            let selected = crate::runtime_preference::codex_guard::select_shared(
+                root,
+                explicit_model.or(env_model.as_deref()),
+                nonempty_env("LOOM_ROLE").as_deref(),
+            )
+            .map_err(|error| {
+                LaunchError::config(format!("Codex account selection failed: {error}"))
+                    .with_stage(LaunchStage::Credential)
+            })?;
+            let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
+            // Match tokens select --export. A normal pool draw sets CODEX_HOME
+            // without introducing the higher-priority LOOM_CODEX_HOME pin.
+            command
+                .env("CODEX_HOME", directory)
+                .envs(selected.identity_env());
+            codex_account = Some(selected.id.name);
         }
+        prepared
     } else {
         None
     };
     if let Some(selection) = &private_selection {
         selection.apply(&mut command);
+        codex_account = Some(selection.name.clone());
+    } else if runtime == "codex" && codex_account.is_none() {
+        codex_account = inherited_codex_account(root)
+            .filter(|name| egress_proxy::rotation::is_account_name(name));
+        if let Some(name) = &codex_account {
+            command
+                .env("LOOM_ACCOUNT_NAME", name)
+                .env("LOOM_ACCOUNT_PROVIDER", "codex");
+        }
     }
+    // #15975: an unpinned Claude launch's seat is drawn here, before the
+    // preflight is accepted, and pinned on the child as its explicit
+    // credential so `spawn-claude.sh` cannot draw a second one — the mirror
+    // of the Codex draw above. A launch that cannot draw refuses here.
+    if runtime == "claude" {
+        draw_claude_seat(root, &mut command, &args.args, log.as_mut())?;
+    }
+    // #15291/#15418: the pool seat this launch resolved for the child, as
+    // `llm.account` (and, on Codex, `loom.codex.account` beside it). Each
+    // runtime names the one site that actually resolved it — never a name
+    // this process merely inherited, which may be a seat the pool refuses.
+    // #16598: the API-key pool label alone — a native harness's pool draw or
+    // a pooled tier-3 adapter's — on its own key, before `llm.account` below
+    // combines it with a Claude or Codex subscription seat. A credential from
+    // the environment, the gateway or a subscription names none.
+    crate::observability::llm_account::stamp_pool_key(&mut trace_identity, pool_account.as_deref());
+    let launch_account = match runtime.as_str() {
+        // The launcher's own Codex draw or the binding the caller pinned.
+        "codex" => codex_account,
+        // The launcher's own Claude draw (#15975), which pinned the seat on
+        // the child as an explicit credential, or a seat the caller pinned.
+        // A launch the launcher did not draw for — a contained copy, a
+        // non-`claude` account provider — still draws inside
+        // `spawn-claude.sh`, after this process has exec'd; that draw is
+        // carried back to the open run span by the `tokens select` that made
+        // it (`llm_account::record_drawn_seat`).
+        "claude" => pinned_claude_account(&command),
+        // A native harness's API-key pool draw, or a pooled tier-3 adapter's.
+        _ => pool_account,
+    };
+    crate::observability::llm_account::stamp(
+        &mut trace_identity,
+        &runtime,
+        launch_account.as_deref(),
+    );
     command.env("LOOM_RUNTIME", &runtime);
     // #10607: the same sink variables every tmux session gets (W5,
     // `agent_session::isolation`), so the worker's `gh` front books into this
@@ -1511,6 +1913,9 @@ fn run_preflight(
                 )
             })
         {
+            if runtime == "opencode" {
+                crate::observability::lifecycle::opencode::bind(&mut command, run.context());
+            }
             run.command(&mut command);
             runtime_span = Some(run);
         }
@@ -1526,7 +1931,15 @@ fn run_preflight(
         exec(command)
     };
     if let Some(span) = runtime_span {
-        span.finish("spawn_failed", crate::telemetry::trace::SpanStatus::Error);
+        let mut attrs =
+            crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
+        if runtime == "opencode" {
+            attrs.insert(
+                crate::observability::lifecycle::FAILURE_CLASS.into(),
+                "launch-failed".into(),
+            );
+        }
+        span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
     }
     result
 }
@@ -1667,7 +2080,7 @@ mod codex_adapter_tests {
                 .into_iter()
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>();
-            assert_eq!(super::codex_adapter_model(&args).as_deref(), Some("gpt-5"));
+            assert_eq!(super::codex_adapter_args(&args).0, Some("gpt-5"));
         }
     }
 }
@@ -1849,4 +2262,496 @@ mod adapter_launch_facts_tests {
         // Non-codex runtimes are unchanged: the config key is not read.
         assert_eq!(super::adapter_launch_facts("claude", &no_model).1, some("high"));
     }
+}
+
+#[cfg(test)]
+mod launch_seat_tests {
+    use super::pinned_claude_account;
+    use crate::env_test_support::EnvGuard;
+    use std::process::Command;
+
+    const KEYS: [&str; 3] = [
+        "LOOM_SPAWN_NO_EXPORT",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "LOOM_TOKEN_NAME",
+    ];
+
+    /// The environment a launch inherits, as a daemon started from inside an
+    /// agent session leaves it: carrying that session's own seat name.
+    fn inherited(stale_seat: Option<&str>) -> EnvGuard {
+        EnvGuard::clear(&KEYS).and_set("LOOM_TOKEN_NAME", stale_seat.map(std::ffi::OsStr::new))
+    }
+
+    /// #15418: the launcher's `agent-9` against the pool's `agent-2`. A name
+    /// the launcher merely inherited identifies nothing while the adapter is
+    /// still going to draw a seat of its own.
+    #[test]
+    #[serial_test::serial]
+    fn an_unpinned_launch_trusts_no_inherited_seat_name() {
+        let _env = inherited(Some("agent-9"));
+        assert_eq!(pinned_claude_account(&Command::new("spawn-claude.sh")), None);
+        // An empty bypass is no bypass, exactly as the adapter's `-z` reads it.
+        let mut command = Command::new("spawn-claude.sh");
+        command.env("LOOM_SPAWN_NO_EXPORT", "");
+        assert_eq!(pinned_claude_account(&command), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_the_caller_pinned_names_the_seat_the_child_runs_on() {
+        for bypass in ["LOOM_SPAWN_NO_EXPORT", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            let _env = inherited(Some("agent-9"));
+            let mut command = Command::new("spawn-claude.sh");
+            command.env(bypass, "1").env("LOOM_TOKEN_NAME", "agent-2");
+            assert_eq!(pinned_claude_account(&command).as_deref(), Some("agent-2"), "{bypass}");
+        }
+        // Pinned through the inherited environment alone.
+        let _env = inherited(Some("agent-2"))
+            .and_set("LOOM_SPAWN_NO_EXPORT", Some(std::ffi::OsStr::new("1")));
+        assert_eq!(
+            pinned_claude_account(&Command::new("spawn-claude.sh")).as_deref(),
+            Some("agent-2")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_child_commands_view_of_the_environment_wins() {
+        // The launcher inherited a bypass, but the launch removes it: the
+        // adapter draws, so the inherited name names nothing.
+        let _env = inherited(Some("agent-9"))
+            .and_set("LOOM_SPAWN_NO_EXPORT", Some(std::ffi::OsStr::new("1")));
+        let mut command = Command::new("spawn-claude.sh");
+        command.env_remove("LOOM_SPAWN_NO_EXPORT");
+        assert_eq!(pinned_claude_account(&command), None);
+        // Pinned, with no seat name to show for it.
+        let mut command = Command::new("spawn-claude.sh");
+        command
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "opaque")
+            .env_remove("LOOM_TOKEN_NAME");
+        assert_eq!(pinned_claude_account(&command), None);
+    }
+}
+
+#[cfg(test)]
+mod claude_draw_tests {
+    use super::{child_env, draw_claude_seat, pinned_claude_account, LaunchStage};
+    use crate::env_test_support::EnvGuard;
+    use crate::tokens_pool::{affinity, allowlist, bad_tokens, failure_counts};
+    use std::process::Command;
+
+    /// Every variable the draw reads, cleared for each case so a fleet host's
+    /// exported overrides (this suite may itself run inside an agent session)
+    /// and a sibling case's setting cannot decide it.
+    const KEYS: [&str; 13] = [
+        "LOOM_SPAWN_NO_EXPORT",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "LOOM_TOKEN_NAME",
+        "LOOM_ACCOUNT_UPSTREAM_ID",
+        "LOOM_SHARED_TOKENS_DIR",
+        "LOOM_ROLE",
+        "LOOM_RESUME_ACCOUNT",
+        "LOOM_MODEL",
+        "LOOM_SPAWN_CONTAINERIZED",
+        "LOOM_CLAUDE_SEAT_ACTIVE",
+        "LOOM_PRIVATE_LEASE_FD",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+    ];
+
+    fn env() -> EnvGuard {
+        EnvGuard::clear(&KEYS)
+    }
+
+    /// A workspace whose `.loom/tokens` holds one `.token` per name, and the
+    /// environment a daemon started from inside an agent session leaves: the
+    /// launcher's own stale seat name, and an ambient Anthropic key.
+    fn workspace(seats: &[&str], stale_seat: &str) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".loom").join("tokens");
+        std::fs::create_dir_all(&dir).unwrap();
+        for seat in seats {
+            std::fs::write(dir.join(format!("{seat}.token")), format!("key-{seat}")).unwrap();
+        }
+        std::env::set_var("LOOM_TOKEN_NAME", stale_seat);
+        std::env::set_var("ANTHROPIC_API_KEY", "ambient-console-key");
+        tmp
+    }
+
+    fn args(flags: &[&str]) -> Vec<std::ffi::OsString> {
+        std::iter::once("-p")
+            .chain(flags.iter().copied())
+            .map(std::ffi::OsString::from)
+            .collect()
+    }
+
+    fn draw(
+        root: &Path,
+        command: &mut Command,
+        args: &[std::ffi::OsString],
+        log: &mut Vec<u8>,
+    ) -> Result<(), super::LaunchError> {
+        draw_claude_seat(root, command, args, log)
+    }
+
+    fn value(command: &Command, key: &str) -> Option<String> {
+        child_env(command, key).and_then(|value| value.into_string().ok())
+    }
+
+    fn pinned(command: &Command) -> Option<String> {
+        value(command, "LOOM_TOKEN_NAME")
+            .filter(|_| value(command, "CLAUDE_CODE_OAUTH_TOKEN").is_some())
+    }
+
+    fn refused(result: Result<(), super::LaunchError>) -> super::LaunchError {
+        let error = result.expect_err("the launch must refuse");
+        assert_eq!(error.code, 78, "EX_CONFIG, the code the adapter exits with");
+        assert_eq!(error.stage, Some(LaunchStage::Credential));
+        error
+    }
+
+    /// #15975 AC 1: the pool's seat, not the launcher's inherited one, pinned
+    /// on the child as the credential the adapter will honor — and nothing of
+    /// the key or the stale name on the launch log.
+    #[test]
+    #[serial_test::serial]
+    fn an_unpinned_launch_draws_the_pool_seat_and_pins_it_on_the_child() {
+        let _env = env();
+        let root = workspace(&["agent-2", "agent-9"], "agent-9");
+        bad_tokens::mark_bad(root.path(), "agent-9", "exhausted").unwrap();
+        let mut command = Command::new("spawn-claude.sh");
+        command
+            .env("ANTHROPIC_AUTH_TOKEN", "ambient-bearer")
+            .env_remove("LOOM_TOKEN_NAME");
+        let mut log = Vec::new();
+        draw(root.path(), &mut command, &args(&["hello"]), &mut log).unwrap();
+        assert_eq!(value(&command, "CLAUDE_CODE_OAUTH_TOKEN").as_deref(), Some("key-agent-2"));
+        assert_eq!(pinned(&command).as_deref(), Some("agent-2"));
+        assert_eq!(
+            pinned_claude_account(&command).as_deref(),
+            Some("agent-2"),
+            "the launch's seat is read back the way a caller-pinned one is"
+        );
+        assert_eq!(
+            value(&command, "LOOM_ACCOUNT_UPSTREAM_ID"),
+            None,
+            "no manifest row, none fabricated"
+        );
+        // Gate 5: the adapter skips its own scrub once pinned, so the launcher
+        // scrubs, and says so by name — never by value.
+        assert_eq!(value(&command, "ANTHROPIC_API_KEY"), None);
+        assert_eq!(value(&command, "ANTHROPIC_AUTH_TOKEN"), None);
+        let log = String::from_utf8(log).unwrap();
+        assert!(log.contains("ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN"), "{log}");
+        assert!(log.contains("#10413"), "{log}");
+        // The marker the daemon attributes the run by (#3802, #6614, #4122).
+        assert!(
+            log.contains(&format!(
+                "{}agent-2",
+                crate::sweep_registry::crash_signals::ACCOUNT_LOG_MARKER
+            )),
+            "{log}"
+        );
+        assert!(!log.contains("key-agent-2"), "credential material on the launch log: {log}");
+        assert!(!log.contains("ambient-console-key") && !log.contains("ambient-bearer"), "{log}");
+        assert!(!log.contains("agent-9"), "the inherited seat name on the launch log: {log}");
+    }
+
+    /// AC 6: a caller that already pinned is byte-identical — no draw, no
+    /// scrub, no log line, and an empty pool is no refusal.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_the_caller_pinned_is_left_untouched() {
+        let _env = env();
+        for bypass in ["LOOM_SPAWN_NO_EXPORT", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            let root = workspace(&[], "agent-9");
+            let mut command = Command::new("spawn-claude.sh");
+            command.env(
+                bypass,
+                if bypass == "LOOM_SPAWN_NO_EXPORT" {
+                    "1"
+                } else {
+                    "opaque"
+                },
+            );
+            let mut log = Vec::new();
+            draw(root.path(), &mut command, &args(&["hello"]), &mut log).unwrap();
+            assert!(log.is_empty(), "{bypass}: {log:?}");
+            assert_eq!(value(&command, "LOOM_TOKEN_NAME").as_deref(), Some("agent-9"), "{bypass}");
+            if bypass == "LOOM_SPAWN_NO_EXPORT" {
+                assert_eq!(value(&command, "CLAUDE_CODE_OAUTH_TOKEN"), None, "{bypass}");
+            } else {
+                assert_eq!(value(&command, "CLAUDE_CODE_OAUTH_TOKEN").as_deref(), Some("opaque"));
+            }
+            // The adapter's skipped branch keeps its environment byte-identical.
+            assert_eq!(
+                value(&command, "ANTHROPIC_API_KEY").as_deref(),
+                Some("ambient-console-key")
+            );
+        }
+    }
+
+    /// Gate 4: only the `claude` pool is launcher-drawn. Any other
+    /// `accountProvider` leaves the adapter's own selection exactly as it was.
+    #[test]
+    #[serial_test::serial]
+    fn a_non_claude_account_provider_is_left_to_the_adapter() {
+        let _env = env();
+        let root = workspace(&["agent-2"], "agent-9");
+        let runtimes = root.path().join(".loom").join("runtimes");
+        std::fs::create_dir_all(&runtimes).unwrap();
+        for manifest in [
+            r#"{"accountProvider":"codex"}"#,
+            r#"{"accountProvider":"zai"}"#,
+        ] {
+            std::fs::write(runtimes.join("claude.json"), manifest).unwrap();
+            let mut command = Command::new("spawn-claude.sh");
+            let mut log = Vec::new();
+            draw(root.path(), &mut command, &args(&["hello"]), &mut log).unwrap();
+            assert!(log.is_empty(), "{manifest}: {log:?}");
+            assert_eq!(value(&command, "CLAUDE_CODE_OAUTH_TOKEN"), None, "{manifest}");
+            assert_eq!(
+                value(&command, "ANTHROPIC_API_KEY").as_deref(),
+                Some("ambient-console-key")
+            );
+        }
+        std::fs::write(runtimes.join("claude.json"), r#"{"accountProvider":"claude"}"#).unwrap();
+        let mut command = Command::new("spawn-claude.sh");
+        draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()).unwrap();
+        assert_eq!(pinned(&command).as_deref(), Some("agent-2"));
+    }
+
+    /// A contained copy, a seat's in-container adapter or a private clone owns
+    /// its own draw — the same three names `opencode_seat::route` reads.
+    #[test]
+    #[serial_test::serial]
+    fn a_contained_copy_or_seat_draws_nothing_here() {
+        let _env = env();
+        for sentinel in [
+            "LOOM_SPAWN_CONTAINERIZED",
+            "LOOM_CLAUDE_SEAT_ACTIVE",
+            "LOOM_PRIVATE_LEASE_FD",
+        ] {
+            let root = workspace(&[], "agent-9");
+            std::env::set_var(sentinel, "1");
+            let mut command = Command::new("spawn-claude.sh");
+            let mut log = Vec::new();
+            draw(root.path(), &mut command, &args(&["hello"]), &mut log).unwrap();
+            std::env::remove_var(sentinel);
+            assert!(log.is_empty(), "{sentinel}: {log:?}");
+            assert_eq!(value(&command, "CLAUDE_CODE_OAUTH_TOKEN"), None, "{sentinel}");
+            assert_eq!(
+                value(&command, "ANTHROPIC_API_KEY").as_deref(),
+                Some("ambient-console-key")
+            );
+        }
+    }
+
+    /// AC 5: a draw that cannot be honoured refuses the launch closed at the
+    /// credential boundary, before anything is pinned — never a fallthrough to
+    /// the adapter's own draw.
+    #[test]
+    #[serial_test::serial]
+    fn an_empty_pool_refuses_the_launch_at_the_credential_stage() {
+        let _env = env();
+        for shared in [None, Some("")] {
+            if let Some(shared) = shared {
+                std::env::set_var("LOOM_SHARED_TOKENS_DIR", shared);
+            }
+            let root = tempfile::tempdir().unwrap();
+            let mut command = Command::new("spawn-claude.sh");
+            let mut log = Vec::new();
+            let error = refused(draw(root.path(), &mut command, &args(&["hello"]), &mut log));
+            assert!(
+                error.message.starts_with("Claude account selection failed"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("EX_CONFIG 78"), "{}", error.message);
+            assert!(error.message.contains("loom-daemon tokens bootstrap"), "{}", error.message);
+            assert_eq!(value(&command, "CLAUDE_CODE_OAUTH_TOKEN"), None, "nothing was pinned");
+            assert!(log.is_empty(), "no seat, so no account marker: {log:?}");
+            if shared.is_some() {
+                std::env::remove_var("LOOM_SHARED_TOKENS_DIR");
+            }
+        }
+        // Every account bad is the same refusal, and names the pool.
+        let root = workspace(&["agent-2", "agent-9"], "agent-9");
+        for seat in ["agent-2", "agent-9"] {
+            bad_tokens::mark_bad(root.path(), seat, "exhausted").unwrap();
+        }
+        let mut command = Command::new("spawn-claude.sh");
+        let error = refused(draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()));
+        assert!(error.message.contains("All 2 tokens"), "{}", error.message);
+    }
+
+    /// Gate 3: `LOOM_RESUME_ACCOUNT` reaches the pool as a pin — honoured
+    /// when usable, refused closed when not, never another account.
+    #[test]
+    #[serial_test::serial]
+    fn a_resume_pin_is_honoured_or_refuses_never_falls_back() {
+        let _env = env();
+        let root = workspace(&["agent-2", "agent-9"], "agent-9");
+        bad_tokens::mark_bad(root.path(), "agent-9", "exhausted").unwrap();
+        std::env::set_var("LOOM_RESUME_ACCOUNT", "agent-2");
+        let mut command = Command::new("spawn-claude.sh");
+        draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()).unwrap();
+        assert_eq!(pinned(&command).as_deref(), Some("agent-2"));
+
+        // The pinned account is the bad one: refused — and agent-2, the only
+        // other seat, which a draw would have handed out, stays unpinned.
+        for pin in ["agent-9", "gone"] {
+            std::env::set_var("LOOM_RESUME_ACCOUNT", pin);
+            let mut command = Command::new("spawn-claude.sh");
+            let error =
+                refused(draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()));
+            assert!(
+                error
+                    .message
+                    .contains(&format!("Pinned account '{pin}' cannot be used")),
+                "{}",
+                error.message
+            );
+            assert_eq!(value(&command, "CLAUDE_CODE_OAUTH_TOKEN"), None, "no fallback to agent-2");
+        }
+    }
+
+    /// Gate 2: the `.bad_tokens` skip narrows to the class of the model the
+    /// adapter will run — an explicit `--model` over `LOOM_MODEL`, exactly the
+    /// adapter's own precedence.
+    #[test]
+    #[serial_test::serial]
+    fn the_model_class_narrows_the_skip_as_the_adapter_resolves_its_model() {
+        let _env = env();
+        let root = workspace(&["agent-2", "agent-9"], "agent-9");
+        // `agent-2` is bad for `sonnet` only; the allowlist makes it the one
+        // drawn account whenever it is eligible, so the seat names the rule.
+        bad_tokens::mark_bad_for_model(root.path(), "agent-2", "exhausted", Some("sonnet"))
+            .unwrap();
+        allowlist::write_allowlist(root.path(), &["agent-2".to_string()]).unwrap();
+        let seat = |flags: &[&str], env_model: Option<&str>| {
+            if let Some(model) = env_model {
+                std::env::set_var("LOOM_MODEL", model);
+            } else {
+                std::env::remove_var("LOOM_MODEL");
+            }
+            let mut command = Command::new("spawn-claude.sh");
+            draw(root.path(), &mut command, &args(flags), &mut Vec::new()).unwrap();
+            pinned(&command)
+        };
+        assert_eq!(
+            seat(&["hello", "--model", "opus"], None).as_deref(),
+            Some("agent-2"),
+            "bad only for sonnet"
+        );
+        assert_eq!(
+            seat(&["hello", "--model=sonnet"], None).as_deref(),
+            Some("agent-9"),
+            "bad for sonnet"
+        );
+        assert_eq!(seat(&["hello"], None).as_deref(), Some("agent-9"), "no model: account-wide");
+        assert_eq!(seat(&["hello"], Some("opus")).as_deref(), Some("agent-2"), "the env tier");
+        assert_eq!(
+            seat(&["hello", "--model", "sonnet"], Some("opus")).as_deref(),
+            Some("agent-9"),
+            "the flag wins over the env tier"
+        );
+        // A prompt that looks like the flag is data, not the flag: the
+        // launcher reads `--model` where the adapter's own scan does.
+        assert_eq!(
+            seat(&["--model", "opus"], Some("sonnet")).as_deref(),
+            Some("agent-9"),
+            "`-p --model opus` is a prompt, so the env tier decides"
+        );
+    }
+
+    /// Gate 1: `--auto-unpin` runs before the draw, as the adapter's does.
+    #[test]
+    #[serial_test::serial]
+    fn the_draw_runs_the_auto_unpin_first() {
+        let _env = env();
+        let root = workspace(&["agent-2", "agent-9"], "agent-9");
+        allowlist::write_allowlist(root.path(), &["agent-9".to_string()]).unwrap();
+        for _ in 0..failure_counts::DEFAULT_THRESHOLD {
+            failure_counts::record_failure(
+                root.path(),
+                "agent-9",
+                failure_counts::DEFAULT_THRESHOLD,
+            )
+            .unwrap();
+        }
+        bad_tokens::mark_bad(root.path(), "agent-9", "exhausted").unwrap();
+        let mut command = Command::new("spawn-claude.sh");
+        draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()).unwrap();
+        assert!(
+            allowlist::read_allowlist(root.path()).is_empty(),
+            "the exhausted pin was cleared"
+        );
+        assert_eq!(failure_counts::get_count(root.path(), "agent-9"), 0);
+        assert_eq!(pinned(&command).as_deref(), Some("agent-2"));
+    }
+
+    /// Gate 6: `LOOM_ROLE` is the prompt-cache affinity key, so a role's
+    /// launch lands on the account that last ran it.
+    #[test]
+    #[serial_test::serial]
+    fn the_role_affinity_key_reaches_the_pool() {
+        let _env = env();
+        let root = workspace(&["agent-2", "agent-9"], "agent-9");
+        std::fs::write(
+            root.path().join(".loom").join("config.json"),
+            r#"{"tokens":{"cacheAffinity":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        let pool = root.path().join(".loom").join("tokens");
+        std::fs::write(pool.join(".ranking"), "agent-2|available|0.10\nagent-9|available|0.10\n")
+            .unwrap();
+        std::fs::write(pool.join(".rotation_cursor"), "0").unwrap();
+        let at = (chrono::Utc::now() - chrono::Duration::seconds(60))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        std::fs::write(
+            pool.join(affinity::STATE_FILE),
+            format!(
+                "{{\n  \"{}\": {{\"account\": \"agent-9\", \"at\": \"{}\"}}\n}}\n",
+                affinity::affinity_key(root.path(), "judge"),
+                at
+            ),
+        )
+        .unwrap();
+        let seat = |role: &str| {
+            std::env::set_var("LOOM_ROLE", role);
+            let mut command = Command::new("spawn-claude.sh");
+            draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()).unwrap();
+            pinned(&command)
+        };
+        for _ in 0..3 {
+            assert_eq!(seat("judge").as_deref(), Some("agent-9"), "the judge's warm account");
+        }
+        // An affine pick is no rotation: the cursor is untouched, so a role
+        // with no record still gets the rotation's first account.
+        assert_eq!(seat("guide").as_deref(), Some("agent-2"));
+    }
+
+    /// The pool manifest's upstream identity rides along, as the adapter's
+    /// `eval` of `tokens select --export` carries it.
+    #[test]
+    #[serial_test::serial]
+    fn the_upstream_identity_rides_along_when_the_manifest_has_one() {
+        let _env = env();
+        let root = workspace(&["agent-2", "agent-9"], "agent-9");
+        bad_tokens::mark_bad(root.path(), "agent-9", "exhausted").unwrap();
+        std::fs::write(
+            root.path().join(".loom").join("tokens").join("index.json"),
+            r#"{"version":3,"accounts":[
+                {"name":"agent-2","provider":"claude","upstream_id":"monitor:1","email":"a@x.com","file":"agent-2.token","source":"monitor-db","materialized":true}
+            ]}"#,
+        )
+        .unwrap();
+        let mut command = Command::new("spawn-claude.sh");
+        draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()).unwrap();
+        assert_eq!(value(&command, "LOOM_ACCOUNT_UPSTREAM_ID").as_deref(), Some("monitor:1"));
+    }
+
+    use std::path::Path;
 }

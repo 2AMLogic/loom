@@ -8,7 +8,7 @@
 //! test that does not observe the argv observes nothing.
 
 use super::*;
-use crate::exec_test_support::write_executable;
+use crate::exec_test_support::{reset_refused_execs, take_refused_execs, write_executable};
 use crate::worktree_ops::gh::OpenPrProbe;
 use std::fs;
 use std::time::Instant;
@@ -83,6 +83,7 @@ fn args(dir: &TempDir) -> LeaseEnsureArgs {
         watch_pid: NO_SUCH_PID,
         max_age: DEFAULT_MAX_AGE_SECS,
         force: false,
+        require_ownership: false,
         workspace: dir.path().to_string_lossy().into_owned(),
         deferred: false,
         retry_interval: 60,
@@ -293,12 +294,26 @@ fn starting_renewal_returns_before_the_detached_loop_exits() {
     );
 }
 
-/// A renew fake that records which fds above 2 it was handed. It probes each
-/// number with `-e /dev/fd/N` rather than globbing `/dev/fd`, because the glob
-/// opens a directory fd of its own (typically 3) and would report it.
+/// A renew fake that reports exactly the fds above 2 it was handed, one number
+/// per line in `renew-fds`. It probes each number with `-e /dev/fd/N` rather
+/// than globbing `/dev/fd`, because the glob opens a directory fd of its own
+/// and would report it.
+///
+/// Nothing here may be an fd the shell opens for itself, because the test
+/// compares bare numbers against the report: a script-reading bash keeps its
+/// script open on fd 255, and a redirected compound command makes it save
+/// stdout on fd 10. With the report written by `for ...; done > renew-fds`, a
+/// test process whose pipe happened to be allocated on fd 10 failed on bash's
+/// own saved stdout, not on an inherited fd (#15635: in all three captured
+/// failures the two pipes' `/proc/<pid>/fd/N` inodes differed). Hence `exec
+/// bash -c` (no script fd) and `exec > renew-fds` before the loop (no saved
+/// stdout).
 const RENEW_RECORDS_FDS: &str = r#"#!/usr/bin/env bash
-for ((f = 3; f < 1024; f++)); do [[ -e /dev/fd/$f ]] && echo "$f"; done > renew-fds
-echo 424242
+exec bash -c '
+    exec > renew-fds
+    for ((f = 3; f < 1024; f++)); do [[ -e /dev/fd/$f ]] && echo "$f"; done
+    exit 0
+'
 "#;
 
 /// #10203: `worktree.sh` calls `lease ensure` with its caller's stdout on fd 3,
@@ -313,7 +328,7 @@ fn the_renewal_script_inherits_no_fd_from_the_caller() {
     let dir = checkout(PUBLISH_OK, RENEW_RECORDS_FDS);
 
     let outcome = args(&dir).ensure(&in_session());
-    assert!(matches!(outcome, Outcome::Renewing { .. }));
+    assert!(matches!(outcome, Outcome::Renewing { .. }), "{outcome:?}");
 
     let seen = argv(&dir, "renew-fds").expect("the fake renew script ran");
     for fd in pipe_fds {
@@ -402,6 +417,30 @@ const PUBLISH_GH_FAILS: &str = r#"#!/usr/bin/env bash
 n=$(cat publish-attempts 2>/dev/null || echo 0); echo "$((n + 1))" > publish-attempts
 exit 2
 "#;
+
+/// #14376: `--require-ownership` tells a definitive peer refusal (publish exit
+/// 4) from an admitted claim and from an availability failure (publish exit 2).
+#[test]
+fn ownership_verdict_separates_owned_peer_and_indeterminate() {
+    let owned = args(&checkout(PUBLISH_OK, RENEW_OK)).ensure(&in_session());
+    assert_eq!(owned.ownership(), Ownership::Owned);
+
+    let peer = args(&checkout(PUBLISH_PEER_HOLDS, RENEW_OK)).ensure(&in_session());
+    assert_eq!(peer.ownership(), Ownership::PeerOwned);
+
+    let down = args(&checkout(PUBLISH_GH_FAILS, RENEW_OK)).ensure(&in_session());
+    assert_eq!(down.ownership(), Ownership::Indeterminate);
+
+    let no_session = args(&checkout(PUBLISH_OK, RENEW_OK)).ensure(&SessionEnv::default());
+    assert_eq!(no_session.ownership(), Ownership::Indeterminate);
+
+    let dispatched = SessionEnv {
+        dispatched_issue: Some("8193".into()),
+        ..Default::default()
+    };
+    let d = args(&checkout(PUBLISH_OK, RENEW_OK)).ensure(&dispatched);
+    assert_eq!(d.ownership(), Ownership::Owned);
+}
 
 fn attempts(dir: &TempDir) -> u32 {
     argv(dir, "publish-attempts").map_or(0, |s| s.trim().parse().unwrap())
@@ -693,10 +732,10 @@ fn the_deferred_lock_admits_a_single_owner() {
     let held = deferred::try_lock(&lock).expect("first owner takes it");
     assert!(deferred::try_lock(&lock).is_none(), "second owner refused");
     drop(held);
-    // A flock belongs to the open file description. A concurrent fork from
-    // another test thread can briefly hold a duplicate until it execs, so
-    // poll rather than assert once (#11544).
-    assert!(eventually(10, || deferred::try_lock(&lock).is_some()), "released on drop");
+    // `FileLock`'s `Drop` issues `LOCK_UN` on the open file description, so a
+    // duplicate held by a concurrently forked child cannot delay the release
+    // (#11544, #15620). Assert once; no retry.
+    assert!(deferred::try_lock(&lock).is_some(), "released on drop");
 }
 
 /// Exit 4 (a peer's lease is fresh) until the test drops `peer-expired`, then
@@ -891,9 +930,17 @@ fn a_live_session_publishes_under_the_same_identity_every_time() {
     let mut a = args(&dir);
     a.watch_pid = std::process::id();
 
-    a.ensure(&in_session());
+    let first_outcome = a.ensure(&in_session());
+    assert!(
+        matches!(first_outcome, Outcome::Renewing { .. }),
+        "first ensure: {first_outcome:?}"
+    );
     let first = argv(&dir, "publish-argv").unwrap();
-    a.ensure(&in_session());
+    let second_outcome = a.ensure(&in_session());
+    assert!(
+        matches!(second_outcome, Outcome::Renewing { .. }),
+        "second ensure: {second_outcome:?}"
+    );
     let second = argv(&dir, "publish-argv").unwrap();
 
     assert!(first.contains("--sweep-id sweep-insession-s"), "{first}");
@@ -911,8 +958,49 @@ fn a_sweep_run_id_keeps_publish_on_its_own_identity() {
         ..in_session()
     };
 
-    a.ensure(&env);
+    let outcome = a.ensure(&env);
+    assert!(matches!(outcome, Outcome::Renewing { .. }), "{outcome:?}");
     assert_eq!(argv(&dir, "publish-argv").unwrap().trim(), "publish 8193");
+}
+
+/// #15013's window at `lease ensure`'s own spawn. Under plain `cargo test` a
+/// sibling test thread's `fork` briefly holds a copy of the write fd
+/// `write_executable` opened, and the kernel refuses to exec the publish
+/// script with `ETXTBSY` until that copy's `execve` closes it — which surfaced
+/// as a missing `publish-argv` (#15635: `PublishUnavailable("Text file busy")`
+/// in both captured failures). Holding the script open for writing stands in
+/// for that copy; `ensure()` must wait it out, not report the lease lost.
+#[test]
+fn a_publish_script_a_sibling_is_still_writing_is_waited_for() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(".loom/scripts/sweep-lease-publish.sh"))
+        .unwrap();
+    let started = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(writer);
+    });
+
+    reset_refused_execs();
+    let outcome = args(&dir).ensure(&in_session());
+    let waited = started.elapsed();
+    releaser.join().unwrap();
+
+    assert!(
+        take_refused_execs() >= 1,
+        "the publish script was never refused, so no wait was exercised"
+    );
+    assert!(
+        waited >= std::time::Duration::from_millis(30),
+        "the script ran before its writer closed: {waited:?}"
+    );
+    assert!(
+        matches!(&outcome, Outcome::Renewing { loop_pid: Some(pid), .. } if pid == "424242"),
+        "the waited-for script must run exactly once: {outcome:?}"
+    );
+    assert_eq!(argv(&dir, "publish-argv").unwrap(), "publish 8193\n");
 }
 
 fn lease_row(host: &str, sweep: &str, age_secs: i64) -> crate::cli::lease_co_occupancy::LeaseRow {
@@ -982,6 +1070,23 @@ fn ensure_with_a_live_orchestrator_lease_publishes_and_renews_nothing() {
 }
 
 #[test]
+fn strict_admission_does_not_reuse_a_different_same_host_session() {
+    let dir = checkout(PUBLISH_PEER_HOLDS, RENEW_OK);
+    let mut a = args(&dir);
+    a.require_ownership = true;
+    let host = crate::cli::lease_release::my_host_ids().remove(0);
+    let env = SessionEnv {
+        lease_rows: Some(vec![lease_row(&host, "another-session", 30)]),
+        ..in_session()
+    };
+    assert_eq!(a.ensure(&env), Outcome::PublishDeclined(Some(4)));
+    assert!(argv(&dir, "publish-argv")
+        .unwrap()
+        .contains("--require-ownership"));
+    assert!(argv(&dir, "renew-argv").is_none());
+}
+
+#[test]
 #[serial_test::serial(loom_auto_update_env)]
 fn the_reuse_decision_follows_the_lease_ttl_env() {
     let env_var = crate::claim_reconciliation::LEASE_TTL_MINUTES_ENV;
@@ -1030,4 +1135,70 @@ fn spawning_the_deferred_publisher_logs_a_self_spawn_start_line_only() {
     );
     assert!(!starts[0].1.contains("hunter2"), "{}", starts[0].1);
     assert!(!logs.iter().any(|(_, m)| m.starts_with("self_spawn exit")), "{logs:?}");
+}
+
+// --- Strict admission of a dispatched claim (#14376) ---------------------------
+
+fn dispatched_outcome(rows: &[crate::cli::lease_co_occupancy::LeaseRow]) -> Outcome {
+    dispatched_claimant_outcome(rows, chrono::Utc::now(), ttl(), &mine(), "original-session")
+}
+
+#[test]
+fn a_dispatcher_that_still_owns_the_lease_is_admitted() {
+    let rows = [lease_row("h-me", "original-session", 30)];
+    assert_eq!(dispatched_outcome(&rows), Outcome::AlreadyDispatched);
+}
+
+#[test]
+fn a_displaced_dispatcher_is_a_peer_owned_refusal() {
+    // The original lease lapsed and a same-host sibling acquired the claim.
+    let rows = [
+        lease_row("h-me", "original-session", 3600),
+        lease_row("h-me", "peer-session", 30),
+    ];
+    let outcome = dispatched_outcome(&rows);
+    assert_eq!(
+        outcome,
+        Outcome::DispatchedDisplaced {
+            host: "h-me".to_string(),
+            sweep_id: "peer-session".to_string()
+        }
+    );
+    assert_eq!(outcome.ownership(), Ownership::PeerOwned);
+    // A live peer beside a live original is still a refusal.
+    let both = [
+        lease_row("h-me", "original-session", 30),
+        lease_row("h-other", "peer-session", 30),
+    ];
+    assert_eq!(dispatched_outcome(&both).ownership(), Ownership::PeerOwned);
+}
+
+#[test]
+fn a_dispatched_claim_with_no_live_own_lease_is_indeterminate() {
+    assert_eq!(dispatched_outcome(&[]).ownership(), Ownership::Indeterminate);
+    let expired = [lease_row("h-me", "original-session", 3600)];
+    assert_eq!(dispatched_outcome(&expired).ownership(), Ownership::Indeterminate);
+    // Same sweep id from another host is not the dispatched claimant.
+    let other_host = [lease_row("h-other", "original-session", 30)];
+    assert_eq!(dispatched_outcome(&other_host).ownership(), Ownership::PeerOwned);
+}
+
+#[test]
+fn strict_dispatched_admission_without_evidence_is_indeterminate_but_plain_ensure_is_unchanged() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    let env = SessionEnv {
+        dispatched_issue: Some("8193".to_string()),
+        session_present: true,
+        ..Default::default()
+    };
+    let mut strict = args(&dir);
+    strict.require_ownership = true;
+    assert_eq!(strict.ensure(&env).ownership(), Ownership::Indeterminate);
+    // Gitea trusts the matching dispatch marker. See
+    // https://github.com/2AMLogic/loom/blob/main/defaults/docs/lease-record.md#builder-leases-on-a-gitea-checkout-14941
+    let gitea = SessionEnv {
+        lease_rows_unsupported: true,
+        ..env
+    };
+    assert_eq!(strict.ensure(&gitea), Outcome::AlreadyDispatched);
 }

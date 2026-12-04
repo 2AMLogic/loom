@@ -313,7 +313,10 @@ fn shape(args: &[OsString]) -> Shape {
             if !matches!(sub, "view" | "list") {
                 return Shape::Unroutable;
             }
-            match flags.iter().rfind(|f| matches!(f.name, "-R" | "--repo")) {
+            match flags
+                .iter()
+                .rfind(|f| matches!(f.name.as_ref(), "-R" | "--repo"))
+            {
                 Some(flag) => flag
                     .value
                     .and_then(github_nwo)

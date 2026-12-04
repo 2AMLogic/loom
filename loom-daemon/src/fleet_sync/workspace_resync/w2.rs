@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 
 use super::landing_span::{self, LandingPath};
 use super::memory::FailureKind;
+use super::supersede;
 use super::waiver::Waived;
 use super::{
     daemon, git, record_failure, record_failure_at, refused, stamp, Alert, Candidate, Env, Memory,
@@ -247,7 +248,7 @@ pub(super) fn attempt(
             report.state = WState::W0;
             report.reason = None;
             settle_current(env, &root, &candidate.branch, &commit, report, memory);
-            super::supersede::close_superseded(&claimant, env.running, None);
+            supersede::close_superseded(&claimant, env.running, None);
             report.reason = Some("already current once the claim was held; no commit".to_string());
         }
         Ok(Done::NoWrite(state, reason)) => {
@@ -289,7 +290,7 @@ pub(super) fn attempt(
                 log::Level::Warn,
             );
             memory.mark_pr_open(&report.root);
-            super::supersede::close_superseded(&claimant, env.running, number);
+            supersede::close_superseded(&claimant, env.running, number);
         }
         Err(e) => fail_attempt(env, &candidate.nwo, report, &e, memory, scan),
     }
@@ -456,29 +457,47 @@ impl Step<'_, '_> {
     /// The default branch refuses a direct push (a merge queue, no bypass
     /// actor): push the same commit to `chore/loom-resync-v<version>` (never
     /// forced) and open a PR for it (#12572). Idempotent: an open PR from that
-    /// branch is the answer, and nothing new is made. `Protected` when this
-    /// route fails too.
+    /// branch is the answer, and nothing new is made. A branch the remote
+    /// already retains proposes the resync only when it was built on the base
+    /// this pass read ([`Self::check_retained_head`], #16139). `Protected`
+    /// when this route fails too.
     fn open_pull_request(&self, new: &str, rule: String) -> Result<Done> {
         let failed = |why: String| Done::Protected(format!("{rule}; pull-request route: {why}"));
         let nwo = &self.candidate.nwo;
+        match supersede::higher_open_resync(self.claimant, self.env.running) {
+            Ok(Some((number, version))) => {
+                return Ok(Done::Aborted(format!(
+                    "newer resync PR #{number} (v{version}) is open"
+                )));
+            }
+            Ok(None) => {}
+            Err(e) => return Ok(Done::Aborted(format!("{e:#}"))),
+        }
         let version = self.env.running.to_string();
         let branch = git::resync_branch(&version);
         let owner = nwo.split('/').next().unwrap_or_default();
-        let open = format!("repos/{nwo}/pulls?head={owner}:{branch}&state=open&per_page=1");
-        let listed = match self.claimant.read.get(&open, None, None) {
-            Ok(reply) if reply.status == 200 => reply,
-            Ok(reply) => return Ok(failed(format!("listing PRs: HTTP {}", reply.status))),
-            Err(e) => return Ok(failed(format!("listing PRs: {e:#}"))),
+        let query = format!("head={owner}:{branch}&state=open&per_page=1");
+        let existing = match supersede::list_open_pulls(self.claimant, &query) {
+            Ok(pulls) => pulls,
+            Err(e) => return Ok(Done::Aborted(format!("listing PRs for {branch}: {e:#}"))),
         };
-        let existing: serde_json::Value = serde_json::from_str(&listed.body).unwrap_or_default();
-        if let Some(pr) = existing.as_array().and_then(|a| a.first()) {
-            let rule = self.land_pr(pr_number(pr), new, rule, false);
-            return Ok(Done::PrOpen(pr_number(pr), pr_url(pr), rule));
+        if let Some(pr) = existing.into_iter().next() {
+            let number = Some(pr.number);
+            let rule = self.land_pr(number, new, rule, false);
+            let url = pr
+                .html_url
+                .unwrap_or_else(|| "(no URL in the reply)".to_string());
+            return Ok(Done::PrOpen(number, url, rule));
         }
         match git::push(self.worktree, self.root, &branch) {
-            // A branch left by an earlier try that opened no PR: the PR is
-            // what is missing, so open it.
-            Ok(git::Push::Accepted | git::Push::NonFastForward) => {}
+            Ok(git::Push::Accepted) => {}
+            // The remote kept its own head (never forced). Open the PR for it
+            // only if it was built on the base this pass read.
+            Ok(git::Push::NonFastForward) => {
+                if let Err(why) = self.check_retained_head(&branch) {
+                    return Ok(failed(why));
+                }
+            }
             Ok(git::Push::Protected(r)) => return Ok(failed(format!("pushing {branch}: {r}"))),
             Err(e) => return Ok(failed(format!("pushing {branch}: {e:#}"))),
         }
@@ -508,6 +527,26 @@ impl Step<'_, '_> {
         log::info!("workspace_resync: {nwo}: opened resync PR for {new}: {}", pr_url(&pr));
         let rule = self.land_pr(number, new, rule, true);
         Ok(Done::PrOpen(number, pr_url(&pr), rule))
+    }
+
+    /// After a non-fast-forward push to `branch`, which the remote retains as
+    /// it is: `Ok` when the head it retains contains the base this pass read,
+    /// so the PR an earlier try left unopened may be opened for it. `Err`
+    /// carries the note otherwise (#16139): a head from an earlier base
+    /// proposes a resync that conflicts with the default branch, and a head
+    /// that could not be read is not trusted.
+    fn check_retained_head(&self, branch: &str) -> std::result::Result<(), String> {
+        let head = git::fetch(self.root, branch).map_err(|e| format!("reading {branch}: {e:#}"))?;
+        match git::is_ancestor(self.root, self.commit, &head) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "{branch} is at {} and does not contain the current base {}; not opening a \
+                 pull request for it",
+                short(&head),
+                short(self.commit)
+            )),
+            Err(e) => Err(format!("reading {branch} at {}: {e:#}", short(&head))),
+        }
     }
 
     /// Land the resync PR on the waiver proof (#13487), or leave it to the
