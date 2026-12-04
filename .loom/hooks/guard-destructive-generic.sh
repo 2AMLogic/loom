@@ -9113,8 +9113,10 @@ _extract_rm_targets_awk() {
     # base is left UNRESOLVED, which the caller fails closed on rather than
     # guessing. A later resolvable ABSOLUTE `cd` makes the directory known again.
     printf '%s' "$1" | _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
-        -v lastpipe="$5" -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+        -v initial_lastpipe="$5" -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     BEGIN {
+        option_id = 0  # the inherited setting, before any assignment
+        lastpipe_enabled[option_id] = initial_lastpipe
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
         sdepth = 0; fdepth = 0; off = 0
@@ -9135,6 +9137,7 @@ _extract_rm_targets_awk() {
     function push_cwd() {
         sdepth++
         st_bind[sdepth] = binding_count
+        st_lastpipe[sdepth] = option_id
         start_fn_list()
         st_group_link[sdepth] = group_link
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
@@ -9180,6 +9183,7 @@ _extract_rm_targets_awk() {
         fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
         fn_kind[fdepth] = kind; fn_off[fdepth] = off
         fn_bind[fdepth] = binding_count
+        fn_entry_lastpipe[fdepth] = option_id
         start_fn_list()
         fn_group_link[fdepth] = group_link
         fn_sd[fdepth] = sdepth + (kind == "s")
@@ -9238,7 +9242,7 @@ _extract_rm_targets_awk() {
     # `shopt [-s|-u] [-q] [-p] name...` as a command of this shell: update the
     # lastpipe state. The whole option list is consumed, flags may be combined
     # or separate, and `-s` with `-u` together (a bash error) or `-o` changes
-    # nothing. A pipeline member runs in a subshell and is skipped by the caller.
+    # nothing. The enclosing shell scope determines where the change survives.
     function track_shopt(text,   nw, w, k, word, set, unset, oflag, hit) {
         nw = split(text, w, /[ \t]+/)
         for (k = 2; k <= nw; k++) {
@@ -9250,24 +9254,41 @@ _extract_rm_targets_awk() {
             } else if (word ~ /^[<>&0-9]*[<>]/) break
             else if (word == "lastpipe") hit = 1
         }
-        if (hit && !oflag && set != unset) lastpipe = set ? 1 : 0
+        if (hit && !oflag && set != unset) set_lastpipe(set ? 1 : 0)
+    }
+    function set_lastpipe(value) {
+        # Even a repeated assignment matters: a function defined while the
+        # option is on can enable it in a caller that starts with it off.
+        option_id = ++lastpipe_assignments
+        lastpipe_enabled[option_id] = value
     }
     function start_fn_list() {
+        list_lastpipe[fdepth,sdepth] = cmd_lastpipe[fdepth,sdepth] = option_id
         list_bind[fdepth,sdepth] = cmd_bind[fdepth,sdepth] = binding_count
         pipe_rhs[fdepth,sdepth] = 0
     }
-    function end_fn_command(op) {
-        if (op == "|" || (pipe_rhs[fdepth,sdepth] && !lastpipe)) {
+    function end_fn_command(op,   entry, rhs) {
+        entry = cmd_lastpipe[fdepth,sdepth]
+        rhs = pipe_rhs[fdepth,sdepth]
+        if (op == "|" || (rhs && !lastpipe_enabled[entry])) {
             restore_bindings(cmd_bind[fdepth,sdepth], 0)
             group_link = 0
         }
+        # Only an already enabled final stage can affect the parent. It can
+        # therefore turn lastpipe off, but enabling it preserves the entry state.
+        if (op == "|" || (rhs && lastpipe_enabled[option_id])) option_id = entry
         if (op == "&") {
+            option_id = list_lastpipe[fdepth,sdepth]
             restore_bindings(list_bind[fdepth,sdepth], 0)
             group_link = 0
         }
         pipe_rhs[fdepth,sdepth] = (op == "|")
         cmd_bind[fdepth,sdepth] = binding_count
-        if (op == ";" || op == "&") list_bind[fdepth,sdepth] = binding_count
+        cmd_lastpipe[fdepth,sdepth] = option_id
+        if (op == ";" || op == "&") {
+            list_bind[fdepth,sdepth] = binding_count
+            list_lastpipe[fdepth,sdepth] = option_id
+        }
     }
     # A call installs its pending definitions in the current shell and
     # replays the operands of the binding that was active on entry.
@@ -9278,6 +9299,7 @@ _extract_rm_targets_awk() {
                 n = split(pend_list[id], arr, " ")
                 for (i = 1; i <= n; i++) bind_fn(arr[i], pending[id, arr[i]])
             }
+            if (!sudo && (id in fn_lastpipe)) set_lastpipe(fn_lastpipe[id])
             if (id in fn_tok) replay_fn(id)
         } else if (cdlink && (name in nested_name) && !index("\n" builtin_names "\n", "\n" name "\n")) {
             # #15463/#16191 conservatively check an unknown command in a
@@ -9300,7 +9322,12 @@ _extract_rm_targets_awk() {
         return word ~ /^[[:alnum:]_.\/-]+$/ && !index("\n" builtin_names "\n", "\n" word "\n")
     }
     function pop_fn(   n, arr, i) {
-        if (fn_kind[fdepth] == "b") restore_bindings(fn_bind[fdepth], fn_body[fdepth])
+        if (fn_kind[fdepth] == "b") {
+            restore_bindings(fn_bind[fdepth], fn_body[fdepth])
+            if (option_id != fn_entry_lastpipe[fdepth])
+                fn_lastpipe[fn_body[fdepth]] = lastpipe_enabled[option_id]
+        }
+        if (fn_kind[fdepth] != "g") option_id = fn_entry_lastpipe[fdepth]
         # A call of a nested definition starts in the directory the
         # enclosing body leaves active, not the one at the definition (#16365).
         # prevlink is the link before the `;` that precedes the closing brace.
@@ -9539,15 +9566,16 @@ _extract_rm_targets_awk() {
                 wd = seg; sub(/[ \t].*$/, "", wd)
                 if (group_link && seg !~ /^\}/ && !keeps_group_cwd(seg)) group_link = 0
                 # A call that `false &&` / `true ||` provably skips installs nothing.
-                if (wd == "shopt" && !(skip_on && skip_depth == fdepth) &&
-                    !(opsok && ((i > 1 && qsplit_op[i - 1] == "|") || (i < n && qsplit_op[i] == "|"))))
-                    track_shopt(seg)
-                if (wd != "" && !(skip_on && skip_depth == fdepth)) call_fn(wd)
+                if (wd != "" && !(skip_on && skip_depth == fdepth)) {
+                    if (!sudo && wd == "shopt" && !(wd in active_fn)) track_shopt(rm_command_text(seg))
+                    else call_fn(wd)
+                }
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
                 curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
                 off = st_off[sdepth]
+                option_id = st_lastpipe[sdepth]
                 group_link = st_group_link[sdepth]
                 restore_bindings(st_bind[sdepth], 0)
                 sdepth--

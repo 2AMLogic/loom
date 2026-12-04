@@ -444,13 +444,26 @@ assert_deny_reason_matches "#16365: a redirected foreground installer still upda
     'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; configure 2>&1; g' '/usr/fixture-note$' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: an installer in the final stage can update the parent with lastpipe" \
     'shopt -s lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
-# Disabled or merely mentioned lastpipe keeps ordinary pipeline isolation.
+# The final stage installs a binding only when the parent has enabled lastpipe.
+lastpipe_fixture='g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g'
 for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;' \
     'echo shopt -s lastpipe >/dev/null;' 'printf "%s\n" shopt -s lastpipe >/dev/null;' \
     'printf "%s\n" '"'"'example; shopt -s lastpipe ; end'"'"' >/dev/null;' \
-    'shopt -s lastpipe; shopt -u lastpipe;'; do
+    'shopt -s lastpipe; shopt -u lastpipe;' \
+    'unused() { shopt -s lastpipe; };' '(shopt -s lastpipe; :);' \
+    'shopt -s lastpipe & wait;' '{ shopt -s lastpipe; } | cat;' \
+    'enable() { shopt -s lastpipe; }; enable & wait;' \
+    ': | shopt -s lastpipe;' 'shopt -s lastpipe; : | shopt -u lastpipe;' \
+    'settings() { : | shopt -u lastpipe; }; shopt -s lastpipe; settings;' \
+    'shopt -s lastpipe; settings() { : | shopt -s lastpipe; }; shopt -u lastpipe; settings;'; do
     assert_allow "#16365: '$pre' does not make the final stage update the parent" \
-        "$pre g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g" "$REPO_ROOT"
+        "$pre $lastpipe_fixture" "$REPO_ROOT"
+done
+for pre in 'enable() { shopt -s lastpipe; }; enable;' \
+    '{ shopt -s lastpipe; };' 'shopt -s lastpipe; (shopt -u lastpipe; :);' \
+    'shopt -s lastpipe; enable() { shopt -s lastpipe; }; shopt -u lastpipe; enable;'; do
+    assert_deny_reason_matches "#16365: '$pre' leaves lastpipe enabled in the parent" \
+        "$pre $lastpipe_fixture" '/usr/fixture-note$' "$REPO_ROOT"
 done
 # The option state is the one in effect when the pipeline runs, and separate
 # flags still enable it.
