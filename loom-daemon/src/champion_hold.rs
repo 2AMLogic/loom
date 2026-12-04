@@ -187,7 +187,13 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
         .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())?;
     let released = trusted[at + 1..].iter().any(|c| {
         let c = c.as_ref();
-        is_operator_release(c) || c.contains(crate::claim_reconciliation::VERDICT_MARKER_PREFIX)
+        is_operator_release(c)
+            || c.contains(crate::claim_reconciliation::VERDICT_MARKER_PREFIX)
+            // #16715: a reviewer key posted after the hold notice (a late ee
+            // `request-changes`, or the second approving key) moves the
+            // ratification decision at this very head, so the hold must be
+            // redrawn once rather than held at its recorded head.
+            || !crate::role_runner::ratification_lane::scan_markers(c).is_empty()
     });
     if released {
         return None;
@@ -735,6 +741,24 @@ mod tests {
             unreleased_hold_head(&[hold.as_str(), "clear the hold", fresh.as_str()]),
             Some("def5678".into())
         );
+    }
+
+    #[test]
+    fn a_late_reviewer_key_after_the_hold_releases_it_for_one_redraw() {
+        // #16715: the ee key's `request-changes` lands at the held head after
+        // the notice; dispatch must draw Champion instead of holding at head.
+        let hold =
+            format!("{}\n<!-- champion:hold-state head=abc1234 -->", ratification::HOLD_MARKER);
+        let sha = "a".repeat(40);
+        let key = format!(
+            "**ee review**\n<!-- RATIFY-KEY: ee verdict=request-changes block=2AMLogic/loom#7 sha={sha} reviewer=ee-1 date=2026-12-03 -->"
+        );
+        assert_eq!(unreleased_hold_head(&[hold.as_str(), key.as_str()]), None);
+        // A key that predates the notice does not release it.
+        assert_eq!(unreleased_hold_head(&[key.as_str(), hold.as_str()]), Some("abc1234".into()));
+        // A quoted marker (indented) is prose.
+        let quoted = format!("    <!-- RATIFY-KEY: ee verdict=request-changes block=2AMLogic/loom#7 sha={sha} reviewer=ee-1 date=2026-12-03 -->");
+        assert_eq!(unreleased_hold_head(&[hold.as_str(), quoted.as_str()]), Some("abc1234".into()));
     }
 
     #[test]

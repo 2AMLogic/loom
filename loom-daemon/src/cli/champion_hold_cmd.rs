@@ -383,14 +383,16 @@ fn key_cols(
     use crate::role_runner::ratification_gate::evaluate_gate;
     use crate::role_runner::ratification_lane::MarkerComment;
     let status = key_status(pull, head, pr, trusted);
-    let pass = status.as_ref().is_some_and(|s| evaluate_gate(s).passes());
     let readable = trusted
         .iter()
         .all(|r| MarkerComment::from_record(r).is_some());
     let Some(status) = status.filter(|_| readable) else {
+        // An unreadable trusted record leaves the effective verdict unknown
+        // (a later one may reject): hold, never a `pass` computed from the
+        // readable subset (#16715).
         return KeyCols {
             keys: Keys {
-                pass,
+                pass: false,
                 request_changes: false,
             },
             ee: "unreadable".into(),
@@ -404,6 +406,7 @@ fn key_cols(
         Some(m) => (m.verdict.clone().unwrap_or_else(|| "legacy".into()), m.url.clone()),
         None => ("-".to_string(), "-".to_string()),
     };
+    let pass = evaluate_gate(&status).passes();
     let (ee, ee_url) = col(&status.ee);
     let (market, market_url) = col(&status.market);
     let request_changes = ee == "request-changes";
@@ -453,8 +456,15 @@ fn doctor_gate(pull: &Value, status: &LaneStatus, t: &TargetArgs, root: &Path) -
     let path = format!("repos/{repo}/pulls/{}/commits", t.pr);
     let out = read("champion_hold.ratify_commits", repo, &["api", &path, "--paginate"], root);
     let listing = out.ok_output().unwrap_or_else(|| fail("author set"));
-    let commits: Vec<Commit> = parse_records(&listing.stdout)
-        .unwrap_or_else(|| fail("author set"))
+    let records = parse_records(&listing.stdout).unwrap_or_else(|| fail("author set"));
+    // The commits endpoint caps at 250 even paginated, and an empty success
+    // parses as an empty list: either would drop an author from the set.
+    // Require the listing to match the PR's own commit count (#16715).
+    let expected = pull.get("commits").and_then(Value::as_u64);
+    if expected.is_none_or(|n| n == 0 || n > 250 || usize::try_from(n) != Ok(records.len())) {
+        fail("author set");
+    }
+    let commits: Vec<Commit> = records
         .iter()
         .map(|c| Commit {
             author: login(c, "/author/login"),
@@ -828,6 +838,22 @@ mod key_cols_tests {
         assert!(!key_cols(&pull(), HEAD, 8, &both, NO_GATE).keys.pass);
         // No repo name on the PR record: fail closed.
         assert!(!key_cols(&json!({}), HEAD, 7, &both, NO_GATE).keys.pass);
+    }
+
+    /// #16715: two readable approving keys followed by an unreadable trusted
+    /// record cannot establish the effective verdict (the unreadable one may
+    /// be a rejection): hold, with both columns `unreadable`.
+    #[test]
+    fn an_unreadable_trusted_record_holds_even_beside_two_approving_keys() {
+        let mut records = vec![
+            rec(1, "ee", "approve", HEAD, "o/r#7"),
+            rec(2, "market", "competitive", HEAD, "o/r#7"),
+        ];
+        assert!(cols(&records, NO_GATE).keys.pass);
+        records.push(json!({"id": 3, "user": {"login": "x[bot]"}, "body": "no identity fields"}));
+        let c = cols(&records, NO_GATE);
+        assert!(!c.keys.pass && !c.keys.request_changes);
+        assert_eq!((c.ee.as_str(), c.market.as_str()), ("unreadable", "unreadable"));
     }
 
     /// #16715: only the ee key's effective, trusted `request-changes` at this

@@ -6,8 +6,9 @@ disable-model-invocation: true
 A sub-step of [`champion-pr-merge.md`](champion-pr-merge.md) → "Safety Criteria"
 → "`ratification`: Ratification Hold". Read it on **every** PR that reaches the criteria,
 whatever `merge-risk` and `critical-files` said. It owns `loom:blocked` + a reason-only park
-record and three markers on one PR; it never merges and never removes
-`loom:pr`.
+record and three markers on one PR; it never merges and removes `loom:pr` in
+exactly one case: the ee key's `request-changes` handoff to Doctor (#16715,
+`doctor` below).
 
 Rationale: `.loom/docs/ratification-hold.md`.
 
@@ -182,22 +183,17 @@ other_holds_standing() {
   if ! out=$(gh pr view "$PR_NUMBER" --json comments --jq '[.comments[].body] as $b
     | def stands(h; c): ($b | map(h) | rindex(true)) as $h | ($b | map(c) | rindex(true)) as $c | $h != null and ($c == null or $h > $c);
     stands(startswith("<!-- champion:merge-risk-hold -->"); contains("<!-- champion:merge-risk-hold-cleared -->"))
-    or stands(startswith("<!-- champion:critical-file-hold -->"); startswith("<!-- champion:critical-file-hold-cleared -->"))' 2>/dev/null) || [ -z "$out" ]; then
+    or stands(startswith("<!-- champion:critical-file-hold -->"); startswith("<!-- champion:critical-file-hold-cleared -->") or startswith("<!-- champion:critical-file-release-respected -->"))' 2>/dev/null) || [ -z "$out" ]; then
     echo unknown
   else
     printf '%s\n' "$out"
   fi
 }
 
-case "$RT_ACTION" in
-  none) echo "#$PR_NUMBER: no ratification hold" ;;
-  defer) echo "#$PR_NUMBER: ratification check or key status unreadable — not merging this tick, nothing written" ;;
-  stands)
-    echo "Ratification hold already posted for #$PR_NUMBER — hold stands, no comment"
-    rt_park
-    ;;
-  hold)
-    ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:ratification-hold -->
+# The hold notice (also the retry notice of a handoff that could not finish,
+# #16715): $1 is an optional extra paragraph shown under the decision line.
+rt_post_hold() {
+  ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:ratification-hold -->
 <!-- champion:hold-state head=$RT_HEAD -->
 **Champion: Holding for Ratification — merging ratifies; the reviewer keys approve**
 
@@ -213,6 +209,7 @@ $(rt_key_row EE "$RT_EE" "$RT_EE_URL")
 $(rt_key_row Market "$RT_MARKET" "$RT_MARKET_URL")
 
 **Decision at this head: held for the operator** — $(rt_decision).
+$1
 
 Champion will not merge it until both the EE and the market key approve this head (a trusted \`RATIFY-KEY\` marker each); then it merges with no operator sign-off, and the operator may veto within 24 hours of the merge. No standing authorization covers this hold, and removing \`loom:blocked\` by hand does not release it (Champion puts it back). An EE \`request-changes\` on this head goes to Doctor instead (\`loom:changes-requested\`, no operator needed); a market \`escalate\` or \`uncompetitive\` under an approving EE key stays with you.
 
@@ -226,6 +223,63 @@ then merge with \`./.loom/scripts/merge-pr.sh $PR_NUMBER\`. A push that still de
 
 ---
 *Automated by Champion role*"
+}
+
+# Whether this tick's head already has a standing ratification hold notice
+# (the latest of the three markers is the hold notice and records this head).
+# A failed or empty read is `false`: the worst case is one duplicate notice.
+rt_notice_stands() {
+  local out
+  out=$(gh pr view "$PR_NUMBER" --json comments --jq '[.comments[].body | select(startswith("<!-- champion:ratification-hold -->") or startswith("<!-- champion:ratification-hold-cleared -->") or startswith("<!-- champion:ratification-release-respected -->"))] | last // "" | (startswith("<!-- champion:ratification-hold -->") and contains("champion:hold-state head='"$RT_HEAD"'"))' 2>/dev/null) || out=false
+  [ "$out" = true ] && echo true || echo false
+}
+
+# The PR's live head, read immediately before the handoff moves any label.
+rt_live_head() { gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid' 2>/dev/null; }
+
+# A handoff that could not finish stays reachable AND visible (#16715): the
+# hold notice at this head is what classifies `loom:pr` + `loom:blocked` as
+# Champion's hold rather than another actor's park (which Champion skips, so
+# nothing would retry), and it tells the operator the retry is pending. The
+# next tick re-reads the keys and, at this head, answers `doctor` again.
+rt_retry_hold() { # <why>
+  if [ "$(rt_notice_stands)" != true ]; then
+    rt_post_hold "
+**Handoff pending:** the EE key requested changes at this head, but Champion could not finish routing it to Doctor ($1). Nothing was routed; Champion retries on the next tick at this head." \
+      || { echo "#$PR_NUMBER: the retry notice could not be posted either; the PR is left as it was"; return 0; }
+  fi
+  rt_park
+}
+
+# The routing notice: the released marker (every reader ends the episode on
+# it), the doctor line keying it per head, the verdict marker, the review link.
+rt_post_routing() { # <blocked-sentence>
+  ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:ratification-release-respected -->
+<!-- champion:hold-state head=$RT_HEAD -->
+<!-- champion:ratification-doctor head=$RT_HEAD -->
+<!-- loom:verdict-sha sha=$RT_HEAD verdict=changes-requested -->
+**Champion: EE Key Requested Changes — Routed to Doctor**
+
+The EE reviewer key's trusted marker at \`$RT_HEAD\` says \`verdict=request-changes\`. Doctor owns the next step: this routing added \`loom:changes-requested\`, removed \`loom:pr\`, and $1.
+
+- **EE key review** (the findings to address): $(rt_key_text "$RT_EE" "$RT_EE_URL")
+- **Market key** at this head: $(rt_key_text "$RT_MARKET" "$RT_MARKET_URL")
+
+Once the findings are addressed and pushed, the ee key reviews the new head: a fresh \`request-changes\` there routes here again, and an \`approve\` returns the PR to the release decision. Other labels (\`loom:operator\`, for one) are untouched.
+
+---
+*Automated by Champion role*"
+}
+
+case "$RT_ACTION" in
+  none) echo "#$PR_NUMBER: no ratification hold" ;;
+  defer) echo "#$PR_NUMBER: ratification check or key status unreadable — not merging this tick, nothing written" ;;
+  stands)
+    echo "Ratification hold already posted for #$PR_NUMBER — hold stands, no comment"
+    rt_park
+    ;;
+  hold)
+    rt_post_hold ""
     rt_park
     ;;
   keys)
@@ -244,43 +298,41 @@ Both reviewer keys approve \`$RT_HEAD\`, so this ratification needs no operator 
     ;;
   doctor)
     # #16715: the EE key rejected this head; Doctor owns the next step. One
-    # edit moves the verdict labels together. The shared `loom:blocked` goes
-    # off only when the other-holds read succeeded and said none stands:
-    # `true` keeps it (that hold still blocks merge on its own terms, and
-    # Doctor's held-PR rule, #11861, takes the PR); `unknown` writes no
-    # comment and leaves the PR held and reachable, so the next tick retries
-    # the handoff at this same head. The comment is keyed per head: a repeat
-    # tick here answers `routed` and writes nothing.
+    # edit moves the verdict labels together, and only after the live head is
+    # re-read: a push since the keys were read writes nothing (the next tick
+    # reads the keys at the new head). The shared `loom:blocked` goes off only
+    # when the other-holds read succeeded and said none stands: `true` keeps
+    # it (that hold still blocks merge on its own terms, and Doctor's held-PR
+    # rule, #11861, takes the PR). Every partial failure leaves the PR held,
+    # reachable and visible (`rt_retry_hold`) — never a bare park record, which
+    # Champion would read as another actor's park and never retry — and a
+    # routing comment that cannot be posted undoes the label edit.
     RT_OTHER=$(other_holds_standing)
-    if [ "$RT_OTHER" = unknown ]; then
+    RT_LIVE=$(rt_live_head)
+    if [ -z "$RT_LIVE" ] || { [[ "$RT_LIVE" != "$RT_HEAD"* ]] && [[ "$RT_HEAD" != "$RT_LIVE"* ]]; }; then
+      echo "#$PR_NUMBER: the live head (${RT_LIVE:-unreadable}) is not the head the keys were read at ($RT_HEAD) — nothing written, re-evaluated next tick"
+    elif [ "$RT_OTHER" = unknown ]; then
       echo "#$PR_NUMBER: EE key requested changes — the other-holds check is unreadable; kept held, handoff retried next tick"
-      rt_park
+      rt_retry_hold "the other-holds check was unreadable"
     else
       RT_EDIT=(--add-label "loom:changes-requested" --remove-label "loom:pr")
       RT_BLOCKED='left `loom:blocked` on: another Champion hold (merge-risk or critical-file) still stands and blocks merge, so the findings are fixed under that hold'
+      RT_UNDO=(--add-label "loom:pr" --remove-label "loom:changes-requested")
       if [ "$RT_OTHER" = false ]; then
         RT_EDIT+=(--remove-label "loom:blocked")
+        RT_UNDO+=(--add-label "loom:blocked")
         RT_BLOCKED='removed `loom:blocked`'
       fi
-      if gh pr edit "$PR_NUMBER" "${RT_EDIT[@]}" >/dev/null 2>&1; then
-        ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:ratification-release-respected -->
-<!-- champion:hold-state head=$RT_HEAD -->
-<!-- champion:ratification-doctor head=$RT_HEAD -->
-<!-- loom:verdict-sha sha=$RT_HEAD verdict=changes-requested -->
-**Champion: EE Key Requested Changes — Routed to Doctor**
-
-The EE reviewer key's trusted marker at \`$RT_HEAD\` says \`verdict=request-changes\`. Doctor owns the next step: this routing added \`loom:changes-requested\`, removed \`loom:pr\`, and ${RT_BLOCKED}.
-
-- **EE key review** (the findings to address): $(rt_key_text "$RT_EE" "$RT_EE_URL")
-- **Market key** at this head: $(rt_key_text "$RT_MARKET" "$RT_MARKET_URL")
-
-Once the findings are addressed and pushed, the ee key reviews the new head: a fresh \`request-changes\` there routes here again, and an \`approve\` returns the PR to the release decision. Other labels (\`loom:operator\`, for one) are untouched.
-
----
-*Automated by Champion role*"
-      else
+      if ! gh pr edit "$PR_NUMBER" "${RT_EDIT[@]}" >/dev/null 2>&1; then
         echo "#$PR_NUMBER: EE key requested changes — the label edit failed; kept held, handoff retried next tick"
-        rt_park
+        rt_retry_hold "the label edit failed"
+      elif rt_post_routing "$RT_BLOCKED" || rt_post_routing "$RT_BLOCKED"; then
+        :
+      elif gh pr edit "$PR_NUMBER" "${RT_UNDO[@]}" >/dev/null 2>&1; then
+        echo "#$PR_NUMBER: EE key requested changes — the routing comment failed; labels restored, handoff retried next tick"
+        rt_retry_hold "the routing comment could not be posted"
+      else
+        echo "#$PR_NUMBER: EE key requested changes — the routing comment failed AND the labels could not be restored: the PR carries loom:changes-requested with no routing record; Doctor still owns it, and the EE review is $RT_EE_URL"
       fi
     fi
     ;;
