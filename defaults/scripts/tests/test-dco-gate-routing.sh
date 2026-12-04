@@ -19,7 +19,12 @@ for role in doctor builder-pr; do
         fi
         grep -Fx 'loom-daemon forge dco-gate "$PR_NUMBER"' "$root/$guide" >/dev/null
         grep -F 'DCO_GATE=operator' "$prompt" >/dev/null
-        grep -F 'DCO_GATE=proceed' "$prompt" >/dev/null
+        grep -F 'DCO_GATE=proceed' "$prompt" | grep -F 'Gitea' >/dev/null
+        grep -F 'retry or report the error' "$prompt" >/dev/null
+        if [[ "$role" == builder-pr ]]; then
+            # Both handoff checklists must defer to the same three outcomes.
+            [[ $(grep -Ec '^(- \[ \]|[0-9]+\.).*"DCO sign-off".*command error' "$prompt") == 2 ]]
+        fi
         echo "Verified $role handoff in ${prompt#"$root"/}"
     done
 done

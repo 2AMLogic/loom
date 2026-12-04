@@ -1,5 +1,7 @@
 //! Evidence for the Builder and Doctor DCO handoff (#16732).
 use std::collections::BTreeSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -25,10 +27,10 @@ pub(crate) struct Args {
 impl Args {
     pub(super) fn run(self) -> Result<()> {
         let cwd = std::env::current_dir()?;
-        ensure!(
-            crate::forge_cmd::detect_forge(Some(&cwd)) == crate::forge_cmd::ForgeType::GitHub,
-            "DCO check evidence is only available on GitHub"
-        );
+        if crate::forge_cmd::detect_forge(Some(&cwd)) == crate::forge_cmd::ForgeType::Gitea {
+            println!("DCO_GATE=proceed — Gitea uses its existing handoff");
+            return Ok(());
+        }
         let mut reads = GhReads::new(
             crate::gh_invocation::gh_bin().into(),
             Some(cwd),
@@ -162,12 +164,34 @@ struct Message {
 }
 
 impl Commit {
-    fn unsigned_non_merge(&self) -> bool {
-        self.parents.len() < 2
-            && !self.commit.message.lines().any(|line| {
-                line.split_once(':')
-                    .is_some_and(|(key, _)| key.eq_ignore_ascii_case("signed-off-by"))
-            })
+    fn has_signoff(&self) -> Result<bool> {
+        // The forge supplies the full commit message. Let Git distinguish
+        // its trailer block from examples or quotations in the body.
+        let mut git = Command::new("git")
+            .args(["interpret-trailers", "--parse", "--no-divider"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("starting git interpret-trailers")?;
+        let written = git
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(self.commit.message.as_bytes());
+        let output = git.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "git interpret-trailers failed for {}: {}",
+            self.sha,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        written.context("sending the commit message to git interpret-trailers")?;
+        Ok(std::str::from_utf8(&output.stdout)?.lines().any(|trailer| {
+            trailer
+                .split_once(':')
+                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("Signed-off-by"))
+        }))
     }
 }
 
@@ -291,14 +315,17 @@ fn assess(
                     check.context, commit.sha
                 )));
             }
-            if run.conclusion.as_deref() == Some("success") && commit.unsigned_non_merge() {
+            if run.conclusion.as_deref() == Some("success") && commit.parents.len() < 2 {
                 passed.insert(check.clone());
             }
         }
     }
-    for check in passed {
-        evidence.push(format!("{:?} passed on {} without a sign-off", check.context, commit.sha));
-        pending.remove(&check);
+    if !passed.is_empty() && !commit.has_signoff()? {
+        for check in passed {
+            evidence
+                .push(format!("{:?} passed on {} without a sign-off", check.context, commit.sha));
+            pending.remove(&check);
+        }
     }
     Ok(None)
 }
@@ -317,10 +344,7 @@ fn decision(reads: &mut GhReads, base: &str, head_sha: &str) -> Result<String> {
     if !pending.is_empty() {
         let recent: Vec<Commit> =
             get(reads, &format!("commits?sha={base}&per_page=15"), ops::GIT_READ_OBJECTS)?;
-        for commit in recent
-            .into_iter()
-            .filter(|c| c.sha != head.sha && c.unsigned_non_merge())
-        {
+        for commit in recent.into_iter().filter(|c| c.sha != head.sha) {
             if let Some(operator) = assess(reads, &mut pending, &commit, &mut evidence)? {
                 return Ok(operator);
             }

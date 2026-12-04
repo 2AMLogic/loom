@@ -75,6 +75,10 @@ exit 1
     }
 
     fn check(&self, verdict: &str) {
+        self.check_on("github", verdict);
+    }
+
+    fn check_on(&self, forge_type: &str, verdict: &str) {
         let root = self.0.path();
         let out = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
             .current_dir(root)
@@ -83,6 +87,7 @@ exit 1
             .env("HOME", root)
             .env("TMPDIR", root)
             .env("LOOM_MODE", "session")
+            .env("LOOM_FORGE_TYPE", forge_type)
             .env("LOOM_GH_BIN", root.join("gh"))
             .args(["forge", "dco-gate", "17", "--repo", "example/project"])
             .output()
@@ -191,7 +196,7 @@ fn passing_design_context_does_not_clear_an_independent_dco_requirement() {
 }
 
 #[test]
-fn pending_current_run_uses_only_unsigned_nonmerge_base_commits() {
+fn only_an_unsigned_nonmerge_pass_can_clear_a_candidate() {
     let f = Forge::new();
     f.runs(SHA, &[run("github-actions", 15368, None)]);
     f.check("DCO_GATE=proceed");
@@ -203,11 +208,59 @@ fn pending_current_run_uses_only_unsigned_nonmerge_base_commits() {
             commit(BASE, 1, "Unsigned base")
         ]),
     );
+    f.runs(&"3".repeat(40), &[actions("success")]);
+    f.runs(&"4".repeat(40), &[actions("success")]);
     f.runs(BASE, &[actions("failure")]);
     f.put(JOB, job("DCO check"));
     f.check("DCO_GATE=operator");
     f.runs(BASE, &[actions("success")]);
     f.check("DCO_GATE=proceed");
+}
+
+#[test]
+fn passing_head_with_quoted_signoff_has_no_git_trailer() {
+    let f = Forge::new();
+    f.runs(SHA, &[actions("success")]);
+    f.put(HISTORY, json!([commit(BASE, 1, "Unsigned base")]));
+    f.runs(BASE, &[actions("failure")]);
+    f.put(JOB, job("Verify Signed-off-by on every commit"));
+
+    let quoted = "Document trailers\n\nSigned-off-by: A <a@example.org>\n\nEnd of example.";
+    f.put(&format!("commits/{SHA}"), commit(SHA, 1, quoted));
+    f.check("DCO_GATE=proceed");
+
+    let signed = format!("{quoted}\n\nsIgNeD-oFf-By: B <b@example.org>");
+    f.put(&format!("commits/{SHA}"), commit(SHA, 1, &signed));
+    f.check("DCO_GATE=operator");
+}
+
+#[test]
+fn pending_head_finds_dco_app_on_signed_and_merge_base_commits() {
+    let f = Forge::new();
+    f.put(
+        RULES,
+        json!([{"type":"required_status_checks","parameters":{
+        "required_status_checks":[{"context":"DCO","integration_id":123}]}}]),
+    );
+    f.runs(SHA, &[]);
+    let mut dco = run("dco", 123, Some("success"));
+    dco["name"] = json!("DCO");
+    f.runs(BASE, &[dco]);
+    for (parents, message) in [
+        (1, "Base change\n\nSigned-off-by: A <a@example.org>"),
+        (2, "Merge topic"),
+    ] {
+        f.put(HISTORY, json!([commit(BASE, parents, message)]));
+        f.check("DCO_GATE=operator");
+    }
+}
+
+#[test]
+fn gitea_continues_when_github_evidence_is_unavailable() {
+    let f = Forge::new();
+    fs::remove_file(f.path("pulls/17")).unwrap();
+    f.check_on("gitea", "DCO_GATE=proceed");
+    f.check_on("github", "pulls/17");
 }
 
 #[test]

@@ -35,7 +35,8 @@ sent the PR to `loom:operator` and left Judge's finding unresolved.
 
 Set `PR_NUMBER` to the open PR number. Run the command from its repository
 checkout, or pass `--repo OWNER/REPO` to select the base repository. The
-daemon reads the base branch and current head from GitHub. It matches each required context by
+daemon returns `DCO_GATE=proceed` on Gitea so its existing handoff continues.
+On GitHub it reads the base branch and current head. It matches each required context by
 name and by its configured publisher (ruleset integration or classic branch
 protection app). A requirement that accepts any publisher matches by name.
 
@@ -48,9 +49,12 @@ loom-daemon forge dco-gate "$PR_NUMBER"
 | The DCO App publishes the matching run. | `DCO_GATE=operator`. Request an operator-signed replacement. |
 | A matching run fails a sign-off verification step, or a failure annotation reports a missing or invalid sign-off. | `DCO_GATE=operator`. The check may cover earlier PR commits even when the current tip is signed or is a merge. |
 | A matching run passes on an unsigned non-merge head. | This context permits unsigned work. Continue checking any other required contexts. |
-| Current evidence for a candidate is inconclusive, including a pending run or an unrelated failure. | Consult the 15 most recent base commits, newest first. Use the first decisive evidence on an unsigned non-merge commit for each remaining candidate. |
+| Current evidence for a candidate is inconclusive, including a pending run or an unrelated failure. | Consult the 15 most recent base commits, newest first. For each remaining candidate, a matching DCO App run or sign-off verification failure counts on any commit. A pass from another publisher counts only on an unsigned non-merge commit. |
 | Reads succeed and no candidate establishes a DCO requirement. | `DCO_GATE=proceed`. Continue the handoff or repair. |
-| A necessary forge read fails or returns unreadable data. | The command exits nonzero and reports the failed read. Retry or report it before handoff. |
+| A necessary forge read fails or returns unreadable data. | The command exits nonzero and reports the failed read. Pause the handoff and retry or report the error. |
+
+The daemon uses Git’s trailer parser to determine whether a commit carries a
+`Signed-off-by:` trailer. Only a trailer in that block counts.
 
 A warning or notice about DCO metadata supplies no failure evidence. If CI
 assessment independently finds a job log that explicitly requires a missing

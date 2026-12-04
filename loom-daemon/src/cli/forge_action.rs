@@ -265,7 +265,7 @@ pub(crate) enum ForgeAction {
     #[command(name = "pr-stack")]
     PrStack(crate::forge_pr_stack::Args),
 
-    /// Decide the DCO handoff for an open GitHub PR from its required check runs.
+    /// Decide the DCO handoff from required GitHub checks, or continue on Gitea.
     DcoGate(super::dco_gate::Args),
 
     /// `forge journal-ci-refusal <PR> --class ci_red|ci_incomplete [--head SHA]`
