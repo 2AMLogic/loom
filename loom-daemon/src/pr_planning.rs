@@ -16,7 +16,10 @@ mod listing;
 mod tests;
 #[cfg(test)]
 mod workflow_shaped_tests;
-pub use ci_gate::{cached_answer as ci_pending_cached, ci_pending, CiGateFacts};
+pub use ci_gate::{
+    cached_answer as ci_pending_cached, cached_facts as ci_gate_cached_facts, ci_pending,
+    CiGateFacts,
+};
 pub use listing::{
     ci_pending_at_sha, ci_pending_head, fetch_queue, has_judge_fallback, has_judge_work,
     CiGateReading,
