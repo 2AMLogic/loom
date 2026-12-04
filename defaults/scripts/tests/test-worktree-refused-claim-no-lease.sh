@@ -464,6 +464,18 @@ if [[ "$RC" -eq 0 ]] && [[ "$(lease_calls)" -eq 1 ]] && grep -q '^lease ensure 5
     pass "non-strict --sparse reuse unchanged"
 else fail "rc=$RC"; cat "$LOG" "$TMP/out.log"; fi
 
+echo "Test 40: #16759 strict reuse of an unregistered managed directory -> refused BEFORE any lease call, directory kept"
+wt531=".loom/worktrees/issue-531"
+mkdir -p "$wt531"; touch "$wt531/.loom-managed" "$wt531/keep.txt"
+for mode in ordinary sparse full; do
+    case "$mode" in sparse) margs=(--sparse src) ;; full) margs=(--full) ;; *) margs=() ;; esac
+    STUB_SPARSE_RC=0 run_wt --json 531 ${margs[@]+"${margs[@]}"}
+    if [[ "$RC" -eq 1 && "$(lease_calls)" -eq 0 && -e "$wt531/keep.txt" ]] \
+        && grep -q '"error": "WORKTREE_UNREGISTERED"' "$TMP/out.log" && ! grep -qE '^(worktree-sparse --arm|worktree-existing [^-]|worktree-cleanup)' "$LOG"; then
+        pass "$mode reuse: refused, zero lease calls, no checkout verb, directory survives"
+    else fail "$mode: rc=$RC leases=$(lease_calls)"; cat "$LOG" "$TMP/out.log"; fi
+done
+
 echo
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 [[ "$TESTS_FAILED" -eq 0 ]]

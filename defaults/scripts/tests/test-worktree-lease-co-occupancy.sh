@@ -215,6 +215,43 @@ else
     fail "strict creation failed to recover the interrupted add: $(cat "$TMP/out8")"
 fi
 
+echo "Test 9: owned reuse recovers an abandoned index.lock; a live writer's lock is kept"
+cat > "$TMP/owner-lease" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "lease ensure" ]]; then echo OWNED; exit 0; fi
+exec "$LOOM_DAEMON_BIN" "$@"
+EOF
+chmod +x "$TMP/owner-lease"
+export LOOM_DAEMON_SELF_BIN="$TMP/owner-lease"
+# One fresh lease only: the co-occupancy probe is not what this test is about.
+lease_line host-x sweep-a > "$TMP/leases.ndjson"
+./.loom/scripts/worktree.sh 404 >/dev/null 2>&1
+wt=.loom/worktrees/issue-404
+lock="$(git -C "$wt" rev-parse --absolute-git-dir)/index.lock"
+for mode in ordinary sparse full; do
+    touch "$lock"
+    case "$mode" in sparse) margs=(--sparse docs) ;; full) margs=(--full) ;; *) margs=() ;; esac
+    echo "$mode" > "$wt/lock-$mode.txt"
+    if ./.loom/scripts/worktree.sh 404 --require-ownership ${margs[@]+"${margs[@]}"} >"$TMP/out9" 2>&1 \
+        && [[ ! -e "$lock" ]] && git -C "$wt" add "lock-$mode.txt"; then
+        pass "$mode reuse cleared the abandoned lock; git add works"
+    else
+        fail "$mode reuse left the owner without a usable index: $(cat "$TMP/out9")"
+        rm -f -- "$lock"
+    fi
+done
+# A live writer: a process holding the lock file open.
+touch "$lock"
+exec 9<"$lock"
+rc=0; ./.loom/scripts/worktree.sh --json 404 --require-ownership >"$TMP/out9" 2>/dev/null || rc=$?
+exec 9<&-
+if [[ "$rc" == 1 && -e "$lock" ]] && jq -e '.success == false and .error == "WORKTREE_LOCK_HELD"' "$TMP/out9" >/dev/null; then
+    pass "a live writer's lock is preserved with an actionable refusal"
+else
+    fail "live-writer lock was removed or not refused (rc=$rc): $(cat "$TMP/out9")"
+fi
+rm -f -- "$lock"
+
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
 [[ "$TESTS_FAILED" -eq 0 ]] || exit 1

@@ -1877,10 +1877,90 @@ _wt_ownership_not_ready_refusal() {
 _wt_reuse_ownership() {
     _WT_REUSE_LEASED=false
     _wt_builder_strict || return 0
+    # Registration is read-only and comes first: a lease for a directory git
+    # will not treat as a worktree would be published before the Builder has a
+    # usable checkout, and the directory is left exactly as found.
+    _wt_reuse_registration_check
     local _own_rc=0
     _wt_lease_claim_owned || _own_rc=$?
     [[ "$_own_rc" -eq 0 ]] || _wt_ownership_refusal "$_own_rc"
     _WT_REUSE_LEASED=true
+    # Ownership is now positive, so an abandoned lock is the owner's to recover.
+    _wt_reuse_recover_locks
+}
+
+# Print a strict-reuse refusal (human text, or the --json document) and exit 1.
+_wt_reuse_refusal() {
+    local _tok="$1" _msg="$2" _fix="$3"
+    print_error "$_msg"
+    print_error "$_fix"
+    if [[ "$JSON_OUTPUT" == "true" ]]; then
+        echo '{"success": false, "error": "'"$_tok"'", "issueNumber": '"$ISSUE_NUMBER"'}' >&3
+    else
+        echo "$_tok" >&3
+    fi
+    exit 1
+}
+
+# Refuse (no lease call, no change) when the existing directory is not a
+# registered git worktree. Runs from the main workspace, like `git worktree
+# prune` above; paths compare physically so a symlinked root cannot mismatch.
+_wt_reuse_registration_check() {
+    local _phys _line
+    _phys="$(cd "$WORKTREE_PATH" 2>/dev/null && pwd -P)" || _phys="$WORKTREE_PATH"
+    while IFS= read -r _line; do
+        [[ "$_line" == "worktree "* ]] || continue
+        [[ "$(cd "${_line#worktree }" 2>/dev/null && pwd -P)" == "$_phys" ]] && return 0
+    done < <(git worktree list --porcelain 2>/dev/null || true)
+    _wt_reuse_refusal WORKTREE_UNREGISTERED \
+        "Builder reuse refused: $WORKTREE_PATH is not a registered git worktree of this repository; no lease was taken." \
+        "The directory was left in place. Confirm it is abandoned, then recover per .loom/docs/troubleshooting.md, section \"Builder worktree ownership is not ready\" (#14438)."
+}
+
+# True (0) when a process may still be writing in the checkout: it holds one of
+# the lock files open, or is a git process whose cwd is inside the worktree.
+# Unknown counts as live: with no /proc to read, no lock is ever taken from a
+# possible writer.
+_wt_lock_has_live_writer() {
+    local _admin="$1" _lock _p _t _c
+    [[ -d /proc/self/fd ]] || return 0
+    for _p in /proc/[0-9]*; do
+        [[ -d "$_p" ]] || continue
+        for _t in "$_p"/fd/*; do
+            [[ -L "$_t" ]] || continue
+            _c="$(readlink "$_t" 2>/dev/null || true)"
+            for _lock in index.lock HEAD.lock gitdir.lock; do
+                [[ "$_c" != "$_admin/$_lock" ]] || return 0
+            done
+        done
+        [[ "$(cat "$_p/comm" 2>/dev/null || true)" == git* ]] || continue
+        _c="$(readlink "$_p/cwd" 2>/dev/null || true)"
+        case "$_c" in "$WORKTREE_PATH"|"$WORKTREE_PATH"/*) return 0 ;; esac
+    done
+    return 1
+}
+
+# After ownership is confirmed: recover an abandoned index/HEAD/gitdir lock so
+# the checkout handed over is usable (`git add` works), keep a live writer's
+# lock, and refuse -- actionably -- when the lock cannot safely be cleared.
+_wt_reuse_recover_locks() {
+    local _admin _lock _present=false
+    _admin="$(git -C "$WORKTREE_PATH" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
+    for _lock in index.lock HEAD.lock gitdir.lock; do
+        [[ ! -e "$_admin/$_lock" ]] || _present=true
+    done
+    [[ "$_present" == "true" ]] || return 0
+    if _wt_lock_has_live_writer "$_admin"; then
+        _wt_reuse_refusal WORKTREE_LOCK_HELD \
+            "Builder reuse refused: a git lock in $_admin may belong to a live writer (or liveness could not be checked); it was left in place." \
+            "Let the running git command finish and retry. If none is running, remove the lock yourself: rm -f '$_admin'/{index,HEAD,gitdir}.lock"
+    fi
+    cleanup_partial_worktree_state "$ISSUE_NUMBER" || true
+    for _lock in index.lock HEAD.lock gitdir.lock; do
+        [[ ! -e "$_admin/$_lock" ]] || _wt_reuse_refusal WORKTREE_LOCK_UNRECOVERED \
+            "Builder reuse refused: abandoned lock $_admin/$_lock could not be cleared (worktree-cleanup unavailable or failed)." \
+            "Remove it by hand once no git process runs in $WORKTREE_PATH: rm -f '$_admin/$_lock'"
+    done
 }
 
 # --- Issue claim-lock cross-check (#8553) ------------------------------------
