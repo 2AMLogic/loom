@@ -47,9 +47,19 @@
 #               727bacad0b671fb816afccaeb0eea595bad82376), _wt_no_dotdot
 #               (repo#582 c860544654d9d282b6a87aa435297546c651de7e)
 #
-#   NOT yet ported: repo#600 (disguised-cd cwd tracking, commit
-#               7969331c85d80581c36a3beb960ed7ef73fe4459) -- the remaining
-#               item on #16442.
+#     repo#600  7969331c85d80581c36a3beb960ed7ef73fe4459
+#               disguised-cd cwd tracking: the shared static recognizer
+#               _CDWORD_AWK (cmdword_static / cd_word_class / skip_assign_words
+#               / cd_seg_class, unknown_cwd() + _LOOM_UNKNOWN_CWD) wired into
+#               parse_force_ops, resolve_stash_cwd and
+#               _extract_write_targets_scan; consumers fail closed on the
+#               UNKNOWN cwd (tags worktree-write-confinement-unknown-cwd,
+#               force-op:unknown-cwd, stash-scope:unknown-cwd).
+#               Not ported, deliberately: cmd_has_unproven_cwd_change() and the
+#               call into it from wt_write_mktemp_cd_chain_ok() (repo#597) --
+#               this copy has no cd-chain proof to harden, and its
+#               subst_heads() prerequisite is absent. The tmpfs cargo-hint
+#               consumer upstream patched does not exist in this copy.
 #
 #   Integration adaptations are listed at each port site; the load-bearing
 #   one is that the structured-heredoc branch applies only to the
@@ -2528,6 +2538,247 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 '
 
 # =============================================================================
+# STATIC COMMAND-WORD RECOGNITION FOR cwd TRACKING (repo#600, Loom #16442)
+#
+# Forward-ported from rjwalters/repo@96c5b0cc (tag v0.27.3), commit
+# 7969331c85d80581c36a3beb960ed7ef73fe4459 ("guard: recognise disguised cd
+# spellings in the cwd trackers (#600)"): _CDWORD_AWK below is that commit's
+# recognizer. Integration adaptations (everything else is verbatim):
+#   - per-character access is by split(s, C, "") arrays, never substr(s, i, 1)
+#     (#16267: a substr-per-character walk is O(n^2) on the one-true-awk, and
+#     skip_assign_words() walks a whole segment);
+#   - cmd_has_unproven_cwd_change() / wt_write_mktemp_cd_chain_ok() (repo#597)
+#     are not ported: this copy has no cd-chain proof for them to harden.
+#
+# Every cwd tracker in this file (extract_write_targets, parse_force_ops,
+# resolve_stash_cwd) used to recognise a directory change only when the command
+# word was the literal bytes `cd`. Bash runs the SAME builtin for c''d, c\d,
+# "c"d, c$()d and ${C:-c}d, so those spellings changed the real cwd while every
+# tracker kept the previous one -- and a later RELATIVE write was judged against
+# a stale (often /tmp, i.e. "harmless") cwd while it really landed in the main
+# checkout.
+#
+# This is the ONE shared recognizer all of them use. It is static on purpose:
+# it never evaluates, expands or executes anything. Two results matter:
+#
+#   cmdword_static(tok)  -- the word bash would execute, derived by
+#       shell-correct quote removal ONLY: single quotes, double quotes (with
+#       the backslash escapes bash honours inside them) and unquoted backslash
+#       escapes. Anything whose result depends on runtime state -- any `$`
+#       (parameter expansion, $(..), $((..)), ANSI-C or locale quoting), a
+#       backtick, an unquoted glob or brace character, or an unbalanced quote
+#       -- sets CMDW_UNKNOWN=1. Deleting the "harmless-looking" pieces instead
+#       is NOT sound: an unset `${C:-c}` and a bound `${C}` expand differently,
+#       and a pattern can glob to a file literally named cd.
+#
+#   cd_word_class(toks, m, start) -- classifies the COMMAND POSITION of one
+#       segment, starting at toks[start] (leading NAME=value words skipped):
+#         "cd"       a straight-line cd; CDW_IDX is the index of the cd word,
+#                    so the caller reads its argument from toks[CDW_IDX + 1].
+#         "unknown"  the cwd after this segment cannot be known statically:
+#                    the command word itself is ambiguous (see above), or a
+#                    cd sits behind a grouping / conditional / wrapper prefix
+#                    (`(`, `{`, `!`, if/then/elif/else, while/until/do, time,
+#                    builtin, command) whose scope or execution this
+#                    control-flow-insensitive scan cannot follow.
+#         ""         not a directory change.
+#
+# Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
+# `/`, so no consumer can mistake it for a real path, and it is STICKY: a
+# relative cd from it stays unknown, only an absolute (or fresh-root `$NAME`)
+# cd replaces it, and it can never inherit a previously safe temporary cwd.
+# Each consumer fails closed on it (write-confinement denies a relative write,
+# force-op and stash-scope ask).
+#
+# Words in ARGUMENT positions are never inspected here, so quoted data and
+# comments that merely mention a disguised cd (`echo "c''d x"`) stay inert.
+#
+# Scope (documented, deliberately NOT a general shell interpreter): popd,
+# eval/source, functions or aliases defined in the same command, cd inside a
+# case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
+# modelled by these trackers (repo#601). extract_write_targets() keeps its own
+# #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
+# calls this recognizer, so a grouped cd it already tracks stays tracked.
+#
+# NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
+# =============================================================================
+_CDWORD_AWK='
+function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
+function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    CMDW_UNKNOWN = 0
+    if (tok == "[" || tok == "[[") return tok
+    out = ""
+    in_s = 0
+    in_d = 0
+    n = split(tok, C, "")
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        if (in_s) {
+            if (c == SQ) in_s = 0
+            else out = out c
+            continue
+        }
+        if (in_d) {
+            if (c == DQ) { in_d = 0; continue }
+            if (c == "$" || c == BQ) { CMDW_UNKNOWN = 1; return "" }
+            if (c == "\\") {
+                if (i == n) { CMDW_UNKNOWN = 1; return "" }
+                nc = C[i + 1]
+                if (nc == "\n") { i++; continue }
+                if (nc == "$" || nc == BQ || nc == DQ || nc == "\\") { out = out nc; i++; continue }
+                out = out c
+                continue
+            }
+            out = out c
+            continue
+        }
+        if (c == SQ) { in_s = 1; continue }
+        if (c == DQ) { in_d = 1; continue }
+        if (c == "\\") {
+            if (i == n) { CMDW_UNKNOWN = 1; return "" }
+            nc = C[i + 1]
+            i++
+            if (nc == "\n") continue
+            out = out nc
+            continue
+        }
+        if (c == "$" || c == BQ || c == "*" || c == "?" || c == "[" || c == "{") {
+            CMDW_UNKNOWN = 1
+            return ""
+        }
+        out = out c
+    }
+    if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
+    return out
+}
+function cd_word_class(toks, m, start,   j, w, pre, cls) {
+    CDW_IDX = 0
+    pre = 0
+    j = start
+    while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
+    while (j <= m) {
+        w = toks[j]
+        while (substr(w, 1, 1) == "(") { w = substr(w, 2); pre = 1 }
+        if (w == "") { j++; continue }
+        if (w == "!" || w == "{" || w == "if" || w == "then" || w == "elif" || \
+            w == "else" || w == "do" || w == "while" || w == "until" || \
+            w == "time" || w == "builtin" || w == "command") {
+            pre = 1
+            j++
+            if (w == "time" && j <= m && toks[j] == "-p") j++
+            if (w == "command") {
+                while (j <= m && toks[j] ~ /^-/) {
+                    if (toks[j] ~ /[vV]/) return ""
+                    j++
+                }
+            }
+            while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
+            continue
+        }
+        break
+    }
+    if (j > m) return ""
+    cls = cmdword_static(w)
+    if (CMDW_UNKNOWN) return "unknown"
+    if (cls != "cd") return ""
+    if (pre) return "unknown"
+    CDW_IDX = j
+    return "cd"
+}
+# skip_assign_words(s) -- byte offset of the first word of segment s that is
+# NOT a leading NAME=value assignment. A whitespace split cannot find it: in
+# X=$(basename $F) cmd or X=${A:-a b} cmd the space inside the expansion
+# does not end the assignment word, so naive tokens hand a stray close paren
+# or brace to the recognizer as if it were the command (a false unknown, or a
+# missed cd). This walks quotes, dollar-paren, dollar-brace and backticks the
+# way bash delimits a word. Returns length(s) + 1 when nothing follows the
+# assignments, including an unterminated construct (the rest of the segment is
+# then not a command).
+function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    n = split(s, C, "")
+    i = 1
+    while (1) {
+        while (i <= n && (C[i] == " " || C[i] == "\t")) i++
+        if (i > n) return n + 1
+        if (substr(s, i) !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return i
+        lvl = 0
+        split("", qs)
+        split("", par)
+        split("", kind)
+        qs[0] = ""
+        while (i <= n) {
+            c = C[i]
+            nx = (i < n) ? C[i + 1] : ""
+            q = qs[lvl]
+            if (lvl == 0 && q == "" && (c == " " || c == "\t")) break
+            if (q == SQ) { if (c == SQ) qs[lvl] = ""; i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (c == BQ && lvl > 0 && kind[lvl] == "B") { lvl--; i++; continue }
+            if (q == DQ) {
+                if (c == DQ) { qs[lvl] = ""; i++; continue }
+            } else {
+                if (c == SQ) { qs[lvl] = SQ; i++; continue }
+                if (c == DQ) { qs[lvl] = DQ; i++; continue }
+                if (lvl > 0 && kind[lvl] == "P") {
+                    if (c == "(") { par[lvl]++; i++; continue }
+                    if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
+                }
+                if (lvl > 0 && kind[lvl] == "C") {
+                    if (c == "{") { par[lvl]++; i++; continue }
+                    if (c == "}") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
+                }
+            }
+            if (c == "$" && (nx == "(" || nx == "{")) {
+                lvl++
+                qs[lvl] = ""
+                par[lvl] = 0
+                kind[lvl] = (nx == "(") ? "P" : "C"
+                i += 2
+                continue
+            }
+            if (c == BQ) {
+                lvl++
+                qs[lvl] = ""
+                par[lvl] = 0
+                kind[lvl] = "B"
+                i++
+                continue
+            }
+            i++
+        }
+        if (i > n) return n + 1
+    }
+}
+# cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
+# already stripped; whitespace inside quotes masked by mask_ws() when the
+# caller has it, raw otherwise). Same result as cd_word_class(); the words
+# from the command word on are left in the global CT[] (unmasked), so for "cd"
+# the argument is CT[CDW_IDX + 1].
+function cd_seg_class(mseg,   off, cm, j) {
+    split("", CT)
+    off = skip_assign_words(mseg)
+    if (off > length(mseg)) return ""
+    cm = split(substr(mseg, off), CT, /[ \t]+/)
+    if (cm < 1) return ""
+    for (j = 1; j <= cm; j++) CT[j] = cmdw_unmask(CT[j])
+    return cd_word_class(CT, cm, 1)
+}
+function cmdw_unmask(s) {
+    gsub(sprintf("%c", 2), " ", s)
+    gsub(sprintf("%c", 3), "\t", s)
+    return s
+}
+'
+# Shell-side spelling of unknown_cwd() above -- the two MUST stay byte-equal.
+_LOOM_UNKNOWN_CWD=$'\016LOOM_UNKNOWN_CWD'
+
+# =============================================================================
 # COMMAND-PREFIX WORDS (shared, #15523) — cmd_is_keyword() / cmd_is_launcher()
 # / cmd_is_prefix().
 #
@@ -4940,7 +5191,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
 parse_force_ops() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -5192,7 +5443,7 @@ parse_force_ops() {
         if (l == 0) l = match_assignword(seg)
         return l
     }
-    BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = "" }
+    BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd() }
                                        # SEP is non-whitespace so bash read
                                        # does not trim an empty cpath.
                                        # cd_proven (#6724) tracks whether a
@@ -5357,20 +5608,29 @@ parse_force_ops() {
             # cdarg, exactly mirroring extract_write_targets (#5372) — UNLESS
             # resolve_var() (#6152) resolves toks[2] to a proven value first,
             # in which case that resolved value is cdarg instead.
-            if (toks[1] == "cd") {
-                if (m >= 2 && toks[2] != "" && toks[2] != "-") {
-                    cdunq = strip_cd_quoting(toks[2])
+            #
+            # The command word goes through the shared static recognizer
+            # (repo#600, _CDWORD_AWK): c\d / "c"d are the cd builtin too, and
+            # a word this scan cannot resolve (c$()d, ${C:-c}d, a cd behind a
+            # group or conditional) makes the cwd UNKNOWN, which the caller
+            # turns into an ask instead of judging a stale cwd.
+            cdk = cd_seg_class(seg)
+            if (cdk == "unknown") { curcwd = UNK; continue }
+            if (cdk == "cd") {
+                ci = CDW_IDX; cdtok = CT[ci + 1]
+                if (cdtok != "" && cdtok != "-") {
+                    cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
                     if (cdresolved != cdunq) {
                         cdarg = cdresolved   # #6152: proven $VAR resolution
                     } else {
-                        cdarg = expand_cd_arg(toks[2], home)   # #5315
+                        cdarg = expand_cd_arg(cdtok, home)   # #5315
                     }
                     cdclass = strip_cd_quoting(cdarg)   # #5372
                     if (cdclass ~ /^\//) {
                         curcwd = cdarg
                         cd_proven = 1   # #6724
-                    } else if (curcwd != "") {
+                    } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                         cd_proven = 1   # #6724
                     }
@@ -5401,6 +5661,12 @@ parse_force_ops() {
                 break
             }
             if (k > m) continue
+            # A RELATIVE -C (or none at all) is resolved by git against the
+            # process cwd, so from an unknown cwd it is unknown too (repo#600).
+            # An empty cpath would otherwise fall back to the raw hook cwd.
+            if (curcwd == UNK && cpath != UNK) {
+                if (cpath == "" || strip_cd_quoting(expand_cd_arg(cpath, home)) !~ /^\//) cpath = UNK
+            }
             subcmd = toks[k]
             # headcpath is used ONLY for "@HEAD@"-target lines: an explicit
             # -C always wins; otherwise fall back to the cd-tracked curcwd
@@ -5500,8 +5766,8 @@ parse_force_ops() {
 # false-NEGATIVE direction out of this issue's scope) — only a `cd <dir>`
 # prefix is.
 resolve_stash_cwd() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
-    BEGIN { curcwd = startcwd; found = 0 }
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    BEGIN { curcwd = startcwd; found = 0; UNK = unknown_cwd() }
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -5532,13 +5798,25 @@ resolve_stash_cwd() {
             # uses strip_cd_quoting() (#5363/#5372) so a fully or partially
             # quoted absolute argument is not misclassified as relative;
             # curcwd is still built from the RAW cdarg (#5372).
-            if (toks[1] == "cd") {
-                if (m >= 2 && toks[2] != "" && toks[2] != "-") {
-                    cdarg = expand_cd_arg(toks[2], home)   # #5315
+            #
+            # Shared static command-word recognizer (repo#600, _CDWORD_AWK):
+            # a disguised spelling of cd is still cd, and an unresolvable
+            # command word (or a cd behind a group/conditional) leaves the
+            # cwd UNKNOWN -- the caller then asks rather than judging a stale
+            # cwd. Relative cd from UNKNOWN stays unknown; a relative -C /
+            # --git-dir is prefixed with the sentinel, which the caller
+            # detects. wseg (whitespace in quotes masked) is passed so a
+            # quoted cd argument with a space stays ONE word (#6552).
+            cdk = cd_seg_class(wseg)
+            if (cdk == "unknown") { curcwd = UNK; continue }
+            if (cdk == "cd") {
+                ci = CDW_IDX; cdtok = CT[ci + 1]
+                if (cdtok != "" && cdtok != "-") {
+                    cdarg = expand_cd_arg(cdtok, home)   # #5315
                     cdclass = strip_cd_quoting(cdarg)   # #5372
                     if (cdclass ~ /^\//) {
                         curcwd = cdarg
-                    } else if (curcwd != "") {
+                    } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
                 }
@@ -10663,7 +10941,7 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -10676,6 +10954,7 @@ _extract_write_targets_scan() {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -10761,6 +11040,16 @@ _extract_write_targets_scan() {
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
 
+            # repo#600: the PREVIOUS segment ran a command word this scan
+            # cannot resolve (see pend_unknown below), so the cwd for this
+            # and every later segment is unknown. Applied here, at the top of
+            # the next iteration, rather than at the bottom of the previous
+            # one, so none of the many `continue`s in between can skip it and
+            # the previous segment own writes were already emitted against
+            # the cwd they really ran in. An unmatched `)` restore below can
+            # still replace it with the pre-group cwd (a real restore).
+            if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
+
             # GROUPING OPENERS AND CLOSERS AROUND A `cd` (#12082). The cd
             # tracker below only fires when the segment WORD is `cd`, so
             # `( cd /tmp/x && echo hi > a.txt )` and `{ cd /tmp/x; ...; }` were
@@ -10793,6 +11082,18 @@ _extract_write_targets_scan() {
                 if (_pc > _po) sw_pending = _pc - _po
             }
             if (seg == "") continue
+
+            # repo#600: classify the command position BEFORE the assignment
+            # stripping below, on the quote-masked segment, with the shared
+            # recognizer (_CDWORD_AWK). The leading `(` / `{ ` of a group was
+            # already stripped above (#12082 tracks those), so only a cd behind
+            # `!`/if/then/while/time/builtin/command and an unresolvable
+            # command word come back "unknown". The naive `NAME=[^ \t]*` strip
+            # below splits `X=$(basename $F) cmd` inside the substitution;
+            # skip_assign_words() does not.
+            cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            pend_unknown = (cdk == "unknown")
+            cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
@@ -10863,9 +11164,17 @@ _extract_write_targets_scan() {
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
-            if (toks[1] == "cd" || (toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
-                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd }
-                if (m >= 2 && toks[2] != "" && toks[2] != "-") {
+            # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
+            # replaces the old literal `toks[1] == "cd"` test. A statically
+            # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
+            # exactly like the literal word, reading its argument from the
+            # token after it (cdtok, computed above). pushd keeps its own
+            # literal-word arm. An unprovable command word sets pend_unknown,
+            # which turns curcwd into the UNKNOWN sentinel for LATER segments
+            # (this segment own redirections open in the old cwd).
+            if (cdk == "cd" || (toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
+                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
                     # #6152 fix for its own `-C`/`cd` capture points): try
@@ -10891,12 +11200,12 @@ _extract_write_targets_scan() {
                     # cdresolved comes back byte-identical to cdunq, so this
                     # falls through to EXACTLY the pre-#7294 code path --
                     # same fail-closed behavior, unchanged.
-                    cdunq = strip_cd_quoting(toks[2])
+                    cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
                     if (cdresolved != cdunq) {
                         cdarg = cdresolved   # #7294: proven $VAR resolution
                     } else {
-                        cdarg = expand_cd_arg(toks[2], home)   # #5315
+                        cdarg = expand_cd_arg(cdtok, home)   # #5315
                     }
                     # Quote-aware absolute/relative CLASSIFICATION only
                     # (#4933, widened to a PARTIALLY quoted argument by
@@ -10972,7 +11281,7 @@ _extract_write_targets_scan() {
                         cdclass ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}(\/.*)?$/ || \
                         cdclass ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/) {
                         curcwd = cdarg
-                    } else if (curcwd != "") {
+                    } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
                 }
@@ -12474,6 +12783,32 @@ if worktree_isolation_guard_enabled && \
         _wtarget=$(expand_leading_tilde "$_wtarget")
 
         # -------------------------------------------------------------
+        # Unknown cwd (repo#600). extract_write_targets() emits the
+        # _LOOM_UNKNOWN_CWD sentinel as the cwd once a segment ran a command
+        # word it cannot resolve statically (c$()d, ${C:-c}d, $X, a glob) or
+        # a cd behind a conditional prefix: bash may have changed directory
+        # there, so a RELATIVE write after it lands somewhere this guard
+        # cannot name -- possibly the main checkout, even when the previous
+        # tracked cwd was /tmp or a proven mktemp directory. Fail closed for a
+        # relative target; an absolute one, a `$NAME`-rooted one (judged by
+        # the root-unknown rules below), and the no-isolation case keep their
+        # existing treatment.
+        # -------------------------------------------------------------
+        if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
+            mark_expandable_dollars "$_wtarget"
+            if [[ "$_MARKED_TOKEN" != $'\001'* ]]; then
+                _wclassify="$_wtarget"
+                strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
+                if [[ "$_wclassify" != /* ]]; then
+                    if _wt_isolation_in_play; then
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                    fi
+                    continue
+                fi
+            fi
+        fi
+
+        # -------------------------------------------------------------
         # Unresolved `$…` write targets must fail CLOSED, in every cwd (#4921)
         #
         # extract_write_targets() never expands variables; a target it cannot
@@ -12894,6 +13229,14 @@ if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
                 [[ -z "$_ftarget" ]] && _ftarget="@HEAD@"
                 _fcwd="$_fcpath"
                 [[ -z "$_fcwd" ]] && _fcwd="$CWD"
+                # repo#600: a command word parse_force_ops() could not resolve
+                # statically (a disguised/expanded cd spelling, a cd inside a
+                # conditional) left the cwd UNKNOWN, so neither the branch
+                # identity nor the out-of-tree exemption can be judged -- ask,
+                # never silently allow.
+                if [[ "$_fcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
+                    ask "Command requires confirmation: $COMMAND (force operation after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the branch it acts on is unknown)" "force-op:unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN
+                fi
                 # Shell-accurate quote removal for cwd RESOLUTION (#5372,
                 # mirrors write-confinement's _wcwdclassify split at
                 # #4933/#4926). parse_force_ops() deliberately threads
@@ -14806,6 +15149,18 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
     if [[ -n "$CWD" ]]; then
         _stash_effective_cwd=$(resolve_stash_cwd "$COMMAND_NO_COMMENT" "$CWD") || _mask_failed resolve_stash_cwd "$?"
         [[ -z "$_stash_effective_cwd" ]] && _stash_effective_cwd="$CWD"
+    fi
+    # repo#600: resolve_stash_cwd() reports the _LOOM_UNKNOWN_CWD sentinel
+    # once a command word it cannot resolve statically -- a disguised/expanded
+    # spelling of cd, a cd inside a conditional -- may have moved the cwd.
+    # Scope is then unknowable: a recovery asks; a create stays allowed,
+    # exactly like a create anywhere the redirect cannot name a lossless
+    # per-issue replacement.
+    if [[ "$_stash_effective_cwd" == "$_LOOM_UNKNOWN_CWD"* ]]; then
+        if [[ "$_stash_is_recover" == true ]]; then
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the checkout whose stash stack it touches is unknown)" "stash-scope:unknown-cwd"  # scan-reads: COMMAND_STASH_SCAN
+        fi
+        _stash_effective_cwd=""
     fi
     # Shell-accurate quote removal for cwd RESOLUTION (#5372, mirrors
     # write-confinement's _wcwdclassify split at #4933/#4926 and the
