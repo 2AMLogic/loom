@@ -73,6 +73,7 @@ pub(crate) mod fleet_send;
 pub(crate) mod forge_action;
 mod forge_calls_cmd;
 mod forge_identity_cmd;
+pub(crate) use forge_identity_cmd::collaborator_permission;
 pub(crate) mod forge_inventory_cmd;
 mod forge_merge_queue_cmd;
 mod forge_operator_holds;

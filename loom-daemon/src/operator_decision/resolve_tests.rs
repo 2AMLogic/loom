@@ -1,7 +1,7 @@
 use super::*;
 use crate::comment_trust::TrustPolicy;
 use crate::forge_identity::FleetLogins;
-use crate::operator_decision::resolution::tests::body;
+use crate::operator_decision::resolution::tests::{body, graphql_history};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -14,6 +14,7 @@ struct State {
     comments: Vec<(u64, Value)>,
     /// The body's edit history, any order (the fallback sorts it).
     history: Vec<BodyEdit>,
+    permissions: HashMap<(String, String), String>,
     /// Author JSON stamped on a comment this fake posts.
     poster: Value,
     log: Vec<String>,
@@ -42,6 +43,13 @@ impl ResolveForge for Fake {
         let mut s = self.0.borrow_mut();
         s.log.push("history".into());
         Ok(s.history.clone())
+    }
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        self.0
+            .borrow()
+            .permissions
+            .get(&(repo.to_owned(), login.to_owned()))
+            .cloned()
     }
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
         let mut s = self.0.borrow_mut();
@@ -318,6 +326,22 @@ fn a_ruling_that_replaced_the_block_resolves_from_the_history() {
 }
 
 #[test]
+fn resolve_recovers_a_graphql_edit_by_a_repository_writer() {
+    let s = state(operator());
+    {
+        let mut state = s.borrow_mut();
+        state.view.body = ruled_body();
+        state.history = graphql_history("repo-writer", "User", &body("w"));
+        state
+            .permissions
+            .insert(("acme/widgets".into(), "repo-writer".into()), "write".into());
+    }
+    let o = run(&s, &req("keep"), &mut yes);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("VERIFIED=true"), "{}", o.out);
+}
+
+#[test]
 fn no_block_and_no_recoverable_history_refuses_naming_the_fix() {
     let s = state(operator());
     s.borrow_mut().view.body = "just a ruling, the block is gone".into();
@@ -567,6 +591,10 @@ impl ResolveForge for MultiRepoFake {
 
     fn body_history(&mut self, _: u64) -> Result<Vec<BodyEdit>, String> {
         Ok(Vec::new())
+    }
+
+    fn collaborator_permission(&mut self, _: &str, _: &str) -> Option<String> {
+        unreachable!("this forge returns an empty edit history")
     }
 
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
@@ -1791,6 +1819,9 @@ impl ResolveForge for DriftingFake {
     }
     fn body_history(&mut self, issue: u64) -> Result<Vec<BodyEdit>, String> {
         self.inner.body_history(issue)
+    }
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        self.inner.collaborator_permission(repo, login)
     }
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
         self.inner.post_comment(issue, b)
