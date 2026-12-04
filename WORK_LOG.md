@@ -19,6 +19,43 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-03
 
+- **Issue #16546** (closed): Consolidate 26 duplicated WorkspaceRegistry::load_default + effective_roots chains in loom-daemon
+- **PR #16595**: refactor: add WorkspaceRegistry load_effective_roots helpers
+- **PR #16676**: feat: gate champion and guide role ticks on empty work queues
+- **Issue #16467** (closed): Port Loom's masking and --body @path evasion fixes upstream to Repo Skills
+- **Issue #16709** (closed): Judge: collect and verify two runtime-attributed approvals for one protected PR head
+- **PR #16723**: feat(judge): record each verdict's runtime and prove two-runtime approvals
+- **PR #16739**: fix(fleet-dispatch): REFUSE_REASONS holds 23 tokens; main does not compile
+- **Issue #16726** (closed): Copy-mode install verification skips edited and deleted commands under repository-owned directory links
+- **PR #16731**: fix(verify-install): exempt files only under recorded managed links
+- **Issue #14376** (closed): Refuse a peer-owned claim before handing a new worktree to a Builder
+- **PR #14384**: fix: require native ownership before handing a fresh worktree to a Builder
+- **Issue #16398** (closed): Linked install mode: make rendered .loom/CLAUDE.md and AGENTS.md install-independent
+- **PR #16426**: refactor: drop install date and link rebase from .loom guides
+- **Issue #16325** (closed): Resync waiver fails closed on .github/labels.yml and .gitignore — files resync-installed.sh writes itself
+- **PR #16344**: fix: prove labels.yml and .gitignore as the resync's own rewrites in the waiver
+- **Issue #16118** (closed): resync: loom_source_remote still churns per host (scp form + stale owner) on the native resync path
+- **PR #16121**: fix: stamp loom_source_remote in canonical form at install time
+- **Issue #16315** (closed): OTLP collector test does its own release-profile compile on every PR: reuse a build that already exists
+- **PR #16356**: ci: run the OTLP collector test inside backend-tests and release-build
+- **Issue #16376** (closed): Rotate the per-host OpenCode database: 12.8 GB after three days, 88% is message.updated event snapshots, nothing prunes it
+- **PR #16416**: feat: rotate the per-host OpenCode session store into a verified archive
+- **Issue #16319** (closed): Rust cache is over the 10 GB cap and about 60% stale generations
+- **PR #16342**: feat(ci): add workflow pruning superseded rust-cache generations
+- **Issue #16320** (closed): Version Bump on Merge failed 47 times on 2026-11-30: find the cause
+- **PR #16327**: ci: notify once per failure streak when version bump fails
+- **Issue #16629** (closed): Remove the daily cargo-audit / cargo-deny advisories scan from ci-daily; fleet scanning moves to 2am
+- **PR #16634**: chore: remove daily cargo-audit and cargo-deny advisories scans
+- **Issue #16318** (closed): release.yml repeats 'Decode released binary telemetry' that the gating CI run already ran on the same commit
+- **PR #16328**: ci: note why the release decode step is not a duplicate of ci.yml's otlp-collector job
+- **Issue #16729** (closed): Resolve installed sweep prompts in the commit-attribution test
+- **Issue #16721** (closed): Trace and fix Judge sessions launched on Codex with CI already pending
+- **PR #16727**: judge gate: hold a head whose required context never registered (#16721)
+- **PR #16725**: fleet-dispatch: captain compares step inputs on the no-progress hold (part 1 of #16722)
+- **Issue #16720** (closed): Report targeted Champion outcomes on the loom.sweep span
+- **PR #16724**: Champion steps record their outcome class, reason and gate on loom.sweep
+- **Issue #16711** (closed): Ratify on approving EE and market keys and document the post-merge veto
+- **PR #16714**: Ratify on approving EE and market keys and document the post-merge veto
 - **Issue #16706** (closed): Remove stale MCP sections from docs/guides/testing.md (document six removed tools)
 - **PR #16707**: docs: remove stale MCP sections from the testing guide
 - **PR #16688**: fix(merge-queue): keep broker-required merges off private clones

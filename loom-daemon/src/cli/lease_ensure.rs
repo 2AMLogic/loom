@@ -580,10 +580,11 @@ impl LeaseEnsureArgs {
     }
 
     /// A dispatched claim. Without `--require-ownership` the marker alone is
-    /// enough (#8193). Strict admission (#14376) also checks that the live lease
-    /// is the dispatched claimant's own: a sibling that acquired the claim after
-    /// the original lease lapsed must not be admitted on the strength of the
-    /// inherited marker.
+    /// enough (#8193). On GitHub, strict admission (#14376) verifies that the
+    /// dispatched claimant still holds the live lease. Gitea trusts the marker
+    /// as described in the [Gitea Builder lease contract].
+    ///
+    /// [Gitea Builder lease contract]: https://github.com/2AMLogic/loom/blob/main/defaults/docs/lease-record.md#builder-leases-on-a-gitea-checkout-14941
     fn dispatched_outcome(&self, env: &SessionEnv) -> Outcome {
         if !self.require_ownership || env.lease_rows_unsupported {
             return Outcome::AlreadyDispatched;
