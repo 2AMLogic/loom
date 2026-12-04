@@ -1124,6 +1124,7 @@ fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
                 record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,
+                retired_removed: Vec::new(),
             },
             "{name}"
         );
