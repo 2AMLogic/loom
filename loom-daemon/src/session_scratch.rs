@@ -223,25 +223,20 @@ pub fn resolve_root(
     let Some(repo) = repo_root else {
         return default_root_or_no_home(home, None);
     };
-    let effective = config_resolver::resolve_effective_config(repo);
-    match config_resolver::get_path(&effective, ROOT_CONFIG_KEY) {
-        Some(Value::String(s)) if !s.is_empty() => screened(
-            PathBuf::from(s),
-            RootSource::Config,
-            config_resolver::source_of(repo, ROOT_CONFIG_KEY),
-            home,
-            repo_root,
-        ),
+    match config_resolver::resolve_key_with_source(repo, ROOT_CONFIG_KEY) {
+        Some((Value::String(s), origin)) if !s.is_empty() => {
+            screened(PathBuf::from(s), RootSource::Config, Some(origin), home, repo_root)
+        }
         // An empty string is "unset" for the hook's getter, so the default
         // applies beneath it.
-        Some(Value::String(_)) | None | Some(Value::Null) => {
+        Some((Value::String(_) | Value::Null, _)) | None => {
             default_root_or_no_home(home, repo_root)
         }
         // Any other value is what the hook's `jq -r` hands its `== /*` test as
         // a bare word: not a root, so the carve-out goes inert.
-        Some(_) => ResolvedRoot {
+        Some((_, origin)) => ResolvedRoot {
             source: RootSource::Config,
-            origin: config_resolver::source_of(repo, ROOT_CONFIG_KEY),
+            origin: Some(origin),
             value: None,
             root: Err(RootRejection::Relative),
         },

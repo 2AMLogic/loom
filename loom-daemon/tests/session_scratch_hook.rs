@@ -30,6 +30,7 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 
+mod common;
 mod exec_support;
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_loom-daemon");
@@ -169,9 +170,10 @@ impl Fixture {
         command: &str,
         session: Option<&str>,
         root: Option<&Path>,
+        cwd: &Path,
     ) -> (String, String) {
         let mut input =
-            json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo});
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd});
         if let Some(s) = session {
             input["session_id"] = Value::from(s);
         }
@@ -221,7 +223,7 @@ impl Fixture {
         session: Option<&str>,
         root: Option<&Path>,
     ) -> (String, String) {
-        self.hook(WORKFLOW_HOOK, command, session, root)
+        self.hook(WORKFLOW_HOOK, command, session, root, &self.repo)
     }
 
     fn rm_hook(
@@ -230,7 +232,7 @@ impl Fixture {
         session: Option<&str>,
         root: Option<&Path>,
     ) -> (String, String) {
-        self.hook(DESTRUCTIVE_HOOK, command, session, root)
+        self.hook(DESTRUCTIVE_HOOK, command, session, root, &self.repo)
     }
 
     /// A dep-less crate; `cargo build` into `target` must produce its binary.
@@ -367,6 +369,73 @@ fn chain_under_a_config_tier_root() {
     // Neither the helper nor the hooks are told the root by env: all three
     // read the same tier file.
     exercise_chain(&f, None, &root);
+}
+
+#[test]
+fn cargo_hook_agrees_with_helper_from_a_symlinked_or_relative_subdirectory() {
+    let f = Fixture::new();
+    // Inside ~/.cache so that a build needs the session's ownership proof.
+    let root = f.home.join(".cache/configured-volume");
+    std::fs::create_dir(f.repo.join(".loom")).unwrap();
+    let config = json!({"guards": {"scratchRoot": root}});
+    std::fs::write(f.repo.join(".loom/config.json"), config.to_string()).unwrap();
+    let src = f.repo.join("src");
+    let alias = f.root.path().join("src-link");
+    std::fs::create_dir(&src).unwrap();
+    std::os::unix::fs::symlink(&src, &alias).unwrap();
+
+    // Both commands run inside src/. Pass each spelling explicitly, just
+    // as the hook forwards its input cwd to the guard CLI.
+    let f = Fixture { repo: src, ..f };
+    for cwd in [alias.as_path(), Path::new(".")] {
+        let out = Fixture::output(
+            f.command(DAEMON)
+                .args(["scratch", "dir", "cargo-target", "--cwd"])
+                .arg(cwd)
+                .env("CLAUDE_CODE_SESSION_ID", SID),
+        );
+        assert!(out.status.success(), "{cwd:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let child = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end());
+        assert_eq!(child, root.join(SID).join("cargo-target"));
+        let build = format!("cargo build --target-dir {}", child.display());
+        for (session, expected) in [(SID, "allow"), (PEER, "deny")] {
+            let (decision, reason) = f.hook(WORKFLOW_HOOK, &build, Some(session), None, cwd);
+            assert_eq!(decision, expected, "{cwd:?}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn guards_status_names_the_tracked_tier_that_supplied_the_scratch_root() {
+    for (value, rejected) in [(json!("/volumes/build/scratch"), false), (json!(42), true)] {
+        let f = Fixture::new();
+        let machine = json!({"guards": {"scratchRoot": f.external_root()}});
+        std::fs::write(f.root.path().join("defaults.json"), machine.to_string()).unwrap();
+        let git = |args: &[&str]| common::git(&f.repo, args);
+        git(&["commit", "--allow-empty", "-qm", "before repo config"]);
+        std::fs::create_dir(f.repo.join(".loom")).unwrap();
+        let config = json!({"guards": {"scratchRoot": value}});
+        std::fs::write(f.repo.join(".loom/config.json"), config.to_string()).unwrap();
+        git(&["add", ".loom/config.json"]);
+        git(&["commit", "-qm", "set scratch root"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        git(&["checkout", "-q", "--detach", "HEAD^"]);
+
+        let out = Fixture::output(f.command(DAEMON).args(["guards", "status", "--json"]));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let scratch = &report["scratch"];
+        assert_eq!(scratch["origin"], ".loom/config.json");
+        assert_eq!(scratch["rejected"].is_string(), rejected);
+        if !rejected {
+            assert_eq!(scratch["root"], value);
+        }
+    }
 }
 
 #[test]

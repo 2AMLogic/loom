@@ -241,7 +241,9 @@ impl Context {
 /// it belongs to (a linked worktree's `gitdir:` pointer followed back). No
 /// `git` subprocess: this runs on a hook's hot path.
 fn git_roots(start: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut cur = normalize(start);
+    // The hook can pass "." or a symlink to a subdirectory whose lexical
+    // ancestors are outside the checkout. Walk the directory Git would see.
+    let mut cur = start.canonicalize().unwrap_or_else(|_| normalize(start));
     loop {
         let dot_git = cur.join(".git");
         if dot_git.is_dir() {
