@@ -672,3 +672,51 @@ fn the_hold_comment_opens_with_the_reason_then_the_record_then_the_evidence() {
     assert!(blind.contains("CI at this head could not be read"), "{blind}");
     assert!(blind.contains("(default 3; currently 2)"), "{blind}");
 }
+
+/// #16721: a required context with no check run and no status on the head
+/// is pending the way `forge wait-checks` reads it, stamped with when CI
+/// began there: young inside the window, stuck past it. A head with no CI
+/// rows, a required set that is all present, and the authorization context
+/// keep the old answer.
+#[test]
+fn a_required_context_that_never_registered_is_pending_from_when_ci_began() {
+    let page = |name: &str, at: i64| {
+        serde_json::json!({"total_count": 1, "check_runs": [
+            {"name": name, "status": "completed", "conclusion": "success",
+             "started_at": t(at).to_rfc3339()}]})
+    };
+    let statuses = serde_json::json!({"state": "pending", "statuses": []});
+    let state = |checks: Value, required: &[&str], now: i64| {
+        let required: Vec<String> = required.iter().map(|s| (*s).to_string()).collect();
+        ci_state_required(HEAD, t(now), &required, |kind, _| match kind {
+            CiRead::CheckRuns => Some(checks.clone()),
+            CiRead::CommitStatus => Some(statuses.clone()),
+        })
+    };
+    // sky130-ble-baseband PR #301: only CodeQL ran; `sim` never registered.
+    assert_eq!(state(page("CodeQL", 0), &["sim"], 1), CiState::Young);
+    assert_eq!(state(page("CodeQL", 0), &["sim"], PENDING_EXEMPT_HOURS), CiState::Stuck);
+    // Present, or nothing required: concluded CI is settled as before.
+    assert_eq!(state(page("sim", 0), &["sim"], 1), CiState::Settled);
+    assert_eq!(state(page("CodeQL", 0), &[], 1), CiState::Settled);
+    // The authorization context is an output of approval, never awaited.
+    let auth = crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+    assert_eq!(state(page("CodeQL", 0), &[auth], 1), CiState::Settled);
+    // No CI rows at all: nothing registered yet is not a missing context.
+    let empty = serde_json::json!({"total_count": 0, "check_runs": []});
+    assert_eq!(state(empty, &["sim"], 1), CiState::Settled);
+    // A legacy status carries the context too.
+    let by_status = serde_json::json!({"state": "success", "statuses": [
+        {"context": "sim", "state": "success", "created_at": t(0).to_rfc3339()}]});
+    let s = ci_state_required(HEAD, t(1), &["sim".to_string()], |kind, _| match kind {
+        CiRead::CheckRuns => Some(page("CodeQL", 0)),
+        CiRead::CommitStatus => Some(by_status.clone()),
+    });
+    assert_eq!(s, CiState::Settled);
+    // `ci_state` reads no required set at all.
+    let plain = ci_state(HEAD, t(1), |kind, _| match kind {
+        CiRead::CheckRuns => Some(page("CodeQL", 0)),
+        CiRead::CommitStatus => Some(statuses.clone()),
+    });
+    assert_eq!(plain, CiState::Settled);
+}

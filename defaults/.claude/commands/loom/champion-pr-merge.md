@@ -1404,7 +1404,9 @@ It is eligible only when **all** hold, each read live in this pass:
   renders (a `{{PLACEHOLDER}}` substituted on copy) never byte-matches and holds.
   `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
   keeps the rjwalters/repo#733 guard-wiring PRs held;
-- every changed file is under `.loom/`, `.claude/` or `.agents/skills/`. A merge-gate path (the
+- every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
+  co-owned files a resync rewrites through a managed block, `.github/labels.yml` and `.gitignore`,
+  which the next bullet proves on their diff instead (#16325). A merge-gate path (the
   daemon's `GATE` list: `champion*`, `judge*`, `merge-pr.sh`, `merge_pr*`, `verdict*`,
   comment-trust files, `config.json`) is no longer refused outright: it is byte-checked like any
   kept-set file, and when any gate path is among the changed files the tag must additionally be a
@@ -1417,6 +1419,20 @@ It is eligible only when **all** hold, each read live in this pass:
   gate). Both proofs — the daemon's strict landing and Champion's non-strict waiver — apply this
   same gate rule; they differ only in scope (strict byte-checks every changed file, not just the
   kept set);
+- `.github/labels.yml` and `.gitignore` (#16325) have no `defaults/` counterpart to byte-compare — a
+  consumer keeps its own labels and ignore rules in both — so each is proved instead to be exactly
+  the resync's own rewrite of the base, in both proofs: **`.github/labels.yml`** must carry one
+  well-formed `# BEGIN LOOM LABELS` / `# END LOOM LABELS` pair at the base, every byte outside it
+  unchanged at the head, and the head's block byte-identical to the block of
+  `defaults/.github/labels.yml` at the tag (`refresh_labels_block()`'s rule); **`.gitignore`** at the
+  head must be the base plus added lines only, each one a pattern of the running daemon's
+  `EPHEMERAL_PATTERNS` (`update-gitignore`'s rule), so a daemon older than the tag holds, unable to
+  vouch for a pattern it does not know. A change outside the labels block, a malformed or absent
+  marker pair at the base, a block that differs from the tag's, a dropped, moved or changed
+  `.gitignore` line, an added line that is not a Loom runtime pattern, a removal or rename of either
+  file, or an unreadable base, head or tag file holds, and the reason names the file. A first-time
+  block — the file added, or the block appended because the base had no markers — is not waived. The
+  Repo Skills variant is unchanged;
 - `.loom/install-metadata.json` at the PR head has `loom_version` equal to `<X.Y.Z>`, and
   `refs/tags/v<X.Y.Z>` exists in `2AMLogic/loom`;
 - the files read is complete (count equals `changed_files`) and at least one changed file is a
@@ -2547,7 +2563,7 @@ A FAIL skips Steps 2-3 for this PR this pass in **every** one of those states, i
 ### `ratification`: Ratification Hold (#12992)
 - [ ] No spec/decision file in the PR declares that merging it ratifies it
 
-Run [`champion-ratification-hold.md`](champion-ratification-hold.md)'s tick on every PR that reaches this point, whatever `merge-risk` and `critical-files` returned. It asks `loom-daemon champion-hold ratification --pr <N>` (a mechanical detector over the PR's head contents, never merge-risk judgment) and owns a **hard hold**: `loom:blocked` + a reason-only park record + its own markers, notice "merging ratifies; the operator approves". It is **never waived**: `standing_auth_eval` is not consulted for it, no `champion.standingAuthorizations` class clears it, `loom:auto-merge-ok` and `merge-risk`'s release phrases do not release it, and a hand-removed `loom:blocked` is put back. Only a trusted non-bot comment opening `clear the hold —` releases it. When the tick sets `SKIP_REMAINING=true` (`hold`, `stands`, `defer`) skip Steps 2-3 for this PR this pass.
+Run [`champion-ratification-hold.md`](champion-ratification-hold.md)'s tick on every PR that reaches this point, whatever `merge-risk` and `critical-files` returned. It asks `loom-daemon champion-hold ratification --pr <N>` (a mechanical detector over the PR's head contents, never merge-risk judgment) and owns a **hard hold**: `loom:blocked` + a reason-only park record + its own markers, notice "merging ratifies; the reviewer keys approve". It is **never waived**: `standing_auth_eval` is not consulted for it, no `champion.standingAuthorizations` class clears it, `loom:auto-merge-ok` and `merge-risk`'s release phrases do not release it, and a hand-removed `loom:blocked` is put back. Only both trusted reviewer keys approving the current head (`action=keys`, #16711; no operator sign-off, 24 h post-merge veto) or a trusted non-bot comment opening `clear the hold —` releases it. When the tick sets `SKIP_REMAINING=true` (`hold`, `stands`, `defer`) skip Steps 2-3 for this PR this pass.
 
 ### `mergeable`: Merge Conflict Check
 - [ ] PR is mergeable (no conflicts with base branch)
@@ -3617,6 +3633,8 @@ esac
 case "$MERGE_RC ${QOUT%%$'\n'*}" in "0 "*) ;; # direct: merge-pr.sh below
   "7 LOOM-MERGE-QUEUE-"QUEUED*|"7 LOOM-MERGE-QUEUE-"DROPPED*|"7 LOOM-MERGE-QUEUE-"HANDED-OFF*|\
   "7 LOOM-MERGE-QUEUE-"MERGED*) echo "$QOUT (rc=$QRC)" ;; # queue protocol working: silent
+  # #16588: this session's checkout cannot resolve or probe the status broker the repository requires — a placement miss. Nothing was granted, posted or enqueued, and the PR is not the problem: no PR notice. Single-PR step: outcome=requeued reason=broker_unavailable.
+  "7 LOOM-MERGE-QUEUE-REFUSED pr=$PR_NUMBER reason=broker_unavailable") MERGE_RC=7; echo "CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE pr=$PR_NUMBER: $(printf '%s' "$QOUT" | head -n2 | tr '\n' ' ')(rc=$QRC)" ;;
   *) QWHY="$(printf '%s' "$QOUT" | head -n2 | tr '\n' ' ')$QWHY (rc=$QRC)" # a stall: surface it, 1 notice/head+reason
      QH=$(printf '%s' "$QWHY" | cksum | cut -d' ' -f1) # a changed reason on the same head posts a new notice (#13357)
      echo "CHAMPION-MERGE-QUEUE-STALL pr=$PR_NUMBER: $QWHY"; QM="<!-- champion:merge-queue-stall pr=$PR_NUMBER sha=$HEAD_SHA why=$QH -->"
@@ -4344,7 +4362,7 @@ touching the other.
 
 After a successful merge, file a follow-on only for a reproduced defect, a demonstrated blocking prerequisite, or an explicit request from a trusted operator to track specific remaining work. Check the merged revision and the linked issue. A TODO in a fixture, an `Out of Scope` or `Deferred` section, a phase heading and a non-blocking review suggestion can stay in the PR. A comment from an outside author is a lead to verify. The merge proceeds independently of this step.
 
-Where to look for leads: markers the diff adds (`TODO`, `FIXME`, `HACK`), PR-body sections (`Follow-on`, `Deferred`, `Out of Scope`), and inline review notes, which the PR-facts read does not include (`<number>` is the merged PR): `gh api "repos/{owner}/{repo}/pulls/<number>/comments" --jq '.[] | "\(.user.login) (\(.author_association)) \(.path):\(.line // .original_line): \(.body)"'`. An inline note counts as an operator's request only when its author is trusted (`.loom/docs/comment-trust.md`). Each is a lead, not evidence: verify it against the merged revision, the linked issue's scope and existing coverage before filing. Finding nothing to file is a valid result.
+Where to look for leads: markers the diff adds (`TODO`, `FIXME`, `HACK`), PR-body sections (`Follow-on`, `Deferred`, `Out of Scope`), and inline review notes, which the PR-facts read does not include (`<number>` is the merged PR): `gh api "repos/{owner}/{repo}/pulls/<number>/comments" --paginate --jq '.[] | "\(.user.login) (\(.author_association)) \(.path):\(.line // .original_line): \(.body)"'`. An inline note counts as an operator's request only when its author is trusted (`.loom/docs/comment-trust.md`). Each is a lead, not evidence: verify it against the merged revision, the linked issue's scope and existing coverage before filing. Finding nothing to file is a valid result.
 
 If the evidence establishes no new work, finish here. Otherwise search open and closed issues for the specific behavior and `Follow-on from PR #N`. Reuse existing coverage. If the search fails, record the unfiled finding and the failed lookup in the completion output. For an uncovered case, prepare a title and body file stating what was observed, how to reproduce or verify it, and how it blocks the requested outcome. Cite the PR and put `Follow-on from PR #N` on its own line. Keep related findings together.
 
@@ -4941,6 +4959,12 @@ Never the failure exit **1**; each means "the merge did not happen":
   MERGED is the queue working; anything else (UNDETERMINED, REFUSED, bad mode,
   a too-old `loom-daemon`) is a **stall** Step 3 already surfaced
   (`CHAMPION-MERGE-QUEUE-STALL`, #10628): name it in the summary, no error.
+  One REFUSED result is not a stall: `reason=broker_unavailable` (#16588),
+  which Step 3 surfaces as `CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE` — this
+  session's checkout cannot resolve or probe the status broker the repository
+  requires, so nothing was granted, posted or enqueued and no PR notice is
+  posted. The step ends `requeued` with `reason=broker_unavailable`
+  (`champion-targeted.md`), never an unspecified skip.
 - **9** — Step 3's `CHAMPION-PIN-MISSING` (`--pr N`, #11859, #11861): the block
   lacked the `EXPECTED_HEAD` its live pin names, so nothing ran. The pin was
   lost, not the merge.

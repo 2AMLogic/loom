@@ -266,6 +266,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // through `fetch_trusted_comments`; it fetches nothing itself.
         ("verdict_gate.rs", "parses already-filtered bodies"),
         ("verdict_gate/tests.rs", "test"),
+        // The proof receives records from fetch_trusted_comments. For the second
+        // review, PullMarkers::from_trusted passes TrustedComments::records().
+        ("verdict_gate/independent.rs", "parses already-filtered records"),
+        ("verdict_gate/independent/tests.rs", "test fixture"),
+        ("work_finder/step_item_tests.rs", "test fixture"),
         // #12900: `unreleased_hold_head` takes the PR's trusted bodies only; its
         // sole caller (`PullMarkers::from_trusted`) passes `TrustedComments::bodies()`.
         // It fetches nothing itself.

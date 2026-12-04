@@ -86,6 +86,8 @@ pub trait ResolveForge {
     /// the forge's report of its editor, newest first. Only read when the
     /// body carries no decision block.
     fn body_history(&mut self, issue: u64) -> Result<Vec<BodyEdit>, String>;
+    /// Live permission on the target repository, when the forge can verify it.
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String>;
     fn post_comment(&mut self, issue: u64, body: &str) -> Result<(), String>;
     fn remove_label(&mut self, issue: u64, label: &str) -> Result<(), String>;
 }
@@ -229,16 +231,17 @@ fn read_current(
                     reason,
                 }
             })?;
-            current_with_history(repo, issue, &view.title, &view.body, &history, policy).map_err(
-                |why| {
-                    let reason = format!("cannot resolve #{issue}: {why}");
-                    let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
-                    StepError {
-                        code: exit::REFUSED,
-                        reason,
-                    }
-                },
-            )?
+            current_with_history(repo, issue, &view.title, &view.body, &history, policy, |login| {
+                forge.collaborator_permission(repo, login)
+            })
+            .map_err(|why| {
+                let reason = format!("cannot resolve #{issue}: {why}");
+                let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
+                StepError {
+                    code: exit::REFUSED,
+                    reason,
+                }
+            })?
         }
         Err(why) => {
             let reason = format!("cannot resolve #{issue}: {why}");

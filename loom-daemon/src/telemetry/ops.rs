@@ -244,6 +244,13 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.step.model_configured",
     "loom.step.model_fallback_from",
     "loom.step.model_fallback_reason",
+    "loom.step.ci_head_sha",
+    "loom.step.ci_state",
+    "loom.step.ci_settled_red",
+    "loom.step.ci_check_runs",
+    "loom.step.ci_statuses",
+    "loom.step.ci_pending_rows",
+    "loom.step.ci_cache_hit",
     // #12957: the item's story points, on `loom.dispatch.step` and on the
     // step's `loom.sweep` close (the key `sweep.started` already exports).
     "loom.story_points",
@@ -398,6 +405,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.fleet_dispatch.holder_assignment_id",
     "loom.fleet_dispatch.merge_slot_holder",
     "loom.fleet_dispatch.hold_ms",
+    "loom.fleet_dispatch.hold_kind",
     "loom.dispatch.held_by",
     "loom.dispatch.retry_after_s",
     "loom.dispatch.hold_until",
