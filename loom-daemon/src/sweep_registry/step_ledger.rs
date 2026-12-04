@@ -28,6 +28,15 @@
 //! unchanged issue parks it on `loom:blocked` + a `no-op hold` park record,
 //! which the step draw passes (`Blocked`) until its fingerprint changes.
 //!
+//! #16802: a Builder attempt that ran on the GLM route and failed also counts
+//! toward the issue's streak of such failures
+//! ([`crate::step_dispatch::glm_escalation`]), whatever its effect above —
+//! a provider refusal the ledger charges nothing still counts. From the
+//! second failure the issue's next Builder draw is pinned to Codex; a draw
+//! that finds no Codex seat is refused `codex_unavailable`, which cools the
+//! pair for the refusal cooldown like a pool gate, never the doubling
+//! admission streak.
+//!
 //! The ledger's runs and windows are mirrored to [`STEP_LEDGER_FILE`] in the
 //! workspace's logs directory after every change and reloaded when the
 //! registry is built (#12251), so a restart or roll keeps the repeat cap's
@@ -67,6 +76,18 @@ pub struct StepRun {
     /// How the attempt ended and where its output is (#15413); `None` for a
     /// run the daemon has no process evidence for (a spawn-time refusal).
     pub attempt: Option<super::step_spawn::ended::AttemptEvidence>,
+    /// #16802: the issue inputs a step that may count as a failed GLM-route
+    /// Builder attempt ran against, read with the registry lock released;
+    /// `None` for every other run.
+    pub inputs: Option<crate::step_dispatch::glm_escalation::Inputs>,
+}
+
+impl StepRun {
+    /// The route the attempt ran on, when its launch reported one (#16802).
+    #[must_use]
+    pub fn runtime(&self) -> Option<&str> {
+        self.attempt.as_ref().and_then(|a| a.runtime.as_deref())
+    }
 }
 
 impl SweepRegistry {
@@ -82,6 +103,21 @@ impl SweepRegistry {
         let rec = self
             .step_ledger
             .record(item, step, &run.outcome, run.ran_for, now);
+        if let Some(inputs) = &run.inputs {
+            // #16802: a failed GLM-route Builder attempt counts toward the
+            // issue's Codex pin.
+            self.step_ledger
+                .note_glm_failure(item, step, run.runtime(), &run.outcome, inputs);
+            log::info!(
+                "step_ledger: #{item} builder step ended {} {} on {}; GLM failure streak {}",
+                run.outcome.class.as_str(),
+                run.outcome.reason,
+                run.runtime().unwrap_or("an unreported runtime"),
+                self.step_ledger
+                    .glm_streak(item)
+                    .map_or(0, |streak| streak.failures)
+            );
+        }
         if step == StepRole::Builder && run.outcome.class == OutcomeClass::Noop {
             self.note_builder_step_noop(item, &run.sweep_id, &run.outcome.reason);
         }
@@ -318,6 +354,38 @@ impl SweepRegistry {
     #[must_use]
     pub fn step_ledger_counters(&self) -> &LedgerCounters {
         self.step_ledger.counters()
+    }
+
+    /// #16802: whether `item`'s streak of failed GLM-route Builder attempts
+    /// reached the threshold, so its next Builder draw asks the forge for the
+    /// issue's inputs ([`Self::resolve_builder_escalation`]).
+    pub(crate) fn builder_escalation_pending(&self, item: u32) -> bool {
+        self.step_ledger.glm_escalation_pending(item)
+    }
+
+    /// #16802: the Codex pin of `item`'s next Builder draw, given the issue's
+    /// inputs `now`: `None` while the streak is under the threshold, or when
+    /// the inputs moved since the last counted failure (the streak is then
+    /// reset, and GLM draws the issue again).
+    pub(crate) fn resolve_builder_escalation(
+        &mut self,
+        item: u32,
+        now: &crate::step_dispatch::glm_escalation::Inputs,
+    ) -> Option<crate::step_dispatch::glm_escalation::Escalation> {
+        let escalation = self.step_ledger.resolve_glm_escalation(item, now);
+        self.persist_step_ledger();
+        escalation
+    }
+
+    /// #16802: the inputs of issue `item`, for the Builder escalation
+    /// decision. A forge read: the callers that can run it with the registry
+    /// lock released.
+    pub(crate) fn step_inputs(
+        &self,
+        item: u32,
+    ) -> Option<crate::step_dispatch::glm_escalation::Inputs> {
+        let (gh_bin, root, slug) = self.open_pr_listing_target()?;
+        Some(crate::step_dispatch::glm_escalation::inputs_at(&gh_bin, &root, &slug, item))
     }
 
     /// Drop the ledger's lapsed entries (each reaper tick).

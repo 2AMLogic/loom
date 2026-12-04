@@ -897,6 +897,11 @@ impl SweepRegistry {
                         launch_rejected: never_started
                             == Some(crate::pr_lease_reap::REASON_LAUNCH_REJECTED),
                         memory_ceiling,
+                        // #16802: the route the attempt ran on, when its
+                        // launch reported one.
+                        runtime: info
+                            .map(|i| i.runtime.clone())
+                            .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
                     },
                 },
             );
@@ -972,6 +977,8 @@ impl SweepRegistry {
             // #16720: only a Champion step's section outcome rides its close;
             // every other role closes as before.
             unlined.as_ref().filter(|_| role.role_name() == "champion"),
+            // #16802: a Builder step escalated to Codex says so on its close.
+            self.step_escalations.remove(sweep_id).as_ref(),
         );
         // #16273: the same class on the `loom.sweep` close, with the scope's
         // peak and limit beside it; the exit code the close already carries

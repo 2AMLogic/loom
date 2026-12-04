@@ -38,9 +38,15 @@ pub const FIRST_PICK: &str = "loom.role_draw.first_pick";
 pub const TABLE: &str = "loom.role_draw.table";
 /// `loom.role_draw.passed_over`: ordered pairs of skipped key and closed reason.
 pub const PASSED_OVER: &str = "loom.role_draw.passed_over";
+/// #16802: the Builder draw was escalated to Codex after failed GLM attempts.
+pub const ESCALATED: &str = "loom.role_draw.escalated";
+/// #16802: the GLM route the counted failures ran on.
+pub const ESCALATED_FROM: &str = "loom.role_draw.escalated_from";
+/// #16802: the consecutive counted failures behind the escalation.
+pub const ESCALATED_FAILURES: &str = "loom.role_draw.escalated_failures";
 /// The exported role-tick and dispatch-step draw attributes. Each must
 /// survive the daemon allowlist and the gateway's span `keep_keys`.
-pub const KEYS: [&str; 8] = [
+pub const KEYS: [&str; 11] = [
     PICK,
     ATTEMPT,
     TABLE_ATTEMPT,
@@ -49,7 +55,23 @@ pub const KEYS: [&str; 8] = [
     FIRST_PICK,
     TABLE,
     PASSED_OVER,
+    ESCALATED,
+    ESCALATED_FROM,
+    ESCALATED_FAILURES,
 ];
+
+/// #16802: the attributes of a Builder draw that was escalated to Codex, so
+/// telemetry scores escalated runs apart from ordinary draws. On the step's
+/// `loom.dispatch.step` span and its `loom.sweep` close.
+pub(crate) fn escalation_attributes(
+    escalation: &crate::step_dispatch::glm_escalation::Escalation,
+) -> TraceAttributes {
+    let mut attrs = TraceAttributes::new();
+    attrs.insert(ESCALATED.to_owned(), "true".to_owned());
+    attrs.insert(ESCALATED_FROM.to_owned(), escalation.from.clone());
+    attrs.insert(ESCALATED_FAILURES.to_owned(), escalation.failures.to_string());
+    attrs
+}
 
 // Keep projection values within the span exporter's existing byte limit.
 const MAX_SPAN_VALUE_BYTES: usize = 256;

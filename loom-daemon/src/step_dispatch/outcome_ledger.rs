@@ -112,6 +112,19 @@
 //! before #12251 a roll emptied it, and a fleet that rolls every few hours
 //! never reached the cap at all.
 //!
+//! # The GLM Builder streak (#16802)
+//!
+//! Beside the per-`(item, step)` entries the ledger keeps, per issue, the
+//! streak of Builder attempts that ran on the GLM route and failed
+//! ([`OutcomeLedger::note_glm_failure`]; what counts is
+//! [`glm_escalation::counts`]). From two failures the issue's next Builder
+//! draw is pinned to Codex, never Claude
+//! ([`OutcomeLedger::resolve_glm_escalation`]). A verdict on the issue clears
+//! the streak with the item's other history; a new issue body or PR head
+//! resets it ([`glm_escalation::Streak`]). A spawn-time refusal runs no
+//! session and adds nothing. The streak is persisted with the pairs, so a
+//! roll keeps it.
+//!
 //! # Durability
 //!
 //! Every window the ledger arms is at most [`MAX_SHORT_COOLDOWN`] (24 h, the
@@ -137,6 +150,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+use crate::step_dispatch::glm_escalation::{self, Escalation, Inputs, Streak};
 use crate::step_role::StepRole;
 
 /// Ceiling on any window the ledger arms locally or broadcasts: the landed
@@ -776,6 +790,11 @@ pub struct PersistedPair {
     /// still accepts the `forge_ladder_fallback` cause that #12519 wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
+    /// #16802: the issue's streak of failed GLM-route Builder attempts, kept
+    /// on its `(item, builder)` pair. A daemon older than #16802 ignores the
+    /// field and restores an empty pair. Absent once the streak is reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glm_streak: Option<Streak>,
 }
 
 /// What [`OutcomeLedger::record`] did.
@@ -801,6 +820,8 @@ pub struct OutcomeLedger {
     cfg: LedgerConfig,
     entries: BTreeMap<(u32, StepRole), Entry>,
     counters: LedgerCounters,
+    /// #16802: each issue's streak of failed GLM-route Builder attempts.
+    glm_streaks: BTreeMap<u32, Streak>,
 }
 
 impl OutcomeLedger {
@@ -822,6 +843,65 @@ impl OutcomeLedger {
         &self.counters
     }
 
+    /// #16802: the issue's streak of failed GLM-route Builder attempts.
+    #[must_use]
+    pub fn glm_streak(&self, item: u32) -> Option<&Streak> {
+        self.glm_streaks.get(&item)
+    }
+
+    /// #16802: whether `item`'s streak of failed GLM-route Builder attempts
+    /// reached [`glm_escalation::THRESHOLD`], so its next Builder draw asks
+    /// the forge for the issue's inputs before deciding the Codex pin.
+    #[must_use]
+    pub fn glm_escalation_pending(&self, item: u32) -> bool {
+        self.glm_streaks
+            .get(&item)
+            .is_some_and(|streak| streak.failures >= glm_escalation::THRESHOLD)
+    }
+
+    /// #16802: count a step that ran on `runtime` and ended `outcome` toward
+    /// `item`'s streak of failed GLM-route Builder attempts. Only
+    /// [`glm_escalation::counts`] counts: a step with no runtime (a spawn-time
+    /// refusal), another role, another route, a `noop` and a state refusal all
+    /// leave the streak as it is (a verdict resets it in [`Self::record`]).
+    /// Inputs that moved since the last counted failure start the streak over
+    /// at one.
+    pub fn note_glm_failure(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        runtime: Option<&str>,
+        outcome: &StepOutcome,
+        inputs: &Inputs,
+    ) {
+        if !glm_escalation::counts(step, runtime, outcome) {
+            return;
+        }
+        let streak = self
+            .glm_streaks
+            .get(&item)
+            .cloned()
+            .unwrap_or_default()
+            .after_failure(inputs);
+        self.glm_streaks.insert(item, streak);
+    }
+
+    /// #16802: the Codex pin of `item`'s next Builder draw, whose issue inputs
+    /// are `now`. `None` while the streak is under
+    /// [`glm_escalation::THRESHOLD`]; the streak is reset when its inputs
+    /// moved since the last counted failure — the work is no longer what
+    /// failed, so GLM draws it again.
+    pub fn resolve_glm_escalation(&mut self, item: u32, now: &Inputs) -> Option<Escalation> {
+        let streak = self.glm_streaks.get(&item).cloned()?;
+        if streak.earned(now) {
+            return Some(streak.escalation());
+        }
+        if streak.inputs.changed(now) {
+            self.glm_streaks.remove(&item);
+        }
+        None
+    }
+
     /// Record `outcome` for `(item, step)`, which ran for `ran_for` and ended
     /// at `now`, and apply its local effect: a verdict clears the item's
     /// history, a cooldown is armed, a run is counted toward the repeat cap.
@@ -841,6 +921,9 @@ impl OutcomeLedger {
         let counted = counts_as_run(outcome);
         match &effect {
             Effect::Advance | Effect::Landed => {
+                // #16802: a verdict is a state change for the issue's GLM
+                // Builder streak too.
+                self.glm_streaks.remove(&item);
                 let keys: Vec<_> = self
                     .entries
                     .range((item, StepRole::ALL[0])..)
@@ -1053,11 +1136,13 @@ impl OutcomeLedger {
     }
 
     /// The durable part of every pair with a run inside the window or a
-    /// window in force at `now` (#12251), in key order.
+    /// window in force at `now` (#12251), in key order — and, on an issue's
+    /// Builder pair, its streak of failed GLM-route Builder attempts (#16802).
     #[must_use]
     pub fn persisted(&self, now: DateTime<Utc>) -> Vec<PersistedPair> {
         let window = self.cfg.repeat_window;
-        self.entries
+        let mut pairs: Vec<PersistedPair> = self
+            .entries
             .iter()
             .filter_map(|(&(item, step), e)| {
                 let runs: Vec<_> = e
@@ -1077,9 +1162,29 @@ impl OutcomeLedger {
                         c => c,
                     }),
                     fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
+                    glm_streak: None,
                 })
             })
-            .collect()
+            .collect();
+        for (&item, streak) in &self.glm_streaks {
+            match pairs
+                .iter_mut()
+                .find(|p| p.item == item && p.step == StepRole::Builder)
+            {
+                Some(pair) => pair.glm_streak = Some(streak.clone()),
+                None => pairs.push(PersistedPair {
+                    item,
+                    step: StepRole::Builder,
+                    runs: Vec::new(),
+                    until: None,
+                    cause: None,
+                    fallback: false,
+                    glm_streak: Some(streak.clone()),
+                }),
+            }
+        }
+        pairs.sort_by_key(|p| (p.item, p.step));
+        pairs
     }
 
     /// Load `pairs` from [`Self::persisted`] after a restart (#12251): their
@@ -1097,6 +1202,10 @@ impl OutcomeLedger {
     pub fn restore(&mut self, pairs: Vec<PersistedPair>, now: DateTime<Utc>) {
         let window = self.cfg.repeat_window;
         for p in pairs {
+            // #16802: the issue's GLM Builder streak rides its Builder pair.
+            if let Some(streak) = p.glm_streak.filter(|_| p.step == StepRole::Builder) {
+                self.glm_streaks.insert(p.item, streak);
+            }
             let runs: Vec<_> = p
                 .runs
                 .into_iter()

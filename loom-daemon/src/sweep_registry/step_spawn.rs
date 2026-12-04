@@ -75,6 +75,18 @@
 //! `LOOM_MERGE_QUEUE_BROKER_REQUIRED`, so a session that cannot see the
 //! requirement still refuses before any grant.
 //!
+//! # The Codex escalation (#16802)
+//!
+//! After two Builder attempts on an issue ran on the GLM route and failed
+//! ([`crate::step_dispatch::glm_escalation`]), the issue's next Builder draw
+//! is pinned to Codex: the launch admission runs over that one tap alone, so
+//! it never falls back to Claude, and a host with no Codex headroom refuses
+//! the step [`glm_escalation::WAIT_REASON`] before any claim. The decision is
+//! the ledger's, read under the lock; the issue inputs that can reset it are
+//! read with the lock released. An operator pin still wins. The escalated
+//! launch carries its reason to its `loom.dispatch.step` span and its
+//! `loom.sweep` close as `loom.role_draw.escalated*`.
+//!
 //! # The captain (#12450)
 //!
 //! With `fleetDispatch.enabled`, the claim is asked of the fleet-dispatch
@@ -95,6 +107,7 @@ use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE}
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
 use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
+use crate::step_dispatch::glm_escalation::{self, Escalation};
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
 
@@ -210,6 +223,9 @@ pub struct StepRefusal {
     /// both use this signal to back off after a launch refusal.
     pub(crate) seat_unavailable: bool,
     pub ci_gate: Option<Box<CiGateReading>>,
+    /// #16802: the Builder escalation the refused draw was pinned by, when
+    /// one was in force: its span says the attempt was escalated.
+    pub escalation: Option<Box<crate::step_dispatch::glm_escalation::Escalation>>,
 }
 
 impl StepRefusal {
@@ -224,7 +240,14 @@ impl StepRefusal {
             writer_limit: None,
             seat_unavailable: false,
             ci_gate: None,
+            escalation: None,
         }
+    }
+
+    /// #16802: the refusal of a draw this escalation pinned to Codex.
+    fn with_escalation(mut self, escalation: Option<&Escalation>) -> Self {
+        self.escalation = escalation.map(|escalation| Box::new(escalation.clone()));
+        self
     }
 
     fn with_seat_unavailable(mut self, seat_unavailable: bool) -> Self {
@@ -319,6 +342,9 @@ pub(crate) struct StepLaunch {
     /// A private-clone containment selection (#8787), when admission needed
     /// one; the launch uses exactly it.
     pub(crate) selection: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
+    /// #16802: the Builder escalation that pinned this launch to Codex, when
+    /// one did. Rides to the step's spans.
+    pub(crate) escalation: Option<crate::step_dispatch::glm_escalation::Escalation>,
 }
 
 impl StepLaunch {
@@ -377,6 +403,24 @@ pub struct PreparedStep {
 fn non_empty(value: String) -> Option<String> {
     let value = value.trim().to_string();
     (!value.is_empty()).then_some(value)
+}
+
+/// #16802: log the Codex-pin decision the ledger made for `item`'s Builder
+/// draw once its streak of failed GLM-route attempts reached the threshold.
+pub(crate) fn note_builder_escalation(item: u32, escalation: Option<&Escalation>) {
+    match escalation {
+        Some(escalation) => log::info!(
+            "sweep_registry: builder step on #{item} is escalated to {} after {} failed {} \
+             attempt(s) (#16802)",
+            glm_escalation::ESCALATION_ROUTE,
+            escalation.failures,
+            escalation.from
+        ),
+        None => log::info!(
+            "sweep_registry: builder step on #{item} draws as usual: its issue inputs moved \
+             since the last GLM failure, so the streak is reset (#16802)"
+        ),
+    }
 }
 
 /// Whether issue `item`'s work already landed, asked of the forge right
@@ -495,6 +539,7 @@ impl SweepRegistry {
                 refusal.assignment_id.as_deref(),
                 refusal.captain.as_deref(),
                 refusal.ci_gate.as_deref(),
+                refusal.escalation.as_deref(),
             );
             log::info!(
                 "sweep_registry: {} step on #{} not spawned — {refusal}",
@@ -540,7 +585,11 @@ impl SweepRegistry {
                 return Err(landed_refusal(item, pr));
             }
         }
-        let launch = Self::resolve_step_launch(&self.config, role, &kind)?;
+        // #16802: only a Builder draw escalates.
+        let escalation = (role == StepRole::Builder)
+            .then(|| self.builder_escalation(item))
+            .flatten();
+        let launch = Self::resolve_step_launch(&self.config, role, &kind, escalation.as_ref())?;
         if let Some(refusal) = excluded_runtime_refusal(request, &launch) {
             return Err(refusal);
         }
@@ -586,6 +635,22 @@ impl SweepRegistry {
         prepared.claim = claim;
         prepared.ci_gate = ci_gate;
         Ok(prepared)
+    }
+
+    /// #16802: the Codex pin of the next Builder draw on `item`, decided
+    /// before the launch admission: nothing while the issue's streak of failed
+    /// GLM-route attempts is under the threshold; past it, the issue's inputs
+    /// are read and a change since the last failure resets the streak.
+    /// Holds the lock across that forge read, as [`Self::begin_granted_step`]'s
+    /// landed check does; the unlocked spawn ([`unlocked`]) releases it.
+    fn builder_escalation(&mut self, item: u32) -> Option<Escalation> {
+        if !self.builder_escalation_pending(item) {
+            return None;
+        }
+        let inputs = self.step_inputs(item).unwrap_or_default();
+        let escalation = self.resolve_builder_escalation(item, &inputs);
+        note_builder_escalation(item, escalation.as_ref());
+        escalation
     }
 
     /// Refuse a step whose `/loom:<role>` command is not installed in the
@@ -888,6 +953,7 @@ impl SweepRegistry {
                 refusal.assignment_id.as_deref(),
                 None,
                 ci_gate.as_deref(),
+                launch.escalation.as_ref(),
             );
             return Err(refusal.into());
         }
@@ -948,6 +1014,15 @@ impl SweepRegistry {
             self.step_hold_auth.insert(sweep_id.clone(), auth.clone());
         }
         let runtime = launch.runtime().map(str::to_string);
+        // #16802: the escalation the launch was pinned by rides to the step's
+        // `loom.sweep` close, like its story points.
+        if let Some(escalation) = &launch.escalation {
+            let entries = &self.entries;
+            self.step_escalations
+                .retain(|id, _| entries.contains_key(id));
+            self.step_escalations
+                .insert(sweep_id.clone(), escalation.clone());
+        }
         self.start_step_lease_renewal(item, role, &sweep_id, pid, &log_path, runtime.as_deref());
         self.publish_step_slots();
         self.emit_dispatch(&sweep_id, &launch.admission, None, None);
@@ -990,6 +1065,7 @@ impl SweepRegistry {
                 .and_then(|a| a.preference.as_ref())
                 .and_then(|p| p.draw.as_deref()),
             ci_gate.as_deref(),
+            launch.escalation.as_ref(),
         );
         if let Some(grant) = assignment {
             crate::fleet_dispatch::worker::note_spawned(
@@ -1025,6 +1101,7 @@ impl SweepRegistry {
         assignment_id: Option<&str>,
         captain: Option<&crate::fleet_dispatch::worker::Refusal>,
         ci_gate: Option<&CiGateReading>,
+        escalation: Option<&Escalation>,
     ) {
         self.record_step_dispatch_with(
             request,
@@ -1040,6 +1117,7 @@ impl SweepRegistry {
             None,
             None,
             ci_gate,
+            escalation,
         );
     }
 
@@ -1062,6 +1140,7 @@ impl SweepRegistry {
         effort: Option<&str>,
         role_draw: Option<&RoleDrawRecord>,
         ci_gate: Option<&CiGateReading>,
+        escalation: Option<&Escalation>,
     ) {
         dispatch_step::record(
             &self.config.workspace_root,
@@ -1085,6 +1164,7 @@ impl SweepRegistry {
                 effort,
                 role_draw,
                 ci_gate,
+                escalation,
             },
         );
     }
@@ -1122,10 +1202,15 @@ impl SweepRegistry {
     /// The role's resolvers' answer for a step of `role` (module docs). Reads
     /// only the configuration, so it runs with the registry lock released
     /// (the containment preparation, #8787, can call Docker).
+    ///
+    /// `escalation` (#16802) pins the admission to Codex: a Builder draw on an
+    /// issue whose last two GLM-route attempts failed. A launch it cannot
+    /// serve is refused [`glm_escalation::WAIT_REASON`], never on Claude.
     pub(crate) fn resolve_step_launch(
         config: &SweepRegistryConfig,
         role: StepRole,
         kind: &SweepKind,
+        escalation: Option<&Escalation>,
     ) -> std::result::Result<StepLaunch, StepRefusal> {
         use crate::role_runner::model_resolution as models;
         let root = &config.workspace_root;
@@ -1148,6 +1233,7 @@ impl SweepRegistry {
                 model_fallback,
                 profile_model: None,
                 selection: None,
+                escalation: None,
             });
         }
         // #8787: a binding whose only unmet requirement is repository
@@ -1215,6 +1301,7 @@ impl SweepRegistry {
             name,
             Some(&statically),
             &mut containment,
+            escalation,
         )
         .map_err(|outcome| {
             if matches!(outcome, crate::role_runner::RoleTickOutcome::PoolExhausted { .. }) {
@@ -1226,7 +1313,16 @@ impl SweepRegistry {
                 }
                 other => refusal_of(other),
             };
-            refusal.with_seat_unavailable(containment.seat_unavailable())
+            let refusal = refusal.with_seat_unavailable(containment.seat_unavailable());
+            match escalation.filter(|_| glm_escalation::is_codex_wait(&outcome)) {
+                // #16802: the one pinned tap could not serve the launch. That
+                // is a wait for Codex headroom whatever the walk reported, so
+                // it never rides the doubling admission streak.
+                Some(escalation) => StepRefusal::new(glm_escalation::WAIT_REASON, refusal.detail)
+                    .with_seat_unavailable(refusal.seat_unavailable)
+                    .with_escalation(Some(escalation)),
+                None => refusal,
+            }
         })?;
         let selection = containment.take().map(|(selection, _)| selection);
         let admitted = match chosen.admitted.map_or(statically, Ok) {
@@ -1340,6 +1436,11 @@ impl SweepRegistry {
                 )
             })
             .flatten();
+        // An operator pin outranks the escalation: a launch it decided ran
+        // on the pinned runtime, and was not escalated.
+        let escalation = escalation
+            .filter(|_| admitted.runtime == glm_escalation::ESCALATION_ROUTE)
+            .cloned();
         Ok(StepLaunch {
             admission: crate::runtime_preference::DispatchAdmission {
                 admitted: Some(admitted),
@@ -1351,6 +1452,7 @@ impl SweepRegistry {
             model_fallback,
             profile_model,
             selection,
+            escalation,
         })
     }
 }

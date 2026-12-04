@@ -87,6 +87,10 @@ pub struct AttemptEvidence {
     /// ([`super::capture::step_memory_ceiling`]). The ledger names the
     /// ceiling and the peak from it, in its reason and in the park comment.
     pub memory_ceiling: Option<crate::ram_peaks::ScopeMemory>,
+    /// The runtime the step's launch reported (`# LOOM_RUNTIME_RESOLVED`):
+    /// which route the attempt ran on. `None` when none was reported, so a
+    /// launch that never started is attributed to no route (#16802).
+    pub runtime: Option<String>,
 }
 
 /// Why a step's launch was refused by its provider, as its exit-time
