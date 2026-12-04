@@ -879,7 +879,7 @@ fn reinstall_preserves_hooks_that_source_retained_helpers() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
 
-    for layout in ["pin", "settings", "file-link", "directory-link"] {
+    for layout in ["pin", "settings", "file-link", "directory-link", "shipped"] {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path();
         let defaults = ws.join("defaults");
@@ -892,6 +892,10 @@ fn reinstall_preserves_hooks_that_source_retained_helpers() {
         fs::write(defaults.join("hooks/guard.sh"), "managed").unwrap();
         let mut helper = "setup.sh";
         match layout {
+            "shipped" => {
+                helper = "guard.sh";
+                fs::write(defaults.join("hooks/guard.sh"), "echo workspace-ready\n").unwrap();
+            }
             "pin" => fs::write(ws.join(".loom/resync-ignore"), "hooks/setup.sh\n").unwrap(),
             "settings" => {
                 fs::create_dir(ws.join(".claude")).unwrap();
@@ -914,8 +918,13 @@ fn reinstall_preserves_hooks_that_source_retained_helpers() {
         fs::write(&hook, format!("#!/bin/sh\n. \"$(dirname \"$0\")/{helper}\"\n")).unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         let run_hook = || {
-            let project = ws.join(".loom-project/hooks/post-worktree.sh");
-            let output = Command::new(if project.is_file() { &project } else { &hook })
+            let launcher =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/hooks/hook-wiring.sh");
+            let output = Command::new("bash")
+                .arg(launcher)
+                .args(["UserPromptSubmit", "post-worktree.sh"])
+                .env("LOOM_PROJECT_ROOT", ws)
+                .env("LOOM_HOME", ws.join("machine"))
                 .output()
                 .unwrap();
             assert!(

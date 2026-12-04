@@ -2995,8 +2995,8 @@ migration_source_complete() {
 # Find repo-owned layout that won't be moved with the regular files. A staged
 # resync must also preserve helpers present only in a checkout receiving it.
 migration_layout_hold() {
-    local dir="$1" root path name legacy="$WRITE_ROOT/.loom/$1"
-    shift
+    local dir="$1" inventory="$2" root path name reason legacy="$WRITE_ROOT/.loom/$1"
+    shift 2
     for root in "$@"; do
         while IFS= read -r -d '' path; do
             name="${path##*/}"
@@ -3008,15 +3008,21 @@ migration_layout_hold() {
             elif [[ -d "$path" && ! -d "$DEFAULTS_DIR/$dir/$name" ]]; then
                 printf 'repo-owned subdirectory .loom/%s/%s may hold relative helpers' "$dir" "$name"
                 return
-            elif [[ "$dir" == hooks && -f "$path" && ! -e "$DEFAULTS_DIR/$dir/$name" ]]; then
+            elif [[ "$dir" == hooks && "$name" != .gitignore && -f "$path" && ! -e "$DEFAULTS_DIR/$dir/$name" ]]; then
                 if [[ ! -e "$legacy/$name" ]]; then
                     printf 'local hook helper .loom/%s/%s is absent from staging' "$dir" "$name"
                     return
                 fi
-                # A hook or helper can import a managed sibling tree via ../.
-                # Only grep's no-match status establishes that the text is absent.
-                if LC_ALL=C grep -Fq -e '../' -e 'scripts/lib/' -- "$path" || [[ $? != 1 ]]; then
-                    printf 'cannot rule out a parent-relative path in .loom/%s/%s' "$dir" "$name"
+                # Read the release inventory first, then look for references to
+                # its hooks. Template comments often mention shipped filenames.
+                reason="$(LC_ALL=C awk '
+                    NR == FNR { if (sub(/^hooks\//, "")) shipped[$0] = 1; next }
+                    index($0, "../") || index($0, "scripts/lib/") { print "parent-relative path"; exit }
+                    /^[[:space:]]*#/ { next }
+                    { for (hook in shipped) if (index($0, hook)) { print "reference to shipped " hook; exit } }
+                ' - "$path" <<<"$inventory")" || reason="unreadable hook"
+                if [[ -n "$reason" ]]; then
+                    printf '%s in .loom/%s/%s' "$reason" "$dir" "$name"
                     return
                 fi
             fi
@@ -3089,7 +3095,7 @@ migrate_repo_owned_to_project() {
             note "  skipped   .loom/$dir migration (source inventory for defaults/$dir is incomplete)"
             continue
         fi
-        split_reason="$(migration_layout_hold "$dir" "${reference_roots[@]}")"
+        split_reason="$(migration_layout_hold "$dir" "$inventory" "${reference_roots[@]}")"
         names=() actions=() tracked_sources=() count=0
         while IFS= read -r -d '' name; do
             name="${name##*/}"
@@ -3163,7 +3169,7 @@ migrate_repo_owned_to_project() {
             fi
             names+=("$name") actions+=("$action") tracked_sources+=("$tracked")
         done < <(find "$legacy" -maxdepth 1 -type f \
-                    ! -name '.DS_Store' ! -name '*.log' ! -name '*.sock' \
+                    ! -name '.gitignore' ! -name '.DS_Store' ! -name '*.log' ! -name '*.sock' \
                     -print0 2>/dev/null | sort -z)
 
         # A hook's relative includes can be computed at runtime. Keep the

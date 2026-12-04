@@ -612,6 +612,88 @@ else
     fail "migration broke the hook's import of the shipped library"
 fi
 
+echo "Test group 19: the staged commit retains tracked files and directory-local ignore rules"
+for mode in in-place output; do
+    REPO="$(make_fixture)"
+    printf '*.md\n' > "$REPO/.loom/roles/.gitignore"
+    printf '*.sh\n' > "$REPO/.loom/hooks/.gitignore"
+    printf 'public role\n' > "$REPO/.loom/roles/team.md"
+    printf '#!/bin/sh\n# The launcher also runs guard.sh.\necho team\n' > "$REPO/.loom/hooks/team.sh"
+    chmod +x "$REPO/.loom/hooks/team.sh"
+    printf 'private role\n' > "$REPO/.loom/roles/local.md"
+    git -C "$REPO" add .loom/{hooks,roles}/.gitignore
+    git -C "$REPO" add -f .loom/hooks/team.sh .loom/roles/team.md
+    git -C "$REPO" commit -qm 'Track team extensions under local ignore rules'
+
+    stage="$REPO"
+    args=()
+    if [[ "$mode" == output ]]; then
+        stage="$WORKDIR/local-ignore-stage"
+        args=(--output "$stage")
+    fi
+    rc=0
+    OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" || rc=$?
+    recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+    if [[ "$rc" == 0 && -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Migrate team extensions'); then
+        for path in hooks/team.sh roles/team.md; do
+            original="$(git -C "$stage" ls-tree --format='%(objectmode) %(objectname)' HEAD^ -- ".loom/$path")"
+            actual="$(git -C "$stage" ls-tree --format='%(objectmode) %(objectname)' HEAD -- ".loom-project/$path")"
+            if [[ -n "$original" && "$actual" == "$original" ]]; then
+                pass "$mode: the commit retains the contents and mode of $path"
+            else
+                fail "$mode: committed $path differs (before '$original', after '$actual')"
+            fi
+        done
+        if git -C "$stage" check-ignore -q .loom/roles/local.md &&
+           git -C "$stage" check-ignore -q .loom/hooks/local.sh &&
+           [[ -z "$(git -C "$stage" ls-files -- .loom-project/roles/local.md)" ]]; then
+            pass "$mode: local files are still ignored after committing the migration"
+        else
+            fail "$mode: migration changed the scope of the ignore rules"
+        fi
+    else
+        fail "$mode: could not commit the printed staging recipe: $recipe"
+    fi
+done
+
+echo "Test group 20: the launcher can still run a wrapper around a shipped hook"
+REPO="$(make_fixture)"
+for root in defaults .loom; do
+    cp "$HELPERS_DIR/../hooks/"{hook-wiring,methodology-inject}.sh "$REPO/$root/hooks/"
+done
+mkdir -p "$REPO/.loom/context/roles"
+printf 'team fixture context\n' > "$REPO/.loom/context/roles/team.md"
+printf '%s\n' hooks/hook-wiring.sh hooks/methodology-inject.sh >> "$REPO/defaults/.loom-hook-role-files"
+cat > "$REPO/.loom/hooks/team-context.sh" <<'HOOK'
+#!/bin/sh
+export LOOM_ROLE=team
+exec "$(dirname "$0")/methodology-inject.sh"
+HOOK
+chmod +x "$REPO/.loom/hooks/team-context.sh"
+git -C "$REPO" add -A
+git -C "$REPO" commit -qm 'Install a team wrapper around a shipped hook'
+run_team_hook() {
+    (cd "$1" && LOOM_HOME="$WORKDIR/machine" LOOM_PROJECT_ROOT="$1" \
+        .loom/hooks/hook-wiring.sh UserPromptSubmit team-context.sh <<<'{"prompt":"fixture"}') |
+        jq -er '.hookSpecificOutput.additionalContext | select(contains("team fixture context"))' >/dev/null
+}
+stage="$WORKDIR/shipped-hook-stage"
+if run_team_hook "$REPO"; then
+    pass "the wrapper works before resync"
+else
+    fail "the original wrapper failed"
+fi
+if (cd "$REPO" && bash "$SCRIPT" --output "$stage") >/dev/null && run_team_hook "$stage"; then
+    pass "the staged launcher runs the wrapper and its shipped sibling"
+else
+    fail "staged resync broke the wrapper"
+fi
+if run_resync "$REPO" >/dev/null && run_team_hook "$REPO"; then
+    pass "the in-place launcher runs the wrapper and its shipped sibling"
+else
+    fail "in-place resync broke the wrapper"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

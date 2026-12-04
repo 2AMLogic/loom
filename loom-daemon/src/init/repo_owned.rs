@@ -119,13 +119,13 @@ pub(crate) fn migrate_repo_owned_to_project(
     for &dir in PROJECT_OWNED_DIRS {
         // An incomplete defaults tree cannot establish that an absent file is repo-owned.
         let prefix = format!("{dir}/");
-        let mut shipped = inventory
+        let shipped: Vec<_> = inventory
             .lines()
-            .filter(|path| path.starts_with(&prefix))
-            .peekable();
-        if shipped.peek().is_none()
-            || !shipped.all(|path| {
-                let path = defaults.join(path);
+            .filter_map(|path| path.strip_prefix(&prefix))
+            .collect();
+        if shipped.is_empty()
+            || !shipped.iter().all(|name| {
+                let path = defaults.join(dir).join(name);
                 path.is_file() && fs::File::open(path).is_ok()
             })
         {
@@ -160,7 +160,10 @@ pub(crate) fn migrate_repo_owned_to_project(
                 }
             } else if file_type.is_dir() && !defaults.join(dir).join(&name).is_dir() {
                 keep_layout = true;
-            } else if file_type.is_file() && !super::is_transient_artifact(&name.to_string_lossy())
+            } else if file_type.is_file()
+                // Moving Git's directory-local rules would invalidate the ignore checks below.
+                && name != ".gitignore"
+                && !super::is_transient_artifact(&name.to_string_lossy())
             {
                 files.push(name.to_string_lossy().into_owned());
             }
@@ -205,7 +208,9 @@ pub(crate) fn migrate_repo_owned_to_project(
                 {
                     Migrated::KeptLayout
                 }
-                Ownership::Unknown if dir == "hooks" && hook_needs_managed_layout(&from) => {
+                Ownership::Unknown
+                    if dir == "hooks" && hook_needs_managed_layout(&from, &shipped) =>
+                {
                     Migrated::KeptLayout
                 }
                 Ownership::Unknown => match git_ignore_hold(workspace, &from_rel, &to_rel)? {
@@ -254,11 +259,16 @@ pub(crate) fn migrate_repo_owned_to_project(
     Ok(out)
 }
 
-/// A helper can compute the parent directory separately from the library path.
-fn hook_needs_managed_layout(path: &Path) -> bool {
+/// A consumer hook can import the managed library or call a shipped sibling.
+fn hook_needs_managed_layout(path: &Path, shipped: &[&str]) -> bool {
     fs::read(path).map_or(true, |bytes| {
         let text = String::from_utf8_lossy(&bytes);
-        text.contains("../") || text.contains("scripts/lib/")
+        text.contains("../")
+            || text.contains("scripts/lib/")
+            || text.lines().any(|line| {
+                !line.trim_ascii_start().starts_with('#')
+                    && shipped.iter().any(|name| line.contains(name))
+            })
     })
 }
 
@@ -815,27 +825,32 @@ mod tests {
         let (tmp, defaults) = workspace_with_shipped();
         let ws = tmp.path();
         let paths = [".loom/hooks/post-worktree.sh", ".loom/roles/local.md"];
-        put(&ws.join(".gitignore"), &paths.join("\n"));
-        assert!(crate::git_utils::git_run(ws, &["init", "-q"])
-            .unwrap()
-            .status
-            .success());
+        put(&ws.join(".gitignore"), paths[0]);
+        put(&ws.join(".loom/roles/.gitignore"), "*.md\n");
+        let git = |args: &[&str]| crate::git_utils::git_run(ws, args).unwrap();
+        assert!(git(&["init", "-q"]).status.success());
         for path in paths {
             put(&ws.join(path), "local");
         }
         put(&ws.join(".loom/roles/team.md"), "public");
+
+        assert!(git(&["add", "-f", ".loom/roles/team.md"]).status.success());
+        assert!(git(&["add", ".loom/roles/.gitignore"]).status.success());
 
         migrate(ws, &defaults);
 
         for path in paths {
             assert_eq!(body(&ws.join(path)), "local");
             assert!(!ws.join(path.replace(".loom/", ".loom-project/")).exists());
-            assert!(crate::git_utils::git_run(ws, &["check-ignore", "-q", "--", path])
-                .unwrap()
-                .status
-                .success());
+            assert!(git(&["check-ignore", "-q", "--", path]).status.success());
         }
-        assert_eq!(body(&ws.join(".loom-project/roles/team.md")), "public");
+        assert_eq!(body(&ws.join(".loom/roles/.gitignore")), "*.md\n");
+        assert!(git(&["add", "-A", "--", ".loom/roles", ".loom-project/roles"])
+            .status
+            .success());
+        let replacement = git(&["show", ":.loom-project/roles/team.md"]);
+        assert!(replacement.status.success());
+        assert_eq!(replacement.stdout, b"public");
     }
 
     #[test]
