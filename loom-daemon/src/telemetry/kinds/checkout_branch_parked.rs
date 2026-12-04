@@ -12,7 +12,7 @@
 //! store so operators can find and inspect parked branches across the fleet.
 //!
 //! **OTLP only.** The scalars ride as `loom.checkout.*` attributes
-//! ([`CHECKOUT_BRANCH_PARKED_LOG_ATTRIBUTE_KEYS`], the same keys
+//! (`CHECKOUT_BRANCH_PARKED_LOG_ATTRIBUTE_KEYS`, the same keys
 //! `checkout.external_change` and `checkout.fast_forward` already export, which
 //! the collector's log `keep_keys` lists; contract-tested). The body is the
 //! record's JSON, which carries the checkout root, parked branch name, default

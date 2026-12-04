@@ -37,8 +37,8 @@ fn pass_at(fx: &Fixture, knobs: &Knobs, memory: &mut Memory, now: DateTime<Utc>)
         backing_off: &|root| knobs.backing_off.iter().any(|r| r == root),
         confirmed: &|_, _| None,
         breaker_open: &|| false,
-        budget: None,
-        elapsed: &|| Duration::ZERO,
+        budget: knobs.budget,
+        elapsed: &*knobs.elapsed,
         clock: &clock,
         pr_head: &|_, _| knobs.pr_head,
         expected_origin: &|_| knobs.expected_origin.clone(),
@@ -1834,6 +1834,58 @@ fn a_backed_off_remote_past_threshold_reports_fetch_failed() {
 }
 
 #[test]
+fn a_deferred_checkout_observes_remote_backoff_recovery_and_restart() {
+    let fx = Fixture::new();
+    let mut memory = Memory::default();
+    let mut knobs = Knobs {
+        backing_off: vec![fx.host.clone()],
+        ..Knobs::default()
+    };
+    let at = |mins| t0() + chrono::Duration::minutes(mins);
+    let first = pass_at(&fx, &knobs, &mut memory, at(0));
+    assert_eq!(only(&first).state, CheckoutState::Current);
+
+    // The workspace recovers and then backs off again while checkout has no budget.
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    knobs.budget = Some(Duration::ZERO);
+    knobs.backing_off.clear();
+    assert_eq!(pass_at(&fx, &knobs, &mut memory, at(119)).deferred, 1);
+    knobs.backing_off.push(fx.host.clone());
+    assert_eq!(pass_at(&fx, &knobs, &mut memory, at(120)).deferred, 1);
+
+    knobs.budget = None;
+    for (mins, state) in [
+        (121, CheckoutState::Current),
+        (240, CheckoutState::FetchFailed),
+    ] {
+        let pass = pass_at(&fx, &knobs, &mut memory, at(mins));
+        assert_eq!(only(&pass).state, state, "minute {mins}: {pass:?}");
+        assert_eq!((pass.probes, pass.fetches), (0, 0));
+    }
+}
+
+#[test]
+fn a_health_gate_preserves_continuous_remote_backoff() {
+    let fx = Fixture::new();
+    let mut memory = Memory::default();
+    let mut knobs = Knobs {
+        backing_off: vec![fx.host.clone()],
+        ..Knobs::default()
+    };
+    let at = |mins| t0() + chrono::Duration::minutes(mins);
+    for (mins, gated, state) in [
+        (0, false, CheckoutState::Current),
+        (119, true, CheckoutState::GateInFlight),
+        (121, false, CheckoutState::FetchFailed),
+    ] {
+        knobs.gate = Box::new(move |_| gated);
+        let pass = pass_at(&fx, &knobs, &mut memory, at(mins));
+        assert_eq!(only(&pass).state, state, "minute {mins}: {pass:?}");
+        assert_eq!((pass.probes, pass.fetches), (0, 0));
+    }
+}
+
+#[test]
 fn an_offline_pass_restarts_the_online_backoff_clock() {
     let fx = Fixture::new();
     let mut memory = Memory::default();
@@ -1939,7 +1991,8 @@ fn a_drifted_origin_url_is_repaired_and_fast_forwarded_in_one_pass() {
         expected_origin: Some(real_origin.clone()),
         ..Knobs::default()
     };
-    let found = pass_at(&fx, &knobs, &mut Memory::default(), Utc::now());
+    let mut memory = Memory::default();
+    let found = pass_at(&fx, &knobs, &mut memory, t0());
 
     assert_eq!(only(&found).state, CheckoutState::FastForwarded, "{found:?}");
     assert_eq!(fx.head(), tip, "fetched and fast-forwarded on the same pass");
@@ -1951,6 +2004,11 @@ fn a_drifted_origin_url_is_repaired_and_fast_forwarded_in_one_pass() {
         "{}",
         repaired.line
     );
+
+    // A verified fetch breaks continuity even when the workspace still reports backoff.
+    let next = pass_at(&fx, &knobs, &mut memory, t0() + chrono::Duration::minutes(120));
+    assert_eq!(only(&next).state, CheckoutState::Current);
+    assert_eq!((next.probes, next.fetches), (0, 0));
 }
 
 #[test]

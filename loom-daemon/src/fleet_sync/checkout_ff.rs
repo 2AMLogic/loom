@@ -498,8 +498,8 @@ pub struct Memory {
     /// `checkout.branch_parked` records made before the OTLP exporter started
     /// (#16000). Emitted by the first pass that exports. In memory only.
     held_parked: Vec<CheckoutBranchParkedRecord>,
-    /// When a checkout's remote was first skipped due to `workspace_resync`
-    /// backoff while the host was online (#16000). Once this stands for
+    /// When `workspace_resync` first reported continuous online backoff for
+    /// each registered root (#16000). Once this stands for
     /// `escalate_after`, the pass reports `fetch-failed` instead of silently
     /// comparing against a frozen `origin/<default>`.
     backed_off_since: HashMap<PathBuf, DateTime<Utc>>,
@@ -752,10 +752,6 @@ struct Net {
     /// A repair invalidated the workspace probe. A successful repair fetches
     /// the registered tip before either self-heal or fast-forward may run.
     origin_repaired: bool,
-    /// True when `refresh` skipped probing this root because
-    /// `workspace_resync` is backing it off while online (#16000). Reset
-    /// before each attempt.
-    backed_off: bool,
     repairs: Vec<self_heal::Repair>,
     /// The self-heal's reasons for declining, one per declined checkout
     /// (#14059): copied into the pass result by [`run`].
@@ -767,11 +763,22 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
     let mut pass = CheckoutPass::default();
     memory.seen.retain(|root, _| roots.contains(root));
     memory.reflogs.retain(|root, _| roots.contains(root));
-    // An offline pass breaks continuity for every checkout, including any
-    // that the pass budget won't reach.
+    // The workspace pass has already observed these remotes, including roots
+    // this checkout pass will defer or find held before reaching refresh.
     memory
         .backed_off_since
-        .retain(|root, _| env.network && roots.contains(root));
+        .retain(|root, _| roots.contains(root));
+    let observed_at = (env.clock)();
+    for root in roots {
+        if env.network && (env.backing_off)(root) {
+            memory
+                .backed_off_since
+                .entry(root.clone())
+                .or_insert(observed_at);
+        } else {
+            memory.backed_off_since.remove(root);
+        }
+    }
     let mut net = Net::default();
     let exporting = crate::observability::ops::records_exported();
     // A move made before anything could export it goes out now. That is the
@@ -794,18 +801,17 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
         net.fast_forward = None;
         net.parked_branch = None;
         net.origin_repaired = false;
-        net.backed_off = false;
         let low_before = net.low_disk;
         // The last pass's verdict and when that state began: how long the
         // checkout's hold has stood, which the self-heal asks before it saves
         // a tracked change that is not Loom's (#16000).
         let held = memory.seen.get(root).map(|s| (s.state, s.since));
-        let prior_backoff = memory.backed_off_since.get(root).copied();
-        let found = attempt(env, root, held, prior_backoff, &mut net);
+        let backed_off_since = memory.backed_off_since.get(root).copied();
+        let found = attempt(env, root, held, backed_off_since, &mut net);
         let now = (env.clock)();
-        if net.backed_off {
-            memory.backed_off_since.entry(root.clone()).or_insert(now);
-        } else {
+        // A repair that verified the new origin's head supersedes the
+        // workspace's backoff observation for the old origin.
+        if net.origin_repaired && net.last_head.is_some() {
             memory.backed_off_since.remove(root);
         }
         let fast_forward = net.fast_forward.take();
@@ -960,16 +966,13 @@ fn refresh(
     if !env.network || net.origin_repaired {
         return Ok(None);
     }
-    if (env.backing_off)(root) {
-        net.backed_off = true;
-        if let Some(since) = backed_off_since {
-            if let Ok(stood) = (env.clock)().signed_duration_since(since).to_std() {
-                if stood >= self_heal::escalate_after() {
-                    return Err(format!(
-                        "remote has been backed off for {} min without a successful fetch",
-                        stood.as_secs() / 60
-                    ));
-                }
+    if let Some(since) = backed_off_since {
+        if let Ok(stood) = (env.clock)().signed_duration_since(since).to_std() {
+            if stood >= self_heal::escalate_after() {
+                return Err(format!(
+                    "remote has been backed off for {} min without a successful fetch",
+                    stood.as_secs() / 60
+                ));
             }
         }
         return Ok(None);
