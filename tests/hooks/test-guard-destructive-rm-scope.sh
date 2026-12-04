@@ -398,6 +398,14 @@ assert_allow "#16365: nested definition called after cd /tmp resolves in /tmp (e
     'f() { g() { rm -f x; }; }; f; cd /tmp && g' "$REPO_ROOT"
 assert_allow "#16365: a linked cd at the call site decides over the enclosing body cd" \
     'f() { cd /usr && g() { rm -f x; }; }; f; cd /tmp && g' "$REPO_ROOT"
+for group in '{ cd /tmp; }' '{ { cd /tmp; }; }' '{ cd /tmp; } && pwd >/dev/null'; do
+    assert_allow "#16365: a linked group at the helper call site uses its final directory ($group)" \
+        "f() { cd /usr && g() { rm -f fixture-note; }; }; f && $group && g" "$REPO_ROOT"
+done
+assert_allow "#16365: a skipped group keeps a linked call-site directory" \
+    'f() { cd /usr && g() { rm -f fixture-note; }; }; f && { cd /tmp; } && true || { :; cd /usr; } && g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a linked group at the helper call site names the protected directory" \
+    'f() { cd /tmp && g() { rm -f fixture-note; }; }; f && { cd /usr; } && g' '/usr/fixture-note$' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: a linked out-of-repo cd at the call site names that directory, not the body one" \
     'f() { cd /usr && g() { rm -f x; }; }; f; cd /opt && g' '/opt/x$' "$REPO_ROOT"
 # Only a cd in the enclosing BODY counts. A top-level cd before the enclosing
@@ -534,6 +542,16 @@ assert_allow "#16365: restoring an installer restores its own pending definition
     'g() { :; }; configure() { g() { :; }; }; ( configure() { cd /usr && g() { rm -f fixture-note; }; }; : ); configure; g' "$REPO_ROOT"
 assert_allow "#16365: a later cd in the installer body decides the call directory" \
     'f() { cd /usr && g() { rm -f judge-fixture; } && cd /tmp; } && f && g' "$REPO_ROOT"
+assert_allow "#16365: the final function call moves the installer into the cleanup directory" \
+    'move() { cd /tmp; }; f() { cd /usr && g() { rm -f fixture-note; } && move; }; f && g' "$REPO_ROOT"
+assert_allow "#16365: a relative cd propagates through two late-bound calls" \
+    'f() { cd /usr && g() { rm -f fixture-note; } && forward; }; forward() { move; }; move() { cd ../tmp; }; f; g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a final brace-bodied call leaves a protected directory active" \
+    'move() { cd /usr; }; f() { cd /tmp && g() { rm -f fixture-note; } && move; }; f && g' '/usr/fixture-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a final subshell-bodied call preserves the installer directory" \
+    'move() ( cd /tmp ); f() { cd /usr && g() { rm -f fixture-note; } && move; }; f && g' '/usr/fixture-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: an optional final move leaves the directory unresolved" \
+    'move() { cd /tmp; }; f() { cd /usr && g() { rm -f fixture-note; } && { test -e flag || move; }; }; f && g' 'could not resolve' "$REPO_ROOT"
 assert_allow "#16365: a cd in a plain group at the end of the installer body decides the call directory" \
     'f() { cd /usr && g() { rm -f judge-fixture; } && { cd /tmp; }; } && f && g' "$REPO_ROOT"
 assert_allow "#16365: nested group closes preserve the final directory" \
