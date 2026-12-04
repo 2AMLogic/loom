@@ -72,6 +72,8 @@ struct Engine {
     pull_fails: bool,
     /// The control-provisioning helper run fails (#14112).
     provision_fails: bool,
+    /// The next primary `control` probe fails once (#16550).
+    control_fails_once: bool,
     /// Stage of an idle seat replacement at which Docker refuses the operation.
     replacement_failure: Option<ReplacementFailure>,
     /// A worker appears in the seat while an image is being pulled: the seat
@@ -273,6 +275,9 @@ impl Engine {
                 Ok(json!({"protocol": PROTOCOL, "status": "ready"}).to_string())
             }
             ["exec", target, "loom-daemon", "private-workspace", "control"] => {
+                if std::mem::take(&mut self.control_fails_once) {
+                    bail!("fake Docker: control probe failed");
+                }
                 // Addressed by immutable id, never by name.
                 if self.replacement_failure == Some(ReplacementFailure::Control)
                     && *target != CONTAINER_ID
@@ -5370,4 +5375,288 @@ fn a_recreated_session_needs_its_bound_mirrors_back() {
     let text = format!("{error:#}");
     assert!(text.contains("not usable"), "{text}");
     assert!(created_runs(&env).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// #16550: converging several bindings of one account in a single leased batch.
+// ---------------------------------------------------------------------------
+
+const BATCH_REPOS: [&str; 3] = [
+    "https://forge.example/a/c",
+    "https://forge.example/a/d",
+    "https://forge.example/a/e",
+];
+
+fn batch(env: &Env, repositories: &[&str]) -> Vec<Result<Converged>> {
+    let pairs: Vec<(&str, &str)> = repositories.iter().map(|r| (*r, "main")).collect();
+    converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None)
+}
+
+/// Every `private-workspace prepare` exec the fake engine saw.
+fn prepare_execs(env: &Env) -> Vec<Vec<String>> {
+    env.engine()
+        .calls
+        .iter()
+        .filter(|c| c.iter().any(|a| a == "prepare"))
+        .cloned()
+        .collect()
+}
+
+/// Script the host mirror seam and record each repository it refreshes.
+fn record_mirrors() -> (Rc<RefCell<Vec<String>>>, mirror::fake::Guard) {
+    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+    let recorder = seen.clone();
+    let guard = mirror::fake::install(Box::new(move |repo| {
+        recorder.borrow_mut().push(repo.slug.clone());
+        Ok(())
+    }));
+    (seen, guard)
+}
+
+#[test]
+#[serial]
+fn a_batch_registers_every_missing_repository_in_one_container_cycle() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (refreshed, _fake) = record_mirrors();
+    let results = batch(&env, &BATCH_REPOS);
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Ok(Converged::Registered))),
+        "{results:?}"
+    );
+    assert_eq!(registered(&env), BATCH_REPOS);
+    // One primary prepare for the account, never a per-repository clone.
+    let prepares = prepare_execs(&env);
+    assert_eq!(prepares.len(), 1, "{prepares:?}");
+    assert!(prepares.iter().all(|c| !c.iter().any(|a| a == "--slug")), "{prepares:?}");
+    // One host mirror refresh per NEW repository, none for the primary.
+    let slugs: Vec<String> = BATCH_REPOS
+        .iter()
+        .map(|r| identify(r).unwrap().slug)
+        .collect();
+    assert_eq!(*refreshed.borrow(), slugs);
+    assert_eq!(destructive(&env), Vec::<String>::new());
+}
+
+#[test]
+#[serial]
+fn adding_one_repository_to_an_existing_seat_refreshes_only_that_mirror() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (refreshed, _fake) = record_mirrors();
+    batch(&env, &BATCH_REPOS[..2]).into_iter().for_each(|r| {
+        r.unwrap();
+    });
+    refreshed.borrow_mut().clear();
+    let before = prepare_execs(&env).len();
+    let results = batch(&env, &BATCH_REPOS[..3]);
+    assert!(matches!(results[0], Ok(Converged::Present)));
+    assert!(matches!(results[1], Ok(Converged::Present)));
+    assert!(matches!(results[2], Ok(Converged::Registered)), "{results:?}");
+    assert_eq!(*refreshed.borrow(), [identify(BATCH_REPOS[2]).unwrap().slug]);
+    assert_eq!(prepare_execs(&env).len() - before, 1);
+    assert_eq!(registered(&env), BATCH_REPOS);
+}
+
+#[test]
+#[serial]
+fn a_mirror_already_refreshed_this_pass_is_not_fetched_again() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (refreshed, _fake) = record_mirrors();
+    let mut done = std::collections::HashSet::new();
+    done.insert((env.workspace.path().to_path_buf(), identify(BATCH_REPOS[0]).unwrap().key));
+    let pairs = [(BATCH_REPOS[0], "main"), (BATCH_REPOS[1], "main")];
+    let results =
+        converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), Some(&mut done));
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(*refreshed.borrow(), [identify(BATCH_REPOS[1]).unwrap().slug]);
+    assert_eq!(done.len(), 2, "a successful refresh joins the pass set");
+}
+
+/// A new seat's mirrors are fetched by `plan_binds` before the container
+/// exists, so its counts are what the registration log must report — not
+/// `RefreshCounts::default()` (#16550).
+#[test]
+#[serial]
+fn planning_a_new_seats_mirrors_reports_the_real_refresh_counts() {
+    let env = setup();
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (refreshed, _fake) = record_mirrors();
+    let (binds, counts) = mirror::plan_binds(env.workspace.path(), &env.config, None);
+    assert_eq!(binds.len(), refreshed.borrow().len());
+    assert!(!binds.is_empty());
+    assert_eq!(counts.refreshed, binds.len());
+    assert_eq!(counts.deduplicated, 0);
+}
+
+#[test]
+#[serial]
+fn a_present_batch_costs_no_docker_lease_or_mirror_call() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    batch(&env, &BATCH_REPOS).into_iter().for_each(|r| {
+        r.unwrap();
+    });
+    let (refreshed, _fake) = record_mirrors();
+    let calls = env.engine().calls.len();
+    let held = lease::Lease::acquire(&env.dir).unwrap();
+    let mut all = vec!["https://forge.example/a/b"];
+    all.extend(BATCH_REPOS);
+    let results = batch(&env, &all);
+    drop(held);
+    assert!(results.iter().all(|r| matches!(r, Ok(Converged::Present))), "{results:?}");
+    assert_eq!(env.engine().calls.len(), calls);
+    assert!(refreshed.borrow().is_empty());
+}
+
+#[test]
+#[serial]
+fn a_known_account_that_is_busy_held_or_missing_reports_present_and_the_typed_refusal() {
+    let primary = "https://forge.example/a/b";
+    let two = [primary, BATCH_REPOS[0], BATCH_REPOS[1]];
+    let pairs: Vec<(&str, &str)> = two.iter().map(|r| (*r, "main")).collect();
+
+    // Busy: a worker the lease does not name.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("codex exec".into());
+    });
+    let results = converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None);
+    assert!(matches!(results[0], Ok(Converged::Present)));
+    for result in &results[1..] {
+        assert!(result.as_ref().unwrap_err().is::<AccountBusy>());
+    }
+    assert_eq!(env.mutations(), Vec::<String>::new());
+
+    // Held by the caller's probe.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let results =
+        converge_batch(env.workspace.path(), "alice", &pairs, &|| Err(OperatorHeld.into()), None);
+    assert!(matches!(results[0], Ok(Converged::Present)));
+    for result in &results[1..] {
+        assert!(result.as_ref().unwrap_err().is::<OperatorHeld>());
+    }
+    assert_eq!(env.mutations(), Vec::<String>::new());
+
+    // Container gone: the recorded seat is missing.
+    let env = setup();
+    env.seed_volume();
+    let results = converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None);
+    assert!(matches!(results[0], Ok(Converged::Present)));
+    for result in &results[1..] {
+        assert!(result.as_ref().unwrap_err().is::<ConfiguredSeatMissing>());
+    }
+    assert_eq!(env.mutations(), Vec::<String>::new());
+    assert!(registered(&env).is_empty(), "nothing was written");
+
+    // An unknown account fails every binding the same way.
+    let results = converge_batch(env.workspace.path(), "nobody", &pairs, &|| Ok(()), None);
+    assert!(results
+        .iter()
+        .all(|r| r.as_ref().unwrap_err().is::<AccountAbsent>()));
+}
+
+#[test]
+#[serial]
+fn a_refused_binding_in_a_batch_never_blocks_its_valid_siblings() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let pairs = [
+        ("http://forge.example/a/x", "main"),
+        (BATCH_REPOS[0], "main"),
+        ("https://forge.example/a/b", "develop"),
+        (BATCH_REPOS[1], "--upload-pack=x"),
+        (BATCH_REPOS[2], "main"),
+    ];
+    let results = converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None);
+    assert!(message(results[0].as_ref().unwrap_err()).contains("HTTPS"));
+    assert!(matches!(results[1], Ok(Converged::Registered)));
+    assert!(message(results[2].as_ref().unwrap_err()).contains("already configured with base"));
+    assert!(message(results[3].as_ref().unwrap_err()).contains("base"));
+    assert!(matches!(results[4], Ok(Converged::Registered)));
+    assert_eq!(registered(&env), [BATCH_REPOS[0], BATCH_REPOS[2]]);
+    assert_eq!(prepare_execs(&env).len(), 1);
+}
+
+/// A transient Docker failure after the registrations are computed must not
+/// persist them: the retry registers the batch and refreshes every mirror.
+#[test]
+#[serial]
+fn a_control_failure_leaves_the_batch_unregistered_and_the_retry_completes_it() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (refreshed, _fake) = record_mirrors();
+    env.with(|e| e.control_fails_once = true);
+    let results = batch(&env, &BATCH_REPOS[..2]);
+    assert!(results.iter().all(Result::is_err), "{results:?}");
+    assert!(registered(&env).is_empty(), "a failed batch persists nothing");
+    assert!(refreshed.borrow().is_empty());
+
+    let results = batch(&env, &BATCH_REPOS[..2]);
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Ok(Converged::Registered))),
+        "{results:?}"
+    );
+    assert_eq!(registered(&env), BATCH_REPOS[..2]);
+    let slugs: Vec<String> = BATCH_REPOS[..2]
+        .iter()
+        .map(|r| identify(r).unwrap().slug)
+        .collect();
+    assert_eq!(*refreshed.borrow(), slugs);
+    // Once complete, the all-present fast path takes over.
+    let calls = env.engine().calls.len();
+    let results = batch(&env, &BATCH_REPOS[..2]);
+    assert!(results.iter().all(|r| matches!(r, Ok(Converged::Present))));
+    assert_eq!(env.engine().calls.len(), calls);
+}
+
+/// A busy seat classifies once: one roster snapshot serves every missing
+/// binding, and the account is resolved once, not per repository.
+#[test]
+#[serial]
+fn a_busy_batch_reads_the_roster_and_resolves_the_account_once() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("codex exec".into());
+    });
+    lifecycle::ROSTER_LOADS.with(|n| n.set(0));
+    let results = batch(&env, &BATCH_REPOS);
+    assert!(results
+        .iter()
+        .all(|r| r.as_ref().unwrap_err().is::<AccountBusy>()));
+    assert_eq!(lifecycle::ROSTER_LOADS.with(std::cell::Cell::get), 1);
+    assert_eq!(ACCOUNT_LOOKUPS.with(std::cell::Cell::get), 1);
+    assert_eq!(env.mutations(), Vec::<String>::new());
 }
