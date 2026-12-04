@@ -50,6 +50,13 @@ The following files keep their existing locations to preserve registrations.
   `.claude/settings.local.json`. Staged resync also checks these settings in
   the primary and invoking checkouts.
 
+Hooks can load helpers relative to their own path. When a consumer hook file
+must stay at its legacy path, or the directory contains a consumer-owned
+subdirectory or symlink, init and resync keep its hook siblings there too.
+They also keep role prompts used by a legacy symlink alias. Staged resync
+checks the invoking and primary checkouts for local helpers and aliases,
+including Git-ignored ones.
+
 `.loom-project/` is not a resync surface: a move shows up as the repo's own
 change to commit. Under `resync-installed.sh --output`, the staged recipe's
 `git add --` allowlist includes exactly the paths that run moved (both halves

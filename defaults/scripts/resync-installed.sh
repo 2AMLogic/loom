@@ -2992,6 +2992,38 @@ migration_source_complete() {
     [[ "$found" == 1 ]]
 }
 
+# Find repo-owned layout that won't be moved with the regular files. A staged
+# resync must also preserve helpers present only in a checkout receiving it.
+migration_layout_hold() {
+    local dir="$1" root path name legacy="$WRITE_ROOT/.loom/$1"
+    shift
+    for root in "$@"; do
+        while IFS= read -r -d '' path; do
+            name="${path##*/}"
+            if [[ -L "$path" ]]; then
+                if [[ "$dir" == hooks && ! -e "$DEFAULTS_DIR/$dir/$name" ]]; then
+                    printf 'symlink .loom/%s/%s may be a relative hook helper' "$dir" "$name"
+                    return
+                fi
+            elif [[ -d "$path" && ! -d "$DEFAULTS_DIR/$dir/$name" ]]; then
+                printf 'repo-owned subdirectory .loom/%s/%s may hold relative helpers' "$dir" "$name"
+                return
+            elif [[ "$dir" == hooks && -f "$path" && ! -e "$legacy/$name" && ! -e "$DEFAULTS_DIR/$dir/$name" ]]; then
+                printf 'local hook helper .loom/%s/%s is absent from staging' "$dir" "$name"
+                return
+            fi
+        done < <(find "$root/.loom/$dir" -mindepth 1 -maxdepth 1 \
+                    ! -name '.DS_Store' ! -name '*.log' ! -name '*.sock' -print0 2>/dev/null)
+    done
+}
+
+migration_duplicate() {
+    local from="$1" to="$2" mode
+    [[ ! -L "$to" && -f "$to" ]] &&
+        mode="$(file_mode "$from")" && [[ -n "$mode" && "$mode" == "$(file_mode "$to")" ]] &&
+        cmp -s "$from" "$to"
+}
+
 # ---------- migrate repo-owned hooks and roles to .loom-project/ (#16396) ----------
 #
 # `.loom/hooks/` and `.loom/roles/` are Loom-managed, but a repo may keep its
@@ -3019,7 +3051,9 @@ migration_source_complete() {
 # it is and still resolves (the legacy path is the second lookup), so this
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
-    local dir legacy name target rel settings root registration mode inventory tracked ignore_rc installed="" split_reason alias_link link sub
+    local dir legacy name target rel settings root registration inventory tracked ignore_rc installed="" split_reason link
+    local count index action
+    local -a names actions tracked_sources
     local -a reference_roots=("$WRITE_ROOT")
     if [[ "$WRITE_ROOT" != "$REPO_ROOT" ]]; then
         reference_roots+=("$REPO_ROOT")
@@ -3047,18 +3081,14 @@ migrate_repo_owned_to_project() {
             note "  skipped   .loom/$dir migration (source inventory for defaults/$dir is incomplete)"
             continue
         fi
-        split_reason=""
-        while IFS= read -r -d '' sub; do
-            sub="${sub##*/}"
-            [[ -d "$DEFAULTS_DIR/$dir/$sub" ]] && continue
-            split_reason="repo-owned subdirectory .loom/$dir/$sub may hold relative helpers"
-            break
-        done < <(find "$legacy" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+        split_reason="$(migration_layout_hold "$dir" "${reference_roots[@]}")"
+        names=() actions=() tracked_sources=() count=0
         while IFS= read -r -d '' name; do
             name="${name##*/}"
             [[ -f "$DEFAULTS_DIR/$dir/$name" ]] && continue
             rel=".loom/$dir/$name"
             target="$WRITE_ROOT/.loom-project/$dir/$name"
+            count=$((count + 1))
             if is_ignored "$dir/$name"; then
                 note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(pinned in .loom/resync-ignore — left in place; its home is .loom-project/$dir/$name, move it by hand and drop the pin)${NC}"
                 continue
@@ -3082,15 +3112,25 @@ migrate_repo_owned_to_project() {
                 warn "Could not read the Git index for $rel; left it in place."
                 continue
             fi
-            # --output starts from Git and cannot see ignored or uncommitted
-            # registrations in the invoking or primary checkout.
+            # --output starts from Git, so read local registrations, aliases
+            # and pins in the invoking and primary checkouts as well.
             for root in "${reference_roots[@]}"; do
+                if [[ "$root" != "$WRITE_ROOT" ]] && (IGNORE_FILE="$root/.loom/resync-ignore"; is_ignored "$dir/$name"); then
+                    note "  skipped   $rel (pinned in $root/.loom/resync-ignore — left in place)"
+                    continue 2
+                fi
                 for settings in .claude/settings.json .claude/settings.local.json; do
                     if [[ -f "$root/$settings" ]] && grep -qF -- "$rel" "$root/$settings"; then
                         note "  skipped   $rel (named by a command in $settings — left in place)"
                         continue 3
                     fi
                 done
+                while IFS= read -r -d '' link; do
+                    if [[ "$link" -ef "$root/$rel" ]]; then
+                        note "  skipped   $rel (symlink .loom/$dir/${link##*/} points at it — left in place)"
+                        continue 3
+                    fi
+                done < <(find "$root/.loom/$dir" -maxdepth 1 -type l -print0 2>/dev/null)
                 if [[ "$dir" == roles && "$name" == *.md ]]; then
                     while IFS= read -r -d '' registration; do
                         if [[ "$registration" -ef "$root/$rel" ]]; then
@@ -3100,22 +3140,34 @@ migrate_repo_owned_to_project() {
                     done < <(find -L "$root/.claude/commands" -type f -name '*.md' -print0 2>/dev/null)
                 fi
             done
-            # A repo-owned subdirectory (a hook's lib/) or a symlink alias in
-            # the legacy directory resolves relative to it; moving the file
-            # would split that layout, so keep it where it works.
+            if [[ ! -e "$target" && ! -L "$target" ]]; then
+                action=move
+            elif migration_duplicate "$legacy/$name" "$target"; then
+                action=deduplicate
+            else
+                warn "$rel: a DIFFERENT file is already at .loom-project/$dir/$name. Both were kept; delete the other once you have confirmed which is right."
+                continue
+            fi
+            names+=("$name") actions+=("$action") tracked_sources+=("$tracked")
+        done < <(find "$legacy" -maxdepth 1 -type f \
+                    ! -name '.DS_Store' ! -name '*.log' ! -name '*.sock' \
+                    -print0 2>/dev/null | sort -z)
+
+        # A hook's relative includes can be computed at runtime. Keep the
+        # consumer hook files together if one of them must stay behind.
+        [[ -n "${names[0]+x}" ]] || continue
+        if [[ -z "$split_reason" && "$dir" == hooks && "$count" -gt "${#names[@]}" ]]; then
+            split_reason="another hook file must stay in .loom/hooks"
+        fi
+        for index in "${!names[@]}"; do
+            name="${names[index]}"
+            rel=".loom/$dir/$name"
+            target="$WRITE_ROOT/.loom-project/$dir/$name"
             if [[ -n "$split_reason" ]]; then
                 note "  skipped   $rel ($split_reason — left in place)"
                 continue
             fi
-            alias_link=""
-            while IFS= read -r -d '' link; do
-                if [[ "$link" -ef "$legacy/$name" ]]; then alias_link="${link##*/}"; break; fi
-            done < <(find "$legacy" -maxdepth 1 -type l -print0 2>/dev/null)
-            if [[ -n "$alias_link" ]]; then
-                note "  skipped   $rel (symlink .loom/$dir/$alias_link points at it — left in place)"
-                continue
-            fi
-            if [[ ! -e "$target" && ! -L "$target" ]]; then
+            if [[ "${actions[index]}" == move ]]; then
                 if [[ "$DRY_RUN" -eq 1 ]]; then
                     printf '%b\n' "  ${BOLD}would move${NC}    $rel ${YELLOW}-> .loom-project/$dir/$name${NC}"
                 else
@@ -3127,28 +3179,24 @@ migrate_repo_owned_to_project() {
                     printf '%b\n' "  ${GREEN}moved${NC}     $rel ${YELLOW}-> .loom-project/$dir/$name${NC}"
                     RESYNC_MIGRATED_PATHS+=("$rel" ".loom-project/$dir/$name")
                 fi
-            elif [[ ! -L "$target" && -f "$target" ]] &&
-                 mode="$(file_mode "$legacy/$name")" && [[ -n "$mode" && "$mode" == "$(file_mode "$target")" ]] &&
-                 cmp -s "$legacy/$name" "$target"; then
+            elif migration_duplicate "$legacy/$name" "$target"; then
                 if [[ "$DRY_RUN" -eq 1 ]]; then
                     printf '%b\n' "  ${BOLD}would remove${NC} $rel ${YELLOW}(identical copy already at .loom-project/$dir/$name)${NC}"
                 elif rm -f "$legacy/$name" 2>/dev/null; then
                     printf '%b\n' "  ${GREEN}removed${NC}   $rel ${YELLOW}(identical copy already at .loom-project/$dir/$name)${NC}"
                     RESYNC_MIGRATED_PATHS+=("$rel")
                     # A tracked deletion also needs its identical replacement in Git.
-                    if [[ "$tracked" == 1 ]]; then RESYNC_MIGRATED_PATHS+=(".loom-project/$dir/$name"); fi
+                    if [[ "${tracked_sources[index]}" == 1 ]]; then RESYNC_MIGRATED_PATHS+=(".loom-project/$dir/$name"); fi
                 else
                     warn "$rel: identical to .loom-project/$dir/$name but could not be removed."
                     continue
                 fi
             else
-                warn "$rel: a DIFFERENT file is already at .loom-project/$dir/$name. Both were kept; delete the other once you have confirmed which is right."
+                warn "Destination changed during migration; kept $rel."
                 continue
             fi
             N_UPDATED=$((N_UPDATED + 1))
-        done < <(find "$legacy" -maxdepth 1 -type f \
-                    ! -name '.DS_Store' ! -name '*.log' ! -name '*.sock' \
-                    -print0 2>/dev/null | sort -z)
+        done
     done
 }
 migrate_repo_owned_to_project
@@ -4752,6 +4800,9 @@ suggest_commit_if_resync_only_dirt() {
     if [[ -n "$OUTPUT_DIR" ]]; then
         note "${BLUE}[resync] The staging worktree is dirty with only resync output above — stage and commit it there:${NC}"
         printf '%b\n' "    ${BOLD}cd $OUTPUT_DIR && git add -- $(_resync_quote_paths "${RESYNC_DIRT_PATHS[@]}") && git commit -m 'chore: resync installed Loom surfaces'${NC}"
+    elif [[ -n "${RESYNC_MIGRATED_PATHS[0]+x}" ]]; then
+        note "${BLUE}[resync] Review the migrated consumer files and stage these paths on your PR branch:${NC}"
+        printf '    git add -- %s\n' "$(_resync_quote_paths "${RESYNC_DIRT_PATHS[@]}")"
     else
         note "${BLUE}[resync] The tree is dirty with only resync output above (would be: git add -- $(_resync_quote_paths "${RESYNC_DIRT_PATHS[@]}")) — land it so the main-health gate doesn't skip on it. This commits AND pushes (never rebasing or bypass-pushing — see .loom/docs/troubleshooting.md \"Landing a resync commit on the primary clone (#6646)\"):${NC}"
         printf '%b\n' "    ${BOLD}./.loom/scripts/land-resync-commit.sh${NC}"

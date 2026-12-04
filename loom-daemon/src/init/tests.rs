@@ -824,6 +824,79 @@ fn test_reinstall_moves_unmanaged_hook_file_to_the_project_tier() {
     assert_eq!(fs::read_to_string(&moved).unwrap(), repo_hook);
 }
 
+#[cfg(unix)]
+#[test]
+fn reinstall_preserves_hooks_that_source_retained_helpers() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Command;
+
+    for layout in ["pin", "settings", "file-link", "directory-link"] {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let defaults = ws.join("defaults");
+        let hooks = ws.join(".loom/hooks");
+        fs::create_dir(ws.join(".git")).unwrap();
+        fs::create_dir_all(defaults.join("hooks")).unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(defaults.join("config.json"), "{}").unwrap();
+        fs::write(defaults.join(".loom-hook-role-files"), "hooks/guard.sh\n").unwrap();
+        fs::write(defaults.join("hooks/guard.sh"), "managed").unwrap();
+        let mut helper = "setup.sh";
+        match layout {
+            "pin" => fs::write(ws.join(".loom/resync-ignore"), "hooks/setup.sh\n").unwrap(),
+            "settings" => {
+                fs::create_dir(ws.join(".claude")).unwrap();
+                fs::write(
+                    ws.join(".claude/settings.local.json"),
+                    r#"{"command":".loom/hooks/setup.sh"}"#,
+                )
+                .unwrap();
+            }
+            "file-link" => symlink("../../setup.sh", hooks.join(helper)).unwrap(),
+            "directory-link" => {
+                fs::create_dir(ws.join("lib")).unwrap();
+                symlink("../../lib", hooks.join("lib")).unwrap();
+                helper = "lib/setup.sh";
+            }
+            _ => unreachable!(),
+        }
+        fs::write(hooks.join(helper), "echo workspace-ready\n").unwrap();
+        let hook = hooks.join("post-worktree.sh");
+        fs::write(&hook, format!("#!/bin/sh\n. \"$(dirname \"$0\")/{helper}\"\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let run_hook = || {
+            let project = ws.join(".loom-project/hooks/post-worktree.sh");
+            let output = Command::new(if project.is_file() { &project } else { &hook })
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{layout}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, b"workspace-ready\n", "{layout}");
+        };
+        run_hook();
+        for _ in 0..2 {
+            let report =
+                initialize_workspace(ws.to_str().unwrap(), defaults.to_str().unwrap(), false)
+                    .unwrap();
+            run_hook();
+            assert!(
+                report.migrated_repo_owned.is_empty(),
+                "{layout}: {:?}",
+                report.migrated_repo_owned
+            );
+            if layout == "pin" {
+                assert!(report
+                    .migration_kept
+                    .iter()
+                    .any(|line| line.contains("setup.sh") && line.contains("pinned")));
+            }
+        }
+    }
+}
+
 #[test]
 fn test_reinstall_reports_a_migrated_hook_that_already_differs_in_the_project_tier() {
     // #16396: both locations hold the hook and the bytes differ. Nothing is

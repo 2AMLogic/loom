@@ -364,7 +364,7 @@ fn migrate_repo_owned_files(
             }
             Migrated::KeptLayout => {
                 report.migration_kept.push(format!(
-                    "{entry}: a repo-owned subdirectory or symlink alias resolves relative to it"
+                    "{entry}: kept the relative layout of repo-owned files in the legacy directory"
                 ));
             }
             Migrated::KeptRegistered => {

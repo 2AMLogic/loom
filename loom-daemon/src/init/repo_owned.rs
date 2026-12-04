@@ -75,7 +75,7 @@ pub(crate) enum Migrated {
     /// Git would omit the replacement for a tracked source.
     KeptIgnoredDestination,
     /// Moving it would split a layout that resolves relative to the legacy
-    /// directory: a repo-owned subdirectory of helpers, or a symlink alias.
+    /// directory (for example, a retained hook helper or a role alias).
     KeptLayout,
 }
 
@@ -114,7 +114,7 @@ pub(crate) fn migrate_repo_owned_to_project(
         return Ok(out);
     };
     let command_targets = std::cell::LazyCell::new(|| command_targets(workspace));
-    for dir in PROJECT_OWNED_DIRS {
+    for &dir in PROJECT_OWNED_DIRS {
         // An incomplete defaults tree cannot establish that an absent file is repo-owned.
         let prefix = format!("{dir}/");
         let mut shipped = inventory
@@ -139,29 +139,35 @@ pub(crate) fn migrate_repo_owned_to_project(
         {
             continue;
         }
-        let entries = fs::read_dir(&legacy_dir)
-            .map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?;
-        let mut files: Vec<String> = entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| !super::is_transient_artifact(name))
-            .collect();
+        let mut files = Vec::new();
+        let mut keep_layout = false;
+        let mut alias_targets = HashSet::new();
+        for entry in fs::read_dir(&legacy_dir)
+            .map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?
+        {
+            let entry =
+                entry.map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("Failed to inspect {}: {e}", entry.path().display()))?;
+            let name = entry.file_name();
+            if file_type.is_symlink() {
+                alias_targets.extend(entry.path().canonicalize().ok());
+                if dir == "hooks" && !defaults.join(dir).join(&name).exists() {
+                    keep_layout = true;
+                }
+            } else if file_type.is_dir() && !defaults.join(dir).join(&name).is_dir() {
+                keep_layout = true;
+            } else if file_type.is_file() && !super::is_transient_artifact(&name.to_string_lossy())
+            {
+                files.push(name.to_string_lossy().into_owned());
+            }
+        }
         files.sort();
-        let has_repo_subdir = fs::read_dir(&legacy_dir)
-            .map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?
-            .flatten()
-            .any(|entry| {
-                entry.file_type().is_ok_and(|ft| ft.is_dir())
-                    && !defaults.join(dir).join(entry.file_name()).is_dir()
-            });
-        let alias_targets: HashSet<PathBuf> = fs::read_dir(&legacy_dir)
-            .map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_symlink()))
-            .filter_map(|entry| entry.path().canonicalize().ok())
-            .collect();
 
+        // Plan the whole directory first. A hook can source any sibling by a
+        // computed name, including one sorted after it or retained by a pin.
+        let mut plan = Vec::new();
         for name in files {
             if defaults.join(dir).join(&name).is_file() {
                 continue;
@@ -170,69 +176,88 @@ pub(crate) fn migrate_repo_owned_to_project(
             let from = legacy_dir.join(&name);
             let to = project_owned_dir(workspace, dir).join(&name);
             let to_rel = format!(".loom-project/{dir}/{name}");
-            let kept = match ownership.classify(&from_rel, false) {
-                Ownership::Loom => continue,
-                Ownership::DeclaredRepoOwned => Some(Migrated::KeptPinned),
+            let outcome = match ownership.classify(&from_rel, false) {
+                Ownership::Loom => {
+                    if dir == "hooks" {
+                        keep_layout = true;
+                    }
+                    continue;
+                }
+                Ownership::DeclaredRepoOwned => Migrated::KeptPinned,
                 Ownership::Unknown if named_in_claude_settings(workspace, &from_rel) => {
-                    Some(Migrated::KeptReferenced)
+                    Migrated::KeptReferenced
                 }
                 Ownership::Unknown
-                    if *dir == "roles"
+                    if dir == "roles"
                         && name.ends_with(".md")
                         && from
                             .canonicalize()
                             .is_ok_and(|path| command_targets.contains(&path)) =>
                 {
-                    Some(Migrated::KeptRegistered)
+                    Migrated::KeptRegistered
                 }
                 Ownership::Unknown
-                    if has_repo_subdir
-                        || from
-                            .canonicalize()
-                            .is_ok_and(|path| alias_targets.contains(&path)) =>
+                    if from
+                        .canonicalize()
+                        .is_ok_and(|path| alias_targets.contains(&path)) =>
                 {
-                    Some(Migrated::KeptLayout)
+                    Migrated::KeptLayout
                 }
                 Ownership::Unknown if tracked_move_is_ignored(workspace, &from_rel, &to_rel)? => {
-                    Some(Migrated::KeptIgnoredDestination)
+                    Migrated::KeptIgnoredDestination
                 }
-                Ownership::Unknown => None,
+                Ownership::Unknown => destination_outcome(&from, &to)
+                    .map_err(|e| format!("Failed to inspect {to_rel}: {e}"))?,
             };
-            if let Some(outcome) = kept {
-                out.push(Migration {
-                    from: from_rel,
-                    to: to_rel,
-                    outcome,
-                });
-                continue;
+            if dir == "hooks" && !matches!(outcome, Migrated::Moved | Migrated::Deduplicated) {
+                keep_layout = true;
             }
-
-            let outcome = match fs::symlink_metadata(&to) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(parent) = to.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-                    }
-                    relocate(&from, &to)
-                        .map_err(|e| format!("Failed to move {from_rel} to {to_rel}: {e}"))?;
-                    Migrated::Moved
-                }
-                Err(e) => return Err(format!("Failed to inspect {to_rel}: {e}")),
-                Ok(meta) if meta.is_file() && same_file_contents_and_mode(&from, &to, &meta) => {
-                    fs::remove_file(&from)
-                        .map_err(|e| format!("Failed to remove duplicate {from_rel}: {e}"))?;
-                    Migrated::Deduplicated
-                }
-                Ok(_) => Migrated::Conflict,
-            };
-            out.push(Migration {
+            plan.push(Migration {
                 from: from_rel,
                 to: to_rel,
                 outcome,
             });
         }
+
+        for mut entry in plan {
+            let from = workspace.join(&entry.from);
+            let to = workspace.join(&entry.to);
+            match entry.outcome {
+                Migrated::Moved | Migrated::Deduplicated if keep_layout => {
+                    entry.outcome = Migrated::KeptLayout;
+                }
+                Migrated::Moved => {
+                    fs::create_dir_all(project_owned_dir(workspace, dir))
+                        .map_err(|e| format!("Failed to create .loom-project/{dir}: {e}"))?;
+                    relocate(&from, &to).map_err(|e| {
+                        format!("Failed to move {} to {}: {e}", entry.from, entry.to)
+                    })?;
+                }
+                Migrated::Deduplicated => {
+                    // Recheck at removal time in case the destination changed since planning.
+                    if !matches!(destination_outcome(&from, &to), Ok(Migrated::Deduplicated)) {
+                        return Err(format!("Destination changed during migration: {}", entry.to));
+                    }
+                    fs::remove_file(&from)
+                        .map_err(|e| format!("Failed to remove duplicate {}: {e}", entry.from))?;
+                }
+                _ => {}
+            }
+            out.push(entry);
+        }
     }
     Ok(out)
+}
+
+fn destination_outcome(from: &Path, to: &Path) -> std::io::Result<Migrated> {
+    match fs::symlink_metadata(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Migrated::Moved),
+        Err(e) => Err(e),
+        Ok(meta) if meta.is_file() && same_file_contents_and_mode(from, to, &meta) => {
+            Ok(Migrated::Deduplicated)
+        }
+        Ok(_) => Ok(Migrated::Conflict),
+    }
 }
 
 /// Publish without replacing an entry that appeared after the destination
@@ -865,7 +890,7 @@ mod tests {
     fn migration_leaves_a_file_a_claude_settings_command_names_and_says_so() {
         // The readonly-dirs template wires its copy by literal path. Move the
         // file and that command points at nothing: a guard that silently
-        // stops firing. Only the file nothing names moves.
+        // stops firing. Its sibling may also be needed at runtime.
         let (tmp, defaults) = workspace_with_shipped();
         let ws = tmp.path();
         put(&ws.join(".loom/hooks/guard-readonly-dirs.sh"), "#!/bin/bash\n# customized\n");
@@ -888,7 +913,7 @@ mod tests {
                 Migration {
                     from: ".loom/hooks/post-worktree.sh".into(),
                     to: ".loom-project/hooks/post-worktree.sh".into(),
-                    outcome: Migrated::Moved
+                    outcome: Migrated::KeptLayout
                 },
             ]
         );
@@ -896,7 +921,7 @@ mod tests {
             body(&ws.join(".loom/hooks/guard-readonly-dirs.sh")),
             "#!/bin/bash\n# customized\n"
         );
-        assert!(!ws.join(".loom/hooks/post-worktree.sh").exists());
+        assert!(ws.join(".loom/hooks/post-worktree.sh").is_file());
     }
 
     #[cfg(unix)]

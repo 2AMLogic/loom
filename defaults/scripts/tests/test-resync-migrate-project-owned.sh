@@ -23,7 +23,7 @@
 #   7. a PINNED file stays (a pin is a per-path contract), and its pin is
 #      still live;
 #   8. a file a `.claude/settings.json` command names by path stays (move it
-#      and a guard silently stops firing) — while the one beside it moves.
+#      and a guard silently stops firing), along with its potential helpers.
 #
 # Split out of test-resync-installed.sh rather than grown in place; the
 # fixture below is a trimmed copy of that file's make_fixture().
@@ -279,10 +279,10 @@ if [[ -f "$REPO8/.loom/hooks/guard-readonly-dirs.sh" && ! -e "$REPO8/.loom-proje
 else
     fail "the hook a settings command names was moved or not named; out=$OUT8"
 fi
-if [[ -f "$REPO8/.loom-project/hooks/post-worktree.sh" && ! -e "$REPO8/.loom/hooks/post-worktree.sh" ]]; then
-    pass "the hook nothing names, beside it, still moves"
+if [[ -f "$REPO8/.loom/hooks/post-worktree.sh" && ! -e "$REPO8/.loom-project/hooks/post-worktree.sh" ]]; then
+    pass "the retained hook keeps its sibling in the same directory"
 else
-    fail "the unreferenced hook did not move"
+    fail "the retained hook lost its sibling"
 fi
 
 echo "Test group 9: the release inventory covers the tracked top-level hooks and roles"
@@ -367,6 +367,7 @@ printf 'top-level role\n' > "$REPO/.loom/roles/top.md"
 ln -s ../../.loom/roles/top.md "$REPO/.claude/commands/top.md"
 printf 'local hook\n' > "$REPO/.loom/hooks/local.sh"
 printf 'ordinary hook\n' > "$REPO/.loom/hooks/ordinary.sh"
+printf 'ordinary role\n' > "$REPO/.loom/roles/ordinary.md"
 printf '.claude/settings.local.json\n' >> "$REPO/.gitignore"
 printf '{"command":".loom/hooks/local.sh"}\n' > "$REPO/.claude/settings.local.json"
 git -C "$REPO" add .gitignore .claude/commands .loom/hooks .loom/roles
@@ -374,7 +375,7 @@ git -C "$REPO" commit -qm 'Register project role and hooks'
 stage="$WORKDIR/staged"
 OUT="$(cd "$REPO" && bash "$SCRIPT" --output "$stage" 2>&1)"
 if [[ $? == 0 && -f "$stage/.loom/hooks/local.sh" && ! -e "$stage/.loom-project/hooks/local.sh" &&
-      -f "$stage/.loom-project/hooks/ordinary.sh" && "$(cat "$stage/.claude/commands/loom/other.md")" == "registered role" &&
+      -f "$stage/.loom/hooks/ordinary.sh" && "$(cat "$stage/.claude/commands/loom/other.md")" == "registered role" &&
       "$OUT" == *"named by a command in .claude/settings.local.json"* ]]; then
     pass "staged resync honors primary local settings and the existing slash command"
 else
@@ -387,14 +388,14 @@ else
     fail "staged migration broke a command link outside the loom namespace"
 fi
 recipe="$(sed -n '/git add --/p' <<<"$OUT")"
-if [[ "$recipe" == *"ordinary.sh"* && "$recipe" != *"local.sh"* ]]; then
-    pass "the staging recipe includes the ordinary hook move and excludes the locally registered hook"
+if [[ "$recipe" == *"ordinary.md"* && "$recipe" != *"ordinary.sh"* && "$recipe" != *"local.sh"* ]]; then
+    pass "the recipe stages an independent role and keeps the locally registered hook layout intact"
 else
     fail "unexpected recipe: $recipe"
 fi
 OUT="$(run_resync "$REPO")"
 if [[ $? == 0 && "$(cat "$REPO/.claude/commands/loom/other.md")" == "registered role" &&
-      -f "$REPO/.loom/hooks/local.sh" && -f "$REPO/.loom-project/hooks/ordinary.sh" ]]; then
+      -f "$REPO/.loom/hooks/local.sh" && -f "$REPO/.loom/hooks/ordinary.sh" ]]; then
     pass "in-place migration agrees with staged migration"
 else
     fail "in-place migration lost a registration; out=$OUT"
@@ -462,6 +463,103 @@ if [[ "$OUT" == *"subdirectory .loom/hooks/lib"* && "$OUT" == *"symlink .loom/ro
     pass "resync names both kept files and why"
 else
     fail "resync did not report the layout holds: $OUT"
+fi
+
+run_project_hook() {
+    local hook="$1/.loom-project/hooks/post-worktree.sh"
+    [[ -x "$hook" ]] || hook="$1/.loom/hooks/post-worktree.sh"
+    "$hook"
+}
+
+echo "Test group 15: in-place hooks can still source their helpers"
+for layout in pin settings file-link directory-link movable; do
+    REPO="$(make_fixture)"
+    hooks="$REPO/.loom/hooks"
+    helper=setup.sh
+    case "$layout" in
+        pin) printf 'hooks/setup.sh\n' > "$REPO/.loom/resync-ignore" ;;
+        settings)
+            mkdir -p "$REPO/.claude"
+            printf '{"command":".loom/hooks/setup.sh"}\n' > "$REPO/.claude/settings.local.json" ;;
+        file-link) ln -s ../../setup.sh "$hooks/setup.sh" ;;
+        directory-link)
+            mkdir -p "$REPO/lib"
+            ln -s ../../lib "$hooks/lib"
+            helper=lib/setup.sh ;;
+    esac
+    printf 'echo workspace-ready\n' > "$hooks/$helper"
+    printf '#!/bin/sh\n. "$(dirname "$0")/%s"\n' "$helper" > "$hooks/post-worktree.sh"
+    chmod +x "$hooks/post-worktree.sh"
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -qm "Install hook with $layout helper"
+    before="$(run_project_hook "$REPO")"
+    OUT="$(run_resync "$REPO")"
+    if [[ $? == 0 && "$before" == workspace-ready && "$(run_project_hook "$REPO")" == "$before" ]]; then
+        pass "$layout: the original hook still executes with its relative helper"
+    else
+        fail "$layout: resync split the hook from its helper"
+    fi
+    if [[ "$layout" == movable ]]; then
+        if [[ -x "$REPO/.loom-project/hooks/post-worktree.sh" && ! -e "$hooks/setup.sh" ]]; then
+            pass "a hook and its movable helper migrate together"
+            recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+            if [[ "$OUT" != *"./.loom/scripts/land-resync-commit.sh"* && -n "$recipe" ]] &&
+               (cd "$REPO" && bash -c "$recipe") &&
+               git -C "$REPO" ls-files --error-unmatch -- .loom-project/hooks/{setup,post-worktree}.sh >/dev/null &&
+               [[ -z "$(git -C "$REPO" ls-files -- .loom/hooks/{setup,post-worktree}.sh)" ]]; then
+                pass "the in-place hint stages both halves of the hook moves"
+            else
+                fail "the in-place hint cannot stage the migrated hooks; out=$OUT"
+            fi
+        else
+            fail "a movable layout was left behind"
+        fi
+    fi
+    if [[ "$layout" == pin ]]; then
+        if [[ "$OUT" == *"pinned in .loom/resync-ignore"* && "$OUT" != *"pin had no effect"* ]]; then
+            pass "the helper's pin still applies"
+        else
+            fail "resync lost the helper's pin"
+        fi
+    fi
+done
+
+echo "Test group 16: apply staged resync back to checkouts with local hook helpers and aliases"
+REPO="$(make_fixture)"
+printf '#!/bin/sh\n. "$(dirname "$0")/lib/setup.sh"\n' > "$REPO/.loom/hooks/post-worktree.sh"
+chmod +x "$REPO/.loom/hooks/post-worktree.sh"
+printf 'team prompt\n' > "$REPO/.loom/roles/team.md"
+printf 'standalone role\n' > "$REPO/.loom/roles/standalone.md"
+printf 'locally pinned role\n' > "$REPO/.loom/roles/pinned.md"
+printf '%s\n' '.loom/hooks/lib/' '.loom/roles/qa.md' >> "$REPO/.gitignore"
+git -C "$REPO" add -A
+git -C "$REPO" commit -qm 'Track hook and role entry points'
+invoker="$WORKDIR/invoker"
+git -C "$REPO" worktree add -qb invoking "$invoker"
+# Each checkout supplies evidence absent from both the staging tree and the other checkout.
+mkdir -p "$REPO/.loom/hooks/lib"
+printf 'echo workspace-ready\n' > "$REPO/.loom/hooks/lib/setup.sh"
+ln -s team.md "$invoker/.loom/roles/qa.md"
+printf 'roles/pinned.md\n' > "$invoker/.loom/resync-ignore"
+stage="$WORKDIR/local-layout-stage"
+if [[ "$(run_project_hook "$REPO")" == workspace-ready && "$(cat "$invoker/.loom/roles/qa.md")" == "team prompt" ]]; then
+    pass "the original hook and role alias both work before staging"
+else
+    fail "the local fixtures must work before staging"
+fi
+OUT="$(cd "$invoker" && bash "$SCRIPT" --output "$stage" 2>&1)"
+stage_rc=$?
+recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+if [[ $stage_rc == 0 && -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Resync consumer files') &&
+   staged_commit="$(git -C "$stage" rev-parse HEAD)" &&
+   git -C "$REPO" cherry-pick "$staged_commit" >/dev/null && git -C "$invoker" cherry-pick "$staged_commit" >/dev/null &&
+   [[ "$(run_project_hook "$REPO")" == workspace-ready &&
+      "$(cat "$invoker/.loom/roles/qa.md")" == "team prompt" &&
+      "$(cat "$invoker/.loom/roles/pinned.md")" == "locally pinned role" &&
+      "$(cat "$invoker/.loom-project/roles/standalone.md")" == "standalone role" ]]; then
+    pass "applying the staging recipe preserves the hook in primary and the role alias in the invoking checkout"
+else
+    fail "applying the staging recipe broke a local entry point; out=$OUT"
 fi
 
 # --- summary -----------------------------------------------------------------
