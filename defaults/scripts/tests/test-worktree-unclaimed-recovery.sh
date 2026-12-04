@@ -154,7 +154,7 @@ else fail "refusal altered the checkout"; git -C "$wt" status --short --branch; 
 
 # Steps 2-3 of the troubleshooting section: inspect, then move aside and
 # switch branch -- no force flags.
-if git worktree list --porcelain | grep -qFx "worktree $wt" \
+if git worktree list --porcelain | grep -qFx "worktree $(cd "$wt" && pwd -P)" \
     && git worktree list --porcelain | grep -qFx "branch refs/heads/feature/issue-602"; then
     pass "step 2: a registered linked worktree on the expected issue branch"
 else fail "step 2: not registered as expected"; git worktree list --porcelain; fi
@@ -193,6 +193,9 @@ echo "Test 3: both refusal sites name the same documented procedure, and it exis
 if grep -qF '### Builder worktree ownership is not ready' "$TROUBLESHOOTING"; then
     pass "troubleshooting has the section"
 else fail "section missing from $TROUBLESHOOTING"; fi
+if grep -qF "grep -Fx \"worktree \$(cd \"\$wt\" && pwd -P)\"" "$TROUBLESHOOTING"; then
+    pass "documented registration check resolves the physical path, the one step 2 ran"
+else fail "documented registration check does not resolve the physical path"; fi
 # Both sources escape the quotes (bash and Rust string literals).
 ESCAPED_POINTER='section \"Builder worktree ownership is not ready\" (#14438)'
 if grep -qF "$ESCAPED_POINTER" "$WORKTREE_SH"; then
