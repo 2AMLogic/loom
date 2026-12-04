@@ -1548,6 +1548,154 @@ GROUP BY runtime, model, role, class
 ORDER BY steps DESC
 ```
 
+#### The failed step's close: category, artifact, model, cost and `step.stderr` (#16734)
+
+A step whose close is not a success used to carry only `loom.failure_class`
+and `loom.exit_code`. Over two hours on 2026-12-03 Builder success was 46%,
+and the failed spans could not say which model ran, why the session stopped,
+whether it left work behind, or what it cost: an operator opened the host's
+step log per failure to tell a runtime failure from a session that built
+something and never reported it. A failure close (`loom.result = failure`) now
+carries the bounded attributes below beside its class, and emits a
+[`step.stderr`](#stepstderr) log record tied to the failing `loom.sweep` span
+(`trace_id` + `span_id`) when the dispatch section recorded diagnostic stderr.
+A planned roll interruption (`loom.result = interrupted_by_roll`) is not a
+failure, so it carries neither `loom.failure_class` nor
+`loom.step.failure_category` (nor `step.stderr`), while a non-success Builder
+still records its resolved model, effort, artifact facts and reported usage. A
+success carries none of these failure facts. All span keys are on the daemon
+export allowlist and the collector's span `keep_keys` (contract-tested).
+
+| span attribute | value |
+|---|---|
+| `loom.exit_code` | The status the step's process exited with — **the same observed status its class was derived from**, so `exit-1` carries `"1"` and never `"0"`. Absent when no status was observed (`exit-unobserved`), and on a timeout or a cancel: absent is unknown, never `0`. A session that reports `class=failed` and exits cleanly closes `step-outcome-failed` with `"0"`, which is a real zero. |
+| `loom.step.failure_category` | Why a failed step stopped (`loom.result = failure` only), one value from the fixed set below. Always present on a failure close; `unknown` is the explicit fallback, never an absence. The class (`loom.failure_class`) says how the end looked; the category says what caused it. |
+| `loom.step.artifact.commits_ahead` | Builder steps only. The commits on `feature/issue-N` that the default-branch tip does not have, as the step left its worktree. |
+| `loom.step.artifact.branch_pushed` | Builder steps only. `true` when the branch's tip is also its remote-tracking ref's commit, else `false`. Every issue worktree of a checkout shares its remote refs, so a push from any of them is visible here. |
+| `loom.step.artifact.pr_open` | Builder steps only. `true` when the forge holds an **open** PR on the branch, `false` when it holds none or only a closed one. |
+| `loom.model` | The model the launch resolved, for every runtime: read off the `loom.runtime.run` spans the launcher opened under the step's own trace (#16148's rule — the runs must agree; two launches that disagree name none), falling back to the step's own `# LOOM_LAUNCH` record when no run span was written. Present for OpenCode, Claude, Codex, Pi, Kimi and pooled tier-3 (`agy`) launches alike, beside `loom.configured_model` (what dispatch requested). |
+| `loom.effort` | The reasoning effort: the dispatch's configured effort when set, else the effort the launch resolved (`loom.runtime.run` or `# LOOM_LAUNCH`). |
+| `loom.tokens.{input,output,cache_read,cache_write,total}` | Builder non-success closes, when usage was measured (plus `cache_write_5m`, `cache_write_1h` and `gen_ai.usage.*`; Codex omits `cache_write*` when zero, #14166). Summed across the attempt's per-model rows from the same local store `role_tick.outcome` reads. Measured zero is `"0"`; unread usage omits every counter and sets `loom.usage.missing_reason`. |
+| `loom.cost.usd_estimate` / `loom.cost.plan_credits_estimate` | Builder non-success closes, from `Pricing::active()` (`gen_ai.cost.usd_estimate` and `loom.pricing.{source,verified_on,plan_credits_verified_on}` beside them). Summed when every token-bearing model row has a rate (`"0.000000"` for a measured-zero priced row). When any token-bearing model lacks a USD rate (e.g. `glm-5.4`, which has Z.ai plan-credit weights and no USD list price), `loom.cost.usd_estimate` is omitted and `loom.pricing.source = unpriced`. |
+| `loom.usage.missing_reason` | Builder non-success closes whose usage could not be read (`no_step_log`, `no_session_id`, `no_model_session`, `store_unreadable`, `session_not_found`, `no_usage_tokens`, `no_attributable_usage`). Per-model `loom.runtime.usage` / `loom.runtime.usage_missing` child spans and `role_tick.outcome` are preserved unchanged beside the close. |
+
+**Each artifact fact is absent when its read did not establish it.** A
+`0` for `commits_ahead` or a `false` flag is reported only when git or the
+forge answered: with no issue worktree, no such branch, no base, or a forge
+read that failed, the attribute is absent rather than a default. A failed
+forge read is not "no PR". Read an absent artifact attribute as *unknown*.
+
+**How to read the numeric attributes.** Every OTLP span attribute is exported
+as a `stringValue` (`observability/otlp/traces.rs`), `loom.exit_code`, counts
+and cost estimates included. Read them from `attributes_string`, or cast
+explicitly: `toInt64OrNull(attributes_string['loom.exit_code'])` gives `1` for
+an `exit-1` close and `NULL` (not `0`) for an unobserved exit. Querying
+ClickHouse's `attributes_number['loom.exit_code']` returns the `Map(String,
+Float64)` default of `0` on every row, which is why `exit-1` spans appeared to
+carry `0`; on the span itself, the class and the code come from one observed
+status and never disagree.
+
+The fixed set of failure categories, each with the step evidence that
+produces it. The cause is read first — the operator's act, the clock, a
+kill, a limit, the provider, a refusal, then a build-gate failure — and with
+no cause named, the shape of what the session left:
+
+| `loom.step.failure_category` | Evidence, in precedence order |
+|---|---|
+| `cancelled` | An operator or the daemon cancelled the step. |
+| `timeout` | The reaper killed the step at its role timeout, or the adapter's own terminal record said `TIMEOUT`. |
+| `crash` | The step's scope killed it at its memory ceiling (#16273), or the adapter's terminal record said `FATAL` or `CWD_DELETED`. |
+| `session-limit` | Context, model or session turn limit ended the run (`model_limit_kill` #13905, or the adapter's `SESSION_LIMIT`). |
+| `provider-error` | Exit-time provider feedback said the seat was exhausted (#13966) or rate-limited (#16599), or the adapter's terminal record said `TOKEN_EXPIRED`, `TOKEN_EXHAUSTED`, `MODEL_CREDITS_EXHAUSTED`, `MODEL_REFUSAL` or `RECOVERABLE`. |
+| `sandbox-refusal` | The launcher reported a typed rejection, the runtime's sandbox refused every tool call (#14455), or the adapter's terminal record said `SANDBOX_UNAVAILABLE`, `SESSION_DOWN`, `SESSION_MOUNT_STALE` or `HOOKS_UNTRUSTED`. |
+| `test-failure` | The step's latest `build_gate.run` span closed in error (`loom-daemon preflight`), or the session reported `class=failed reason=preflight_unresolved`. |
+| `outcome-failed` | The session wrote `LOOM_STEP_OUTCOME class=failed` and no cause above was named. Its own reason token rides `loom.step.outcome.reason`. |
+| `no-artifact` | The session wrote `class=noop`: a Builder that opened no PR. |
+| `no-report` | The session wrote no outcome line at all — the missing completion report. The artifact attributes say whether it left work behind. |
+| `unknown` | A failure that fit none of the above (a verdict or refusal line beside a failed end). |
+
+#### `step.stderr`
+
+The worker's diagnostic stderr never rides a span attribute (keeping attribute
+cardinality bounded). When a step closes with `loom.result = failure` and its
+own dispatch section holds diagnostic stderr or `{"type":"error",...}` events,
+the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
+`event_name = step.stderr`) carrying the failing `loom.sweep` span's
+`trace_id` and `span_id`:
+
+- **Selected, scrubbed, bounded (`<= 2,000` UTF-8 bytes).** Routine `# LOOM_*`
+  launch headers and NDJSON session events (`step_start`, `tool_use`,
+  `step_finish`, `text`, `thinking`, `tool_result`, truncated NDJSON lines)
+  are dropped before scrubbing (`telemetry/kinds/step_stderr.rs`). Selected
+  lines pass `session_output::redact::scrub` (`loom.step.stderr.redaction =
+  producer/v1`) before clipping to the last 2,000 bytes
+  (`loom.step.stderr.truncated_bytes` records any dropped front bytes), and
+  `transform/step_stderr_redaction` re-scrubs the body at the collector
+  gateway ahead of `transform/privacy`.
+- **Log attributes**: `loom.sweep_id`, `loom.role`, `loom.stage`,
+  `loom.issue` / `loom.pr_number`, `loom.repo`, `loom.repo.visibility`,
+  `loom.runtime`, `loom.failure_class`, `loom.step.failure_category`,
+  `loom.step.stderr.redaction`, and optional
+  `loom.step.stderr.truncated_bytes`.
+
+**Why Builder steps failed**, by category, class and the model that ran
+(SigNoz; one day):
+
+```sql
+SELECT
+  attributes_string['loom.step.failure_category'] AS category,
+  attributes_string['loom.failure_class'] AS class,
+  if(attributes_string['loom.model'] != '',
+     attributes_string['loom.model'],
+     attributes_string['loom.configured_model']) AS model,
+  attributes_string['loom.runtime'] AS runtime,
+  count() AS steps
+FROM signoz_traces.signoz_index_v3
+WHERE attributes_string['loom.result'] = 'failure'
+  AND attributes_string['loom.role'] = 'builder'
+  AND attributes_string['loom.step.failure_category'] != ''
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY category, class, model, runtime
+ORDER BY steps DESC
+```
+
+**Built but never reported, or made nothing** — the `no-report` closes by
+what they left behind:
+
+```sql
+SELECT
+  attributes_string['loom.step.artifact.commits_ahead'] AS commits_ahead,
+  attributes_string['loom.step.artifact.branch_pushed'] AS branch_pushed,
+  attributes_string['loom.step.artifact.pr_open'] AS pr_open,
+  count() AS steps
+FROM signoz_traces.signoz_index_v3
+WHERE attributes_string['loom.result'] = 'failure'
+  AND attributes_string['loom.role'] = 'builder'
+  AND attributes_string['loom.step.failure_category'] = 'no-report'
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY commits_ahead, branch_pushed, pr_open
+ORDER BY steps DESC
+```
+
+**Builder success rate.** A step's own end closes its span with
+`loom.result` = `success` or `failure`, or `interrupted_by_roll` when a
+planned version roll stopped it (#11263). That last one carries
+`loom.recovered = true`, the step is resumed under the new daemon, and it is
+neither a success nor a failure. A rate whose denominator is every close
+counts each one as a failure — 23 Builder steps in six hours on 2026-12-03.
+Divide successes by successes **plus failures**:
+
+```sql
+SELECT
+  countIf(attributes_string['loom.result'] = 'success') AS successes,
+  countIf(attributes_string['loom.result'] = 'failure') AS failures,
+  successes / (successes + failures) AS success_rate
+FROM signoz_traces.signoz_index_v3
+WHERE attributes_string['loom.role'] = 'builder'
+  AND attributes_string['loom.result'] IN ('success', 'failure')
+  AND timestamp >= now() - INTERVAL 1 DAY
+```
+
 ### `session.summary`
 
 One transcript's session shape (Issue #8757, G3 of epic #8714) — emitted by the

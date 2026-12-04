@@ -23,6 +23,7 @@
 //! passing `None` when that read fails, never a default (#11962), so a failed
 //! probe classifies as `failed`, not as the session's word.
 
+use super::failure_facts::{terminal_category, FailureEvidence, PrRead};
 use super::*;
 use crate::observability::lifecycle::RoleFailure;
 use crate::ram_peaks::ScopeMemory;
@@ -891,17 +892,23 @@ impl SweepRegistry {
                 },
             );
         }
+        let outcome = tick_outcome(role, end, line.as_ref());
+        let failed = matches!(outcome, RoleTickOutcome::Failure(_));
         // #13169: a Builder step that reported a PR names it on its close.
         // #13521: so does a clean-exit Builder step that wrote no line, to
         // tell "PR opened, no line" from "no PR, no line". An unreadable PR
         // stays unknown, so that case keeps the `no-outcome-line` class.
-        let pr_number = (role == StepRole::Builder
-            && match line.as_ref() {
-                Some(l) => l.class == StepOutcomeClass::Verdict,
-                None => matches!(end, StepEnd::Exited(Some(0))),
-            })
-        .then(|| self.builder_pr(item))
+        // #16734: a failed Builder step reads it too — whether a PR is open
+        // is one of the artifact facts its close carries.
+        let pr_read = (role == StepRole::Builder
+            && (failed
+                || match line.as_ref() {
+                    Some(l) => l.class == StepOutcomeClass::Verdict,
+                    None => matches!(end, StepEnd::Exited(Some(0))),
+                }))
+        .then(|| self.builder_pr_state(item))
         .flatten();
+        let pr_number = pr_read.and_then(PrRead::number);
         let mut failure = step_failure(role, end, line.as_ref(), provider_refusal);
         if pr_number.is_some() {
             failure = failure.map(no_outcome_line_with_pr);
@@ -915,7 +922,6 @@ impl SweepRegistry {
         if let Some(at_ceiling) = &ceiling_failure {
             failure = Some(at_ceiling.clone());
         }
-        let outcome = tick_outcome(role, end, line.as_ref());
         // #12253: the step's `loom.sweep` span ends here, with the outcome
         // its `role_tick.outcome` reports, not at the next restart's orphan
         // recovery. Local journal writes only, so it runs under the lock.
@@ -969,7 +975,69 @@ impl SweepRegistry {
         if let Some(at_ceiling) = &ceiling_failure {
             close.extend(at_ceiling.attributes());
         }
-        let trace_context = self.close_step_span(sweep_id, info.map(|i| i.pid), result, close);
+        let pid = info.map(|i| i.pid);
+        let roll_stopped =
+            pid.and_then(crate::observability::lifecycle::roll_interruption::take_stopped);
+        // #16734: a failure's close says why the step stopped, and a
+        // non-success Builder's close says whether it left work behind, which
+        // model ran, and what it cost. A planned roll interruption is not a
+        // failure, so it carries neither `failure_category` nor `step.stderr`.
+        if failed && roll_stopped.is_none() {
+            let (journal_launch, build_gate_failed) = self.step_journal_failure_facts(sweep_id);
+            let evidence = FailureEvidence {
+                cancelled: end == StepEnd::Cancelled,
+                timed_out: end == StepEnd::TimedOut,
+                memory_ceiling: memory_ceiling.is_some(),
+                model_limit_kill,
+                provider_refusal,
+                launch_rejected: launch_rejection.is_some(),
+                sandbox_unavailable,
+                build_gate_failed,
+                terminal: terminal_category(&log_path, sweep_id),
+                outcome_class: line.as_ref().map(|l| l.class),
+                outcome_reason: line.as_ref().map(|l| l.reason.as_str()),
+            };
+            close.extend(self.failure_close_attributes(
+                sweep_id,
+                role,
+                item,
+                &log_path,
+                (started_at, Utc::now()),
+                info.map(|i| i.runtime.as_str()),
+                Some(&evidence),
+                pr_read,
+                journal_launch,
+                &close,
+            ));
+        } else if roll_stopped.is_some() && role == StepRole::Builder {
+            let (journal_launch, _) = self.step_journal_failure_facts(sweep_id);
+            close.extend(self.failure_close_attributes(
+                sweep_id,
+                role,
+                item,
+                &log_path,
+                (started_at, Utc::now()),
+                info.map(|i| i.runtime.as_str()),
+                None,
+                pr_read,
+                journal_launch,
+                &close,
+            ));
+        }
+        let close_for_stderr = (failed && roll_stopped.is_none()).then(|| close.clone());
+        let trace_context =
+            self.close_step_span_with_roll(sweep_id, pid, roll_stopped, result, close);
+        if let Some(ref closed_attrs) = close_for_stderr {
+            self.emit_step_stderr(
+                sweep_id,
+                role,
+                item,
+                pr_number,
+                &log_path,
+                closed_attrs,
+                trace_context.clone(),
+            );
+        }
         // Hermetic fixtures (no forge) keep their tests free of the detached
         // transcript scan; the capture itself is tested directly.
         if !self.config.skip_label_flip {

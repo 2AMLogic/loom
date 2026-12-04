@@ -1514,6 +1514,7 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `alert.transition` | alerts/mod.rs, observability/standalone_ops.rs | daemon | logs |  |
 | `eta.stage_occupancy` | observability/stage_occupancy.rs | daemon | logs |  |
 | `eta.stage_entry` | observability/stage_entry_fact.rs | daemon | logs |  |
+| `step.stderr` | sweep_registry/step_spawn/failure_facts.rs | daemon | logs | Bounded (2,000 B), producer-redacted diagnostic stderr tail of a failed step, joined to its `loom.sweep` span (#16734). |
 
 
 ## 4. The backend: deploy your own Cloudflare Worker

@@ -1088,6 +1088,117 @@ fn untraced_label(tick: &RoleTickTelemetry) -> String {
     }
 }
 
+/// What a step's local usage read found (#16734), shared by the `loom.sweep`
+/// failure close and the step capture's per-model usage accounting.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StepUsageRead {
+    pub(crate) runtime_name: Option<String>,
+    pub(crate) rows: Option<Vec<ModelUsageTotals>>,
+    pub(crate) missing_reason: Option<UsageMissing>,
+}
+
+/// Read one finished step's token usage from its local store (`log_path` +
+/// runtime store or Claude transcripts), using the exact attribution rules
+/// [`emit_for_step`] uses (#16734). When `skip_claude_without_log` is `true`,
+/// an absent `log_path` reports [`UsageMissing::NoStepLog`] without scanning
+/// process-global `CLAUDE_CONFIG_DIR` (keeping hermetic unit-test fixtures
+/// isolated).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_step_usage(
+    root: &Path,
+    role: &str,
+    item: (u32, bool),
+    sweep_id: &str,
+    log_path: &Path,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    step_runtime: Option<&str>,
+    skip_claude_without_log: bool,
+) -> StepUsageRead {
+    let step_log = std::fs::read_to_string(log_path).ok().and_then(|contents| {
+        let region =
+            crate::api_keys_pool::ingest::region_after(&contents, &format!("sweep_id={sweep_id}"))?
+                .to_string();
+        Some((contents, region))
+    });
+    let no_step_log = step_log.is_none();
+    let runtime_attribution = step_log.as_ref().and_then(|(contents, _)| {
+        crate::launch_record::parse_launch_runtime_after(contents, &format!("sweep_id={sweep_id}"))
+    });
+    let runtime_name = match &step_log {
+        Some((_, region)) => crate::usage_source::usage_runtime_fallback(
+            runtime_attribution.as_ref().map(|r| r.runtime.as_str()),
+            region,
+        )
+        .or_else(|| step_runtime.map(str::to_owned)),
+        None => step_runtime.map(str::to_owned),
+    };
+    let source = crate::usage_source::UsageSource::for_runtime(runtime_name.as_deref());
+    let (session_ids, evidence) = match step_log.as_ref() {
+        Some((_, region)) => (
+            crate::usage_source::native_session_ids(region),
+            crate::usage_source::SessionEvidence::of(Some(region)),
+        ),
+        None => (
+            crate::usage_source::NativeSessionIds::default(),
+            crate::usage_source::SessionEvidence::Unknown,
+        ),
+    };
+    if source.is_native_store() {
+        if no_step_log {
+            return StepUsageRead {
+                runtime_name,
+                rows: None,
+                missing_reason: Some(UsageMissing::NoStepLog),
+            };
+        }
+        return match crate::usage_source::native_close_usage(
+            runtime_name.as_deref(),
+            root,
+            Some(item),
+            log_path,
+            Some(window),
+            &session_ids,
+            evidence,
+        ) {
+            Ok(rows) if !rows.is_empty() => StepUsageRead {
+                runtime_name,
+                rows: Some(rows),
+                missing_reason: None,
+            },
+            Ok(_) => StepUsageRead {
+                runtime_name,
+                rows: None,
+                missing_reason: Some(UsageMissing::NoUsageTokens),
+            },
+            Err(reason) => StepUsageRead {
+                runtime_name,
+                rows: None,
+                missing_reason: Some(reason),
+            },
+        };
+    }
+    if no_step_log && skip_claude_without_log {
+        return StepUsageRead {
+            runtime_name,
+            rows: None,
+            missing_reason: Some(UsageMissing::NoStepLog),
+        };
+    }
+    let scan = crate::transcript_tokens::claude_projects_dir().and_then(|projects_dir| {
+        let transcripts =
+            attributed_transcripts(&projects_dir, root, role, Some(item), window.0, window.1);
+        scan_transcripts(&transcripts, window.0, window.1)
+    });
+    let missing_reason = unnamed_missing(scan.as_ref(), no_step_log);
+    let rows = scan.map(|s| s.tokens_by_model).filter(|r| !r.is_empty());
+    StepUsageRead {
+        runtime_name,
+        rows,
+        missing_reason,
+    }
+}
+
 /// Append one `role_tick.outcome` envelope for `tick` to the role-tick
 /// journal under its workspace root.
 ///

@@ -578,6 +578,724 @@ fn a_provider_exhausted_step_closes_as_provider_exhausted() {
     assert_eq!(exhausted[lifecycle::EXIT_CODE], "1");
 }
 
+/// #16734: a failed step's `loom.sweep` close says why it stopped, and a
+/// failed Builder's also says what it left behind and which model ran —
+/// all of it past the export allowlist. A success carries none of it.
+mod failure_facts {
+    use super::*;
+    use crate::sweep_registry::step_spawn::failure_facts::{
+        self as facts, category, ARTIFACT_BRANCH_PUSHED, ARTIFACT_COMMITS_AHEAD, ARTIFACT_PR_OPEN,
+        FAILURE_CATEGORY,
+    };
+
+    const ITEM: u32 = 12_340;
+
+    /// A step whose registry entry configured no model or effort: an
+    /// OpenCode launch, whose model profile resolves the pair.
+    fn insert_unconfigured_step(
+        reg: &mut SweepRegistry,
+        item: u32,
+        role: StepRole,
+        pid: u32,
+    ) -> String {
+        let sweep_id = format!("step-{role}-{item}-1");
+        reg.entries.insert(
+            sweep_id.clone(),
+            SweepInfo {
+                model: None,
+                effort: None,
+                ..SweepInfo::test_fixture(
+                    sweep_id.clone(),
+                    SweepKind::Step { item, role },
+                    pid,
+                    reg.compute_step_log_path(item, role),
+                )
+            },
+        );
+        sweep_id
+    }
+
+    /// Open the step's `loom.sweep` root as the spawn path does, and under it
+    /// the `loom.runtime.run` span `worker_spawn` opens for an OpenCode
+    /// launch, stamped with the model and effort it resolved.
+    fn open_with_opencode_launch(root: &Path, sweep_id: &str, pid: u32) -> Journal {
+        let sweep = lifecycle::begin(
+            root,
+            sweep_id,
+            SpanName::Sweep,
+            lifecycle::attributes(&[("loom.sweep_id", sweep_id)]),
+        )
+        .expect("tracing is on");
+        lifecycle::child_spawned(root, sweep_id, pid);
+        let run = sweep
+            .child(
+                SpanName::RuntimeRun,
+                lifecycle::attributes(&[
+                    ("loom.runtime", "opencode"),
+                    ("loom.model", "glm-5.4"),
+                    ("loom.effort", "high"),
+                ]),
+            )
+            .expect("the run span opens under the root");
+        drop(run);
+        drop(sweep);
+        Journal::for_context(&TraceStore::new(root).path(root, sweep_id))
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// A workspace that is a git repo with a default-branch tip, and the
+    /// issue's worktree holding a clone whose `feature/issue-N` has `commits`
+    /// commits of its own. Returns the default-branch tip.
+    fn workspace_with_worktree(root: &Path, commits: usize) -> String {
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+        let worktree =
+            crate::worktree_root::worktree_root_readable(root).join(format!("issue-{ITEM}"));
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                root.to_str().unwrap(),
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let branch = facts::issue_branch(ITEM);
+        git(&worktree, &["checkout", "-q", "-b", &branch]);
+        for n in 1..=commits {
+            git(&worktree, &["commit", "-q", "--allow-empty", "-m", &format!("work {n}")]);
+        }
+        base
+    }
+
+    fn closed(journal: &Journal) -> SpanRecord {
+        drained(journal)
+            .into_iter()
+            .find(|s| s.name == SpanName::Sweep)
+            .expect("the step's root span")
+    }
+
+    /// The Builder exited 1 with no outcome line, having committed once and
+    /// pushed nothing: the close names the missing report, the code, the
+    /// work left behind and the model that ran.
+    #[test]
+    fn a_failed_builder_closes_with_its_category_artifact_and_the_model_that_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        workspace_with_worktree(dir.path(), 1);
+        let pid = dead_pid();
+        let id = insert_unconfigured_step(&mut reg, ITEM, StepRole::Builder, pid);
+        let journal = open_with_opencode_launch(dir.path(), &id, pid);
+
+        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+
+        let sweep = closed(&journal);
+        assert_eq!(sweep.attributes["loom.result"], "failure");
+        assert_eq!(sweep.attributes[lifecycle::FAILURE_CLASS], "exit-1");
+        assert_eq!(sweep.attributes[lifecycle::EXIT_CODE], "1");
+        assert_eq!(sweep.attributes[FAILURE_CATEGORY], category::NO_REPORT);
+        assert_eq!(sweep.attributes["loom.model"], "glm-5.4");
+        assert_eq!(sweep.attributes["loom.effort"], "high");
+        assert!(!sweep.attributes.contains_key("loom.configured_model"));
+        assert_eq!(sweep.attributes[ARTIFACT_COMMITS_AHEAD], "1");
+        assert_eq!(sweep.attributes[ARTIFACT_BRANCH_PUSHED], "false");
+        assert!(!sweep.attributes.contains_key(ARTIFACT_PR_OPEN), "no forge read, no answer");
+        let exported = sweep.clone().bounded();
+        for key in facts::KEYS
+            .iter()
+            .chain(["loom.model", "loom.effort"].iter())
+        {
+            if sweep.attributes.contains_key(*key) {
+                assert!(exported.attributes.contains_key(*key), "export drops {key}");
+            }
+        }
+    }
+
+    /// A pushed branch reads as pushed; the configured model stays and the
+    /// launch's effort does not override the configured one; and a success
+    /// carries none of the failure facts.
+    #[test]
+    fn a_pushed_branch_reads_as_pushed_and_a_success_carries_none_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        let base = workspace_with_worktree(dir.path(), 2);
+        let worktree =
+            crate::worktree_root::worktree_root_readable(dir.path()).join(format!("issue-{ITEM}"));
+        let branch = facts::issue_branch(ITEM);
+        let tip = git(&worktree, &["rev-parse", "HEAD"]);
+        git(&worktree, &["update-ref", &format!("refs/remotes/origin/{branch}"), &tip]);
+        let pid = dead_pid();
+        let id = insert_step(&mut reg, ITEM, StepRole::Builder, pid);
+        reg.entries.get_mut(&id).unwrap().effort = Some("low".into());
+        let journal = open_with_opencode_launch(dir.path(), &id, pid);
+
+        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+
+        let sweep = closed(&journal);
+        assert_eq!(sweep.attributes[ARTIFACT_COMMITS_AHEAD], "2");
+        assert_eq!(sweep.attributes[ARTIFACT_BRANCH_PUSHED], "true");
+        assert_eq!(sweep.attributes["loom.configured_model"], "opus");
+        assert_eq!(sweep.attributes["loom.model"], "glm-5.4", "the model that ran");
+        assert_eq!(sweep.attributes["loom.effort"], "low", "the close's own effort stands");
+        assert_eq!(base.len(), 40);
+
+        // A Judge step's clean exit is a success: no category, no artifact.
+        let judge_item = ITEM + 1;
+        let judge = insert_step(&mut reg, judge_item, StepRole::Judge, pid);
+        let journal = open_sweep_span(dir.path(), &judge, pid);
+        reg.end_step(&judge, judge_item, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        let sweep = closed(&journal);
+        assert_eq!(sweep.attributes["loom.result"], "success");
+        assert!(!sweep.attributes.contains_key(FAILURE_CATEGORY));
+        assert!(!sweep.attributes.contains_key("loom.model"));
+        for key in facts::KEYS {
+            assert!(!sweep.attributes.contains_key(*key), "{key} on a success");
+        }
+    }
+
+    /// An exit whose status was not observed has no code; a failed Judge
+    /// carries the category and no artifact facts; a failed Builder with no
+    /// worktree reports no artifact rather than zero commits.
+    #[test]
+    fn an_unobserved_exit_has_no_code_and_unknown_work_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        let pid = dead_pid();
+        let id = insert_step(&mut reg, ITEM, StepRole::Builder, pid);
+        let journal = open_sweep_span(dir.path(), &id, pid);
+
+        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(None));
+
+        let sweep = closed(&journal);
+        assert_eq!(sweep.attributes[lifecycle::FAILURE_CLASS], "exit-unobserved");
+        assert!(!sweep.attributes.contains_key(lifecycle::EXIT_CODE));
+        assert_eq!(sweep.attributes[FAILURE_CATEGORY], category::NO_REPORT);
+        assert!(!sweep.attributes.contains_key(ARTIFACT_COMMITS_AHEAD), "no worktree read");
+        assert!(!sweep.attributes.contains_key(ARTIFACT_BRANCH_PUSHED));
+        assert!(!sweep.attributes.contains_key(ARTIFACT_PR_OPEN));
+
+        let judge_item = ITEM + 2;
+        let judge = insert_step(&mut reg, judge_item, StepRole::Judge, pid);
+        let journal = open_sweep_span(dir.path(), &judge, pid);
+        reg.end_step(&judge, judge_item, StepRole::Judge, Utc::now(), StepEnd::TimedOut);
+        let sweep = closed(&journal);
+        assert_eq!(sweep.attributes[lifecycle::FAILURE_CLASS], "timeout-ceiling");
+        assert_eq!(sweep.attributes[FAILURE_CATEGORY], category::TIMEOUT);
+        for key in [
+            ARTIFACT_COMMITS_AHEAD,
+            ARTIFACT_BRANCH_PUSHED,
+            ARTIFACT_PR_OPEN,
+        ] {
+            assert!(!sweep.attributes.contains_key(key), "{key} is a Builder fact");
+        }
+    }
+
+    /// The forge read answers "open PR", "no PR", and — when it fails —
+    /// nothing, which never reads as a closed or absent PR.
+    #[test]
+    fn the_pr_read_distinguishes_open_none_and_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        traced(dir.path());
+        let fake_gh = |answer: &str| {
+            let path = dir.path().join("fake-gh.sh");
+            std::fs::write(&path, format!("#!/usr/bin/env bash\n{answer}\n")).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+        let (mut reg, _) = fixture_registry(dir.path());
+        reg.config.skip_label_flip = false;
+        let seen = dir.path().join("gh-args.txt");
+
+        reg.config.gh_bin = Some(fake_gh(&format!(
+            "printf '%s\\n' \"$*\" > '{}'\nprintf '412 open\\n'",
+            seen.display()
+        )));
+        assert_eq!(
+            reg.builder_pr_state(ITEM),
+            Some(facts::PrRead::Pr {
+                number: 412,
+                open: true
+            })
+        );
+        let args = std::fs::read_to_string(&seen).unwrap();
+        assert!(args.contains(&format!("feature/issue-{ITEM}")), "{args}");
+        assert!(args.contains("state=all"), "{args}");
+
+        reg.config.gh_bin = Some(fake_gh("printf 'none\\n'"));
+        assert_eq!(reg.builder_pr_state(ITEM), Some(facts::PrRead::None));
+
+        reg.config.gh_bin = Some(fake_gh("exit 1"));
+        assert_eq!(reg.builder_pr_state(ITEM), None, "a failed read is no answer");
+
+        reg.config.gh_bin = Some(fake_gh("printf ''"));
+        assert_eq!(reg.builder_pr_state(ITEM), None, "an unreadable answer is no answer");
+
+        reg.config.gh_bin = Some(fake_gh("printf '412 closed\\n'"));
+        assert_eq!(
+            reg.builder_pr_state(ITEM),
+            Some(facts::PrRead::Pr {
+                number: 412,
+                open: false
+            })
+        );
+
+        // End-to-end pushed branch + open PR on a failed Builder close:
+        workspace_with_worktree(dir.path(), 2);
+        let worktree =
+            crate::worktree_root::worktree_root_readable(dir.path()).join(format!("issue-{ITEM}"));
+        let branch = facts::issue_branch(ITEM);
+        let tip = git(&worktree, &["rev-parse", "HEAD"]);
+        git(&worktree, &["update-ref", &format!("refs/remotes/origin/{branch}"), &tip]);
+        let pr_read = Some(facts::PrRead::Pr {
+            number: 412,
+            open: true,
+        });
+        let attrs = reg.failure_close_attributes(
+            "step-builder-open-pr-1",
+            StepRole::Builder,
+            ITEM,
+            &dir.path().join("absent.log"),
+            (Utc::now(), Utc::now()),
+            Some("opencode"),
+            None,
+            pr_read,
+            None,
+            &TraceAttributes::new(),
+        );
+        assert_eq!(attrs[ARTIFACT_COMMITS_AHEAD], "2");
+        assert_eq!(attrs[ARTIFACT_BRANCH_PUSHED], "true");
+        assert_eq!(attrs[ARTIFACT_PR_OPEN], "true");
+
+        // Unavailable forge read (`pr_read = None`) omits `pr_open`, while an
+        // established `PrRead::None` reports `"false"` and 0 commits ahead
+        // reports `"0"`.
+        let unavailable = reg.failure_close_attributes(
+            "step-builder-unavail-1",
+            StepRole::Builder,
+            ITEM,
+            &dir.path().join("absent.log"),
+            (Utc::now(), Utc::now()),
+            Some("opencode"),
+            None,
+            None,
+            None,
+            &TraceAttributes::new(),
+        );
+        assert!(!unavailable.contains_key(ARTIFACT_PR_OPEN));
+        let established_none = reg.failure_close_attributes(
+            "step-builder-nopr-1",
+            StepRole::Builder,
+            ITEM,
+            &dir.path().join("absent.log"),
+            (Utc::now(), Utc::now()),
+            Some("opencode"),
+            None,
+            Some(facts::PrRead::None),
+            None,
+            &TraceAttributes::new(),
+        );
+        assert_eq!(established_none[ARTIFACT_PR_OPEN], "false");
+    }
+
+    #[test]
+    fn launch_model_and_effort_resolve_across_runtimes_and_log_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        let pid = dead_pid();
+
+        // Claude, Codex and OpenCode via `loom.runtime.run`, plus an OpenCode
+        // / tier-3 launch whose `# LOOM_LAUNCH` line in the step log is the
+        // only record (run span omitted).
+        for (idx, runtime, run_pair, log_launch, want_model, want_effort) in [
+            (
+                10_u32,
+                "claude",
+                Some(("claude-opus-4-6", "high")),
+                None,
+                "claude-opus-4-6",
+                "high",
+            ),
+            (11_u32, "codex", Some(("gpt-5-codex", "medium")), None, "gpt-5-codex", "medium"),
+            (12_u32, "opencode", Some(("glm-5.4", "high")), None, "glm-5.4", "high"),
+            (
+                13_u32,
+                "opencode",
+                None,
+                Some(
+                    r#"# LOOM_LAUNCH {"schema":1,"runtime":"opencode","model":"gemini-2.5-pro","effort":"medium"}"#,
+                ),
+                "gemini-2.5-pro",
+                "medium",
+            ),
+        ] {
+            let item = ITEM + idx;
+            let id = insert_unconfigured_step(&mut reg, item, StepRole::Builder, pid);
+            reg.entries.get_mut(&id).unwrap().runtime = runtime.into();
+            let sweep = lifecycle::begin(
+                dir.path(),
+                &id,
+                SpanName::Sweep,
+                lifecycle::attributes(&[("loom.sweep_id", &id)]),
+            )
+            .unwrap();
+            if let Some((m, e)) = run_pair {
+                let run = sweep
+                    .child(
+                        SpanName::RuntimeRun,
+                        lifecycle::attributes(&[
+                            ("loom.runtime", runtime),
+                            ("loom.model", m),
+                            ("loom.effort", e),
+                        ]),
+                    )
+                    .unwrap();
+                drop(run);
+            }
+            drop(sweep);
+            if let Some(launch_line) = log_launch {
+                let log = reg.compute_step_log_path(item, StepRole::Builder);
+                std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &log,
+                    format!(
+                        "==== loom-daemon dispatch: t sweep_id={id} item={item} step=builder ====\n\
+                         {launch_line}\n"
+                    ),
+                )
+                .unwrap();
+            }
+            let journal = Journal::for_context(&TraceStore::new(dir.path()).path(dir.path(), &id));
+            reg.end_step(&id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+            let closed_span = closed(&journal);
+            assert_eq!(closed_span.attributes["loom.model"], want_model, "case {idx}");
+            assert_eq!(closed_span.attributes["loom.effort"], want_effort, "case {idx}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(opencode_db_env)]
+    fn a_failed_builder_carries_tokens_and_cost_distinguishes_missing_or_unpriced_from_zero_and_keeps_per_model_spans(
+    ) {
+        use crate::sweep_registry::step_spawn::capture::{emit_step_capture, StepCapture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, model TEXT, tokens_input INTEGER,
+             tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+             tokens_cache_write INTEGER, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
+             INSERT INTO session VALUES (
+               'ses_glm', '{\"id\":\"glm-5.4\",\"providerID\":\"zai-coding-plan\"}',
+               1000, 200, 0, 300, 50, '/ws', 1
+             );
+             INSERT INTO session VALUES (
+               'ses_opus', '{\"id\":\"claude-opus-4-6\",\"providerID\":\"anthropic\"}',
+               2000, 400, 0, 0, 0, '/ws', 2
+             );
+             INSERT INTO session VALUES (
+               'ses_haiku', '{\"id\":\"claude-haiku-4-5\",\"providerID\":\"anthropic\"}',
+               1000, 100, 0, 0, 0, '/ws', 3
+             );",
+        )
+        .unwrap();
+        drop(conn);
+        std::env::set_var(crate::opencode_usage::OPENCODE_DB_ENV, &db);
+
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        let pid = dead_pid();
+
+        // 1. OpenCode `glm-5.4`: unpriced in USD (`loom.pricing.source=unpriced`,
+        //    no `loom.cost.usd_estimate`), priced in Z.ai plan credits, and
+        //    `emit_step_capture` preserves the per-model `loom.runtime.usage` span.
+        let item_glm = ITEM + 20;
+        let id_glm = insert_unconfigured_step(&mut reg, item_glm, StepRole::Builder, pid);
+        reg.entries.get_mut(&id_glm).unwrap().runtime = "opencode".into();
+        let log_glm = reg.compute_step_log_path(item_glm, StepRole::Builder);
+        std::fs::create_dir_all(log_glm.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log_glm,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id_glm} item={item_glm} step=builder ====\n\
+                 # LOOM_RUNTIME_RESOLVED runtime=opencode\n\
+                 # LOOM_LAUNCH {{\"schema\":1,\"runtime\":\"opencode\",\"provider\":\"zai-coding-plan\",\"model\":\"glm-5.4\",\"effort\":\"high\"}}\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_glm\"}}\n"
+            ),
+        )
+        .unwrap();
+        let journal_glm = open_with_opencode_launch(dir.path(), &id_glm, pid);
+        let started = Utc::now() - chrono::Duration::minutes(5);
+        reg.end_step(&id_glm, item_glm, StepRole::Builder, started, StepEnd::Exited(Some(1)));
+        let completed_glm = journal_glm.completed().unwrap();
+        let sweep_glm = completed_glm
+            .iter()
+            .find(|s| s.name == SpanName::Sweep)
+            .unwrap()
+            .clone();
+        assert_eq!(sweep_glm.attributes["loom.tokens.input"], "1000");
+        assert_eq!(sweep_glm.attributes["loom.tokens.output"], "200");
+        assert_eq!(sweep_glm.attributes["loom.tokens.cache_read"], "300");
+        assert_eq!(sweep_glm.attributes["loom.tokens.cache_write"], "50");
+        assert_eq!(sweep_glm.attributes["loom.tokens.total"], "1550");
+        assert_eq!(sweep_glm.attributes["loom.pricing.source"], "unpriced");
+        assert!(!sweep_glm.attributes.contains_key("loom.cost.usd_estimate"));
+        assert!(sweep_glm
+            .attributes
+            .contains_key("loom.cost.plan_credits_estimate"));
+        assert!(!sweep_glm
+            .attributes
+            .contains_key("loom.usage.missing_reason"));
+
+        emit_step_capture(&StepCapture {
+            root: dir.path().to_path_buf(),
+            role: StepRole::Builder,
+            item: item_glm,
+            sweep_id: id_glm.clone(),
+            trace_context: Some(sweep_glm.context.clone()),
+            started_at: started,
+            outcome: RoleTickOutcome::Failure("exit 1".into()),
+            step_outcome: None,
+            failure: None,
+            model: String::new(),
+            effort: String::new(),
+            stage: "builder".into(),
+            log_path: log_glm,
+            runtime: Some("opencode".into()),
+        });
+        let usage_glm: Vec<_> = journal_glm
+            .completed()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.name == SpanName::RuntimeUsage)
+            .collect();
+        assert_eq!(usage_glm.len(), 1, "per-model usage span preserved");
+        assert_eq!(usage_glm[0].attributes["loom.model"], "glm-5.4");
+
+        // 2. Two priced models in one attempt (`ses_opus` + `ses_haiku`): the
+        //    failure close sums tokens and USD across both, while
+        //    `emit_step_capture` keeps one `loom.runtime.usage` span per model.
+        let item_priced = ITEM + 21;
+        let id_priced = insert_unconfigured_step(&mut reg, item_priced, StepRole::Builder, pid);
+        reg.entries.get_mut(&id_priced).unwrap().runtime = "opencode".into();
+        let log_priced = reg.compute_step_log_path(item_priced, StepRole::Builder);
+        std::fs::write(
+            &log_priced,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id_priced} item={item_priced} step=builder ====\n\
+                 # LOOM_RUNTIME_RESOLVED runtime=opencode\n\
+                 # LOOM_LAUNCH {{\"schema\":1,\"runtime\":\"opencode\",\"provider\":\"anthropic\",\"model\":\"claude-opus-4-6\",\"effort\":\"high\"}}\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_opus\"}}\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_haiku\"}}\n"
+            ),
+        )
+        .unwrap();
+        let journal_priced = open_sweep_span(dir.path(), &id_priced, pid);
+        reg.end_step(&id_priced, item_priced, StepRole::Builder, started, StepEnd::Exited(Some(1)));
+        let sweep_priced = journal_priced
+            .completed()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == SpanName::Sweep)
+            .unwrap();
+        assert_eq!(sweep_priced.attributes["loom.tokens.input"], "3000");
+        assert_eq!(sweep_priced.attributes["loom.tokens.output"], "500");
+        assert_eq!(sweep_priced.attributes["loom.tokens.total"], "3500");
+        let usd: f64 = sweep_priced.attributes["loom.cost.usd_estimate"]
+            .parse()
+            .unwrap();
+        assert!(usd > 0.0, "priced models produce a positive USD estimate: {usd}");
+        assert_ne!(sweep_priced.attributes["loom.pricing.source"], "unpriced");
+        emit_step_capture(&StepCapture {
+            root: dir.path().to_path_buf(),
+            role: StepRole::Builder,
+            item: item_priced,
+            sweep_id: id_priced.clone(),
+            trace_context: Some(sweep_priced.context.clone()),
+            started_at: started,
+            outcome: RoleTickOutcome::Failure("exit 1".into()),
+            step_outcome: None,
+            failure: None,
+            model: String::new(),
+            effort: String::new(),
+            stage: "builder".into(),
+            log_path: log_priced,
+            runtime: Some("opencode".into()),
+        });
+        let per_model: Vec<_> = journal_priced
+            .completed()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.name == SpanName::RuntimeUsage)
+            .collect();
+        assert_eq!(per_model.len(), 2, "both per-model usage spans preserved");
+
+        // 3. Missing usage (`no_session_id`): no token or cost attributes on
+        //    the close, and `loom.usage.missing_reason` names why — distinct
+        //    from a measured zero (`usage_close_attributes(&[zero_row])`).
+        let item_missing = ITEM + 22;
+        let id_missing = insert_unconfigured_step(&mut reg, item_missing, StepRole::Builder, pid);
+        reg.entries.get_mut(&id_missing).unwrap().runtime = "opencode".into();
+        let log_missing = reg.compute_step_log_path(item_missing, StepRole::Builder);
+        std::fs::write(
+            &log_missing,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id_missing} item={item_missing} step=builder ====\n\
+                 # LOOM_RUNTIME_RESOLVED runtime=opencode\n\
+                 # LOOM_LAUNCH {{\"schema\":1,\"runtime\":\"opencode\",\"provider\":\"zai-coding-plan\",\"model\":\"glm-5.4\"}}\n"
+            ),
+        )
+        .unwrap();
+        let journal_missing = open_sweep_span(dir.path(), &id_missing, pid);
+        reg.end_step(
+            &id_missing,
+            item_missing,
+            StepRole::Builder,
+            started,
+            StepEnd::Exited(Some(1)),
+        );
+        std::env::remove_var(crate::opencode_usage::OPENCODE_DB_ENV);
+
+        let sweep_missing = closed(&journal_missing);
+        assert_eq!(sweep_missing.attributes["loom.usage.missing_reason"], "no_session_id");
+        assert!(!sweep_missing.attributes.contains_key("loom.tokens.total"));
+        assert!(!sweep_missing
+            .attributes
+            .contains_key("loom.cost.usd_estimate"));
+    }
+
+    #[test]
+    fn a_failed_step_emits_bounded_scrubbed_stderr_log_tied_to_the_sweep_span_and_roll_stop_is_not_a_failure(
+    ) {
+        use crate::observability::otlp::build_logs_request;
+        use crate::telemetry::kinds::step_stderr::{
+            MAX_STDERR_TAIL_BYTES, REDACTION_KEY, STEP_STDERR_LOG_ATTRIBUTE_KEYS,
+        };
+        use crate::telemetry::{TelemetryEnvelope, TelemetryRecord};
+        use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        let pid = dead_pid();
+        let item = ITEM + 30;
+        let id = insert_unconfigured_step(&mut reg, item, StepRole::Builder, pid);
+        reg.entries.get_mut(&id).unwrap().runtime = "opencode".into();
+        let log = reg.compute_step_log_path(item, StepRole::Builder);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let gh_tok = concat!("ghp", "_LOOMFIXTUREAAAAAAAAAAAAAAAAAAAAAAAA");
+        let filler = "stderr: retrying request after upstream 503\n".repeat(60);
+        std::fs::write(
+            &log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id} item={item} step=builder ====\n\
+                 # LOOM_RUNTIME_RESOLVED runtime=opencode\n\
+                 {{\"type\":\"tool_use\",\"part\":{{\"output\":\"DO_NOT_LEAK_TOOL_OUTPUT\"}}}}\n\
+                 {filler}\
+                 fatal: provider rejected {gh_tok}\n"
+            ),
+        )
+        .unwrap();
+        let journal = open_with_opencode_launch(dir.path(), &id, pid);
+        let (_, captured) = crate::observability::ops::capture::capture(|| {
+            reg.end_step(&id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+        });
+        let sweep = closed(&journal);
+        let (record, ctx) = captured
+            .records_with_context
+            .iter()
+            .find(|(r, _)| matches!(r, TelemetryRecord::StepStderr(_)))
+            .expect("failed step emits step.stderr")
+            .clone();
+        assert_eq!(ctx.as_ref(), Some(&sweep.context));
+
+        let mut env = TelemetryEnvelope::new("host-1", record);
+        env.trace_context = ctx;
+        let batch = build_logs_request(&[env]).expect("logs request");
+        let otlp = &batch.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(otlp.trace_id, sweep.context.trace_id.bytes());
+        assert_eq!(otlp.span_id, sweep.context.span_id.bytes());
+        let Some(Any::StringValue(body)) = otlp.body.as_ref().and_then(|b| b.value.as_ref()) else {
+            panic!("step.stderr body must be a string: {:?}", otlp.body);
+        };
+        assert!(body.len() <= MAX_STDERR_TAIL_BYTES, "len={}", body.len());
+        assert!(body.contains("fatal: provider rejected [REDACTED:github-token]"), "{body}");
+        assert!(!body.contains(gh_tok));
+        assert!(!body.contains("DO_NOT_LEAK_TOOL_OUTPUT"));
+
+        // Collector survival: every attribute key on the OTLP log record is in
+        // `context: log`'s `keep_keys`, and `transform/step_stderr_redaction`
+        // runs in the logs pipeline ahead of `transform/privacy`.
+        let gateway = include_str!("../../../../defaults/observability/collector/config.yaml");
+        let log_keep = gateway
+            .split("transform/privacy:\n")
+            .nth(1)
+            .unwrap()
+            .split("context: log\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .find(|line| line.contains("keep_keys(attributes"))
+            .unwrap();
+        for key in STEP_STDERR_LOG_ATTRIBUTE_KEYS {
+            assert!(
+                log_keep.contains(&format!("\"{key}\"")),
+                "collector log keep_keys drops {key}"
+            );
+        }
+        assert!(otlp.attributes.iter().any(|kv| kv.key == REDACTION_KEY));
+        assert!(gateway.contains("transform/step_stderr_redaction, transform/privacy"));
+
+        // Roll interruption: not a failure, so no failure_category and no step.stderr.
+        let roll_item = ITEM + 31;
+        let roll_id = insert_unconfigured_step(&mut reg, roll_item, StepRole::Builder, pid);
+        let roll_journal = open_with_opencode_launch(dir.path(), &roll_id, pid);
+        note_stopped(Some(pid), "roll-item", RollDisposition::Paused);
+        let (_, roll_captured) = crate::observability::ops::capture::capture(|| {
+            reg.end_step(&roll_id, roll_item, StepRole::Builder, Utc::now(), StepEnd::Cancelled);
+        });
+        let roll_sweep = closed(&roll_journal);
+        assert_eq!(roll_sweep.attributes["loom.result"], "interrupted_by_roll");
+        assert!(!roll_sweep.attributes.contains_key(FAILURE_CATEGORY));
+        assert!(!roll_sweep.attributes.contains_key(lifecycle::FAILURE_CLASS));
+        assert!(
+            !roll_captured
+                .records
+                .iter()
+                .any(|r| matches!(r, TelemetryRecord::StepStderr(_))),
+            "a planned roll stop must not emit step.stderr"
+        );
+    }
+}
+
 /// #14234: a close with a line and a noted post-state records whether the
 /// forge agreed with the class the step claimed.
 mod agrees {

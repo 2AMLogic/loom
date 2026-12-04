@@ -101,6 +101,7 @@ mod builder_rollback;
 pub(crate) mod capture;
 pub mod draw_claims;
 pub mod ended;
+pub(crate) mod failure_facts;
 pub mod launch_gate;
 pub(crate) mod lease;
 mod pool_state;

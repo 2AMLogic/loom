@@ -167,6 +167,27 @@ pub fn parse_launch_runtime_after(
     parse_launch_runtime(crate::api_keys_pool::ingest::last_launch_record_body(region)?)
 }
 
+/// The `(model, effort)` pair from the last `# LOOM_LAUNCH` record in
+/// `section` (#16734), each `None` when absent or blank.
+#[must_use]
+pub fn parse_launch_model_effort_in_section(section: &str) -> (Option<String>, Option<String>) {
+    let Some(body) = crate::api_keys_pool::ingest::last_launch_record_body(section) else {
+        return (None, None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return (None, None);
+    };
+    let string = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    (string("model"), string("effort"))
+}
+
 /// [`parse_launch_runtime`] over the WHOLE of `contents`, taking the last
 /// `# LOOM_LAUNCH` record in it with no anchor scoping at all (Issue #8507).
 ///

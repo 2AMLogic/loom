@@ -39,6 +39,7 @@ mod scope_memory;
 mod session_output;
 mod stage_entry;
 mod stage_occupancy;
+mod step_stderr;
 mod token_ranking;
 mod tokens_snapshot;
 mod work_started;
@@ -709,7 +710,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
         | TelemetryRecord::MergeQueueRegime(_)
         | TelemetryRecord::DaemonExit(_)
         | TelemetryRecord::RunStateRequest(_)
-        | TelemetryRecord::ScopeMemory(_) => {
+        | TelemetryRecord::ScopeMemory(_)
+        | TelemetryRecord::StepStderr(_) => {
             // Issue #9764: the body is the producer-redacted readable text,
             // and these kinds override BOTH timestamps — the source event's
             // time and the producer's read time are separate facts here, and
@@ -732,7 +734,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
                 .or_else(|| merge_lane_wait::log_parts(r))
                 .or_else(|| champion_run::log_parts(r))
                 .or_else(|| merge_queue_observed::log_parts(r))
-                .or_else(|| merge_queue_regime::log_parts(r))?;
+                .or_else(|| merge_queue_regime::log_parts(r))
+                .or_else(|| step_stderr::log_parts(r))?;
             time_unix_nano = parts.source_at;
             observed_time_unix_nano = parts.observed_at;
             body_override = Some(parts.body);
@@ -814,7 +817,7 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
 /// `host_id`. Returns `None` when the batch carries no lifecycle-kind
 /// envelope at all (e.g. an all-metrics batch), so the caller can skip the
 /// `/v1/logs` POST entirely.
-pub(super) fn build_logs_request(
+pub(crate) fn build_logs_request(
     envelopes: &[TelemetryEnvelope],
 ) -> Option<ExportLogsServiceRequest> {
     let mut by_host: BTreeMap<&str, Vec<LogRecord>> = BTreeMap::new();

@@ -63,6 +63,7 @@ pub const KIND_SILENCE: &[(&str, Option<i64>)] = &[
     ("daemon.exit", None),
     ("daemon.run_state_request", None),
     ("scope.memory", None),
+    ("step.stderr", None),
     // Only while an alert holds (heartbeat) or on a transition.
     ("alert.transition", None),
 ];

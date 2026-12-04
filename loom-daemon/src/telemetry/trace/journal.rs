@@ -339,6 +339,45 @@ impl Journal {
         Self::append(&mut file, &Entry::Started(span))?;
         Ok(true)
     }
+
+    /// The model and effort this journal's `loom.runtime.run` spans agreed on
+    /// (#16734), or `None` when they named neither. A step's `loom.sweep`
+    /// close reads them to say which model ran: its runs are all the one
+    /// launch's, whatever span they sit under, so every run in the journal
+    /// counts here and not only the ones under one parent.
+    pub fn launch_facts(&self) -> Result<Option<role_model::LaunchFacts>> {
+        self.step_failure_facts().map(|(launch, _)| launch)
+    }
+
+    /// `(launch_facts, build_gate_failed)` from one pass over the journal
+    /// (#16734): `build_gate_failed` is `true` when the latest completed
+    /// `build_gate.run` span in the journal closed with `SpanStatus::Error`.
+    pub fn step_failure_facts(&self) -> Result<(Option<role_model::LaunchFacts>, bool)> {
+        if !self.path.exists() {
+            return Ok((None, false));
+        }
+        let mut file = self.lock()?;
+        let mut runs: Vec<SpanRecord> = Vec::new();
+        let mut build_gate_failed = false;
+        for entry in Self::entries(&mut file)? {
+            match entry {
+                Entry::Started(active) if active.record.name == SpanName::RuntimeRun => {
+                    runs.push(active.record);
+                }
+                Entry::Completed(record) => {
+                    if record.name == SpanName::BuildGateRun {
+                        build_gate_failed =
+                            record.status == crate::telemetry::trace::SpanStatus::Error;
+                    } else if record.name == SpanName::RuntimeRun {
+                        runs.push(record);
+                    }
+                }
+                Entry::Started(_) | Entry::Owner { .. } | Entry::Supervisor { .. } => {}
+            }
+        }
+        let facts = role_model::launch_facts(runs.iter());
+        Ok(((!facts.is_empty()).then_some(facts), build_gate_failed))
+    }
     /// Every completed span still in the journal (drained or not), oldest
     /// first.
     pub fn completed(&self) -> Result<Vec<SpanRecord>> {

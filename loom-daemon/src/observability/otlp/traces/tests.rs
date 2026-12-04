@@ -481,3 +481,84 @@ exit 78
     assert!(!payload.to_string().contains("inert-fixture-key"));
     assert!(!payload.to_string().contains("provider mentions"));
 }
+
+/// The collector's span-context `keep_keys` line: the one `transform/privacy`
+/// statement that follows `context: span`.
+fn gateway_span_keep_keys() -> &'static str {
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap()
+}
+
+/// #16734: a failed Builder's close is exported with the exit code its class
+/// was derived from — an observed exit 1 reads `1` beside `exit-1` — and
+/// every span attribute is a **string**, so a backend reads
+/// `attributes_string['loom.exit_code']`. An exit whose status was not
+/// observed exports no code at all: absent is unknown, never `0`.
+#[test]
+fn an_observed_exit_1_is_exported_as_1_beside_its_class_and_an_unobserved_one_has_no_code() {
+    use crate::observability::lifecycle::{EXIT_CODE, FAILURE_CLASS};
+    use crate::sweep_registry::step_spawn::capture::StepEnd;
+    use crate::sweep_registry::step_spawn::span::step_failure;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
+    let close = |end| {
+        let mut record = span(TraceContext::root(true));
+        record.status = SpanStatus::Error;
+        record.attributes = step_failure(end, None, None, None).attributes();
+        record
+    };
+    let observed = close(StepEnd::Exited(Some(1)));
+    let unobserved = close(StepEnd::Exited(None));
+    assert_eq!(observed.attributes[FAILURE_CLASS], "exit-1");
+    assert_eq!(
+        observed.attributes[EXIT_CODE], "1",
+        "the code is the status the class was derived from"
+    );
+    assert!(!unobserved.attributes.contains_key(EXIT_CODE));
+
+    let request = build_traces_request(&[
+        TelemetryEnvelope::new("host", TelemetryRecord::Span(observed)),
+        TelemetryEnvelope::new("host", TelemetryRecord::Span(unobserved)),
+    ])
+    .unwrap();
+    let spans = &request.resource_spans[0].scope_spans[0].spans;
+    let exported = |i: usize, key: &str| {
+        spans[i]
+            .attributes
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|value| value.value.as_ref())
+            .cloned()
+    };
+    let string = |s: &str| Some(Any::StringValue(s.to_owned()));
+    assert_eq!(exported(0, EXIT_CODE), string("1"));
+    assert_eq!(exported(0, FAILURE_CLASS), string("exit-1"));
+    assert_eq!(exported(1, EXIT_CODE), None);
+    assert_eq!(exported(1, FAILURE_CLASS), string("exit-unobserved"));
+}
+
+/// #16734: every attribute a failure close adds survives the daemon's export
+/// allowlist and is named on the collector's span `keep_keys`, so the class,
+/// the code, the category and the artifact facts reach the backend together.
+#[test]
+fn the_gateway_keeps_every_failure_close_attribute() {
+    use crate::observability::lifecycle::{EXIT_CODE, FAILURE_CLASS};
+    use crate::telemetry::trace::journal::role_model::{EFFORT, MODEL};
+    let keep = gateway_span_keep_keys();
+    for key in crate::sweep_registry::step_spawn::failure_facts::KEYS
+        .iter()
+        .chain(crate::sweep_registry::step_spawn::failure_facts::USAGE_CLOSE_KEYS.iter())
+        .chain([FAILURE_CLASS, EXIT_CODE, MODEL, EFFORT].iter())
+    {
+        let mut record = span(TraceContext::root(true));
+        record.attributes.insert((*key).to_owned(), "1".to_owned());
+        assert_eq!(record.bounded().attributes.len(), 1, "daemon export allowlist drops {key}");
+        assert!(keep.contains(&format!("\"{key}\"")), "gateway drops {key}");
+    }
+}

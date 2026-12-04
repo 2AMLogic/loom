@@ -64,6 +64,8 @@ mod mapping;
 pub mod relay;
 mod traces;
 #[cfg(test)]
+pub(crate) use mapping::build_logs_request;
+#[cfg(test)]
 pub(crate) use traces::build_traces_request;
 mod transport;
 

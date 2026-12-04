@@ -594,14 +594,21 @@ fn gateway_scrubs_exactly_the_declared_ci_log_classes() {
     // which would rewrite every kind's body — still fails.
     const SESSION_OUTPUT_GUARD: &str =
         r#"attributes["loom.session.output.event_id"] != nil and IsString(body)"#;
+    const STEP_STDERR_GUARD: &str =
+        r#"attributes["loom.step.stderr.redaction"] != nil and IsString(body)"#;
     let mut statements: Vec<&str> = Vec::new();
     for statement in &all_statements {
         let ci = statement.contains(&guard);
         let session_output = statement.contains(SESSION_OUTPUT_GUARD);
-        assert!(
-            ci ^ session_output,
+        let step_stderr = statement.contains(STEP_STDERR_GUARD);
+        assert_eq!(
+            [ci, session_output, step_stderr]
+                .into_iter()
+                .filter(|matched| *matched)
+                .count(),
+            1,
             "a body rewrite must be scoped to exactly one kind's records \
-             (ci.job.log or session.output), not zero and not both: {statement}"
+             (ci.job.log, session.output, or step.stderr), not zero and not multiple: {statement}"
         );
         if ci {
             statements.push(statement);
@@ -726,6 +733,61 @@ fn gateway_scrubs_exactly_the_declared_session_output_classes() {
     let scrub = pipeline
         .find("transform/session_output_redaction")
         .expect("transform/session_output_redaction must be in the logs pipeline");
+    let privacy = pipeline
+        .find("transform/privacy")
+        .expect("transform/privacy must be in the logs pipeline");
+    assert!(scrub < privacy, "the scrub stage must precede transform/privacy: {pipeline}");
+}
+
+/// Issue #16734, no Docker: `step.stderr` carries the bounded, producer-scrubbed
+/// stderr tail of a failed step; `transform/step_stderr_redaction` re-applies
+/// the full `SESSION_OUTPUT_SCRUB_CLASSES` set in exact order before `transform/privacy`.
+#[test]
+fn gateway_scrubs_exactly_the_declared_step_stderr_classes() {
+    use loom_daemon::telemetry::kinds::session_output::redact::SESSION_OUTPUT_SCRUB_CLASSES;
+
+    let all_statements: Vec<&str> = CONFIG
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("replace_pattern(body,"))
+        .collect();
+    const STEP_STDERR_GUARD: &str =
+        r#"attributes["loom.step.stderr.redaction"] != nil and IsString(body)"#;
+    let statements: Vec<&str> = all_statements
+        .iter()
+        .copied()
+        .filter(|statement| statement.contains(STEP_STDERR_GUARD))
+        .collect();
+    assert!(!statements.is_empty());
+    let mut classes: Vec<String> = Vec::new();
+    for statement in &statements {
+        let start = statement
+            .find("[REDACTED:")
+            .expect("every body rewrite replaces with a [REDACTED:<class>] marker");
+        let end = statement[start..].find(']').expect("a closed marker") + start;
+        let class = statement[start + "[REDACTED:".len()..end].to_string();
+        if classes.last() != Some(&class) {
+            classes.push(class);
+        }
+    }
+    assert_eq!(
+        classes,
+        SESSION_OUTPUT_SCRUB_CLASSES
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect::<Vec<String>>(),
+        "the collector's step.stderr scrub classes and SESSION_OUTPUT_SCRUB_CLASSES disagree"
+    );
+    let pipeline = CONFIG
+        .lines()
+        .find(|line| {
+            line.trim()
+                .starts_with("processors: [memory_limiter, transform/")
+        })
+        .expect("logs pipeline processors line");
+    let scrub = pipeline
+        .find("transform/step_stderr_redaction")
+        .expect("transform/step_stderr_redaction must be in the logs pipeline");
     let privacy = pipeline
         .find("transform/privacy")
         .expect("transform/privacy must be in the logs pipeline");
