@@ -124,7 +124,7 @@ echo "Test 6: hook runs with cwd = \$DOCS_WT and \$DOCS_WT exported"
 ln -s "$GDP_WT" "$GDP_ROOT/docs" || exit 1
 for worktree in "$GDP_WT" docs; do
     rearm
-    guide_docs_pr_hook '[[ "$DOCS_WT" == "$(pwd -P)" && "$PWD" == "$DOCS_WT" && -d "$DOCS_WT/.git" ]] || exit 7
+    guide_docs_pr_hook '[[ "$DOCS_WT" == "$(pwd -P)" && "$PWD" == "$DOCS_WT" && -f "$DOCS_WT/.git" ]] || exit 7
 printf "{\"ok\": true}" > contract.json
 echo contract.json'
     guide_docs_pr_run "$worktree"
@@ -186,8 +186,42 @@ assert_eq "yes" "$(index_clean)" "staged diff discarded"
 assert_eq "1" "$(releases)" "lock released"
 assert_contains "$GDP_OUT" "could not be staged" "tick output names the unstagedable path"
 
+echo "A sibling managed worktree is refused before staging or running its hook"
+sibling="$(dirname "$GDP_WT")/issue-123"
+git -C "$GDP_ROOT" worktree add -q -b feature/issue-123 "$sibling" || exit 1
+touch "$sibling/.loom-managed"
+echo "pending sibling edit" >> "$sibling/README.md"
+mkdir -p "$sibling/.loom"
+printf '#!/usr/bin/env bash\ntouch hook-ran\n' > "$sibling/.loom/docs-post-stage.sh"
+chmod +x "$sibling/.loom/docs-post-stage.sh"
+: > "$GDP_CALLS"
+guide_docs_pr_run "$sibling"
+assert_eq "1" "$GDP_RC" "a marked issue worktree is refused"
+assert_contains "$GDP_OUT" "expected the registered Guide worktree" "the refusal identifies the Guide slot"
+assert_eq " M README.md" "$(git -C "$sibling" status --porcelain --untracked-files=no)" "the sibling edit stays unstaged"
+[[ ! -e "$sibling/hook-ran" ]] && pass "the sibling hook stayed idle" || fail "the sibling hook ran"
+assert_eq "1" "$(releases)" "the slot refusal releases the Guide lock"
+
+echo "A custom branch name is valid in the Guide slot"
+rearm
+git -C "$GDP_WT" branch -m custom-docs || exit 1
+guide_docs_pr_run
+assert_eq "0" "$GDP_RC" "the Guide slot accepts a custom branch"
+assert_eq "WORK_LOG.md" "$(staged)" "the custom branch contains the document edit"
+git -C "$GDP_WT" branch -m "$GDP_BRANCH" || exit 1
+
+echo "Missing or null closing references warn, while an empty array is clean"
+for closing in '{}' '{"closingIssuesReferences":null}' '{"closingIssuesReferences":[]}'; do
+    rearm
+    guide_docs_pr_gh '[]' '[]' "$closing"
+    guide_docs_pr_run
+    assert_eq "0" "$GDP_RC" "closing reference check completes for $closing"
+    if [[ "$closing" == '{"closingIssuesReferences":[]}' ]]; then expected=0; else expected=1; fi
+    assert_eq "$expected" "$(grep -c 'closing-link check inconclusive' <<< "$GDP_OUT")" "inconclusive warnings for $closing"
+    assert_eq "1" "$(releases)" "the closing reference check releases the lock for $closing"
+done
+
 echo "Test 12: invalid pressure settings release the Step 1 lock before the next tick"
-git init -q "$GDP_ROOT" || exit 1
 mkdir -p "$GDP_ROOT/.loom/scripts/lib"
 cp "$SCRIPTS_DIR/lib/atomic-mkdir.sh" "$GDP_ROOT/.loom/scripts/lib/" || exit 1
 cp "$SCRIPTS_DIR/docs-guide-lock.sh" "$GDP_ROOT/.loom/scripts/" || exit 1

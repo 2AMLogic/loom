@@ -2368,8 +2368,8 @@ command there is nothing left for the tick to do.
 **What the verb does, in order** (each step is what this section used to
 spell out inline; none was dropped):
 
-1. Refuses any `--docs-worktree` that is not a Loom-managed worktree (no
-   `.loom-managed` sentinel), before touching anything.
+1. Checks that `--docs-worktree` resolves to this workspace’s registered
+   `<worktree-root>/docs-guide` slot and carries the `.loom-managed` sentinel.
 2. Stages `WORK_LOG.md`, `WORK_PLAN.md` and `README.md`, minus the paths the
    repo declared evidence-pinned (#13897:
    `guide.docsMaintenance.pinnedPaths` in `.loom/config.json`, a JSON array;

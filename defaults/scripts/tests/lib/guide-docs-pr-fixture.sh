@@ -18,9 +18,8 @@
 #       Builds a throwaway workspace and docs worktree under <dir>:
 #         root/    the workspace root the tick runs in, carrying stub
 #                  .loom/scripts/{docs-guide-lock,guide-docs-telemetry}.sh
-#         origin/  a bare clone source
-#         wt/      the docs worktree: one commit on main, checked out on a
-#                  docs/guide-update-* branch, with the .loom-managed sentinel
+#         origin.git/  the bare push destination
+#         root/.loom/worktrees/docs-guide/  the registered, marked Guide slot
 #         bin/     the stub gh
 #         calls.log   ONE log every stub appends to, so a suite can assert the
 #                     ORDER of side effects, not only that each happened
@@ -63,7 +62,7 @@ loom_test_guide_docs_pr_daemon() {
 guide_docs_pr_fixture() {
     GDP_SANDBOX="$1"
     GDP_ROOT="$GDP_SANDBOX/root"
-    GDP_WT="$GDP_SANDBOX/wt"
+    GDP_WT="$GDP_ROOT/.loom/worktrees/docs-guide"
     GDP_BIN="$GDP_SANDBOX/bin"
     GDP_CALLS="$GDP_SANDBOX/calls.log"
     GDP_BODIES="$GDP_SANDBOX/bodies"
@@ -84,29 +83,31 @@ STUB
     chmod +x "$GDP_ROOT/.loom/scripts/"*.sh
 
     git init -q --bare "$GDP_SANDBOX/origin.git"
-    git clone -q "$GDP_SANDBOX/origin.git" "$GDP_WT" 2>/dev/null
-    git -C "$GDP_WT" config user.email t@t
-    git -C "$GDP_WT" config user.name t
-    git -C "$GDP_WT" config commit.gpgsign false
-    printf '# Work Log\n\n### 2026-10-01\n\n- **PR #9**: recent\n' > "$GDP_WT/WORK_LOG.md"
-    echo plan > "$GDP_WT/WORK_PLAN.md"
-    echo readme > "$GDP_WT/README.md"
-    git -C "$GDP_WT" add -A
-    git -C "$GDP_WT" commit -qm base
-    git -C "$GDP_WT" push -q origin HEAD:main 2>/dev/null
-    git -C "$GDP_WT" checkout -q -b "$GDP_BRANCH"
+    git init -q "$GDP_ROOT"
+    git -C "$GDP_ROOT" remote add origin "$GDP_SANDBOX/origin.git"
+    git -C "$GDP_ROOT" config user.email t@t
+    git -C "$GDP_ROOT" config user.name t
+    git -C "$GDP_ROOT" config commit.gpgsign false
+    printf '# Work Log\n\n### 2026-10-01\n\n- **PR #9**: recent\n' > "$GDP_ROOT/WORK_LOG.md"
+    echo plan > "$GDP_ROOT/WORK_PLAN.md"
+    echo readme > "$GDP_ROOT/README.md"
+    git -C "$GDP_ROOT" add -- WORK_LOG.md WORK_PLAN.md README.md
+    git -C "$GDP_ROOT" commit -qm base
+    git -C "$GDP_ROOT" push -q origin HEAD:main 2>/dev/null
+    git -C "$GDP_ROOT" worktree add -q -b "$GDP_BRANCH" "$GDP_WT"
     mkdir -p "$GDP_WT/.loom"
     printf '# Loom-managed worktree marker\n' > "$GDP_WT/.loom-managed"
     guide_docs_pr_gh "[]" "[]"
     # Exercise the normal permission check while keeping git transport local.
-    (WRITE_SCOPE_INNER_GH="$GDP_BIN/gh" write_scope_register "$GDP_WT" example/repo)
+    (WRITE_SCOPE_INNER_GH="$GDP_BIN/gh" write_scope_register "$GDP_ROOT" example/repo)
     git -C "$GDP_WT" config "url.$GDP_SANDBOX/origin.git.insteadOf" https://github.com/example/repo.git
 }
 
 # shellcheck disable=SC2155
 guide_docs_pr_gh() {
     local open="${1:-[]}" merged="${2:-[]}"
-    local closing="${3:-{\"closingIssuesReferences\":[]}}"
+    local empty_refs='{"closingIssuesReferences":[]}'
+    local closing="${3:-$empty_refs}"
     local create_exit="${4:-0}" list_exit="${5:-0}"
     local template
     template="$(cat <<'STUB'
@@ -202,8 +203,9 @@ guide_docs_pr_run() {
     # shellcheck disable=SC2034
     GDP_OUT="$(
         cd "$GDP_ROOT" &&
-            env -u LOOM_REPO -u GH_REPO LOOM_GH_BIN="$GDP_WT/.git/loom-write-scope/gh" \
-                LOOM_INSTALLATION_SNAPSHOT=0 LOOM_WRITE_SCOPE_CACHE_DIR="$GDP_WT/.git/loom-write-scope/cache" \
+            env -u LOOM_REPO -u GH_REPO LOOM_WORKTREE_ROOT= LOOM_CONFIG_DEFAULTS_FILE= \
+                LOOM_GH_BIN="$GDP_ROOT/.git/loom-write-scope/gh" \
+                LOOM_INSTALLATION_SNAPSHOT=0 LOOM_WRITE_SCOPE_CACHE_DIR="$GDP_ROOT/.git/loom-write-scope/cache" \
                 LOOM_SHARED_TOKENS_DIR="$GDP_SANDBOX/pool" \
                 "$LOOM_DAEMON_SELF_BIN" guide create-docs-pr --docs-worktree "${1:-$GDP_WT}" 2>&1
     )" || GDP_RC=$?

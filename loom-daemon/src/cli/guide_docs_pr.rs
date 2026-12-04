@@ -18,7 +18,7 @@
 //!
 //! Every step is ported; none is dropped.
 //!
-//! 1. Refuse anything but a Loom-managed worktree (`.loom-managed`).
+//! 1. Verify the marked worktree is registered in this workspace’s Guide docs slot.
 //! 2. Stage `WORK_LOG.md`, `WORK_PLAN.md`, `README.md` minus the repo's
 //!    evidence-pinned paths (#13897), then `work_log/WORK_LOG_YYYY-MM.md`
 //!    archives by exact pattern (#12634), pinned ones skipped.
@@ -485,7 +485,7 @@ fn with_lock_release(
 }
 
 fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
-    ensure_managed_worktree(&env.docs_worktree)?;
+    ensure_docs_worktree(&env.root, &env.docs_worktree)?;
     let branch = current_branch(env)?;
     stage_fixed_paths(env, log)?;
     stage_archives(env)?;
@@ -562,13 +562,31 @@ pub(crate) fn utc_stamp(now: DateTime<Utc>) -> String {
     now.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn ensure_managed_worktree(docs_worktree: &Path) -> Result<()> {
+fn ensure_docs_worktree(root: &Path, docs_worktree: &Path) -> Result<()> {
     let managed = fs::metadata(docs_worktree.join(SENTINEL)).is_ok_and(|meta| meta.is_file());
     if !managed {
         bail!(
             "refusing to run: {} is not a Loom-managed worktree (no {SENTINEL} sentinel); \
              pass the path .loom/scripts/docs-worktree.sh printed as --docs-worktree",
             docs_worktree.display()
+        );
+    }
+    let workspace = crate::repo_root::find_repo_root(root).context("locate the Guide workspace")?;
+    let worktrees = crate::worktree_root::worktree_root_readable(&workspace);
+    // Resolve the parent only: a docs-guide symlink to a sibling is not the slot.
+    let slot = worktrees
+        .canonicalize()
+        .context("resolve the workspace worktree root")?
+        .join("docs-guide");
+    if docs_worktree != slot
+        || !docs_worktree.join(".git").is_file()
+        || !crate::worktree_ops::clean::registered_worktree_paths(&workspace)
+            .is_some_and(|paths| paths.contains(docs_worktree))
+    {
+        bail!(
+            "refusing --docs-worktree {}: expected the registered Guide worktree at {}",
+            docs_worktree.display(),
+            slot.display()
         );
     }
     Ok(())
@@ -603,8 +621,15 @@ fn stage_fixed_paths(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
                      never pass CI)."
                 )?;
             }
-        } else if fs::symlink_metadata(env.docs_worktree.join(path)).is_ok() {
-            stage(env, path)?;
+        } else {
+            // A path can be absent on disk and still need its deletion staged.
+            let files = checked(
+                env.git_local(&["ls-files", "--cached", "--others", "--", path])?,
+                "git ls-files for fixed document",
+            )?;
+            if !files.stdout.is_empty() {
+                stage(env, path)?;
+            }
         }
     }
     Ok(())
@@ -799,6 +824,12 @@ fn staged_paths(env: &DocsPrEnv) -> Result<Vec<String>> {
 }
 
 fn last_docs_merge_epoch(env: &DocsPrEnv) -> i64 {
+    let remotes = crate::write_scope::target::read_remotes(&env.docs_worktree);
+    let Some(target) = crate::write_scope::target::origin_nwo(&remotes)
+        .and_then(|repo| GhTarget::repo(&repo).ok())
+    else {
+        return 0; // No repository for the clock: take the existing file-anyway path.
+    };
     let outcome = env.gh(
         "pr.list",
         MERGED_PR_LIST,
@@ -813,7 +844,7 @@ fn last_docs_merge_epoch(env: &DocsPrEnv) -> i64 {
             "--json",
             "title,mergedAt,headRefName",
         ],
-        &GhTarget::None,
+        &target,
     );
     match decode_json::<Vec<PrRow>, _>(forwarded(outcome), |rows| rows.is_empty()) {
         // No docs PR ever merged, or the listing could not be read: file
@@ -1132,15 +1163,13 @@ struct PrRow {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClosingReferences {
-    #[serde(default)]
-    closing_issues_references: Option<Vec<IssueRef>>,
+    closing_issues_references: Vec<IssueRef>,
 }
 
 impl ClosingReferences {
     fn numbers(&self) -> Vec<u64> {
         self.closing_issues_references
             .iter()
-            .flatten()
             .map(|reference| reference.number)
             .collect()
     }

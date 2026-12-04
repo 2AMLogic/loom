@@ -171,7 +171,7 @@ state() {
 }
 suffix=""
 case "$1 $2" in
-  "pr list") case "$*" in *"--state merged"*) ;; *) suffix="$(state)" ;; esac ;;
+  "pr list") case "$*" in *"--state merged"*) suffix="repo=$GH_REPO" ;; *) suffix="$(state)" ;; esac ;;
   "pr create") suffix="$(state)" ;;
   "api repos/{owner}/{repo}/pulls?state=open"*) suffix="$(state)" ;;
 esac
@@ -234,9 +234,9 @@ impl Fixture {
 
     fn with_write_access(allowed: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path();
+        let base = &tmp.path().canonicalize().unwrap();
         let root = base.join("root");
-        let wt = base.join("wt");
+        let wt = base.join("external/root/docs-guide");
         let calls = base.join("calls.log");
         let bodies = base.join("bodies");
         let pages = base.join("pages");
@@ -260,30 +260,26 @@ impl Fixture {
 
         let origin = base.join("origin.git");
         git(base, &["init", "-q", "--bare", origin.to_str().unwrap()]);
-        git(
-            base,
-            &[
-                "clone",
-                "-q",
-                origin.to_str().unwrap(),
-                wt.to_str().unwrap(),
-            ],
-        );
+        git(&root, &["init", "-q"]);
+        git(&root, &["remote", "add", "origin", origin.to_str().unwrap()]);
         for (key, value) in [
             ("user.email", "t@t"),
             ("user.name", "t"),
             ("commit.gpgsign", "false"),
         ] {
-            git(&wt, &["config", key, value]);
+            git(&root, &["config", key, value]);
         }
-        fs::write(wt.join("WORK_LOG.md"), "# Work Log\n\n### 2026-10-01\n\n- **PR #9**: recent\n")
-            .unwrap();
-        fs::write(wt.join("WORK_PLAN.md"), "# Work Plan\n").unwrap();
-        fs::write(wt.join("README.md"), "# Readme\n").unwrap();
-        git(&wt, &["add", "-A"]);
-        git(&wt, &["commit", "-q", "-m", "base"]);
-        git(&wt, &["push", "-q", "origin", "HEAD:main"]);
-        git(&wt, &["checkout", "-q", "-b", BRANCH]);
+        fs::write(
+            root.join("WORK_LOG.md"),
+            "# Work Log\n\n### 2026-10-01\n\n- **PR #9**: recent\n",
+        )
+        .unwrap();
+        fs::write(root.join("WORK_PLAN.md"), "# Work Plan\n").unwrap();
+        fs::write(root.join("README.md"), "# Readme\n").unwrap();
+        git(&root, &["add", "--", "WORK_LOG.md", "WORK_PLAN.md", "README.md"]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        git(&root, &["push", "-q", "origin", "HEAD:main"]);
+        git(&root, &["worktree", "add", "-q", "-b", BRANCH, wt.to_str().unwrap()]);
         fs::create_dir_all(wt.join(".loom")).unwrap();
         fs::write(wt.join(SENTINEL), "# Loom-managed worktree marker\n").unwrap();
 
@@ -463,6 +459,10 @@ impl Fixture {
 }
 
 fn run(env: &DocsPrEnv) -> (anyhow::Result<()>, String) {
+    let _worktree_root = crate::env_test_support::EnvGuard::set(
+        "LOOM_WORKTREE_ROOT",
+        env.root.parent().unwrap().join("external"),
+    );
     let mut out = Vec::new();
     let result = with_lock_release(&env.root, &mut out, |log| run_steps(env, log));
     (result, String::from_utf8(out).unwrap())
@@ -1077,6 +1077,20 @@ fn a_repo_without_one_of_the_fixed_paths_still_gets_its_docs_pr() {
 
 #[test]
 #[serial_test::serial]
+fn fixed_path_deletions_are_committed() {
+    let fx = Fixture::new();
+    for path in FIXED_DOC_PATHS {
+        fs::remove_file(fx.wt.join(path)).unwrap();
+    }
+    run(&fx.env()).0.unwrap();
+    assert_eq!(
+        git(&fx.wt, &["diff", "--name-status", "HEAD^", "HEAD"]),
+        "D\tREADME.md\nD\tWORK_LOG.md\nD\tWORK_PLAN.md\n"
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn only_pattern_matching_archives_are_staged_and_a_pinned_archive_is_skipped() {
     let fx = Fixture::new();
     let archives = fx.wt.join("work_log");
@@ -1196,6 +1210,8 @@ fn a_hook_path_that_cannot_be_staged_fails_closed() {
 #[serial_test::serial]
 fn pressure_inside_the_ceiling_discards_the_diff_and_defers() {
     let fx = Fixture::new();
+    let _repo = crate::env_test_support::EnvGuard::set("LOOM_REPO", "other/project")
+        .and_set("GH_REPO", Some(fx.writable.repo.as_ref()));
     fx.gh_answers(&GhAnswers::merged(
         NOW - 300,
         "docs/guide-update-20260101-000000",
@@ -1222,6 +1238,11 @@ fn pressure_inside_the_ceiling_discards_the_diff_and_defers() {
         calls[fx.position("pr list --state merged")]
             .contains("--limit 30 --json title,mergedAt,headRefName"),
         "the max-defer clock is read through the uncached listing, no --jq: {calls:?}"
+    );
+    assert!(
+        calls[fx.position("pr list --state merged")]
+            .ends_with(&format!("repo={}", fx.writable.repo)),
+        "{calls:?}"
     );
     assert!(
         !calls.iter().any(|call| call.contains("pulls?state=open")),
