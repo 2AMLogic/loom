@@ -3008,9 +3008,17 @@ migration_layout_hold() {
             elif [[ -d "$path" && ! -d "$DEFAULTS_DIR/$dir/$name" ]]; then
                 printf 'repo-owned subdirectory .loom/%s/%s may hold relative helpers' "$dir" "$name"
                 return
-            elif [[ "$dir" == hooks && -f "$path" && ! -e "$legacy/$name" && ! -e "$DEFAULTS_DIR/$dir/$name" ]]; then
-                printf 'local hook helper .loom/%s/%s is absent from staging' "$dir" "$name"
-                return
+            elif [[ "$dir" == hooks && -f "$path" && ! -e "$DEFAULTS_DIR/$dir/$name" ]]; then
+                if [[ ! -e "$legacy/$name" ]]; then
+                    printf 'local hook helper .loom/%s/%s is absent from staging' "$dir" "$name"
+                    return
+                fi
+                # A hook or helper can import a managed sibling tree via ../.
+                # Only grep's no-match status establishes that the text is absent.
+                if LC_ALL=C grep -Fq -e '../' -e 'scripts/lib/' -- "$path" || [[ $? != 1 ]]; then
+                    printf 'cannot rule out a parent-relative path in .loom/%s/%s' "$dir" "$name"
+                    return
+                fi
             fi
         done < <(find "$root/.loom/$dir" -mindepth 1 -maxdepth 1 \
                     ! -name '.DS_Store' ! -name '*.log' ! -name '*.sock' -print0 2>/dev/null)
@@ -3051,7 +3059,7 @@ migration_duplicate() {
 # it is and still resolves (the legacy path is the second lookup), so this
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
-    local dir legacy name target rel settings root registration inventory tracked ignore_rc installed="" split_reason link
+    local dir legacy name target rel settings root registration inventory tracked ignore_path ignore_reason ignore_rc installed="" split_reason link
     local count index action
     local -a names actions tracked_sources
     local -a reference_roots=("$WRITE_ROOT")
@@ -3096,22 +3104,27 @@ migrate_repo_owned_to_project() {
             if grep -Fxq -- "$rel" <<<"$installed"; then
                 continue
             fi
-            # Git omits an ignored, untracked destination from the staging
-            # recipe. Keep the tracked copy, including when deduplicating.
+            # A tracked source needs a stageable replacement. An ignored
+            # local source must never become a candidate for staging.
             tracked=0
             if git -C "$WRITE_ROOT" --literal-pathspecs ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
                 tracked=1
-                ignore_rc=0
-                git -C "$WRITE_ROOT" check-ignore -q -- ".loom-project/$dir/$name" || ignore_rc=$?
-                case "$ignore_rc" in
-                    0) note "  skipped   $rel (Git ignored destination .loom-project/$dir/$name; kept tracked source)"; continue ;;
-                    1) ;; # Destination can be staged or is already tracked.
-                    *) warn "Could not check Git ignore rules for .loom-project/$dir/$name; kept $rel."; continue ;;
-                esac
-            elif [[ $? != 1 ]]; then
+                ignore_path=".loom-project/$dir/$name"
+                ignore_reason="Git ignored destination $ignore_path; kept tracked source"
+            elif [[ $? == 1 ]]; then
+                ignore_path="$rel"
+                ignore_reason="Git ignores the source; kept local file"
+            else
                 warn "Could not read the Git index for $rel; left it in place."
                 continue
             fi
+            ignore_rc=0
+            git -C "$WRITE_ROOT" check-ignore -q -- "$ignore_path" || ignore_rc=$?
+            case "$ignore_rc" in
+                0) note "  skipped   $rel ($ignore_reason)"; continue ;;
+                1) ;; # Safe to continue planning the move.
+                *) warn "Could not check Git ignore rules for $ignore_path; kept $rel."; continue ;;
+            esac
             # --output starts from Git, so read local registrations, aliases
             # and pins in the invoking and primary checkouts as well.
             for root in "${reference_roots[@]}"; do

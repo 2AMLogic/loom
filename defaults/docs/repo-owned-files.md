@@ -38,6 +38,8 @@ directories. Each directory migrates only when the release inventory
 are readable. Paths recorded in the previous install's `installed_files`
 stay out of the migration. When Git would ignore the destination of a tracked
 hook or role, migration reports the destination and keeps the tracked source.
+Git-ignored local hooks and roles also stay at their original paths and out
+of the staging recipe.
 
 The following files keep their existing locations to preserve registrations.
 
@@ -53,7 +55,13 @@ The following files keep their existing locations to preserve registrations.
 Hooks can load helpers relative to their own path. When a consumer hook file
 must stay at its legacy path, or the directory contains a consumer-owned
 subdirectory or symlink, init and resync keep its hook siblings there too.
-They also keep role prompts used by a legacy symlink alias. Staged resync
+A literal `../` or `scripts/lib/` in a consumer hook or helper also keeps
+the hook files together under `.loom/hooks/`, where imports such as
+`../scripts/lib/canonical-path.sh` still resolve. If your hook constructs
+its managed paths entirely at runtime, pin it in `.loom/resync-ignore`
+until you update its imports.
+
+Role prompts used by a legacy symlink alias stay in place. Staged resync
 checks the invoking and primary checkouts for local helpers and aliases,
 including Git-ignored ones.
 

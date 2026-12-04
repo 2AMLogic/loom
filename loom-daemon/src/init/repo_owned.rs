@@ -72,6 +72,8 @@ pub(crate) enum Migrated {
     KeptReferenced,
     /// A Claude slash command is a symlink to this legacy prompt.
     KeptRegistered,
+    /// This untracked file is local to the checkout.
+    KeptIgnoredSource,
     /// Git would omit the replacement for a tracked source.
     KeptIgnoredDestination,
     /// Moving it would split a layout that resolves relative to the legacy
@@ -203,11 +205,14 @@ pub(crate) fn migrate_repo_owned_to_project(
                 {
                     Migrated::KeptLayout
                 }
-                Ownership::Unknown if tracked_move_is_ignored(workspace, &from_rel, &to_rel)? => {
-                    Migrated::KeptIgnoredDestination
+                Ownership::Unknown if dir == "hooks" && hook_needs_managed_layout(&from) => {
+                    Migrated::KeptLayout
                 }
-                Ownership::Unknown => destination_outcome(&from, &to)
-                    .map_err(|e| format!("Failed to inspect {to_rel}: {e}"))?,
+                Ownership::Unknown => match git_ignore_hold(workspace, &from_rel, &to_rel)? {
+                    Some(hold) => hold,
+                    None => destination_outcome(&from, &to)
+                        .map_err(|e| format!("Failed to inspect {to_rel}: {e}"))?,
+                },
             };
             if dir == "hooks" && !matches!(outcome, Migrated::Moved | Migrated::Deduplicated) {
                 keep_layout = true;
@@ -247,6 +252,14 @@ pub(crate) fn migrate_repo_owned_to_project(
         }
     }
     Ok(out)
+}
+
+/// A helper can compute the parent directory separately from the library path.
+fn hook_needs_managed_layout(path: &Path) -> bool {
+    fs::read(path).map_or(true, |bytes| {
+        let text = String::from_utf8_lossy(&bytes);
+        text.contains("../") || text.contains("scripts/lib/")
+    })
 }
 
 fn destination_outcome(from: &Path, to: &Path) -> std::io::Result<Migrated> {
@@ -306,7 +319,7 @@ fn command_targets(workspace: &Path) -> HashSet<PathBuf> {
     targets
 }
 
-fn tracked_move_is_ignored(workspace: &Path, from: &str, to: &str) -> Result<bool, String> {
+fn git_ignore_hold(workspace: &Path, from: &str, to: &str) -> Result<Option<Migrated>, String> {
     use crate::git_utils::git_run;
     let lookup = [
         "--literal-pathspecs",
@@ -317,24 +330,24 @@ fn tracked_move_is_ignored(workspace: &Path, from: &str, to: &str) -> Result<boo
     ];
     let tracked = git_run(workspace, &lookup)
         .map_err(|err| format!("Cannot read the Git index for {from}: {err}"))?;
-    match tracked.status.code() {
-        Some(0) => {}
-        Some(1) => return Ok(false),
-        _ if !crate::git_utils::is_git_repo(workspace) => return Ok(false),
+    let (path, hold) = match tracked.status.code() {
+        Some(0) => (to, Migrated::KeptIgnoredDestination),
+        Some(1) => (from, Migrated::KeptIgnoredSource),
+        _ if !crate::git_utils::is_git_repo(workspace) => return Ok(None),
         _ => {
             return Err(format!(
                 "Cannot read the Git index for {from}: {}",
                 String::from_utf8_lossy(&tracked.stderr)
             ))
         }
-    }
-    let ignored = git_run(workspace, &["check-ignore", "-q", "--", to])
-        .map_err(|err| format!("Cannot check Git ignore rules for {to}: {err}"))?;
+    };
+    let ignored = git_run(workspace, &["check-ignore", "-q", "--", path])
+        .map_err(|err| format!("Cannot check Git ignore rules for {path}: {err}"))?;
     match ignored.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(0) => Ok(Some(hold)),
+        Some(1) => Ok(None),
         _ => Err(format!(
-            "Cannot check Git ignore rules for {to}: {}",
+            "Cannot check Git ignore rules for {path}: {}",
             String::from_utf8_lossy(&ignored.stderr)
         )),
     }
@@ -795,6 +808,34 @@ mod tests {
         assert_eq!(body(&ws.join(".loom/hooks/post-worktree.sh")), "hook");
         assert_eq!(body(&ws.join(".loom/roles/team.md")), "prompt");
         assert!(!ws.join(".loom-project/hooks/post-worktree.sh").exists());
+    }
+
+    #[test]
+    fn migration_preserves_git_ignored_local_extensions() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        let paths = [".loom/hooks/post-worktree.sh", ".loom/roles/local.md"];
+        put(&ws.join(".gitignore"), &paths.join("\n"));
+        assert!(crate::git_utils::git_run(ws, &["init", "-q"])
+            .unwrap()
+            .status
+            .success());
+        for path in paths {
+            put(&ws.join(path), "local");
+        }
+        put(&ws.join(".loom/roles/team.md"), "public");
+
+        migrate(ws, &defaults);
+
+        for path in paths {
+            assert_eq!(body(&ws.join(path)), "local");
+            assert!(!ws.join(path.replace(".loom/", ".loom-project/")).exists());
+            assert!(crate::git_utils::git_run(ws, &["check-ignore", "-q", "--", path])
+                .unwrap()
+                .status
+                .success());
+        }
+        assert_eq!(body(&ws.join(".loom-project/roles/team.md")), "public");
     }
 
     #[test]

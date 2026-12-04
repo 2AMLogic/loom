@@ -357,15 +357,20 @@ fn migrate_repo_owned_files(
         match migration.outcome {
             Migrated::Moved | Migrated::Deduplicated => report.migrated_repo_owned.push(entry),
             Migrated::Conflict => report.migration_conflicts.push(entry),
+            Migrated::KeptIgnoredSource => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the source"));
+            }
             Migrated::KeptIgnoredDestination => {
                 report
                     .migration_kept
                     .push(format!("{entry}: Git ignores the destination"));
             }
             Migrated::KeptLayout => {
-                report.migration_kept.push(format!(
-                    "{entry}: kept the relative layout of repo-owned files in the legacy directory"
-                ));
+                report
+                    .migration_kept
+                    .push(format!("{entry}: kept the relative layout under .loom"));
             }
             Migrated::KeptRegistered => {
                 report

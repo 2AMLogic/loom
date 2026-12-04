@@ -562,6 +562,56 @@ else
     fail "applying the staging recipe broke a local entry point; out=$OUT"
 fi
 
+echo "Test group 17: the in-place staging recipe leaves ignored hooks and roles private"
+REPO="$(make_fixture)"
+printf '%s\n' '.loom/hooks/post-worktree.sh' '.loom/roles/local.md' >> "$REPO/.gitignore"
+printf 'local hook\n' > "$REPO/.loom/hooks/post-worktree.sh"
+printf 'local prompt\n' > "$REPO/.loom/roles/local.md"
+printf 'tracked prompt\n' > "$REPO/.loom/roles/team.md"
+git -C "$REPO" add -- .gitignore .loom/roles/team.md
+git -C "$REPO" commit -qm 'Ignore local extensions and track the team role'
+OUT="$(run_resync "$REPO")"
+recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+if [[ -n "$recipe" ]] && (cd "$REPO" && bash -c "$recipe") &&
+   [[ "$(git -C "$REPO" diff --cached --name-only -- .loom-project)" == ".loom-project/roles/team.md" ]]; then
+    pass "the printed git add stages only the public role under .loom-project"
+else
+    fail "the printed git add did not preserve ignored local files: $recipe"
+fi
+for path in hooks/post-worktree.sh roles/local.md; do
+    if [[ -f "$REPO/.loom/$path" && ! -e "$REPO/.loom-project/$path" ]] &&
+       git -C "$REPO" check-ignore -q -- ".loom/$path"; then
+        pass "the ignored $path stays at its working location"
+    else
+        fail "resync moved or exposed $path"
+    fi
+done
+
+echo "Test group 18: hooks can still import a shipped helper from ../scripts"
+REPO="$(make_fixture)"
+for root in defaults .loom; do
+    cp "$HELPERS_DIR/lib/canonical-path.sh" "$REPO/$root/scripts/lib/"
+done
+cat > "$REPO/.loom/hooks/post-worktree.sh" <<'HOOK'
+#!/usr/bin/env bash
+set -e
+source "$(dirname "$0")/../scripts/lib/canonical-path.sh"
+loom_canonical_path "$PWD"
+HOOK
+chmod +x "$REPO/.loom/hooks/post-worktree.sh"
+git -C "$REPO" add -A
+git -C "$REPO" commit -qm 'Use the shipped canonical path helper from a consumer hook'
+stage="$WORKDIR/parent-helper-stage"
+before="$(cd "$REPO" && run_project_hook "$REPO")"
+if [[ "$before" == "$REPO" ]] &&
+   (cd "$REPO" && bash "$SCRIPT" --output "$stage") >/dev/null &&
+   [[ "$(cd "$stage" && run_project_hook "$stage")" == "$stage" ]] &&
+   run_resync "$REPO" >/dev/null && [[ "$(cd "$REPO" && run_project_hook "$REPO")" == "$before" ]]; then
+    pass "the hook resolves its shipped helper before migration, in staged output and after in-place resync"
+else
+    fail "migration broke the hook's import of the shipped library"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

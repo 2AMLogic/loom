@@ -826,6 +826,55 @@ fn test_reinstall_moves_unmanaged_hook_file_to_the_project_tier() {
 
 #[cfg(unix)]
 #[test]
+fn reinstall_preserves_hook_imports_from_the_managed_library() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    let defaults = ws.join("defaults");
+    for root in [&defaults, &ws.join(".loom")] {
+        fs::create_dir_all(root.join("hooks")).unwrap();
+        fs::create_dir_all(root.join("scripts/lib")).unwrap();
+        fs::write(
+            root.join("scripts/lib/canonical-path.sh"),
+            include_bytes!("../../../defaults/scripts/lib/canonical-path.sh"),
+        )
+        .unwrap();
+    }
+    fs::create_dir(ws.join(".git")).unwrap();
+    fs::write(defaults.join("config.json"), "{}").unwrap();
+    fs::write(defaults.join(".loom-hook-role-files"), "hooks/guard.sh\n").unwrap();
+    fs::write(defaults.join("hooks/guard.sh"), "managed").unwrap();
+    let legacy = ws.join(".loom/hooks/post-worktree.sh");
+    let project = ws.join(".loom-project/hooks/post-worktree.sh");
+    fs::write(
+        &legacy,
+        r#"set -e
+managed="$(dirname "$(dirname "$0")")"
+source "$managed/scripts/lib/canonical-path.sh"
+loom_canonical_path "$1"
+"#,
+    )
+    .unwrap();
+    let run_hook = || {
+        let output = std::process::Command::new("bash")
+            .arg(if project.exists() { &project } else { &legacy })
+            .arg(ws)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            ws.canonicalize().unwrap().to_str().unwrap()
+        );
+    };
+    run_hook();
+    for _ in 0..2 {
+        initialize_workspace(ws.to_str().unwrap(), defaults.to_str().unwrap(), false).unwrap();
+        run_hook();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn reinstall_preserves_hooks_that_source_retained_helpers() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
