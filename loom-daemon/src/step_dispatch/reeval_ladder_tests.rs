@@ -32,7 +32,7 @@ fn the_cap_holds_at_7d_for_high_rungs() {
 }
 
 /// #16798 (2AMLogic/loom): a PR's rung is written against a head and holds
-/// only while the PR is at it. klt#7943 was held at `bdd091e26`, approved
+/// only while the PR is at it. The merge-risk PR was held at `bdd091e26`, approved
 /// again at `79219f91a` and released by the operator, and sat on rung 7 for
 /// another 16 h because nothing told the ladder the head had moved.
 #[test]

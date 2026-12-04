@@ -54,9 +54,8 @@
 //! rung at the head it saw, so there is one lift per head: a session that
 //! leaves the PR as it was cannot redraw itself. On a merge-queue repo this
 //! ladder was the only brake between an operator's release and a merge
-//! Champion alone can hand off: 2AMLogic/klayout-tools#7943 was held at
-//! `bdd091e26`, approved again at `79219f91a` and released, and sat on rung 7
-//! for 16 more hours with no comment (2AMLogic/loom#16798).
+//! Champion alone can hand off. In #16798 a PR stayed on rung 7 for 16 more
+//! hours after approval at a new head and an operator release.
 //!
 //! A marker written before this carries no head. It keeps the time-only rule
 //! until the step after it rewrites it.

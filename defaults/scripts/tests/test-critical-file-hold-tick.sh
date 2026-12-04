@@ -28,9 +28,8 @@
 # #16798: the gate that kept two operator-released PRs silent on 2026-12-04
 # was upstream of this tick — the daemon step draw's re-evaluation ladder
 # (loom-daemon/src/step_dispatch/, its own tests). The last block replays
-# loom-ui#7362's recorded sequence here to pin this tick's half: dispatched
-# on it, the tick re-arms the hold at the current head or hands the carried
-# release to the queue, and is never silent.
+# the recorded critical-file release. Once dispatched, the tick re-arms the
+# hold at the current head or hands the carried release to the queue.
 #
 # Usage: ./.loom/scripts/tests/test-critical-file-hold-tick.sh
 
@@ -443,7 +442,7 @@ check "no" "$(handoff "$A")" "mode unreadable: fails closed to direct, no handof
 reset "$A"; echo queue >"$T/qmode"; tick PASS
 check "no" "$(handoff "$A")" "PASS (no critical file): the tick emits no handoff"
 
-echo "--- #16798: loom-ui#7362's recorded sequence — once the step is dispatched, the tick leaves a record ---"
+echo "--- #16798: recorded critical-file release — once the step is dispatched, the tick leaves a record ---"
 # What the PR carried on 2026-12-04, as the daemon's step_dispatch tests
 # replay it too: the hold notice at an older head, the operator's release
 # comment, a new approval at a moved head, and loom:blocked off. No Champion

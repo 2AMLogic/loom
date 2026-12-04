@@ -469,7 +469,7 @@ FIX_PR=$(pr_json "$HOLD_HEAD" loom:pr loom:blocked)
 FIX_COMMENTS="[$HOLD_COMMENT]"
 FIX_EVENTS='[]'
 
-echo "Test 11e: #16798 — klayout-tools#7943's recorded sequence: dispatched, the merge-risk path is not silent"
+echo "Test 11e: #16798 — after dispatch, the recorded merge-risk release produces a decision"
 # What the PR carried on 2026-12-04, as the daemon's step_dispatch tests
 # replay it too: the merge-risk notice at an older head, the operator's
 # ruling and `clear the hold` comment, a new approval at a moved head, and

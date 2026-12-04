@@ -202,12 +202,12 @@ mod ladder_head_scope {
     use crate::step_dispatch::outcome_ledger::StepCooldowns;
     use crate::step_dispatch::reeval_ladder::{render, Reeval};
 
-    /// klayout-tools#7943: a merge-risk hold at `bdd091e26`, approved again
+    /// A merge-risk hold at `bdd091e26`, approved again
     /// at `79219f91a` (2026-12-04 04:26Z) and released by the operator.
     const KLT_PR: u32 = 7943;
     const KLT_HELD_AT: &str = "bdd091e260b59ff9a246355cb44eaf24b40d2908";
     const KLT_HEAD: &str = "79219f91aa6cc9b41d3bb79a619789a655248539";
-    /// loom-ui#7362: a critical-file hold at `d18b493db`, approved again at
+    /// A critical-file hold at `d18b493db`, approved again at
     /// `a997bad5b` (2026-12-04 04:38Z) and released by the operator.
     const UI_PR: u32 = 7362;
     const UI_HELD_AT: &str = "d18b493db892c36428e24a63106c0f28e3af4867";
