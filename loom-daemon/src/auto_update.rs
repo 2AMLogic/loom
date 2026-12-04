@@ -277,6 +277,8 @@ pub struct AutoUpdateConfig {
     /// priority (#4929). A zero/invalid value is dropped to `None`; `0` is
     /// intentionally *not* "never defer" — use a small positive value.
     pub defer_deadline_secs: Option<u64>,
+    /// A positive daemon RSS threshold in bytes. Absent or zero disables RSS restarts.
+    pub restart_above_rss_bytes: Option<u64>,
     /// #9736: no successful check for this long is a health finding.
     pub overdue_secs: Option<u64>,
     /// #9736: a newer release unapplied this long is a health finding.
@@ -313,6 +315,10 @@ pub fn read_auto_update_config(repo_root: &Path) -> AutoUpdateConfig {
             .get("deferDeadlineSecs")
             .and_then(serde_json::Value::as_u64)
             .filter(|&s| s > 0),
+        restart_above_rss_bytes: block
+            .get("restartAboveRssBytes")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&bytes| bytes > 0),
         overdue_secs: block
             .get("overdueSecs")
             .and_then(serde_json::Value::as_u64)
@@ -331,10 +337,9 @@ pub fn read_auto_update_config(repo_root: &Path) -> AutoUpdateConfig {
 /// whatever this says; it governs only a host with no fleet store ([`loop_mode`]).
 #[must_use]
 pub fn resolve_enabled(config: &AutoUpdateConfig) -> bool {
-    if let Ok(v) = std::env::var(AUTO_UPDATE_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(AUTO_UPDATE_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve the check cadence with precedence **env > config > default**. A zero
@@ -731,6 +736,11 @@ pub enum RebuildOutcome {
 /// [`crate::token_ranking_refresh::RankingRefreshRunner`] makes that loop
 /// testable.
 pub trait AutoUpdateProbe: Send {
+    /// Current resident memory of this daemon, sampled locally even without an exporter.
+    fn current_rss_bytes(&self) -> Option<u64> {
+        crate::host_status::current_rss_bytes()
+    }
+
     /// The latest release artifact for this host's platform (Issue #7609),
     /// resolved read-only. Defaults to `Unresolved` so a probe that predates
     /// the artifact path (or a test that does not care about it) behaves

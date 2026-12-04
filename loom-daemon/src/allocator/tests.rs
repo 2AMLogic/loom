@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use crate::allocator::procfs::{self, heap_breakdown, parse_start_time_ticks, Mapping};
+use crate::allocator::{monitor_interval, JemallocStats, Snapshot, DEFAULT_MONITOR_INTERVAL};
 
 fn mib(n: u64) -> u64 {
     n * 1024 * 1024
@@ -70,6 +73,58 @@ fn start_time_is_read_past_a_comm_with_spaces_and_parens() {
     let stat = "123 (worker (2) a b) S 989 123 456 0 -1 4194560 100 0 0 0 15 3 0 0 20 0 3 0 5056639 4000000";
     assert_eq!(parse_start_time_ticks(stat).unwrap(), 5_056_639);
     assert!(parse_start_time_ticks("123 no comm").is_err());
+}
+
+#[test]
+fn snapshot_log_line_renders_jemalloc_counters_and_na_fallbacks() {
+    let snap = Snapshot {
+        pid: 4242,
+        memory: Some(procfs::ProcMemory {
+            rss_kb: 716_056,
+            pss_kb: Some(701_200),
+            anon_kb: 669_224,
+            vm_hwm_kb: Some(963_820),
+            threads: Some(48),
+        }),
+        jemalloc: Some(JemallocStats {
+            epoch: 7,
+            allocated_bytes: 52_428_800,
+            active_bytes: 67_108_864,
+            resident_bytes: 83_886_080,
+            retained_bytes: 134_217_728,
+            metadata_bytes: 6_291_456,
+            mapped_bytes: 100_663_296,
+        }),
+    };
+    assert_eq!(
+        snap.log_line("periodic"),
+        "allocator: site=periodic pid=4242 rss_kb=716056 pss_kb=701200 anon_kb=669224 \
+         vmhwm_kb=963820 threads=48 jemalloc_epoch=7 allocated_bytes=52428800 \
+         active_bytes=67108864 resident_bytes=83886080 retained_bytes=134217728 \
+         metadata_bytes=6291456 mapped_bytes=100663296"
+    );
+
+    let empty = Snapshot {
+        pid: 99,
+        memory: None,
+        jemalloc: None,
+    };
+    assert_eq!(
+        empty.log_line("startup"),
+        "allocator: site=startup pid=99 rss_kb=NA pss_kb=NA anon_kb=NA vmhwm_kb=NA \
+         threads=NA jemalloc_epoch=NA allocated_bytes=NA active_bytes=NA \
+         resident_bytes=NA retained_bytes=NA metadata_bytes=NA mapped_bytes=NA"
+    );
+}
+
+#[test]
+fn monitor_interval_takes_cadence_from_env_and_zero_disables_it() {
+    assert_eq!(monitor_interval(None), Some(DEFAULT_MONITOR_INTERVAL));
+    assert_eq!(monitor_interval(Some("  ")), Some(DEFAULT_MONITOR_INTERVAL));
+    assert_eq!(monitor_interval(Some("not-a-number")), Some(DEFAULT_MONITOR_INTERVAL));
+    assert_eq!(monitor_interval(Some("0")), None);
+    assert_eq!(monitor_interval(Some(" 0 ")), None);
+    assert_eq!(monitor_interval(Some(" 90 ")), Some(Duration::from_secs(90)));
 }
 
 #[cfg(target_os = "linux")]

@@ -1,5 +1,5 @@
-//! Read-only `/proc` readers shared by the allocator monitor (inside the
-//! daemon, on its own PID) and the `allocator-probe` subcommand (against any
+//! Read-only `/proc` readers shared by the daemon's periodic `allocator:`
+//! monitor (on its own PID) and the `allocator-probe` subcommand (against any
 //! PID). Everything here opens files under `/proc/<pid>/` for reading only:
 //! nothing attaches, stops or signals the target, so it is safe against the
 //! production daemon (#16591).
@@ -77,7 +77,6 @@ const THREAD_STACK_SIZE: u64 = 2 * 1024 * 1024;
 
 #[derive(Default)]
 struct Reservation {
-    count: u32,
     bytes: u64,
     committed: u64,
     rss_kb: u64,
@@ -191,7 +190,6 @@ pub fn heap_breakdown(mappings: &[Mapping]) -> HeapBreakdown {
         }
         let base = m.start & !(HEAP_MAX_SIZE - 1);
         let r = reservations.entry(base).or_default();
-        r.count += 1;
         r.bytes += m.size_bytes();
         if m.perms.starts_with("rw") {
             r.committed += m.size_bytes();

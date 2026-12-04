@@ -49,6 +49,15 @@ fn archived(plan: &PausePlan, id: &str) -> PauseManifest {
 /// and archives the manifest `resumed`.
 #[test]
 fn h5_resumes_and_releases_from_the_manifest_h4_wrote() {
+    verify_handoff(super::tests::target());
+}
+
+#[test]
+fn rss_restart_handoff_accounts_for_every_agent_once() {
+    verify_handoff(RollTarget::rss_restart("0.19.887"));
+}
+
+fn verify_handoff(target: RollTarget) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let (gh, gh_log) = fake_gh(&root, "loom:building");
@@ -77,6 +86,7 @@ fn h5_resumes_and_releases_from_the_manifest_h4_wrote() {
     });
     let drain = DrainState::new();
     let mut plan = begin(&drain, &root, tuning(6000));
+    plan.target = target;
     plan.tuning.forge_floor = Duration::from_secs(20);
     let H4Outcome::Paused { manifest_id, .. } = run_h4(&drain, pause_host.clone(), &plan) else {
         panic!("H4 must end Paused");
@@ -91,6 +101,7 @@ fn h5_resumes_and_releases_from_the_manifest_h4_wrote() {
         (written.manifest_id.as_str(), written.phase.clone()),
         (manifest_id.as_str(), Phase::Paused)
     );
+    assert_eq!(written.roll.target_source.as_ref(), Some(&plan.target.source));
     let p = item(&written, &paused_id);
     assert!(p.pid_started_at.is_some(), "the observed process start is recorded");
     let session = p
@@ -110,6 +121,16 @@ fn h5_resumes_and_releases_from_the_manifest_h4_wrote() {
     arm_for(&root, &written);
     assert_eq!(registry.reconstruct().unwrap(), 0, "recovery leaves the manifest's items alone");
     let before = gh_calls(&gh_log);
+    for (issue, expected) in [(101, 0), (102, 1), (103, 1)] {
+        let prefix = format!("issue comment {issue} ");
+        assert_eq!(
+            before
+                .lines()
+                .filter(|line| line.starts_with(&prefix))
+                .count(),
+            expected
+        );
+    }
 
     // ---- H5 --------------------------------------------------------------------
     let resume_host = ResumeRegistryHost::new(registry);

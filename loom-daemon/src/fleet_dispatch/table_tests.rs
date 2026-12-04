@@ -858,6 +858,51 @@ fn a_sandbox_unavailable_release_ends_the_row_and_holds_nothing() {
     );
 }
 
+/// #16588: a Champion merge step whose session could not reach the status
+/// broker its target requires releases `broker_unavailable` — the placement's
+/// fault, not the item's. The row ends, nothing is held, and the next draw (on
+/// a worker with a host-checkout session) may take the item at once.
+#[test]
+fn a_broker_unavailable_release_ends_the_row_and_holds_nothing() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "champion_merge"));
+    assert!(t.release_outcome(at(150), A, &id, BROKER_UNAVAILABLE_OUTCOME));
+    assert!(t.row("acme/w", 9).is_none(), "the row ends at once");
+    assert!(t.cooldown(at(150), "acme/w", 9, "champion_merge").is_none(), "no hold armed");
+    let next = t.claim(at(151), B, "acme/w", 9, "champion_merge");
+    assert_eq!(
+        lineage_of(&next),
+        Some(Lineage {
+            attempt: 1,
+            prev_assignment_id: id,
+            prev_end: PrevEnd::Released,
+        }),
+        "#12875: the lineage reads the ordinary release"
+    );
+}
+
+/// #16588: a placement miss never climbs the no-progress ladder, and it is not
+/// progress either — an item's fast-fail streak is neither counted nor reset,
+/// so the next failure that *is* the item's is still the third.
+#[test]
+fn broker_unavailable_releases_never_climb_the_ladder_nor_touch_the_streak() {
+    let mut t = three_hosts(at(100));
+    for host in [A, B, C, A] {
+        assert!(!run_release(&mut t, 100, host, 7, BROKER_UNAVAILABLE_OUTCOME).park);
+        assert!(
+            t.cooldown(at(100), "acme/w", 7, "builder").is_none(),
+            "no hold after any number of placement misses"
+        );
+    }
+    run_release(&mut t, 100, A, 5, FAST_FAIL_OUTCOME);
+    run_release(&mut t, 2_000, B, 5, FAST_FAIL_OUTCOME);
+    let key = ("acme/w".to_string(), 5);
+    assert!(!run_release(&mut t, 9_300, C, 5, BROKER_UNAVAILABLE_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 2, "still the two attributable failures");
+    assert!(run_release(&mut t, 20_000, A, 5, FAST_FAIL_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 3);
+}
+
 #[test]
 fn a_release_the_table_does_not_know_arms_nothing() {
     let mut t = three_hosts(at(100));

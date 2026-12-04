@@ -160,7 +160,11 @@ ${BOLD}TRACKED FILE SET:${NC}
     verify requires each one to be a symlink, to point where it was recorded
     to point, not to dangle, and to resolve to a directory -- a missing,
     repointed, dangling, or non-directory link target is drift. Files reached
-    through such a link are never hashed or walked.
+    through such a link are never hashed or walked -- and only through such a
+    link: a symlinked directory install-metadata.json does not record (a
+    copy-mode repo pointing .claude/commands at its own .agents/commands) is
+    the consumer's own, so the files beneath it are hashed and
+    presence-checked like any other (#16726).
 
 ${BOLD}NOT TRACKED (runtime/user/merge-target files):${NC}
     .loom/config.json              Local terminal config
@@ -567,25 +571,47 @@ read_metadata_string() {
     _parse_metadata_json field "$1" "$2"
 }
 
-# Return 0 when some strict parent component of <root>/<repo-relative path>
-# is a symlink -- i.e. the path is reached through a linked managed directory
-# (issue #16391). Ported from scripts/install/manifest.sh
-# (_has_symlink_ancestor_under); this is a shipped script and cannot source it.
-# <root> itself is never tested.
-has_symlink_ancestor() {
-    local root="$1" rel="$2"
+# Return 0 when <repo-relative path> is a strict descendant of a directory
+# recorded in install-metadata.json "installed_links" -- i.e. it is reached
+# through a managed link (issue #16391), which `verify` checks as a link and
+# whose files belong to the host install, not to this repo's manifest. The
+# recorded link paths are those load_managed_links put in MANAGED_LINK_PATHS.
+#
+# Only a RECORDED link exempts, and nothing here probes the filesystem for
+# symlinks: a directory link the consumer owns (a copy-mode repo pointing
+# .claude/commands at its own .agents/commands) is not a managed install.
+# Asking "is some ancestor a symlink?" instead skipped such a file from both
+# the checksum manifest and the missing-file check (#16726).
+has_managed_link_ancestor() {
+    local rel="$1"
     rel="${rel#./}"
     rel="${rel%/}"
-    [[ -n "$rel" && "$rel" != "/" && "$rel" != "." ]] || return 1
-    local parent="${rel%/*}"
-    while [[ "$parent" != "$rel" ]]; do
-        if [[ -L "$root/$parent" ]]; then
-            return 0
-        fi
-        [[ "$parent" == */* ]] || break
-        parent="${parent%/*}"
+    [[ -n "$rel" && "$rel" != "/" && "$rel" != "." && ${#MANAGED_LINK_PATHS[@]} -gt 0 ]] || return 1
+    local link_path
+    for link_path in "${MANAGED_LINK_PATHS[@]}"; do
+        link_path="${link_path#./}"
+        link_path="${link_path%/}"
+        [[ -n "$link_path" ]] || continue
+        [[ "$rel" == "$link_path"/* ]] && return 0
     done
     return 1
+}
+
+# Load the link paths install-metadata.json "installed_links" records into the
+# MANAGED_LINK_PATHS array, read from the NUL-delimited parse so a path with
+# whitespace or a newline survives intact (#16677). Empty for a copy-mode
+# install and when the metadata is absent.
+MANAGED_LINK_PATHS=()
+load_managed_links() {
+    local root="$1"
+    local metadata_path="$root/.loom/install-metadata.json"
+    local lp lt
+    MANAGED_LINK_PATHS=()
+    [[ -f "$metadata_path" ]] || return 0
+    while IFS= read -r -d '' lp && IFS= read -r -d '' lt; do
+        [[ -n "$lp" ]] && MANAGED_LINK_PATHS+=("$lp")
+    done < <(parse_installed_links_nul "$metadata_path")
+    return 0
 }
 
 # `find` below a walked directory of collect_tracked_files_walk, printing
@@ -722,10 +748,12 @@ has_tracked_links() {
 # usable entries.
 #
 # Linked install (issue #16391): an installed_files entry reached through a
-# symlinked managed directory is skipped -- `[[ -f ]]` is TRUE through the
-# link, and hashing would read the host install's copy. When the metadata
-# records managed links ("installed_links"), an empty file set is a final
-# answer (the links are what `verify` checks), not a pre-#3450 install to walk.
+# managed link RECORDED in "installed_links" is skipped -- `[[ -f ]]` is TRUE
+# through the link, and hashing would read the host install's copy. When the
+# metadata records managed links, an empty file set is a final answer (the
+# links are what `verify` checks), not a pre-#3450 install to walk. A
+# symlinked directory the metadata does NOT record exempts nothing
+# (#16726): has_managed_link_ancestor.
 collect_tracked_files_nul() {
     local root="$1"
     local metadata_path="$root/.loom/install-metadata.json"
@@ -733,12 +761,13 @@ collect_tracked_files_nul() {
     local files=()
     local had_installed=false
     if [[ -f "$metadata_path" ]]; then
+        load_managed_links "$root"
         local rel
         while IFS= read -r -d '' rel; do
             [[ -z "$rel" ]] && continue
             had_installed=true
             is_untracked_runtime_file "$rel" && continue
-            has_symlink_ancestor "$root" "$rel" && continue
+            has_managed_link_ancestor "$rel" && continue
             # Nothing to hash for an entry with no file; `verify` reports
             # those separately when the path is Loom-shipped (#15714).
             [[ -f "$root/$rel" ]] || continue
@@ -1307,14 +1336,17 @@ cmd_verify() {
     local uninstalled=()
     local metadata_path="$root/.loom/install-metadata.json"
     if [[ -f "$metadata_path" ]]; then
+        load_managed_links "$root"
         local shipped_rel
         while IFS= read -r -d '' shipped_rel; do
             [[ -z "$shipped_rel" ]] && continue
             is_untracked_runtime_file "$shipped_rel" && continue
             is_loom_shipped_path "$shipped_rel" || continue
-            # Delivered through a managed link (issue #16391): the link is
-            # checked below, as a link -- never as a file reached through it.
-            has_symlink_ancestor "$root" "$shipped_rel" && continue
+            # Delivered through a managed link RECORDED in installed_links
+            # (issue #16391): the link is checked below, as a link -- never as
+            # a file reached through it. A symlinked directory the metadata
+            # does not record exempts nothing (#16726).
+            has_managed_link_ancestor "$shipped_rel" && continue
             [[ -f "$root/$shipped_rel" ]] && continue
             uninstalled+=("$shipped_rel")
         done < <(parse_installed_files_nul "$metadata_path")

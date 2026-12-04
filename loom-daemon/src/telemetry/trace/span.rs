@@ -275,6 +275,9 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.runtime"
                     | "loom.provider"
                     | "loom.model"
+                    // #16598: the API-key pool label a launch selected, on the
+                    // run span and the attempt that closes above it.
+                    | "loom.pool.key"
                     | "loom.configured_model"
                     | "loom.result"
                     | "loom.failure_class"
@@ -325,6 +328,8 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.step.outcome.reason"
                     // #14234: whether the forge post-state agreed with it.
                     | "loom.step.outcome.agrees"
+                    // #16720: the bounded gate a Champion stop named.
+                    | "loom.step.outcome.gate"
                     // #14898: the Judge verdict of record on the close, with
                     // its reason set and the head it was evaluated against.
                     | "loom.step.outcome.verdict"
