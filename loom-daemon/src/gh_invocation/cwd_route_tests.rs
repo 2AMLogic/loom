@@ -639,8 +639,7 @@ fn a_shorthand_bundled_behind_include_is_still_seen() {
         args.extend_from_slice(rest);
         let d = derive_with(&read_in(&cwd, &args), &env(), &sole("acme/widget"));
         assert_eq!(d, Derivation::Writer, "{args:?}");
-        let words: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
-        assert_eq!(api_method(&words), expected, "{args:?}");
+        assert_eq!(crate::gh_invocation::route::api_request(rest).method, expected, "{args:?}");
     }
     for rest in [
         &["repos/acme/widget/issues/3", "-i"][..],
@@ -653,8 +652,7 @@ fn a_shorthand_bundled_behind_include_is_still_seen() {
         ],
         &["repos/acme/widget/issues/3", "-HiXPOST"],
     ] {
-        let words: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
-        assert_eq!(api_method(&words), "GET", "{rest:?}");
+        assert_eq!(crate::gh_invocation::route::api_request(rest).method, "GET", "{rest:?}");
     }
 }
 
