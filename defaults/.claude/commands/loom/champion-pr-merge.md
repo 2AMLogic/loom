@@ -1498,8 +1498,9 @@ to a CI workflow is not red on blast radius *because it is a workflow* when
   YAML comments dropped, matches none of `PRIVILEGED_CONTENT_PATTERNS` (#12988):
   classification is by capability, never by file name, so `ci.yml` with a
   `secrets.CLOUDFLARE_API_TOKEN` deploy step is red for any edit and an offline
-  `claude-bot-deploy-plan.yml` is not. The list is the one #12954's
-  `privilegedContentPatterns` classes use; both tests read it from this block.
+  `claude-bot-deploy-plan.yml` is not. This check uses the list below.
+  Each standing-authorization class reads its regexes from its own
+  `privilegedContentPatterns` configuration (#12954).
   Secret use is classified structurally (#14915), not by line regex: a
   `secrets` context inside an evaluated `${{ … }}` expression other than
   `secrets.GITHUB_TOKEN`, or a `secrets: inherit` key, holds — while an
