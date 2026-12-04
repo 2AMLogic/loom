@@ -711,7 +711,7 @@ rm -rf "$REPO"
 # regular file at the same path passes `-e` (exists) but fails `-d` (not a
 # directory); verify must report drift with exit 1.
 echo "Case 7i: managed directory link target replaced by a regular file (#16677)"
-REPO=$(seed_linked_repo)
+REPO=$(seed_linked_repo) || exit 1
 ( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
 HOST_DOCS=$(readlink "$REPO/.loom/docs")
 rm -rf "$HOST_DOCS"
