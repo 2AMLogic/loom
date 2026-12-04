@@ -378,6 +378,19 @@ assert_deny_reason_matches "#16365: the innermost body cd decides for a doubly n
 # A body cd inside the repo is no deny.
 assert_allow "#16365: a nested definition after an in-repo body cd still allows" \
     'f() { cd sub && g() { rm -f x; }; }; f; g' "$REPO_ROOT"
+# Relative body changes start where the enclosing function is invoked.
+assert_allow "#16365: a nested definition uses the installer call directory for a relative cd" \
+    "cd /usr && f() { cd bin && g() { rm -f fixture-note; }; }; cd \"$REPO_ROOT/.loom\" && f; g" "$REPO_ROOT"
+assert_allow "#16365: a wrapper resolves a relative cd when it calls a later-defined helper" \
+    'cd /usr && f() { cd . && g; }; g() { rm -f fixture-note; }; cd /tmp && f' "$REPO_ROOT"
+assert_allow "#16365: relative directory changes compose through a wrapper and nested definition" \
+    "cd /usr && f() { { cd .loom; } && install_helper; }; install_helper() { cd bin && g() { rm -f fixture-note; }; }; cd \"$REPO_ROOT\" && f; g" "$REPO_ROOT"
+assert_allow "#16365: calling the installer in a subshell preserves the parent helper directory" \
+    "f() { cd bin && g() { rm -f fixture-note; }; }; cd \"$REPO_ROOT/.loom\" && f; (cd /usr && f); g" "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a nested helper reports the protected caller directory" \
+    'cd /usr && f() { cd . && g() { rm -f fixture-note; }; }; cd /opt && f; g' '/opt/fixture-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a wrapper reports the protected caller directory" \
+    'cd /usr && f() { cd . && g; }; g() { rm -f fixture-note; }; cd /opt && f' '/opt/fixture-note$' "$REPO_ROOT"
 # The call directory still decides when the call HAS one: the filer's
 # false-deny guard. Recording the body directory must not turn the nested
 # body into a static verdict (the rejected "inherit into nested frames").

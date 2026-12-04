@@ -9138,6 +9138,7 @@ _extract_rm_targets_awk() {
         st_group_link[sdepth] = group_link
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
         st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy; st_off[sdepth] = off
+        st_bodycwd[sdepth] = bodycwd; st_bodylink[sdepth] = bodylink
     }
     # Save/restore the directory state around the `}` of a brace-bodied
     # function definition (#15463). The definition runs no body statement, so
@@ -9178,10 +9179,12 @@ _extract_rm_targets_awk() {
         fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
         fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
         fn_kind[fdepth] = kind; fn_off[fdepth] = off
+        fn_bodycwd[fdepth] = bodycwd; fn_bodylink[fdepth] = bodylink
         if (kind == "g") scan_effect("enter")
         else {
             # A definition gets a private lexical environment for the source
             # scan. Its recorded operations will use the actual caller later.
+            bodycwd = ""; bodylink = 0
             parent_env[binding] = scan_env
             options[binding] = options[scan_env]
             scan_env = binding
@@ -9210,8 +9213,8 @@ _extract_rm_targets_awk() {
         # before the subshell opened (#16365).
         depth = fn_sd[frame]
         body_off = (sdepth > depth ? st_off[depth + 1] : off)
-        if (body_off && (cdlink || group_link) && !cdunres && curcwd ~ /^\//) {
-            fn_base[id] = curcwd
+        if (body_off && (bodylink || group_link)) {
+            fn_base[id] = bodycwd
             # A later cd in the body shell moves the directory the caller
             # is left in; pop_fn() re-reads it at the closing brace.
             if (sdepth <= depth) fn_defs[frame] = fn_defs[frame] " " id
@@ -9221,15 +9224,17 @@ _extract_rm_targets_awk() {
     # Keep an undo log of rebindings. A scope boundary is its entry offset:
     # a pipe restores one command, & the entire AND-OR list, and a subshell
     # its whole body. Calls inside each scope still see changes as they occur.
-    function lookup_fn(env, name) {
+    function binding_key(env, name) {
         while (!((env, name) in active_fn) && env) env = parent_env[env]
-        return ((env, name) in active_fn) ? active_fn[env,name] : 0
+        return ((env, name) in active_fn) ? env SUBSEP name : ""
     }
-    function bind_fn(env, name, id,   pos) {
+    function bind_fn(env, name, id, dir,   pos) {
         pos = ++binding_count[env]
         changed_name[env,pos] = name
         old_binding[env,pos] = active_fn[env,name] + 0
+        old_dir[env,pos] = active_dir[env,name]
         active_fn[env,name] = id
+        active_dir[env,name] = dir
     }
     function restore_bindings(env, offset,   pos, name) {
         while (binding_count[env] > offset) {
@@ -9237,6 +9242,9 @@ _extract_rm_targets_awk() {
             name = changed_name[env,pos]
             if (old_binding[env,pos]) active_fn[env,name] = old_binding[env,pos]
             else delete active_fn[env,name]
+            if (old_dir[env,pos] != "") active_dir[env,name] = old_dir[env,pos]
+            else delete active_dir[env,name]
+            delete old_dir[env,pos]
             delete old_binding[env,pos]
             delete changed_name[env,pos]
         }
@@ -9283,7 +9291,7 @@ _extract_rm_targets_awk() {
         scope = scopes[env] + 0
         if (!(skip_op[env] && (scope > skip_depth[env] || op == skip_op[env]))) {
             skip_op[env] = ""
-            if (truth != "" && !lookup_fn(env, truth) &&
+            if (truth != "" && !binding_key(env, truth) &&
                 ((op == "&&" && truth == "false") || (op == "||" && truth != "false"))) {
                 skip_op[env] = op
                 skip_depth[env] = scope
@@ -9318,10 +9326,10 @@ _extract_rm_targets_awk() {
             effect_arg[scan_env,pos] = arg
             effect_value[scan_env,pos] = value
             if (kind == "call") {
-                if (off) effect_dir[scan_env,pos] = dir
+                if (off) effect_dir[scan_env,pos] = (bodylink || group_link ? bodycwd : "")
                 # Reading a wrapper cannot invoke a (possibly recursive)
                 # callee. Only unshadowed builtins affect its lexical scan.
-                if (lookup_fn(scan_env, arg)) return 0
+                if (binding_key(scan_env, arg)) return 0
             }
         }
         return apply_effect(scan_env, kind, arg, value, dir, scan_env == 0)
@@ -9342,22 +9350,30 @@ _extract_rm_targets_awk() {
             if (skip_op[env] && skip_depth[env] >= scope) skip_op[env] = ""
             scopes[env]--
         } else if (!skip_op[env]) {
-            if (kind == "define") bind_fn(env, arg, value)
+            if (kind == "define") bind_fn(env, arg, value, resolve_body_dir(fn_base[value], dir))
             else if (kind == "call") call_fn(env, arg, value, dir, emit)
         }
         return 0
     }
-    function call_fn(env, name, change, dir, emit,   id) {
-        id = lookup_fn(env, name)
-        if (id) run_fn(env, id, dir, emit)
+    function call_fn(env, name, change, dir, emit,   key) {
+        key = binding_key(env, name)
+        if (key != "") run_fn(env, active_fn[key], (dir != "" ? dir : active_dir[key]), emit)
         else if (change == 1 || change == -1) options[env] = options[env] - options[env] % 2 + (change > 0)
         else if (change == 2 || change == -2) options[env] = options[env] % 2 + 2 * (change > 0)
         else if (emit && dir != "" && (name in nested_name) && !index("\n" builtin_names "\n", "\n" name "\n"))
             replay_possible_helper(env, name, dir)
     }
+    # A recorded literal body path is absolute or relative to this invocation.
+    # A relative path inherits an unresolved caller diagnostic unchanged.
+    function resolve_body_dir(path, caller,   base) {
+        if (path == "" || substr(path, 1, 1) == UNRM) return path
+        if (path ~ /^\//) return CDM path CDM
+        if (substr(caller, 1, 1) == UNRM) return caller
+        base = (caller == "" ? startcwd : substr(caller, 2, length(caller) - 2))
+        if (base !~ /^\// || nonliteral(base)) return UNRM "b"
+        return CDM base "/" path CDM
+    }
     function run_fn(env, id, dir, emit,   pos, key) {
-        if (dir == "" && (id in fn_base)) dir = CDM fn_base[id] CDM
-        if (dir == "" && (id in fn_baseunres)) dir = UNRM "c"
         if (emit && (id in fn_tok)) replay_fn(id, dir)
         if (!(id in complete_fn)) return
         # A recursive or exponentially branching body must not exhaust awk
@@ -9368,17 +9384,19 @@ _extract_rm_targets_awk() {
             if (--steps_left < 0) exit 2
             key = id SUBSEP pos
             apply_effect(env, effect_kind[key], effect_arg[key], effect_value[key],
-                         (key in effect_dir ? effect_dir[key] : dir), emit)
+                         (key in effect_dir ? resolve_body_dir(effect_dir[key], dir) : dir), emit)
         }
         apply_effect(env, "leave")
         call_depth--
     }
     # #15463/#16191: a linked call of an unknown, non-builtin name may
     # refer to a helper of a visible installer. Try its effects privately.
-    function replay_possible_helper(env, name, dir,   installer, id) {
+    function replay_possible_helper(env, name, dir,   installer, key, id) {
         parent_env[-1] = env
         for (installer in known_name) {
-            id = lookup_fn(env, installer)
+            key = binding_key(env, installer)
+            if (key == "") continue
+            id = active_fn[key]
             if (!(id in complete_fn)) continue
             options[-1] = options[env]
             run_fn(-1, id, dir, 0)
@@ -9391,7 +9409,7 @@ _extract_rm_targets_awk() {
     # directory-neutral builtins. Redirections may touch the command word.
     function keeps_group_cwd(text,   word) {
         word = text; sub(/[ \t<>].*$/, "", word)
-        if (lookup_fn(scan_env, word) || (scan_env && (word in nested_name))) return 0
+        if (binding_key(scan_env, word) || (scan_env && (word in nested_name))) return 0
         if (word ~ /^(pwd|echo|printf|:|true|false|test|\[)$/) return 1
         return word ~ /^[[:alnum:]_.\/-]+$/ && !index("\n" builtin_names "\n", "\n" word "\n")
     }
@@ -9407,10 +9425,7 @@ _extract_rm_targets_awk() {
         # prevlink is the link before the `;` that precedes the closing brace.
         if (fn_kind[fdepth] == "b" && (fdepth in fn_defs)) {
             n = split(fn_defs[fdepth], arr, " ")
-            for (i = 1; i <= n; i++) {
-                if (prevlink && !cdunres && curcwd ~ /^\//) fn_base[arr[i]] = curcwd
-                else { delete fn_base[arr[i]]; fn_baseunres[arr[i]] = 1 }
-            }
+            for (i = 1; i <= n; i++) fn_base[arr[i]] = (prevlink ? bodycwd : UNRM "c")
             delete fn_defs[fdepth]
         }
         # A plain group runs its body: a cd inside it really moved the
@@ -9418,6 +9433,7 @@ _extract_rm_targets_awk() {
         if (fn_kind[fdepth] != "g" || off == fn_off[fdepth]) {
             curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
             off = fn_off[fdepth]
+            bodycwd = fn_bodycwd[fdepth]; bodylink = fn_bodylink[fdepth]
             group_link = fn_group_link[fdepth] && (fn_kind[fdepth] != "g" || prevlink)
         } else {
             # A brace group shares its shell. Its final status carries the
@@ -9427,40 +9443,45 @@ _extract_rm_targets_awk() {
         }
         fdepth--
     }
-    # Resolve one `cd` segment (toks[1..m]); updates curcwd/cdunres/cdseen.
-    function track_cd(   k, arg, cls, bad, wasbroken) {
-        # From here on the shell is off the definition header (see push_fn).
-        off++
-        # A prior cd whose effect no longer reliably reaches this point (a `;`,
-        # newline, `|`, `||` or `&` followed it) makes a relative base unknowable.
-        wasbroken = (cdseen && !cdlink)
-        cdseen = 1
-        # argbad: keep the unresolved-directory deny for this cd. cdwhy
-        # carries its diagnostic. brokebase: the base of the literal path is
-        # untrusted (a `;`/newline/`|`/`||`/`&` broke the link), so the target
-        # falls back to the session-cwd verdict like main, not a false deny.
-        argbad = 0; brokebase = 0
+    # Parse the literal operand once for both source scanning and call replay.
+    function cd_operand(   k, arg, cls, bad) {
         k = 2
         # Skip option words (`cd -P dir`); a lone `-` is `cd -`. `--` ends the
         # options: whatever follows is the operand even if it looks like an
         # option, and any other `-x` word is not a plain `cd <dir>`.
         while (k <= m && toks[k] ~ /^-[LPe@]+$/) k++
         if (k <= m && toks[k] == "--") k++
-        else if (k <= m && toks[k] ~ /^-./) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
-        if (k > m || toks[k] == "-" || toks[k] == "") { cdunres = 1; argbad = 1; cdwhy = "a"; return }
+        else if (k <= m && toks[k] ~ /^-./) return UNRM "x"
+        if (k > m || toks[k] == "-" || toks[k] == "") return UNRM "a"
         arg = expand_cd_arg(toks[k], home)
         cls = strip_cd_quoting(arg)
         # Literal paths only: no expansion/quote/escape/glob/tilde-user/space,
         # and no control bytes that collide with the output marks.
         if (cls == "" || nonliteral(cls) || cls ~ /^~/) {
-            cdunres = 1; argbad = 1
-            cdwhy = (toks[k] ~ /^[0-9]*[<>]/ ? "x" : "a")
-            return
+            return UNRM (toks[k] ~ /^[0-9]*[<>]/ ? "x" : "a")
         }
         # Extra words (including a separate redirection operand) can make
         # even a literal directory ambiguous to this scanner.
         for (bad = k + 1; bad <= m; bad++)
-            if (toks[bad] != "" && toks[bad] !~ /^[0-9]*[<>&]/) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
+            if (toks[bad] != "" && toks[bad] !~ /^[0-9]*[<>&]/) return UNRM "x"
+        return cls
+    }
+    function track_cd(   cls, wasbroken) {
+        off++
+        cls = cd_operand()
+        # Keep the path relative to this body entry until a linked absolute cd
+        # replaces it. The source scan below still checks direct rm operands.
+        if (scan_env) {
+            if (off == 1 || cls ~ /^\// || substr(cls, 1, 1) == UNRM) bodycwd = cls
+            else if (!(bodylink || group_link)) bodycwd = ""
+            else if (substr(bodycwd, 1, 1) != UNRM) bodycwd = bodycwd "/" cls
+            bodylink = bodycwd != ""
+        }
+        wasbroken = (cdseen && !cdlink)
+        cdseen = 1; argbad = 0; brokebase = 0
+        if (substr(cls, 1, 1) == UNRM) {
+            cdunres = 1; argbad = 1; cdwhy = substr(cls, 2); return
+        }
         if (cls ~ /^\//) { curcwd = cls; cdunres = 0; return }
         # A relative join needs a literal base: a session cwd with whitespace or
         # quote/glob bytes would corrupt the word split in the caller.
@@ -9481,9 +9502,9 @@ _extract_rm_targets_awk() {
         nlines = split(buf, lines, "\n")
         for (ln = 1; ln <= nlines; ln++) scan_rm_line(lines[ln])
     }
-    function scan_rm_line(line,   op, change, truth, brace) {
+    function scan_rm_line(line,   op, change, truth, brace, drop_group_link) {
         # An uncontinued newline breaks the link to an earlier cd (#15169).
-        if (startunres != 1) cdlink = 0
+        if (startunres != 1) cdlink = bodylink = 0
         # Only frames opened on THIS line are closed on it (see pop_fn()): a
         # body spanning lines is attributed per line, never across the reset.
         fdepth = 0; group_link = 0
@@ -9499,9 +9520,9 @@ _extract_rm_targets_awk() {
             # Only `&&` guarantees the previous segment (and so any cd in it)
             # succeeded and ran in this shell; any other separator drops the
             # cd link and the target falls back to the session-cwd verdict.
-            prevlink = opsok && i > 1 && qsplit_op[i - 1] == ";" && (cdlink || group_link)
+            prevlink = opsok && i > 1 && qsplit_op[i - 1] == ";" && ((scan_env ? bodylink : cdlink) || group_link)
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
-                !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = group_link = 0
+                !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = bodylink = group_link = 0
             sub(/^[ \t]+/, "", seg)
             # THE `}` OF A BRACE FRAME (#15463, #16191). Bash requires `;`
             # (or a newline) before it, and qsplit() makes that `;` a segment
@@ -9616,8 +9637,8 @@ _extract_rm_targets_awk() {
             while (seg ~ /^\([ \t]*/ && seg !~ /^\(\(/) sub(/^\([ \t]*/, "", seg)
             if (!sudo && seg ~ /^cd([ \t]|$)/) {
                 m = split(seg, toks, /[ \t]+/)
-                group_link = 0
                 track_cd()
+                group_link = 0
                 # Literal args but an untrusted base: unlink so the emit falls
                 # back to the bare token (the main-branch verdict), not a false deny.
                 cdlink = brokebase ? 0 : 1
@@ -9630,6 +9651,10 @@ _extract_rm_targets_awk() {
                     cdunres = 1
                     # Literal args: separator adjacency alone -> the main-branch verdict.
                     if (!argbad && opsok) cdlink = 0
+                    if (scan_env && substr(bodycwd, 1, 1) != UNRM) {
+                        bodylink = !opsok
+                        bodycwd = UNRM "s"
+                    }
                     # Reason "s": a literal cd whose operators could not be parsed.
                     if (!argbad && !brokebase) cdwhy = "s"
                 }
@@ -9642,7 +9667,7 @@ _extract_rm_targets_awk() {
                 # relative rm operands resolve in THIS directory, not the one
                 # in effect where the body was written.
                 wd = rm_command_text(seg); sub(/[ \t<>].*$/, "", wd)
-                if (group_link && seg !~ /^\}/ && !keeps_group_cwd(seg)) group_link = 0
+                drop_group_link = group_link && seg !~ /^\}/ && !keeps_group_cwd(seg)
                 if (wd != "" && wd != "}") {
                     change = 0
                     if (!sudo && (wd == "set" || wd == "shopt")) {
@@ -9655,11 +9680,13 @@ _extract_rm_targets_awk() {
                     scan_effect("call", wd, change)
                     if (sudo) scan_effect("leave", "subshell")
                 }
+                if (drop_group_link) group_link = 0
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
                 curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
                 off = st_off[sdepth]
+                bodycwd = st_bodycwd[sdepth]; bodylink = st_bodylink[sdepth]
                 group_link = st_group_link[sdepth]
                 scan_effect("leave", "subshell")
                 sdepth--
