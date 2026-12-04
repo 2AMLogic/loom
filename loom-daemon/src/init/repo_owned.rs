@@ -70,6 +70,8 @@ pub(crate) enum Migrated {
     /// Moving the file would leave a command pointing at nothing — a guard
     /// that silently stops firing, the #5971 failure in a new costume.
     KeptReferenced,
+    /// A Claude slash command is a symlink to this legacy prompt.
+    KeptRegistered,
 }
 
 /// One migrated file: the repo-relative `from` and `to` paths and the outcome.
@@ -87,10 +89,10 @@ pub(crate) struct Migration {
 /// the current `defaults/` tree does not ship it, and the previous install's
 /// `installed_files` does not attribute it to Loom. A shipped path is Loom's
 /// and stays; a manifest-listed path is Loom's to retire. Of the repo-owned
-/// files, two kinds are also left in place and only reported — a PINNED one
-/// ([`Migrated::KeptPinned`]) and one a `.claude/settings*.json` command still
-/// names ([`Migrated::KeptReferenced`]) — because both are wired to that exact
-/// path by something the install does not rewrite. Only top-level regular
+/// files, existing registrations are preserved: a PINNED path
+/// ([`Migrated::KeptPinned`]), a path named in Claude settings
+/// ([`Migrated::KeptReferenced`]), or a slash command's target
+/// ([`Migrated::KeptRegistered`]) stays where its caller expects it. Only top-level regular
 /// files are considered; subdirectories and symlinks are left alone.
 ///
 /// Idempotent, and never overwrites: with no copy at the target the file is
@@ -125,7 +127,10 @@ pub(crate) fn migrate_repo_owned_to_project(
         let Ok(meta) = fs::symlink_metadata(&legacy_dir) else {
             continue;
         };
-        if !meta.is_dir() {
+        if !meta.is_dir()
+            || workspace.join(".loom-project").is_symlink()
+            || project_owned_dir(workspace, dir).is_symlink()
+        {
             continue;
         }
         let entries = fs::read_dir(&legacy_dir)
@@ -152,6 +157,9 @@ pub(crate) fn migrate_repo_owned_to_project(
                 Ownership::Unknown if named_in_claude_settings(workspace, &from_rel) => {
                     Some(Migrated::KeptReferenced)
                 }
+                Ownership::Unknown if *dir == "roles" && registered_role(workspace, &from) => {
+                    Some(Migrated::KeptRegistered)
+                }
                 Ownership::Unknown => None,
             };
             if let Some(outcome) = kept {
@@ -163,20 +171,23 @@ pub(crate) fn migrate_repo_owned_to_project(
                 continue;
             }
 
-            let outcome = if !to.is_file() {
-                if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            let outcome = match fs::symlink_metadata(&to) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = to.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+                    }
+                    relocate(&from, &to)
+                        .map_err(|e| format!("Failed to move {from_rel} to {to_rel}: {e}"))?;
+                    Migrated::Moved
                 }
-                relocate(&from, &to)
-                    .map_err(|e| format!("Failed to move {} to {}: {e}", from_rel, to_rel))?;
-                Migrated::Moved
-            } else if same_bytes(&from, &to) {
-                fs::remove_file(&from)
-                    .map_err(|e| format!("Failed to remove duplicate {}: {e}", from_rel))?;
-                Migrated::Deduplicated
-            } else {
-                Migrated::Conflict
+                Err(e) => return Err(format!("Failed to inspect {to_rel}: {e}")),
+                Ok(meta) if meta.is_file() && same_file_contents_and_mode(&from, &to, &meta) => {
+                    fs::remove_file(&from)
+                        .map_err(|e| format!("Failed to remove duplicate {from_rel}: {e}"))?;
+                    Migrated::Deduplicated
+                }
+                Ok(_) => Migrated::Conflict,
             };
             out.push(Migration {
                 from: from_rel,
@@ -188,20 +199,46 @@ pub(crate) fn migrate_repo_owned_to_project(
     Ok(out)
 }
 
-/// `rename(2)` keeps the mode and mtime a `git mv` would; a copy is the
-/// fallback for a `.loom-project/` on another filesystem.
+/// Publish without replacing an entry that appeared after the destination
+/// check. A retry can finish deduplication if removing the legacy file fails.
 fn relocate(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            fs::copy(from, to)?;
-            fs::remove_file(from)
+    match fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {
+            // Cross-device moves and filesystems without hard links.
+            let parent = to
+                .parent()
+                .ok_or_else(|| std::io::Error::other("missing destination directory"))?;
+            let tmp = tempfile::NamedTempFile::new_in(parent)?;
+            fs::copy(from, tmp.path())?;
+            tmp.persist_noclobber(to)?;
         }
-        Err(e) => Err(e),
     }
+    fs::remove_file(from)
 }
 
-fn same_bytes(a: &Path, b: &Path) -> bool {
+fn registered_role(workspace: &Path, role: &Path) -> bool {
+    if role.extension().is_none_or(|ext| ext != "md") {
+        return false;
+    }
+    let Ok(role) = role.canonicalize() else {
+        return false;
+    };
+    let Ok(commands) = fs::read_dir(workspace.join(".claude/commands/loom")) else {
+        return false;
+    };
+    commands.flatten().map(|entry| entry.path()).any(|p| {
+        p.extension().is_some_and(|ext| ext == "md")
+            && p.is_symlink()
+            && p.canonicalize().is_ok_and(|target| target == role)
+    })
+}
+
+fn same_file_contents_and_mode(a: &Path, b: &Path, dest: &fs::Metadata) -> bool {
+    if !fs::metadata(a).is_ok_and(|src| src.permissions() == dest.permissions()) {
+        return false;
+    }
     match (fs::read(a), fs::read(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -586,6 +623,57 @@ mod tests {
         assert!(!ws.join(".loom/hooks/post-worktree.sh").exists());
         assert_eq!(body(&ws.join(".loom-project/hooks/post-worktree.sh")), "same");
         assert!(migrate(ws, &defaults).is_empty(), "settled: a rerun has nothing to do");
+    }
+
+    #[test]
+    fn migration_keeps_destination_links_and_different_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        let legacy = ws.join(".loom/roles/team.md");
+        let project = ws.join(".loom-project/roles/team.md");
+        put(&legacy, "prompt");
+        fs::create_dir_all(project.parent().unwrap()).unwrap();
+        symlink(&legacy, &project).unwrap();
+        let other = ws.join(".loom/roles/other.md");
+        put(&other, "other");
+        symlink("missing", project.with_file_name("other.md")).unwrap();
+        let hook = ws.join(".loom/hooks/post-worktree.sh");
+        let project_hook = ws.join(".loom-project/hooks/post-worktree.sh");
+        put(&hook, "hook");
+        put(&project_hook, "hook");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&project_hook, fs::Permissions::from_mode(0o644)).unwrap();
+        let done = migrate(ws, &defaults);
+        assert_eq!(done.len(), 3);
+        assert!(done.iter().all(|m| m.outcome == Migrated::Conflict));
+        assert!(project.is_symlink() && legacy.is_file() && other.is_file());
+        assert!(project.with_file_name("other.md").is_symlink());
+        assert_eq!(body(&project), "prompt");
+        assert_eq!(fs::metadata(hook).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn migration_keeps_files_when_the_project_directory_links_back_to_legacy() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/roles/team.md"), "prompt");
+        fs::create_dir(ws.join(".loom-project")).unwrap();
+        std::os::unix::fs::symlink("../.loom/roles", ws.join(".loom-project/roles")).unwrap();
+        assert!(migrate(ws, &defaults).is_empty());
+        assert_eq!(body(&ws.join(".loom-project/roles/team.md")), "prompt");
+    }
+
+    #[test]
+    fn migration_preserves_a_registered_slash_command_alias() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/roles/team.md"), "registered role");
+        let cmd = ws.join(".claude/commands/loom/other.md");
+        fs::create_dir_all(cmd.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../../../.loom/roles/team.md", &cmd).unwrap();
+        assert_eq!(migrate(ws, &defaults)[0].outcome, Migrated::KeptRegistered);
+        assert_eq!(body(&cmd), "registered role");
     }
 
     #[test]

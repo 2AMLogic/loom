@@ -325,6 +325,70 @@ else
     fail "a source without an inventory proposed a move; out=$OUT10"
 fi
 
+echo "Test group 11: only regular files with identical permissions can be deduplicated"
+REPO="$(make_fixture)"
+mkdir -p "$REPO"/.loom-project/{hooks,roles}
+printf 'custom role\n' > "$REPO/.loom/roles/team.md"
+ln -s ../../.loom/roles/team.md "$REPO/.loom-project/roles/team.md"
+printf 'other role\n' > "$REPO/.loom/roles/other.md"
+ln -s missing "$REPO/.loom-project/roles/other.md"
+printf 'run hook\n' > "$REPO/.loom/hooks/post-worktree.sh"
+cp "$REPO/.loom/hooks/post-worktree.sh" "$REPO/.loom-project/hooks/post-worktree.sh"
+chmod 755 "$REPO/.loom/hooks/post-worktree.sh"
+chmod 644 "$REPO/.loom-project/hooks/post-worktree.sh"
+OUT="$(run_resync "$REPO")"
+if [[ $? == 0 && -f "$REPO/.loom/roles/team.md" && -L "$REPO/.loom-project/roles/team.md" &&
+      -f "$REPO/.loom-project/roles/team.md" && -L "$REPO/.loom-project/roles/other.md" &&
+      -f "$REPO/.loom/roles/other.md" && -x "$REPO/.loom/hooks/post-worktree.sh" &&
+      ! -x "$REPO/.loom-project/hooks/post-worktree.sh" ]]; then
+    pass "live and dangling destination links and differently executable files keep both entries"
+else
+    fail "migration lost a file or its mode; out=$OUT"
+fi
+
+rm -r "$REPO/.loom-project/roles"
+ln -s ../.loom/roles "$REPO/.loom-project/roles"
+OUT="$(run_resync "$REPO")"
+if [[ $? == 0 && -f "$REPO/.loom/roles/team.md" && -L "$REPO/.loom-project/roles" ]]; then
+    pass "a project directory pointing to the legacy directory preserves the only file"
+else
+    fail "migration wrote through a project directory link; out=$OUT"
+fi
+
+echo "Test group 12: command registrations and ignored local settings survive staged migration"
+REPO="$(make_fixture)"
+mkdir -p "$REPO/.claude/commands/loom"
+printf 'registered role\n' > "$REPO/.loom/roles/team.md"
+ln -s ../../../.loom/roles/team.md "$REPO/.claude/commands/loom/other.md"
+printf 'local hook\n' > "$REPO/.loom/hooks/local.sh"
+printf 'ordinary hook\n' > "$REPO/.loom/hooks/ordinary.sh"
+printf '.claude/settings.local.json\n' >> "$REPO/.gitignore"
+printf '{"command":".loom/hooks/local.sh"}\n' > "$REPO/.claude/settings.local.json"
+git -C "$REPO" add .gitignore .claude/commands .loom/hooks .loom/roles
+git -C "$REPO" commit -qm 'Register project role and hooks'
+stage="$WORKDIR/staged"
+OUT="$(cd "$REPO" && bash "$SCRIPT" --output "$stage" 2>&1)"
+if [[ $? == 0 && -f "$stage/.loom/hooks/local.sh" && ! -e "$stage/.loom-project/hooks/local.sh" &&
+      -f "$stage/.loom-project/hooks/ordinary.sh" && "$(cat "$stage/.claude/commands/loom/other.md")" == "registered role" &&
+      "$OUT" == *"named by a command in .claude/settings.local.json"* ]]; then
+    pass "staged resync honors primary local settings and the existing slash command"
+else
+    fail "staged migration lost a registration; out=$OUT"
+fi
+recipe="$(sed -n '/git add --/p' <<<"$OUT")"
+if [[ "$recipe" == *"ordinary.sh"* && "$recipe" != *"local.sh"* ]]; then
+    pass "the staging recipe includes the ordinary hook move and excludes the locally registered hook"
+else
+    fail "unexpected recipe: $recipe"
+fi
+OUT="$(run_resync "$REPO")"
+if [[ $? == 0 && "$(cat "$REPO/.claude/commands/loom/other.md")" == "registered role" &&
+      -f "$REPO/.loom/hooks/local.sh" && -f "$REPO/.loom-project/hooks/ordinary.sh" ]]; then
+    pass "in-place migration agrees with staged migration"
+else
+    fail "in-place migration lost a registration; out=$OUT"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

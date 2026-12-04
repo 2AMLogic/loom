@@ -22,37 +22,32 @@ Since #16396 the home for a file the **repo** owns is the consumer-owned
 
 `.loom/hooks/` and `.loom/roles/` are directories a linked install (epic
 #16387) replaces with symlinks into a read-only tree, which cannot hold them.
-Every reader resolves the new location **first** and the legacy `.loom/` one
-second, so a repo that has not moved a file yet keeps working and "both
-present" is deterministic — the `.loom-project/` copy wins and, for
-`post-worktree.sh`, the other is named. The readers: `worktree.sh` and
-`pr-worktree.sh` (the `post-worktree.sh` lookup), `hook-wiring.sh` (a hook
-Loom does not ship, as its last rung before the deny — a shipped guard is
-always found in `.loom/hooks/` or at machine level first, so a `.loom-project/`
-file can never stand in for one), and the role resolvers (the definition, its
-`suggestedModel`, its `toolPolicy`).
+For consumer hooks, `worktree.sh`, `pr-worktree.sh` and `hook-wiring.sh`
+use the project copy first and report a shadowed legacy copy. Shipped hook
+names use the managed guard lookup even when the installation is incomplete.
+Role prompt, model, tool policy and runtime admission lookups also prefer the
+project role.
 
 **Migration is automatic and idempotent.** `loom-daemon init` and
-`resync-installed.sh` move a repo-owned file they find in `.loom/hooks/` or
-`.loom/roles/` — a top-level file with no `defaults/` counterpart — to
-`.loom-project/`, and name each move. A second run has nothing to do. Nothing
-is ever overwritten: an identical copy already at the new location means the
-legacy one is dropped; a *different* one means both stay and the standoff is
-reported for the repo to settle. A symlinked managed directory is skipped
-whole. A partial source cannot establish ownership. Each directory migrates only
-when the release inventory (`defaults/.loom-hook-role-files`) is readable and
-every file it lists for that directory is present and readable. Paths recorded
-in the previous install's `installed_files` stay out of the migration.
+`resync-installed.sh` move top-level repo-owned files to `.loom-project/`.
+They drop a duplicate legacy file only when the destination is a regular
+file with identical contents and permissions. Other existing entries are
+kept and reported. Migration skips symlinked source and destination
+directories. Each directory migrates only when the release inventory
+(`defaults/.loom-hook-role-files`) and every file it lists for that directory
+are readable. Paths recorded in the previous install's `installed_files`
+stay out of the migration.
 
-Two kinds are deliberately **left in place and reported**, because something
-is wired to that exact path and the install does not rewrite wiring:
+The following files keep their existing locations to preserve registrations.
 
-- a file **pinned** in `.loom/resync-ignore` — a pin is a per-path contract,
-  and whatever names the file would break if it moved; move it yourself, update
-  what names it, and drop the pin;
-- a hook a `.claude/settings.json` command **names by path** (the
-  readonly-dirs template wires its copy that way) — moving it would leave a
-  command pointing at nothing, a guard that silently stops firing.
+- Files pinned in `.loom/resync-ignore`. Move the file, update its callers
+  and drop the pin together.
+- Role prompts targeted by a slash-command link in `.claude/commands/loom/`.
+  Move the prompt and update the link together. A project role without a
+  matching slash command launches through an agent-local Claude skill.
+- Files named by a command in `.claude/settings.json` or
+  `.claude/settings.local.json`. Staged resync also checks these settings in
+  the primary and invoking checkouts.
 
 `.loom-project/` is not a resync surface: a move shows up as the repo's own
 change to commit. Under `resync-installed.sh --output`, the staged recipe's

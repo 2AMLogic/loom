@@ -191,7 +191,7 @@ pub fn validate_role(role: &str, repo_root: &Path) -> bool {
     let file = format!("{role}.md");
     if crate::runtime_admission::role_file_candidates(repo_root, &file)
         .into_iter()
-        .any(|p| p.is_file() || p.symlink_metadata().is_ok())
+        .any(|p| p.is_file())
     {
         return true;
     }
@@ -575,6 +575,49 @@ pub fn role_command(role: &str, args: &str) -> String {
     }
 }
 
+/// Resolve the command Claude will actually load. The agent's config links
+/// its commands directory to the repository. Use an agent-local Claude skill
+/// for a project prompt without a matching repository slash command, including
+/// a project override of a shipped name. Claude handles arguments and Markdown
+/// front matter in both cases.
+fn session_role_command(
+    root: &Path,
+    config: &Path,
+    role: &str,
+    args: &str,
+) -> std::io::Result<String> {
+    let file = format!("{role}.md");
+    if Path::new(&file).file_name() != Some(file.as_ref()) {
+        return Err(std::io::Error::other("expected a role filename"));
+    }
+    let project = root.join(".loom-project/roles").join(&file);
+    if !project.is_file() {
+        return Ok(role_command(role, args));
+    }
+    let prompt = project.canonicalize()?;
+    if root
+        .join(".claude/commands/loom")
+        .join(&file)
+        .canonicalize()
+        .is_ok_and(|p| p == prompt)
+    {
+        return Ok(role_command(role, args));
+    }
+
+    let skill = format!("loom-project-{role}");
+    let dir = config.join("skills").join(&skill);
+    std::fs::create_dir_all(&dir)?;
+    let entry = dir.join("SKILL.md");
+    if !entry.canonicalize().is_ok_and(|p| p == prompt) {
+        std::os::unix::fs::symlink(project, entry)?;
+    }
+    Ok(if args.is_empty() {
+        format!("/{skill}")
+    } else {
+        format!("/{skill} {args}")
+    })
+}
+
 /// Resolve the spawn target directory from `--worktree` (relative paths are
 /// resolved against the repo root; an empty value means the repo root).
 pub fn resolve_working_dir(worktree: &str, repo_root: &Path) -> PathBuf {
@@ -723,7 +766,13 @@ pub fn spawn_agent(env: &dyn AgentEnv, opts: &SpawnOptions, repo_root: &Path) ->
         set_session_env(env, &session, "LOOM_WORKTREE_PATH", &working_dir.to_string_lossy());
     }
 
-    let role_cmd = role_command(&opts.role, &opts.args);
+    let role_cmd = match session_role_command(repo_root, &config_dir, &opts.role, &opts.args) {
+        Ok(command) => command,
+        Err(err) => {
+            log_error(format!("Could not register the project role {}: {err}", opts.role));
+            return SpawnResult::error(&opts.name, "role_command_failed");
+        }
+    };
 
     // OAuth token rotation (issue #3236). An explicit caller-supplied token
     // always wins; otherwise select from the native pool. When neither is
@@ -1078,6 +1127,35 @@ mod tests {
         let mut perms = std::fs::metadata(&install).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&install, perms).unwrap();
+    }
+
+    #[test]
+    fn spawned_project_role_command_loads_its_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = repo(&tmp);
+        let project = root.join(".loom-project/roles");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("builder.md"), "project prompt").unwrap();
+        let mut opts = spawn_opts("builder-1");
+        opts.args = "42".into();
+        let env = ready_env();
+        assert_eq!(spawn_agent(&env, &opts, &root).status, "spawned");
+        assert!(env.saw("/loom-project-builder 42"));
+        let config = PathBuf::from(env.session_env("CLAUDE_CONFIG_DIR").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(config.join("skills/loom-project-builder/SKILL.md")).unwrap(),
+            "project prompt"
+        );
+
+        let commands = root.join(".claude/commands/loom");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::os::unix::fs::symlink(project.join("builder.md"), commands.join("builder.md"))
+            .unwrap();
+        assert_eq!(
+            session_role_command(&root, &config, "builder", "42").unwrap(),
+            "/loom:builder 42"
+        );
+        assert_eq!(std::fs::read_to_string(commands.join("builder.md")).unwrap(), "project prompt");
     }
 
     #[test]

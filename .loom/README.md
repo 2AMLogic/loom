@@ -93,7 +93,7 @@ Note: Production daemon logs are written to `~/.loom/daemon.log` (home directory
 
 ### Step 1: Create Role Definition
 
-Create `.loom/roles/my-role.md`:
+Create `.loom-project/roles/my-role.md`.
 
 ```markdown
 # My Custom Role
@@ -115,7 +115,7 @@ Template variables:
 
 ### Step 2: Add Metadata (Optional)
 
-Create `.loom/roles/my-role.json`:
+Create `.loom-project/roles/my-role.json`.
 
 ```json
 {
@@ -126,6 +126,14 @@ Create `.loom/roles/my-role.json`:
 ```
 
 ### Step 3: Use the Role
+
+To register `/loom:my-role` in Claude Code, run these commands from the
+repository root and commit the link with the role.
+
+```bash
+mkdir -p .claude/commands/loom
+ln -s ../../../.loom-project/roles/my-role.md .claude/commands/loom/my-role.md
+```
 
 1. Right-click terminal → Settings
 2. Select "my-role.md" from role dropdown

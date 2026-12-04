@@ -249,6 +249,34 @@ OUT="$( ( cd "$WS" && env HOME="$EMPTY_HOME" LOOM_HOME="$MACHINE" \
 assert_contains "rung 5b (project tier): the machine-level copy outranks a consumer file" "RAN:guard-destructive.sh" "$OUT"
 assert_not_contains "rung 5b (project tier): the consumer file did not run" "SHADOW:" "$OUT"
 
+# The project tier wins for a consumer name even if the legacy copy still runs.
+WS="$(new_workspace ws-project-legacy)"
+install_hook "$WS/.loom/hooks" team-greeting.sh
+install_hook "$WS/.loom-project/hooks" team-greeting.sh
+sed -i "s/RAN:/PROJECT:/" "$WS/.loom-project/hooks/team-greeting.sh"
+R="$(run_launcher "$WS" SessionStart team-greeting.sh)"
+assert_contains "project hook wins over legacy" "PROJECT:team-greeting.sh" "$(field "$R" 2)"
+assert_contains "diagnostic names the shadowed legacy hook" "$WS/.loom/hooks/team-greeting.sh" "$(field "$R" 3)"
+
+# Check every executable script shipped beside the launcher. No shipped name
+# can become a consumer hook merely because the installed copy is missing.
+reserved=(guard-destructive.sh)
+if [[ -f "$REPO_ROOT/defaults/.loom-hook-role-files" ]]; then
+    reserved=()
+    while IFS= read -r shipped; do
+        [[ "$shipped" == hooks/*.sh ]] && reserved+=("${shipped#hooks/}")
+    done < "$REPO_ROOT/defaults/.loom-hook-role-files"
+fi
+for name in "${reserved[@]}"; do
+    WS="$(new_workspace "ws-reserved-$name")"
+    install_hook "$WS/.loom-project/hooks" "$name"
+    # Invoke the launcher from outside the managed directory, including when
+    # the missing shipped name is the launcher itself.
+    mv "$WS/.loom/hooks/hook-wiring.sh" "$WS/launcher"
+    OUT="$(cd "$WS" && env HOME="$EMPTY_HOME" LOOM_HOME="$EMPTY_LOOM_HOME" bash ./launcher PreToolUse "$name" </dev/null 2>/dev/null)"
+    assert_contains "missing shipped $name retains its deny" '"permissionDecision":"deny"' "$OUT"
+done
+
 # --- rung 5: nothing anywhere -> PreToolUse DENIES --------------------------
 WS="$(new_workspace ws-missing)"
 R="$(run_launcher "$WS" PreToolUse guard-destructive.sh)"

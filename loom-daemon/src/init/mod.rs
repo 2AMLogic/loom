@@ -357,6 +357,11 @@ fn migrate_repo_owned_files(
         match migration.outcome {
             Migrated::Moved | Migrated::Deduplicated => report.migrated_repo_owned.push(entry),
             Migrated::Conflict => report.migration_conflicts.push(entry),
+            Migrated::KeptRegistered => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: registered by a Claude slash command"));
+            }
             kept @ (Migrated::KeptPinned | Migrated::KeptReferenced) => {
                 let why = if kept == Migrated::KeptPinned {
                     "pinned in .loom/resync-ignore"

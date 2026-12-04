@@ -3007,19 +3007,26 @@ migration_source_complete() {
 # Repo-owned means what the walks above already treat it as: a top-level
 # regular file with no source counterpart under $DEFAULTS_DIR. A shipped name
 # is Loom's and stays; a symlinked directory is skipped whole, because a link
-# is read-only and holds none. Two repo-owned kinds are also left in place,
+# is read-only and holds none. Registered repo-owned files are left in place,
 # and named, because something is wired to that exact path: a PINNED file (a
 # pin is a per-path contract, and whatever names the file would break if it
-# moved) and one a `.claude/settings*.json` command names by literal path (the
+# moved), a slash command symlink target, or a file named in Claude settings (the
 # readonly-dirs template wires its copy that way; move it and a guard silently
 # stops firing — #5971 in a new costume).
 # Idempotent, and never overwrites: no copy at the new location -> move; the
-# same bytes already there -> drop the legacy copy; different bytes -> keep
+# regular copy with the same bytes and mode -> drop the legacy copy; otherwise keep
 # both and say so. Best-effort by design: a file that cannot move stays where
 # it is and still resolves (the legacy path is the second lookup), so this
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
-    local dir legacy name target rel settings inventory installed=""
+    local dir legacy name target rel settings root registration mode inventory installed=""
+    local -a reference_roots=("$WRITE_ROOT")
+    if [[ "$WRITE_ROOT" != "$REPO_ROOT" ]]; then
+        reference_roots+=("$REPO_ROOT")
+        if [[ -n "$WORKTREE_TOP" && "$WORKTREE_TOP" != "$REPO_ROOT" && "$WORKTREE_TOP" != "$WRITE_ROOT" ]]; then
+            reference_roots+=("$WORKTREE_TOP")
+        fi
+    fi
     local meta="$WRITE_ROOT/.loom/install-metadata.json"
     if ! inventory="$(cat "$DEFAULTS_DIR/.loom-hook-role-files" 2>/dev/null)"; then
         note "  skipped   hook and role migration (source has no readable .loom-hook-role-files inventory)"
@@ -3032,6 +3039,10 @@ migrate_repo_owned_to_project() {
     for dir in hooks roles; do
         legacy="$WRITE_ROOT/.loom/$dir"
         [[ -d "$legacy" && ! -L "$legacy" ]] || continue
+        if [[ -L "$WRITE_ROOT/.loom-project" || -L "$WRITE_ROOT/.loom-project/$dir" ]]; then
+            note "  skipped   .loom/$dir migration (project destination is a symlink)"
+            continue
+        fi
         if ! migration_source_complete "$dir" "$inventory"; then
             note "  skipped   .loom/$dir migration (source inventory for defaults/$dir is incomplete)"
             continue
@@ -3048,25 +3059,39 @@ migrate_repo_owned_to_project() {
             if grep -Fxq -- "$rel" <<<"$installed"; then
                 continue
             fi
-            for settings in "$WRITE_ROOT/.claude/settings.json" "$WRITE_ROOT/.claude/settings.local.json"; do
-                if [[ -f "$settings" ]] && grep -qF "$rel" "$settings" 2>/dev/null; then
-                    note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(named by a command in ${settings#"$WRITE_ROOT/"} — left in place; move it to .loom-project/$dir/$name by hand and update that command)${NC}"
-                    continue 2
+            # --output starts from Git and cannot see ignored or uncommitted
+            # registrations in the invoking or primary checkout.
+            for root in "${reference_roots[@]}"; do
+                for settings in .claude/settings.json .claude/settings.local.json; do
+                    if [[ -f "$root/$settings" ]] && grep -qF -- "$rel" "$root/$settings"; then
+                        note "  skipped   $rel (named by a command in $settings — left in place)"
+                        continue 3
+                    fi
+                done
+                if [[ "$dir" == roles && "$name" == *.md ]]; then
+                    for registration in "$root"/.claude/commands/loom/*.md; do
+                        if [[ -L "$registration" && "$registration" -ef "$root/$rel" ]]; then
+                            note "  skipped   $rel (registered by ${registration#"$root/"} — left in place)"
+                            continue 3
+                        fi
+                    done
                 fi
             done
-            if [[ ! -e "$target" ]]; then
+            if [[ ! -e "$target" && ! -L "$target" ]]; then
                 if [[ "$DRY_RUN" -eq 1 ]]; then
                     printf '%b\n' "  ${BOLD}would move${NC}    $rel ${YELLOW}-> .loom-project/$dir/$name${NC}"
                 else
                     mkdir -p "${target%/*}" 2>/dev/null
-                    if ! mv "$legacy/$name" "$target" 2>/dev/null; then
+                    if ! mv -n "$legacy/$name" "$target" 2>/dev/null || [[ -e "$legacy/$name" ]]; then
                         warn "$rel: could not move it to .loom-project/$dir/$name; left in place, where it still resolves."
                         continue
                     fi
                     printf '%b\n' "  ${GREEN}moved${NC}     $rel ${YELLOW}-> .loom-project/$dir/$name${NC}"
                     RESYNC_MIGRATED_PATHS+=("$rel" ".loom-project/$dir/$name")
                 fi
-            elif cmp -s "$legacy/$name" "$target" 2>/dev/null; then
+            elif [[ ! -L "$target" && -f "$target" ]] &&
+                 mode="$(file_mode "$legacy/$name")" && [[ -n "$mode" && "$mode" == "$(file_mode "$target")" ]] &&
+                 cmp -s "$legacy/$name" "$target"; then
                 if [[ "$DRY_RUN" -eq 1 ]]; then
                     printf '%b\n' "  ${BOLD}would remove${NC} $rel ${YELLOW}(identical copy already at .loom-project/$dir/$name)${NC}"
                 elif rm -f "$legacy/$name" 2>/dev/null; then
@@ -3077,7 +3102,7 @@ migrate_repo_owned_to_project() {
                     continue
                 fi
             else
-                warn "$rel: a DIFFERENT file is already at .loom-project/$dir/$name. Both were kept and .loom-project/ is the one that runs; delete the other once you have confirmed which is right."
+                warn "$rel: a DIFFERENT file is already at .loom-project/$dir/$name. Both were kept; delete the other once you have confirmed which is right."
                 continue
             fi
             N_UPDATED=$((N_UPDATED + 1))

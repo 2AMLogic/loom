@@ -792,7 +792,11 @@ fn resolve_and_admit_with(
         canonical
     };
     let (roles, runtimes, scripts) = roots(root);
-    let role_manifest = roles.join(format!("{lookup_role}.json"));
+    let file = format!("{lookup_role}.json");
+    let role_manifest = role_file_candidates(root, &file)
+        .into_iter()
+        .find(|path| path.exists() || path.is_symlink())
+        .unwrap_or_else(|| roles.join(file));
     let role_suggested = role_suggested_worker_type(&role_manifest);
     let (runtime, source) = resolve_binding(root, canonical, explicit)?;
     let runtime_manifest = runtimes.join(format!("{runtime}.json"));
