@@ -222,20 +222,40 @@ fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() 
         "acme/role-probe",
     ];
     const WALK: &[(&str, &str)] = &[("LOOM_GH_PAGE_WALK", "1")];
+    const NOTICE: &str =
+        "<!-- champion:ratification-hold -->\n<!-- champion:hold-state head=abc -->";
     compare(|f, bin| {
-        f.set("paginated-ratification", "");
-        let legacy = f.call(bin, ARGV, &[]);
+        f.set("paginated-ratification", NOTICE);
+        let refresh = f.call(bin, ARGV, WALK);
+        assert!(refresh.status.success(), "{refresh:?}");
+        let stdout = String::from_utf8_lossy(&refresh.stdout);
+        assert!(
+            stdout.contains("verdict=hold action=hold") && stdout.contains(" held=true "),
+            "{stdout}"
+        );
+        assert!(stdout.contains(" ee=- market=- "), "{stdout}");
+        let stamp = stdout
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("reviews="))
+            .unwrap();
+
+        f.set(
+            "paginated-ratification",
+            &format!("{NOTICE}\n<!-- champion:ratification-reviews {stamp} -->"),
+        );
+        let paginated = f.call(bin, ARGV, &[]);
+        f.set("calls", "");
         let walked = f.call(bin, ARGV, WALK);
-        assert_eq!(walked, legacy);
+        assert_eq!(walked, paginated);
         assert!(walked.status.success(), "{walked:?}");
         let stdout = String::from_utf8_lossy(&walked.stdout);
-        assert!(stdout.contains("verdict=hold action=stands"));
+        assert!(stdout.contains("verdict=hold action=stands"), "{stdout}");
         assert!(stdout.contains("files=spec/workflow.md"));
         let calls = f.get("calls");
         for endpoint in ["pulls/12/files", "issues/12/comments"] {
             assert!(calls.contains(&format!("{endpoint}?per_page=100&page=2")), "{calls}");
         }
-        let mut outputs = vec![walked];
+        let mut outputs = vec![refresh, walked];
         for (failure, diagnostic) in [
             ("fail-files", "file list"),
             ("fail-comments", "trusted comments"),

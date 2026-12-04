@@ -134,7 +134,10 @@ if path == f"{prefix}/issues/12/comments":
     if paginated_ratification:
         ratification_pages([
             {
-                "body": "<!-- champion:ratification-hold -->\n<!-- champion:hold-state head=abc -->",
+                "id": 1,
+                "created_at": "2026-01-01T00:00:00Z",
+                "html_url": f"https://github.com/{repo}/pull/12#issuecomment-1",
+                "body": (root / "paginated-ratification").read_text(),
                 "user": {"login": "maintainer"},
                 "author_association": "OWNER",
             }
@@ -162,7 +165,7 @@ if path == f"{prefix}/issues/12/labels/points%3A2":
     save([n for n in labels() if n != "points:2"])
     sys.exit(0)
 if path == f"{prefix}/pulls/12":
-    reply({"head": {"sha": "abc"}, "base": {"ref": "main"}})
+    reply({"head": {"sha": "abc"}, "base": {"ref": "main", "repo": {"full_name": repo}}})
 if path == f"{prefix}/pulls/12/files":
     if paginated_ratification:
         ratification_pages([{"filename": "spec/workflow.md", "status": "modified"}])
