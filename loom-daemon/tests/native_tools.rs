@@ -332,16 +332,53 @@ fn native_policy_timeout_budget_is_configurable_and_bounded() {
     std::env::remove_var(loom_daemon::native_tools::guard::TIMEOUT_ENV);
 }
 
+// The runtime starts the tool's shell only after the policy check passes, and
+// that check alone may run for its whole budget. The PID wait is therefore
+// bounded by the budget plus a startup margin; the fixed five seconds it once
+// allowed was shorter than either (#16768).
 #[cfg(unix)]
-#[test]
-fn terminating_native_tool_terminates_its_shell_descendants() {
-    let d = fixture();
-    let pidfile = d.path().join(".loom/worktrees/issue-1/child.pid");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+const POLICY_BUDGET_SECS: u64 = 30;
+#[cfg(unix)]
+const STARTUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(POLICY_BUDGET_SECS + 10);
+// Longer than the five seconds the PID wait once allowed, inside the budget.
+#[cfg(unix)]
+const SLOW_POLICY_CHECK: std::time::Duration = std::time::Duration::from_secs(6);
+
+// A `bash` first on PATH that sleeps before running the policy bridge the
+// runtime starts (`bash <guard-dir>/guard-codex-bridge.sh`) and hands every
+// other call, the sibling guards and the tool's own shell, to the real bash.
+#[cfg(unix)]
+fn slow_policy_check(delay: std::time::Duration) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let real = Command::new("bash")
+        .args(["-c", "command -v bash"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let shim = dir.path().join("bash");
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\ncase \"${{1-}}\" in *guard-codex-bridge.sh) sleep {};; esac\nexec '{}' \"$@\"\n",
+            delay.as_secs(),
+            real.trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+// Start the runtime on `request` without waiting for it; `env` applies first.
+#[cfg(unix)]
+fn start_tool(root: &Path, request: Value, env: &[(&str, String)]) -> std::process::Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
+    command
         .args(["runtime-tool", "--workspace"])
-        .arg(d.path())
+        .arg(root)
         .arg("--cwd")
-        .arg(d.path())
+        .arg(root)
         .env(
             "LOOM_NATIVE_GUARD_DIR",
             concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks"),
@@ -349,24 +386,94 @@ fn terminating_native_tool_terminates_its_shell_descendants() {
         .env("LOOM_CONFIG_DEFAULTS_FILE", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(serde_json::to_string(&json!({"tool":"bash","input":{"command":format!("sleep 60 & echo $! > {}; wait",pidfile.display())}})).unwrap().as_bytes()).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    // The shell truncates the file before writing the PID, so wait for a
-    // parseable PID rather than for the file to merely exist.
-    let mut parsed_pid: Option<i32> = None;
-    while parsed_pid.is_none() && std::time::Instant::now() < deadline {
-        parsed_pid = fs::read_to_string(&pidfile)
-            .ok()
-            .and_then(|s| s.trim().parse().ok());
-        if parsed_pid.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
     }
-    let pid: i32 =
-        parsed_pid.expect("shell did not write a parseable PID to the pidfile within 5s");
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&request).unwrap().as_bytes())
+        .unwrap();
+    child
+}
+
+// The PID the tool's shell published, or a diagnostic naming why none did.
+// A tool that exits first never reaches SIGTERM, so its status and output are
+// the diagnostic (#16768). One still running at `budget` is cancelled the way
+// the test cancels it, so a shell it started does not outlive the test.
+#[cfg(unix)]
+fn await_descendant_pid(
+    mut child: std::process::Child,
+    pidfile: &Path,
+    budget: std::time::Duration,
+) -> Result<(std::process::Child, i32), String> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        // The shell truncates the file before writing the PID, so wait for a
+        // parseable PID rather than for the file to merely exist.
+        if let Some(pid) = fs::read_to_string(pidfile)
+            .ok()
+            .and_then(|content| content.trim().parse().ok())
+        {
+            return Ok((child, pid));
+        }
+        if let Some(status) = child
+            .try_wait()
+            .expect("the native tool was started by this test")
+        {
+            let output = child.wait_with_output().unwrap();
+            return Err(format!(
+                "the native tool exited with {status} before the shell published a PID\n\
+                 stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+            let _ = child.wait();
+            return Err(format!(
+                "the shell published no parseable PID within {budget:?}; pidfile: {:?}",
+                fs::read_to_string(pidfile).unwrap_or_default()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn terminating_native_tool_terminates_its_shell_descendants() {
+    let d = fixture();
+    let pidfile = d.path().join(".loom/worktrees/issue-1/child.pid");
+    let slow_guard = slow_policy_check(SLOW_POLICY_CHECK);
+    let policy_budget = POLICY_BUDGET_SECS.to_string();
+    let path =
+        format!("{}:{}", slow_guard.path().display(), std::env::var("PATH").unwrap_or_default());
+    let started = std::time::Instant::now();
+    let child = start_tool(
+        d.path(),
+        json!({"tool":"bash","input":{"command":format!("sleep 60 & echo $! > {}; wait",pidfile.display())}}),
+        &[
+            (loom_daemon::native_tools::guard::TIMEOUT_ENV, policy_budget),
+            ("PATH", path),
+        ],
+    );
+    let (mut child, pid) = await_descendant_pid(child, &pidfile, STARTUP_BUDGET)
+        .unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
+    assert!(
+        started.elapsed() >= SLOW_POLICY_CHECK,
+        "the slow policy check never delayed the tool"
+    );
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the native tool exited before it was signalled"
+    );
     // Only signal the processes created by this test.
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
@@ -384,6 +491,22 @@ fn terminating_native_tool_terminates_its_shell_descendants() {
     let _ = child.kill();
     let _ = child.wait();
     assert!(!alive, "the shell descendant survived cancellation of the native tool");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_tool_that_exits_before_the_shell_publishes_a_pid_reports_why() {
+    let d = fixture();
+    let pidfile = d.path().join(".loom/worktrees/issue-1/child.pid");
+    let child = start_tool(
+        d.path(),
+        json!({"tool":"bash","input":{"command":"git push --force origin main"}}),
+        &[],
+    );
+    let diagnostic = await_descendant_pid(child, &pidfile, STARTUP_BUDGET)
+        .expect_err("a denied command never starts a shell");
+    assert!(diagnostic.contains("exit status: 78"), "{diagnostic}");
+    assert!(diagnostic.contains("policy denied"), "{diagnostic}");
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

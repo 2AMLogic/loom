@@ -974,6 +974,21 @@ same key and the same rules, so step duration and load can be read by size:
   `loom.role_draw.attempt >= 2` over all `loom.role_attempt` spans, grouped by
   `loom.role` and `loom.role_draw.pick`. The same query on `loom.dispatch.step`
   stays flat at attempt 1 until #14235.
+- **GLM-to-Codex escalation** (#16802). After two Builder attempts on an issue
+  ran on the GLM route (OpenCode) and failed, the issue's next Builder draw is
+  pinned to Codex. That attempt's `loom.dispatch.step` span — refused or
+  launched — and, when it launched, its `loom.sweep` close carry
+  `loom.role_draw.escalated` (`true`), `loom.role_draw.escalated_from` (the
+  GLM route, `opencode`) and `loom.role_draw.escalated_failures` (the
+  consecutive failures behind the pin). An ordinary draw carries none of the
+  three, never `false`, so a filter on `loom.role_draw.escalated` selects
+  escalated runs; on the close they sit beside `loom.result` and
+  `loom.failure_class`, so escalated runs score by outcome with no join. A
+  pinned draw no Codex seat could serve is refused before any claim with
+  `loom.dispatch.reason=codex_unavailable`: the step waits for headroom (the
+  ledger's fixed refusal cooldown, never the doubling admission streak) and
+  never falls back to Claude. The launch's preference marker ends
+  `source=escalation escalated_from=opencode failures=2`.
 - **The model that launched** (#16148), so outcomes split by model with no
   join against `loom.runtime.usage`: a `loom.role_attempt` carries `loom.model`
   (copied off its own `loom.runtime.run` child at the close; see
