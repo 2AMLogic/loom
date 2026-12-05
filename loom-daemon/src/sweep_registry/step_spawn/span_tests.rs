@@ -38,6 +38,7 @@ fn close_of(end: StepEnd, line: Option<&StepOutcomeLine>) -> (String, TraceAttri
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -56,6 +57,7 @@ fn a_sized_steps_close_carries_its_story_points() {
             None,
             None,
             points,
+            None,
             None,
             None,
             None,
@@ -109,6 +111,7 @@ fn a_close_carries_the_runtime_that_ran_the_step() {
             &outcome,
             StepRole::Judge,
             runtime,
+            None,
             None,
             None,
             None,
@@ -489,6 +492,7 @@ fn a_close_carries_the_pr_number_only_when_one_is_known() {
             None,
             None,
             None,
+            None,
         )
         .1
     };
@@ -515,6 +519,7 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
             None,
             None,
             pr,
+            None,
             None,
             None,
             None,
@@ -548,6 +553,7 @@ fn a_provider_exhausted_step_closes_as_provider_exhausted() {
             None,
             None,
             refused,
+            None,
             None,
             None,
             None,
@@ -617,6 +623,7 @@ mod agrees {
             None,
             refused,
             post,
+            None,
             None,
             None,
         )
@@ -737,6 +744,7 @@ mod verdict {
             None,
             None,
             verdict,
+            None,
             None,
         )
         .1
@@ -936,6 +944,7 @@ mod champion {
         let outcome = super::super::super::capture::tick_outcome(role, end, line);
         sweep_close(
             end, line, &outcome, role, None, None, None, None, None, None, None, None, champion,
+            None,
         )
         .1
     }
@@ -1066,5 +1075,55 @@ mod champion {
         for key in [REASON, GATE] {
             assert!(!a.contains_key(key), "{key}");
         }
+    }
+}
+
+/// #16802: a Builder step that was escalated to Codex says so on its
+/// `loom.sweep` close — from which route, on how many failures — under keys
+/// the exporter keeps; an ordinary step's close carries none of them.
+#[test]
+fn an_escalated_steps_close_says_what_pinned_it() {
+    use crate::step_dispatch::glm_escalation::Escalation;
+    let escalation = Escalation {
+        from: "opencode".to_string(),
+        failures: 2,
+    };
+    let outcome = super::super::capture::tick_outcome(StepRole::Builder, StepEnd::TimedOut, None);
+    let close = |escalation| {
+        sweep_close(
+            StepEnd::TimedOut,
+            None,
+            &outcome,
+            StepRole::Builder,
+            Some("codex"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            escalation,
+        )
+        .1
+    };
+    let escalated = close(Some(&escalation));
+    assert_eq!(escalated["loom.runtime"], "codex");
+    assert_eq!(escalated["loom.role_draw.escalated"], "true");
+    assert_eq!(escalated["loom.role_draw.escalated_from"], "opencode");
+    assert_eq!(escalated["loom.role_draw.escalated_failures"], "2");
+    // The outcome rides beside it, so a reader scores escalated runs by result.
+    assert_eq!(escalated["loom.failure_class"], "timeout-ceiling");
+    for key in [
+        "loom.role_draw.escalated",
+        "loom.role_draw.escalated_from",
+        "loom.role_draw.escalated_failures",
+    ] {
+        assert!(
+            crate::observability::lifecycle::role_draw::KEYS.contains(&key),
+            "{key} is dropped at export"
+        );
+        assert!(!close(None).contains_key(key), "{key} on an ordinary close");
     }
 }

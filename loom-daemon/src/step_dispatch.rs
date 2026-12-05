@@ -32,6 +32,8 @@
 //! - [`review_lane_park`]: the repo-level breaker over those holds — once K
 //!   PRs of a red repo are held for one cause, its Judge and Doctor steps
 //!   are parked and one operator item names the cause (#15971).
+//! - [`glm_escalation`]: the per-issue count of failed GLM-route Builder
+//!   attempts that pins an issue's next Builder draw to Codex (#16802).
 //! - [`driver`]: the production tick the work-finder loop calls, over the
 //!   live registries (#11909).
 //!
@@ -41,6 +43,7 @@
 pub mod driver;
 pub mod gather;
 pub mod gather_budget;
+pub mod glm_escalation;
 pub mod hold_release;
 pub mod input_fingerprint;
 pub mod item_draw;

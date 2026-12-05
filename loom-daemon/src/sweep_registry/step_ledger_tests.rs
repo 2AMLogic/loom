@@ -54,6 +54,7 @@ fn run(item: u32, step: StepRole, class: OutcomeClass, reason: &str, secs: u64) 
         ran_for: Duration::from_secs(secs),
         failure_class: None,
         attempt: None,
+        inputs: None,
     }
 }
 
@@ -593,4 +594,194 @@ fn a_captain_hold_arms_the_pair_until_it_ends() {
     assert!(!reg
         .step_cooldowns(later)
         .is_cooling(9, StepRole::Judge, later));
+}
+
+// ---- #16802: the GLM Builder streak ---------------------------------------
+
+/// A Builder step that ran on `runtime` and ended `class` / `reason`, with
+/// the issue inputs `settle` read for it.
+fn glm_run(
+    item: u32,
+    runtime: Option<&str>,
+    class: OutcomeClass,
+    reason: &str,
+    inputs: Option<crate::step_dispatch::glm_escalation::Inputs>,
+) -> StepRun {
+    let mut run = run(item, StepRole::Builder, class, reason, 5);
+    run.attempt =
+        runtime.map(|runtime| crate::sweep_registry::step_spawn::ended::AttemptEvidence {
+            runtime: Some(runtime.to_owned()),
+            ..Default::default()
+        });
+    run.inputs = inputs;
+    run
+}
+
+fn same_inputs() -> crate::step_dispatch::glm_escalation::Inputs {
+    crate::step_dispatch::glm_escalation::Inputs {
+        body: Some("body-a".to_string()),
+        pr_head: None,
+    }
+}
+
+/// A Z.ai quota refusal, then a code failure, on the GLM route: the issue's
+/// next Builder draw is pinned to Codex, the pin survives a restart, and the
+/// escalated Builder's success resets it.
+#[test]
+#[serial]
+fn two_failed_glm_builder_steps_pin_the_issues_next_draw() {
+    use crate::step_dispatch::glm_escalation::Escalation;
+    use crate::step_dispatch::outcome_ledger::{PROVIDER_EXHAUSTED, RATE_LIMITED};
+    let dir = tempdir().unwrap();
+    let mut reg = registry(dir.path());
+    assert!(!reg.builder_escalation_pending(9));
+    reg.record_step_outcome(
+        &glm_run(
+            9,
+            Some("opencode"),
+            OutcomeClass::Refused,
+            PROVIDER_EXHAUSTED,
+            Some(same_inputs()),
+        ),
+        &mut FakeForge::default(),
+    );
+    assert!(!reg.builder_escalation_pending(9), "one failure still draws GLM");
+    reg.record_step_outcome(
+        &glm_run(9, Some("opencode"), OutcomeClass::Failed, "unclassified", Some(same_inputs())),
+        &mut FakeForge::default(),
+    );
+    assert!(reg.builder_escalation_pending(9));
+    let escalation = reg.resolve_builder_escalation(9, &same_inputs()).unwrap();
+    assert_eq!(
+        escalation,
+        Escalation {
+            from: "opencode".to_string(),
+            failures: 2
+        }
+    );
+    // Still pending after the decision: the draw stays pinned until a reset.
+    assert!(reg.builder_escalation_pending(9));
+    // Another issue is untouched.
+    assert!(!reg.builder_escalation_pending(10));
+
+    // The streak is durable: a registry built on the same workspace keeps it.
+    let mut restored = registry(dir.path());
+    assert!(restored.builder_escalation_pending(9));
+    assert_eq!(restored.resolve_builder_escalation(9, &same_inputs()), Some(escalation));
+
+    // The escalated Builder succeeds on Codex: the streak is reset.
+    restored.record_step_outcome(
+        &glm_run(9, Some("codex"), OutcomeClass::Verdict, "pr_opened", None),
+        &mut FakeForge::default(),
+    );
+    assert!(!restored.builder_escalation_pending(9));
+    assert!(restored
+        .resolve_builder_escalation(9, &same_inputs())
+        .is_none());
+    // A rate limit counts like the quota refusal.
+    reg.record_step_outcome(
+        &glm_run(10, Some("opencode"), OutcomeClass::Refused, RATE_LIMITED, Some(same_inputs())),
+        &mut FakeForge::default(),
+    );
+    reg.record_step_outcome(
+        &glm_run(10, Some("opencode"), OutcomeClass::Refused, RATE_LIMITED, Some(same_inputs())),
+        &mut FakeForge::default(),
+    );
+    assert!(reg.builder_escalation_pending(10));
+}
+
+/// A spawn-time refusal (no runtime, no inputs), a failure on another route,
+/// another role's failure, and a step whose inputs were not read (a Builder
+/// whose outcome is not a failure) each add nothing.
+#[test]
+#[serial]
+fn only_a_failed_glm_builder_step_with_its_inputs_counts() {
+    use crate::step_dispatch::outcome_ledger::PROVIDER_EXHAUSTED;
+    let dir = tempdir().unwrap();
+    let mut reg = registry(dir.path());
+    let refused = (OutcomeClass::Refused, PROVIDER_EXHAUSTED);
+    let mut spawn_refusal = glm_run(9, None, refused.0, refused.1, None);
+    spawn_refusal.sweep_id.clear();
+    reg.record_step_outcome(&spawn_refusal, &mut FakeForge::default());
+    reg.record_step_outcome(
+        &glm_run(9, Some("claude"), OutcomeClass::Failed, "unclassified", Some(same_inputs())),
+        &mut FakeForge::default(),
+    );
+    reg.record_step_outcome(
+        &glm_run(9, Some("codex"), OutcomeClass::Failed, "unclassified", Some(same_inputs())),
+        &mut FakeForge::default(),
+    );
+    let mut judge =
+        glm_run(9, Some("opencode"), OutcomeClass::Failed, "unclassified", Some(same_inputs()));
+    judge.step = StepRole::Judge;
+    reg.record_step_outcome(&judge, &mut FakeForge::default());
+    // A run with a runtime but no inputs read is not a counted failure:
+    // `settle` reads them for every failure it records.
+    reg.record_step_outcome(
+        &glm_run(9, Some("opencode"), OutcomeClass::Failed, "unclassified", None),
+        &mut FakeForge::default(),
+    );
+    // A no-op on the GLM route, inputs read or not.
+    reg.record_step_outcome(
+        &glm_run(
+            9,
+            Some("opencode"),
+            OutcomeClass::Noop,
+            "no_changes_needed",
+            Some(same_inputs()),
+        ),
+        &mut FakeForge::default(),
+    );
+    assert!(reg
+        .step_ledger_counters()
+        .by_class
+        .contains_key(&OutcomeClass::Failed));
+    assert!(!reg.builder_escalation_pending(9));
+    assert!(reg.resolve_builder_escalation(9, &same_inputs()).is_none());
+}
+
+/// An escalated draw refused for want of a Codex seat cools the pair for the
+/// refusal cooldown like a pool gate: a fixed ten minutes, never the doubling
+/// admission streak, and not a run for the repeat cap.
+#[test]
+#[serial]
+fn a_refused_escalated_draw_waits_a_fixed_cooldown() {
+    use crate::step_dispatch::glm_escalation::WAIT_REASON;
+    use crate::step_dispatch::step_end::{ledger_reason, record_refusal};
+    use crate::step_dispatch::tick::disposition_of;
+    use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest};
+    use crate::types::QueueDisposition;
+
+    assert_eq!(ledger_reason(WAIT_REASON), Some("pool_gate"));
+    assert_eq!(
+        disposition_of(WAIT_REASON),
+        QueueDisposition::DeferredCapacity,
+        "a wait for Codex headroom, not a dispatch error"
+    );
+    assert!(
+        crate::fleet_dispatch::proto::REFUSE_REASONS.contains(&WAIT_REASON),
+        "the captain counts the refusal by name"
+    );
+
+    let dir = tempdir().unwrap();
+    let (reg, _) = fixture_registry(dir.path());
+    let registry = Arc::new(std::sync::Mutex::new(reg));
+    let request = StepSpawnRequest::new(9, StepRole::Builder);
+    let refusal = StepRefusal::new(WAIT_REASON, "codex -> unavailable(0/0 spawnable)");
+    let minutes = |left: i64| (590..=600).contains(&left);
+    for round in 0..3 {
+        record_refusal(dir.path(), &registry, &request, Some(&refusal), false);
+        let now = Utc::now();
+        let until = registry
+            .lock()
+            .unwrap()
+            .step_cooldowns(now)
+            .until(9, StepRole::Builder)
+            .unwrap();
+        let left = (until - now).num_seconds();
+        assert!(minutes(left), "round {round}: {left}s, the fixed window never doubles");
+    }
+    let counters = registry.lock().unwrap().step_ledger_counters().clone();
+    assert!(*counters.by_class.get(&OutcomeClass::Refused).unwrap() >= 3);
+    assert_eq!(counters.repeat_capped, 0, "a refusal is not a run");
 }

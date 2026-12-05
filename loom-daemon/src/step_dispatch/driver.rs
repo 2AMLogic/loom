@@ -407,6 +407,7 @@ pub(crate) fn probe_exhausted_roles(
     let probe = DispatchContext {
         intent: Intent::Probe,
         role_tick: true,
+        escalation: None,
     };
     // Private-account health is shared by this workspace's mutable roles.
     // Their draw tables, active attempts and operator pins are role-specific.
