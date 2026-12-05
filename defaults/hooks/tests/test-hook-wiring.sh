@@ -331,6 +331,49 @@ else
 fi
 assert_contains "dangling link with special characters: stderr names the target verbatim" "$SPECIAL_TARGET" "$(field "$R" 3)"
 
+# ...and control characters (newline, tab, CR, backspace, formfeed, SOH, ESC,
+# US, trailing newline) in a dangling symlink target or workspace path (#16677):
+# json_escape must encode all U+0001..U+001F so the deny decision is valid JSON.
+CTRL_TARGET=$'/nonexistent/loom/dir\nwith\ttab\rcr\x08bs\x0cff\x01soh\x1besc\x1fus"q\\s\n'
+WS="$TMPROOT/ws-dangling-ctrl"
+mkdir -p "$WS/.loom" "$WS/bin"
+git init -q "$WS"
+cp "$SRC_LAUNCHER" "$WS/bin/hook-wiring.sh"
+ln -s "$CTRL_TARGET" "$WS/.loom/hooks"
+OUT_CTRL="$( cd "$WS" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN \
+    HOME="$EMPTY_HOME" LOOM_HOME="$EMPTY_LOOM_HOME" \
+    bash "$WS/bin/hook-wiring.sh" PreToolUse guard-destructive.sh </dev/null 2>"$TMPROOT/ctrl.err" )"
+RC_CTRL=$?
+assert_eq "dangling link with control characters: exits 0" "0" "$RC_CTRL"
+if printf '%s' "$OUT_CTRL" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    ok "dangling link with control characters: launcher deny is valid JSON"
+else
+    bad "dangling link with control characters: launcher deny is valid JSON" "$OUT_CTRL"
+fi
+REASON_CTRL="$(printf '%s' "$OUT_CTRL" | jq -j '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null; printf .)"
+REASON_CTRL="${REASON_CTRL%.}"
+if [[ "$REASON_CTRL" == *"is a dangling symlink whose target is missing: $CTRL_TARGET"* ]]; then
+    ok "dangling link with control characters: launcher preserves target verbatim in JSON"
+else
+    bad "dangling link with control characters: launcher preserves target verbatim in JSON" "$REASON_CTRL"
+fi
+
+# Rung 6 (missing hook, not dangling) with control characters in LOOM_HOME:
+WS_R6="$TMPROOT/ws-r6-ctrl"
+mkdir -p "$WS_R6/.loom/hooks"
+git init -q "$WS_R6"
+cp "$SRC_LAUNCHER" "$WS_R6/.loom/hooks/hook-wiring.sh"
+CTRL_LOOM_HOME=$'/nonexistent/home\nwith\ttab\x07bel'
+OUT_R6="$( cd "$WS_R6" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN \
+    HOME="$EMPTY_HOME" LOOM_HOME="$CTRL_LOOM_HOME" \
+    bash "$WS_R6/.loom/hooks/hook-wiring.sh" PreToolUse guard-destructive.sh </dev/null 2>/dev/null )"
+if printf '%s' "$OUT_R6" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 \
+    && [[ "$(printf '%s' "$OUT_R6" | jq -r '.hookSpecificOutput.permissionDecisionReason')" == *"$CTRL_LOOM_HOME"* ]]; then
+    ok "missing hook with control characters in LOOM_HOME: launcher deny is valid JSON"
+else
+    bad "missing hook with control characters in LOOM_HOME: launcher deny is valid JSON" "$OUT_R6"
+fi
+
 # A symlink whose target IS there is a healthy linked install: the hook runs
 # from it, and LOOM_PROJECT_ROOT is still the consumer, not the host tree.
 HOST="$TMPROOT/host-install/hooks"
@@ -534,6 +577,30 @@ HOOK
             ok "$name: a dangling link denies, naming the missing target"
         else
             bad "$name: a dangling link denies, naming the missing target" "$OUT"
+        fi
+    done <<< "$COMMANDS"
+
+    # (j) #16677: control characters in a dangling `.loom/hooks` symlink target
+    # must produce valid JSON through every PreToolUse guard entry in settings.json.
+    WS_WCTRL="$TMPROOT/ws-wired-dangling-ctrl"
+    WCTRL_TARGET=$'/nonexistent/wired\nwith\ttab\rcr\x01soh\x1fus"q\\s\n'
+    mkdir -p "$WS_WCTRL/.loom"
+    git init -q "$WS_WCTRL"
+    ln -s "$WCTRL_TARGET" "$WS_WCTRL/.loom/hooks"
+    while IFS=$'\t' read -r event command; do
+        [[ "$event" == "PreToolUse" ]] || continue
+        name="$(printf '%s' "$command" | grep -o '\.loom/hooks/[A-Za-z0-9._-]*\.sh' | grep -v hook-wiring | head -1 | sed 's|.*/||')"
+        [[ -n "$name" && "$name" != "roll-pause.sh" ]] || continue
+        body="${command#bash -c }"
+        OUT="$( cd "$WS_WCTRL" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN HOME="$EMPTY_HOME" LOOM_HOME="$EMPTY_LOOM_HOME" \
+            bash -c "${body:1:${#body}-2}" </dev/null 2>/dev/null )"
+        REASON_WCTRL="$(printf '%s' "$OUT" | jq -j '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null; printf .)"
+        REASON_WCTRL="${REASON_WCTRL%.}"
+        if printf '%s' "$OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 \
+            && [[ "$REASON_WCTRL" == *"DANGLING SYMLINK whose target is missing: $WCTRL_TARGET"* ]]; then
+            ok "$name: dangling link with control chars emits valid JSON preserving target"
+        else
+            bad "$name: dangling link with control chars emits valid JSON preserving target" "$OUT"
         fi
     done <<< "$COMMANDS"
 fi
