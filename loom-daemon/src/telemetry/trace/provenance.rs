@@ -4,9 +4,8 @@
 //! Every span records the version and full git SHA of the binary that created
 //! it ([`stamp`]). An execution's root span also records the installed Loom
 //! surface it ran against and a digest of the exact prompt files
-//! ([`workspace`]): the sweep child runs the workspace's installed
-//! `.claude/commands/loom/` and `.loom/roles/`, not the daemon binary, so the
-//! binary's SHA alone does not say which prompts ran.
+//! ([`workspace`]). The files include the installed commands and roles and
+//! consumer role overrides in `.loom-project/roles/`.
 
 use super::TraceAttributes;
 use sha2::{Digest, Sha256};
@@ -23,7 +22,7 @@ pub const DAEMON_TREE_STATE: &str = "loom.daemon.tree_state";
 pub const INSTALL_VERSION: &str = "loom.install.version";
 /// `loom_commit` from the workspace's `.loom/install-metadata.json`.
 pub const INSTALL_REVISION: &str = "loom.install.revision";
-/// `sha256:<hex>` over every installed prompt file, path and content.
+/// `sha256:<hex>` over every workspace prompt file, path and content.
 pub const PROMPTS_DIGEST: &str = "loom.prompts.digest";
 /// `sha256:<hex>` over the resolved hyperparameter vector (Issue #9683) the
 /// daemon started under — the run-provenance stamp that makes a span's
@@ -48,7 +47,11 @@ pub const KEYS: &[&str] = &[
 ];
 
 /// Workspace-relative directories whose files are the prompts a sweep runs.
-const PROMPT_ROOTS: &[&str] = &[".claude/commands/loom", ".loom/roles"];
+const PROMPT_ROOTS: &[&str] = &[
+    ".claude/commands/loom",
+    ".loom/roles",
+    ".loom-project/roles",
+];
 
 /// The running binary's identity: version, full git SHA and tree state.
 ///
@@ -230,6 +233,13 @@ mod tests {
 
         std::fs::write(root.join(".loom/roles/builder.md"), "build!").unwrap();
         assert_ne!(workspace(root)[PROMPTS_DIGEST], first[PROMPTS_DIGEST]);
+
+        let project = root.join(".loom-project/roles");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("builder.md"), "project version 1").unwrap();
+        let before_edit = workspace(root);
+        std::fs::write(project.join("builder.md"), "project version 2").unwrap();
+        assert_ne!(workspace(root)[PROMPTS_DIGEST], before_edit[PROMPTS_DIGEST]);
     }
 
     #[test]

@@ -182,7 +182,7 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
                 labels: labels(&[APPROVED, "loom:blocked"]),
                 head_ref: Some(parent_branch.into()),
                 same_repo: true,
-                markers: PullMarkers::from_trusted(&trusted(&[MERGE_RISK_HOLD_MARKER])),
+                markers: PullMarkers::from_trusted(&trusted(&[MERGE_RISK_HOLD_MARKER]), "o/r", 5),
                 ..PullInput::default()
             },
             PullInput {
@@ -258,7 +258,7 @@ fn sequencing_exception_preserves_follower_holds_and_requires_both_labels() {
             pulls: vec![PullInput {
                 number: 21,
                 labels: labels(&[SEQUENCED, CHANGES_REQUESTED, MERGE_CONFLICT, hold]),
-                markers: PullMarkers::from_trusted(&trusted(comments)),
+                markers: PullMarkers::from_trusted(&trusted(comments), "o/r", 5),
                 ..PullInput::default()
             }],
             ..Inputs::default()
@@ -313,21 +313,22 @@ fn trusted(bodies: &[&str]) -> TrustedComments {
 
 #[test]
 fn pull_markers_come_from_trusted_comments() {
-    assert_eq!(PullMarkers::from_trusted(&trusted(&[])), PullMarkers::default());
+    assert_eq!(PullMarkers::from_trusted(&trusted(&[]), "o/r", 5), PullMarkers::default());
     let hold = format!("{CRITICAL_FILE_HOLD_MARKER}\nheld");
-    let marked = PullMarkers::from_trusted(&trusted(&[&hold]));
+    let marked = PullMarkers::from_trusted(&trusted(&[&hold]), "o/r", 5);
     assert!(marked.champion_hold && !marked.doctor_cycle_capped);
     let cap = format!("{DOCTOR_CYCLE_CAP_MARKER}\ncapped");
-    let capped = PullMarkers::from_trusted(&trusted(&[&hold, &cap]));
+    let capped = PullMarkers::from_trusted(&trusted(&[&hold, &cap]), "o/r", 5);
     assert!(capped.champion_hold && capped.doctor_cycle_capped);
 }
 
 #[test]
 fn pull_markers_record_the_hold_head_until_a_release() {
     let hold = format!("{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head=abc1234 -->");
-    let m = PullMarkers::from_trusted(&trusted(&[&hold]));
+    let m = PullMarkers::from_trusted(&trusted(&[&hold]), "o/r", 5);
     assert_eq!(m.hold_head.as_deref(), Some("abc1234"));
-    let released = PullMarkers::from_trusted(&trusted(&[&hold, "clear the hold \u{2014} ok"]));
+    let released =
+        PullMarkers::from_trusted(&trusted(&[&hold, "clear the hold \u{2014} ok"]), "o/r", 5);
     assert_eq!(released.hold_head, None);
 }
 
@@ -648,7 +649,7 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
             .iter()
             .filter_map(|r| r["body"].as_str().map(str::to_string))
             .collect();
-        PullMarkers::from_trusted(&TrustedComments(bodies, records))
+        PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 5)
     };
     let item_for = |m: PullMarkers| {
         let inputs = Inputs {

@@ -962,6 +962,173 @@ mod held_at_head {
         hold_at_recorded_head(&mut items, &map(HEAD), &map(HEAD), &auths, current, &HashSet::new())
     }
 
+    fn review_records(comments: &[&str]) -> TrustedComments {
+        let records = comments
+            .iter()
+            .enumerate()
+            .map(|(idx, body)| {
+                serde_json::json!({
+                    "body": body,
+                    "id": idx + 1,
+                    "html_url": format!("https://example.org/review/{idx}"),
+                    "created_at": "2026-12-03T12:00:00Z",
+                    "user": {"login": "maintainer"},
+                    "author_association": "MEMBER",
+                })
+            })
+            .collect();
+        TrustedComments::filtered(&crate::comment_trust::TrustPolicy::default(), records)
+    }
+
+    fn draw_ratification(labels: &[&str], comments: &[&str]) -> Verdict {
+        let markers =
+            PullMarkers::from_trusted(&review_records(comments), "example-org/tool-repo", 5);
+        let hold_heads = markers.hold_head.as_deref().map(map).unwrap_or_default();
+        let rows = vec![row(5, labels, "", true)];
+        let pulls = vec![pull_from_row(&rows[0], markers)];
+        let inputs = build_inputs(
+            &rows,
+            pulls,
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        );
+        let mut items = step_item::classify(&inputs);
+        hold_at_recorded_head(
+            &mut items,
+            &map(HEAD),
+            &hold_heads,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        );
+        items[0].verdict
+    }
+
+    fn stamp(comments: &[&str]) -> String {
+        use crate::champion_hold::ratification::{review_stamp, trusted_key_status};
+        let keys = trusted_key_status(
+            "example-org/tool-repo",
+            5,
+            HEAD,
+            review_records(comments).records(),
+        )
+        .unwrap();
+        review_stamp(Some(&keys))
+    }
+
+    #[test]
+    fn a_late_ratification_review_and_a_failed_handoff_reach_champion_at_the_held_head() {
+        use crate::champion_hold::ratification::{HOLD_MARKER, RELEASED_MARKER};
+        let notice = |reviews: &str| {
+            format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-reviews {reviews} -->")
+        };
+        let hold = notice(&stamp(&[]));
+        let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let routed = format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-doctor head={HEAD} -->");
+        let held = &["loom:pr", "loom:blocked"];
+        let champion = Verdict::Step(Step::ChampionHoldReevaluate);
+        assert_eq!(draw_ratification(held, &[&hold]), Verdict::Pass(PassReason::HeldAtHead));
+        assert_eq!(draw_ratification(held, &[&hold, &key]), champion);
+        // A late key that routes nowhere (ee approve + market escalate, a gated
+        // request-changes) is answered by a refreshed hold notice, which
+        // follows the key: the hold is held at its head again, not redrawn
+        // every tick.
+        let seen = notice(&stamp(&[&hold, &key]));
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key, &seen]),
+            Verdict::Pass(PassReason::HeldAtHead)
+        );
+        // Editing the same comment changes its verdict without moving it in the thread.
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key.replace("request-changes", "approve"), &seen]),
+            champion
+        );
+        // A marker for another PR cannot change the effective reviews.
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key.replace("#5", "#6")]),
+            Verdict::Pass(PassReason::HeldAtHead)
+        );
+        // On a first-tick or late rejection, the retry marker wakes Champion
+        // even when the notice records the current reviews at this SHA.
+        let retry =
+            |notice: &str| format!("{notice}\n<!-- champion:ratification-doctor-pending -->");
+        let first_pending = retry(&notice(&stamp(&[&key])));
+        assert_eq!(draw_ratification(held, &[&key, &first_pending]), champion);
+        let pending = retry(&seen);
+        assert_eq!(draw_ratification(held, &[&hold, &key, &pending]), champion);
+        assert_eq!(
+            draw_ratification(&["loom:changes-requested"], &[&key, &first_pending, &routed]),
+            Verdict::Step(Step::Doctor)
+        );
+    }
+
+    #[test]
+    fn a_separate_hold_wakes_champion_when_a_keys_release_loses_approval() {
+        use crate::champion_hold::ratification::{KEYS_LINE, RELEASED_MARKER};
+        let held = &["loom:pr", "loom:blocked"];
+        let state = format!("<!-- champion:hold-state head={HEAD} -->");
+        let ee = format!("<!-- RATIFY-KEY: ee verdict=approve block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let market = format!("<!-- RATIFY-KEY: market verdict=competitive block=example-org/tool-repo#5 sha={HEAD} reviewer=market-1 date=2026-12-03 -->");
+        let released = format!("{RELEASED_MARKER}\n{state}\n{KEYS_LINE} head={HEAD} -->");
+        let other = format!("{}\n{state}", crate::champion_hold::MERGE_RISK_HOLD_MARKER);
+        let quiet = Verdict::Pass(PassReason::HeldAtHead);
+        let wake = Verdict::Step(Step::ChampionHoldReevaluate);
+        assert_eq!(draw_ratification(held, &[&ee, &market, &released, &other]), quiet);
+        let revised = market.replace("competitive", "escalate");
+        // A new review and an in-place edit both change the effective decision.
+        assert_eq!(draw_ratification(held, &[&ee, &market, &released, &other, &revised]), wake);
+        assert_eq!(draw_ratification(held, &[&ee, &revised, &released, &other]), wake);
+        let operator = format!("{RELEASED_MARKER}\n{state}");
+        assert_eq!(draw_ratification(held, &[&ee, &market, &operator, &other, &revised]), quiet);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ratification_dispatch_after_the_tick_writes_its_notice_or_rolls_back() {
+        use crate::champion_hold::classify::{classify, PrClass};
+        let suite = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../defaults/scripts/tests/test-champion-ratification-hold.sh"
+        );
+        let champion = Verdict::Step(Step::ChampionHoldReevaluate);
+        let held = PrClass::ChampionHold(crate::champion_hold::HoldKind::Ratification);
+        let market = format!("<!-- RATIFY-KEY: market verdict=escalate block=example-org/tool-repo#5 sha={HEAD} reviewer=market date=2026-12-04 -->");
+        let market_stamp = stamp(&["prior hold", &market]);
+        for (scenario, class, next) in [
+            ("first-race", &held, champion),
+            ("refresh-race", &held, champion),
+            ("held-outage", &held, champion),
+            ("first-outage", &PrClass::Clear, Verdict::Step(Step::ChampionMerge)),
+        ] {
+            let result = std::process::Command::new("bash")
+                .args([
+                    suite,
+                    "--dispatch-fixture",
+                    scenario,
+                    &stamp(&[]),
+                    &market_stamp,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{scenario}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            #[derive(serde::Deserialize)]
+            struct State {
+                labels: Vec<String>,
+                comments: Vec<String>,
+            }
+            let state: State = serde_json::from_slice(&result.stdout).unwrap();
+            let labels: Vec<_> = state.labels.iter().map(String::as_str).collect();
+            let comments: Vec<_> = state.comments.iter().map(String::as_str).collect();
+            assert_eq!(&classify(&labels, &comments), class, "{scenario}");
+            assert_eq!(draw_ratification(&labels, &comments), next, "{scenario}");
+        }
+    }
+
     #[test]
     fn an_unchanged_digest_keeps_the_hold() {
         assert_eq!(run_auth(Some("aa11"), Some("aa11")), 1);
