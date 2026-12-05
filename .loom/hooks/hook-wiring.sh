@@ -40,9 +40,10 @@
 #
 # ── The policy this implements ────────────────────────────────────────────────
 # Resolution is a strict ladder. Each rung is tried in order; the first one that
-# can actually RUN the hook wins, so a deny is only ever reached when no copy of
-# the hook exists anywhere:
+# can actually run an eligible copy wins.
 #
+#   0. A consumer hook in .loom-project/hooks/ runs first in a Loom workspace.
+#      Shipped hook names always use the managed lookup below.
 #   1. `$ROOT/.loom/hooks/<name>` is executable   → exec it. (Unchanged
 #      behaviour, and the overwhelmingly common case: one `[ -x ]` test.)
 #   2. The workspace is NOT a Loom workspace      → exit 0, silently. (Also
@@ -163,15 +164,7 @@ fi
 HOOK="$ROOT/.loom/hooks/$NAME"
 MACHINE_HOOK="$LOOM_HOME_DIR/defaults/hooks/$NAME"
 
-# ---------- rung 1: the normal path ----------
-# Every rung that runs the hook passes LOOM_PROJECT_ROOT, so the hook's logs
-# land in the consumer whatever directory the hook itself was loaded from —
-# under a linked install that directory is a read-only host tree (#16394).
-if [[ -x "$HOOK" ]]; then
-    LOOM_PROJECT_ROOT="$ROOT" exec "$HOOK"
-fi
-
-# ---------- rung 2: not a Loom workspace -> silent allow (unchanged) ----------
+# ---------- workspace gate ----------
 #
 # Detection mirrors the workspace gate `_phook_cmd` (scripts/install/
 # provision-hooks.sh) already uses — a `.loom/` directory (legacy/current
@@ -185,6 +178,38 @@ is_loom_workspace() {
 
 if ! is_loom_workspace; then
     exit 0
+fi
+
+# Reserve the names in the release even when this installation is incomplete.
+# The hook-wiring suite checks every shipped script against this case list.
+is_consumer_hook() {
+    case "$1" in
+        */*|gh-front-env.sh|guard-background-subagents.sh|guard-codex-bridge.sh|\
+        guard-destructive-generic.sh|guard-destructive.sh|guard-loom-workflow.sh|\
+        guard-mcp-tools.sh|guard-uncommitted-work.sh|guard-worktree-paths.sh|\
+        hook-wiring.sh|methodology-inject.sh|roll-pause.sh|skill-router.sh) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+PROJECT_HOOK="$ROOT/.loom-project/hooks/$NAME"
+if [[ -f "$PROJECT_HOOK" && -r "$PROJECT_HOOK" && ! -e "$MACHINE_HOOK" ]] && is_consumer_hook "$NAME"; then
+    if [[ -f "$HOOK" ]]; then
+        echo "[loom] Using $PROJECT_HOOK; it shadows $HOOK." >&2
+    fi
+    if [[ -x "$PROJECT_HOOK" ]]; then
+        LOOM_PROJECT_ROOT="$ROOT" exec "$PROJECT_HOOK"
+    fi
+    echo "[loom] $PROJECT_HOOK is not executable; running it via 'bash'. Repair: chmod +x '$PROJECT_HOOK'." >&2
+    LOOM_PROJECT_ROOT="$ROOT" exec bash "$PROJECT_HOOK"
+fi
+
+# ---------- rung 1: the normal path ----------
+# Every rung that runs the hook passes LOOM_PROJECT_ROOT, so the hook's logs
+# land in the consumer whatever directory the hook itself was loaded from —
+# under a linked install that directory is a read-only host tree (#16394).
+if [[ -x "$HOOK" ]]; then
+    LOOM_PROJECT_ROOT="$ROOT" exec "$HOOK"
 fi
 
 # ---------- reporting helpers (only reachable in a Loom workspace) ----------

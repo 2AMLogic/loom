@@ -65,10 +65,8 @@ echo ""
 echo -e "${YELLOW}--- The #16442 five-payload table (LOOM_WORKTREE_PATH = acting worktree) ---${NC}"
 # =========================================================================
 # The filing's table, asserting the Repo-Skills (left-hand) column that the
-# generic copy must match. Row 3 (obfuscated `cd` + relative write, repo#600)
-# is NOT asserted here yet: it is a cwd-tracker change rather than a new deny
-# site, and lands as the remaining item on #16442 -- this file gains that row
-# (asserting deny) together with it.
+# generic copy must match. All five rows are asserted: rows 1 and 2 are the new
+# deny sites (repo#694, repo#722), row 3 is the cwd-tracker change (repo#600).
 
 # Row 1: Bash write into a sibling worktree (repo#694) -- was a silent allow.
 assert_deny_reason_matches_env "table row 1 (#694): Bash write into a SIBLING worktree denies under a valid pin" \
@@ -80,6 +78,13 @@ assert_deny_reason_matches_env "table row 2 (#722): opaque interpreter-heredoc w
     "$PEER_PIN" "python3 - <<'PYEOF'
 open('opaque.txt', 'w').write('x')
 PYEOF" '#722' "$PEER_REPO"
+
+# Row 3: obfuscated `cd` + relative write (repo#600) -- was a silent allow
+# (every tracker kept the stale /tmp cwd while bash really ran the cd builtin
+# in the main checkout). The filing's columns for this row were swapped: the
+# CURRENT copy allowed it and Repo Skills denies it.
+assert_deny_env "table row 3 (#600): obfuscated cd c''d into the main checkout, then a relative write, denies" \
+    "$PEER_PIN" "cd /tmp && c''d $PEER_REPO/src && echo x > rel.txt" "$PEER_REPO"
 
 # Row 4: main-checkout Bash write (#4178) -- must keep denying.
 assert_deny_env "table row 4 (#4178): main-checkout Bash write still denies" \
@@ -250,6 +255,187 @@ assert_allow_env "multi-segment control: 'python3 -c pass; cat <<EOF' (no shell)
     "$PEER_PIN" "python3 -c 'pass'; cat <<'EOF'
 echo x > $PEER_REPO/src/multiseg6.txt
 EOF" "$PEER_REPO"
+
+echo ""
+echo -e "${YELLOW}--- repo#600: disguised cd spellings in the cwd trackers (#16442) ---${NC}"
+# =========================================================================
+# Bash runs c''d, c\d, "c"d, c$()d and ${C:-c}d as the cd builtin. The
+# trackers only knew the literal word, so a later RELATIVE write was judged
+# against a stale cwd (here /tmp, i.e. harmless) while it really landed in the
+# main checkout. Provable spellings are tracked exactly like `cd`; spellings
+# that need runtime expansion make the cwd UNKNOWN and fail closed.
+for _sp in "c''d" 'c\d' '"c"d'; do
+    assert_deny_env "#600: $_sp into the main checkout after a harmless cd /tmp, relative write, denies" \
+        "$PEER_PIN" "cd /tmp && $_sp $PEER_REPO/src && echo x > rel.txt" "$PEER_WT1"
+    assert_deny_env "#600: $_sp into the main checkout, relative write, denies (from the pinned cwd)" \
+        "$PEER_PIN" "$_sp $PEER_REPO && echo x > rel.txt" "$PEER_WT1"
+    assert_allow_env "#600: $_sp into /tmp, relative write, allows (tracked like cd, not unknown)" \
+        "$PEER_PIN" "$_sp /tmp && echo x > rel.txt" "$PEER_WT1"
+    assert_allow_env "#600: $_sp into the OWN worktree from the main checkout, relative write, allows" \
+        "$PEER_PIN" "$_sp $PEER_WT1 && echo x > rel.txt" "$PEER_REPO"
+done
+for _sp in 'c$()d' '${C:-c}d'; do
+    assert_deny_reason_matches_env "#600: $_sp (runtime-expanded cd) then a relative write denies as unknown-cwd" \
+        "$PEER_PIN" "$_sp /tmp && echo x > rel.txt" 'repo#600' "$PEER_WT1"
+    assert_deny_reason_matches_env "#600: $_sp after a harmless cd /tmp does NOT inherit the safe /tmp cwd" \
+        "$PEER_PIN" "cd /tmp && $_sp $PEER_REPO/src && echo x > rel.txt" 'repo#600' "$PEER_REPO"
+    assert_allow_env "#600: $_sp then an ABSOLUTE /tmp write allows (unknown cwd only judges relative targets)" \
+        "$PEER_PIN" "$_sp /tmp && echo x > /tmp/loom-16442-abs.txt" "$PEER_WT1"
+done
+assert_deny_reason_matches_env "#600: a relative cd from an unknown cwd stays unknown (sticky)" \
+    "$PEER_PIN" '$X /tmp && cd sub && echo x > rel.txt' 'repo#600' "$PEER_WT1"
+assert_allow_env "#600: an ABSOLUTE cd after an unknown cwd replaces it (write lands in /tmp)" \
+    "$PEER_PIN" '$X /tmp && cd /tmp && echo x > rel.txt' "$PEER_WT1"
+assert_deny_reason_matches_env "#600: a cd behind a conditional prefix (then cd) leaves the cwd unknown" \
+    "$PEER_PIN" "if true; then cd /tmp; fi; echo x > rel.txt" 'repo#600' "$PEER_WT1"
+assert_allow_env "#600: an inert quoted mention of a disguised cd in an argument is not a cwd change" \
+    "$PEER_PIN" "echo \"c''d $PEER_REPO\" > rel.txt" "$PEER_WT1"
+assert_allow_env "#600: leading NAME=\$(...) assignment before a literal cd is skipped, cd still tracked" \
+    "$PEER_PIN" 'X=$(basename /tmp/a b) cd /tmp && echo x > rel.txt' "$PEER_WT1"
+assert_allow_env "#600: isolation opted out -- an unknown cwd adds no deny" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" 'c$()d /tmp && echo x > rel.txt' "$PEER_WT1"
+
+echo -e "${YELLOW}--- repo#600: force-op / stash-scope ask on an unknown cwd ---${NC}"
+# The user-facing reason is prose. The decision log carries the exact rule tag.
+assert_ask_tag() {
+    local tag="$1" cmd="$2" cwd="$3" log="$PEER_EXT_BASE/decision.jsonl" output
+    TOTAL=$((TOTAL + 1))
+    : > "$log"
+    output=$(LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$log" \
+        run_guard_env "$PEER_PIN" "$cmd" "$cwd") || true
+    if jq -es --arg tag "$tag" --slurpfile log "$log" \
+        'length == 1 and .[0].hookSpecificOutput.permissionDecision == "ask" and ($log | map(.pattern)) == [$tag]' \
+        <<< "$output" >/dev/null; then
+        PASS=$((PASS + 1))
+        echo "  PASS: $tag"
+    else
+        FAIL=$((FAIL + 1))
+        echo "  FAIL: expected ask with tag $tag for $cmd in $cwd, got $output and $(cat "$log")"
+    fi
+}
+assert_ask_tag stash-scope:unknown-cwd 'c$()d /tmp && git stash drop' "$PEER_WT1"
+assert_ask_tag stash-scope:main-checkout "c''d $PEER_REPO && git stash drop" "$PEER_WT1"
+LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'c$()d /tmp && git push --force origin HEAD' "$PEER_WT1"
+
+echo -e "${YELLOW}--- repo#600 review: redirections of a cd command, quoted newlines ---${NC}"
+# A cd command own redirections open in the directory it STARTS in, so they are
+# judged against the incoming cwd and the NEXT command against the new one.
+for _sp in "c''d" 'c\d' 'cd'; do
+    assert_deny_env "#600: '$_sp <dir> > rel' from the main checkout writes rel in the MAIN checkout, denies" \
+        "$PEER_PIN" "$_sp $PEER_WT1 > rel.txt" "$PEER_REPO"
+    assert_allow_env "#600: '$_sp /tmp > rel' from the own worktree writes rel in the own worktree, allows" \
+        "$PEER_PIN" "$_sp /tmp > rel.txt" "$PEER_WT1"
+    assert_allow_env "#600: '$_sp <own wt> > rel && echo x > rel2' -- redirection judged in the incoming cwd, next command in the new cwd" \
+        "$PEER_PIN" "$_sp $PEER_WT1 > rel.txt && echo x > rel2.txt" "$PEER_WT1"
+    assert_deny_env "#600: '$_sp /tmp > rel' then a relative write from the main checkout: the cd redirection denies" \
+        "$PEER_PIN" "$_sp /tmp > rel.txt && echo x > rel2.txt" "$PEER_REPO"
+    assert_deny_env "#600: '$_sp <main> > /tmp/f && echo x > rel' -- the redirection is fine, the NEXT command lands in the main checkout" \
+        "$PEER_PIN" "$_sp $PEER_REPO > /tmp/loom-16442-f.txt && echo x > rel.txt" "$PEER_WT1"
+done
+# A newline INSIDE a quoted argument is data, not a command boundary: the
+# continuation line is not a command word and must not turn the cwd unknown.
+assert_allow_env "#600: single-quoted multi-line printf argument, then a relative write, allows" \
+    "$PEER_PIN" "printf '%s' 'hello
+world'; printf ok > notes.txt" "$PEER_WT1"
+assert_allow_env "#600: double-quoted multi-line printf argument, then a relative write, allows" \
+    "$PEER_PIN" "printf '%s' \"hello
+world\"; printf ok > notes.txt" "$PEER_WT1"
+assert_deny_reason_matches_env "#600: a real runtime-expanded cd AFTER a quoted newline is still unknown" \
+    "$PEER_PIN" "printf '%s' 'hello
+world'; c\$()d /tmp; printf ok > notes.txt" 'repo#600' "$PEER_WT1"
+assert_deny_env "#600: a real disguised cd into the main checkout AFTER a quoted newline is still tracked" \
+    "$PEER_PIN" "printf '%s' 'hello
+world'; c''d $PEER_REPO; printf ok > notes.txt" "$PEER_WT1"
+multiline_echo="echo 'a
+b'"
+assert_ask_tag stash-scope:worktree-collision "$multiline_echo; git stash drop" "$PEER_WT1"
+# With the peer retired, stash recovery in the sole managed worktree is allowed.
+git -C "$PEER_REPO" worktree remove --force "$PEER_WT2"
+assert_allow_env "#600: stash drop after quoted prose in the sole worktree allows" \
+    "$PEER_PIN" "$multiline_echo; git stash drop" "$PEER_WT1"
+assert_allow_env "#600: newline-separated stash drop after quoted prose allows" \
+    "$PEER_PIN" "$multiline_echo
+git stash drop" "$PEER_WT1"
+assert_allow_env "#600: stash pop after a multiline commit message allows" \
+    "$PEER_PIN" 'git commit -m "fix
+
+details" && git stash pop' "$PEER_WT1"
+assert_allow_env "#600: stash pop after a commit message supplied on stdin allows" \
+    "$PEER_PIN" "git commit -F - <<'MSG'
+fix: message
+
+* detail
+MSG
+git stash pop" "$PEER_WT1"
+assert_ask_tag stash-scope:main-checkout "$multiline_echo; git stash drop" "$PEER_REPO"
+assert_ask_tag stash-scope:main-checkout "$multiline_echo; c''d $PEER_REPO; git stash drop" "$PEER_WT1"
+assert_ask_tag stash-scope:unknown-cwd "$multiline_echo; "'c$()d /tmp; git stash drop' "$PEER_WT1"
+
+for separator in '; ' $'\n'; do
+    LOOM_FORCE_SCOPE=protected assert_allow_env "#600: own-branch push after multiline prose allows" \
+        "$PEER_PIN" "${multiline_echo}${separator}git push --force-with-lease origin feature/issue-1" "$PEER_WT1"
+done
+
+# Compound test operands cannot change the shell cwd. Exercise each reader of
+# the command-word classifier using its normal hook entry point.
+compound_test='[[ -n "$mode" && "$mode" == build ]]'
+for condition in \
+    "printf '%s\n' ready; mode=build; $compound_test" \
+    'mode=$(printf build); '"$compound_test" \
+    'printf "%s\n" "$message"; mode="$(printf build)"; '"$compound_test" \
+    "$multiline_echo; mode=build; $compound_test" \
+    "mode=build; $compound_test" \
+    'mode=build; [[ -n "${mode:-}" && "$mode" == build ]]' \
+    '[[ "${mode-build}" == build || "${mode:-test}" == test ]]' \
+    'mode=build; [[ -z "$mode" || "$mode" == build ]]' \
+    'mode=build; [[ -n "$mode" && "$mode" =~ ^(build|test)$ ]]' \
+    'warnings=(one); [[ ${#warnings[@]} -gt 0 && "${warnings[0]}" != "" ]]' \
+    'set -- keep; [[ $# -gt 0 && "$1" == keep ]]' \
+    'v=1.0; [[ -z "$v" || "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]' \
+    'v=1; [[ $v =~ ^[[:digit:]]$ && "$v" == 1 ]]' \
+    'path=bin/loom; [[ "${path##*/}" == loom && "$path" == bin/* ]]' \
+    'count=1; (( 1 && $count ))' \
+    'count=1; (( ($count + 1) && ($count || 0) ))' \
+    'mode=build; if [[ -n "$mode" && "$mode" == build ]]; then true; fi'; do
+    assert_allow_env "relative write after $condition" \
+        "$PEER_PIN" "$condition && printf ok > notes.txt" "$PEER_WT1"
+    assert_allow_env "stash recovery after $condition" \
+        "$PEER_PIN" "$condition && git stash pop" "$PEER_WT1"
+    LOOM_FORCE_SCOPE=protected assert_allow_env "own-branch push after $condition" \
+        "$PEER_PIN" "$condition && git push --force-with-lease origin feature/issue-1" "$PEER_WT1"
+done
+assert_deny_reason_matches_env "an optional-variable test preserves the main checkout as the write directory" \
+    "$PEER_PIN" 'mode=build; [[ -n "${mode:-}" && "$mode" == build ]] && printf ok > notes.txt' \
+    'resolves to the main repository checkout' "$PEER_REPO"
+assert_deny_reason_matches_env "logging and a compound test preserve an earlier unknown cwd" \
+    "$PEER_PIN" '$cmd /tmp; printf "%s\n" ready; mode=build; '"$compound_test && printf ok > notes.txt" \
+    'repo#600' "$PEER_WT1"
+assert_deny_env "a cd after the closing test delimiter changes the write directory" \
+    "$PEER_PIN" "count=1; (( 1 && \$count )) && cd $PEER_REPO && printf ok > notes.txt" "$PEER_WT1"
+assert_allow_env "a cd after the closing test delimiter can restore the worktree" \
+    "$PEER_PIN" 'mode=build; [[ -n "$mode" && "$mode" == build ]]'" && cd $PEER_WT1 && printf ok > notes.txt" "$PEER_REPO"
+assert_allow_env "quoted test delimiters and a newline after && are operands" \
+    "$PEER_PIN" 'mode=build; [[ "]]" == "]]" &&
+        "$mode" == build ]] && printf ok > notes.txt' "$PEER_WT1"
+assert_allow_env "a condition with its own redirection preserves cwd for the next write" \
+    "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt && printf ok > second.txt' "$PEER_WT1"
+assert_deny_env "a condition still checks its own redirection in the main checkout" \
+    "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt' "$PEER_REPO"
+assert_deny_reason_matches_env "an array condition checks its own redirection in the main checkout" \
+    "$PEER_PIN" 'warnings=(one); [[ ${#warnings[@]} -gt 0 && "${warnings[0]}" != "" ]] > notes.txt' \
+    'resolves to the main repository checkout' "$PEER_REPO"
+assert_deny_reason_matches_env "a cd following a regex condition determines the next write directory" \
+    "$PEER_PIN" 'v=1.0; [[ -z "$v" || "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]'" && cd $PEER_REPO && printf ok > notes.txt" \
+    'resolves to the main repository checkout' "$PEER_WT1"
+mkdir -p "$PEER_WT1/Tool Suite" && ln -sf /usr/bin/true "$PEER_WT1/Tool Suite/check"
+assert_allow_env "a quoted executable path with a space preserves the working directory for a write" \
+    "$PEER_PIN" '"./Tool Suite/check" && printf ok > notes.txt' "$PEER_WT1"
+LOOM_FORCE_SCOPE=protected assert_allow_env "a quoted executable path with a space keeps an own-branch push allowed" \
+    "$PEER_PIN" '"./Tool Suite/check" && git push --force-with-lease origin feature/issue-1' "$PEER_WT1"
+assert_allow_env "a quoted external executable path preserves the working directory" \
+    "$PEER_PIN" 'tool=true; "/usr/bin/$tool" && printf ok > notes.txt' "$PEER_WT1"
+assert_allow_env "a quoted variable directory in an executable path preserves the working directory" \
+    "$PEER_PIN" 'bindir=/usr/bin; "$bindir/true" && printf ok > notes.txt' "$PEER_WT1"
 
 # Cleanup the relocated worktree registration before the fixture goes away.
 git -C "$PEER_REPO" worktree remove --force "$PEER_EXT" >/dev/null 2>&1 || true
