@@ -1382,6 +1382,7 @@ fn a_preference_resolved_tick_records_the_chosen_tier_and_tap() {
                     model_profile: Some("zai-metered".to_string()),
                     model: None,
                     draw: None,
+                    escalation: None,
                 },
             )),
         ),

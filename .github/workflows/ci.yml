@@ -1810,6 +1810,21 @@ jobs:
       - name: skip-labels (#8255)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-skip-labels.sh
+      # Moved out of shell-suite-tests by #15851: Guide's Step 5 is the verb
+      # `loom-daemon guide create-docs-pr`, so what these three suites pin —
+      # the docs-PR body with its WORK_PLAN receipt line, the post-stage hook,
+      # the cross-host recheck — is produced by the binary this job downloads.
+      # All three pin it via loom_test_require_daemon_bin and FAIL rather
+      # than skip without one.
+      - name: guide create-docs-pr renders the WORK_PLAN receipt line (#14204, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-work-plan-receipt.sh
+      - name: guide create-docs-pr post-stage hook, fail-closed (#13892, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-post-stage-hook.sh
+      - name: guide docs-PR race, Step 1 line + real Step 5 verb (#6327, #7354, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-docs-pr-race.sh
       # Moved out of shell-suite-tests by #8195 slice 2: worktree.sh's three
       # WIP-shelving verbs (`snapshot`, `stash-push`, `stash-pop`) are now thin
       # stubs over `loom-daemon worktree-wip`, so these two suites' 67
@@ -2703,8 +2718,11 @@ jobs:
       # --- end binary staging seam ------------------------------------------
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # No step-level `timeout-minutes` here (#16783): a 10-minute cap failed
+      # this step twice (#16640, #16783) while apt was still downloading from
+      # the mirror, turning `CI Result` red on PRs unrelated to the image. The
+      # job's 30-minute limit bounds setup, build and upload together.
       - name: Build the loom-worker base image
-        timeout-minutes: 10
         run: |
           set -euo pipefail
           docker buildx build -f docker/worker/Dockerfile \

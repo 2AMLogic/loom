@@ -1,6 +1,7 @@
 //! `loom-daemon guide work-plan-receipt record|reset|read` and
 //! `loom-daemon guide work-plan-splice` — Guide Step 3's WORK_PLAN.md write
-//! path (issue #15219).
+//! path (issue #15219) — plus the `guide` group they live in, which also
+//! holds Step 5's `create-docs-pr` (`guide_docs_pr.rs`, issue #15851).
 //!
 //! The role prompt's Step 3 block is pasted into a Bash tool call verbatim,
 //! so every file write it used to perform inline (`rm -f` and `>` on the
@@ -53,6 +54,15 @@ pub(crate) enum GuideCommand {
     /// non-zero with the file untouched when either marker is missing or
     /// duplicated.
     WorkPlanSplice(WorkPlanSpliceArgs),
+    /// Guide Step 5 as one command (#15851): stage the fixed doc paths and
+    /// the `work_log/` archives minus evidence-pinned ones, run the repo's
+    /// post-stage hook, commit, re-run the open-docs-PR check, push, and open
+    /// the docs PR with the template body, the #14204 WORK_PLAN receipt line
+    /// read from the receipt file and the footer — then telemetry and the
+    /// docs-guide lock release. The role prompt names this verb instead of
+    /// carrying the 274-line shell function a runtime could read as a spec
+    /// and hand-write around.
+    CreateDocsPr(super::guide_docs_pr::CreateDocsPrArgs),
 }
 
 #[derive(clap::Subcommand)]
@@ -124,6 +134,7 @@ impl GuideCommand {
                     .context("read splice body on stdin")?;
                 splice_file(&args.wt.docs_worktree, &body)
             }
+            Self::CreateDocsPr(args) => args.run(),
         }
     }
 }
