@@ -1573,7 +1573,20 @@ unset pc_out pc_code
 # untouched, and nothing reaches hook-errors.log (the hook logs errors there,
 # not to stderr). Where a shape could carry the sibling's root it does, so a
 # lenient parser would turn these allows into denies.
-pc_hookerr="$REPO_ROOT/.loom/logs/hook-errors.log"
+#
+# The log these cases watch is a PRIVATE one. The guard writes hook errors to
+# <consumer root>/.loom/logs, and without LOOM_PROJECT_ROOT that is this
+# repository's own .loom/logs — one file shared by every guard suite, which
+# run-ci-suites.sh runs concurrently. test-guard-destructive-rm-scope.sh sits
+# in the same shard and deliberately drives the guard from a cwd that does not
+# exist ("cwd does not exist: /opt/vendor"), so counting lines in the shared
+# file failed whenever one of its writes landed inside this window.
+# LOOM_PROJECT_ROOT only names the log directory (it decides no verdict), so
+# pointing it at a scratch root makes "nothing was logged" a statement about
+# these invocations alone.
+PC_LOGROOT="$PC_REGISTRY_DIR/logroot"
+mkdir -p "$PC_LOGROOT"
+pc_hookerr="$PC_LOGROOT/.loom/logs/hook-errors.log"
 pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
     local shape="$1"
     [[ -d "$LOOM_WORKSPACES_PATH" ]] && rmdir "$LOOM_WORKSPACES_PATH"
@@ -1593,10 +1606,10 @@ pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
 for _pc_shape in missing unreadable empty truncated not-json wrong-shape bare-array rootless; do
     pc_bad_registry "$_pc_shape"
     _pc_err_before="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
-    assert_allow_env "bad registry ($_pc_shape): the sibling is allowed, as on main" "$PC_WS" \
-        "git commit -q -m second" "$PC_SIBLING"
-    assert_deny_env "bad registry ($_pc_shape): the workspace's own primary is still denied" "$PC_WS" \
-        "git commit -m x" "$PC_REPO"
+    pc_verdict allow "bad registry ($_pc_shape): the sibling is allowed, as on main" \
+        "git commit -q -m second" "$PC_SIBLING" "$PC_WS" "LOOM_PROJECT_ROOT=$PC_LOGROOT"
+    pc_verdict deny "bad registry ($_pc_shape): the workspace's own primary is still denied" \
+        "git commit -m x" "$PC_REPO" "$PC_WS" "LOOM_PROJECT_ROOT=$PC_LOGROOT"
     _pc_err_after="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
     TOTAL=$((TOTAL + 1))
     if [[ "$_pc_err_before" -eq "$_pc_err_after" ]]; then
