@@ -488,6 +488,9 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #15972: CI still running at a Judge step's head is a wait too; the
         // ledger cools the pair and the row names the reason.
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
+        // #16802: a Builder draw escalated to Codex that found no Codex seat
+        // waits for headroom; it never falls back to Claude.
+        crate::step_dispatch::glm_escalation::WAIT_REASON => Qd::DeferredCapacity,
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
