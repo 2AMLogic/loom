@@ -205,10 +205,23 @@ report() {
 }
 
 # Emit a PreToolUse deny decision without jq (a host missing jq must still get
-# the decision). $REASON is composed entirely from fixed text plus filesystem
-# paths, so the only escaping a path can need is for `\` and `"`.
+# the decision). Filesystem paths can legally contain backslashes, double
+# quotes, and any ASCII control character U+0001..U+001F (newline, tab, CR,
+# etc.), so escape all of them per RFC 8259 using bash builtins only (#16677).
 json_escape() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+    local j="$1" c ch
+    j="${j//\\/\\\\}"
+    j="${j//\"/\\\"}"
+    j="${j//$'\b'/\\b}"
+    j="${j//$'\f'/\\f}"
+    j="${j//$'\n'/\\n}"
+    j="${j//$'\r'/\\r}"
+    j="${j//$'\t'/\\t}"
+    for c in 01 02 03 04 05 06 07 0b 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do
+        printf -v ch "\\x$c"
+        j="${j//"$ch"/\\u00$c}"
+    done
+    printf '%s' "$j"
 }
 
 emit_deny() {
@@ -248,7 +261,9 @@ fi
 # JSON-escaped by json_escape() on the way into the decision, and the log line
 # goes to $ROOT/.loom/logs, which a linked consumer keeps in the repo (#16394).
 if [[ -L "$ROOT/.loom/hooks" && ! -d "$ROOT/.loom/hooks" ]]; then
-    TARGET="$(readlink "$ROOT/.loom/hooks" 2>/dev/null)" || TARGET=""
+    TARGET="$(readlink "$ROOT/.loom/hooks" 2>/dev/null; printf .)" || TARGET=""
+    TARGET="${TARGET%.}"
+    TARGET="${TARGET%$'\n'}"
     MSG="$NAME cannot run: $ROOT/.loom/hooks is a dangling symlink${TARGET:+ whose target is missing: $TARGET}. This workspace has a .loom/ directory, so it expects Loom's hooks to be present — a link to a missing install is a broken install, not an opt-out. Repair: restore the install the link points at (or re-run scripts/install-loom.sh), then restart Claude Code."
 
     report "$MSG"

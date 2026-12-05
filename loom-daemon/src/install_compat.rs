@@ -71,11 +71,14 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// The Builder, Doctor, Judge, Sweep and cargo-target-isolation prompts call
 /// `scratch dir` (#16718). Its floor is 0.20.90: versions 0.20.85 through
 /// 0.20.89 were assigned before #16735 merged and lack the subcommand.
+/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851).
+/// The published v0.20.91 daemon lacks the verb. The provisional floor is
+/// 0.20.92 (`VERSION` + 1). Recheck it if main bumps again before merge.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.90";
+pub const REQUIRES_DAEMON: &str = "0.20.92";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -107,6 +110,8 @@ pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[
     ".loom/scripts/claude-wrapper.sh",
     ".loom/scripts/sweep-lease-publish.sh",
     ".loom/scripts/sweep-lease-renew.sh",
+    ".loom/scripts/docs-guide-lock.sh",
+    ".loom/scripts/guide-docs-telemetry.sh",
 ];
 // compat:invoked-files:end
 

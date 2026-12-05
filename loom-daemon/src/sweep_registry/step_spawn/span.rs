@@ -155,7 +155,9 @@ pub(crate) fn step_failure(
 /// trace-only reader recovers it; the raw line class below is unchanged, so
 /// a posted verdict that survived a missing line reads `class=none` with its
 /// verdict beside it. `None` for any other role, or a Judge step whose
-/// projection is not a verdict. Pure.
+/// projection is not a verdict. `escalation` (#16802) marks a Builder step
+/// that was escalated to Codex with `loom.role_draw.escalated*`, so a reader
+/// scores escalated runs by result from the span alone. Pure.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sweep_close(
@@ -172,6 +174,7 @@ pub(crate) fn sweep_close(
     post: Option<PostState>,
     verdict: Option<&Projection>,
     champion: Option<&SectionOutcome>,
+    escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
 ) -> (String, TraceAttributes) {
     let (result, _) = crate::role_tick_telemetry::classify(outcome);
     let result = crate::role_tick_telemetry::result_label(result);
@@ -230,6 +233,9 @@ pub(crate) fn sweep_close(
         close.extend(step_failure(end, line, pr_number, provider_refusal).attributes());
     } else if let StepEnd::Exited(Some(code)) = end {
         close.insert(lifecycle::EXIT_CODE.into(), code.to_string());
+    }
+    if let Some(escalation) = escalation {
+        close.extend(lifecycle::role_draw::escalation_attributes(escalation));
     }
     (result, close)
 }
