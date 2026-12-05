@@ -347,7 +347,7 @@ mod ladder_head_scope {
         ];
         let markers: HashMap<u32, PullMarkers> = [(KLT_PR, &klt), (UI_PR, &ui)]
             .into_iter()
-            .map(|(pr, bodies)| (pr, PullMarkers::from_trusted(&trusted(bodies))))
+            .map(|(pr, bodies)| (pr, PullMarkers::from_trusted(&trusted(bodies), "o/r", pr)))
             .collect();
         // Each hold still stands by its notice, of the kind the PR was held
         // under, and a release signal followed each record.
