@@ -1104,3 +1104,174 @@ fn reset_credit_keys_are_absent_when_unknown_and_on_the_rollout_path() {
         assert!(row.get("reset_credit_expires_at").is_none(), "{row}");
     }
 }
+
+#[test]
+fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("alpha");
+    let first_line = rollout_line("2026-09-21T10:00:00Z", 15.0, 4.0);
+    let path = write_rollout(&profile, "rollout-cursor.jsonl", std::slice::from_ref(&first_line));
+    let initial_len = std::fs::metadata(&path).unwrap().len();
+    let mtime = at(1_789_984_800);
+    let cache = Mutex::new(SnapshotCursorCache::default());
+
+    // 1. First read populates the cursor.
+    let s1 = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert!((s1.primary.unwrap().used_fraction - 0.15).abs() < 1e-9);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 1);
+        assert_eq!(guard.payload_bytes, initial_len);
+    }
+
+    // 2. Unchanged file: never opened (chmod 000 + open count check).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let s_unchanged = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_unchanged, s1);
+    assert_eq!(cache.lock().unwrap().opens, 1, "unchanged rollout must not be opened");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // An appended noise line preserves the snapshot. Only its payload is parsed.
+    let noise = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"}}\n";
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(noise.as_bytes()).unwrap();
+    }
+    let s_after_noise = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_after_noise, s1);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 2);
+        assert_eq!(guard.payload_bytes, initial_len + noise.len() as u64);
+    }
+
+    // An appended rate_limits line updates the snapshot and matches a full parse.
+    let second_line = rollout_line("2026-09-21T11:00:00Z", 62.5, 9.0);
+    let second_bytes = format!("{second_line}\n");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(second_bytes.as_bytes()).unwrap();
+    }
+    let s_after_append = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    let full_text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(s_after_append, extract_usage_snapshot(&full_text, mtime).unwrap());
+    assert!((s_after_append.primary.unwrap().used_fraction - 0.625).abs() < 1e-9);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 3);
+        assert_eq!(
+            guard.payload_bytes,
+            initial_len + noise.len() as u64 + second_bytes.len() as u64
+        );
+    }
+
+    // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
+    let shorter = format!("{}\n", rollout_line("2026-09-21T12:00:00Z", 5.0, 1.0));
+    assert!((shorter.len() as u64) < std::fs::metadata(&path).unwrap().len());
+    std::fs::write(&path, &shorter).unwrap();
+    let s_after_trunc = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_after_trunc, extract_usage_snapshot(&shorter, mtime).unwrap());
+    assert!((s_after_trunc.primary.unwrap().used_fraction - 0.05).abs() < 1e-9);
+    assert_eq!(cache.lock().unwrap().opens, 4);
+}
+
+#[test]
+fn longer_rewrites_replace_or_clear_the_cached_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = rollout_line("2026-09-21T10:00:00Z", 15.0, 4.0);
+    let path = write_rollout(tmp.path(), "rollout-rewrite.jsonl", std::slice::from_ref(&line));
+    let cache = Mutex::new(SnapshotCursorCache::default());
+    let mtime = at(1_789_984_800);
+    assert!(snapshot_for_rollout_in(&cache, &path, mtime).is_some());
+
+    // Changing 4% to 49% grows the same file by one byte.
+    let updated = rollout_line("2026-09-21T10:00:00Z", 15.0, 49.0);
+    fs::write(&path, format!("{updated}\n")).unwrap();
+    let expected = extract_usage_snapshot(&updated, mtime).unwrap();
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), Some(expected));
+
+    // The next, still longer rewrite contains no reading at all.
+    let replacement = format!(r#"{{"message":"{}"}}"#, "x".repeat(updated.len()));
+    fs::write(&path, format!("{replacement}\n")).unwrap();
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), None);
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), None);
+    assert_eq!(cache.lock().unwrap().opens, 3);
+}
+
+#[test]
+fn rewrite_before_unchanged_padding_refreshes_weekly_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path();
+    let ts = "2026-09-21T10:00:00Z";
+    let padding = format!(r#"{{"message":"{}"}}"#, "x".repeat(100));
+    let path = write_rollout(
+        profile,
+        "rollout-padded.jsonl",
+        &[rollout_line(ts, 0., 14.), padding.clone()],
+    );
+    let now = 1_789_984_800;
+    assert_eq!(weekly_utilization_at(profile, now), Some(0.14));
+    fs::write(path, format!("{}\n{padding}\n{{}}\n", rollout_line(ts, 0., 94.))).unwrap();
+    assert_eq!(weekly_utilization_at(profile, now), Some(0.94));
+}
+
+#[test]
+fn weekly_reading_expires_at_the_tail_cut_for_large_and_small_appends() {
+    use std::io::Write as _;
+    for chunks in [1, 9] {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path();
+        let ts = "2026-09-21T10:00:00Z";
+        let now = 1_789_984_800;
+        let older = write_rollout(profile, "rollout-older.jsonl", &[rollout_line(ts, 0., 36.)]);
+        set_mtime(&older, now - 60);
+        let newer = write_rollout(profile, "rollout-newer.jsonl", &[rollout_line(ts, 0., 14.)]);
+        let mut f = fs::OpenOptions::new().append(true).open(newer).unwrap();
+        assert_eq!(weekly_utilization_at(profile, now), Some(0.14));
+        let noise = "{}\n".repeat(90_000 / chunks);
+        for _ in 0..chunks {
+            f.write_all(noise.as_bytes()).unwrap();
+            let expected = if f.metadata().unwrap().len() > MAX_TAIL_BYTES {
+                0.36
+            } else {
+                0.14
+            };
+            assert_eq!(weekly_utilization_at(profile, now), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn growing_rollout_refreshes_a_reading_timed_by_the_file() {
+    use std::io::Write as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let epoch = 1_789_984_800;
+    let line = rollout_line("no timestamp", 2., 14.);
+    let path = write_rollout(tmp.path(), "rollout-mtime.jsonl", &[line]);
+    set_mtime(&path, epoch);
+    let before = latest_usage_snapshot(tmp.path()).unwrap();
+    assert_eq!(before.observed_at, at(epoch as i64));
+    writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{{}}").unwrap();
+    set_mtime(&path, epoch + 60);
+    let after = latest_usage_snapshot(tmp.path()).unwrap();
+    assert_eq!(
+        after,
+        extract_usage_snapshot(&fs::read_to_string(path).unwrap(), at(epoch as i64 + 60)).unwrap()
+    );
+}

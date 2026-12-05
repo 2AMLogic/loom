@@ -336,9 +336,13 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
 }
 
 /// The log bytes appended after `start`, lossily decoded; `None` when the log
-/// is unreadable, shrank (rotated), or nothing was appended.
+/// is unreadable, shrank (rotated), or nothing was appended. Checks `stat`
+/// first so an unchanged log is never opened.
 fn read_log_since(path: &Path, start: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
+    if std::fs::metadata(path).ok()?.len() <= start {
+        return None;
+    }
     let mut f = std::fs::File::open(path).ok()?;
     if f.metadata().ok()?.len() <= start {
         return None;

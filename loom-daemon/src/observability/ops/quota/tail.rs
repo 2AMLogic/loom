@@ -25,16 +25,134 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 
 /// Longest line decoded. A usage record is small; a transcript line holding a
 /// huge tool result is not usage and is skipped rather than buffered.
 pub const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Where one file has been read up to.
-#[derive(Debug, Default)]
-struct Cursor {
-    offset: u64,
-    identity: Option<(u64, u64)>,
+/// Digest of the bytes on which a cached result depends. A longer file with
+/// the same inode may have been rewritten anywhere before the resume offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RangeDigest {
+    pub(crate) start: u64,
+    digest: [u8; 32],
+}
+
+impl RangeDigest {
+    pub(crate) fn new(start: u64, hash: Sha256) -> Self {
+        Self {
+            start,
+            digest: hash.finalize().into(),
+        }
+    }
+
+    /// Verify the saved range against the open descriptor. On success the
+    /// descriptor is positioned at `end` and the hash can absorb a suffix.
+    pub(crate) fn verify(&self, file: &mut File, end: u64) -> std::io::Result<Option<Sha256>> {
+        let Some(len) = end.checked_sub(self.start) else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(self.start))?;
+        let mut range = file.take(len);
+        let mut hash = Sha256::new();
+        let mut buf = [0; 16 * 1024];
+        while range.limit() > 0 {
+            let n = range.read(&mut buf)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            hash.update(&buf[..n]);
+        }
+        Ok((Self::new(self.start, hash.clone()) == *self).then_some(hash))
+    }
+}
+
+/// Per-file incremental read cursor (`offset` + `size` + `mtime` + Unix `(dev, ino)`).
+///
+/// Shared by every append-only file reader so unchanged files are skipped on
+/// `stat` alone, appends seek to `offset`, and truncations or replacements
+/// fall back to a full read from byte 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileCursor {
+    /// Byte offset already consumed (the start point for the next read).
+    pub offset: u64,
+    /// File length observed when this cursor was recorded.
+    pub size: u64,
+    /// File modification time observed when this cursor was recorded.
+    pub mtime: Option<std::time::SystemTime>,
+    /// Unix `(dev, ino)` observed when this cursor was recorded, to detect
+    /// rename replacements even when the replacement file is longer.
+    pub identity: Option<(u64, u64)>,
+}
+
+/// How an on-disk file's current metadata compares against a saved [`FileCursor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorAction {
+    /// Same `size`, `mtime`, and file identity: do not open.
+    Unchanged,
+    /// File grew in place (`len > size`, same identity, `offset > 0`): seek
+    /// to `offset` and read only the newly appended bytes.
+    Append(u64),
+    /// Uninitialized cursor, truncated file (`len < size` or `len < offset`),
+    /// replaced file (different identity), or overwritten in place at the same
+    /// size (`mtime` changed): reset state and read from byte 0.
+    Reset,
+}
+
+impl FileCursor {
+    /// Record a cursor after consuming up to `offset` bytes from a file whose
+    /// `stat` returned `meta`.
+    #[must_use]
+    pub fn from_meta(offset: u64, meta: &std::fs::Metadata) -> Self {
+        Self {
+            offset,
+            size: meta.len(),
+            mtime: meta.modified().ok(),
+            identity: identity(meta),
+        }
+    }
+
+    /// Refresh `size`, `mtime`, and `identity` from `meta`, keeping `offset`.
+    pub fn update_meta(&mut self, meta: &std::fs::Metadata) {
+        self.size = meta.len();
+        self.mtime = meta.modified().ok();
+        self.identity = identity(meta);
+    }
+
+    /// Whether this cursor has been initialized from a prior `stat`.
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.mtime.is_some() || self.identity.is_some() || self.size > 0 || self.offset > 0
+    }
+
+    /// Decide whether to skip, seek-append, or full-reset for `meta`.
+    #[must_use]
+    pub fn classify(&self, meta: &std::fs::Metadata) -> CursorAction {
+        if !self.is_initialized() {
+            return CursorAction::Reset;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().ok();
+        let id = identity(meta);
+        if self.identity.is_some() && self.identity != id {
+            return CursorAction::Reset;
+        }
+        if len < self.size || len < self.offset {
+            return CursorAction::Reset;
+        }
+        if len == self.size {
+            if self.mtime == mtime {
+                return CursorAction::Unchanged;
+            }
+            return CursorAction::Reset;
+        }
+        if self.offset == 0 {
+            CursorAction::Reset
+        } else {
+            CursorAction::Append(self.offset)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -51,7 +169,7 @@ fn identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
 /// Per-file cursors plus caller state `S` (e.g. Codex's running counters).
 #[derive(Debug)]
 pub struct TailSet<S> {
-    files: HashMap<PathBuf, (Cursor, S)>,
+    files: HashMap<PathBuf, (FileCursor, S)>,
 }
 
 impl<S> Default for TailSet<S> {
@@ -78,7 +196,7 @@ impl<S: Default> TailSet<S> {
         active_since: DateTime<Utc>,
         mut on_line: impl FnMut(&mut S, &str),
     ) {
-        let mut next: HashMap<PathBuf, (Cursor, S)> = HashMap::new();
+        let mut next: HashMap<PathBuf, (FileCursor, S)> = HashMap::new();
         for path in paths {
             // Stat before resolving: most files are idle, and skipping them
             // costs one `stat` rather than a path canonicalisation.
@@ -96,17 +214,30 @@ impl<S: Default> TailSet<S> {
                 continue;
             }
             let (mut cursor, mut state) = self.files.remove(&key).unwrap_or_default();
-            let id = identity(&meta);
-            if meta.len() < cursor.offset || (cursor.identity.is_some() && cursor.identity != id) {
-                cursor = Cursor::default();
-                state = S::default();
-            }
-            cursor.identity = id;
-            if meta.len() > cursor.offset {
-                // An unreadable file keeps its cursor and is retried next poll.
-                let _ = read_lines_from(&key, &mut cursor.offset, MAX_LINE_BYTES, |line| {
-                    on_line(&mut state, line);
-                });
+            match cursor.classify(&meta) {
+                CursorAction::Unchanged => {}
+                CursorAction::Append(_) => {
+                    // An unreadable file keeps its cursor and is retried next poll.
+                    if read_lines_from(&key, &mut cursor.offset, MAX_LINE_BYTES, |line| {
+                        on_line(&mut state, line);
+                    })
+                    .is_ok()
+                    {
+                        cursor.update_meta(&meta);
+                    }
+                }
+                CursorAction::Reset => {
+                    let mut fresh_offset = 0;
+                    let mut fresh_state = S::default();
+                    if read_lines_from(&key, &mut fresh_offset, MAX_LINE_BYTES, |line| {
+                        on_line(&mut fresh_state, line);
+                    })
+                    .is_ok()
+                    {
+                        cursor = FileCursor::from_meta(fresh_offset, &meta);
+                        state = fresh_state;
+                    }
+                }
             }
             next.insert(key, (cursor, state));
         }

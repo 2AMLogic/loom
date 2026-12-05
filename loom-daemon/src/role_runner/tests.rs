@@ -99,6 +99,76 @@ fn truncate_tail_falls_back_to_byte_cut_for_a_single_giant_token() {
     assert!(tail.chars().all(|c| c == 'x'));
 }
 
+#[test]
+fn read_role_log_since_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+    use crate::observability::ops::quota::tail::FileCursor;
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("role-ratification-market.log");
+    let old_tick = format!(
+        "\n==== loom-daemon role_runner: 2026-12-03T00:00:00Z role=ratification-market model=x ====\n{}\n",
+        "older tick output ".repeat(500)
+    );
+    std::fs::write(&path, &old_tick).unwrap();
+    let meta1 = std::fs::metadata(&path).unwrap();
+    let cursor = FileCursor::from_meta(meta1.len(), &meta1);
+
+    let anchor = "2026-12-03T01:00:00Z";
+    // 1. Unchanged file: returns empty without opening (chmod 000 proves no open).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), "");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // 2. Appended tick: reads only the newly appended bytes, and parsing
+    // `role_log_section` yields the identical body as a full-file read.
+    let new_tick = format!(
+        "\n==== loom-daemon role_runner: {anchor} role=ratification-market model=x ====\n\
+         # AUTH_PREFLIGHT_FAILED\nfinished\n"
+    );
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(new_tick.as_bytes()).unwrap();
+    }
+    let slice = read_role_log_since(&path, &cursor, anchor);
+    assert_eq!(slice, new_tick, "must read only the newly appended bytes");
+    let full = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        super::model_resolution::role_log_section(&slice, anchor),
+        super::model_resolution::role_log_section(&full, anchor)
+    );
+    assert_eq!(
+        describe_role_failure(&slice, &path, anchor),
+        describe_role_failure(&full, &path, anchor)
+    );
+    // `tail_of_file` also matches `truncate_tail(&full)` without reading from byte 0.
+    assert_eq!(tail_of_file(&path), truncate_tail(&full));
+
+    // 3. Truncated file (size < cursor): falls back to full read from byte 0.
+    let rotated = format!(
+        "\n==== loom-daemon role_runner: {anchor} role=ratification-market model=x ====\n\
+         rotated body\n"
+    );
+    assert!((rotated.len() as u64) < cursor.size);
+    std::fs::write(&path, &rotated).unwrap();
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), rotated);
+
+    let regrown = format!("{rotated}{}\n", "padding".repeat(old_tick.len()));
+    std::fs::write(&path, &regrown).unwrap();
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), regrown);
+}
+
 // `find_failure_sentinel` / `describe_role_failure` (#6757 AC1/AC2, #8123)
 // tests live with their implementation in `role_runner/failure_sentinel.rs`
 // rather than inline here.
