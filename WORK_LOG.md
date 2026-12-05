@@ -19,6 +19,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-04
 
+- **PR #16544**: fix: admit retired-list removals in the strict resync-waiver proof
+- **PR #16699**: fix: gate Champion self-release on complete confidence record
+- **PR #16701**: fix(champion): paginate released-hold census via REST and trusted-comments
+- **PR #16418**: fix(champion): word-bound the workflow_run capability regex
+- **PR #16487**: fix(merge-pr): refuse --release-hold when required checks predate the base tip
+- **Issue #16535** (closed): Resync-PR proofs all refuse a clean resync: retired-list removals (--strict), labels.yml (kept-set), .claude/settings.json (resync_pr_scope)
+- **Issue #16697** (closed): Champion can merge with a self-release marker that records no numerical confidence
+- **Issue #16698** (closed): Champion released-hold census returns HTTP 502 on a 152-PR queue
+- **Issue #16412** (closed): Champion treats the read-only `.workflow_runs[]` API field as a privileged workflow trigger
+- **Issue #16144** (closed): merge-pr.sh --release-hold merges a long-held PR on checks that predate main's movement: two consumer mains went red on 2026-11-30
 - **PR #16740**: fix: route DCO sign-off handoffs on run evidence, not check name
 - **PR #16791**: docs(daemon-reference): name the non-blob carve-outs in the resync waiver proof
 - **PR #16694**: feat(checkout_ff): park clean unpushed branches, repair origin URL
