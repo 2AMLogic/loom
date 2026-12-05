@@ -127,6 +127,7 @@ impl SweepRegistry {
                 refusal.assignment_id.as_deref(),
                 refusal.captain.as_deref(),
                 refusal.ci_gate.as_deref(),
+                refusal.escalation.as_deref(),
             );
             log::info!(
                 "sweep_registry: {} step on #{} not spawned — {refusal}",
@@ -160,12 +161,32 @@ impl SweepRegistry {
         let target = (role == StepRole::Builder)
             .then(|| locked(registry).open_pr_listing_target())
             .flatten();
-        if let Some(pr) = target.and_then(|t| blocking(|| landed_at_spawn(&t, item))) {
+        let landed = target
+            .as_ref()
+            .and_then(|t| blocking(|| landed_at_spawn(t, item)));
+        if let Some(pr) = landed {
             lap(&mut timings.resolve);
             locked(registry).hold_landed_builder(item);
             return Err(refuse(landed_refusal(item, pr)));
         }
-        let resolved = blocking(|| Self::resolve_step_launch(&config, role, &kind));
+        // #16802: an issue whose streak of failed GLM-route Builder attempts
+        // reached the threshold draws on Codex. The streak is read under the
+        // lock, the issue inputs that can reset it with the lock released.
+        let escalation =
+            if role == StepRole::Builder && locked(registry).builder_escalation_pending(item) {
+                let inputs = target
+                    .as_ref()
+                    .map_or_else(glm_escalation::Inputs::default, |t| {
+                        blocking(|| glm_escalation::inputs_at(&t.0, &t.1, &t.2, item))
+                    });
+                let escalation = locked(registry).resolve_builder_escalation(item, &inputs);
+                note_builder_escalation(item, escalation.as_ref());
+                escalation
+            } else {
+                None
+            };
+        let resolved =
+            blocking(|| Self::resolve_step_launch(&config, role, &kind, escalation.as_ref()));
         lap(&mut timings.resolve);
         let launch = match resolved {
             Ok(launch) => launch,
