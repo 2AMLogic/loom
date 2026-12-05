@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use file_ops::{clean_managed_dir, copy_dir_with_report, verify_copied_files, TemplateContext};
 use post_init::{find_overbroad_loom_patterns, generate_manifest, write_install_metadata};
-use repo_owned::OwnershipBoundary;
+use repo_owned::{migrate_repo_owned_to_project, OwnershipBoundary};
 use retired::cleanup_retired_files;
 use scaffolding::setup_repository_scaffolding;
 
@@ -98,6 +98,20 @@ pub struct InitReport {
     /// the operator can decide — pin them in `.loom/resync-ignore` to make the
     /// intent explicit, or delete them by hand.
     pub preserved_unmanaged: Vec<String>,
+    /// Repo-owned files moved out of `.loom/hooks/` and `.loom/roles/` into
+    /// the consumer-owned `.loom-project/` (issue #16396), as
+    /// `<from> -> <to>`. A managed directory cannot be a link while it holds
+    /// the repo's own files, and the resolvers read the new location first.
+    pub migrated_repo_owned: Vec<String>,
+    /// Migrations that found a DIFFERENT file already at the new location
+    /// (issue #16396): both copies were kept and nothing was overwritten.
+    /// Same `<from> -> <to>` form as [`InitReport::migrated_repo_owned`].
+    pub migration_conflicts: Vec<String>,
+    /// Repo-owned files deliberately left at their legacy path (issue #16396)
+    /// because something is wired to that exact path: a pin in
+    /// `.loom/resync-ignore`, or a `.claude/settings*.json` command naming it.
+    /// Each entry is `<from> -> <to>: <why>`.
+    pub migration_kept: Vec<String>,
     /// Managed directories (workspace-relative, e.g. `.loom/scripts`) that
     /// are symlinks — linked install mode (#16390) — and were therefore
     /// neither cleaned, copied, chmod'ed, verified nor removed through. Live
@@ -252,6 +266,18 @@ pub fn initialize_workspace_with_mode(
     // not by `install_payload_files` below — that step is also what a daemon
     // resync runs, and it overwrites wholesale. See `install_config_dir_files`.
     install_config_dir_files(&defaults, &loom_path, &mut report)?;
+
+    // Repo-owned files leave the managed directories BEFORE the sync below
+    // (issue #16396): `.loom/hooks/post-worktree.sh` and a custom role have
+    // their home in the consumer-owned `.loom-project/`, which a linked
+    // install never replaces. Runs here, in `init`, and not inside
+    // `install_payload_files`: the daemon's resync stages and diffs only the
+    // `.loom/` roots, so a move performed there would delete the legacy file
+    // and never land the new one. The ownership record is read before
+    // `write_install_metadata` replaces it with a stub, as the sync below
+    // does for its own clean sweep.
+    migrate_repo_owned_files(workspace, &defaults, &mut report)?;
+
     // The Loom payload proper: every file this step writes is a verbatim
     // function of `defaults/` and the previous install's ownership record.
     // `payload::materialize_payload` (#10717) runs this same step into a
@@ -310,6 +336,63 @@ pub fn initialize_workspace_with_mode(
     generate_manifest(workspace);
 
     Ok(report)
+}
+
+/// Move the repo-owned files out of the managed directories and record it
+/// (issue #16396) — see [`repo_owned::migrate_repo_owned_to_project`] for the
+/// rule. A moved file is reported under `migrated_repo_owned`; a file that
+/// found a differing copy already at the new location under
+/// `migration_conflicts`; and one left in place because a pin or a
+/// `.claude/settings*.json` command is wired to that path under
+/// `migration_kept`, with the reason, so the repo can move it by hand.
+fn migrate_repo_owned_files(
+    workspace: &Path,
+    defaults: &Path,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    use repo_owned::Migrated;
+    let ownership = OwnershipBoundary::load(workspace);
+    for migration in migrate_repo_owned_to_project(workspace, defaults, &ownership)? {
+        let entry = format!("{} -> {}", migration.from, migration.to);
+        match migration.outcome {
+            Migrated::Moved | Migrated::Deduplicated => report.migrated_repo_owned.push(entry),
+            Migrated::Conflict => report.migration_conflicts.push(entry),
+            Migrated::KeptIgnoredSource => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the source"));
+            }
+            Migrated::KeptIgnoredDestination => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the destination"));
+            }
+            Migrated::KeptLayout => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: kept the relative layout under .loom"));
+            }
+            Migrated::KeptMarkdown(references) => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: check Markdown links before moving: {references}"));
+            }
+            Migrated::KeptRegistered => {
+                report.migration_kept.push(format!(
+                    "{entry}: registered by a Claude slash command or a repository symlink"
+                ));
+            }
+            kept @ (Migrated::KeptPinned | Migrated::KeptReferenced) => {
+                let why = if kept == Migrated::KeptPinned {
+                    "pinned in .loom/resync-ignore"
+                } else {
+                    "named by a command in .claude/settings.json"
+                };
+                report.migration_kept.push(format!("{entry}: {why}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Install the Loom payload files into `loom_path` (`<workspace>/.loom`): the
@@ -969,7 +1052,7 @@ const LOOM_TREE_SCAFFOLDED_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md"];
 /// `scripts/install/manifest.sh::_emit_installed_files_manifest`. Keeping the
 /// two in step is what lets the copy walk and the manifest walk be compared as
 /// sets (issue #9123); a name excluded here must be excluded there.
-fn is_transient_artifact(name: &str) -> bool {
+pub(crate) fn is_transient_artifact(name: &str) -> bool {
     name == ".DS_Store" || name.ends_with(".log") || name.ends_with(".sock")
 }
 

@@ -18,7 +18,8 @@
 //! 2. `terminals[].roleConfig.model`, matched by `roleConfig.roleFile`
 //!    (`judge` <-> `judge.md`, case- and suffix-insensitive)
 //!    -> `roleConfig.model`
-//! 3. `.loom/roles/<role>.json` `suggestedModel` -> `suggestedModel`
+//! 3. `.loom-project/roles/<role>.json`, else `.loom/roles/<role>.json`,
+//!    `suggestedModel` -> `suggestedModel`
 //! 4. nothing configured -> `inherit`
 //!
 //! Tier 4 keeps the zero-config behavior byte-for-byte: the caller omits the
@@ -117,19 +118,19 @@ fn role_config_model(config: &Value, role_norm: &str) -> Option<String> {
     None
 }
 
-/// Tier 3: `.loom/roles/<role>.json` -> `suggestedModel`. The path is
+/// Tier 3: `<role>.json` -> `suggestedModel`, read from the first of the
+/// consumer-owned `.loom-project/roles/` or the Loom-managed `.loom/roles/`
+/// that holds it (issue #16396; order and rationale in
+/// [`crate::runtime_admission::role_file_candidates`]). The paths are
 /// symlink-tolerant (Loom installs `.loom/roles` as a symlink in this repo,
 /// the same tolerance `agent_session::spawn::validate_role` extends to role
 /// *definitions*). Soft-fails to `None` on a missing or malformed file or a
 /// blank/absent `suggestedModel`.
 fn suggested_model(repo_root: &Path, role_norm: &str) -> Option<String> {
-    let path = repo_root
-        .join(".loom")
-        .join("roles")
-        .join(format!("{role_norm}.json"));
-    if path.symlink_metadata().is_err() {
-        return None;
-    }
+    let path =
+        crate::runtime_admission::role_file_candidates(repo_root, &format!("{role_norm}.json"))
+            .into_iter()
+            .find(|p| p.symlink_metadata().is_ok())?;
     let text = std::fs::read_to_string(&path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     value

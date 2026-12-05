@@ -172,6 +172,14 @@ chmod -x "$WS/.loom/hooks/probe.sh"
 R="$(run_launcher "$WS" PreToolUse probe.sh)"
 assert_eq "rung 3: exports LOOM_PROJECT_ROOT=<consumer root> to the hook" "ROOT=$WS" "$(field "$R" 2)"
 
+mkdir -p "$WS/.loom-project/hooks"
+mv "$WS/.loom/hooks/probe.sh" "$WS/.loom-project/hooks/probe.sh"
+R="$(run_launcher "$WS" PreToolUse probe.sh)"
+assert_eq "project hook run through bash receives the consumer root" "ROOT=$WS" "$(field "$R" 2)"
+chmod +x "$WS/.loom-project/hooks/probe.sh"
+R="$(run_launcher "$WS" PreToolUse probe.sh)"
+assert_eq "executable project hook receives the consumer root" "ROOT=$WS" "$(field "$R" 2)"
+
 # --- rung 4a: machine-level fallback runs when no user-scope entry wires it --
 WS="$(new_workspace ws-machine)"
 MACHINE="$TMPROOT/machine-checkout"
@@ -198,6 +206,76 @@ OUT="$( ( cd "$WS" && env HOME="$WIRED_HOME" LOOM_HOME="$MACHINE" \
 assert_eq "rung 4b: exits 0" "0" "$RC"
 assert_not_contains "rung 4b: does NOT double-fire the hook" "RAN:" "$OUT"
 assert_eq "rung 4b: stands down quietly" "" "$(cat "$TMPROOT/m2.err")"
+
+# --- rung 5b: a consumer-owned hook under .loom-project/hooks/ (#16396) ------
+# `.loom/hooks/` is Loom-managed and becomes a read-only symlink in a linked
+# install, so a repo's OWN hook (a customized guard-readonly-dirs.sh) lives in
+# `.loom-project/hooks/`. With no `.loom/hooks/` copy and nothing at machine
+# level (EMPTY_LOOM_HOME), the launcher must run it from there.
+WS="$(new_workspace ws-project)"
+install_hook "$WS/.loom-project/hooks" guard-readonly-dirs.sh
+R="$(run_launcher "$WS" PreToolUse guard-readonly-dirs.sh)"
+assert_eq "rung 5b (project tier): exits 0" "0" "$(field "$R" 1)"
+assert_contains "rung 5b (project tier): the consumer-owned hook runs" "RAN:guard-readonly-dirs.sh" "$(field "$R" 2)"
+assert_eq "rung 5b (project tier): nothing to report" "" "$(field "$R" 3)"
+
+# … also without its +x bit: it still runs, with the chmod notice rather than
+# the BROKEN GUARD INSTALL report a Loom-owned copy would get.
+install_hook "$WS/.loom-project/hooks" guard-readonly-dirs.sh --noexec
+R="$(run_launcher "$WS" PreToolUse guard-readonly-dirs.sh)"
+assert_contains "rung 5b (project tier): a non-executable consumer hook still runs" "RAN:guard-readonly-dirs.sh" "$(field "$R" 2)"
+assert_contains "rung 5b (project tier): names the chmod repair" "chmod +x" "$(field "$R" 3)"
+assert_not_contains "rung 5b (project tier): the repo's own hook is not a broken LOOM install" "BROKEN GUARD INSTALL" "$(field "$R" 3)"
+
+# … and never in place of a hook Loom ships: with the per-repo copy present, a
+# `.loom-project/hooks/` file of the same name is not consulted at all.
+WS="$(new_workspace ws-project-shadow)"
+install_hook "$WS/.loom/hooks" guard-destructive.sh
+install_hook "$WS/.loom-project/hooks" guard-destructive.sh
+sed -i "s/RAN:/SHADOW:/" "$WS/.loom-project/hooks/guard-destructive.sh"
+R="$(run_launcher "$WS" PreToolUse guard-destructive.sh)"
+assert_contains "rung 5b (project tier): a shipped guard still runs from .loom/hooks/" "RAN:guard-destructive.sh" "$(field "$R" 2)"
+assert_not_contains "rung 5b (project tier): a same-named consumer file never shadows a shipped guard" "SHADOW:" "$(field "$R" 2)"
+
+# … nor over the machine-level copy when the per-repo one is missing.
+WS="$(new_workspace ws-project-shadow-machine)"
+MACHINE="$TMPROOT/machine-checkout-shadow"
+install_hook "$MACHINE/defaults/hooks" guard-destructive.sh
+install_hook "$WS/.loom-project/hooks" guard-destructive.sh
+sed -i "s/RAN:/SHADOW:/" "$WS/.loom-project/hooks/guard-destructive.sh"
+RC=0
+OUT="$( ( cd "$WS" && env HOME="$EMPTY_HOME" LOOM_HOME="$MACHINE" \
+    bash "$WS/.loom/hooks/hook-wiring.sh" PreToolUse guard-destructive.sh ) </dev/null 2>/dev/null )" || RC=$?
+assert_contains "rung 5b (project tier): the machine-level copy outranks a consumer file" "RAN:guard-destructive.sh" "$OUT"
+assert_not_contains "rung 5b (project tier): the consumer file did not run" "SHADOW:" "$OUT"
+
+# The project tier wins for a consumer name even if the legacy copy still runs.
+WS="$(new_workspace ws-project-legacy)"
+install_hook "$WS/.loom/hooks" team-greeting.sh
+install_hook "$WS/.loom-project/hooks" team-greeting.sh
+sed -i "s/RAN:/PROJECT:/" "$WS/.loom-project/hooks/team-greeting.sh"
+R="$(run_launcher "$WS" SessionStart team-greeting.sh)"
+assert_contains "project hook wins over legacy" "PROJECT:team-greeting.sh" "$(field "$R" 2)"
+assert_contains "diagnostic names the shadowed legacy hook" "$WS/.loom/hooks/team-greeting.sh" "$(field "$R" 3)"
+
+# Check every executable script shipped beside the launcher. No shipped name
+# can become a consumer hook merely because the installed copy is missing.
+reserved=(guard-destructive.sh)
+if [[ -f "$REPO_ROOT/defaults/.loom-hook-role-files" ]]; then
+    reserved=()
+    while IFS= read -r shipped; do
+        [[ "$shipped" == hooks/*.sh ]] && reserved+=("${shipped#hooks/}")
+    done < "$REPO_ROOT/defaults/.loom-hook-role-files"
+fi
+for name in "${reserved[@]}"; do
+    WS="$(new_workspace "ws-reserved-$name")"
+    install_hook "$WS/.loom-project/hooks" "$name"
+    # Invoke the launcher from outside the managed directory, including when
+    # the missing shipped name is the launcher itself.
+    mv "$WS/.loom/hooks/hook-wiring.sh" "$WS/launcher"
+    OUT="$(cd "$WS" && env HOME="$EMPTY_HOME" LOOM_HOME="$EMPTY_LOOM_HOME" bash ./launcher PreToolUse "$name" </dev/null 2>/dev/null)"
+    assert_contains "missing shipped $name retains its deny" '"permissionDecision":"deny"' "$OUT"
+done
 
 # --- rung 5: nothing anywhere -> PreToolUse DENIES --------------------------
 WS="$(new_workspace ws-missing)"
