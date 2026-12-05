@@ -72,9 +72,13 @@ pub const ESCALATION_ROUTE: &str = "codex";
 /// ledger's refusal cooldown ends, still pinned to Codex.
 pub const WAIT_REASON: &str = "codex_unavailable";
 
+/// The `pr_head` of an issue whose forge read verified there is no open PR on
+/// its Builder branch, as distinct from an unreadable answer (`None`).
+pub const NO_PR: &str = "";
+
 /// The inputs a Builder attempt on an issue ran against. Each field is
-/// `Some` when it was read (an empty body has a digest of its own) and `None`
-/// when it could not be read.
+/// `Some` when it was read (an empty body has a digest of its own; a verified
+/// absent PR is `Some("")`, [`NO_PR`]) and `None` when it could not be read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inputs {
     /// The digest of the issue body.
@@ -120,13 +124,23 @@ impl Streak {
     /// when the inputs moved since the last failure, the streak starts over.
     #[must_use]
     pub fn after_failure(&self, inputs: &Inputs) -> Self {
-        let failures = if self.failures > 0 && self.inputs.changed(inputs) {
-            1
-        } else {
-            self.failures.saturating_add(1)
-        };
+        if self.failures > 0 && !self.inputs.changed(inputs) {
+            // Continuing the streak: an input this failure could not read
+            // keeps what an earlier failure did read, so a transient forge
+            // error never makes the streak immune to a later change.
+            return Self {
+                failures: self.failures.saturating_add(1),
+                inputs: Inputs {
+                    body: inputs.body.clone().or_else(|| self.inputs.body.clone()),
+                    pr_head: inputs
+                        .pr_head
+                        .clone()
+                        .or_else(|| self.inputs.pr_head.clone()),
+                },
+            };
+        }
         Self {
-            failures,
+            failures: 1,
             inputs: inputs.clone(),
         }
     }
@@ -178,6 +192,20 @@ pub fn counts(step: StepRole, runtime: Option<&str>, outcome: &StepOutcome) -> b
 /// pin did not choose (an operator pin's) and keeps its own refusal. Pure.
 #[must_use]
 pub fn is_codex_wait(outcome: &crate::role_runner::RoleTickOutcome) -> bool {
+    is_codex_wait_unless_pinned(outcome, false)
+}
+
+/// [`is_codex_wait`] given whether an operator pin decided the launch: a pin
+/// rode the static path, so a Codex pool refusal under it is the pin's own,
+/// not the escalation's wait.
+#[must_use]
+pub fn is_codex_wait_unless_pinned(
+    outcome: &crate::role_runner::RoleTickOutcome,
+    operator_pinned: bool,
+) -> bool {
+    if operator_pinned {
+        return false;
+    }
     use crate::role_runner::{CredentialPool, RoleTickOutcome};
     match outcome {
         RoleTickOutcome::RuntimeRejected(rejection) => {
@@ -195,7 +223,8 @@ fn digest(text: &str) -> String {
 
 /// The inputs of issue `item` in `slug`, read through `gh_bin`: the digest of
 /// its body and the head of the open PR on its Builder branch. An unreadable
-/// answer leaves its field `None`; nothing here fails.
+/// answer leaves its field `None`; a verified absent PR is `Some(NO_PR)`.
+/// Nothing here fails.
 pub fn inputs_at(gh_bin: &Path, root: &Path, slug: &str, item: u32) -> Inputs {
     use crate::claim_reconciliation::gh_call;
     let issue_path = format!("repos/{slug}/issues/{item}");
@@ -218,11 +247,14 @@ pub fn inputs_at(gh_bin: &Path, root: &Path, slug: &str, item: u32) -> Inputs {
             gh_call::read("glm.pr_head_inputs", gh_bin, root).args(["api", &pulls]),
         )?;
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&out).ok()?;
-        rows.first()?
-            .pointer("/head/sha")
-            .and_then(serde_json::Value::as_str)
-            .filter(|sha| !sha.is_empty())
-            .map(str::to_owned)
+        match rows.first() {
+            None => Some(NO_PR.to_owned()),
+            Some(row) => row
+                .pointer("/head/sha")
+                .and_then(serde_json::Value::as_str)
+                .filter(|sha| !sha.is_empty())
+                .map(str::to_owned),
+        }
     });
     Inputs { body, pr_head }
 }

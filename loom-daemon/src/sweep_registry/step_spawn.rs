@@ -1314,7 +1314,10 @@ impl SweepRegistry {
                 other => refusal_of(other),
             };
             let refusal = refusal.with_seat_unavailable(containment.seat_unavailable());
-            match escalation.filter(|_| glm_escalation::is_codex_wait(&outcome)) {
+            let operator_pinned = crate::runtime_preference::operator_pin(name, None).is_some();
+            match escalation
+                .filter(|_| glm_escalation::is_codex_wait_unless_pinned(&outcome, operator_pinned))
+            {
                 // #16802: the one pinned tap could not serve the launch. That
                 // is a wait for Codex headroom whatever the walk reported, so
                 // it never rides the doubling admission streak.
@@ -1392,8 +1395,20 @@ impl SweepRegistry {
                 .map_err(|error| {
                     let seat_unavailable =
                         error.is::<crate::tokens_pool::health::NoHealthyAccountError>();
-                    StepRefusal::new("pool_exhausted", error)
-                        .with_seat_unavailable(seat_unavailable)
+                    // #16802: an escalated draw's missing Codex seat is the
+                    // wait for headroom, not a pool exhaustion of the role.
+                    match escalation.filter(|_| {
+                        admitted
+                            .preference
+                            .as_ref()
+                            .is_some_and(|p| p.escalation.is_some())
+                    }) {
+                        Some(escalation) => StepRefusal::new(glm_escalation::WAIT_REASON, error)
+                            .with_seat_unavailable(seat_unavailable)
+                            .with_escalation(Some(escalation)),
+                        None => StepRefusal::new("pool_exhausted", error)
+                            .with_seat_unavailable(seat_unavailable),
+                    }
                 })?,
             )
         } else {
@@ -1438,8 +1453,10 @@ impl SweepRegistry {
             .flatten();
         // An operator pin outranks the escalation: a launch it decided ran
         // on the pinned runtime, and was not escalated.
-        let escalation = escalation
-            .filter(|_| admitted.runtime == glm_escalation::ESCALATION_ROUTE)
+        let escalation = admitted
+            .preference
+            .as_ref()
+            .and_then(|p| p.escalation.as_deref())
             .cloned();
         Ok(StepLaunch {
             admission: crate::runtime_preference::DispatchAdmission {

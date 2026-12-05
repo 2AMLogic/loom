@@ -680,7 +680,7 @@ pub struct DispatchContext<'a> {
 
 /// The operator pin in force for `role`, if any — the three tiers that
 /// outrank a preference list and disable fall-through.
-fn operator_pin(canonical: &str, explicit: Option<&str>) -> Option<RuntimeSource> {
+pub(crate) fn operator_pin(canonical: &str, explicit: Option<&str>) -> Option<RuntimeSource> {
     let set = |value: Option<String>| value.is_some_and(|v| !v.trim().is_empty());
     if set(explicit.map(str::to_string)) {
         return Some(RuntimeSource::Explicit);

@@ -160,6 +160,49 @@ fn the_streak_earns_the_pin_at_two_and_restarts_when_the_inputs_move() {
     assert!(two.earned(&same));
 }
 
+/// A verified absent PR is an input of its own: opening or closing one moves
+/// the inputs, while an unreadable answer still proves nothing.
+#[test]
+fn a_verified_absent_pr_differs_from_an_opened_one() {
+    let absent = issue_inputs("body-a", Some(NO_PR));
+    let opened = issue_inputs("body-a", Some("sha-1"));
+    assert!(absent.changed(&opened));
+    assert!(opened.changed(&absent));
+    assert!(!absent.changed(&issue_inputs("body-a", None)));
+    let streak = Streak::default()
+        .after_failure(&absent)
+        .after_failure(&absent);
+    assert_eq!(streak.failures, 2);
+    assert!(!streak.earned(&opened), "an opened PR unpins the draw");
+    assert_eq!(streak.after_failure(&opened).failures, 1, "no PR -> PR restarts");
+}
+
+/// A transient unread failure keeps what the streak already knew.
+#[test]
+fn an_unread_failure_keeps_the_recorded_inputs() {
+    let known = issue_inputs("body-a", Some("sha-1"));
+    let streak = Streak::default()
+        .after_failure(&known)
+        .after_failure(&Inputs::default());
+    assert_eq!(streak.failures, 2);
+    assert_eq!(streak.inputs, known);
+    assert!(!streak.earned(&issue_inputs("body-b", Some("sha-1"))));
+    assert!(!streak.earned(&issue_inputs("body-a", Some("sha-2"))));
+}
+
+#[test]
+fn an_operator_pin_is_not_a_codex_wait() {
+    use crate::role_runner::{CredentialPool, PoolHold, RoleTickOutcome};
+    let exhausted = RoleTickOutcome::PoolExhausted {
+        total: 0,
+        next_clear_at: chrono::Utc::now(),
+        pool: CredentialPool::CodexAccounts,
+        hold: PoolHold::Unprovisioned,
+    };
+    assert!(is_codex_wait_unless_pinned(&exhausted, false));
+    assert!(!is_codex_wait_unless_pinned(&exhausted, true));
+}
+
 #[test]
 fn an_unread_input_proves_nothing() {
     let unread = Inputs::default();
@@ -458,10 +501,10 @@ fn the_inputs_are_the_body_digest_and_the_builder_branch_pr_head() {
     let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
     assert_eq!(calls.lines().count(), 2, "{calls}");
 
-    // No open PR on the Builder branch: the head is absent, the body still read.
+    // No open PR on the Builder branch: the answer is a verified absence, the body still read.
     std::fs::remove_file(dir.path().join("pulls.json")).unwrap();
     let read = inputs_at(&gh, dir.path(), "acme/widgets", 7);
-    assert_eq!(read.pr_head, None);
+    assert_eq!(read.pr_head.as_deref(), Some(NO_PR));
     assert!(read.body.is_some());
 
     // An unreadable issue leaves both absent and fails nothing.
