@@ -896,6 +896,75 @@ mod held_at_head {
         HashMap::from([(5, v.to_string())])
     }
 
+    #[test]
+    fn protected_wait_reaches_champion_at_the_recorded_head() {
+        use crate::champion_hold::{
+            ratification, CRITICAL_FILE_HOLD_MARKER, MERGE_RISK_HOLD_MARKER,
+        };
+        use step_item::TrustedComments;
+        for (notice, state, expected) in [
+            (MERGE_RISK_HOLD_MARKER, "waiting", true),
+            (CRITICAL_FILE_HOLD_MARKER, "waiting", true),
+            (MERGE_RISK_HOLD_MARKER, "legacy", true),
+            (MERGE_RISK_HOLD_MARKER, "operator", false),
+            (CRITICAL_FILE_HOLD_MARKER, "independent", false),
+            (ratification::HOLD_MARKER, "waiting", false),
+        ] {
+            let mut note = format!("{notice}\n<!-- champion:hold-state head={HEAD} -->");
+            if state != "legacy" {
+                note.push_str(&format!(
+                    "\n<!-- champion:protected-merge state={state} head={HEAD} -->"
+                ));
+            }
+            let policy = crate::comment_trust::TrustPolicy::new(
+                crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+                None,
+                vec![],
+            );
+            // Both reviews predate the hold. No later verdict acts as a release signal.
+            let record = |id: u64, body: String| {
+                serde_json::json!({"id":id, "body":body,
+                "user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"}, "author_association":"MEMBER"})
+            };
+            let mut records = vec![];
+            for (id, runtime) in [(1, "claude"), (3, "codex")] {
+                let session = format!("step-judge-5-{id}");
+                records.push(record(id, format!("<!-- loom:pr-lease-released role=judge host=h sweep={session} step=judge runtime={runtime} -->")));
+                records.push(record(id+1, format!("<!-- loom:verdict-runtime runtime={runtime} session={session} -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->")));
+            }
+            records.push(record(5, note));
+            let comments = TrustedComments::filtered(&policy, records);
+            let rows = [row(5, &["loom:pr", "loom:blocked"], "", true)];
+            let pulls = vec![pull_from_row(
+                &rows[0],
+                PullMarkers::from_trusted(&comments),
+            )];
+            let suppressed = suppressed_hold_heads(&pulls);
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let mut items = step_item::classify(&inputs);
+            second_review_at_head(&mut items, &map(HEAD));
+            hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &suppressed,
+                &HashMap::new(),
+                None,
+                &HashSet::new(),
+            );
+            assert_eq!(
+                items[0].step() == Some(Step::ChampionHoldReevaluate),
+                expected,
+                "{notice} / {state}"
+            );
+        }
+    }
+
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {

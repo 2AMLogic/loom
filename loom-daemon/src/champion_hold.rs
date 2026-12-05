@@ -195,6 +195,63 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }
 
+/// Whether the dispatcher should redraw a standing hold even at its recorded head.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ProtectedHold {
+    /// A legacy notice still needs Champion to classify this hold.
+    Assess,
+    /// Evidence can arrive without a push (CI, Judge approvals, or the revert watch).
+    Waiting(String),
+    /// A separate release condition or an operator decision still binds.
+    Bound,
+}
+
+pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
+    let (notice, update) = match kind {
+        HoldKind::MergeRisk => {
+            (MERGE_RISK_HOLD_MARKER, "<!-- champion:protected-assessment kind=merge-risk -->")
+        }
+        HoldKind::CriticalFile => (
+            CRITICAL_FILE_HOLD_MARKER,
+            "<!-- champion:protected-assessment kind=critical-file -->",
+        ),
+        HoldKind::Ratification => return ProtectedHold::Bound,
+    };
+    let Some(start) = trusted.iter().rposition(|c| c.as_ref().starts_with(notice)) else {
+        return ProtectedHold::Bound;
+    };
+    let recorded = crate::merge_pr::hold_state::recorded_head(trusted[start].as_ref());
+    for c in trusted[start..].iter().rev() {
+        let body = c.as_ref();
+        if !body.starts_with(notice) && body.lines().next() != Some(update) {
+            continue;
+        }
+        for line in body.lines() {
+            let Some((state, sha)) = line
+                .strip_prefix("<!-- champion:protected-merge state=")
+                .and_then(|s| s.strip_suffix(" -->"))
+                .and_then(|s| s.split_once(" head="))
+            else {
+                continue;
+            };
+            if !(7..=40).contains(&sha.len())
+                || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+                || recorded
+                    .as_ref()
+                    .is_some_and(|h| !crate::verdict_gate::same_sha(sha, h))
+            {
+                continue;
+            }
+            match state {
+                "waiting" => return ProtectedHold::Waiting(sha.into()),
+                "operator" | "independent" => return ProtectedHold::Bound,
+                _ => {}
+            }
+        }
+    }
+    ProtectedHold::Assess
+}
+
 /// A short digest of the effective `champion.standingAuthorizations` for the
 /// repo at `root` (#12933): the first 16 hex of the sha256 of its canonical
 /// JSON (object keys sorted; array order kept). Absent, null and non-array

@@ -169,6 +169,8 @@ impl ForgeAction {
             | Self::VersionOnlyDiff { .. }
             | Self::AdditiveMigrations { .. }
             | Self::LockedDepsOnly { .. }
+            | Self::GrantWidening { .. }
+            | Self::RevertSafety { .. }
             | Self::ResyncWaiver { .. }
             | Self::SuspectCriticalDiff { .. }
             | Self::MergeMethod { .. }
@@ -247,6 +249,8 @@ impl ForgeAction {
             Self::VersionOnlyDiff { .. } => "version-only-diff",
             Self::AdditiveMigrations { .. } => "additive-migrations",
             Self::LockedDepsOnly { .. } => "locked-deps-only",
+            Self::GrantWidening { .. } => "grant-widening",
+            Self::RevertSafety { .. } => "revert-safety",
             Self::ResyncWaiver { .. } => "resync-waiver",
             Self::SuspectCriticalDiff { .. } => "suspect-critical-diff",
             Self::MergeMethod { .. } => "merge-method",

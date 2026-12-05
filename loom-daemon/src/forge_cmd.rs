@@ -799,6 +799,10 @@ pub enum ForgeCmd {
     AdditiveMigrations(crate::forge_additive_migrations::Args),
     /// `forge locked-deps-only` (2am#6942): see [`crate::forge_locked_deps_only`].
     LockedDepsOnly(crate::forge_locked_deps_only::Args),
+    /// `forge grant-widening` (#16712): see [`crate::forge_grant_widening`].
+    GrantWidening(crate::forge_grant_widening::Args),
+    /// `forge revert-safety` (#16712): see [`crate::forge_revert_safety`].
+    RevertSafety(crate::forge_revert_safety::Args),
     /// `forge resync-waiver` (#13487): the resync waiver proof, shared with the daemon's landing.
     ResyncWaiver {
         pr: u32,
@@ -903,6 +907,8 @@ pub fn dispatch(cmd: ForgeCmd) -> Result<()> {
         ForgeCmd::VersionOnlyDiff(args) => crate::forge_version_only_diff::handle(&args),
         ForgeCmd::AdditiveMigrations(args) => crate::forge_additive_migrations::handle(&args),
         ForgeCmd::LockedDepsOnly(args) => crate::forge_locked_deps_only::handle(&args),
+        ForgeCmd::GrantWidening(args) => crate::forge_grant_widening::handle(&args),
+        ForgeCmd::RevertSafety(args) => crate::forge_revert_safety::handle(&args),
         ForgeCmd::ResyncWaiver { pr, repo, strict } => std::process::exit(
             crate::fleet_sync::workspace_resync::waiver_gh::cli(pr, repo.as_deref(), strict),
         ),

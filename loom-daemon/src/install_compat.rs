@@ -67,12 +67,15 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// prompts call (#15970). 0.20.84 is the first with `forge verdict-proof`,
 /// which the Judge prompt's independent second review reads (#16709). It was
 /// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
-/// from the commit before #16723 merged, so it lacks the verb.
+/// from the commit before #16723 merged, so it lacks the verb. The protected-merge
+/// prompts (#16712) require `forge grant-widening`, `forge revert-safety` and the
+/// configured-CI check. Their provisional floor is 0.20.92 (`VERSION` + 1,
+/// #14985): v0.20.91 was published without them, so 0.20.91 is not enough.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.84";
+pub const REQUIRES_DAEMON: &str = "0.20.92";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -440,6 +443,8 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge version-only-diff",
     "forge additive-migrations",
     "forge locked-deps-only",
+    "forge grant-widening",
+    "forge revert-safety",
     "forge resync-waiver",
     "forge suspect-critical-diff",
     "forge merge-method",

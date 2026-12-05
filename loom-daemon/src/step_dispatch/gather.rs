@@ -779,6 +779,15 @@ pub fn second_review_at_head(items: &mut [Item], heads: &HashMap<u32, String>) -
     turned
 }
 
+/// Live CI, review evidence and watch availability can change at a fixed SHA.
+fn suppressed_hold_heads(pulls: &[PullInput]) -> HashMap<u32, String> {
+    pulls
+        .iter()
+        .filter(|p| !p.markers.retry_protected)
+        .filter_map(|p| p.markers.hold_head.clone().map(|h| (p.number, h)))
+        .collect()
+}
+
 /// Turn every [`Step::ChampionHoldReevaluate`] whose PR is still at the head
 /// its hold recorded into a [`PassReason::HeldAtHead`] pass (#12900), and
 /// return how many it held. Such a run re-reads the same head and ends
@@ -1211,10 +1220,7 @@ pub fn list(
     let mode = resolve_merge_mode(root).map(|m| m.mode);
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
     let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
-    let hold_heads: HashMap<u32, String> = pulls
-        .iter()
-        .filter_map(|p| p.markers.hold_head.clone().map(|h| (p.number, h)))
-        .collect();
+    let hold_heads = suppressed_hold_heads(&pulls);
     let hold_auths: HashMap<u32, String> = pulls
         .iter()
         .filter_map(|p| p.markers.hold_auth.clone().map(|a| (p.number, a)))

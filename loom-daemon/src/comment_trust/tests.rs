@@ -305,6 +305,7 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ),
         // Fixture only: a fake `gh` serving a canned comment listing.
         ("claim_reconciliation/verdict_send_back_tests.rs", "test fixture"),
+        ("step_dispatch/gather_tests.rs", "test fixture"),
         ("comment_trust.rs", "module docs"),
         ("comment_trust/tests.rs", "this test"),
     ];
