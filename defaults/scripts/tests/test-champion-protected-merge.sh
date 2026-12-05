@@ -325,6 +325,8 @@ assert_doc_contains "$CHAMPION_MD" '<!-- champion:protected-merge state=operator
 assert_doc_contains "$CHAMPION_MD" '<!-- champion:protected-merge state=waiting' "the merge-risk hold notice marks a PR waiting for evidence"
 assert_doc_contains "$CF_HOLD_MD" '<!-- champion:protected-merge state=operator' "the critical-file hold notice marks the human class"
 assert_doc_contains "$CF_HOLD_MD" '<!-- champion:protected-merge state=waiting' "the critical-file hold notice marks a PR waiting for evidence"
+assert_doc_contains "$CHAMPION_MD" '`$CRITERION3_PROTECTED_RESULT` / `$PROTECTED_MERGE_WHY`' "the critical-file handoff names the variable the hold tick reads"
+assert_doc_contains "$CF_HOLD_MD" '${CRITERION3_PROTECTED_RESULT:-}' "the hold tick reads CRITERION3_PROTECTED_RESULT"
 assert_doc_contains "$CHAMPION_MD" 'kept set, protected-merge `ADMIT` (#16712)' "a previously held PR is released through the sticky-hold table"
 # The kept set still never self-releases on confidence.
 assert_doc_contains "$CHAMPION_MD" "A kept-set PR is never self-released at any confidence" \
