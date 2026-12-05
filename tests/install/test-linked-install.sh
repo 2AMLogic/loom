@@ -1,0 +1,463 @@
+#!/usr/bin/env bash
+# Test suite for linked install mode (#16399, parent #16387).
+#
+# Usage: ./tests/install/test-linked-install.sh
+#
+# Linked install mode installs Loom once per machine under <link-root>/loom/
+# and a consumer commits eight directory symlinks into a channel of it, so a
+# release moves one channel pointer and changes nothing in any consumer
+# (docs/design/linked-install-mode.md). The installer itself is the daemon's
+# (`loom-daemon linked-install`, `loom-daemon init --link`) and is covered by
+# loom-daemon/src/init/linked/tests.rs; this suite needs no binary. It builds
+# the layout by hand from the real defaults/ tree and pins what the rest of
+# Loom owes a consumer that holds it:
+#
+#   1. the spot-check invariant (L3): exactly eight committed symlinks, no
+#      per-file link, and the linked-mode marker with none of the copy-mode
+#      stamps;
+#   2. a Builder, Judge and Doctor session's Loom surface — the PreToolUse
+#      guards, the project-root resolver, the guards-installed and
+#      main-clean checks, verify-install and the resync offer — completes in
+#      the consumer and writes nothing under the link root;
+#   3. activating a newer version leaves the consumer with no diff, no commit
+#      and nothing to refresh;
+#   4. resync-installed.sh on a linked consumer: exit 0 with `linked: nothing
+#      to refresh` when the layouts agree, exit 2 naming the difference when
+#      they do not, and never a write;
+#   5. verify-install.sh passes an intact linked consumer and fails a drifted
+#      one;
+#   6. uninstall removes only the symlinks and leaves the host tree
+#      byte-identical;
+#   7. install.sh --host and install.sh --link hand their arguments to the
+#      daemon.
+#
+# The host tree is read-only for most cases and writable for the role runs:
+# a read-only tree also makes a write fail, which cannot tell "never tried"
+# from "tried and was refused".
+#
+# Exit code 0 = all tests pass, 1 = failures detected.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+INSTALL_SH="$REPO_ROOT/install.sh"
+UNINSTALL_SH="$REPO_ROOT/scripts/uninstall-loom.sh"
+
+source "$SCRIPT_DIR/lib/assert.sh"
+
+# assert_ne <desc> <unwanted> <actual> — passes when the two differ.
+assert_ne() {
+  TOTAL=$((TOTAL + 1))
+  if [[ "$2" != "$3" ]]; then
+    echo -e "${GREEN}PASS${NC}: $1"
+    PASS=$((PASS + 1))
+  else
+    echo -e "${RED}FAIL${NC}: $1"
+    echo "  unexpected: '$3'"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+# host_readonly / host_writable — the version trees are immutable once
+# written; the `loom/` directory above them stays writable, since a channel
+# pointer is created beside them.
+host_readonly() { local tree; for tree in "$HOST"/versions/*; do chmod -R a-w "$tree"; done; }
+host_writable() { local tree; for tree in "$HOST"/versions/*; do chmod -R u+w "$tree"; done; }
+
+WORK="$(mktemp -d)"
+LINK_ROOT="$WORK/opt-2amlogic"
+HOST="$LINK_ROOT/loom"
+cleanup() {
+  # Invoked by the EXIT trap below.
+  # shellcheck disable=SC2317
+  chmod -R u+w "$WORK" 2>/dev/null
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# Hermetic: no host state, none of a dispatched session's overrides.
+export HOME="$WORK/home"
+export LOOM_DAEMON_BIN_DIR="$WORK/no-such-bin"
+export GIT_AUTHOR_NAME="test" GIT_AUTHOR_EMAIL="test@example.com"
+export GIT_COMMITTER_NAME="test" GIT_COMMITTER_EMAIL="test@example.com"
+unset LOOM_FORCE_SCOPE LOOM_GUARD_DECISION_LOG LOOM_SWEEP_ID LOOM_WORKTREE_PATH \
+      LOOM_WORKSPACE LOOM_ROLE LOOM_HOOKS_HOME LOOM_NATIVE_GUARD_DIR \
+      LOOM_PROJECT_ROOT CLAUDE_PROJECT_DIR LOOM_RESYNC_FORCE LOOM_RESYNC_OUTPUT
+
+# <consumer path>:<directory in the version tree>, in the layout's order.
+LINKS=(
+  ".loom/scripts:scripts" ".loom/roles:roles" ".loom/docs:docs"
+  ".loom/runtimes:runtimes" ".loom/bin:bin" ".loom/hooks:hooks"
+  ".claude/commands/loom:commands/loom" ".agents/skills/loom:skills"
+)
+link_paths() { local pair; for pair in "${LINKS[@]}"; do printf '%s\n' "${pair%%:*}"; done; }
+
+# make_version <version> — one release's tree, built as the installer builds
+# it from defaults/, then made read-only.
+make_version() {
+  local v="$1" tree="$HOST/versions/$1" f
+  mkdir -p "$tree/bin" "$tree/hooks" "$tree/commands/loom"
+  cp -RL "$REPO_ROOT/defaults/scripts" "$tree/scripts"
+  rm -rf "$tree/scripts/tests"
+  cp -RL "$REPO_ROOT/defaults/roles" "$tree/roles"
+  cp -RL "$REPO_ROOT/defaults/docs" "$tree/docs"
+  cp -RL "$REPO_ROOT/defaults/runtimes" "$tree/runtimes"
+  cp "$REPO_ROOT/defaults/.loom/bin/loom" "$tree/bin/loom"
+  for f in "$REPO_ROOT"/defaults/hooks/*.sh; do cp "$f" "$tree/hooks/"; done
+  cp -RL "$REPO_ROOT/defaults/.claude/commands/loom/." "$tree/commands/loom/"
+  cp -RL "$REPO_ROOT/defaults/.agents/skills" "$tree/skills"
+  cp -RL "$REPO_ROOT/defaults/.claude/agents" "$tree/agents"
+  cp "$REPO_ROOT/defaults/.loom/CLAUDE.md" "$tree/CLAUDE.md"
+  cp "$REPO_ROOT/defaults/.loom/AGENTS.md" "$tree/AGENTS.md"
+  cp "$REPO_ROOT/defaults/pricing.json" "$tree/pricing.json"
+  printf '%s\n' "$v" > "$tree/VERSION"
+  printf '1\n' > "$tree/layout_version"
+  chmod -R a-w "$tree"
+}
+
+# fingerprint <dir> — every entry (files, dirs, links) with file contents.
+fingerprint() {
+  local dir="$1" f
+  (cd "$dir" && find . | sort | while IFS= read -r f; do
+    if [[ -f "$f" && ! -L "$f" ]]; then
+      printf '%s %s %s\n' "$f" "$(sha256sum "$f" | awk '{print $1}')" "$(stat -c '%Y' "$f")"
+    else
+      printf '%s %s\n' "$f" "$(stat -c '%Y' "$f")"
+    fi
+  done)
+}
+
+# make_consumer <dir> <channel> — a linked consumer, as `loom-daemon init
+# --link` leaves one: the eight links, the linked-mode marker and the files
+# it needs to run. Committed.
+make_consumer() {
+  local c="$1" channel="$2" pair first=1
+  mkdir -p "$c/.loom" "$c/.claude/commands" "$c/.agents/skills"
+  git -C "$c" init -q
+  for pair in "${LINKS[@]}"; do
+    ln -s "$HOST/$channel/${pair#*:}" "$c/${pair%%:*}"
+  done
+  {
+    printf '{\n  "mode": "linked",\n  "link_root": "%s",\n  "channel": "%s",\n' "$LINK_ROOT" "$channel"
+    printf '  "layout_version": 1,\n  "min_version": "%s",\n  "links": [\n' "$(cat "$HOST/$channel/VERSION" 2>/dev/null || printf unknown)"
+    first=1
+    for pair in "${LINKS[@]}"; do
+      [[ $first -eq 1 ]] || printf ',\n'; first=0
+      printf '    "%s"' "${pair%%:*}"
+    done
+    printf '\n  ],\n  "installed_links": [\n'
+    first=1
+    for pair in "${LINKS[@]}"; do
+      [[ $first -eq 1 ]] || printf ',\n'; first=0
+      printf '    {"path": "%s", "target": "%s"}' "${pair%%:*}" "$HOST/$channel/${pair#*:}"
+    done
+    printf '\n  ]\n}\n'
+  } > "$c/.loom/install-metadata.json"
+  printf '{\n  "terminals": []\n}\n' > "$c/.loom/config.json"
+  # The Loom-managed .gitignore block (runtime state), so a manifest or a
+  # guard log is not mistaken for a diff.
+  cat > "$c/.gitignore" <<'EOF'
+# >>> loom-managed (do not edit) >>>
+.loom/loom-source-path
+.loom/manifest.json
+.loom/logs/
+.loom/worktrees/
+.loom/state/
+.loom/sweep-checkpoint/
+.loom/sweep-run/
+.loom/exit-codes/
+.loom/stats/
+.loom/gh-config/
+.loom/account-health.json
+# <<< loom-managed <<<
+EOF
+  printf '# consumer\n' > "$c/README.md"
+  # The installer ends by generating the manifest; `verify` needs it.
+  (cd "$c" && "$c/.loom/scripts/verify-install.sh" generate --quiet) >/dev/null 2>&1 || true
+  (cd "$c" && git add -A && git commit -q -m "Link Loom")
+}
+
+# guard_input <tool> <json of tool_input> <cwd>
+guard_input() {
+  jq -n --arg tool "$1" --argjson input "$2" --arg cwd "$3" \
+    '{tool_name: $tool, tool_input: $input, cwd: $cwd}'
+}
+
+BASH_LS='{"command": "ls -la"}'
+
+BASH_LS='{"command": "ls -la"}'
+
+# decision <guard output> — allow, ask or deny (no document is an allow).
+decision() {
+  [[ -n "$1" ]] || { printf 'allow'; return; }
+  printf '%s' "$1" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null
+}
+
+# run_guard <consumer> <guard> [args...] — one PreToolUse guard of the
+# consumer's own (linked) hooks tree, run for a tool call in that consumer
+# the way the wired launcher runs it: LOOM_PROJECT_ROOT is the consumer and
+# the payload is on stdin.
+run_guard() {
+  local c="$1"
+  local script="$c/.loom/hooks/$2"; shift 2
+  (cd "$c" && LOOM_PROJECT_ROOT="$c" "$script" "$@")
+}
+
+# role_run <role> <consumer> — the Loom surface one Builder, Judge or Doctor
+# session exercises, short of the forge: every tool call passes the
+# PreToolUse guards, the project root resolves to the consumer, and the
+# session's own checks run. Fails (return 1) on the first unexpected result.
+role_run() {
+  local role="$1" c="$2" guard out rc
+  for guard in guard-destructive.sh guard-loom-workflow.sh; do
+    out="$(guard_input Bash "$BASH_LS" "$c" | run_guard "$c" "$guard" 2>/dev/null)"; rc=$?
+    [[ $rc -eq 0 && "$(decision "$out")" == "allow" ]] || {
+      echo "  $role: $guard did not let a plain command through: rc=$rc out=$out" >&2; return 1; }
+  done
+  out="$(guard_input Edit "{\"file_path\": \"$c/README.md\"}" "$c" \
+    | run_guard "$c" guard-worktree-paths.sh 2>/dev/null)"; rc=$?
+  [[ $rc -eq 0 && "$(decision "$out")" == "allow" ]] || {
+    echo "  $role: guard-worktree-paths.sh did not let an edit in the consumer through: rc=$rc out=$out" >&2
+    return 1; }
+  out="$(guard_input Bash "$BASH_LS" "$c" | run_guard "$c" hook-wiring.sh PreToolUse guard-destructive.sh 2>/dev/null)"; rc=$?
+  [[ $rc -eq 0 ]] || { echo "  $role: hook-wiring.sh rc=$rc out=$out" >&2; return 1; }
+  local root
+  root="$(cd "$c" && bash -c 'source .loom/scripts/lib/repo-root.sh && _find_repo_root')" || {
+    echo "  $role: the project root did not resolve" >&2; return 1; }
+  [[ "$root" == "$(cd "$c" && pwd -P)" ]] || {
+    echo "  $role: the project root resolved to $root, not the consumer" >&2; return 1; }
+  case "$role" in
+    builder)
+      (cd "$c" && "$c/.loom/scripts/check-main-clean.sh") >/dev/null 2>&1 || {
+        echo "  builder: check-main-clean.sh failed" >&2; return 1; }
+      ;;
+    judge)
+      out="$(guard_input Bash '{"command": "gh pr merge 123"}' "$c" \
+        | run_guard "$c" guard-loom-workflow.sh 2>/dev/null)"
+      [[ "$(decision "$out")" == "deny" ]] || { echo "  judge: gh pr merge was not denied" >&2; return 1; }
+      ;;
+    doctor)
+      (cd "$c" && "$c/.loom/scripts/verify-install.sh" verify) >/dev/null 2>&1 || {
+        echo "  doctor: verify-install.sh failed" >&2; return 1; }
+      (cd "$c" && "$c/.loom/scripts/resync-installed.sh" --quiet) >/dev/null 2>&1 || {
+        echo "  doctor: resync-installed.sh failed" >&2; return 1; }
+      ;;
+  esac
+  (cd "$c" && "$c/.loom/scripts/check-guards-installed.sh") >/dev/null 2>&1 || {
+    echo "  $role: check-guards-installed.sh failed" >&2; return 1; }
+  return 0
+}
+
+
+# newer_than <marker> <dir> — everything under <dir> written after <marker>.
+newer_than() { find "$2" -newer "$1" 2>/dev/null | sort; }
+
+echo ""
+echo "=== 1. a linked consumer commits exactly the layout's symlinks ==="
+make_version 1.0.0
+make_version 1.0.1
+chmod -R u+w "$HOST/versions/1.0.1"
+printf 'new in 1.0.1\n' > "$HOST/versions/1.0.1/docs/new-in-1.0.1.md"
+chmod -R a-w "$HOST/versions/1.0.1"
+ln -s versions/1.0.0 "$HOST/stable"
+C1="$WORK/c1"
+make_consumer "$C1" stable
+MODES="$(git -C "$C1" ls-files -s | awk '{print $1, $4}' | sort)"
+assert_eq "exactly 8 entries in git, all symlinks (mode 120000)" "8" \
+  "$(printf '%s\n' "$MODES" | grep -c '^120000 ')"
+assert_eq "beside the eight links only consumer-owned files are committed" ".gitignore
+.loom/config.json
+.loom/install-metadata.json
+README.md" \
+  "$(printf '%s\n' "$MODES" | grep -v '^120000 ' | awk '{print $2}' | sort)"
+assert_eq "the eight links are the layout's" "$(link_paths | sort)" \
+  "$(printf '%s\n' "$MODES" | awk '$1 == "120000" {print $2}' | sort)"
+assert_eq "no payload directory is a real directory" "0" \
+  "$(find "$C1" -maxdepth 4 -type d \
+      \( -name scripts -o -name roles -o -name docs -o -name runtimes -o -name bin -o -name hooks -o -name loom \) \
+      -not -path '*/.git/*' | wc -l)"
+for field in loom_version loom_commit install_date last_resync requires_daemon installed_files; do
+  assert_eq "linked marker carries no copy-mode stamp: $field" "false" \
+    "$(jq "has(\"$field\")" "$C1/.loom/install-metadata.json")"
+done
+assert_eq "linked marker: mode" "linked" "$(jq -r .mode "$C1/.loom/install-metadata.json")"
+assert_eq "linked marker: layout_version" "1" "$(jq -r .layout_version "$C1/.loom/install-metadata.json")"
+assert_eq "linked marker: links" "8" "$(jq '.links | length' "$C1/.loom/install-metadata.json")"
+assert_eq "the consumer resolves its payload through the channel" "0" \
+  "$([[ -f "$C1/.loom/scripts/worktree.sh" && -f "$C1/.claude/commands/loom/builder.md" \
+        && -f "$C1/.agents/skills/loom/loom-builder/SKILL.md" && ! -f "$C1/.loom/docs/new-in-1.0.1.md" ]] \
+      && echo 0 || echo 1)"
+assert_eq "no copy-mode payload file sits beside the links" "0" \
+  "$([[ -e "$C1/.loom/CLAUDE.md" || -e "$C1/.loom/pricing.json" || -e "$C1/.claude/README.md" \
+        || -e "$C1/.agents/skills/loom-builder" ]] && echo 1 || echo 0)"
+
+echo ""
+echo "=== 2. a Builder, Judge and Doctor session completes and writes nothing under the link root ==="
+# Writable host tree: a write would succeed, so an unchanged tree means none
+# was attempted.
+chmod -R u+w "$HOST"
+HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")"
+MARKER="$WORK/marker"; sleep 1; touch "$MARKER"
+for role in builder judge doctor; do
+  if role_run "$role" "$C1"; then
+    assert_eq "$role run: the session's Loom surface completed in the linked consumer" 0 0
+  else
+    assert_eq "$role run: the session's Loom surface completed in the linked consumer" 0 1
+  fi
+done
+sleep 1
+assert_eq "nothing under the link root was written during the runs" "" "$(newer_than "$MARKER" "$LINK_ROOT")"
+assert_eq "the link root is byte-identical after the runs" "$HOST_SNAPSHOT" "$(fingerprint "$LINK_ROOT")"
+# A guard that records its decisions writes them to the consumer (#16394).
+out="$(cd "$C1" && guard_input Bash '{"command": "gh pr merge 123"}' "$C1" \
+  | LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$C1" "$C1/.loom/hooks/guard-loom-workflow.sh" 2>/dev/null)"
+assert_eq "a recorded guard decision goes to the consumer's .loom/logs" "yes" \
+  "$([[ -f "$C1/.loom/logs/guard-decisions.log" ]] && grep -q deny "$C1/.loom/logs/guard-decisions.log" && echo yes || echo no)"
+assert_eq "the consumer's tree is exactly as committed (the logs are runtime state)" "" \
+  "$(git -C "$C1" status --porcelain)"
+assert_eq "no logs directory appeared under the link root" "0" "$(find "$LINK_ROOT" -name logs | wc -l)"
+assert_eq "the decision record wrote nothing under the link root" "" "$(newer_than "$MARKER" "$LINK_ROOT")"
+
+echo ""
+echo "=== 3. activating a newer version: no diff, no commit, nothing to refresh ==="
+host_readonly
+HEAD_BEFORE="$(git -C "$C1" rev-parse HEAD)"
+TREE_BEFORE="$(git -C "$C1" rev-parse 'HEAD^{tree}')"
+# One rename(2) onto the pointer, as `loom-daemon linked-install activate` does it.
+ln -s versions/1.0.1 "$HOST/.stable.tmp.$$" && mv -T "$HOST/.stable.tmp.$$" "$HOST/stable"
+assert_eq "the channel points at the newer version" "versions/1.0.1" "$(readlink "$HOST/stable")"
+assert_eq "the consumer now serves the newer release through its links" "0" \
+  "$([[ -f "$C1/.loom/docs/new-in-1.0.1.md" ]] && echo 0 || echo 1)"
+assert_eq "no diff in the consumer after the activation" "" "$(git -C "$C1" diff --stat HEAD)"
+assert_eq "no uncommitted change of any kind" "" "$(git -C "$C1" status --porcelain)"
+assert_eq "no resync commit in the consumer" "$HEAD_BEFORE" "$(git -C "$C1" rev-parse HEAD)"
+assert_eq "the committed tree is unchanged" "$TREE_BEFORE" "$(git -C "$C1" rev-parse 'HEAD^{tree}')"
+# The activation itself moved the pointer; what follows must not write.
+sleep 1; touch "$MARKER"
+RESYNC_OUT="$(cd "$C1" && "$C1/.loom/scripts/resync-installed.sh" 2>&1)"; RESYNC_RC=$?
+assert_eq "resync-installed.sh exits 0 on a current linked consumer" "0" "$RESYNC_RC"
+assert_eq "resync-installed.sh says there is nothing to refresh" "yes" \
+  "$(printf '%s' "$RESYNC_OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+assert_eq "resync-installed.sh wrote nothing under the link root" "" "$(newer_than "$MARKER" "$LINK_ROOT")"
+assert_eq "resync-installed.sh left the consumer clean" "" "$(git -C "$C1" status --porcelain)"
+
+echo ""
+echo "=== 4. resync-installed.sh on a drifted or mismatched linked consumer ==="
+C2="$WORK/c2"
+make_consumer "$C2" stable
+# `stable` points at 1.0.1 since section 3.
+host_writable; printf '2\n' > "$HOST/versions/1.0.1/layout_version"; host_readonly
+OUT="$(cd "$C2" && "$C2/.loom/scripts/resync-installed.sh" 2>&1)"; RC=$?
+assert_eq "layout mismatch: exit 2" "2" "$RC"
+assert_eq "layout mismatch: both versions are named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'this consumer is layout_version 1; host channel stable serves layout_version 2' && echo yes || echo no)"
+assert_eq "layout mismatch: names the way back" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'install.sh --link' && echo yes || echo no)"
+assert_eq "layout mismatch: the marker is not re-stamped" "yes" \
+  "$([[ -f "$C2/.loom/install-metadata.json" ]] && ! grep -q loom_version "$C2/.loom/install-metadata.json" && echo yes || echo no)"
+host_writable; printf '1\n' > "$HOST/versions/1.0.1/layout_version"; host_readonly
+assert_eq "a refused resync writes nothing in the consumer" "0" \
+  "$(cd "$C2" && git status --porcelain | wc -l)"
+# A link replaced by a real directory is the partially linked consumer.
+rm "$C2/.loom/docs" && mkdir -p "$C2/.loom/docs" && printf 'copy\n' > "$C2/.loom/docs/copy.md"
+OUT="$(cd "$C2" && "$C2/.loom/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "drifted link: exit 2 (dry run too)" "2" "$RC"
+assert_eq "drifted link: the path is named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF '.loom/docs is not a symlink' && echo yes || echo no)"
+assert_eq "drifted link: the copied directory is neither overwritten nor removed" "copy" "$(cat "$C2/.loom/docs/copy.md")"
+# A channel this host does not have: through the links nothing of Loom is
+# reachable, so the script is taken from the checkout, as an operator would.
+C3="$WORK/c3"
+make_consumer "$C3" canary
+OUT="$(cd "$C3" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" 2>&1)"; RC=$?
+assert_eq "missing channel: exit 2" "2" "$RC"
+assert_eq "missing channel: says so" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF "host channel $HOST/canary is not on this host" && echo yes || echo no)"
+# Without jq the gate still reads the marker.
+mkdir -p "$WORK/nojq-bin"
+for b in git sed grep tr find sort head tail readlink cat sha256sum awk stat mv ln rm chmod cp mkdir bash env uname date dirname basename wc; do
+  [[ -e "$WORK/nojq-bin/$b" ]] || ln -sf "$(command -v "$b")" "$WORK/nojq-bin/$b"
+done
+OUT="$(cd "$C2" && PATH="$WORK/nojq-bin" "$C2/.loom/scripts/resync-installed.sh" 2>&1)"; RC=$?
+assert_eq "no jq on PATH: the linked gate still answers (drifted link)" "2" "$RC"
+
+echo ""
+echo "=== 5. verify-install.sh on an intact and a drifted linked consumer ==="
+C4="$WORK/c4"
+make_consumer "$C4" stable
+(cd "$C4" && "$C4/.loom/scripts/verify-install.sh" generate --quiet) >/dev/null 2>&1; RC=$?
+assert_eq "generate: exit 0 with no installed_files at all" "0" "$RC"
+assert_eq "generate: the manifest records the eight links" "8" \
+  "$(jq '.links | length' "$C4/.loom/manifest.json" 2>/dev/null)"
+(cd "$C4" && "$C4/.loom/scripts/verify-install.sh" verify) >/dev/null 2>&1; RC=$?
+assert_eq "verify: exit 0 on an intact linked consumer" "0" "$RC"
+rm "$C4/.loom/hooks" && mkdir -p "$C4/.loom/hooks"
+(cd "$C4" && "$C4/.loom/scripts/verify-install.sh" verify) >/dev/null 2>&1; RC=$?
+assert_ne "verify: a link that is a real directory fails" "0" "$RC"
+rm -rf "$C4/.loom/hooks" && ln -s "$HOST/stable/hooks" "$C4/.loom/hooks"
+rm "$C4/.loom/bin" && ln -s "$HOST/versions/9.9.9/bin" "$C4/.loom/bin"
+(cd "$C4" && "$C4/.loom/scripts/verify-install.sh" verify) >/dev/null 2>&1; RC=$?
+assert_ne "verify: a dangling link fails" "0" "$RC"
+
+echo ""
+echo "=== 6. uninstall removes only the symlinks; the host tree is untouched ==="
+host_readonly
+HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")"
+C5="$WORK/c5"
+make_consumer "$C5" stable
+OUT="$("$UNINSTALL_SH" --yes --local "$C5" 2>&1)"; RC=$?
+assert_eq "uninstall: exit 0" "0" "$RC"
+gone=yes
+for pair in "${LINKS[@]}"; do
+  [[ -L "$C5/${pair%%:*}" || -e "$C5/${pair%%:*}" ]] && gone=no
+done
+assert_eq "uninstall: all eight managed symlinks are unlinked" "yes" "$gone"
+assert_eq "uninstall: the host tree is byte-identical" "$HOST_SNAPSHOT" "$(fingerprint "$LINK_ROOT")"
+assert_eq "uninstall: the marker is removed" "no" "$([[ -f "$C5/.loom/install-metadata.json" ]] && echo yes || echo no)"
+assert_eq "uninstall: the consumer's own file is kept" "yes" "$([[ -f "$C5/README.md" ]] && echo yes || echo no)"
+assert_eq "uninstall: the consumer stays on the commit it had, minus the staged removals" "0" \
+  "$(git -C "$C5" status --porcelain | grep -vc '^D  ' || true)"
+
+echo ""
+echo "=== 7. install.sh --host and --link hand over to loom-daemon ==="
+FAKE_TARGET="$WORK/fake-target"
+mkdir -p "$FAKE_TARGET/release"
+cat > "$FAKE_TARGET/release/loom-daemon" <<'EOF'
+#!/usr/bin/env bash
+printf 'fake-loom-daemon'; printf ' [%s]' "$@"; printf '\n'
+EOF
+chmod +x "$FAKE_TARGET/release/loom-daemon"
+fake() {(cd "$WORK" && LOOM_CARGO_TARGET_DIR="$FAKE_TARGET" "$INSTALL_SH" "$@" 2>/dev/null | grep '^fake-loom-daemon');}
+assert_eq "--host --list --root DIR -> linked-install list" \
+  "fake-loom-daemon [linked-install] [list] [--root] [/opt/x]" "$(fake --host --list --root /opt/x)"
+assert_eq "--host --root DIR --channel NAME --dry-run -> linked-install install" \
+  "fake-loom-daemon [linked-install] [install] [--root] [/opt/x] [--channel] [stable] [--dry-run]" \
+  "$(fake --host --root /opt/x --channel stable --dry-run)"
+assert_eq "--host --activate VERSION --channel NAME -> linked-install activate" \
+  "fake-loom-daemon [linked-install] [activate] [--version] [1.2.3] [--channel] [canary] [--root] [/opt/x]" \
+  "$(fake --host --activate 1.2.3 --channel canary --root /opt/x)"
+assert_eq "--host --prune -> linked-install prune" \
+  "fake-loom-daemon [linked-install] [prune] [--dry-run]" "$(fake --host --prune --dry-run)"
+assert_eq "--link --root DIR --dry-run REPO -> init --link=stable --link-root DIR" \
+  "fake-loom-daemon [init] [--link=stable] [--link-root] [/lr] [--dry-run] [consumer]" \
+  "$(fake --link --root /lr --dry-run consumer)"
+assert_eq "--link=CHANNEL --force REPO -> init --link=CHANNEL --force" \
+  "fake-loom-daemon [init] [--link=canary] [--link-root] [/opt/2amlogic] [--force] [consumer]" \
+  "$(fake --link=canary --link-root=/opt/2amlogic --force consumer)"
+assert_eq "--link without a repository is a usage error" "" "$(fake --link)"
+assert_eq "--help documents both halves" "2" \
+  "$("$INSTALL_SH" --help 2>/dev/null | grep -c -- '--host \[\|--link\[=CHANNEL\]')"
+
+# ============================================================================
+# Summary
+# ============================================================================
+echo ""
+echo "=========================================="
+echo -e "Results: ${PASS} passed, ${FAIL} failed, ${TOTAL} total"
+echo "=========================================="
+
+if [[ $FAIL -gt 0 ]]; then
+  exit 1
+fi
+exit 0
