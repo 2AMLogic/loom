@@ -125,13 +125,14 @@ fn read_field(dir: &Path, name: &str) -> Result<String, String> {
 }
 
 /// Why a plain `init` leaves a linked consumer alone.
-pub(crate) fn refuse_copy(linked: &LinkedInstall) -> String {
+pub(crate) fn refuse_copy(workspace: &Path, linked: &LinkedInstall) -> String {
     format!(
-        "{} is a linked consumer (channel {}, layout {}): its Loom payload is the host install's, \
+        "{} is a linked consumer (link root {}, channel {}, layout {}): its Loom payload is the host install's, \
          reached through the {} symlink(s) its .loom/install-metadata.json records, so there is \
          no payload to copy. Nothing was changed. To switch it back to a copy install pass \
          --force (the symlinks are removed and the payload is copied in; the host install is \
          never touched); to re-link it pass --link.",
+        workspace.display(),
         linked.link_root.trim_end_matches('/'),
         linked.channel,
         linked

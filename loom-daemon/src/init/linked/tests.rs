@@ -320,6 +320,39 @@ fn reinstalling_the_same_release_reports_it_unchanged_and_writes_nothing() {
 }
 
 #[test]
+fn installing_an_installed_version_with_a_channel_activates_it() {
+    let fx = Fixture::new();
+    fx.install(V1, b"daemon-a", None).unwrap();
+    assert!(!fx.channel("stable").exists());
+
+    let again = fx.install(V1, b"daemon-a", Some("stable")).unwrap();
+    assert!(!again.installed && again.already_installed);
+    assert_eq!(again.activated.as_deref(), Some("stable"));
+    assert_eq!(again.activation, Some(host::Activation::Moved));
+    assert_eq!(read_link(&fx.channel("stable")), format!("versions/{V1}"));
+
+    let third = fx.install(V1, b"daemon-a", Some("stable")).unwrap();
+    assert_eq!(third.activated, None);
+    assert_eq!(third.activation, Some(host::Activation::Unchanged));
+}
+
+#[test]
+fn a_dry_run_on_an_installed_version_plans_the_channel_and_moves_nothing() {
+    let fx = Fixture::new();
+    fx.install(V1, b"daemon-a", None).unwrap();
+    let bin = fx.path("daemon-dry");
+    fs::write(&bin, b"daemon-a").unwrap();
+    let before = snapshot(&fx.root);
+
+    let report =
+        host::install_tree(&fx.root, V1, &fx.defaults, &bin, Some("stable"), true).unwrap();
+    assert!(report.dry_run && report.already_installed);
+    assert_eq!(report.activated, None);
+    assert_eq!(report.activation, Some(host::Activation::Planned));
+    assert_unchanged(&before, &fx.root, "a dry run");
+}
+
+#[test]
 fn a_different_build_of_an_installed_version_is_refused_and_left_alone() {
     let fx = Fixture::new();
     fx.install(V1, b"daemon-a", Some("stable")).unwrap();
@@ -348,7 +381,8 @@ fn a_dry_run_builds_its_plan_away_from_the_link_root() {
         host::install_tree(&fx.root, V1, &fx.defaults, &bin, Some("stable"), true).unwrap();
     assert!(report.dry_run);
     assert!(!report.installed);
-    assert_eq!(report.activated.as_deref(), Some("stable"));
+    assert_eq!(report.activated, None, "a dry run moves nothing");
+    assert_eq!(report.activation, Some(host::Activation::Planned));
     assert!(report.files > 100, "the plan counted the payload: {}", report.files);
     assert_unchanged(&before, &fx.root, "a dry run");
 }

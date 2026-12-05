@@ -212,6 +212,44 @@ fn assert_linked_to(scratch: &Scratch, channel: &str) {
     }
 }
 
+/// Install first, activate later: `--channel` on an installed version still
+/// moves the channel, and `--dry-run` only says so.
+#[test]
+fn install_with_a_channel_on_an_installed_version_activates_it() {
+    let fx = Scratch::new();
+    let root = fx.root.to_str().unwrap();
+    let out = fx.daemon(&["linked-install", "install", "--root", root]);
+    assert!(out.status.success(), "install: {}", Scratch::text(&out));
+
+    let dry = fx.daemon(&[
+        "linked-install",
+        "install",
+        "--root",
+        root,
+        "--channel",
+        "stable",
+        "--dry-run",
+    ]);
+    let text = Scratch::text(&dry);
+    assert!(dry.status.success(), "dry run: {text}");
+    assert!(text.contains("Would point channel stable at versions/"), "{text}");
+    assert!(!text.contains("Channel stable ->"), "{text}");
+    assert!(!fx.channel("stable").exists(), "a dry run moves nothing");
+
+    let out = fx.daemon(&[
+        "linked-install",
+        "install",
+        "--root",
+        root,
+        "--channel",
+        "stable",
+    ]);
+    let text = Scratch::text(&out);
+    assert!(out.status.success(), "activate: {text}");
+    assert!(text.contains("Channel stable -> versions/"), "{text}");
+    assert!(fx.channel("stable").exists());
+}
+
 /// The whole flow, once, in the order an operator runs it.
 #[test]
 fn linked_install_through_the_binary() {
@@ -264,6 +302,7 @@ fn linked_install_through_the_binary() {
     let text = Scratch::text(&out);
     assert!(out.status.success(), "reinstall: {text}");
     assert!(text.contains("byte-identical"), "{text}");
+    assert!(text.contains("Channel stable already points at versions/"), "{text}");
 
     // ── the consumer half, from the payload embedded in the binary ────────
     let out = fx.daemon(&["init", "--link", "--link-root", root, consumer]);
@@ -271,6 +310,13 @@ fn linked_install_through_the_binary() {
     assert!(out.status.success(), "init --link: {text}");
     assert!(text.contains("Linked Loom workspace to the host install."), "{text}");
     assert!(text.contains("Directory symlinks (8):"), "{text}");
+    assert!(
+        text.contains(&format!(
+            ".loom/scripts -> {}/loom/stable/scripts",
+            root.trim_end_matches('/')
+        )),
+        "the report names the real symlink target: {text}"
+    );
     assert_linked_to(&fx, "stable");
 
     let index = fx.index();

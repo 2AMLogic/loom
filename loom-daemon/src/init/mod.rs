@@ -257,7 +257,7 @@ pub fn initialize_workspace_with_mode(
     // links go, and only the links — and the copy flow below does the rest.
     if let Some(linked) = linked::consumer::linked_consumer(workspace) {
         if !force {
-            return Err(linked::consumer::refuse_copy(&linked));
+            return Err(linked::consumer::refuse_copy(workspace, &linked));
         }
         report
             .removed

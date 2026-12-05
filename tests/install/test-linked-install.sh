@@ -186,8 +186,6 @@ guard_input() {
 
 BASH_LS='{"command": "ls -la"}'
 
-BASH_LS='{"command": "ls -la"}'
-
 # decision <guard output> — allow, ask or deny (no document is an allow).
 decision() {
   [[ -n "$1" ]] || { printf 'allow'; return; }
@@ -374,6 +372,22 @@ OUT="$(cd "$C3" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" 2>&1)"; RC=
 assert_eq "missing channel: exit 2" "2" "$RC"
 assert_eq "missing channel: says so" "yes" \
   "$(printf '%s' "$OUT" | grep -qF "host channel $HOST/canary is not on this host" && echo yes || echo no)"
+# A marker that records no links proves nothing: it is a refusal, not a pass.
+C5="$WORK/c5"
+make_consumer "$C5" stable
+sed -i '/^  "links": \[/,/^  \],/d' "$C5/.loom/install-metadata.json"
+OUT="$(cd "$C5" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" 2>&1)"; RC=$?
+assert_eq "marker without links: exit 2" "2" "$RC"
+assert_eq "marker without links: says so" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'records no links' && echo yes || echo no)"
+# A link into the channel whose target is gone is drift too.
+C6="$WORK/c6"
+make_consumer "$C6" stable
+rm "$C6/.loom/scripts" && ln -s "$HOST/stable/nonexistent-subdir" "$C6/.loom/scripts"
+OUT="$(cd "$C6" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" 2>&1)"; RC=$?
+assert_eq "dangling link: exit 2" "2" "$RC"
+assert_eq "dangling link: the path is named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF '.loom/scripts is a dangling link' && echo yes || echo no)"
 # Without jq the gate still reads the marker.
 mkdir -p "$WORK/nojq-bin"
 for b in git sed grep tr find sort head tail readlink cat sha256sum awk stat mv ln rm chmod cp mkdir bash env uname date dirname basename wc; do

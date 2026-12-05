@@ -741,14 +741,21 @@ if [[ -f "$LINKED_METADATA" ]] \
     elif [[ "$_lk_host_layout" != "$_lk_layout" ]]; then
         _lk_problems+=("this consumer is layout_version $_lk_layout; host channel $_lk_channel serves layout_version $_lk_host_layout")
     fi
+    _lk_nlinks=0
     while IFS= read -r _lk_link; do
         [[ -n "$_lk_link" ]] || continue
+        _lk_nlinks=$((_lk_nlinks + 1))
         if [[ ! -L "$REPO_ROOT/$_lk_link" ]]; then
             _lk_problems+=("$_lk_link is not a symlink")
         elif [[ "$(readlink "$REPO_ROOT/$_lk_link")" != "$_lk_host_dir/"* ]]; then
             _lk_problems+=("$_lk_link points at $(readlink "$REPO_ROOT/$_lk_link"), outside $_lk_host_dir")
+        elif [[ ! -d "$REPO_ROOT/$_lk_link" ]]; then
+            _lk_problems+=("$_lk_link is a dangling link: its target is not a directory under $_lk_host_dir")
         fi
     done < <(_linked_links)
+    if (( _lk_nlinks == 0 )); then
+        _lk_problems+=("the marker records no links, so nothing proves this consumer is linked to the host")
+    fi
     if (( ${#_lk_problems[@]} > 0 )); then
         err "This is a linked consumer and its layout no longer matches this host's install. Nothing was written."
         for _lk_problem in "${_lk_problems[@]}"; do

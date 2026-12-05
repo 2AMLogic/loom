@@ -35,8 +35,13 @@ pub(crate) struct InstallReport {
     /// already there, byte-identical, and for a dry run.
     pub(crate) installed: bool,
     pub(crate) dry_run: bool,
-    /// The channel this run pointed at the version.
+    /// The tree was already there, byte-identical; nothing of it was written.
+    pub(crate) already_installed: bool,
+    /// The channel this run actually moved onto the version (never on a dry run).
     pub(crate) activated: Option<String>,
+    /// What `--channel` came to, or `None` without the flag: moved, already
+    /// there, or (dry run) planned.
+    pub(crate) activation: Option<Activation>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -423,7 +428,9 @@ pub(crate) fn install_tree(
                 files,
                 installed: false,
                 dry_run: true,
-                activated: channel.map(str::to_string),
+                already_installed: false,
+                activated: None,
+                activation: channel.map(|_| Activation::Planned),
             });
         }
         let diff = tree_diff(staging.path(), &tree)?;
@@ -438,13 +445,25 @@ pub(crate) fn install_tree(
                 diff.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
             );
         }
+        // A verified tree still honours `--channel`: the documented two-step
+        // flow installs first and activates later. A dry run only plans it.
+        let (activated, activation) = match channel {
+            Some(name) => {
+                let outcome = activate_at(&host, version, name, dry_run)?;
+                let moved = (outcome.activation == Activation::Moved).then(|| name.to_string());
+                (moved, Some(outcome.activation))
+            }
+            None => (None, None),
+        };
         return Ok(InstallReport {
             version: version.to_string(),
             tree,
             files,
             installed: false,
-            dry_run: false,
-            activated: None,
+            dry_run,
+            already_installed: true,
+            activated,
+            activation,
         });
     }
 
@@ -466,12 +485,12 @@ pub(crate) fn install_tree(
         let _ = fs::remove_dir_all(&staging);
         return Err(e).with_context(|| format!("move the staged tree onto {}", tree.display()));
     }
-    let activated = match channel {
+    let (activated, activation) = match channel {
         Some(name) => {
-            activate_at(&host, version, name, false)?;
-            Some(name.to_string())
+            let outcome = activate_at(&host, version, name, false)?;
+            (Some(name.to_string()), Some(outcome.activation))
         }
-        None => None,
+        None => (None, None),
     };
     Ok(InstallReport {
         version: version.to_string(),
@@ -479,7 +498,9 @@ pub(crate) fn install_tree(
         files,
         installed: true,
         dry_run: false,
+        already_installed: false,
         activated,
+        activation,
     })
 }
 

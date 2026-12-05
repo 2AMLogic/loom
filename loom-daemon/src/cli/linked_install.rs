@@ -74,7 +74,12 @@ impl LinkedCommand {
             } => {
                 let report = host::install(Path::new(&root), channel.as_deref(), dry_run)?;
                 let tree = report.tree.display();
-                if report.dry_run {
+                if report.already_installed {
+                    println!(
+                        "Version {} is already installed at {tree}, byte-identical to this release",
+                        report.version
+                    );
+                } else if report.dry_run {
                     println!(
                         "Would install version {} ({} files, read-only) at {tree}",
                         report.version, report.files
@@ -84,16 +89,26 @@ impl LinkedCommand {
                         "Installed version {} ({} files, read-only) at {tree}",
                         report.version, report.files
                     );
-                } else {
-                    println!(
-                        "Version {} is already installed at {tree}, byte-identical to this release",
-                        report.version
-                    );
                 }
-                if let Some(channel) = &report.activated {
-                    println!("Channel {channel} -> versions/{}", report.version);
-                } else if let (true, Some(channel)) = (report.dry_run, channel) {
-                    println!("Would point channel {channel} at versions/{}", report.version);
+                if let (Some(channel), Some(activation)) = (&channel, &report.activation) {
+                    match activation {
+                        host::Activation::Moved => {
+                            let moved = report.activated.as_deref().unwrap_or(channel);
+                            println!("Channel {moved} -> versions/{}", report.version);
+                        }
+                        host::Activation::Unchanged => {
+                            println!(
+                                "Channel {channel} already points at versions/{}",
+                                report.version
+                            );
+                        }
+                        host::Activation::Planned => {
+                            println!(
+                                "Would point channel {channel} at versions/{}",
+                                report.version
+                            );
+                        }
+                    }
                 }
             }
             LinkedCommand::Activate {
@@ -198,7 +213,12 @@ pub(crate) fn run_init_link(
     println!("  Layout:     {}", linked::LAYOUT_VERSION);
     println!("\nDirectory symlinks ({}):", report.linked.len());
     for dir in linked::LINKS {
-        println!("  {} -> {}/{}/{}", dir.at, report.link_root, report.channel, dir.tree);
+        println!(
+            "  {} -> {}/{}",
+            dir.at,
+            linked::channel_dir(&report.link_root, &report.channel),
+            dir.tree
+        );
     }
     if !report.replaced.is_empty() {
         println!("\nPayload directories replaced by a link ({}):", report.replaced.len());
