@@ -25,13 +25,18 @@
 //! 3. Run the repo's `.loom/docs-post-stage.sh` hook (#13892) and stage the
 //!    worktree-relative paths it prints; any hook failure is fail-closed.
 //! 4. Nothing staged: release the lock and stop.
-//! 5. Pool pressure (#6135, #14162): at or above the threshold inside the
+//! 5. Step 3 bypass check (#16079): if `WORK_PLAN.md` is staged and its
+//!    `guide:plan-body` region changed with no `.loom-work-plan-receipt` (or
+//!    made a stamp-only edit to the region, matching #15220), fail closed
+//!    (discard the diff, release the lock, open no PR) naming Step 3's
+//!    `update_work_plan()`.
+//! 6. Pool pressure (#6135, #14162): at or above the threshold inside the
 //!    max-defer ceiling, discard the diff, release the lock and defer.
-//! 6. Commit, re-run Step 1's paged, fail-closed open-docs-PR check (#5615, #7354,
+//! 7. Commit, re-run Step 1's paged, fail-closed open-docs-PR check (#5615, #7354,
 //!    #15841), push.
-//! 7. `gh pr create` with the title, the label, the template body, the
+//! 8. `gh pr create` with the title, the label, the template body, the
 //!    #14204 receipt line read from the receipt file, and the footer.
-//! 8. Record telemetry before the lock goes (#6136), run the #14176
+//! 9. Record telemetry before the lock goes (#6136), run the #14176
 //!    closing-reference backstop, release the lock.
 //!
 //! The docs-guide lock is released on every exit, including the ones where
@@ -63,7 +68,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use super::guide_work_plan::{read_field, DocsWorktreeArgs};
+use super::guide_work_plan::{read_field, DocsWorktreeArgs, BODY_END, BODY_START, RECEIPT_FILE};
 use crate::cmd_out::{self, decode_json, CmdOutcome, Query};
 use crate::forge_call_stats::{ops, ForgeOp};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
@@ -83,7 +88,10 @@ const COMMIT_BODY: &str = "Automated document maintenance by Guide triage agent.
 const SENTINEL: &str = ".loom-managed";
 const POST_STAGE_HOOK: &str = ".loom/docs-post-stage.sh";
 const ARCHIVE_DIR: &str = "work_log";
-const FIXED_DOC_PATHS: [&str; 3] = ["WORK_LOG.md", "WORK_PLAN.md", "README.md"];
+const WORK_PLAN_PATH: &str = "WORK_PLAN.md";
+const FIXED_DOC_PATHS: [&str; 3] = ["WORK_LOG.md", WORK_PLAN_PATH, "README.md"];
+const PLAN_STAMP_PREFIX: &str = "_Generated: ";
+const PLAN_STAMP_SUFFIX: &str = " (snapshot; compare against live labels)_";
 const LOCK_SCRIPT: &str = ".loom/scripts/docs-guide-lock.sh";
 const TELEMETRY_SCRIPT: &str = ".loom/scripts/guide-docs-telemetry.sh";
 
@@ -496,6 +504,8 @@ fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
         writeln!(log, "No document changes to commit.")?;
         return Ok(());
     }
+    let receipt = read_work_plan_receipt(&env.docs_worktree);
+    verify_work_plan_region_receipt(env, &changed, receipt.as_ref())?;
 
     // Below the threshold there is nothing to decide and the merge clock is
     // never read.
@@ -526,8 +536,7 @@ fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
         }
         crate::write_scope::Verdict::Deny(reason) => bail!("guide create-docs-pr: {reason}"),
     };
-    let body =
-        render_pr_body(read_work_plan_receipt(&env.docs_worktree).as_ref(), &utc_stamp(Utc::now()));
+    let body = render_pr_body(receipt.as_ref(), &utc_stamp(Utc::now()));
     commit(env, log)?;
     match open_docs_pr(env, &target) {
         OpenDocsPr::None => {}
@@ -820,6 +829,180 @@ fn staged_paths(env: &DocsPrEnv) -> Result<Vec<String>> {
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect())
+}
+
+/// Extracted `guide:plan-body` region of a `WORK_PLAN.md` blob, mirroring
+/// #15220's `docs_only_fast_path_plan_region`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanRegion {
+    /// Neither marker line appears in the file.
+    Absent,
+    /// Exactly one `BODY_START` followed by one `BODY_END`, each alone on its
+    /// line; trailing empty lines trimmed to match bash `$()` normalization.
+    Present(Vec<String>),
+    /// Missing one marker, duplicated either marker, or end before start.
+    Malformed,
+}
+
+#[must_use]
+pub(crate) fn extract_plan_region(text: &str) -> PlanRegion {
+    let mut start_seen = false;
+    let mut end_seen = false;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line == BODY_START {
+            if start_seen {
+                return PlanRegion::Malformed;
+            }
+            start_seen = true;
+        } else if line == BODY_END {
+            if !start_seen || end_seen {
+                return PlanRegion::Malformed;
+            }
+            end_seen = true;
+        } else if start_seen && !end_seen {
+            lines.push(line.to_owned());
+        }
+    }
+    if !start_seen && !end_seen {
+        PlanRegion::Absent
+    } else if start_seen && end_seen {
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        PlanRegion::Present(lines)
+    } else {
+        PlanRegion::Malformed
+    }
+}
+
+/// True when `line` matches `strip_plan_stamp()`'s exact pattern (#13909):
+/// `^_Generated: .* \(snapshot; compare against live labels\)_$`.
+#[must_use]
+fn is_plan_stamp_line(line: &str) -> bool {
+    line.strip_prefix(PLAN_STAMP_PREFIX)
+        .is_some_and(|rest| rest.ends_with(PLAN_STAMP_SUFFIX))
+}
+
+/// Drop line 1 when it is the `_Generated: ...` stamp (#13909 / #15220).
+#[must_use]
+fn strip_plan_stamp(region: &[String]) -> &[String] {
+    match region.first() {
+        Some(first) if is_plan_stamp_line(first) => &region[1..],
+        _ => region,
+    }
+}
+
+/// How a staged `WORK_PLAN.md` diff affects the `guide:plan-body` region,
+/// mirroring #15220's `docs_only_fast_path_plan_check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanRegionChange {
+    /// First creation, deletion, no markers on either side, or byte-identical
+    /// region between markers (edit confined outside the region).
+    Unchanged,
+    /// Raw region changed, but the stamp-stripped body is unchanged (#15220
+    /// rejects stamp-only edits because `update_work_plan()` records `'current'`
+    /// and never writes one).
+    StampOnly,
+    /// The stamp-stripped body inside the `guide:plan-body` region changed.
+    BodyChanged,
+    /// Both `HEAD` and staged `WORK_PLAN.md` exist and at least one side has
+    /// markers, but markers were added, removed, or malformed.
+    MarkersChangedOrMalformed,
+}
+
+#[must_use]
+pub(crate) fn classify_plan_region_change(
+    base: Option<&str>,
+    staged: Option<&str>,
+) -> PlanRegionChange {
+    let (Some(base), Some(staged)) = (base, staged) else {
+        // First-ever creation (#14009) or deletion: not an in-place edit to an
+        // existing `guide:plan-body` region.
+        return PlanRegionChange::Unchanged;
+    };
+    match (extract_plan_region(base), extract_plan_region(staged)) {
+        (PlanRegion::Absent, PlanRegion::Absent) => PlanRegionChange::Unchanged,
+        (PlanRegion::Present(base_lines), PlanRegion::Present(staged_lines)) => {
+            if base_lines == staged_lines {
+                PlanRegionChange::Unchanged
+            } else if strip_plan_stamp(&base_lines) == strip_plan_stamp(&staged_lines) {
+                PlanRegionChange::StampOnly
+            } else {
+                PlanRegionChange::BodyChanged
+            }
+        }
+        _ => PlanRegionChange::MarkersChangedOrMalformed,
+    }
+}
+
+enum GitBlob<'a> {
+    Head(&'a str),
+    Index(&'a str),
+}
+
+fn git_read_optional_blob(env: &DocsPrEnv, blob: GitBlob<'_>) -> Result<Option<String>> {
+    let (exists_args, spec) = match blob {
+        GitBlob::Head(path) => (vec!["ls-tree", "-z", "HEAD", "--", path], format!("HEAD:{path}")),
+        GitBlob::Index(path) => {
+            (vec!["ls-files", "--cached", "-z", "--", path], format!(":{path}"))
+        }
+    };
+    let listed = checked(env.git_local(&exists_args)?, "git list WORK_PLAN.md")?;
+    if listed.stdout.is_empty() {
+        return Ok(None);
+    }
+    let shown = checked(env.git_local(&["show", &spec])?, &format!("git show {spec}"))?;
+    Ok(Some(String::from_utf8_lossy(&shown.stdout).into_owned()))
+}
+
+/// Step 3 bypass check (#16079): refuse to open a docs PR when the staged diff
+/// changes `WORK_PLAN.md`'s `guide:plan-body` region without a Step 3 receipt
+/// file (`.loom-work-plan-receipt`), or makes a stamp-only region edit (#15220).
+fn verify_work_plan_region_receipt(
+    env: &DocsPrEnv,
+    changed: &[String],
+    receipt: Option<&WorkPlanReceipt>,
+) -> Result<()> {
+    if !changed.iter().any(|path| path == WORK_PLAN_PATH) {
+        return Ok(());
+    }
+    let base = git_read_optional_blob(env, GitBlob::Head(WORK_PLAN_PATH))?;
+    let staged = git_read_optional_blob(env, GitBlob::Index(WORK_PLAN_PATH))?;
+    match classify_plan_region_change(base.as_deref(), staged.as_deref()) {
+        PlanRegionChange::Unchanged => Ok(()),
+        PlanRegionChange::StampOnly => fail_closed(
+            env,
+            format!(
+                "refusing to open docs PR: staged {WORK_PLAN_PATH} makes a stamp-only edit to \
+                 the `guide:plan-body` region — update_work_plan() (Step 3) records 'current' \
+                 and never writes a stamp-only update (#15220, #16079). Failing closed: \
+                 discarding this tick's staged docs diff, no docs PR. Run Step 3's \
+                 update_work_plan() instead of hand-editing {WORK_PLAN_PATH}."
+            ),
+        ),
+        PlanRegionChange::BodyChanged if receipt.is_none() => fail_closed(
+            env,
+            format!(
+                "refusing to open docs PR: staged {WORK_PLAN_PATH} changes the `guide:plan-body` \
+                 region but {RECEIPT_FILE} is absent (#16079). Failing closed: discarding this \
+                 tick's staged docs diff, no docs PR. Run Step 3's update_work_plan() (never \
+                 hand-edit the region or call `loom-daemon guide work-plan-splice` directly) so \
+                 the render-hash receipt is recorded before running `loom-daemon guide \
+                 create-docs-pr`."
+            ),
+        ),
+        PlanRegionChange::MarkersChangedOrMalformed if receipt.is_none() => fail_closed(
+            env,
+            format!(
+                "refusing to open docs PR: staged {WORK_PLAN_PATH} adds, removes, or malforms \
+                 the `guide:plan-body` markers with no {RECEIPT_FILE} (#15220, #16079). Failing \
+                 closed: discarding this tick's staged docs diff, no docs PR. Run Step 3's \
+                 update_work_plan() instead of hand-editing {WORK_PLAN_PATH}."
+            ),
+        ),
+        PlanRegionChange::BodyChanged | PlanRegionChange::MarkersChangedOrMalformed => Ok(()),
+    }
 }
 
 fn last_docs_merge_epoch(env: &DocsPrEnv) -> i64 {

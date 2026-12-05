@@ -1799,3 +1799,230 @@ fn the_port_matches_the_frozen_shell_oracle() {
         assert!(count > 0, "the corpus has no case {what}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Step 3 bypass check (#16079): refuse a changed `guide:plan-body` region
+// without a receipt, and refuse stamp-only region edits per #15220.
+// ---------------------------------------------------------------------------
+
+fn plan_with_region(stamp: &str, body: &str, footer: &str) -> String {
+    format!(
+        "# Work Plan\n\n<!-- guide:plan-body:start -->\n{stamp}\n{body}\n\
+         <!-- guide:plan-body:end -->\n\n{footer}\n"
+    )
+}
+
+const STAMP_BASE: &str =
+    "_Generated: 2026-11-23T21:49:26Z (snapshot; compare against live labels)_";
+const STAMP_HEAD: &str =
+    "_Generated: 2026-11-24T12:00:00Z (snapshot; compare against live labels)_";
+const REGION_BASE: &str = "## Ready\n\n- **#1**: First";
+const REGION_HEAD: &str = "## Ready\n\n- **#1**: First\n- **#2**: Second";
+
+fn commit_plan_in_fixture(fx: &Fixture, text: &str) {
+    fx.edit("WORK_PLAN.md", text);
+    git(&fx.wt, &["add", "--", "WORK_PLAN.md"]);
+    git(&fx.wt, &["commit", "-q", "-m", "seed work plan"]);
+}
+
+#[test]
+#[serial_test::serial]
+fn plan_body_region_changed_without_receipt_is_refused() {
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_HEAD, "Footer."));
+
+    let (result, _) = run(&fx.env());
+    let error = result
+        .expect_err("changed guide:plan-body region with no receipt must be refused")
+        .to_string();
+    assert!(error.contains("guide:plan-body"), "{error}");
+    assert!(error.contains(RECEIPT_FILE), "{error}");
+    assert!(error.contains("update_work_plan()"), "{error}");
+    assert_eq!(fx.tracked_changes(), "", "staged diff discarded");
+    assert_eq!(fx.commit_count(), 2, "no new commit");
+    assert!(
+        fx.calls().iter().all(|call| call.starts_with("lock:")),
+        "no forge call: {:?}",
+        fx.calls()
+    );
+    fx.assert_lock_released_once();
+    fx.assert_no_pr();
+}
+
+#[test]
+#[serial_test::serial]
+fn plan_body_region_changed_with_receipt_proceeds() {
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_HEAD, "Footer."));
+    fx.receipt("written", "6c47a827e98f");
+
+    let (result, _) = run(&fx.env());
+    result.unwrap();
+    assert_eq!(fx.committed_files(), "WORK_PLAN.md\n");
+    assert_eq!(
+        receipt_lines(&fx.pr_body()),
+        vec!["- **WORK_PLAN check**: written (render-hash 6c47a827e98f".to_string()]
+    );
+    fx.assert_lock_released_once();
+}
+
+#[test]
+#[serial_test::serial]
+fn plan_body_region_untouched_without_receipt_proceeds() {
+    // Case A: WORK_PLAN.md edited only outside the `guide:plan-body` markers.
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_BASE, REGION_BASE, "Footer updated."));
+
+    let (result, _) = run(&fx.env());
+    result.unwrap();
+    assert_eq!(fx.committed_files(), "WORK_PLAN.md\n");
+    assert_eq!(
+        receipt_lines(&fx.pr_body()),
+        vec!["- **WORK_PLAN check**: NOT RUN (render-hash none".to_string()]
+    );
+    fx.assert_lock_released_once();
+
+    // Case B: WORK_PLAN.md untouched; only WORK_LOG.md edited.
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    fx.edit("WORK_LOG.md", edited_work_log());
+
+    let (result, _) = run(&fx.env());
+    result.unwrap();
+    assert_eq!(fx.committed_files(), "WORK_LOG.md\n");
+    assert_eq!(
+        receipt_lines(&fx.pr_body()),
+        vec!["- **WORK_PLAN check**: NOT RUN (render-hash none".to_string()]
+    );
+    fx.assert_lock_released_once();
+}
+
+#[test]
+#[serial_test::serial]
+fn stamp_only_edit_to_plan_body_region_is_refused_matching_15220() {
+    // Without a receipt: refused.
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_BASE, "Footer."));
+
+    let (result, _) = run(&fx.env());
+    let error = result
+        .expect_err("stamp-only edit with no receipt must be refused per #15220")
+        .to_string();
+    assert!(error.contains("stamp-only"), "{error}");
+    assert!(error.contains("update_work_plan()"), "{error}");
+    assert_eq!(fx.tracked_changes(), "");
+    assert_eq!(fx.commit_count(), 2);
+    fx.assert_lock_released_once();
+    fx.assert_no_pr();
+
+    // Even with a receipt present: #15220 rejects stamp-only edits unconditionally
+    // because update_work_plan() records 'current' and never writes one.
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_BASE, "Footer."));
+    fx.receipt("written", "6c47a827e98f");
+
+    let (result, _) = run(&fx.env());
+    let error = result
+        .expect_err("stamp-only edit even with a receipt must be refused per #15220")
+        .to_string();
+    assert!(error.contains("stamp-only"), "{error}");
+    assert!(error.contains("update_work_plan()"), "{error}");
+    assert_eq!(fx.tracked_changes(), "");
+    assert_eq!(fx.commit_count(), 2);
+    fx.assert_lock_released_once();
+    fx.assert_no_pr();
+}
+
+#[test]
+#[serial_test::serial]
+fn malformed_plan_body_markers_without_receipt_are_refused() {
+    for bad in [
+        "# Work Plan\n\nNo markers left.\n",
+        "# Work Plan\n\n<!-- guide:plan-body:start -->\n<!-- guide:plan-body:start -->\n<!-- guide:plan-body:end -->\n",
+        "# Work Plan\n\n<!-- guide:plan-body:end -->\n<!-- guide:plan-body:start -->\n",
+    ] {
+        let fx = Fixture::new();
+        commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+        fx.edit("WORK_PLAN.md", bad);
+
+        let (result, _) = run(&fx.env());
+        let error = result
+            .expect_err("malformed or stripped markers without a receipt must be refused")
+            .to_string();
+        assert!(error.contains("guide:plan-body"), "{error}");
+        assert!(error.contains("update_work_plan()"), "{error}");
+        assert_eq!(fx.tracked_changes(), "");
+        assert_eq!(fx.commit_count(), 2);
+        fx.assert_lock_released_once();
+        fx.assert_no_pr();
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn first_creation_of_work_plan_with_markers_without_receipt_proceeds() {
+    let fx = Fixture::new();
+    git(&fx.wt, &["rm", "-q", "WORK_PLAN.md"]);
+    git(&fx.wt, &["commit", "-q", "-m", "remove work plan"]);
+    fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_HEAD, "Footer."));
+
+    let (result, _) = run(&fx.env());
+    result.unwrap();
+    assert_eq!(fx.committed_files(), "WORK_PLAN.md\n");
+    fx.assert_lock_released_once();
+}
+
+#[test]
+fn classify_plan_region_change_mirrors_15220_semantics() {
+    let base_stamped = plan_with_region(STAMP_BASE, REGION_BASE, "Footer.");
+    let base_trailing_blank = format!(
+        "# Work Plan\n\n<!-- guide:plan-body:start -->\n{STAMP_BASE}\n{REGION_BASE}\n\n\
+         <!-- guide:plan-body:end -->\n\nFooter.\n"
+    );
+    let base_unstamped = format!(
+        "# Work Plan\n\n<!-- guide:plan-body:start -->\n{REGION_BASE}\n\
+         <!-- guide:plan-body:end -->\n\nFooter.\n"
+    );
+    let head_stamp_only = plan_with_region(STAMP_HEAD, REGION_BASE, "Footer.");
+    let head_body_changed = plan_with_region(STAMP_BASE, REGION_HEAD, "Footer.");
+    let head_non_stamp_line1 = format!(
+        "# Work Plan\n\n<!-- guide:plan-body:start -->\n_Not a stamp_\n{REGION_BASE}\n\
+         <!-- guide:plan-body:end -->\n\nFooter.\n"
+    );
+
+    assert_eq!(
+        classify_plan_region_change(Some(&base_stamped), Some(&base_trailing_blank)),
+        PlanRegionChange::Unchanged,
+        "trailing blank lines inside the region normalize like bash $()"
+    );
+    assert_eq!(
+        classify_plan_region_change(Some(&base_stamped), Some(&head_stamp_only)),
+        PlanRegionChange::StampOnly
+    );
+    assert_eq!(
+        classify_plan_region_change(Some(&base_unstamped), Some(&head_stamp_only)),
+        PlanRegionChange::StampOnly,
+        "adding only the generated-at stamp without changing the body is a stamp-only edit"
+    );
+    assert_eq!(
+        classify_plan_region_change(Some(&base_stamped), Some(&head_body_changed)),
+        PlanRegionChange::BodyChanged
+    );
+    assert_eq!(
+        classify_plan_region_change(Some(&base_stamped), Some(&head_non_stamp_line1)),
+        PlanRegionChange::BodyChanged,
+        "a non-matching line 1 is body content, never stripped as a stamp"
+    );
+    assert_eq!(
+        extract_plan_region(
+            "inline <!-- guide:plan-body:start --> and <!-- guide:plan-body:end -->\n"
+        ),
+        PlanRegion::Absent,
+        "markers must appear alone on their own lines, matching #15220 awk ^...$"
+    );
+}
