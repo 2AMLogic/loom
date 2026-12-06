@@ -11962,16 +11962,27 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # run the NAMED builtin in the current shell, so they are skipped (with the
 # options `command` takes; -v and -V only print) and the directory change is
 # this shell own, as it is for the bare word.
-function dirstack_word(toks, m,    j, w) {
-    PDW_IDX = 0
+function dirstack_word(toks, m,    j, w, o) {
+    PDW_IDX = 0; PDW_UNK = 0
     for (j = 1; j <= m; j++) {
         w = cmdword_static(toks[j])
         if (CMDW_UNKNOWN) return ""
         if (w == "builtin") continue
         if (w == "command") {
-            while (j < m && toks[j + 1] ~ /^-/) {
+            # Options bash accepts for `command` (-p, -v, -V, clusters of
+            # them, `--` ends options). Option words are normalised through
+            # cmdword_static(), so a quoted spelling reads like the bare one.
+            # -v / -V only print (nothing runs); an invalid option is an
+            # error (nothing runs); a word that depends on runtime state
+            # cannot be proven, so the cwd of the segment becomes unknown.
+            while (j < m) {
+                o = cmdword_static(toks[j + 1])
+                if (CMDW_UNKNOWN) { PDW_UNK = 1; return "" }
+                if (o == "--") { j++; break }
+                if (o !~ /^-./) break
+                if (o !~ /^-[pvV]+$/) return ""
                 j++
-                if (toks[j] ~ /[vV]/) return ""
+                if (o ~ /[vV]/) return ""
             }
             continue
         }
@@ -12200,8 +12211,21 @@ function dirstack_word(toks, m,    j, w) {
             # tracker kept the old one, so a later RELATIVE write was judged
             # against a directory the shell had already left.
             pdw = dirstack_word(toks, m)
+            if (PDW_UNK) pend_unknown = 1   # unprovable `command` option word
             if (!testseg[i] && pdw == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                emit_redirs(curcwd)   # this command redirections open in the incoming cwd
+                # Arguments: `-n` edits the stack only (no directory change);
+                # `+N` / `-N` / any other dash word is uncertain -> unknown.
+                pnflag = 0; pother = 0
+                for (pk = PDW_IDX + 1; pk <= m; pk++) {
+                    pa = cmdword_static(toks[pk])
+                    if (CMDW_UNKNOWN) pother = 1
+                    else if (pa == "-n") pnflag = 1
+                    else if (pa ~ /^[-+]/) pother = 1
+                }
+                if (pother) { curcwd = UNK; pd_depth = 0 }
+                else if (pnflag) { if (pd_depth > 0) pd_depth-- }
+                else if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer

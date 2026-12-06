@@ -2717,6 +2717,22 @@ assert_allow "write-confinement (#16962 control): CWD=worktree, a pushd named as
     "echo pushd \"$_P16962_MAIN\"; echo hi > evil.sh" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962 control): CWD=worktree, a quoted \"pushd\" -n <dir> changes the stack only, so the relative write stays in the worktree" \
     "\"pushd\" -n \"$_P16962_MAIN\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+
+# 6. Judge round 1 (PR #16995). A popd keeps its own redirections (opened in
+#    the incoming cwd), `popd -n` edits the stack without changing directory,
+#    and `command` options follow bash: quoted valid options, `--`, invalid.
+assert_deny "write-confinement (#16962): cwd=main, a quoted \"popd\" keeps its own redirection target (opened in the incoming cwd)" \
+    "pushd /tmp >/dev/null; \"popd\" > $_P16962_MAIN/evil.sh" "$_P16962_MAIN"
+assert_allow "write-confinement (#16962): CWD=worktree, popd -n after pushd keeps the current directory" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; \"popd\" -n >/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): CWD=worktree, popd +1 is uncertain, so a later relative write fails closed" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd +1 >/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): CWD=worktree, command '-p' (quoted valid option) pushd is tracked" \
+    "command '-p' pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): CWD=worktree, command -- pushd honours the option terminator" \
+    "command -- pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): CWD=worktree, command with an invalid option runs nothing, so cwd is unchanged" \
+    "command -x pushd \"$_P16962_MAIN\" 2>/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
 rm -rf "$_P16962_OUT"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
