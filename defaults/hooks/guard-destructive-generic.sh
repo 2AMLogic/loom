@@ -11233,7 +11233,9 @@ rm_scope_literal_same_command_resolve() {
 # parse_force_ops' SEP convention) per recognized write idiom found in $1:
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
-#     recognized and EXCLUDED — it never writes a file.
+#     recognized and EXCLUDED — it never writes a file. An operator GLUED to
+#     the word before it (`src>file`, `src>>file`, bare `src>` then its
+#     operand) is recognized as well (#16829, emit_glued_gt()).
 #   - `tee <file>...`            — every non-flag argument is a target.
 #   - `sed -i ... <script> <file>...` — only when an -i/-i* flag is present;
 #     the FIRST non-flag argument is assumed to be the sed script, the rest
@@ -11436,7 +11438,89 @@ _extract_write_targets_scan() {
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
-function emit_redirs(cwd,   j, k, mt, op, closed) {
+#
+# GLUED OPERATOR (#16829): bash splits `WORD>target` at the operator, so
+# `cat src>MAIN/f`, `cat src> MAIN/f` and `cat src>> MAIN/f` are the same write
+# as the spaced control -- but the whitespace split keeps each of them inside one
+# token, where the token-START patterns below never see the operator. Each such
+# token also goes through emit_glued_gt(), which prints the operand.
+#
+# That pass is ADDITIVE: it never rewrites toks[]/mtoks[]. Really splitting the
+# token would hand the detached `>` and its operand to the tee / sed -i / cp-mv
+# / mkdir operand loops below, and cp/mv take their destination from the LAST
+# operand -- `cp s MAIN/p>/dev/null` would flip from DENY (the glued token is
+# last) to ALLOW (`/dev/null` would be last).
+# emit_glued_gt(cwd, j) -- print the operand of every output operator glued to
+# the word before it, inside token j (#16829). Reads mtoks[j], so a `>` that is
+# quoted data, or sits in `(( ))` / `[[ ]]`, is already a masked byte and can
+# never match. Two further `>` bytes are data rather than an operator, both
+# tracked in ONE forward walk over the token (per-character access is by
+# ARRAY, never substr() -- the one-true-awk makes each substr() walk the
+# string, the same O(n^2) hazard #16488/#16267 removed elsewhere in this file):
+#   * backslash-escaped (`\>`), the byte mask_gt() deliberately leaves
+#     unmasked outside quotes;
+#   * inside an open `${` (`${x%>}`, `${x:-a>b}`): bash reads the expansion as
+#     ONE word. A `{` with no `$` in front of it is a brace group or a brace
+#     expansion, where bash DOES redirect (`{a>b}` writes `b}`), so only
+#     `${` opens the span and only `}` closes it.
+# The caller has already decided that the first literal `>` is NOT at position
+# 1: a token that starts with an operator belongs to the token-START arms of
+# emit_redirs() alone. `>&` (dup to fd), a `>(` process substitution other than
+# tee and a run of three or more `>` emit nothing, the same exclusions the
+# attached-form arm applies. A bare glued `WORD>` takes its operand from the
+# next token, and bash ends the operand word at the next operator, so a later
+# `>` in the same token opens another redirection (`echo a>b>c` writes both).
+function emit_glued_gt(cwd, j,   mt, t, n, C, q, isesc, nextesc, xd, op, runlen) {
+    mt = mtoks[j]; t = toks[j]
+    n = split(mt, C, "")    # C[q] is character q of mt; positions index t too
+    nextesc = 0; xd = 0; op = 0
+    for (q = 1; q <= n; q++) {
+        isesc = nextesc
+        if (isesc) nextesc = 0
+        else if (C[q] == "\\") nextesc = 1
+        if (isesc) continue
+        if (C[q] == "$" && q < n && C[q+1] == "{") { xd++; q++; continue }
+        if (C[q] == "}" && xd > 0) xd--
+        if (xd > 0 || C[q] != ">") continue
+        if (op > 0) print_glued_operand(cwd, j, substr(t, op, q - op), runlen)
+        runlen = 0
+        while (q + runlen <= n && C[q + runlen] == ">") runlen++
+        op = q + runlen
+        q = op - 1
+        # `WORD>(tee`: a process substitution into tee, whose operands are
+        # the write targets (#13814) -- read them from the following tokens
+        # through the same loop the token-START `>(tee` arm uses.
+        if (runlen <= 2 && substr(mt, op) == "(tee") {
+            emit_tee_operands(cwd, j)
+            return
+        }
+    }
+    if (op > 0) print_glued_operand(cwd, j, substr(t, op), runlen)
+}
+# print_glued_operand(cwd, j, rest, runlen) -- one operand of emit_glued_gt().
+function print_glued_operand(cwd, j, rest, runlen) {
+    if (runlen > 2) return
+    if (rest == "") {
+        if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) print cwd SEP resolve_var_q(toks[j+1])
+    } else if (rest !~ /^[&(]/) {
+        print cwd SEP resolve_var_q(rest)
+    }
+}
+# emit_tee_operands(cwd, j) -- the write targets of a `>(tee F ...)` process
+# substitution whose operator token is j: every operand up to the closing
+# parenthesis. Shared by the token-START arm of emit_redirs() and by the
+# glued operator emit_glued_gt() reads (#16829).
+function emit_tee_operands(cwd, j,   k, op, closed) {
+    for (k = j + 1; k <= m; k++) {
+        if (toks[k] == "") continue
+        op = toks[k]
+        closed = (op ~ /\)$/)
+        sub(/\)+$/, "", op)
+        if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
+        if (closed) break
+    }
+}
+function emit_redirs(cwd,   j, mt, op) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
@@ -11452,14 +11536,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Output process substitution into tee (`>(tee F ...)`,
             # #13814): not a file named `(tee`, but its operands ARE
             # write targets, so emit them to keep nested writes judged.
-            for (k = j + 1; k <= m; k++) {
-                if (toks[k] == "") continue
-                op = toks[k]
-                closed = (op ~ /\)$/)
-                sub(/\)+$/, "", op)
-                if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
-                if (closed) break
-            }
+            emit_tee_operands(cwd, j)
             continue
         }
         if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
@@ -11468,6 +11545,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             op = toks[j]
             sub(/^[0-9]*>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
+        } else if (index(mt, ">") > 1) {
+            # Glued form (`src>file`, `src>>file`, bare `src>`): the first
+            # literal `>` is not at position 1, so no arm above saw it.
+            emit_glued_gt(cwd, j)
         }
     }
 }
@@ -12120,14 +12201,17 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             }
 
-            # >/>>  redirection — token-boundary detection only (never a
+            # >/>>  redirection — token-START detection only here (never a
             # mid-token char scan), so scanning stays anchored to whitespace
             # boundaries rather than manufacturing a target out of a `>`
             # sitting inside an already-multi-char token. The MATCH test reads
             # mtoks[] (quote-masked, #4245) so a `>` that is only quoted DATA
             # can never match as an operator; the actual target text is still
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
-            # confirmed.
+            # confirmed. The one exception is INSIDE emit_redirs(): an
+            # operator glued to the preceding word (#16829), which no
+            # token-START pattern can see, is read by emit_glued_gt() off the
+            # same mtoks[].
             emit_redirs(curcwd)
         }
     }'
