@@ -2551,7 +2551,7 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #
 # Forward-ported from rjwalters/repo@96c5b0cc (tag v0.27.3), commit
 # 7969331c85d80581c36a3beb960ed7ef73fe4459 ("guard: recognise disguised cd
-# spellings in the cwd trackers (#600)"): _CDWORD_AWK below is that commit's
+# spellings in the cwd trackers (#600)"): _CMDWORD_AWK below is that commit's
 # recognizer. Integration adaptations (everything else is verbatim):
 #   - per-character access is by split(s, C, "") arrays, never substr(s, i, 1)
 #     (#16267: a substr-per-character walk is O(n^2) on the one-true-awk, and
@@ -2609,9 +2609,18 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
 # calls this recognizer, so a grouped cd it already tracks stays tracked.
 #
+# TWO LITERALS (#17023). The recognizer is _CMDWORD_AWK, the literal right
+# below. The five segment helpers the cwd trackers use with it -- cwd_qsplit()
+# and its word list, cd_seg_class() and cmdw_unmask() -- are _CDSEG_AWK, the
+# next literal, and _CDWORD_AWK right after it is the two concatenated: what
+# parse_force_ops, resolve_stash_cwd and _extract_write_targets_scan load,
+# byte for byte what this one literal held before. A program that needs only
+# the command-word recognizer loads _CMDWORD_AWK alone (_CDSEG_AWK's header
+# says why the split exists).
+#
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
-_CDWORD_AWK='
+_CMDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
 function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     SQ = sprintf("%c", 39)
@@ -2767,7 +2776,32 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
         if (i > n) return n + 1
     }
 }
-# A complete preceding command can contain quoted arguments, escaped bytes,
+'
+
+# =============================================================================
+# THE SEGMENT HALF OF THE cwd TRACKERS' SHARED BLOCK (split out, #17023)
+#
+# repo#600's recognizer (_CMDWORD_AWK above) is used by the cwd trackers
+# together with five helpers that read a whole SEGMENT: cwd_word_list_re() /
+# cwd_boundary_text() / cwd_qsplit() (where a `[[ ]]` or `(( ))` expression
+# ends) and cd_seg_class() / cmdw_unmask() (the command position of one
+# segment). They live here, and _CDWORD_AWK right below is both halves in the
+# order the single literal always had, so parse_force_ops, resolve_stash_cwd
+# and _extract_write_targets_scan load exactly the program text they did.
+#
+# Why the split: skip_assign_words() is the ONE assignment-word recognizer,
+# and #17023 gave it consumers that need nothing else from this block -- the
+# rm-target scan and the segment-parsed, command-word-anchored dispatches.
+# Each of those dispatches hands its program to `awk` as ONE argv string (the
+# rm-target scan loads it with _run_awk_prog), and the whole block brought
+# them to within a hair of the 32 KiB awk-argv ratchet (#16766); a temp file
+# per call instead cost four mktemp-and-cleanup subshells on every guarded
+# command. Those consumers load _CMDWORD_AWK alone (_ASSIGNPREFIX_AWK is built
+# on it).
+#
+# NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
+# =============================================================================
+_CDSEG_AWK='# A complete preceding command can contain quoted arguments, escaped bytes,
 # and a simple $(command args). Match the whole segment so a partial escape,
 # quote or substitution at a qsplit boundary cannot establish the next one.
 # This only proves where to resume looking for conditions. The cwd and
@@ -2923,8 +2957,49 @@ function cmdw_unmask(s) {
     return s
 }
 '
+# Both halves, in the order the single literal always had: what the cwd
+# trackers load (see the TWO LITERALS note above _CMDWORD_AWK).
+_CDWORD_AWK="$_CMDWORD_AWK""$_CDSEG_AWK"
 # Shell-side spelling of unknown_cwd() above -- the two MUST stay byte-equal.
 _LOOM_UNKNOWN_CWD=$'\016LOOM_UNKNOWN_CWD'
+
+# =============================================================================
+# COMMAND WORD PAST AN ASSIGNMENT PREFIX (shared, #17023)
+#
+# bash runs the command that follows a simple command's leading `NAME=value`
+# words (`X=a printenv X` prints `a`), so those words can sit in front of every
+# guarded command, in the spelling every environment-prefix user types. The cwd
+# trackers already step over them (cd_seg_class() -> skip_assign_words()), but
+# the rm-target extractor and the segment-parsed, command-word-anchored ask and
+# lifecycle dispatches used to read the FIRST word of a segment as its command
+# word. So `X=a rm -rf /opt/vendor/x`, `X=a systemctl stop x` and `X=a halt`
+# were none of them recognised, while each unprefixed twin denied / asked
+# (#17023).
+#
+# after_assign_words(s) is the one step they all share: `s` with its leading
+# assignment words removed, measured by skip_assign_words() -- the ONE
+# recognizer the cwd trackers use (_CMDWORD_AWK, which this snippet loads
+# ahead of it), so no scanner can disagree with another on
+# where an assignment word ends (a quoted, escaped or substituted value that
+# carries a space does not end it). A segment that is nothing but assignments
+# comes back UNCHANGED: there is no command word to find, and the caller's
+# handling of such a segment is what it was.
+#
+# Callers apply it on either side of their `sudo` strip, because bash runs
+# `X=a sudo rm …` and `sudo X=a rm …` alike. Whatever follows the prefix flows
+# into the dispatch each caller already had, so a prefixed command is judged
+# exactly as its unprefixed twin is. Only a leading assignment word changes
+# what a caller sees: without one the command word is the word it always was,
+# so every verdict reachable without an assignment prefix is unchanged too.
+# =============================================================================
+_ASSIGNPREFIX_AWK="$_CMDWORD_AWK"'
+# after_assign_words(s) -- s without its leading NAME=value assignment words
+# (unchanged when nothing follows them).
+function after_assign_words(s,   off) {
+    off = skip_assign_words(s)
+    return (off <= length(s)) ? substr(s, off) : s
+}
+'
 
 # =============================================================================
 # COMMAND-PREFIX WORDS (shared, #15523) — cmd_is_keyword() / cmd_is_launcher()
@@ -9663,9 +9738,11 @@ fi
 # because both are "<word> halt".
 #
 # So we segment-parse instead, mirroring extract_rm_targets(): split the command
-# on ; | & && || and newline, strip a leading sudo/env wrapper from each segment,
-# and deny only when a segment's *command word* (first token) is exactly a
-# lifecycle word — or is `az`/`gcloud` with a `delete` subcommand token. This
+# on ; | & && || and newline, strip a leading sudo/env wrapper from each segment
+# (and the shell's own `NAME=value` assignment prefix, which bash steps over the
+# same way -- #17023, _ASSIGNPREFIX_AWK), and deny only when a segment's
+# *command word* (first token) is exactly a lifecycle word — or is `az`/`gcloud`
+# with a `delete` subcommand token. This
 # distinguishes `sudo halt` (command word = halt) from `will halt` (command word
 # = echo/other) and from `--instance-initiated-shutdown-behavior` (not a command
 # word at all). The scan runs against COMMAND_NO_COMMENT so a lifecycle/cloud
@@ -9676,14 +9753,19 @@ fi
 lifecycle_or_cloud_reason() {
     # Emit a deny reason (one per line) for every segment whose command word is a
     # system-lifecycle command or an az/gcloud delete. Portable awk only.
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_ASSIGNPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
+            # #17023: the command word is read past leading `NAME=value` words
+            # (bash runs the command that follows them), on either side of the
+            # sudo strip, so `X=a halt` and `sudo X=a halt` deny like `halt`.
+            seg = after_assign_words(seg)
             sub(/^sudo[ \t]+/, "", seg)
+            seg = after_assign_words(seg)
             # Strip a leading `env` wrapper, then loop-strip the env flags and
             # NAME=value assignments a shell resolves past before the command
             # word, so `env FOO=bar halt` resolves to command word `halt` (not
@@ -10017,9 +10099,12 @@ _extract_rm_targets_awk() {
     # not `-v` -- the one-true-awk (macOS) rejects a newline in a `-v` value
     # ("newline in string") and this pass then fails closed as masker-failed.
     # Same repair as resolve_primary_mutations() (#16475).
+    #
+    # #17023: the program also loads _ASSIGNPREFIX_AWK so scan_rm_line() reads
+    # its command word past an assignment prefix (see that snippet's header).
     printf '%s' "$1" | RM_BUILTIN_NAMES="$(compgen -b)" \
         _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
-        -v initial_options="$5" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+        -v initial_options="$5" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_ASSIGNPREFIX_AWK"'
     BEGIN {
         scan_env = 0
         builtin_names = ENVIRON["RM_BUILTIN_NAMES"]
@@ -10519,8 +10604,17 @@ _extract_rm_targets_awk() {
                 else break
             }
             sub(/^[ \t]+/, "", seg)
+            # AN ASSIGNMENT PREFIX (#17023). bash runs the command that follows
+            # leading `NAME=value` words, and the ^cd / ^rm tests below key on
+            # the first word of the segment, so `X=a rm -rf …` was never an rm
+            # to them, nor `X=a cd …` a cd, nor `X=a helper` a call. The words
+            # are stepped over here, on either side of the sudo strip (`X=a sudo
+            # rm …` and `sudo X=a rm …` run alike); what follows flows into the
+            # dispatch unchanged and is judged as its unprefixed twin.
+            seg = after_assign_words(seg)
             sudo = sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
+            seg = after_assign_words(seg)
             # Grouping: `{ ` runs in the current shell (stripped); `(` and `$(`
             # open a subshell whose cd never leaks out, so save the state on
             # each open paren and restore it on each close (#12082 analogue).
@@ -14535,7 +14629,11 @@ done
 # az-delete false positive: segment-parse the command with qsplit() (quote-aware,
 # #3755) instead of scanning raw substrings, strip a leading sudo/env wrapper
 # per segment, and ask ONLY when a segment's actual command word is `systemctl`
-# AND its very next token is restart/stop/disable. A quoted `|` inside
+# AND its very next token is restart/stop/disable. The command word is read
+# past a leading `NAME=value` assignment prefix too (#17023, _ASSIGNPREFIX_AWK):
+# bash runs the command that follows those words, so `X=a systemctl stop x` asks
+# like its unprefixed twin.
+# A quoted `|` inside
 # `grep`/`jq` arguments (no `$(`/backtick) is inert to qsplit(), so both example
 # commands above stay a single `grep`/`jq` segment — command word never
 # resolves to `systemctl` — and no longer false-ask. A genuine invocation
@@ -14549,14 +14647,21 @@ done
 # an attempt at a general-purpose fix for the whole ASK_PATTERNS family.
 # =============================================================================
 systemctl_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_ASSIGNPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
+            # #17023: the command word is read past leading `NAME=value` words
+            # (bash runs the command that follows them), on either side of the
+            # sudo strip, so `X=a systemctl stop x` asks like its unprefixed
+            # twin. ssh_cat_ask_reason() and printenv_ask_reason() below share
+            # the step (_ASSIGNPREFIX_AWK).
+            seg = after_assign_words(seg)
             sub(/^sudo[ \t]+/, "", seg)
+            seg = after_assign_words(seg)
             # Strip a leading `env` wrapper + its flags/assignments, mirroring
             # lifecycle_or_cloud_reason() (#3586), so `env FOO=bar systemctl
             # restart x` still resolves its command word to `systemctl`.
@@ -14609,14 +14714,18 @@ fi
 # anything else) always misses the allowlist and keeps asking.
 # =============================================================================
 ssh_cat_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_ASSIGNPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
+            # #17023: command word read past leading `NAME=value` words, on
+            # either side of the sudo strip (see systemctl_ask_reason()).
+            seg = after_assign_words(seg)
             sub(/^sudo[ \t]+/, "", seg)
+            seg = after_assign_words(seg)
             # Strip a leading `env` wrapper + its flags/assignments, mirroring
             # systemctl_ask_reason() above (#3586), so `env FOO=bar cat
             # ~/.ssh/id_rsa` still resolves its command word to `cat`.
@@ -14694,14 +14803,18 @@ fi
 # allowed.
 # =============================================================================
 printenv_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_ASSIGNPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
+            # #17023: command word read past leading `NAME=value` words, on
+            # either side of the sudo strip (see systemctl_ask_reason()).
+            seg = after_assign_words(seg)
             sub(/^sudo[ \t]+/, "", seg)
+            seg = after_assign_words(seg)
             # Strip a leading `env` wrapper + its flags/assignments, mirroring
             # systemctl_ask_reason()/ssh_cat_ask_reason() above (#3586), so
             # `env FOO=bar printenv LOOM_TOKEN_NAME` still resolves its

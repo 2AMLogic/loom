@@ -182,6 +182,29 @@ assert_ask "Ask (not deny) for aws ec2 terminate-instances (#3593)" \
 assert_ask "Ask (not deny) for gcloud ... delete (#4216)" \
     "gcloud compute instances delete my-instance"
 
+# #17023: the lifecycle scan below is segment-parsed and reads the segment's
+# command word, and bash runs the command that follows leading `NAME=value`
+# words. Each prefixed spelling here ALLOWED on main @ 2189d569e while its
+# unprefixed twin denied / asked. The command word is now read past the
+# assignment words, on either side of `sudo`.
+assert_deny "Block X=a halt (#17023)" \
+    "X=a halt"
+
+assert_deny "Block X=a shutdown (#17023)" \
+    "X=a shutdown -h now"
+
+assert_deny "Block X=a init 0 (#17023)" \
+    "X=a init 0"
+
+assert_deny "Block X=a sudo halt (#17023)" \
+    "X=a sudo halt"
+
+assert_deny "Block sudo X=a halt (#17023)" \
+    "sudo X=a halt"
+
+assert_ask "Ask (not deny) for X=a gcloud ... delete (#17023, #4216)" \
+    "X=a gcloud compute instances delete my-instance"
+
 assert_deny "Block docker system prune" \
     "docker system prune -af"
 
@@ -1181,6 +1204,32 @@ assert_ask "Ask for systemctl restart with a later quoted argument (#5214)" \
 assert_ask "Ask for env-wrapped systemctl restart (#5214)" \
     "env FOO=bar systemctl restart nginx"
 
+# #17023: the command word is read past a shell assignment prefix. bash runs
+# the command that follows leading `NAME=value` words, and this check only ever
+# looked at toks[1], so each prefixed spelling below ALLOWED on main @
+# 2189d569e. The prefix is stepped over on either side of `sudo`, and before
+# the `env` wrapper's own flags and assignments.
+assert_ask "Ask for X=a systemctl stop (#17023)" \
+    "X=a systemctl stop loom-daemon"
+
+assert_ask "Ask for X=a systemctl restart (#17023)" \
+    "X=a systemctl restart nginx"
+
+assert_ask "Ask for X=a systemctl disable (#17023)" \
+    "X=a systemctl disable sshd"
+
+assert_ask "Ask for X=a sudo systemctl stop (#17023)" \
+    "X=a sudo systemctl stop apache2"
+
+assert_ask "Ask for sudo X=a systemctl stop (#17023)" \
+    "sudo X=a systemctl stop apache2"
+
+assert_ask "Ask for X=a env-wrapped systemctl restart (#17023)" \
+    "X=a env FOO=bar systemctl restart nginx"
+
+assert_ask "Ask for X=a systemctl stop after ; separator (#17023)" \
+    "foo; X=a systemctl stop apache2"
+
 # #5214: `systemctl restart`/`stop`/`disable` merely appearing as quoted SEARCH
 # TEXT inside a grep/jq argument (not an actual invocation) must not ask. These
 # are the exact two commands from the issue report.
@@ -1226,6 +1275,14 @@ assert_allow "Allow cat .ssh/authorized_keys (no secret material, #5824)" \
 assert_ask "Ask for cat .ssh/notes.txt (unrecognized filename, #5824)" \
     "cat ~/.ssh/notes.txt"
 
+# #17023: the same command-word step for the ssh_cat scan -- `X=a cat` was
+# allowed on main @ 2189d569e while its unprefixed twin asked.
+assert_ask "Ask for X=a cat .ssh (#17023)" \
+    "X=a cat ~/.ssh/id_rsa"
+
+assert_ask "Ask for X=a cat .ssh/notes.txt (unrecognized filename, #17023)" \
+    "X=a cat ~/.ssh/notes.txt"
+
 # #6245: printenv of a genuinely secret-bearing TOKEN/SECRET/KEY-named var
 # still asks — the name-allowlist narrowing must not weaken real
 # credential-exposure detection.
@@ -1237,6 +1294,14 @@ assert_ask "Ask for printenv of an ACCOUNT_KEY_* var (real credential, #6245)" \
     "printenv ACCOUNT_KEY_PROD"
 assert_ask "Ask for sudo printenv GITHUB_TOKEN (real credential, #6245)" \
     "sudo printenv GITHUB_TOKEN"
+
+# #17023: the same command-word step for the printenv scan -- `X=a printenv`
+# was allowed on main @ 2189d569e while its unprefixed twin asked.
+assert_ask "Ask for X=a printenv GITHUB_TOKEN (real credential, #17023)" \
+    "X=a printenv GITHUB_TOKEN"
+
+assert_ask "Ask for X=a sudo printenv GITHUB_TOKEN (real credential, #17023)" \
+    "X=a sudo printenv GITHUB_TOKEN"
 # Bypass-safety: a lookalike name that merely CONTAINS an allowlisted name as
 # a substring must NOT match the allowlist — it is an EXACT-STRING match, so
 # this still asks (guards against a suffix/prefix-match bypass).
@@ -1314,6 +1379,28 @@ assert_allow "Allow env-wrapped printenv LOOM_TOKEN_NAME (#6245)" \
 # the systemctl/ssh_cat fixes above.
 assert_allow "Allow grep introspection quoting 'printenv LOOM_TOKEN_NAME' (#6245)" \
     'grep -n "printenv LOOM_TOKEN_NAME" docs/token-pool.md'
+
+# #17023: the assignment-prefix step narrows no allow. A prefixed command whose
+# unprefixed twin is allowed still allows, and only the COMMAND WORD is read
+# past the prefix -- quoted prose and a search pattern that carry the phrase
+# stay inert.
+assert_allow "Allow X=a systemctl status (read-only, #17023)" \
+    "X=a systemctl status nginx"
+
+assert_allow "Allow X=a printenv LOOM_TOKEN_NAME (non-secret account label, #17023)" \
+    "X=a printenv LOOM_TOKEN_NAME"
+
+assert_allow "Allow X=a cat .ssh/config (no secret material, #17023)" \
+    "X=a cat ~/.ssh/config"
+
+assert_allow "Allow X=a echo with lifecycle words as arguments (#17023)" \
+    "X=a echo halt reboot"
+
+assert_allow "Allow grep introspection quoting 'X=a systemctl stop' (#17023)" \
+    'grep -n "X=a systemctl stop loom-daemon" defaults/scripts/x.sh'
+
+assert_allow "Allow quoted prose carrying 'X=a halt' (#17023)" \
+    'echo "X=a halt"'
 
 assert_allow "Allow pnpm check:ci" \
     "pnpm check:ci"

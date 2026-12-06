@@ -2165,6 +2165,99 @@ _assert_strict_awk_deny_reason "#16811: the builtin list still reaches the rm sc
     'f() { rm -rf important; }; cd /tmp/x && pushd /opt/vendor && f' 'could not resolve'
 rm -rf "$RM_STRICT_AWK_DIR"
 unset RM_STRICT_AWK_DIR
+
+# ---- #17023: an rm behind an assignment prefix is scored like its top-level
+# ---- twin. extract_rm_targets() keyed the rm on the segment COMMAND WORD with
+# ---- a test anchored at the start of the segment, and bash runs the command
+# ---- that follows leading `NAME=value` words (`X=a printenv X` prints `a`), so
+# ---- `X=a rm -rf /opt/some-vendor/important` was a real rm to which every
+# ---- rm-scope check was blind. The scan now reads its command word past the
+# ---- assignment words, on either side of `sudo` (bash runs `X=a sudo rm …` and
+# ---- `sudo X=a rm …` alike), with skip_assign_words() -- the quote-aware
+# ---- walker the cwd trackers already use -- so a value that carries a quoted
+# ---- or escaped space ends the assignment word where bash ends it. Whatever
+# ---- follows the prefix flows into the dispatch that was always there: an rm,
+# ---- a cd and a function call are each judged exactly as their unprefixed twin
+# ---- is. Measured on main @ 2189d569e, cwd = the linked managed worktree: every
+# ---- DENY row below ALLOWED and every ALLOW row allowed.
+RM17023_REPO=$(make_wt_repo_linked)
+RM17023_WT="$RM17023_REPO/.loom/worktrees/issue-1"
+# The issue's two rm rows, with the reason of their unprefixed controls.
+assert_deny_reason_matches "rmScope default (#17023): X=a rm -rf \"\$HOME/.ssh\" denies unresolved-var (issue row 1)" \
+    'X=a rm -rf "$HOME/.ssh"' 'is an unexpanded shell variable from the path root down' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): X=a rm -rf outside-repo path denies (issue row 2)" \
+    'X=a rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): the -f form behind an assignment prefix denies unresolved-var" \
+    'X=a rm -f "$NOPE/.probe-receipt"' 'is an unexpanded shell variable from the path root down' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): a quoted target behind an assignment prefix denies" \
+    'X=a rm -rf "/opt/some-vendor/important"' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+# The assignment word ends where bash ends it: several assignment words, a
+# quoted or escaped value with a space inside, and the append spelling.
+assert_deny_reason_matches "rmScope default (#17023): two assignment words before the rm deny" \
+    'A=1 B=2 rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): double-quoted value with a space before the rm denies" \
+    'X="a b" rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): single-quoted value with a space before the rm denies" \
+    "X='a b' rm -rf /opt/some-vendor/important" 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): escaped space in the value before the rm denies" \
+    'X=a\ b rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): X+=a append assignment before the rm denies" \
+    'X+=a rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+# Position, and the two prefixes the scan already knew.
+assert_deny_reason_matches "rmScope default (#17023): assignment prefix after ; denies" \
+    'echo hi; X=a rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): assignment prefix after && denies" \
+    'echo hi && X=a rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): X=a sudo rm … denies (assignment before sudo)" \
+    'X=a sudo rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): sudo X=a rm … denies (assignment after sudo)" \
+    'sudo X=a rm -rf /opt/some-vendor/important' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): ( X=a rm … ) subshell denies" \
+    '( X=a rm -rf /opt/some-vendor/important )' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): { X=a rm …; } group denies" \
+    '{ X=a rm -rf /opt/some-vendor/important; }' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+assert_deny_reason_matches "rmScope default (#17023): X=a rm as a function-body statement denies" \
+    'probe() { X=a rm -rf /opt/some-vendor/important; }; probe' 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+# The #8217 span pass runs the same scanner over an UNQUOTED heredoc body's
+# live `$( … )` text, so the prefix is stepped over there too.
+assert_deny_reason_matches "#17023: an rm behind an assignment prefix inside an UNQUOTED heredoc body's \$( ) span denies" \
+    "cat > /tmp/loom-17023-$$.txt <<EOF
+\$( X=a rm -rf /opt/some-vendor/important )
+EOF" 'rm target outside repo scope.*: /opt/some-vendor/important$' "$RM17023_WT"
+# The prefix hides nothing else from the scan either: a cd behind it moves the
+# shell exactly as a bare cd does (the assignment is temporary, the builtin
+# runs in this shell), and a function called behind it still runs its body's
+# rm. Each is judged as its unprefixed twin (the #15221/#16191 rows above).
+assert_deny_reason_matches "#17023: a cd behind an assignment prefix moves a later relative rm" \
+    'X=a cd /usr && rm -rf local-note' '/usr/local-note$' "$RM17023_WT"
+assert_deny_reason_matches "#17023: a function called behind an assignment prefix replays its body rm" \
+    'probe() { rm -rf local-note; }; cd /usr && X=a probe' '/usr/local-note$' "$RM17023_WT"
+# Controls (the issue's third criterion): the prefix does not narrow any allow.
+# A prefixed command whose unprefixed twin is allowed still allows, and only
+# the COMMAND WORD is read past the prefix -- an `rm` that is an argument of
+# another command stays invisible to the scan.
+assert_allow "rmScope default (#17023): X=a rm -f on a relative in-worktree file allows" \
+    'X=a rm -f foo.txt' "$RM17023_WT"
+assert_allow "rmScope default (#17023): X=a rm -rf on an in-worktree absolute path allows" \
+    "X=a rm -rf $RM17023_WT/src/x" "$RM17023_WT"
+assert_allow "rmScope default (#17023): X=a rm -rf on an ephemeral path allows" \
+    'X=a rm -rf /tmp/x/foo.tsv' "$RM17023_WT"
+assert_allow "rmScope default (#17023): X=a cd into an ephemeral directory keeps a later relative rm allowed" \
+    'X=a cd /tmp && rm -rf local-note' "$RM17023_WT"
+assert_allow_env "rmScope repo (#17023): X=a rm -rf on a same-command mktemp -d var still allows (#6520)" \
+    "LOOM_RM_SCOPE=repo" 'D=$(mktemp -d); X=a rm -rf "$D"' "$RM17023_WT"
+assert_allow "rmScope default (#17023): a prefixed function with an ephemeral body target allows" \
+    'probe() { rm -rf /tmp/x/foo; }; cd /usr && X=a probe' "$RM17023_WT"
+assert_allow "rmScope default (#17023): rm as an argument of a prefixed echo allows" \
+    'X=a echo rm -rf /opt/some-vendor/important' "$RM17023_WT"
+assert_allow "rmScope default (#17023): quoted prose carrying the prefixed rm allows" \
+    'echo "X=a rm -rf /opt/some-vendor/important"' "$RM17023_WT"
+assert_allow "rmScope default (#17023): an assignment on its own allows" \
+    'X=a' "$RM17023_WT"
+assert_allow "rmScope default (#17023): a prefixed command with no rm allows" \
+    'X=a git status' "$RM17023_WT"
+rm -rf "$RM17023_REPO"
+unset RM17023_REPO RM17023_WT
 echo ""
 
 # =========================================================================
