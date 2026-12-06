@@ -2489,6 +2489,161 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
 
 # -------------------------------------------------------------------------
+# A `>` / `>>` GLUED to the cp/mv destination hides it too (#16847).
+#
+# The exclusion above reads an operator at the START of a token. bash ends a
+# word at its first unquoted `>`, so `cp src <main>/f> /dev/null` reaches the
+# scan as the token `<main>/f>` -- neither bare nor attached. It stayed an
+# operand, the operand of that redirect (`/dev/null`) became the LAST one, and
+# the copy into the main checkout was ALLOWED with one space moved. The same
+# held for `>>`, and for the operator glued to an option placed after the
+# destination (`cp src <main>/f -v> /dev/null`).
+#
+# The scan now keeps the word before a glued operator as the operand and skips
+# the ONE word after it. That word is still judged as a write target of its
+# own: the `>` scan reads an operator at a token start only (#16829), so a
+# source-side `cp src> <main>/f` denied until now only because <main>/f stood
+# in the destination slot, and that deny must not depend on which of the two
+# fixes lands first.
+#
+# An escaped or quoted `>` at the end of an operand is DATA and stays a
+# destination: `cp /tmp/a b\>` copies to a file named `b>`.
+
+_16847_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_16847_LOG="/tmp/loom-test-$$-16847.log"
+_16847_OUT="/tmp/loom-test-$$-16847 out.log"
+
+# --- the confinement escape: false ALLOW, now denied with the REAL
+# destination named (never the redirect operand) ---
+assert_deny_reason_matches "write-confinement (#16847): cp into the main checkout with '> /dev/null' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp into the main checkout with '>> <log>' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh>> $_16847_LOG" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): mv into the main checkout with '> /dev/null' glued to the destination denies naming the real destination" \
+    "mv /tmp/a $_16847_MAIN/p.sh> /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): mv into the main checkout with '>> <log>' glued to the destination denies naming the real destination" \
+    "mv /tmp/a $_16847_MAIN/p.sh>> $_16847_LOG" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+# The redirect operand is a harmless worktree file: it must not take over.
+assert_deny_reason_matches "write-confinement (#16847): cp into the main checkout with '> <worktree file>' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> $WT_LINKED_DIR/out.log" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp into the main checkout with a glued operator and a QUOTED redirect operand containing a space denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> \"$_16847_OUT\"" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+
+# --- the same escape through the ordinary cp/mv shapes ---
+assert_deny_reason_matches "write-confinement (#16847): cp with a QUOTED main-checkout destination and a glued operator denies naming the real destination" \
+    "cp /tmp/a \"$_16847_MAIN/p.sh\"> /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a single-quoted main-checkout destination and a glued operator denies naming the real destination" \
+    "cp /tmp/a '$_16847_MAIN/p.sh'> /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): several sources copied into a main-checkout DIRECTORY with a glued operator deny naming that directory" \
+    "cp /tmp/a /tmp/b $_16847_MAIN/> /dev/null" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cd <main root> && cp to a relative main-checkout path with a glued operator denies naming the real destination" \
+    "cd $WT_REPO_LINKED && cp /tmp/a defaults/hooks/p.sh> /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16847): sudo cp into the main checkout with a glued operator denies" \
+    "sudo cp /tmp/a $_16847_MAIN/p.sh> /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16847): cp -r of a directory tree into the main checkout with a glued operator denies" \
+    "cp -r /tmp/loom-test-$$-src $_16847_MAIN/> /dev/null" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): the operator glued to an option AFTER the destination still denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh -v> /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a glued operator before ';' denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null; echo done" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a glued operator before '&&' denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null && echo done" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a glued operator before a pipe denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null | cat" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+# qsplit() leaves an EMPTY token where it cut the segment (`|`, `&`). It is
+# not an operand and must not take the destination slot.
+assert_deny_reason_matches "write-confinement (#16847): cp with a glued operator before a background '&' denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null &" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with '>&2' glued to the destination and a pipe denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh>&2 | cat" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a glued operator and '2>&1' denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null 2>&1" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a glued operator and '< /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null < /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a glued operator and a heredoc denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /dev/null <<EOF
+body
+EOF" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp with a tab on each side of the glued operator denies naming the real destination" \
+    "$(printf 'cp\t/tmp/a\t%s/p.sh>\t/dev/null' "$_16847_MAIN")" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+
+# --- dup-to-fd and clobber: qsplit() cuts the segment at the `&` of `>&2`
+# and the `|` of `>|`, so the word reaches the scan as `<dest>` with nothing
+# after it. These denied before on the glued TEXT; they now name the file. ---
+assert_deny_reason_matches "write-confinement (#16847): cp into the main checkout with '>&2' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh>&2" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): cp into the main checkout with '>| /dev/null' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh>| /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+
+# --- the redirect OPERAND is a write too, and one in the main checkout keeps
+# denying now that it no longer sits in the destination slot ---
+assert_deny_reason_matches "write-confinement (#16847 control): 'cp src> <main>/f' still denies naming the redirect operand" \
+    "cp src> $_16847_MAIN/p.sh" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847 control): a main-checkout redirect operand after an out-of-tree destination still denies naming the redirect operand" \
+    "cp /tmp/a /tmp/b> $_16847_MAIN/p.sh" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): a main-checkout redirect operand glued to a SOURCE, with a later destination, denies naming the redirect operand" \
+    "cp /tmp/a /tmp/c> $_16847_MAIN/p.sh /tmp/d" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+
+# --- no new false positive: only confined writes deny. A harmless
+# destination keeps allowing with the very operator that used to hide it ---
+assert_allow "write-confinement (#16847): cp to /tmp with '> /dev/null' glued to the destination allows" \
+    "cp /tmp/a /tmp/b> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): cp to /tmp with '>> <log>' glued to the destination allows" \
+    "cp /tmp/a /tmp/b>> $_16847_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): mv within /tmp with '> /dev/null' glued to the destination allows" \
+    "mv /tmp/a /tmp/b> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): cp to /tmp with a QUOTED glued redirect operand containing a space allows" \
+    "cp /tmp/a /tmp/b> \"$_16847_OUT\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): cp to a worktree file with '> /dev/null' glued to the destination allows" \
+    "cp /tmp/a $WT_LINKED_DIR/x> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): cp to a worktree-relative path with '> /dev/null' glued to the destination allows" \
+    "cp /tmp/a src/f> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): cp whose SOURCE is in the main checkout with a glued operator and a /tmp destination allows (only the destination is a write)" \
+    "cp $_16847_MAIN/p.sh> /dev/null /tmp/c" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): cp with an out-of-tree source carrying a glued operator and a /tmp destination allows" \
+    "cp /tmp/a src> /dev/null /tmp/c" "$WT_LINKED_DIR"
+
+# --- an escaped or quoted `>` at the end of an operand is DATA, not the
+# operator: it stays a destination and nothing after it is consumed ---
+assert_allow "write-confinement (#16847): backslash-escaped literal destination 'b>' allows from the worktree" \
+    "cp /tmp/a b\\>" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): double-quoted literal destination 'b>' allows from the worktree" \
+    "cp /tmp/a \"b>\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): single-quoted literal destination 'b>' allows from the worktree" \
+    "cp /tmp/a 'b>'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): an escaped '>' followed by ' /dev/null' is one destination named 'b>', not an operator" \
+    "cp /tmp/a b\\> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): an escaped backslash before the operator leaves the worktree destination 'b\\' and allows" \
+    "cp /tmp/a b\\\\> /dev/null" "$WT_LINKED_DIR"
+# ...and such a destination IN the main checkout is still denied, by its own
+# literal name.
+assert_deny_reason_matches "write-confinement (#16847 control): a QUOTED main-checkout destination ending in '>' denies naming that file" \
+    "cp /tmp/a \"$_16847_MAIN/p.sh>\"" "write to '[^']*defaults/hooks/p\.sh>'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847 control): a backslash-escaped main-checkout destination ending in '>' denies naming that file" \
+    "cp /tmp/a $_16847_MAIN/p.sh\\>" "write to '[^']*defaults/hooks/p\.sh>'" "$WT_LINKED_DIR"
+
+# --- controls: the neighbors of this fix keep their verdict ---
+assert_deny_reason_matches "write-confinement (#16847 control, #16830): cp into the main checkout with a spaced '> /dev/null' still denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh > /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847 control, #16830): cp into the main checkout with an attached '>/dev/null' still denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh >/dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847 control, #6326): cp into the main checkout with a trailing '2>/dev/null' still denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh 2>/dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847 control, #5369): cp into the main checkout with a trailing '< /dev/null' still denies naming the real destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh < /dev/null" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+# Only ONE word is consumed: an operand AFTER the consumed one is the destination.
+assert_deny_reason_matches "write-confinement (#16847): a main-checkout operand AFTER a glued '> /dev/null' is still scanned as the destination" \
+    "cp /tmp/a /tmp/c> /dev/null $_16847_MAIN/p.sh" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+# A destination and its glued, attached target are ONE token; it is judged as
+# that text, which is inside the main checkout either way.
+assert_deny "write-confinement (#16847 control): cp into the main checkout with the target glued to the operator ('>/dev/null') denies" \
+    "cp /tmp/a $_16847_MAIN/p.sh>/dev/null" "$WT_LINKED_DIR"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16847): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with a glued '> /dev/null' allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16847_MAIN/p.sh> /dev/null" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced

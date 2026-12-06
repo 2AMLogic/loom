@@ -11275,6 +11275,10 @@ rm_scope_literal_same_command_resolve() {
 # operand a bare operator consumes with it: that scan alone takes the LAST
 # operand as the destination, so a trailing `cp src <main>/f > /dev/null` had
 # `/dev/null` judged in place of the real destination and the copy was ALLOWED.
+# The same operator GLUED to the end of a word (`cp src <main>/f> /dev/null`)
+# is that bare operator for bash all the same (#16847): the cp/mv scan keeps
+# the word before it as the operand and skips the one after it, so there too
+# the real destination is what gets judged.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -11475,6 +11479,41 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
+}
+# tail_out_op(mt) -- length of the OUTPUT-REDIRECT OPERATOR (`>` or `>>`) glued
+# to the END of the token whose quote-masked twin is `mt`, or 0 when the token
+# does not end in one (#16847). bash ends a word at its first unquoted,
+# unescaped `>`, so in `cp src <main>/f> /dev/null` the token `<main>/f>` is
+# the word `<main>/f` plus a bare operator whose operand is the NEXT token.
+# The two #16830 tests in the cp/mv branch are anchored at the START of a
+# token, so neither read that shape.
+#
+# `mt` is mtoks[] (mask_gt(), #4245): a `>` that is quoted, or sits in an
+# arith/test span, arrives masked and never matches. An UNQUOTED backslash-
+# escaped `\>` is deliberately NOT masked there, so the escape is decided here
+# by the parity of the backslashes in front of the byte, the rule qsplit() and
+# mask_ws() apply: `b\>` is a word ending in a literal `>`, `b\\>` is the word
+# `b\` plus the operator, and `b\>>` is the word `b>` plus the operator.
+#
+# The operator is the longest unescaped run at the end, and only a run of one
+# or two counts: a longer one is not a bare `>` / `>>`, and a run that IS the
+# whole token is the bare form the cp/mv branch already skips (#16830). A
+# token that STARTS with an operator (`>a>`, `2>a>`) is declined too: it is
+# the attached form with a tail, and the cp/mv branch reads it as one.
+function tail_out_op(mt,   n, k) {
+    n = length(mt)
+    k = 0
+    while (k < n && substr(mt, n - k, 1) == ">" && !bs_escaped(mt, n - k)) k++
+    if (k < 1 || k > 2 || k >= n) return 0
+    if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?/) return 0
+    return k
+}
+# bs_escaped(s, p) -- 1 when byte p of s is preceded by an ODD number of
+# backslashes (backslash-escaped literal data), else 0.
+function bs_escaped(s, p,   k) {
+    k = 0
+    while (p - k > 1 && substr(s, p - k - 1, 1) == "\\") k++
+    return k % 2
 }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -12063,6 +12102,53 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    # TAIL-GLUED OUTPUT OPERATOR (#16847) -- the OUTPUT-REDIRECT
+                    # EXCLUSION below and the stdin / numbered-fd exclusions all
+                    # test the START of a token. bash ends a word at its first
+                    # unquoted `>`, so `cp src <main>/f> /dev/null` reaches here
+                    # as the token `<main>/f>`: neither bare nor attached, so it
+                    # stayed an operand while the operand of that redirect
+                    # (`/dev/null`) became the LAST one and was judged as the
+                    # destination. From a managed worktree that ALLOWED the copy
+                    # over a guard hook in the main checkout -- the #4178
+                    # incident shape, with ONE space moved.
+                    #
+                    # The word before the operator is what stays an operand; the
+                    # ONE following word is the redirect operand and is skipped,
+                    # exactly as for the bare form below. This runs AFTER the
+                    # stdin exclusion (the word may be the file a bare `<` reads,
+                    # which is no cp/mv operand) and BEFORE the flag test,
+                    # because an option carries the same glued operator
+                    # (`cp src <main>/f -v> /dev/null` copies into <main>/f):
+                    # the word is dropped there as the flag it is.
+                    #
+                    # That operand IS still printed as a write target here. The
+                    # redirect target is a real write, and emit_redirs() reads
+                    # an operator at a token START only (#16829 covers that
+                    # side): `cp src> <main>/f` denied until now only because
+                    # <main>/f stood in the destination slot. Printing it keeps
+                    # that deny whichever of the two fixes lands first. Once
+                    # both have, emit_redirs() prints the same target a second
+                    # time and the caller checks it twice.
+                    #
+                    # A word ending in `>&` or `>|` never arrives whole: qsplit()
+                    # cuts the segment at the `&` / the `|`, so it reaches here
+                    # as `word>` with nothing after it, and only the word is
+                    # kept. tail_out_op() reads mtoks[] and refuses an escaped
+                    # or quoted `>`, so `cp /tmp/a b\>` keeps `b>` as its
+                    # destination.
+                    _tglue = tail_out_op(mtoks[j])
+                    if (_tglue > 0) {
+                        _thead = substr(toks[j], 1, length(toks[j]) - _tglue)
+                        if (j + 1 <= m && toks[j+1] != "") {
+                            if (mtoks[j+1] !~ /^&/) print curcwd SEP resolve_var_q(toks[j+1])
+                            j++
+                        }
+                        if (_thead ~ /^-/) continue
+                        nf++
+                        nfargs[nf] = _thead
+                        continue
+                    }
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
