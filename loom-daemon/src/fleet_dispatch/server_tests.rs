@@ -1716,6 +1716,7 @@ fn the_captain_applies_and_publishes_releases_in_its_own_workspaces() {
         A,
         &hb_with(A, None, Some(json!([{"name": "from-worker", "observed_at": at(base, -60)}]))),
     );
+    s.reconcile_codex_releases();
     let health =
         crate::tokens_pool::health::account_health(workspace.path(), &codex_agent("from-worker"))
             .unwrap()
@@ -1751,14 +1752,62 @@ fn the_captain_applies_and_publishes_releases_in_its_own_workspaces() {
     );
 }
 
-/// A captain with two registered workspaces holding the same plan hold: a
-/// release it learns in one (a manual ranking run) lifts the sibling on ordinary
-/// heartbeats that carry nothing new, and a worker release whose first
-/// application failed (workspace locked) is reapplied on the next heartbeat
-/// (#16472 review).
+/// A manual release in one captain root supersedes a worker's long deadline.
+/// A later exhaustion starts a new hold, including on the receiving worker.
 #[test]
 #[serial_test::serial]
-fn the_captain_reconciles_its_own_roots_against_what_it_publishes() {
+fn a_shorter_hold_after_a_captain_release_expires_at_its_own_deadline() {
+    use crate::tokens_pool::health::{
+        account_health, apply_codex_releases, merge_codex_holds, record_availability_at,
+        AvailabilityOutcome,
+    };
+    let base = ahead(0);
+    let captain = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    let _registry = super::super::test_server::RegistryEnv::empty(captain.path());
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            Arc::new(ManualClock::default()),
+            roster(),
+            Policy::default(),
+            "e".into(),
+        )
+        .with_codex_health(captain.path().to_path_buf()),
+    );
+    let seat = codex_agent("seat");
+    let old = plan_hold("seat", at(base, 100_000), at(base, -200));
+    beat(&s, A, &hb_with(A, Some(json!([old])), None));
+    record_availability_at(
+        captain.path(),
+        &seat,
+        AvailabilityOutcome::Available {
+            observed_at: at(base, -100),
+        },
+        "quota",
+        base,
+    )
+    .unwrap();
+    let cleared = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert!(cleared.get("codex_holds").is_none());
+    let shorter = plan_hold("seat", at(base, 600), at(base, -50));
+    beat(&s, A, &hb_with(A, Some(json!([shorter.clone()])), None));
+    let response: HeartbeatResponse =
+        serde_json::from_value(beat(&s, B, &hb_body(B, json!([]), 1))).unwrap();
+    let holds = response.codex_holds.unwrap();
+    assert_eq!(serde_json::to_value(&holds).unwrap(), json!([shorter]));
+    apply_codex_releases(peer.path(), &response.codex_releases.unwrap(), "fleet-heartbeat", base);
+    assert_eq!(merge_codex_holds(peer.path(), &holds, base), 1);
+    let health = account_health(peer.path(), &seat).unwrap().unwrap();
+    assert!(!health.is_eligible_at(at(base, 599)));
+    assert!(health.is_eligible_at(at(base, 601)));
+}
+
+/// Local reconciliation retries without another heartbeat. Even while a
+/// captain workspace is locked, the production client receives the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn the_captain_reconciles_its_own_roots_against_what_it_publishes() {
     use crate::tokens_pool::health::{account_health, record_availability_at, AvailabilityOutcome};
     let base = ahead(0);
     let (one, two, reg_dir) = (
@@ -1810,23 +1859,64 @@ fn the_captain_reconciles_its_own_roots_against_what_it_publishes() {
     )
     .unwrap();
     assert!(eligible(one.path(), "own") && !eligible(two.path(), "own"));
-    // Two ordinary worker heartbeats, no evidence in either.
-    beat(&s, A, &hb_body(A, json!([]), 1));
     let answer = beat(&s, B, &hb_body(B, json!([]), 1));
-    assert!(eligible(two.path(), "own"), "the sibling follows what the captain publishes");
     assert!(answer["codex_releases"].to_string().contains("own"));
+    s.reconcile_codex_releases();
+    assert!(eligible(two.path(), "own"), "the sibling follows what the captain publishes");
 
-    // A worker release arrives while a workspace is locked: the write fails, the
-    // evidence stays in the aggregate, and the next heartbeat applies it.
-    let release = json!([{"name": "from-worker", "observed_at": at(base, -60)}]);
     let lock = crate::tokens_pool::health::lock_path(two.path());
-    std::fs::create_dir_all(&lock).unwrap();
-    beat(&s, A, &hb_with(A, None, Some(release.clone())));
-    std::fs::remove_dir_all(&lock).unwrap();
-    beat(&s, A, &hb_with(A, None, Some(release)));
-    for root in [one.path(), two.path()] {
-        assert!(eligible(root, "from-worker"));
-    }
+    std::fs::create_dir(&lock).unwrap();
+    let addr = listen(Arc::clone(&s)).await;
+    let heartbeat = |body| {
+        tokio::task::spawn_blocking(move || {
+            super::super::client::post_blocking::<Value, HeartbeatResponse>(
+                &format!("http://{addr}"),
+                HEARTBEAT_PATH,
+                &body,
+            )
+            .unwrap()
+        })
+    };
+    let release = json!([{"name": "from-worker", "observed_at": at(base, -60)}]);
+    let received = heartbeat(hb_with(A, None, Some(release))).await.unwrap();
+    assert!(received
+        .codex_releases
+        .unwrap()
+        .iter()
+        .any(|r| r.name == "from-worker"));
+
+    // Let a complete reconciliation encounter the locked root. Subsequent
+    // heartbeats can still read the evidence while that root awaits a retry.
+    let retry = Arc::clone(&s);
+    tokio::task::spawn_blocking(move || retry.reconcile_codex_releases())
+        .await
+        .unwrap();
+    assert!(!eligible(two.path(), "from-worker"));
+    let maintenance = spawn_maintenance(
+        Arc::clone(&s),
+        Arc::new(super::super::roster::StaticRoster(roster())),
+        Options {
+            sweep_interval: Duration::from_millis(25),
+            ..Options::default()
+        },
+    );
+    let reply = heartbeat(hb_body(A, json!([]), 1)).await.unwrap();
+    assert!(reply
+        .codex_releases
+        .unwrap()
+        .iter()
+        .any(|r| r.name == "from-worker"));
+    std::fs::remove_dir(&lock).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !eligible(two.path(), "from-worker") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("maintenance must retry without another heartbeat");
+    assert!(eligible(one.path(), "from-worker"));
+    maintenance.abort();
+    let _ = maintenance.await;
 }
 
 /// Releasing a plan hold keeps a separate, shorter session restriction on the

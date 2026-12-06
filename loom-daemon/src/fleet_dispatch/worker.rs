@@ -845,9 +845,14 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
         // Read registered workspaces outside the worker state mutex.
         let roots = crate::tokens_pool::health::codex_health_roots(&probe_root);
         let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
-        request.codex_holds = crate::tokens_pool::health::live_codex_holds_across(&roots, now);
         request.codex_releases =
             crate::tokens_pool::health::live_codex_releases_across(&roots, now);
+        request.codex_holds = crate::tokens_pool::health::reported_codex_holds(
+            &roots,
+            [],
+            request.codex_releases.as_deref().unwrap_or_default(),
+            now,
+        );
         let facts = CallFacts {
             endpoint: proto::HEARTBEAT_PATH,
             ..CallFacts::default()

@@ -2164,6 +2164,32 @@ fn a_newer_release_on_a_healthy_account_outlives_a_delayed_exhaustion() {
     assert_eq!(std::fs::read(state_path(root.path())).unwrap(), before);
 }
 
+/// One root still has the old health row while another has learned a
+/// shorter hold since the host-wide release. The superseded deadline must
+/// survive neither reporting across roots nor applying the report locally.
+#[test]
+#[serial_test::serial]
+fn a_pending_workspace_clear_cannot_extend_a_post_release_hold() {
+    let host = tempfile::tempdir().unwrap();
+    let _env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        host.path(),
+    );
+    let stale = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    local_exhaustion(stale.path(), "seat", 5000);
+    apply_codex_releases(fresh.path(), &[release("seat", 150)], "watch", 151);
+    let short = learned_hold("seat", 600, 180);
+    assert_eq!(merge_codex_holds(fresh.path(), std::slice::from_ref(&short), 200), 1);
+    let roots = [stale.path().to_owned(), fresh.path().to_owned()];
+    let report = live_codex_holds_across(&roots, 200).unwrap();
+    assert_eq!(report, [short]);
+    assert_eq!(merge_codex_holds(stale.path(), &report, 201), 1);
+    assert!(held_entry(stale.path(), "seat")
+        .unwrap()
+        .is_eligible_at(601));
+}
+
 #[test]
 fn worker_round_trip_preserves_each_reason_through_a_plan_release() {
     let a = tempfile::tempdir().unwrap();

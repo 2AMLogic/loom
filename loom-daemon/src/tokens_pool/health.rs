@@ -324,7 +324,11 @@ impl AccountHealth {
             .primary_hold()
             .into_iter()
             .chain(self.overlapping_holds.iter().cloned())
-            .find(|h| h.reason == reason && h.until > now);
+            .find(|h| h.reason == reason && h.until > now)
+            .filter(|h| {
+                reason != HealthReason::PlanExhausted
+                    || self.quota_released_at.is_none_or(|at| h.learned_at >= at)
+            });
         let mut hold = TimedHold {
             reason,
             until,
@@ -1419,19 +1423,26 @@ pub fn codex_health_roots(fallback: &Path) -> Vec<PathBuf> {
 /// later deadline wins, name-sorted; `None` when no root has a live hold.
 #[must_use]
 pub fn live_codex_holds_across(roots: &[PathBuf], now: u64) -> Option<Vec<CodexAccountHold>> {
-    merge_reported_holds(
-        roots
-            .iter()
-            .flat_map(|root| live_codex_holds(root, now).unwrap_or_default()),
-    )
+    let releases = live_codex_releases_across(roots, now);
+    reported_codex_holds(roots, [], releases.as_deref().unwrap_or_default(), now)
 }
 
-/// Reduce reports independently per account and reason in both heartbeat directions.
-pub(crate) fn merge_reported_holds(
-    holds: impl IntoIterator<Item = CodexAccountHold>,
+/// Remove superseded evidence before combining same-reason deadlines, even
+/// if a contended workspace has yet to clear its local health row.
+pub(crate) fn reported_codex_holds(
+    roots: &[PathBuf],
+    fleet: impl IntoIterator<Item = CodexAccountHold>,
+    releases: &[CodexQuotaRelease],
+    now: u64,
 ) -> Option<Vec<CodexAccountHold>> {
+    let local = roots
+        .iter()
+        .flat_map(|root| live_codex_holds(root, now).unwrap_or_default());
     let mut merged: BTreeMap<_, CodexAccountHold> = BTreeMap::new();
-    for hold in holds {
+    for hold in local
+        .chain(fleet)
+        .filter(|h| !releases.iter().any(|r| r.supersedes(h)))
+    {
         let key = (hold.name.clone(), hold.reason.clone());
         let next = match merged.remove(&key) {
             Some(current) => current.relayed(hold),
@@ -1527,6 +1538,8 @@ pub fn merge_codex_holds(workspace: &Path, holds: &[CodexAccountHold], now: u64)
                 }
                 Some(index) => {
                     let entry = &mut state.accounts[index];
+                    entry.quota_released_at =
+                        entry.quota_released_at.max(releases.get(&id.name).copied());
                     if entry.apply_timed_hold(
                         reason,
                         hold.cooldown_until,
