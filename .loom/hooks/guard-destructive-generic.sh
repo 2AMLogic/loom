@@ -2974,7 +2974,7 @@ function cmd_is_prefix(b) {
 # substituted with that value. See extract_write_targets()'s own header
 # comment (above its body, further down this file) for the full contract,
 # the recognized assignment shapes (bare / export / readonly / declare /
-# typeset / local / multi-assignment / env-prefix), the CONFLICTING-
+# typeset / local / multi-assignment), the CONFLICTING-
 # ASSIGNMENTS-POISON-THE-VARIABLE rule, and the FAIL-CLOSED-ON-UNRESOLVABLE
 # guarantee (an unresolvable `$NAME` is returned UNCHANGED, never guessed and
 # never dropped).
@@ -2992,8 +2992,27 @@ function cmd_is_prefix(b) {
 # record_assign() on each `NAME=value` word in a segment BEFORE consulting
 # resolve_var() on that same command'"'"'s later tokens — extract_write_targets()
 # and parse_force_ops() both do this per-segment, in their own main loops.
+# WHICH words those are is each caller own question. The write scan records
+# the subshells around each assignment in vchain[NAME] and reads them back
+# through var_in_scope() (#16923, see _asg_prepass()); an assignment followed
+# by a command word is a temporary environment and is not recorded at all.
 # =============================================================================
 _VARRESOLVE_AWK='
+# var_in_scope(vname) -- #16923. True when an assignment of vname that varmap
+# holds was made by the shell of the segment being scanned, or by one that
+# shell descends from. extract_write_targets() records, for each assignment,
+# the subshells around it in vchain[NAME] (a list of chains ",a,b,", outermost
+# first) and keeps the chain of the current segment in cur_chain; an
+# assignment is in scope exactly when its chain is a prefix of the current
+# one. Compared at USE time, so nothing has to be restored when a group ends.
+# A caller that records no chains (parse_force_ops()) sees every name in
+# scope, as before.
+function var_in_scope(vname,   k, m, L) {
+    if (!(vname in vchain)) return 1
+    m = split(vchain[vname], L, " ")
+    for (k = 1; k <= m; k++) if (substr(cur_chain, 1, length(L[k])) == L[k]) return 1
+    return 0
+}
 function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     if (substr(tok, 1, 1) == "$") {
         if (match(tok, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
@@ -3006,7 +3025,7 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
             # `$(...)`, `${VAR:-x}`, `$1`, … — not a bare variable reference.
             return tok
         }
-        if (!(vname in varmap)) return tok
+        if (!(vname in varmap) || !var_in_scope(vname)) return tok
         vv = varmap[vname]
         # A value that itself still starts with an unresolved "$" (chained
         # assignment this single-pass resolver does not follow) stays
@@ -3056,7 +3075,7 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
         # variable reference. Leave unresolved (fail closed).
         return tok
     }
-    if (!(vname in varmap)) return tok
+    if (!(vname in varmap) || !var_in_scope(vname)) return tok
     vv = varmap[vname]
     if (vv == "" || substr(vv, 1, 1) == "$") return tok
     # `rest` is returned verbatim (unchanged substring of the original
@@ -3250,6 +3269,7 @@ function resolve_var_q(tok,   n, c1, c2) {
 BEGIN {
     DQ = sprintf("%c", 34)
     SQ = sprintf("%c", 39)
+    cur_chain = ","    # #16923: top-level scope, for a caller that records no chains
     # Poison value for a name assigned two different values in one command
     # (see record_assign). The leading "$" is load-bearing: it routes into
     # the existing unresolved-chain refusal inside resolve_var().
@@ -11822,9 +11842,24 @@ rm_scope_literal_same_command_resolve() {
 #   NAME=value                       (bare)
 #   export/readonly/declare/typeset/local [-flags] NAME=value [NAME2=value2]
 #   A=1 B=2                          (several assignments in one segment)
-#   A=1 some-command args…           (env-var prefix — A recorded, then the
+#   A=1 some-command args…           (env-var prefix — A is a temporary
+#                                     environment that a later write never
+#                                     sees, so it is NOT recorded, #16923; the
 #                                     REST of the segment is still scanned as
 #                                     a command for write idioms)
+#
+# ONLY ASSIGNMENTS A SHELL REALLY MAKES, EACH IN ITS OWN SCOPE (#16923). A
+# later write sees an assignment only where the shell that runs it holds the
+# value. An assignment followed by a command word is a temporary environment
+# and is not recorded (bash expands that command redirections and arguments
+# with the OUTER value). Every other one is recorded together with the
+# subshells that enclose it -- a `( ... )` group, a pipeline element, a
+# background job -- and resolves a `$NAME` only inside those. Such a value
+# used to resolve a later `$NAME` target into a path the shell never wrote
+# to: `PWD=/tmp true` then `cat > "$PWD/../../evil.sh"` was judged against
+# /tmp while the write landed in the main checkout. The name now stays
+# unresolved there and fails closed, the same as with no assignment at all.
+# The scope of each segment is _asg_prepass(), right before the scan loop.
 #
 # CONFLICTING ASSIGNMENTS ARE UNRESOLVABLE (#4914 review): the scan is not
 # control-flow aware — qsplit() flattens `||`/`&&`/`;` into plain segments — so
@@ -11951,9 +11986,388 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# ---- #16923: WHICH SHELL DOES AN ASSIGNMENT REACH? ---------------------------
+#
+# record_assign() feeds ONE varmap for the whole scan, so a `NAME=value` word
+# it captured resolved a later `$NAME` write target anywhere in the command --
+# including when the shell that runs that write never held the value:
+#
+#     PWD=/tmp true              a temporary environment for `true` only
+#     (PWD=/tmp)                 a subshell group
+#     PWD=/tmp | cat             a pipeline element (each side its own subshell)
+#     PWD=/tmp &                 a background job
+#     cat > "$PWD/../../evil.sh"
+#
+# bash keeps none of the four: the outer `$PWD` is still the worktree and the
+# write lands in `<main>/.loom/evil.sh`, while the scan, reading PWD=/tmp off
+# the text, judged `/tmp/../../evil.sh` and ALLOWED it (a #4178 bypass). The
+# assignment loop below recorded every leading `NAME=value` word of every
+# segment, whatever followed it in the segment and whatever operator joined
+# the segment.
+#
+# Two things now decide whether a later `$NAME` may be resolved through an
+# assignment: is the text an assignment of any shell at all, and WHICH shell
+# holds it.
+#
+# 1. A COMMAND WORD AFTER THE ASSIGNMENTS makes them a temporary environment
+#    (`X=/tmp cat > "$X/y.txt"`: bash expands the redirection, and every
+#    argument, with the OUTER `X`). Such words are not recorded. The test is
+#    made in the scan loop, where the remainder of the segment is known, and
+#    the remainder is walked to its END: redirections may follow an
+#    assignment-only command (`X=/tmp > "$X/y.txt"`, expanded with the NEW
+#    value), but a command word may hide behind one
+#    (`PWD=/tmp > "$PWD/../../evil.sh" true`), so "it starts with a `>`" is
+#    not a proof (_asg_rest_cmd()). Nor is text that is no command: a segment
+#    that continues a quoted argument.
+#
+# 2. EVERY OTHER ASSIGNMENT IS RECORDED WITH ITS SCOPE. _asg_prepass() runs
+#    once over the qsplit() output, BEFORE the scan loop, and gives each
+#    segment a chain, seg_chain[i]: the subshells that enclose it, outermost
+#    first, each named by a unique id. A subshell is
+#      * a `( ... )` group, a `$( ... )` or a backtick substitution.
+#        _asg_walk() carries the open constructs across the segments, each
+#        with the quote state of its own level. qsplit() also cuts a live
+#        substitution into segments, so the body of a multi-line `$( ... )`
+#        is such a group on this segment stream.
+#      * a pipeline: `|` before OR after the segment (`|&` arrives as `|`, a
+#        blank segment, `&`).
+#      * a background job: `&` after the segment, or after the end of the
+#        `&&`/`||` list it belongs to. `&` binds the whole list, so
+#        `X=/tmp && true &` keeps nothing either.
+#      * a function body, and a coprocess body.
+#    A brace group or a compound command is ONE unit for the `|`/`&` tests: an
+#    assignment inside `{ PWD=/tmp; } | cat` or `while ...; done &` runs in
+#    that pipeline or job, so the operator is read at the group CLOSER, not
+#    at the assignment. Openers and closers are the reserved words a segment
+#    starts with, one after another (`{`/`}`, `if`/`fi`,
+#    `for`/`while`/`until`/`select` ... `done`, `case`/`esac`, a `NAME()` /
+#    `function NAME` body; `{ if true` opens two groups). A closer nothing
+#    opened closes nothing. A function body is a scope of its own, whatever
+#    compound command it is made of: nothing in it runs where it is defined
+#    (`f() { PWD=/tmp; }` leaves the outer `PWD` alone, and so does a body
+#    that is never called, or one called in a subshell), so its assignments
+#    resolve only inside the body.
+#
+#    resolve_var() resolves `$NAME` in a segment only when the chain of a
+#    segment that assigned NAME is a prefix of that segment own chain: the
+#    assignment was made by that very shell, or by one it descends from. So
+#        X=/tmp && LOG=$X/a.log && ( build >"$LOG" 2>&1 ) &
+#    resolves (one background shell assigns LOG and runs the write), while
+#    `(PWD=/tmp)` followed by `cat > "$PWD/../../evil.sh"` does not: the outer
+#    shell never held PWD=/tmp and the target fails closed exactly like a
+#    name with no assignment (#4921). The chains are compared at USE time and
+#    nothing is restored when a group ends, so an inner assignment cannot
+#    leak out of a group whose end this scan fails to see.
+#
+# A segment that ends inside a construct or a quote (`X="$(foo | bar)"`, cut
+# at the `|`) is the first part of a unit that ends where that closes, so the
+# `|`/`&` tests read the operator there, not the one qsplit() found inside.
+# `>&2` and `>|f` are redirections that qsplit() happens to cut at the `&` /
+# `|`; neither is an operator between two commands.
+#
+# Fail direction: a construct this pre-pass does not recognise leaves the
+# assignment with the chain of what it does recognise around it -- at worst
+# the top-level chain, i.e. the behaviour before this change.
+#
+# Still not modelled, as before this change: control flow. An assignment in a
+# list the shell may skip (`false && PWD=/tmp`) is recorded like any other,
+# the sibling of the CONFLICTING-ASSIGNMENTS rule above; and a body handed to
+# a child interpreter (`bash <<EOF ... EOF`) is that child own shell (#16890).
+function _asg_blank(s) { sub(/^[ \t]+/, "", s); return (s == "") }
+function _asg_data(i) { return (contseg[i] || (i > 1 && qsplit_op[i - 1] == "quoted-newline")) }
+# Next / previous segment after i that is neither blank nor quoted data (0: none).
+function _asg_next(i,   k) {
+    k = i + 1
+    while (k <= n && (_asg_blank(segs[k]) || _asg_data(k))) k++
+    return (k > n) ? 0 : k
+}
+function _asg_prev(i,   k) {
+    k = i - 1
+    while (k >= 1 && (_asg_blank(segs[k]) || _asg_data(k))) k--
+    return (k < 1) ? 0 : k
+}
+# First operator after segment i. A quoted continuation is part of segment i,
+# so the operator is taken from beyond it.
+function _asg_op_after(i,   op, k) {
+    if (i in _asg_oa) return _asg_oa[i]
+    op = qsplit_op[i]; k = i + 1
+    while (k <= n && _asg_data(k)) { op = qsplit_op[k]; k++ }
+    if ((op == "&" || op == "|") && segs[i] ~ />[ \t]*$/) op = ""
+    _asg_oa[i] = op
+    return op
+}
+# Last operator before segment i (the one of `a |& b` is the `|`).
+function _asg_op_before(i,   op, k) {
+    if (i in _asg_ob) return _asg_ob[i]
+    k = i - 1; op = ""
+    while (k >= 1) { op = qsplit_op[k]; if (!_asg_blank(segs[k])) break; k-- }
+    _asg_ob[i] = op
+    return op
+}
+# 1 when the `&&`/`||` list that ends at segment e is a background job. The
+# walk resumes after the closer of any group it meets. Results are memoized,
+# and assigned to every end the walk passed, because one list shares one
+# answer; that also keeps a long `&&` chain linear.
+function _asg_async(e,   k, cnt, op, j, res, vis, ids) {
+    if (e in _asg_am) return _asg_am[e]
+    cnt = 0; res = 0
+    while (1) {
+        if (e in _asg_am) { res = _asg_am[e]; break }
+        vis[++cnt] = e
+        op = _asg_op_after(e)
+        if (op == "&") { res = 1; break }
+        if (op != "&&" && op != "||") { res = 0; break }
+        j = _asg_next(e)
+        if (j == 0) { res = 0; break }
+        if (seg_self[j] != "") {
+            split(seg_self[j], ids, " ")
+            j = ids[1]
+            if (_asg_fclose[j] == 0) { res = 1; break }
+            j = _asg_fclose[j]
+        }
+        if (j <= e) { res = 1; break }
+        e = j
+    }
+    for (k = 1; k <= cnt; k++) _asg_am[vis[k]] = res
+    return res
+}
+# First segment of the `&&`/`||` list that the unit opening at segment s
+# belongs to (a group that closes the previous member counts as one). That
+# segment names the background job the list becomes under `&`.
+function _asg_list_start(s,   k, cnt, op, j, f, r, res, vis) {
+    if (s in _asg_ls) return _asg_ls[s]
+    cnt = 0; r = s
+    while (!(r in _asg_ls)) {
+        vis[++cnt] = r
+        op = _asg_op_before(r)
+        if (op != "&&" && op != "||") break
+        j = _asg_prev(r)
+        if (j == 0 || j >= r) break
+        if (seg_self[j] == "" && seg_of[j] > 0 && _asg_fclose[seg_of[j]] == j) {
+            f = seg_of[j]
+            while (_asg_fpar[f] > 0 && _asg_fclose[_asg_fpar[f]] == j && _asg_fopen[_asg_fpar[f]] != j) f = _asg_fpar[f]
+            j = _asg_fopen[f]
+        }
+        if (j >= r) break
+        r = j
+    }
+    res = (r in _asg_ls) ? _asg_ls[r] : r
+    for (k = 1; k <= cnt; k++) _asg_ls[vis[k]] = res
+    return res
+}
+# Carry the open-construct state across one segment the way bash delimits a
+# word: `( ... )`, `$( ... )`, `...` and `${ ... }`, each with the quote state
+# of its own level. _ASG_TOP is the number of constructs open, _ASG_ST[] their
+# kinds (P paren, S dollar-paren, B backtick, C dollar-brace) and _ASG_QS[0]
+# the quote a segment ends in. A closer nothing opened closes nothing.
+function _asg_walk(s,   C, m, k, c, nx, esc, L) {
+    m = split(s, C, "")
+    esc = 0
+    for (k = 1; k <= m; k++) {
+        c = C[k]
+        nx = (k < m) ? C[k + 1] : ""
+        if (esc) { esc = 0; continue }
+        L = _ASG_TOP
+        if (_ASG_QS[L] == _asg_sq) { if (c == _asg_sq) _ASG_QS[L] = ""; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (_ASG_QS[L] == _asg_dq) { if (c == _asg_dq) _ASG_QS[L] = "" }
+        else if (c == _asg_sq || c == _asg_dq) { _ASG_QS[L] = c; continue }
+        if (c == _asg_bt) {
+            if (L > 0 && _ASG_ST[L] == "B") _ASG_TOP--
+            else { _ASG_TOP++; _ASG_ST[_ASG_TOP] = "B"; _ASG_QS[_ASG_TOP] = "" }
+            continue
+        }
+        if (c == "$" && nx == "(") { _ASG_TOP++; _ASG_ST[_ASG_TOP] = "S"; _ASG_QS[_ASG_TOP] = ""; k++; continue }
+        if (c == "$" && nx == "{") { _ASG_TOP++; _ASG_ST[_ASG_TOP] = "C"; _ASG_QS[_ASG_TOP] = ""; _ASG_NEST[_ASG_TOP] = 0; k++; continue }
+        if (L > 0 && _ASG_ST[L] == "C") {
+            if (c == "{") _ASG_NEST[L]++
+            else if (c == "}") { if (_ASG_NEST[L] > 0) _ASG_NEST[L]--; else _ASG_TOP-- }
+            continue
+        }
+        if (_ASG_QS[L] != "") continue      # inside double quotes a paren is literal
+        if (c == "(") { _ASG_TOP++; _ASG_ST[_ASG_TOP] = "P"; _ASG_QS[_ASG_TOP] = "" }
+        else if (c == ")" && L > 0 && _ASG_ST[L] != "B") _ASG_TOP--
+    }
+}
+# Name into ch (a chain being built innermost first) every subshell that the
+# unit spanning segments s..e is: its own group, a pipeline element, a
+# background job. id is the unit name, assub says whether the unit is a
+# subshell by itself.
+function _asg_unit_chain(s, e, id, ch, assub) {
+    if (assub) ch = "," id ch
+    if (_asg_op_after(e) == "|" || _asg_op_before(s) == "|") ch = "," id ch
+    else if (_asg_async(e)) ch = "," _asg_list_start(s) ch
+    return ch
+}
+# _asg_scope(f) -- 1 when the group of frame f runs in a shell of its own, so
+# that nothing it assigns reaches the shell around it: a `( ... )` group or a
+# substitution left open across segments, a coprocess body, or a function body
+# (defined, not run). A brace group, an `if`, a loop or a `case` body runs in
+# the shell around it unless that shell pipelines or backgrounds it, which
+# _asg_unit_chain() reads off the operator at the closer.
+function _asg_scope(f) {
+    return (_asg_fkind[f] == "sub" || _asg_fkind[f] == "coproc" || _asg_ffunc[f] == 1)
+}
+function _asg_frame(i, kind, pbase) {
+    _ASG_NF++; _ASG_FTOP++
+    _asg_fstk[_ASG_FTOP] = _ASG_NF
+    _asg_fopen[_ASG_NF] = i; _asg_fclose[_ASG_NF] = 0; _asg_fkind[_ASG_NF] = kind
+    _asg_fpar[_ASG_NF] = (_ASG_FTOP > 1) ? _asg_fstk[_ASG_FTOP - 1] : 0
+    _asg_fpbase[_ASG_NF] = pbase
+    seg_self[i] = seg_self[i] " " _ASG_NF
+    return _ASG_NF
+}
+# _asg_rest_cmd(r) -- 1 when a command word follows the assignment words of a
+# segment whose remainder, after them, is r. Such a command runs with the
+# assignments as a temporary environment: bash expands its redirections, and
+# every argument, with the OUTER values of those names. What may follow and
+# leave the assignments in the shell is nothing but redirections, so the walk
+# skips every operator and, for a bare one, the operand after it, and calls
+# anything else a command word -- through to the END of the remainder, since a
+# redirection does not hide the command word behind it (`X=/tmp > f cat`).
+# A process substitution (`>(cmd)`, `<(cmd)`) runs a command of its own: not
+# provable, so it counts as a command word too. Quote-aware through
+# mask_ws(): a quoted operator-looking word is an argument, never an operator.
+function _asg_rest_cmd(r,   k, m, t, T) {
+    m = split(mask_ws(r), T, /[ \t]+/)
+    for (k = 1; k <= m; k++) {
+        t = T[k]
+        if (t == "") continue
+        if (t ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?(>>?|<|<<-?|<<<|<>)\(/) return 1
+        if (t ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?(>>?|<|<<-?|<<<|<>)$/) { k++; continue }
+        if (t ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?(>>?|<|<<-?|<<<|<>)[^ \t]/) continue
+        return 1
+    }
+    return 0
+}
+function _asg_prepass(   i, s, kind, fh, base, q0, real, pd, ch, e, k, m, f, lead, closedf, ids) {
+    split("", seg_self); split("", seg_of); split("", seg_chain)
+    split("", seg_inq); split("", seg_selfsub); split("", seg_open)
+    split("", _asg_oa); split("", _asg_ob); split("", _asg_am); split("", _asg_ls)
+    split("", _asg_st); split("", _asg_qs); split("", _asg_nest)
+    split("", _asg_fopen); split("", _asg_fclose); split("", _asg_fkind); split("", _asg_fpar)
+    split("", _asg_fpbase); split("", _asg_fstk); split("", _asg_ffunc)
+    _asg_sq = sprintf("%c", 39); _asg_dq = sprintf("%c", 34); _asg_bt = sprintf("%c", 96)
+    _ASG_TOP = 0; _ASG_QS[0] = ""
+    _ASG_NF = 0; _ASG_FTOP = 0
+    # Pass 1 -- structure. Every group is a frame with a unique id:
+    # _asg_fopen / _asg_fclose (opener / closer segment, 0 while open),
+    # _asg_fkind, _asg_fpar (the frame around it) and _asg_fpbase (the
+    # construct depth before it). seg_self[i] lists the frames segment i
+    # opens (outermost first), seg_of[i] is the innermost frame around it.
+    for (i = 1; i <= n; i++) {
+        base = _ASG_TOP; q0 = _ASG_QS[0]
+        _asg_walk(segs[i])
+        s = segs[i]
+        sub(/^[ \t]+/, "", s)
+        real = !(_asg_blank(segs[i]) || _asg_data(i))
+        seg_inq[i] = (q0 != "")
+        seg_selfsub[i] = 0
+        seg_self[i] = ""
+        seg_open[i] = 0
+        kind = ""; closedf = 0; lead = 0
+        # Reserved words count in command position only: a real segment that
+        # does not begin inside a quote. The body of a subshell is command
+        # position too, so a group nested in one is tracked like any other.
+        if (real && q0 == "") {
+            # Leading closers (`} }` and `fi }` both close two groups).
+            for (;;) {
+                if (s ~ /^\}/) { kind = "brace"; sub(/^\}/, "", s) }
+                else if (s ~ /^fi([ \t]|$|\))/) { kind = "if"; sub(/^fi/, "", s) }
+                else if (s ~ /^done([ \t]|$|\))/) { kind = "loop"; sub(/^done/, "", s) }
+                else if (s ~ /^esac([ \t]|$|\))/) { kind = "case"; sub(/^esac/, "", s) }
+                else break
+                sub(/^[ \t]+/, "", s)
+                f = (_ASG_FTOP > 0) ? _asg_fstk[_ASG_FTOP] : 0
+                if (f > 0 && (_asg_fkind[f] == kind || (kind == "brace" && (_asg_fkind[f] == "func" || _asg_fkind[f] == "coproc")))) {
+                    _asg_fclose[f] = i
+                    if (closedf == 0) closedf = f      # the innermost of several: the walk climbs from there
+                    _ASG_FTOP--
+                }
+            }
+            # Leading openers, as many as the segment starts with (`{ if true`
+            # and `( if true` each open two groups). A subshell opened by the
+            # segment gets its frame here, so that a group inside it sits on
+            # top of it; constructs opened further into the segment follow
+            # below. Words that merely precede a command are skipped.
+            for (;;) {
+                while (match(s, /^(time|!|then|else|do|elif)[ \t]+/)) s = substr(s, RLENGTH + 1)
+                if (s ~ /^\$\(/ || (s ~ /^\(/ && s !~ /^\(\(/)) {
+                    _asg_frame(i, "sub", base + lead)
+                    seg_open[i] = 1
+                    lead++
+                    s = substr(s, (substr(s, 1, 1) == "$") ? 3 : 2)
+                    sub(/^[ \t]+/, "", s)
+                    continue
+                }
+                # A function or coprocess header: the body that follows is the group.
+                fh = ""
+                if (match(s, /^(function|coproc)[ \t]+/)) { fh = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1) }
+                if (match(s, /^[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)[ \t]*/)) { if (fh == "") fh = "function"; s = substr(s, RLENGTH + 1) }
+                else if (fh != "" && match(s, /^[A-Za-z_][A-Za-z0-9_]*[ \t]*/)) s = substr(s, RLENGTH + 1)
+                kind = ""
+                if (s ~ /^\{([ \t]|$)/) kind = (fh == "coproc") ? "coproc" : (fh != "") ? "func" : "brace"
+                else if (s ~ /^if([ \t]|$)/) kind = "if"
+                else if (s ~ /^(for|while|until|select)([ \t]|$)/) kind = "loop"
+                else if (s ~ /^case([ \t]|$)/) kind = "case"
+                if (kind == "") break
+                _asg_frame(i, kind, base)
+                if (fh != "") _asg_ffunc[_ASG_NF] = 1
+                sub(/^[^ \t]+/, "", s)
+                sub(/^[ \t]+/, "", s)
+            }
+            # A backtick substitution that opens and closes inside one segment
+            # is a unit of its own.
+            if (substr(s, 1, 1) == _asg_bt) seg_selfsub[i] = 1
+        }
+        pd = _ASG_TOP
+        # Constructs a segment leaves open get one frame EACH, so an inner one
+        # closes where its own depth returns. A quote left open gets a `cont`
+        # frame: the unit then runs on to where the quote closes, because the
+        # operator right after this segment was cut out of a string.
+        for (k = base + lead; k < pd; k++) { _asg_frame(i, (_ASG_ST[k + 1] == "C") ? "cont" : "sub", k); seg_open[i] = 1 }
+        if (pd == base && _ASG_QS[0] != "") { _asg_frame(i, "cont", base); seg_open[i] = 1; seg_selfsub[i] = 0 }
+        while (_ASG_FTOP > 0) {
+            f = _asg_fstk[_ASG_FTOP]
+            if ((_asg_fkind[f] != "sub" && _asg_fkind[f] != "cont") || pd > _asg_fpbase[f] || _ASG_QS[0] != "") break
+            _asg_fclose[f] = i
+            if (seg_self[i] == "" && closedf == 0) closedf = f
+            _ASG_FTOP--
+        }
+        if (seg_self[i] == "") seg_of[i] = (closedf > 0) ? closedf : ((_ASG_FTOP > 0) ? _asg_fstk[_ASG_FTOP] : 0)
+    }
+    # Pass 2 -- the chain of each segment: the subshells that enclose it,
+    # innermost first, written outermost first as ",a,b," (top level: ",").
+    for (i = 1; i <= n; i++) {
+        ch = ","
+        if (_asg_blank(segs[i]) || _asg_data(i) || seg_inq[i]) { seg_chain[i] = ch; continue }
+        # The segment on its own (a group opener can also be a pipeline
+        # element: `{ ( export X=/tmp ) |& cat && ...; }`), then every group
+        # it opens or sits in, innermost first. A segment that leaves a
+        # construct open has no unit of its own: the operator after it lies
+        # inside that construct.
+        if (!seg_open[i]) ch = _asg_unit_chain(i, i, "s" i, ch, seg_selfsub[i])
+        if (seg_self[i] != "") {
+            m = split(seg_self[i], ids, " ")
+            for (k = m; k >= 1; k--) {
+                f = ids[k]
+                e = (_asg_fclose[f] > 0) ? _asg_fclose[f] : i
+                ch = _asg_unit_chain(i, e, "f" f, ch, _asg_scope(f))
+            }
+            f = _asg_fpar[ids[1]]
+        } else f = seg_of[i]
+        while (f > 0) {
+            e = (_asg_fclose[f] > 0) ? _asg_fclose[f] : _asg_fopen[f]
+            ch = _asg_unit_chain(_asg_fopen[f], e, "f" f, ch, _asg_scope(f))
+            f = _asg_fpar[f]
+        }
+        seg_chain[i] = ch
+    }
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
+        cur_chain = ","                             # #16923 top-level scope
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
@@ -12034,8 +12448,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
+        # #16923: the scope of every segment -- which subshells enclose it
+        # (see the block comment above _asg_prepass()).
+        _asg_prepass()
         for (i = 1; i <= n; i++) {
             seg = segs[i]
+            cur_chain = seg_chain[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
@@ -12106,17 +12524,58 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
+            decl = 0
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
+                decl = 1
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            segorig = seg
+            _naw = 0
             while ((_alen = match_assignword(seg)) > 0) {
-                assignword = substr(seg, 1, _alen)
+                _aw[++_naw] = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
-                sub(/[ \t]+$/, "", assignword)
-                record_assign(assignword)
+            }
+            # #16923: an assignment is recorded only when it is one a shell
+            # really makes, and it is recorded WITH ITS SCOPE.
+            #   * No command word may follow the assignments in the segment:
+            #     `X=/tmp cat > "$X/y.txt"` gives the value to `cat` only, and
+            #     bash expands the redirection -- and every argument -- with
+            #     the OUTER `X`. What may follow and leave the assignments in
+            #     the shell is nothing but redirections, all the way to the end
+            #     of the segment (`X=/tmp > "$X/y.txt"`, which bash expands with
+            #     the NEW value), or, after a declaration keyword, the builtin
+            #     own operands. A redirection does not hide a command word
+            #     behind it: in `X=/tmp > "$X/y.txt" cat` the `cat` is still
+            #     the command, so the remainder is walked to its end
+            #     (_asg_rest_cmd()).
+            #     The remainder is located with skip_assign_words() on the text
+            #     BEFORE the loop above cut it: match_assignword() ends a value
+            #     at the first unquoted space, also one INSIDE an unquoted
+            #     `$(mktemp -d)`, and the tail it leaves (`-d)`) is not a command.
+            #   * The segment must be a command: one that continues a quoted
+            #     argument is data, whatever it looks like.
+            #   * vchain[NAME] lists the chain of subshells around every
+            #     assignment of NAME (cur_chain, see _asg_prepass());
+            #     resolve_var() resolves NAME only in a segment one of those
+            #     chains encloses as well, so a value assigned in a `( ... )`
+            #     group, a pipeline element or a `&` job never resolves a
+            #     later outer `$NAME` target, while the same value assigned
+            #     again in the outer shell is good there too. Where no
+            #     visible assignment remains the target fails closed (#4921).
+            if (_naw > 0 && !_asg_data(i) && !seg_inq[i]) {
+                _off = skip_assign_words(segorig)
+                _rest = (_off > length(segorig)) ? "" : substr(segorig, _off)
+                if (decl || _rest == "" || !_asg_rest_cmd(_rest)) {
+                    for (_k = 1; _k <= _naw; _k++) {
+                        sub(/[ \t]+$/, "", _aw[_k])
+                        record_assign(_aw[_k])
+                        _nm = substr(_aw[_k], 1, index(_aw[_k], "=") - 1)
+                        vchain[_nm] = ((_nm in vchain) ? vchain[_nm] " " : "") cur_chain
+                    }
+                }
             }
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below

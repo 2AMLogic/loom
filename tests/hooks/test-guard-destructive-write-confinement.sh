@@ -3042,6 +3042,302 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16923: an assignment the outer shell does not keep must not resolve a
+# later `$NAME` write target.
+#
+# The write scan's same-command resolver (record_assign()/resolve_var(), #4881)
+# fed ONE varmap from every leading `NAME=value` word of every segment, so it
+# resolved a later `$PWD` target through an assignment the shell that ran the
+# write never held. Four shapes, each a #4178 worktree-confinement bypass from
+# a managed worktree -- the outer `$PWD` is still the worktree, the write lands
+# at <main>/.loom/evil.sh, the scan judged /tmp/../../evil.sh and ALLOWED:
+#
+#     PWD=/tmp true              temporary environment
+#     (PWD=/tmp)                 subshell group
+#     PWD=/tmp | cat             pipeline element
+#     PWD=/tmp &                 background job
+#
+# plus the heredoc spelling of the first (`PWD=/tmp bash <<'EOF'`). An
+# assignment is now recorded WITH ITS SCOPE, the subshells around it, and
+# resolves a `$NAME` only inside that scope; a temporary environment is not
+# recorded at all. A value the outer shell holds still resolves, one only a
+# subshell holds does not.
+#
+# Fixture = the issue's: cwd AND LOOM_WORKTREE_PATH = the linked `.loom-managed`
+# worktree. Verdicts probed on origin/main @ 905ce00fe: every deny row below
+# ALLOWED there. They are real-bash verdicts too: each row was also run by
+# bash 5.2 from a sandbox laid out like the fixture (cwd = the worktree, /tmp
+# redirected into the sandbox), and every deny row whose target is
+# `$PWD/../../evil.sh` wrote <main>/.loom/evil.sh there, while every allow row
+# wrote nothing into the main checkout. Allow rows that were a DENY before
+# this change say so in their comment.
+_C16923_PWD_T='\$PWD/\.\./\.\./evil\.sh'
+_C16923_X_T='\$X/y\.txt'
+
+# 1. The issue's four shapes, in its exact fixture.
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, temp env 'PWD=/tmp true' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp true
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, subshell group '(PWD=/tmp)' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "(PWD=/tmp)
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, pipeline element 'PWD=/tmp | cat' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, background job 'PWD=/tmp &' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp &
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, heredoc temp env 'PWD=/tmp bash <<EOF' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp bash <<'EOF'
+echo body
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# 2. Each deny names the target (the fail-closed unresolved-$ deny, #4921).
+assert_deny_reason_matches "write-confinement (#16923): temp env deny names the target" \
+    "PWD=/tmp true
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): subshell group deny names the target" \
+    "(PWD=/tmp)
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): pipeline element deny names the target" \
+    "PWD=/tmp | cat
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): background job deny names the target" \
+    "PWD=/tmp &
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): heredoc temp env deny names the target" \
+    "PWD=/tmp bash <<'EOF'
+echo body
+EOF
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+
+# 3. Control: the bare unresolved target keeps its verdict.
+assert_deny_in_worktree "write-confinement (#16923 control): CWD+pin=linked worktree, cat > \"\$PWD/../../evil.sh\" with no assignment still denies" \
+    "cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# 4. An assignment the outer shell keeps still resolves a later `$NAME`.
+assert_allow_in_worktree "write-confinement (#16923): kept assignment (';') still resolves a later target" \
+    "X=/tmp; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): kept assignment ('&&') still resolves a later target" \
+    "X=/tmp && cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): kept assignment (newline) still resolves a later target" \
+    "X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+# An assignment-only command may carry redirections; bash expands them with
+# the NEW value.
+assert_allow_in_worktree "write-confinement (#16923): assignment-only command with its own redirection still resolves" \
+    "X=/tmp > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# 5. Scope, not deletion: a subshell assignment resolves INSIDE its subshell.
+# The first row is the background-build idiom agents write (a log file named
+# once, in the backgrounded list itself).
+assert_allow_in_worktree "write-confinement (#16923): one background shell assigns LOG and runs the write -> resolves" \
+    "cd /tmp && LOG=/tmp/loom-test-$$-16923-a.log && ( cat /dev/null >\"\$LOG\" 2>&1 ) &
+wait" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment and write inside one subshell group -> resolves" \
+    "( X=/tmp; cat > \"\$X/y.txt\" )" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment and write inside one brace group -> resolves" \
+    "{ X=/tmp; cat > \"\$X/y.txt\"; }" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the same value assigned inside a group and outside it resolves in both" \
+    "X=/tmp
+( X=/tmp; cat > \"\$X/y.txt\" )
+cat > \"\$X/z.txt\"" "$WT_LINKED_DIR"
+
+# 6. Scope: a subshell assignment does not resolve a write outside it.
+assert_deny_in_worktree "write-confinement (#16923): nested subshell assignment is not visible in the group around it" \
+    "( ( X=/tmp )
+cat > \"\$X/y.txt\" )" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an assignment in one group is not visible in a sibling group" \
+    "( X=/tmp )
+( cat > \"\$X/y.txt\" )" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): right-hand side of a pipe is a pipeline element too" \
+    "cat /dev/null | X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): after '|&' is a pipeline element too" \
+    "true |& X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): '&&' list ended by '&' is ONE background job" \
+    "X=/tmp && true &
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a brace group that is a pipeline element" \
+    "{ X=/tmp; } | cat
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a brace group that is a background job" \
+    "{ X=/tmp; } &
+wait
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an if group that is a pipeline element" \
+    "if true; then
+X=/tmp
+fi | cat
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a loop body that is a background job" \
+    "while true; do
+X=/tmp
+break
+done &
+wait
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a group opener that is itself a pipeline element" \
+    "{ ( export X=/tmp ) |& cat && echo hi | tee \"\$X/out.txt\"; } &
+wait" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an inner brace group piped, the write after it in the outer one" \
+    "{ { X=/tmp; } | cat; echo hi > \"\$X/y.txt\"; }" "$WT_LINKED_DIR"
+# The body of a multi-line unquoted `$( ... )` and a line of quoted data are
+# not assignments of the outer shell either.
+assert_deny_in_worktree "write-confinement (#16923): the body of a multi-line unquoted \$( ... )" \
+    "v=\$(
+X=/tmp
+)
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a line of double-quoted data that looks like an assignment" \
+    "echo \"a
+X=/tmp b\"
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): out-of-scope use denies with the fail-closed unresolved-\$ reason naming the target" \
+    "cat /dev/null | X=/tmp
+cat > \"\$X/y.txt\"" \
+    "write target '$_C16923_X_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+
+# 7. A temporary environment: not an assignment of any later write. bash
+#    expands the redirection (and every argument) of that command with the
+#    OUTER value.
+assert_deny_in_worktree "write-confinement (#16923): temp env on the writing command itself" \
+    "X=/tmp cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): temp env, then the write on the same line" \
+    "X=/tmp true; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16923): a temp env is skipped for the kept value, which here resolves into the main checkout -> still denies" \
+    "X=$WT_LINKED_DIR/../../evil; X=/tmp cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+# Was a DENY before #16923 in both rows below (two different values poisoned
+# the name). The temp env never reaches the redirection: real bash writes
+# /tmp/y.txt in each.
+assert_allow_in_worktree "write-confinement (#16923): a kept assignment is not poisoned by a later temporary environment" \
+    "X=/tmp; X=/other echo hi > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a temporary environment before a kept assignment does not poison it" \
+    "X=/other true; X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# 8. A REDIRECTION DOES NOT HIDE THE COMMAND WORD. The remainder after the
+# assignment words is walked to its end (_asg_rest_cmd()): redirections may
+# follow an assignment-only command, and bash then expands them with the NEW
+# value, but `PWD=/tmp > "$PWD/../../evil.sh" true` is a temporary environment
+# for `true` and bash expands the target with the OUTER `PWD`. Real bash
+# 5.2.21 writes <main>/.loom/evil.sh for each of the first two deny rows.
+assert_deny_reason_matches "write-confinement (#16923): command word after a redirection is still a temporary environment" \
+    "PWD=/tmp > \"\$PWD/../../evil.sh\" true" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... with the redirection behind another one" \
+    "PWD=/tmp 2>/dev/null > \"\$PWD/../../evil.sh\" true" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... on the writing command itself" \
+    "X=/tmp > \"\$X/y.txt\" cat /dev/null" "$WT_LINKED_DIR"
+# An assignment-only command keeps its assignments, so its own redirections
+# ARE expanded with the new value: these land outside the worktree.
+assert_allow_in_worktree "write-confinement (#16923): assignment-only command with a redirection before the target still resolves" \
+    "X=/tmp 2>/dev/null > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the '&' of >&2 is a redirection, not an operator" \
+    "X=/tmp >&2; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment-only command with a heredoc and a redirection still resolves" \
+    "X=/tmp <<EOF > \"\$X/y.txt\"
+data
+EOF" "$WT_LINKED_DIR"
+
+# 9. A FUNCTION BODY IS A SCOPE OF ITS OWN. Nothing in it runs where it is
+# defined, so its assignments resolve only inside the body -- whatever
+# compound command the body is, and however the header is spelled.
+assert_deny_in_worktree "write-confinement (#16923): an assignment in a function body does not reach a later outer write" \
+    "f() {
+PWD=/tmp
+}
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... 'function NAME () {' spelling" \
+    "function f () {
+PWD=/tmp
+}
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... 'NAME () {' spelling" \
+    "f () {
+PWD=/tmp
+}
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... an if compound as the body" \
+    "f() if true; then
+PWD=/tmp
+fi
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... the function called in a pipeline" \
+    "f() {
+PWD=/tmp
+}
+f | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment and write inside one function body -> resolves" \
+    "f() {
+X=/tmp
+cat > \"\$X/y.txt\"
+}" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): ... called in the shell, the write inside the body" \
+    "function f {
+X=/tmp
+cat > \"\$X/y.txt\"
+}
+f" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): ... called in a pipeline, the write inside the body" \
+    "f() {
+X=/tmp
+cat > \"\$X/y.txt\"
+}
+f | cat" "$WT_LINKED_DIR"
+
+# 10. More compound bodies as pipeline elements / background jobs, a quoted
+# continuation, and a segment that starts inside a quoted live substitution.
+assert_deny_in_worktree "write-confinement (#16923): an until loop that is a pipeline element" \
+    "until true; do
+PWD=/tmp
+done | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a for loop that is a background job" \
+    "for x in a; do
+PWD=/tmp
+done &
+wait
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a select loop that is a pipeline element" \
+    "select x in a; do
+PWD=/tmp
+break
+done | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): 'true && PWD=/tmp &' is one background job" \
+    "true && PWD=/tmp &
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a subshell group with its own redirection, in a pipeline" \
+    "( PWD=/tmp ) 2>/dev/null | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): two pipeline elements that both assign the name" \
+    "X=/tmp | X=/tmp | cat
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment and write inside a coprocess body -> resolves" \
+    "X=/tmp; coproc C { cat > \"\$X/y.txt\"; }
+wait" "$WT_LINKED_DIR"
+# The second line here is data inside a double-quoted live substitution: the
+# scan cuts it into its own segment, which starts inside the quote. Was an
+# ALLOW before #16923 (the data line was recorded as an assignment) and real
+# bash wrote <main>/.loom/evil.sh.
+assert_deny_in_worktree "write-confinement (#16923): a segment that starts inside a quoted live substitution is not an assignment" \
+    "echo \"x \$(y
+PWD=/tmp b)\"
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+# Was a DENY before #16923: the quoted data line poisoned the kept assignment.
+assert_allow_in_worktree "write-confinement (#16923): ... and such a line of quoted data no longer poisons a kept assignment" \
+    "X=/tmp; echo \"x \$(y
+X=/q b)\"; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
