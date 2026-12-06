@@ -82,7 +82,7 @@ loom_sweep_stale_files() {
       new_link_paths+=("${rest%%\"*}")
     done
 
-    while IFS= read -r prev_file; do
+    while IFS= read -r -d '' prev_file; do
       [[ -n "$prev_file" ]] || continue
 
       # Defense-in-depth (#3450, #3480): never sweep files in Loom's
@@ -148,7 +148,7 @@ loom_sweep_stale_files() {
     # recorded that the new install no longer delivers is stale. Only a
     # Loom-managed directory may be named here; removal below is of the link
     # itself alone.
-    while IFS=$'\t' read -r link_path _; do
+    while IFS= read -r -d '' link_path && IFS= read -r -d '' _; do
       [[ -n "$link_path" ]] || continue
       is_managed=false
       for d in "${LOOM_MANAGED_LINK_DIRS[@]}"; do

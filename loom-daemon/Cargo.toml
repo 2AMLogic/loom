@@ -6,6 +6,7 @@ license.workspace = true
 edition = "2021"
 
 [dependencies]
+graphql-parser = "0.4"
 # `taskdump` backs the SIGUSR1 task dump (#12079). It is enabled for Linux
 # only (see the target table below): tokio refuses to compile `taskdump` on any
 # other OS, which broke the aarch64-apple-darwin build. task_dump.rs already

@@ -30,6 +30,10 @@ pub struct CheckRun {
     pub conclusion: Option<String>,
     /// When the run started; `None` until it has.
     pub started_at: Option<DateTime<Utc>>,
+    /// When the run completed; `None` until it has. The `--release-hold`
+    /// stale-check guard (#16144) compares it against the base tip's commit
+    /// time.
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 pub mod fetch;

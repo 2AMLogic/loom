@@ -191,15 +191,22 @@ else
 fi
 
 # (e) The decision log is a SEPARATE file from hook-errors.log: a clean deny
-# writes to the decision log and does NOT append to the real hook-errors.log.
-# The error log's path follows the same source-vs-installed resolution as the
-# decision log (#7882): running $GUARD from defaults/hooks/ targets the repo's
-# own .loom/logs/, never defaults/logs/ inside the vendored tree.
-_dl_hookerr="$REPO_ROOT/.loom/logs/hook-errors.log"
+# writes to the decision log and does NOT append to the hook error log.
+#
+# The error log counted here is a PRIVATE one. Without LOOM_PROJECT_ROOT the
+# guard logs to the checkout's own .loom/logs/hook-errors.log, one file shared
+# by every guard suite under run-ci-suites.sh's concurrent run, so a
+# neighbour's write (rm-scope: "cwd does not exist: /opt/vendor") could land
+# inside this window (#16810). LOOM_PROJECT_ROOT only names the log directory
+# and decides no verdict; the env-unset log-dir resolution is exercised by
+# (n)-(o) below.
+_dl_logroot="$DL_DIR/logroot"
+_dl_hookerr="$_dl_logroot/.loom/logs/hook-errors.log"
 _dl_err_before="$( [[ -f "$_dl_hookerr" ]] && wc -l < "$_dl_hookerr" || echo 0 )"
 rm -f "$DL_LOG"
 make_input "rm -rf /" "$REPO_ROOT" | \
-    env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" \
+        LOOM_PROJECT_ROOT="$_dl_logroot" "$GUARD" >/dev/null 2>&1 || true
 _dl_err_after="$( [[ -f "$_dl_hookerr" ]] && wc -l < "$_dl_hookerr" || echo 0 )"
 if [[ -f "$DL_LOG" ]] && [[ "$DL_LOG" != "$_dl_hookerr" ]] && [[ "$_dl_err_before" -eq "$_dl_err_after" ]]; then
     dl_assert "decision log is separate from hook-errors.log (clean deny does not grow the error log)" 0

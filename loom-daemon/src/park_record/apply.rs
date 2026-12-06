@@ -27,6 +27,7 @@
 //! tested against a recording fake. The real implementation is
 //! `operator_decision`'s REST `GhForge` (#5047: GraphQL exhausts first).
 
+use crate::telemetry::trace::journal::forge_output::record_labels;
 use std::io::Write;
 
 use super::{
@@ -553,12 +554,14 @@ pub fn apply(
             );
             return exit::FORGE;
         }
+        record_labels(n, add.clone(), vec![]);
     }
     for l in &remove {
         if let Err(e) = forge.remove_label(n, l) {
             let _ = writeln!(err, "park-record apply: removing {l} from #{n} failed: {e}");
             return exit::FORGE;
         }
+        record_labels(n, vec![], vec![l.clone()]);
     }
     let _ = writeln!(out, "APPLIED=true");
     report(out);

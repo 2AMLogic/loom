@@ -49,6 +49,7 @@
 
 mod classify;
 mod managed;
+pub(super) mod origin;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,7 +58,9 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDateTime, Utc};
 
 use self::classify::{Plan, Verdict};
-use super::{git, CheckoutReport, CheckoutState, Env, Level, Memory, Net, Transition};
+use super::{
+    external_change, git, CheckoutReport, CheckoutState, Env, Level, Memory, Net, Transition,
+};
 
 /// The prefix every rescue ref lives under.
 pub(super) const RESCUE_PREFIX: &str = "refs/loom/rescue/";
@@ -248,9 +251,30 @@ fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, held: Held, net: 
         // `origin/<branch>`; the clause would read "(0 commit(s) ...)" (#13835).
         let carried = if strand.unique == 0 {
             String::new()
+        } else if strand.parked {
+            format!(" (parked {} unpushed commit(s); branch {} kept)", strand.unique, was)
         } else {
             format!(" ({} commit(s) only on a PR)", strand.unique)
         };
+        if strand.parked {
+            if let Some(parked_branch) = strand.from.as_deref() {
+                let to_sha =
+                    git::ok(root, &["rev-parse", "HEAD"], git::LOCAL_TIMEOUT).unwrap_or_default();
+                let record =
+                    external_change::branch_parked_record(&external_change::ParkedBranch {
+                        root,
+                        host: &external_change::host(),
+                        branch: parked_branch,
+                        default_branch: branch,
+                        rescue_ref: &rescue,
+                        unpushed_commits: strand.unique as u64,
+                        from_sha: &strand.head,
+                        to_sha: &to_sha,
+                        at: (env.clock)(),
+                    });
+                net.parked_branch = Some(record);
+            }
+        }
         say(
             net,
             root,
@@ -664,11 +688,13 @@ pub struct Ledger {
     said: HashMap<PathBuf, (DateTime<Utc>, DateTime<Utc>)>,
 }
 
-/// The holds the self-heal does not clear: a person's or an agent's work.
+/// The holds the self-heal does not clear: a person's or an agent's work, or a
+/// remote fetch that keeps failing past the threshold (#16000).
 fn is_hold(state: CheckoutState) -> bool {
     matches!(
         state,
         CheckoutState::MidOperation
+            | CheckoutState::FetchFailed
             | CheckoutState::Ahead
             | CheckoutState::Diverged
             | CheckoutState::Dirty
@@ -679,6 +705,9 @@ fn is_hold(state: CheckoutState) -> bool {
 /// The command that clears `report`'s hold, once a person has looked.
 fn command(report: &CheckoutReport) -> String {
     let root = report.root.display();
+    if report.state == CheckoutState::FetchFailed {
+        return format!("inspect with `git -C {root} remote -v && git -C {root} fetch origin`");
+    }
     let branch = report.branch.as_deref().unwrap_or("<default>");
     let abort = ["rebase", "merge", "cherry-pick"]
         .iter()

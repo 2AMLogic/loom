@@ -82,6 +82,7 @@ fn probe_on_this_host(
         crate::runtime_preference::DispatchContext {
             intent: crate::runtime_preference::Intent::Probe,
             role_tick: false,
+            escalation: None,
         },
         &mut preparer,
     )

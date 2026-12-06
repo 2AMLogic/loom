@@ -379,6 +379,7 @@ impl<T> Resolution<T> {
             model_profile: chosen.tap.model_profile.clone(),
             model: None,
             draw: None,
+            escalation: None,
         })
     }
 
@@ -489,6 +490,10 @@ pub struct PreferenceStamp {
     /// tap (#11726).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw: Option<Box<super::role_draw::RoleDrawRecord>>,
+    /// #16802: the Builder escalation that pinned this launch to Codex, when
+    /// one did. Rides to the step's spans as `loom.role_draw.escalated*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<Box<crate::step_dispatch::glm_escalation::Escalation>>,
 }
 
 /// Walk `taps` in order and take the first that is both admitted for the role

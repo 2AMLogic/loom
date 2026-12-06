@@ -137,6 +137,7 @@ pub fn discovery_attributes(d: &crate::discovery::SnapshotStats) -> Vec<(String,
         ("loom.discovery.live_reads.markers".into(), d.live_reads.markers.to_string()),
         ("loom.discovery.live_reads.ci".into(), d.live_reads.ci.to_string()),
     ];
+    out.extend(judge_input_attributes(&d.judge_inputs));
     if let Some(reason) = &d.fallback_reason {
         out.push(("loom.discovery.fallback_reason".into(), reason.clone()));
     }
@@ -161,6 +162,24 @@ pub fn discovery_attributes(d: &crate::discovery::SnapshotStats) -> Vec<(String,
     if let Some(age) = d.oldest_watermark_age_secs {
         out.push(("loom.discovery.oldest_watermark_age_secs".into(), age.to_string()));
     }
+    out
+}
+
+/// The tick span's Judge input counts (#16781): drawn Judge steps that
+/// carried an input fingerprint, and one counter per closed-set reason the
+/// rest did not, every key present (a `0` is a reading). Pure.
+#[must_use]
+pub fn judge_input_attributes(
+    s: &crate::step_dispatch::input_fingerprint::JudgeInputStats,
+) -> Vec<(String, String)> {
+    use crate::step_dispatch::input_fingerprint::JudgeInputSkip;
+    let mut out = vec![("loom.dispatch.judge_inputs.set".to_string(), s.set.to_string())];
+    out.extend(JudgeInputSkip::ALL.iter().map(|r| {
+        (
+            format!("loom.dispatch.judge_inputs.skip.{}", r.as_str()),
+            s.skipped(*r).to_string(),
+        )
+    }));
     out
 }
 
@@ -363,6 +382,15 @@ mod tests {
                 markers: 3,
                 ci: 1,
             },
+            judge_inputs: {
+                use crate::step_dispatch::input_fingerprint::{JudgeInputSkip, JudgeInputStats};
+                let mut s = JudgeInputStats::default();
+                s.set = 4;
+                s.note_skip(JudgeInputSkip::NoListing);
+                s.note_skip(JudgeInputSkip::NoListing);
+                s.note_skip(JudgeInputSkip::BackendDirect);
+                s
+            },
         };
         let report = TickReport {
             discovery: Some(mirror),
@@ -388,6 +416,18 @@ mod tests {
         assert_eq!(get("loom.discovery.live_reads.landed"), Some("2"));
         assert_eq!(get("loom.discovery.live_reads.markers"), Some("3"));
         assert_eq!(get("loom.discovery.live_reads.ci"), Some("1"));
+        // #16781: every Judge input key, a 0 included.
+        assert_eq!(get("loom.dispatch.judge_inputs.set"), Some("4"));
+        assert_eq!(get("loom.dispatch.judge_inputs.skip.no_listing"), Some("2"));
+        assert_eq!(get("loom.dispatch.judge_inputs.skip.backend_direct"), Some("1"));
+        assert_eq!(get("loom.dispatch.judge_inputs.skip.count_mismatch"), Some("0"));
+        assert_eq!(
+            attrs
+                .iter()
+                .filter(|(k, _)| k.starts_with("loom.dispatch.judge_inputs."))
+                .count(),
+            11
+        );
         for (key, _) in &attrs {
             assert!(
                 crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS.contains(&key.as_str()),
@@ -410,6 +450,30 @@ mod tests {
         assert_eq!(get("loom.discovery.worklist.outcome"), None);
         assert_eq!(get("loom.discovery.worklist.latency_ms"), None);
         assert_eq!(get("loom.discovery.repos.requested"), None);
+    }
+
+    /// #16781: the Judge input keys survive the gateway collector too.
+    #[test]
+    fn the_collector_keeps_every_judge_input_key() {
+        const CONFIG: &str =
+            include_str!("../../../../defaults/observability/collector/config.yaml");
+        let mut span = false;
+        let mut keep = std::collections::BTreeSet::new();
+        for line in CONFIG.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("- context:") {
+                span = rest.trim() == "span";
+            }
+            if span && t.contains("keep_keys(") {
+                keep.extend(t.split('"').skip(1).step_by(2).map(str::to_string));
+            }
+        }
+        let keys = judge_input_attributes(
+            &crate::step_dispatch::input_fingerprint::JudgeInputStats::default(),
+        );
+        for (key, _) in keys {
+            assert!(keep.contains(&key), "collector span keep_keys lacks {key}");
+        }
     }
 
     #[test]

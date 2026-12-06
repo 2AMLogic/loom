@@ -77,6 +77,9 @@ pub struct StepDispatch<'a> {
     /// attempts), unrelated to `draw_attempt` above, the item redraw count.
     pub role_draw: Option<&'a RoleDrawRecord>,
     pub ci_gate: Option<&'a CiGateReading>,
+    /// #16802: the Builder escalation that pinned the launch to Codex, when
+    /// one did. Stamps `loom.role_draw.escalated*`.
+    pub escalation: Option<&'a crate::step_dispatch::glm_escalation::Escalation>,
 }
 
 /// Selected versus launched model of a spawned step. Distinct on purpose: a
@@ -220,6 +223,10 @@ pub fn span(step: &StepDispatch<'_>, repo: Option<(&str, &str)>, at: DateTime<Ut
     if let Some(draw) = step.role_draw {
         attributes.extend(role_draw::step_attributes(draw));
     }
+    // #16802: a Builder draw escalated to Codex says so, refused or launched.
+    if let Some(escalation) = step.escalation {
+        attributes.extend(role_draw::escalation_attributes(escalation));
+    }
     if let Some(reading) = step.ci_gate {
         let facts = &reading.facts;
         if let Some(head) = &reading.head {
@@ -291,6 +298,48 @@ mod tests {
             effort: Some("high"),
             role_draw: None,
             ci_gate: None,
+            escalation: None,
+        }
+    }
+
+    /// #16802: a Builder draw escalated to Codex names the GLM route and the
+    /// failures behind it on its span, under keys the exporter keeps.
+    #[test]
+    fn an_escalated_step_span_says_what_pinned_it() {
+        let escalation = crate::step_dispatch::glm_escalation::Escalation {
+            from: "opencode".to_string(),
+            failures: 2,
+        };
+        let escalated = span(
+            &StepDispatch {
+                role: StepRole::Builder,
+                runtime: Some("codex"),
+                escalation: Some(&escalation),
+                ..judge(RESULT_SPAWNED, "ok")
+            },
+            None,
+            Utc::now(),
+        );
+        assert_eq!(escalated.attributes["loom.runtime"], "codex");
+        assert_eq!(escalated.attributes["loom.role_draw.escalated"], "true");
+        assert_eq!(escalated.attributes["loom.role_draw.escalated_from"], "opencode");
+        assert_eq!(escalated.attributes["loom.role_draw.escalated_failures"], "2");
+        let keys = [
+            "loom.role_draw.escalated",
+            "loom.role_draw.escalated_from",
+            "loom.role_draw.escalated_failures",
+        ];
+        for key in keys {
+            assert!(
+                crate::observability::lifecycle::role_draw::KEYS.contains(&key),
+                "{key} is dropped at export"
+            );
+        }
+        // An ordinary draw carries none of them: `escalated` is absent, never
+        // `false`, so a filter on the key selects escalated runs alone.
+        let ordinary = span(&judge(RESULT_SPAWNED, "ok"), None, Utc::now());
+        for key in keys {
+            assert!(!ordinary.attributes.contains_key(key), "{key}");
         }
     }
 
@@ -362,6 +411,7 @@ mod tests {
                 statuses: 2,
                 pending_rows: 1,
                 cache_hit,
+                ..CiGateFacts::default()
             },
         };
         for (result, reason, settled_red) in [

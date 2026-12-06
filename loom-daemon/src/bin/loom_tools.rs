@@ -7,7 +7,9 @@
 //!
 //! `forge <verb>` (#14395 reads, #14519 the shared non-queue writes) is the
 //! `forge` family: the same `ForgeAction` tree and handler `loom-daemon forge`
-//! runs, including the merge-queue verbs (#14520). A forge verb that can
+//! runs, including the merge-queue verbs (#14520). Shared forge writes also
+//! record `loom.output.*` attributes onto the active `loom.role_attempt` span
+//! in the ambient trace journal (#16653, design §18). A forge verb that can
 //! reach the forge, `checkpoint read` (§10.3), or a role-keyed PR lease
 //! resolves `mode` ([`tools_mode`]) before forge read routing is enabled.
 //! Routing is enabled only in fleet mode. `strip-ansi`, the other checkpoint
