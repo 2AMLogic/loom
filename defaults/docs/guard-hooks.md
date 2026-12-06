@@ -1373,12 +1373,42 @@ Arithmetic (`"$(( x > 0 ))"`) is not a span, because its `>` is a comparison.
 A heredoc body is never read as code: a quoted-delimiter body fed to a shell
 (`bash <<'EOF'`) is walked as its own program, and every other body is left to
 the #8035 pass or is inert, so prose that merely quotes the idiom stays
-allowed. And the plain unquoted `$(cp …)` form is unchanged — its unquoted `>`
-was already seen, and its command-word idioms remain a known gap. The pass has
-the same two limits as #8035: it is purely additive, and it starts from the
-original cwd, so a *relative* target behind an outer `cd`
-(`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
+allowed. The plain unquoted `$(cp …)` form was left to its own change (#16827,
+next paragraph). The pass has the same two limits as #8035: it is purely
+additive, and it starts from the original cwd, so a *relative* target behind
+an outer `cd` (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against
+the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
+
+**An unquoted command substitution's first command is a command of its own
+(issue #16827).** `$( cmd )` with no quote around it has the same
+command-word gap: `echo $(cp /tmp/src.txt <main>/evil.sh)` is one segment
+whose command word is `echo`, so from a worktree cwd all six reproduction
+shapes — `echo $(cp …)`, `echo $(mv …)`, `echo $(mkdir -p …)`,
+`echo $(sed -i … …)`, `X=$(cp …)` and the backtick spelling — ALLOWED while
+`echo $(cat > <main>/evil.sh)` denied. What the primary scan could not see
+there is exactly one thing: the span's **first command**. Its redirections
+are unquoted for the outer shell too and were already read, with an outer
+`cd` threaded into them; every later command of the span stands behind a
+`;`/`&`/`|`/newline the primary scan splits on and was already a segment of
+its own. The walker (`dq_subst_spans()`, which keeps its #16823 name)
+therefore now hands the second pass the first command of every unquoted
+`$( … )`/backtick span, and of every `<( … )`/`>( … )` process substitution —
+the same opener family, whose inner command runs the same way — but only
+when it holds one of the five command words. Three consequences, each
+deliberate. A span holding only a `>` or `<<` is **not** re-scanned: the
+primary scan reads it with the cwd it tracked, and scanning it again from the
+hook cwd denied `cd /tmp/x && echo $(cat > notes.txt)` run from the main
+checkout. A command after a separator inside the span
+(`echo $(cd <main> && cp … evil.sh)`) stays the primary scan's, judged from
+the hook cwd — the relative-target-behind-a-cd limit stated above, unchanged.
+And the outer command's same-command assignments travel with the span as
+before, so `T=$(mktemp -d); echo $(cp /tmp/src.txt "$T/f")` allows exactly as
+its bare form does. The bash gate that keeps the walker off the hot path
+admits a command with no double quote only when it names one of the five
+words, so `echo $(git rev-parse HEAD)` still starts nothing. Regression
+coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`, the #16827
+sections.
 
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 

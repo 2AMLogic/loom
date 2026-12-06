@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Test suite for defaults/hooks/guard-destructive-generic.sh — a write idiom
-# inside a DOUBLE-QUOTED command substitution under worktree-write-confinement
-# (#16823).
+# inside a command substitution under worktree-write-confinement: the
+# DOUBLE-QUOTED form (#16823) and, further down, the UNQUOTED `$( … )` /
+# backtick form and the `<( … )` / `>( … )` process-substitution form (#16827).
+# All three are one walker (dq_subst_spans(), named for the form it was
+# born with), so they share this suite, its wrappers and its drift pin.
 #
 # Sibling of test-guard-destructive-heredoc-subst.sh, which owns the
 # unquoted-heredoc-body half of the same mechanism (#8035). Shared fixtures,
@@ -379,17 +382,373 @@ cat > "@MAIN@/evil.sh"
 EOF
 )"'
 
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Unquoted command substitution vs. write confinement (#16827) ---${NC}"
+# =========================================================================
+# BACKGROUND
+#
+# `$( cmd )` with NO quote around it is the third quoting form with the same
+# toks[1] gap: the tee / sed -i / cp / mv / mkdir idioms key on the command
+# word of a `;`/`&`/`|`-delimited segment, and `$(`/`)` is not a segment
+# boundary, so `echo $(cp /tmp/src.txt <main>/evil.sh)` is ONE segment whose
+# command word is `echo`. Measured on the pre-fix guard from a worktree cwd:
+# all six reproduction rows below ALLOWED while the `echo $(cat > …)` control
+# denied.
+#
+# Unlike the double-quoted form, the span's own `>` was never the problem: it
+# is unquoted for the outer shell too, so the primary scan reads it -- and
+# threads an outer `cd` into it. Only the COMMAND-WORD idioms were invisible,
+# and only as the span's FIRST command: every later command of the span
+# stands behind a `;` / `&` / `|` / newline the primary scan splits on. So
+# the walker hands the second pass the first command of an unquoted
+# `$( … )`/backtick span, and only when it holds one of the five words. A
+# span holding just a `>`/`<<`, or a command after a separator, stays with
+# the primary scan (pinned under "floor" below).
+#
+# A PROCESS SUBSTITUTION (`<( … )` / `>( … )`) is the same opener family --
+# its inner command runs exactly like a substitution's -- and gets the same
+# treatment further down (the Builder note recorded on #16827).
+
+# --- (f) the issue's reproduction lines, each denied with the target named --
+dq_deny_names 'uq-subst (f1): echo $(cp /tmp/src.txt <main>/evil.sh) (the issue repro) -> deny, target named' \
+    'echo $(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f2): echo $(mv /tmp/src.txt <main>/evil.sh) -> deny, target named' \
+    'echo $(mv /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f3): echo $(mkdir -p <main>/evil-dir) -> deny, target named' \
+    'echo $(mkdir -p "@MAIN@/evil-dir")' "$DQ_MAIN/evil-dir"
+dq_deny_names 'uq-subst (f4): echo $(sed -i s/a/b/ <main>/evil.sh) -> deny, target named' \
+    'echo $(sed -i s/a/b/ "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f5): X=$(cp /tmp/src.txt <main>/evil.sh), the assignment capture -> deny, target named' \
+    'X=$(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f6): echo `cp /tmp/src.txt <main>/evil.sh`, backticks -> deny, target named' \
+    'echo `cp /tmp/src.txt "@MAIN@/evil.sh"`' "$DQ_MAIN/evil.sh"
+
+# --- (f) the same gap in the shapes around the repro ------------------------
+dq_deny_names 'uq-subst (f7): echo $(mkdir <main>/evil-dir), no -p -> deny, target named' \
+    'echo $(mkdir "@MAIN@/evil-dir")' "$DQ_MAIN/evil-dir"
+dq_deny_names 'uq-subst (f8): echo `mkdir -p <main>/evil-dir`, backticks -> deny, target named' \
+    'echo `mkdir -p "@MAIN@/evil-dir"`' "$DQ_MAIN/evil-dir"
+dq_deny_names 'uq-subst (f9): nested, echo $(echo $(cp ... <main>/evil.sh)) -> deny, target named' \
+    'echo $(echo $(cp /tmp/src.txt "@MAIN@/evil.sh"))' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f10): an argument position, --body $(cp ... <main>/evil.sh) -> deny, target named' \
+    'gh issue comment 1 --body $(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_wt 'uq-subst (f11): a directory destination, echo $(cp /tmp/src.txt <main>/defaults/) -> deny' \
+    'echo $(cp /tmp/src.txt "@MAIN@/defaults/")'
+# NOT COVERED, by design: the pass hands over only the span'"'"'s FIRST command.
+# A command after a `;` / `&` / `|` / newline inside the span was already a
+# segment of its own for the primary scan, judged from the cwd THAT scan
+# tracked -- so `echo $(cd <main> && cp ... evil.sh)` keeps today'"'"'s verdict
+# (the `cp` is seen, from the hook cwd): the relative-target-behind-a-cd limit
+# #8035 and #16823 state, unchanged here. Re-scanning such a command from the
+# hook cwd would instead DENY `cd <worktree> && echo $(make | tee build.log)`
+# run from the main checkout; the two "floor" rows at the end of this file pin
+# that it does not.
+dq_deny_names 'uq-subst (f13): an unquoted target, echo $(cp /tmp/src.txt <main>/evil.sh) -> deny, target named' \
+    'echo $(cp /tmp/src.txt @MAIN@/evil.sh)' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f14): a redirect AFTER the substitution, echo $(cp ...) > /dev/null -> deny, target named' \
+    'echo $(cp /tmp/src.txt "@MAIN@/evil.sh") > /dev/null' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f15): inside a parameter expansion, echo ${X:-$(cp ... <main>/evil.sh)} -> deny, target named' \
+    'echo ${X:-$(cp /tmp/src.txt "@MAIN@/evil.sh")}' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f16): between two double-quoted substitutions -> deny, target named' \
+    'echo "$(echo hi)" $(cp /tmp/src.txt "@MAIN@/evil.sh") "$(echo ho)"' "$DQ_MAIN/evil.sh"
+# A substitution is live wherever it sits: the walker reads the command, not
+# its control flow.
+dq_deny_names 'uq-subst (f17): inside a for-loop body -> deny, target named' \
+    'for f in a b; do echo $(cp /tmp/src.txt "@MAIN@/x"); done' "$DQ_MAIN/x"
+dq_deny_names 'uq-subst (f18): inside an if branch -> deny, target named' \
+    'if true; then echo $(cp /tmp/src.txt "@MAIN@/evil.sh"); fi' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f19): inside a subshell -> deny, target named' \
+    '(echo $(cp /tmp/src.txt "@MAIN@/evil.sh"))' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f20): inside a brace group -> deny, target named' \
+    '{ echo $(cp /tmp/src.txt "@MAIN@/evil.sh"); }' "$DQ_MAIN/evil.sh"
+# A newline is a segment boundary for the primary scan, so these two already
+# denied; pinned so the walker's own line bookkeeping is held to the same.
+dq_deny_names 'uq-subst (f21): a MULTI-LINE unquoted substitution -> deny, target named' \
+    'X=$(
+cp /tmp/src.txt "@MAIN@/evil.sh"
+)' "$DQ_MAIN/evil.sh"
+dq_deny_names 'uq-subst (f22): a comment line inside the substitution, then the write -> deny, target named' \
+    'X=$(# stage the file
+cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+# Non-ASCII text before the substitution: the walk's byte/line bookkeeping
+# must hold on every awk the fleet has.
+dq_deny_names 'uq-subst (f23): non-ASCII text before the substitution -> deny, target named' \
+    'echo héllo $(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+# An unquoted heredoc body is jumped by the walker with the walker's own quote
+# state, so the apostrophe on its live line cannot hide the write after it.
+dq_deny_names 'uq-subst (f24): after an unquoted heredoc body with an apostrophe and a live span -> deny, target named' \
+    'cat > /tmp/loom-16827-a.md <<EOF
+it'"'"'s $(date)
+EOF
+echo $(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+# A quoted-delimiter body fed to a shell is walked as its own program; an
+# unquoted substitution inside it is live code of that program. (#8035 covers
+# only the UNQUOTED-delimiter body, so this ALLOWED before.)
+dq_deny_names 'uq-subst (f25): inside a bash <<'"'"'EOF'"'"' body walked as its own program -> deny, target named' \
+    'bash <<'"'"'EOF'"'"'
+echo $(cp /tmp/src.txt "@MAIN@/evil.sh")
+EOF' "$DQ_MAIN/evil.sh"
+
+# --- a variable the OUTER command assigns is resolved inside the span, as it
+# is for a double-quoted span and as the bare form resolves it.
+dq_deny_names 'uq-subst (f26): a same-command assignment INTO the main checkout, mkdir through the span -> deny, target named' \
+    'D="@MAIN@"; X=$(mkdir -p "$D/sub")' "$DQ_MAIN/sub"
+dq_allow_wt 'uq-subst (f27): a same-command assignment to /tmp, cp through the span -> allow' \
+    'D=/tmp/loom-16827-out; echo $(cp /tmp/src.txt "$D/f.txt")'
+dq_allow_wt 'uq-subst (f28): a same-command assignment to /tmp, mkdir through the span -> allow' \
+    'D=/tmp/loom-16827-out; echo $(mkdir -p "$D/sub")'
+dq_allow_wt 'uq-subst (f29): an exported assignment is resolved too -> allow' \
+    'export D=/tmp/loom-16827-out; X=$(mkdir -p "$D/sub")'
+# The routine scratch idiom. The same-command mktemp proof reads the whole
+# command, so a target reached through the span is proven exactly as the bare
+# `T=$(mktemp -d); cp /tmp/src.txt "$T/f"` form's is.
+dq_allow_wt 'uq-subst (f30): T=$(mktemp -d); echo $(cp ... "$T/f") -> allow (the same-command mktemp proof)' \
+    'T=$(mktemp -d); echo $(cp /tmp/src.txt "$T/f")'
+# No assignment anywhere, or only a TRAILING one: the span fails closed on the
+# unresolved variable, exactly as the bare form does.
+assert_deny_in_worktree 'uq-subst (f31): a variable with NO same-command assignment fails closed through the span' \
+    'echo $(cp /tmp/src.txt "$LOOM_16827_UNSET/evil.sh")' "$DQ_WT"
+assert_deny_in_worktree 'uq-subst (f32): a TRAILING assignment must not resolve an earlier span'"'"'s variable' \
+    'echo $(cp /tmp/src.txt "$LOOM_16827_UNSET/evil.sh"); LOOM_16827_UNSET=/tmp/safe' "$DQ_WT"
+
+# --- (f) controls, unchanged -------------------------------------------------
+dq_deny_wt 'uq-subst (f) control: the bare cp still denies' \
+    'cp /tmp/src.txt "@MAIN@/evil.sh"'
+dq_deny_wt 'uq-subst (f) control: the unquoted redirect inside the substitution still denies' \
+    'echo $(cat > "@MAIN@/evil.sh")'
+dq_deny_wt 'uq-subst (f) control: the idiom behind a `;` inside the substitution already denied' \
+    'X=$(cat /dev/null; cp /tmp/src.txt "@MAIN@/evil.sh")'
+
+echo ""
+echo -e "${YELLOW}--- Unquoted substitution: no-false-deny floor (#16827) ---${NC}"
+
+# --- the issue's controls ----------------------------------------------------
+dq_allow_main 'uq-subst floor: echo $(git rev-parse HEAD) -> allow (the issue control)' \
+    'echo $(git rev-parse HEAD)'
+dq_allow_main 'uq-subst floor: echo "$(git rev-parse HEAD)" -> allow (the issue control)' \
+    'echo "$(git rev-parse HEAD)"'
+
+# --- inert text and arithmetic; asserted from the MAIN checkout cwd, where a
+# phantom relative target would be denied.
+dq_allow_main 'uq-subst floor: echo $(( x > 0 )) -> allow' \
+    'echo $(( x > 0 ))'
+dq_allow_main 'uq-subst floor: X=$(( 3 > 2 )) -> allow' \
+    'X=$(( 3 > 2 ))'
+dq_allow_main 'uq-subst floor: a shift inside arithmetic is not a heredoc opener -> allow' \
+    'echo $(( 1 << 3 ))'
+dq_allow_main 'uq-subst floor: parenthesised arithmetic -> allow' \
+    'echo $(( (1<<3) ))'
+dq_allow_main 'uq-subst floor: sed without -i -> allow' \
+    'echo $(sed -n 1p file)'
+dq_allow_main 'uq-subst floor: sed with a quoted script carrying ">", no -i -> allow' \
+    'echo $(sed "s/>/gt/g" /dev/null)'
+dq_allow_main 'uq-subst floor: an awk comparison in a single-quoted program -> allow' \
+    'echo $(awk '"'"'$1 > 5'"'"' /dev/null)'
+dq_allow_main 'uq-subst floor: a Python comparison -> allow' \
+    'echo $(python3 -c "print(1>2)")'
+dq_allow_main 'uq-subst floor: a Python heredoc comparison -> allow' \
+    'echo $(python3 - <<'"'"'EOF'"'"'
+print(len("a") > 0)
+EOF
+)'
+
+# --- the idiom word as data, or an idiom with nothing to write
+dq_allow_main 'uq-subst floor: echo $(which tee) -> allow' \
+    'echo $(which tee)'
+dq_allow_main 'uq-subst floor: echo $(command -v mkdir) -> allow' \
+    'echo $(command -v mkdir)'
+dq_allow_main 'uq-subst floor: the word in a grep pattern -> allow' \
+    'echo $(ls | grep mkdir)'
+dq_allow_main 'uq-subst floor: the word in a quoted sed script -> allow' \
+    'echo $(sed '"'"'s/cp/mv/'"'"' /dev/null)'
+dq_allow_main 'uq-subst floor: the word in a quoted argument -> allow' \
+    'echo $(gh issue list --search "cp a b")'
+dq_allow_main 'uq-subst floor: cp with no destination operand -> allow' \
+    'echo $(cp --version)'
+dq_allow_main 'uq-subst floor: stderr folded into stdout (2>&1) -> allow' \
+    'echo $(cargo build 2>&1)'
+dq_allow_main 'uq-subst floor: stderr to /dev/null inside the substitution -> allow' \
+    'echo $(cat /dev/null 2>/dev/null)'
+dq_allow_main 'uq-subst floor: a jq filter fed by a substitution -> allow' \
+    'jq -n --arg x $(echo hi) "{x: \$x}"'
+
+# --- not live at all
+dq_allow_main 'uq-subst floor: a single-quoted $( ) is literal text -> allow' \
+    'echo '"'"'$(cp a b)'"'"''
+dq_allow_main 'uq-subst floor: a backslash-escaped $( ) is literal text -> allow' \
+    'echo \$(cp a b)'
+dq_allow_main 'uq-subst floor: a backslash-escaped backtick is literal text -> allow' \
+    'echo \`cp a b\`'
+dq_allow_main 'uq-subst floor: a comment line -> allow' \
+    '# echo $(cp a b)'
+dq_allow_main 'uq-subst floor: a trailing comment -> allow' \
+    'echo hi #$(cp a b)'
+
+# --- inert heredoc bodies that merely TEXT the idiom: the walker jumps the
+# body, so nothing in it reaches the second pass.
+dq_allow_main 'uq-subst floor: a QUOTED heredoc body that merely texts the idiom -> allow' \
+    'cat <<'"'"'EOF'"'"'
+cp a b
+EOF'
+dq_allow_main 'uq-subst floor: a quoted heredoc body inside the unquoted substitution -> allow' \
+    'X=$(cat <<'"'"'EOF'"'"'
+cp a b
+EOF
+)'
+dq_allow_main 'uq-subst floor: an unquoted-delimiter, expansion-free body inside the substitution -> allow' \
+    'X=$(cat <<EOF
+cp a b
+EOF
+)'
+dq_allow_main 'uq-subst floor: the --body capture quoting the idiom as prose -> allow' \
+    'gh issue comment 1 --body $(cat <<'"'"'EOF'"'"'
+doc: echo $(cat > "@MAIN@/evil.sh")
+EOF
+)'
+
+# --- targets that are fine: inside the acting worktree, or out of tree
+dq_allow_wt 'uq-subst floor: an unquoted write INSIDE the acting worktree -> allow' \
+    'echo $(cp /tmp/src.txt "@WT@/notes.txt")'
+dq_allow_wt 'uq-subst floor: an unquoted write to /tmp -> allow' \
+    'echo $(mkdir -p /tmp/loom-16827-dir)'
+dq_allow_wt 'uq-subst floor: sed -i inside the acting worktree -> allow' \
+    'echo $(sed -i s/a/b/ "@WT@/f")'
+dq_allow_wt 'uq-subst floor: an INNER cd to /tmp, then a relative cp -> allow (the later command is the primary scan'"'"'s)' \
+    'echo $(cd /tmp/loom-16827-x && cp /tmp/src.txt f)'
+
+# --- a span holding ONLY a `>` is not re-scanned from the hook cwd. The
+# primary scan already reads that operator and threads the OUTER cd into it;
+# scanning the span on its own would judge the relative target against the
+# main checkout and deny a write that lands in /tmp.
+dq_allow_main 'uq-subst floor: cd /tmp/x && echo $(cat > notes.txt) -> allow (the outer cd stays threaded)' \
+    'cd /tmp/loom-16827-x && echo $(cat > notes.txt)'
+dq_deny_main 'uq-subst floor control: echo $(cat > notes.txt) from the main checkout cwd -> deny' \
+    'echo $(cat > notes.txt)'
+# The same for a command AFTER a separator inside the span: the primary scan
+# already tokenized it as a segment of its own and threaded the outer cd into
+# it, so the pass must not re-judge it from the hook cwd.
+dq_allow_main 'uq-subst floor: cd <worktree> && echo $(echo hi | tee notes.txt), main checkout cwd -> allow (the primary scan threaded the cd)' \
+    'cd "@WT@" && echo $(echo hi | tee notes.txt)'
+dq_allow_main 'uq-subst floor: cd /tmp/x && echo $(echo hi && cp /tmp/src.txt notes.txt), main checkout cwd -> allow' \
+    'cd /tmp/loom-16827-x && echo $(echo hi && cp /tmp/src.txt notes.txt)'
+dq_deny_wt 'uq-subst floor control: cd <main> && echo $(echo hi | tee notes.txt) -> deny (the primary scan threaded the cd into main)' \
+    'cd "@MAIN@" && echo $(echo hi | tee notes.txt)'
+dq_deny_wt 'uq-subst floor control: a command after && inside the span is the primary scan'"'"'s -> deny' \
+    'echo $(echo hi && cp /tmp/src.txt "@MAIN@/evil.sh")'
+
+# =========================================================================
+echo ""
+echo -e "${YELLOW}--- Process substitution vs. write confinement (#16827) ---${NC}"
+# =========================================================================
+# `<( … )` / `>( … )` runs its inner command exactly as `$( … )` does, and the
+# inner command is as little a `;`/`&`/`|`-delimited segment of its own: the
+# walker now descends through the opener. Pre-fix, from a worktree cwd,
+# `cat <(cp /tmp/src.txt <main>/evil.sh)` and `cat >(cp /tmp/src.txt
+# <main>/evil.sh)` ALLOWED while `cat >(tee <main>/evil.sh)` denied (#13814).
+dq_deny_names 'ps-subst (h1): cat <(cp /tmp/src.txt <main>/evil.sh) -> deny, target named' \
+    'cat <(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_names 'ps-subst (h2): echo $(cat <(cp ... <main>/evil.sh)) -> deny, target named' \
+    'echo $(cat <(cp /tmp/src.txt "@MAIN@/evil.sh"))' "$DQ_MAIN/evil.sh"
+dq_deny_names 'ps-subst (h3): cat >(cp /tmp/src.txt <main>/evil.sh) -> deny, target named' \
+    'cat >(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_names 'ps-subst (h4): cat <(mkdir -p <main>/evil-dir) -> deny, target named' \
+    'cat <(mkdir -p "@MAIN@/evil-dir")' "$DQ_MAIN/evil-dir"
+dq_deny_names 'ps-subst (h5): cat <(sed -i s/a/b/ <main>/evil.sh) -> deny, target named' \
+    'cat <(sed -i s/a/b/ "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_names 'ps-subst (h6): inside a double-quoted substitution -> deny, target named' \
+    'echo "$(cat <(cp /tmp/src.txt "@MAIN@/evil.sh"))"' "$DQ_MAIN/evil.sh"
+dq_deny_names 'ps-subst (h7): beside an inert one, x <(echo hi) >(cp ... <main>/evil.sh) -> deny, target named' \
+    'x <(echo hi) >(cp /tmp/src.txt "@MAIN@/evil.sh")' "$DQ_MAIN/evil.sh"
+dq_deny_wt 'ps-subst (h) control: cat >(tee <main>/evil.sh) still denies (#13814)' \
+    'cat >(tee "@MAIN@/evil.sh")'
+dq_deny_wt 'ps-subst (h) control: cat > >(tee <main>/evil.sh) still denies' \
+    'cat > >(tee "@MAIN@/evil.sh")'
+dq_allow_wt 'ps-subst (h): a write INSIDE the acting worktree -> allow' \
+    'cat <(cp /tmp/src.txt "@WT@/notes.txt")'
+dq_allow_main 'ps-subst floor: diff <(sort a) <(sort b) -> allow' \
+    'diff <(sort a) <(sort b)'
+dq_allow_main 'ps-subst floor: comm <(sed s/a/b/ x) y -> allow' \
+    'comm <(sed s/a/b/ x) y'
+dq_allow_main 'ps-subst floor: echo $(cat <(echo a) <(echo b)) -> allow' \
+    'echo $(cat <(echo a) <(echo b))'
+dq_allow_main 'ps-subst floor: a loop fed by a process substitution -> allow' \
+    'while read -r l; do echo "$l"; done < <(cat "@MAIN@/f")'
+dq_allow_main 'ps-subst floor: an arithmetic comparison, echo $(( 1 < (2) )) -> allow' \
+    'echo $(( 1 < (2) ))'
+dq_allow_main 'ps-subst floor: an arithmetic shift, echo $(( (1<<3) )) -> allow' \
+    'echo $(( (1<<3) ))'
+dq_allow_main 'ps-subst floor: a double-quoted "<(" is data -> allow' \
+    'echo "<(cp a b)"'
+dq_allow_main 'ps-subst floor: a single-quoted "<(" is data -> allow' \
+    'echo '"'"'<(cp a b)'"'"''
+dq_allow_main 'ps-subst floor: a comment -> allow' \
+    '# cat <(cp a b)'
+
+# --- hot path: a routine substitution starts no walker ----------------------
+# The walker's bash gate admits a command with no double quote only when it
+# names one of the five command words somewhere, so `echo $(git rev-parse
+# HEAD)` never forks it. Measured through a BASH_ENV awk() wrapper that reads
+# the program file _run_awk_prog hands to `awk -f` (#16766), the same
+# technique test-guard-destructive-write-confinement.sh uses for its ratchet.
+UQ_AWK_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-16827)
+UQ_AWK_ROUTINE_LOG="$UQ_AWK_DIR/routine.log"
+UQ_AWK_IDIOM_LOG="$UQ_AWK_DIR/idiom.log"
+UQ_AWK_ENV="$UQ_AWK_DIR/measure.bash"
+cat >"$UQ_AWK_ENV" <<'EOF'
+awk() {
+    local _a _f=0
+    for _a in "$@"; do
+        if [[ "$_f" -eq 1 ]]; then
+            grep -q 'dq_subst_spans' "$_a" 2>/dev/null && printf 'walker\n' >> "$LOOM_16827_LOG"
+            _f=0
+        fi
+        [[ "$_a" == "-f" ]] && _f=1
+    done
+    command awk "$@"
+}
+EOF
+: > "$UQ_AWK_ROUTINE_LOG"
+make_input 'echo $(git rev-parse HEAD)' "$DQ_MAIN" \
+    | env "BASH_ENV=$UQ_AWK_ENV" "LOOM_16827_LOG=$UQ_AWK_ROUTINE_LOG" "$GUARD" >/dev/null 2>&1 || true
+: > "$UQ_AWK_IDIOM_LOG"
+make_input "echo \$(cp /tmp/src.txt $DQ_MAIN/evil.sh)" "$DQ_MAIN" \
+    | env "BASH_ENV=$UQ_AWK_ENV" "LOOM_16827_LOG=$UQ_AWK_IDIOM_LOG" "$GUARD" >/dev/null 2>&1 || true
+
+TOTAL=$((TOTAL + 1))
+if ! grep -q 'walker' "$UQ_AWK_ROUTINE_LOG" >/dev/null 2>&1; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: uq-subst hot path: echo \$(git rev-parse HEAD) starts no substitution walker"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: uq-subst hot path: echo \$(git rev-parse HEAD) started the substitution walker"
+    echo "       The bash gate in dq_subst_span_text() must return before the awk fork for a command"
+    echo "       with a substitution but no double quote and none of the five command words."
+fi
+TOTAL=$((TOTAL + 1))
+if grep -q 'walker' "$UQ_AWK_IDIOM_LOG" >/dev/null 2>&1; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: uq-subst hot path control: the measurement does see the walker for a command naming a command word"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: uq-subst hot path control: the walker was not observed for echo \$(cp ...)"
+    echo "       Without this the row above passes vacuously."
+fi
+rm -rf "$UQ_AWK_DIR"
+
 rm -rf "$DQ_MAIN"
 
 echo ""
 echo -e "${YELLOW}--- Span pre-filter vs. the scanner's idioms (drift pin, #16823) ---${NC}"
 
-# The second scan runs only for a span that dq_span_scanworthy() says could
-# hold a target. That filter is a pure optimization only while it names every
-# command-word idiom the scanner keys on: a new `toks[1] == "…"` write idiom
-# added to the scanner without a matching entry there would be skipped
-# silently for every double-quoted substitution. Pinned on the SOURCE, the
-# way test-guard-awk-portability.sh pins its lexer shapes.
+# The second scan runs only for a span that dq_span_scanworthy() (or, for a
+# span with no double-quoted ancestor, dq_span_cmdword()) says could hold a
+# target, and the walker itself starts only when the bash gate in
+# dq_subst_span_text() admits the command. Both are pure optimizations only
+# while they name every command-word idiom the scanner keys on: a new
+# `toks[1] == "…"` write idiom added to the scanner without a matching entry
+# in each would be skipped silently for a substitution carrying it. Pinned on
+# the SOURCE, the way test-guard-awk-portability.sh pins its lexer shapes.
 DQ_SCAN_REGION="$(awk '/^function emit_redirs\(cwd/{f=1} f&&/^    \}'"'"'$/{exit} f' "$GUARD")"
 DQ_SCAN_WORDS="$(printf '%s\n' "$DQ_SCAN_REGION" | grep -o -E 'toks\[1\] == "[A-Za-z_]+"' |
     sed -E 's/.*"([A-Za-z_]+)"/\1/' | sort -u)"
@@ -398,26 +757,30 @@ DQ_SCAN_WORDS="$(printf '%s\n' "$DQ_SCAN_REGION" | grep -o -E 'toks\[1\] == "[A-
 DQ_NON_IDIOM=' cd popd pushd '
 DQ_FILTER_LINE="$(grep -E '^    return t ~ /\(\^\|\[\^A-Za-z0-9_\]\)' "$GUARD" | head -1 || true)"
 DQ_FILTER_GROUP="$(printf '%s' "$DQ_FILTER_LINE" | sed -E 's/.*\(([a-z|]+)\).*/\1/')"
+# The same five words as the bash substring gate spells them (`*tee*|*sed*|…`).
+DQ_GATE_REGION="$(awk '/^dq_subst_span_text\(\) \{/{f=1} f&&/^\}/{exit} f' "$GUARD")"
+DQ_GATE_WORDS="$(printf '%s\n' "$DQ_GATE_REGION" | { grep -o -E '\*[a-z]+\*' || true; } | tr -d '*' | sort -u | tr '\n' ' ')"
 
 TOTAL=$((TOTAL + 1))
 if [[ -z "$DQ_FILTER_GROUP" || "$DQ_FILTER_GROUP" == "$DQ_FILTER_LINE" ]]; then
     FAIL=$((FAIL + 1))
-    echo -e "  ${RED}FAIL${NC}: dq_span_scanworthy() command-word group found in the guard source"
+    echo -e "  ${RED}FAIL${NC}: dq_span_cmdword() command-word group found in the guard source"
     echo "       Got: ${DQ_FILTER_LINE:-<no match>}"
 else
     DQ_MISSING=""
     for DQ_WORD in $DQ_SCAN_WORDS; do
         [[ "$DQ_NON_IDIOM" == *" $DQ_WORD "* ]] && continue
-        [[ "|$DQ_FILTER_GROUP|" == *"|$DQ_WORD|"* ]] && continue
-        DQ_MISSING="$DQ_MISSING $DQ_WORD"
+        [[ "|$DQ_FILTER_GROUP|" == *"|$DQ_WORD|"* ]] || DQ_MISSING="$DQ_MISSING $DQ_WORD(awk)"
+        [[ " $DQ_GATE_WORDS " == *" $DQ_WORD "* ]] || DQ_MISSING="$DQ_MISSING $DQ_WORD(bash-gate)"
     done
     if [[ -z "$DQ_MISSING" ]]; then
         PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: the span pre-filter names every command-word write idiom of the scanner ($DQ_FILTER_GROUP)"
+        echo -e "  ${GREEN}PASS${NC}: the span pre-filters name every command-word write idiom of the scanner ($DQ_FILTER_GROUP)"
     else
         FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: the span pre-filter is missing scanner idiom(s):$DQ_MISSING"
-        echo "       Add each to dq_span_scanworthy() in $GUARD, or a double-quoted substitution carrying it is never scanned."
+        echo -e "  ${RED}FAIL${NC}: the span pre-filters are missing scanner idiom(s):$DQ_MISSING"
+        echo "       Add each to dq_span_cmdword() and to the case gate in dq_subst_span_text() in $GUARD,"
+        echo "       or a substitution carrying it is never scanned."
     fi
 fi
 
