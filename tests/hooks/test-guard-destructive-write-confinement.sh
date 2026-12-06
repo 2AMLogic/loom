@@ -2988,11 +2988,14 @@ assert_allow "write-confinement (#16887 leading redirect): >/dev/null ls allows"
     ">/dev/null ls" "$WT_LINKED_DIR"
 
 # A second assignment supplies an in-tree destination. Resolving it proves
-# the scanner reached the end of the first word, even on an allow verdict.
+# the scanner reached the end of the first word, even on an allow verdict;
+# pairing with tee into the main checkout pins the DENY side against fail-open.
 for prefix in 'JSON="{\"k\":\"v\"}"' 'MSG="say \"hi\""' 'X=a>(cat)' 'X=>(cat)' \
     'X=a>(printf "%s" ")")z' 'X=$((1+(2)+(3)>0))' 'X=[[a>b]]'; do
     assert_allow "assignment boundary (#16887): resolve the word after $prefix" \
         "$prefix DEST=\"$_W16887\"; printf x > \"\$DEST\"" "$WT_LINKED_DIR"
+    assert_deny "assignment boundary (#16887): tee into the main checkout behind $prefix denies" \
+        "$prefix tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
 done
 assert_allow "assignment boundary (#16887): a parameter default containing > is data" \
     "X=\${A:-a>\"$_P16887\"} cat < /dev/null" "$WT_LINKED_DIR"
