@@ -394,6 +394,27 @@ assert_deny "#5198: Same interpreter-fed-heredoc evasion piped into bash ('cat <
 gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
 EOF'
 
+# #17061: the same evasion with the pipeline broken around the heredoc -- the
+# opener line left dangling (`cat <<EOF |`) and `bash` written after the
+# delimiter line. mask_heredoc_bodies_selective() was asked about the opener
+# line alone, found no command word after the pipe, and blanked the body as
+# inert data -- although bash reads the body first and then hands it to that
+# later command on its stdin.
+assert_deny "#17061: interpreter-fed-heredoc evasion with bash written AFTER the delimiter line ('cat <<EOF |' ... EOF ... bash) still denies" \
+    'cat <<'"'"'EOF'"'"' |
+gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
+EOF
+bash'
+
+# Control: `sort` after the delimiter only reads the body, so the phrase
+# stays inert data and the #5181 allow holds for the broken-pipeline
+# spelling too.
+assert_allow "#17061/#5181: a heredoc body piped to sort (written after the delimiter line) that merely quotes the phrase stays allowed" \
+    'cat <<'"'"'EOF'"'"' |
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+EOF
+sort'
+
 # The #5181 false-positive fix must still hold: a heredoc body destined for a
 # PLAIN FILE SINK (not an interpreter) that merely quotes the denied phrase as
 # inert prose must stay allowed — this is the same case already covered above

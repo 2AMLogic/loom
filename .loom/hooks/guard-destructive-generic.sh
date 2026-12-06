@@ -3894,6 +3894,17 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #      a literal `>` (e.g. "rotting >=3d, clean") was mis-tokenized as a
 #      second, bogus redirect target.
 #
+#      EXTENDED (#17061): "interpreter-fed" is now read from the whole
+#      LOGICAL opener line. `cat <<EOF |` -- the pipeline left dangling at
+#      the end of the opener, its consumer written after the delimiter line
+#      -- used to answer "not interpreter-fed" from the opener line alone
+#      (no command word after the `|`), so the body was masked as inert data
+#      although bash hands it to that later command on its stdin. A write
+#      into the main checkout inside such a body therefore ALLOWed while the
+#      same pipeline written on one line (`cat <<EOF | bash`) denied.
+#      mask_heredoc_bodies_selective() now joins the continuation line(s)
+#      before asking, per _line_pipe_dangles(); see its own header.
+#
 #   2. Crafted false opener whose delimiter later appears. Opener detection
 #      (heredoc_delim_at()) runs on a single physical line, before qsplit()
 #      -- it cannot know a `<<TOKEN` substring actually sits inside a quoted
@@ -4071,6 +4082,13 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 # some segment of the line, not an arbitrary substring -- e.g.
 # `echo "installs bash" <<EOF` does NOT match, since "bash" there is a bare
 # argument, not the command word.
+#
+# The argument is ONE LOGICAL line, which is not always one PHYSICAL line.
+# For a pipeline broken around its heredoc (`cat <<EOF |` newline body
+# newline `EOF` newline `bash`) the consumer stands after the delimiter, and
+# the body-masking caller joins it on before asking (mask_heredoc_bodies_
+# selective(), via _line_pipe_dangles()), so this function never needs to
+# know. #17061.
 #
 # Recognizing the command word robustly (#5205, widened #5226): the
 # interpreter word is matched against the path BASENAME of each segment
@@ -4421,7 +4439,28 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
+#
+# RECOGNITION LINE (#17061). Every interpreter test below reads `opener`, the
+# whole LOGICAL opener line -- not just the physical `<<` line. When that
+# line ends in a dangling `|`/`|&`, bash reads the heredoc body first and
+# only then resumes the pipeline on the first non-blank, non-comment line
+# AFTER the delimiter, so the sink of the body is a command this function
+# would otherwise never look at:
+#     cat <<EOF |
+#     cp /tmp/a MAIN/b
+#     EOF
+#     bash
+# Answering from the opener line alone (`cat <<EOF |`: no command word after
+# the pipe) called that an inert quoted body and blanked it, so the write
+# ALLOWed while the identical pipeline written on one line denied -- a
+# worktree-write-confinement bypass (#4178). The continuation line, and any
+# line IT dangles into, is now joined on first (per _line_pipe_dangles()),
+# which hands the tests the same `cat <<EOF | bash` they always understood.
+# Every caller shares the fix, as they share the carve-out. An opener
+# that does not dangle leaves `opener == line`, and the `||` / `&&` twins --
+# whose next command reads NOT the body, since no pipe reaches it -- are
+# deliberately not joined, so their bodies stay inert data exactly as before.
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, opener, k, cont) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -4443,6 +4482,31 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
+            # RECOGNITION LINE (#17061): `opener` is the line the interpreter
+            # tests below read. Usually the physical opener line, exactly as
+            # before -- but when that line ends in a dangling `|`/`|&`, real
+            # bash reads the heredoc body FIRST and only then resumes the
+            # pipeline on the first non-blank, non-comment line after the
+            # delimiter, so that line -- and any line it in turn dangles into
+            # -- is what decides where the body goes. Joining it here gives
+            # the tests the same logical line `cat <<EOF | bash` already
+            # presents on one physical line. A comment is cut at its own
+            # newline before the join (_PIPE_DANGLING_CUT), and an opener
+            # that does not dangle leaves `opener == line`, so every other
+            # verdict is unchanged.
+            opener = line
+            if (_line_pipe_dangles(line)) {
+                if (_PIPE_DANGLING_CUT) opener = substr(opener, 1, _PIPE_DANGLING_CUT - 1)
+                k = closeat + 1
+                while (k <= nl) {
+                    cont = lines[k]
+                    if (cont ~ /^[ \t]*$/ || cont ~ /^[ \t]*#/) { k++; continue }
+                    if (!_line_pipe_dangles(cont)) { opener = opener " " cont; break }
+                    if (_PIPE_DANGLING_CUT) cont = substr(cont, 1, _PIPE_DANGLING_CUT - 1)
+                    opener = opener " " cont
+                    k++
+                }
+            }
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
             # sentinel; forward-ported for Loom #16442). Scoped to the
             # write-confinement scan (shell_only=1, the ONLY caller that
@@ -4461,7 +4525,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             # bodies VISIBLE so its own scans (#5198/#5205) still see a live
             # forge call inside them.
             hasmarker = 0
-            if (shell_only && interpreter_opener_kind(line) == "structured") {
+            if (shell_only && interpreter_opener_kind(opener) == "structured") {
                 bodytext = ""
                 for (j = i + 1; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
@@ -4479,7 +4543,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                         lines[j] = body
                     }
                 }
-            } else if (delim_quoted && !is_interpreter_opener(line, shell_only) &&
+            } else if (delim_quoted && !is_interpreter_opener(opener, shell_only) &&
                 !_heredoc_quoted_capture_reparsed(line, p, orig)) {
                 # A quoted delimiter means the WHOLE body is inert to the
                 # outer shell (no expansion of any kind) -- mask every line,
@@ -4493,7 +4557,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
-            } else if (shell_only && !delim_quoted && !is_interpreter_opener(line, shell_only)) {
+            } else if (shell_only && !delim_quoted && !is_interpreter_opener(opener, shell_only)) {
                 # UNQUOTED delimiter, non-interpreter sink (#7421): per-LINE
                 # live-span tracking (_heredoc_mark_live_lines(), see its own
                 # header) replaces the old whole-body _heredoc_body_
@@ -4528,6 +4592,78 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
     return out
+}
+# True when the physical line `ln` ends in a DANGLING PIPELINE OPERATOR: an
+# unquoted, unescaped `|` or `|&` -- never the `||` of an AND/OR list, and
+# never the `&` of `&&` -- followed by nothing but whitespace and/or a
+# comment. This is the one shape in which the command that consumes a heredoc
+# body is written AFTER THE BODY (#17061): bash reads the body as soon as the
+# parser reaches the newline of the opener line, and only THEN resumes the
+# interrupted pipeline on the next non-blank, non-comment line after the
+# delimiter, so
+#     cat <<EOF |
+#     cp /tmp/a MAIN/b
+#     EOF
+#     bash
+# runs the body, while the same four lines with `sort` in place of `bash`
+# only print it. The `||` / `&&` twins happen to continue on that same later
+# line too, but the command there is NOT fed the body (no pipe reaches it),
+# so they are deliberately not dangling here: extending recognition to them
+# would un-mask an inert body for nothing.
+#
+# Quote- and backslash-aware, so a `|` that is DATA never counts: a double-
+# or single-quoted `|` and an escaped `\|` are word characters. A `#` that
+# begins a word ends the scan, since bash comments out the rest of the line
+# -- which is what makes both `| # note` and the unspaced `|#note` (a comment
+# as well: that `#` follows an operator, so it begins a word) dangle. A line
+# still inside an open quote, or ending in a backslash-newline continuation,
+# returns 0: its logical line simply runs on, and the body does not start on
+# the next physical line.
+#
+# Side effect, in the manner of HEREDOC_DELIM_QUOTED: _PIPE_DANGLING_CUT is
+# the 1-based byte offset at which such a comment began (0 = none). A
+# comment ends at its OWN newline, so when the caller joins the continuation
+# line onto this one it must cut there first -- otherwise `|#note` + `bash`
+# would read as one line whose command word is the comment text.
+function _line_pipe_dangles(ln,   n, i, c, p, bare, q, esc, l1, o1, l2, o2, l3, o3, SQ, DQ) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    n = length(ln)
+    q = ""; esc = 0
+    _PIPE_DANGLING_CUT = 0
+    l1 = ""; o1 = 0        # last significant character; 1 = a bare (unquoted) one
+    l2 = ""; o2 = 0        # the one before it
+    l3 = ""; o3 = 0        # the one before that (`a |&` dangles, `a ||&` does not)
+    for (i = 1; i <= n; i++) {
+        c = substr(ln, i, 1)
+        p = ""             # what this byte contributes; "" = nothing significant
+        bare = 0           # 1 only when that contribution is the bare character itself
+        if (q != "") {
+            if (q == DQ && c == "\\") i++
+            else if (c == q) q = ""
+            p = "x"        # quoted: a word character, never an operator
+        } else if (esc) {
+            esc = 0
+            p = "x"        # backslash-escaped: likewise
+        } else if (c == "\\") {
+            esc = 1
+        } else if (c == SQ || c == DQ) {
+            q = c
+        } else if (c == "#" && (i == 1 || substr(ln, i - 1, 1) ~ /[ \t|&;()<>]/)) {
+            _PIPE_DANGLING_CUT = i
+            break          # a word-initial `#` comments out the rest of the line
+        } else if (c != " " && c != "\t") {
+            p = c          # a bare character: an operator if it is one
+            bare = 1
+        }
+        if (p == "") continue
+        l3 = l2; o3 = o2; l2 = l1; o2 = o1
+        l1 = p; o1 = bare
+    }
+    if (q != "" || esc) return 0
+    if (o1 && l1 == "|" && !(o2 && l2 == "|")) return 1
+    if (o1 && l1 == "&" && o2 && l2 == "|" && !(o3 && l3 == "|")) return 1
+    return 0
 }
 # QUOTED-delimiter sibling (#8156) of the condition-2b read check #7970/PR
 # #8019 added to mask_unquoted_cat_heredoc_bodies(). True when the `<<` at

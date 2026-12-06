@@ -3042,6 +3042,152 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #17061: a heredoc body is NOT inert data when the command that reads it
+# is written after the delimiter line.
+#
+# `cat <<'EOF' | bash` on one line was always recognised as interpreter-fed
+# (the #5351 rows above): its body stays visible to the write scan. Break
+# that pipeline around the heredoc and the opener line `cat <<'EOF' |`
+# carries no command word after the pipe, so mask_heredoc_bodies_selective()
+# answered "fed to an interpreter?" from the opener's OWN physical line,
+# found none, and blanked the body as an inert quoted-delimiter block. Real
+# bash reads the heredoc body as soon as the parser reaches the newline of
+# the opener line and only THEN resumes the pipeline -- so the later `bash`
+# takes the body on its stdin and runs it. A main-checkout write inside that
+# body ALLOWed while its one-line twin denied: a worktree-write-confinement
+# bypass (#4178).
+#
+# mask_heredoc_bodies_selective() now joins the continuation line (and any
+# line it in turn dangles into) before asking, per _line_pipe_dangles().
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree and LOOM_WORKTREE_PATH names it (assert_*_in_worktree); the
+# issue's `P` is $WT_REPO_LINKED. Verdicts probed on origin/main @
+# db649a2cf before the fix: every deny row below ALLOWed, every allow row
+# already allowed.
+_I17061_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The reproduction denies, and names the target.
+assert_deny_in_worktree "write-confinement (#17061): CWD=linked worktree, 'cat <<EOF |' with bash written AFTER the delimiter line -- a main-checkout cp inside the body denies" \
+    "cat <<'EOF' |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17061): CWD=linked worktree, the broken-pipeline repro denies and names the target" \
+    "cat <<'EOF' |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" \
+    "write to '$_I17061_MAIN_RE/b' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 2. The issue's two controls keep their verdicts.
+assert_deny_in_worktree "write-confinement (#17061 control): CWD=linked worktree, the one-line twin 'cat <<EOF | bash' still denies" \
+    "cat <<'EOF' | bash
+cp /tmp/a $WT_REPO_LINKED/b
+EOF" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17061 control): CWD=linked worktree, 'cat <<EOF |' with sort after the delimiter only prints the body -> allow" \
+    "cat <<'EOF' |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+sort" "$WT_LINKED_DIR"
+
+# 3. The shapes real bash feeds exactly like the repro (each verified by
+#    running it under bash 5.2.21: the body executed). All must deny.
+assert_deny_in_worktree "write-confinement (#17061): '|&' left dangling on the opener denies" \
+    "cat <<'EOF' |&
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): a comment line between the delimiter and the shell denies" \
+    "cat <<'EOF' |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+# the shell resumes here
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): a blank line between the delimiter and the shell denies" \
+    "cat <<'EOF' |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): a second dangling pipe ('tee /dev/null |') before the shell denies" \
+    "cat <<'EOF' |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+tee /dev/null |
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): a trailing comment after the pipe ('| # note') denies" \
+    "cat <<'EOF' | # note
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): an unspaced trailing comment after the pipe ('|#note') denies" \
+    "cat <<'EOF' |#note
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): a redirect before the dangling pipe ('2>/dev/null |') denies" \
+    "cat <<'EOF' 2>/dev/null |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): an UNQUOTED delimiter ('<<-EOF') takes the per-line live-span masking branch and is fed the same way -> denies" \
+    "cat <<-EOF |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17061): a wrapped shell on the continuation ('env bash') denies" \
+    "cat <<'EOF' |
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+env bash" "$WT_LINKED_DIR"
+
+# 4. NOT fed -- the command after the delimiter reads something other than
+#    the body (verified the same way: nothing ran), so the body stays the
+#    inert data it was before the fix. `||` and `&&` continue on that later
+#    line too, but no pipe reaches the next command.
+assert_allow_in_worktree "write-confinement (#17061 control): '||' left on the opener line is an AND/OR list, not a pipe -- bash after the delimiter is NOT fed the body -> allow" \
+    "cat <<'EOF' ||
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17061 control): '&&' likewise -> allow" \
+    "cat <<'EOF' &&
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+
+# 5. A `|` that is DATA on a non-dangling opener line must not count: the
+#    heredoc's command is complete, and the `bash` after the delimiter is a
+#    separate command that never sees the body.
+assert_allow_in_worktree "write-confinement (#17061 control): a double-quoted '|' inside the last word does not dangle the pipeline -> allow" \
+    "cat <<'EOF' | grep \"a|bc\"
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17061 control): a backslash-escaped '|' at the end of the opener does not dangle the pipeline -> allow" \
+    "cat <<'EOF' | grep \\|
+cp /tmp/a $WT_REPO_LINKED/b
+EOF
+bash" "$WT_LINKED_DIR"
+
+# 6. A STRUCTURED interpreter on the continuation gets its one-line twin's
+#    treatment too (#16442): the body is read for a write marker and judged
+#    against the cwd -- from the main checkout that denies, from a worktree
+#    cwd it allows. Before the fix the body was masked outright in both.
+assert_deny "write-confinement (#17061 / #16442): a python write-marker body with python3 written after the delimiter denies from the main checkout" \
+    "cat <<'PY' |
+with open('/tmp/loom-17061-scratch.txt', 'w') as f:
+    f.write('x')
+PY
+python3" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17061 / #16442): the same body ALLOWS from the worktree cwd, exactly like its one-line twin" \
+    "cat <<'PY' |
+with open('/tmp/loom-17061-scratch.txt', 'w') as f:
+    f.write('x')
+PY
+python3" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
