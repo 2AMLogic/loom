@@ -279,6 +279,24 @@ assert_ask "forceScope protected (#5372): unbalanced leading single-quote in cd 
 assert_ask "forceScope protected (#5372): cd quoted main root then reset --hard still asks (hook cwd=worktree)" \
     "cd '$FORCE_CD_REPO' && git reset --hard HEAD~1" "$FORCE_CD_WT"
 
+# #17011: a cd in a PIPELINE ELEMENT or a BACKGROUND job runs in a child shell
+# and moves no directory of the shell that runs the force op. Threaded anyway,
+# `cd <worktree> | cat; git reset --hard ...` was resolved against the
+# worktree and allowed, although the reset runs in the main checkout, where
+# the hook cwd is. Such a cd is now left alone and the op is judged exactly as
+# the same command with no cd at all (the control below).
+assert_ask "forceScope protected (#17011): cd into worktree in a pipeline element then reset --hard asks (the reset runs in the main checkout, the hook cwd)" \
+    "cd $FORCE_CD_WT | cat; git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17011): cd into worktree as a background job then reset --hard asks" \
+    "cd $FORCE_CD_WT >/dev/null & git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17011 control): with no cd at all the same reset asks too" \
+    "git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+# The mirror image: the cd to the main root runs in a child shell, so the
+# reset runs in the worktree the hook cwd is already in. Allowed, where it
+# was asked before #17011.
+assert_allow "forceScope protected (#17011): from the worktree cwd, cd into main root in a pipeline element then reset --hard own branch allows (the reset runs in the worktree)" \
+    "cd $FORCE_CD_REPO | cat; git reset --hard HEAD~1" "$FORCE_CD_WT"
+
 rm -rf "$FORCE_CD_REPO"
 
 # ---- force-op:detached (#5772): a known-safe reset RECOVERY target in a ----

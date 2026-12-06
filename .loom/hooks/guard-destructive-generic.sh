@@ -2903,6 +2903,89 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
     }
     return buf
 }
+# CHILD-SHELL SEGMENTS (#17011). The three cwd trackers -- the write-
+# confinement scan, parse_force_ops() and resolve_stash_cwd() -- walk the
+# segments qsplit() cuts and thread curcwd through each one as if every one
+# ran in the shell that writes. A PIPELINE ELEMENT or a BACKGROUND job runs in
+# a child shell instead: its cd / pushd / popd moves that child alone, and the
+# writing shell keeps its directory. Tracked regardless, `cd /tmp/x | cat;
+# echo hi > rel.txt` was judged against /tmp/x and ALLOWED from the main
+# checkout, where rel.txt really lands. Each tracker asks this before it
+# threads a directory change and leaves curcwd (and the #12082 pushd stack)
+# as they were when it says yes. The redirections of the segment itself still
+# open in the incoming directory, so they are emitted first as before.
+#
+# cwd_child_seg(i, segs, n) -- 1 when the command of segment i runs in a child
+# shell: a REAL command boundary carrying `|` sits before or after the logical
+# command the segment belongs to, or one carrying `&` sits after it. This is
+# the rule the primary-checkout scanner (pcm_text) already applies to its own
+# context; the rm-scope scanner (scan_rm_line) drops its cd link for the same
+# adjacency.
+#
+# qsplit() also cuts where the shell has NO boundary: an escaped separator,
+# the `&` of an fd duplication (`2>&1`), the `|` of `>|file`, a quoted
+# newline, and twice at `|&` (leaving an empty segment between). The logical
+# command is therefore walked out to its real boundaries first (the three cuts
+# scan_rm_line skips too). Reading the raw neighbour alone would take `cd
+# /tmp/x 2>&1; echo > f` for a background job and newly deny a write that
+# lands in /tmp/x. An operator at the end of a line likewise leaves an empty
+# segment, and so does a comment line inside a pipeline: these trackers read
+# COMMAND_ASK_SCAN, which has the comment stripped already.
+#
+# qsplit() records one operator per emitted newline when it is called with
+# multiline_ops, as cwd_qsplit() does, so the table is complete here. A
+# missing entry would read empty: no child shell, the cd stays tracked, which
+# is the verdict before #17011 -- never a new one.
+#
+# NOT MODELLED: `shopt -s lastpipe` runs the last element of a foreground
+# pipeline in the writing shell, so `true | cd /tmp/x; echo > f` moves it
+# there. Such a write is judged against the incoming directory: a false deny
+# from the main checkout, a false allow from a worktree. The same accepted
+# class as a cd that fails ahead of `||` (repo#601). Also not modelled: a cd
+# behind an ESCAPED separator is no command at all, yet is still threaded
+# (#17064).
+function cwd_boundary_real(i, segs,   op) {
+    op = qsplit_op[i]
+    if (op == "quoted-newline") return 0
+    if (match(segs[i], /\\+$/) && RLENGTH % 2) return 0
+    if ((op == "&" || op == "|") && segs[i] ~ /[<>]$/) return 0
+    return 1
+}
+# cwd_run_blank(segs, first, last) -- every segment of one logical command is
+# whitespace only.
+function cwd_run_blank(segs, first, last,   j, t) {
+    for (j = first; j <= last; j++) {
+        t = segs[j]
+        gsub(/^[ \t]+|[ \t]+$/, "", t)
+        if (t != "") return 0
+    }
+    return 1
+}
+function cwd_child_seg(i, segs, n,   f, l, k, e, op) {
+    # First and last segment of the logical command segment i belongs to.
+    f = i
+    while (f > 1 && !cwd_boundary_real(f - 1, segs)) f--
+    l = i
+    while (l < n && !cwd_boundary_real(l, segs)) l++
+    op = (l < n) ? qsplit_op[l] : ""
+    if (op == "|" || op == "&") return 1
+    # The logical command before this one ends at segment f - 1, behind a
+    # real boundary (or the walk to f would have carried on). An operator at
+    # the end of a line and the second cut of `|&` leave a BLANK command
+    # between their two cuts; step past those, whole command by whole command,
+    # to the operator in front of them. Reading the operator after the nearest
+    # non-blank segment instead would stop at a false cut: in `echo a\| | cd
+    # /x` the escaped pipe ends the first segment, and the real pipe follows
+    # the blank tail of that same echo.
+    e = f - 1
+    while (e >= 1) {
+        k = e
+        while (k > 1 && !cwd_boundary_real(k - 1, segs)) k--
+        if (!cwd_run_blank(segs, k, e)) return (qsplit_op[e] == "|") ? 1 : 0
+        e = k - 1
+    }
+    return 0
+}
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
 # caller has it, raw otherwise). Same result as cd_word_class(); the words
@@ -6240,6 +6323,10 @@ parse_force_ops() {
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
+                # #17011: a pipeline element / background job runs its cd in a
+                # child shell -- the cwd of the shell that runs the later
+                # segments is unchanged, so curcwd stays as it was.
+                if (cwd_child_seg(i, segs, n)) continue
                 if (cdtok != "" && cdtok != "-") {
                     cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
@@ -6434,6 +6521,10 @@ resolve_stash_cwd() {
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
+                # #17011: a pipeline element / background job runs its cd in a
+                # child shell -- the cwd of the shell that runs the later
+                # segments is unchanged, so curcwd stays as it was.
+                if (cwd_child_seg(i, segs, n)) continue
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     cdclass = strip_cd_quoting(cdarg)   # #5372
@@ -12162,6 +12253,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             if (!testseg[i] && toks[1] == "popd") {
+                # #17011: in a pipeline element / background job the popd pops
+                # the stack copy of a child shell; THIS shell keeps both its
+                # directory and its own stack.
+                if (cwd_child_seg(i, segs, n)) continue
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
@@ -12175,6 +12270,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                # #17011: a pipeline element / background job runs its cd /
+                # pushd in a child shell. The redirections above still open in
+                # the incoming cwd (already emitted); the directory change and
+                # the pushd stack stay with the child, so neither curcwd nor
+                # pd_stack moves here.
+                if (cwd_child_seg(i, segs, n)) continue
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT

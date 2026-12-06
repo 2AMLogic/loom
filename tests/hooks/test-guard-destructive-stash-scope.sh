@@ -542,6 +542,21 @@ assert_ask_reason_matches "stash-scope (#5173): cd into main root then stash pop
 assert_ask_reason_matches "stash-scope (#5173): cd into an unresolvable directory still asks (ambiguous)" \
     "cd /nonexistent-dir-5173-does-not-exist && git stash pop" "could not be resolved" "$CD_ST_REPO"
 
+# #17011: a cd in a PIPELINE ELEMENT or a BACKGROUND job runs in a child shell
+# and moves no directory of the shell that runs the stash command. Threaded
+# anyway, `cd <worktree> | cat; git stash pop` was resolved against the
+# worktree and allowed, although the pop runs in the main checkout, where the
+# hook cwd is -- the operation the control above asks about.
+assert_ask_reason_matches "stash-scope (#17011): cd into worktree in a pipeline element then stash pop asks citing the MAIN checkout (the pop runs where the hook cwd is)" \
+    "cd $CD_ST_WT_DIR | cat; git stash pop" "MAIN checkout" "$CD_ST_REPO"
+assert_ask_reason_matches "stash-scope (#17011): cd into worktree as a background job then stash pop asks citing the MAIN checkout" \
+    "cd $CD_ST_WT_DIR >/dev/null & git stash pop" "MAIN checkout" "$CD_ST_REPO"
+# The mirror image: the cd to the main root runs in a child shell, so the pop
+# runs in the worktree the hook cwd is already in. Allowed, where it was
+# asked before #17011.
+assert_allow "stash-scope (#17011): from the worktree cwd, cd into main root in a pipeline element then stash pop allows (the pop runs in the worktree)" \
+    "cd $CD_ST_REPO | cat; git stash pop" "$CD_ST_WT_DIR"
+
 # #5315: the SAME cd-tracking here now tilde/$HOME-expands its argument via
 # expand_cd_arg(). With HOME set to the main repo root, `cd ~/.loom/worktrees/
 # issue-1 && git stash pop` must resolve into the worktree exactly like the
