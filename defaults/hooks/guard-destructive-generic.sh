@@ -11951,6 +11951,136 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# pushd_parse(T, MT, cnt, k, st) -- walk the argument list of a `pushd` whose
+# word is T[k-1], gathering what bash would read into PD_* (#17013). T[] is
+# the token text, MT[] the same tokens with every quoted `>` / `<` masked
+# (mask_gt() output), cnt the last index. st = 1 when the scan resumes in the
+# segment a bare redirection operator was cut from (see pd_cont below): its
+# first word is then that operator operand, never an argument.
+#
+# The arm used to read the directory off the raw token after the word and to
+# skip the whole command when that token began with `-`. bash reads a pushd
+# argument list, not a position: `--` ends the options, `2>&1` is a
+# redirection, and `+N` / `-N` rotate the directory stack rather than naming
+# a directory. Four spellings of one directory therefore changed the real cwd
+# into the main checkout while curcwd stayed on the acting worktree or on
+# /tmp, and a later RELATIVE write was allowed (#4178): `pushd -- DIR`,
+# `pushd ... ; pushd -1`, `pushd ... ; pushd +1`, `pushd 2>&1 DIR`.
+#
+# Words are consumed the way bash delimits a simple command:
+#   * a BARE redirection operator (`>`, `2>`, `>>`, `<`, `<<`, `<>`, `&>`)
+#     takes the NEXT word as its operand, the attached form (`>/dev/null`,
+#     `2>>log`, `<<EOF`) carries its operand in the same word, and `>(` /
+#     `<(` is a word (a process substitution), not an operator. Only the
+#     token PATTERN is read, from MT[], so a quoted `>` is masked there and
+#     is data. Those redirections are write targets; emit_redirs() reads
+#     them from the same tokens.
+#   * `)` / `}` close a group, so the command ends there.
+#   * Before the first positional word: `-n` (no cd), `--` (end of options),
+#     and a numeric word. Every other `-x` is not an option of pushd: bash
+#     reports a usage error and changes nothing, but this guard does not
+#     know every shell, so PD_BAD fails closed instead of guessing. A lone
+#     `-` is a word (the previous directory), not an option.
+#   * After the first positional word every further word is PD_EXTRA: bash
+#     5.2 rejects `pushd DIR extra` and `pushd DIR -n` and changes nothing,
+#     and this guard does not rely on every shell reading the list the same
+#     way.
+# A bare operator as the LAST word returns 2: qsplit() cut the segment right
+# behind an operator head (`2>` of `2>&1`, `>` of `>|log`) at its one-byte
+# `&` / `|`, so the operand and the rest of the list sit in the next segment.
+function pushd_parse(T, MT, cnt, k, st,   w, mw) {
+    while (k <= cnt) {
+        w = T[k]; mw = MT[k]
+        if (w == "") { k++; continue }
+        if (st == 1) { st = 0; k++; continue }
+        if (w == ")" || w == "}") return 0
+        if (mw ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)$/) {
+            if (k == cnt) return 2
+            st = 1; k++; continue
+        }
+        if (mw ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)[^ \t(]/) { k++; continue }
+        # A word is classified as bash reads it (pushd_word_class: quotes
+        # off, a same-command literal assignment resolved), so `"-n"`,
+        # `--` given through a variable, and a quoted `"+1"` classify like
+        # their bare spellings. The RAW word is kept as PD_WORD: the cd
+        # block below threads it into the cwd exactly like a cd argument.
+        pw = pushd_word_class(w)
+        if (PD_POS) PD_EXTRA = 1
+        else if (PD_DASHDASH) { PD_POS = 1; PD_WORD = w }
+        else if (pw == "-n") PD_NOCD = 1
+        else if (pw == "--") PD_DASHDASH = 1
+        else if (pw ~ /^[-+][0-9]+$/) { PD_POS = 1; PD_WORD = w }
+        else if (pw ~ /^-/ && pw != "-") PD_BAD = 1
+        else { PD_POS = 1; PD_WORD = w }
+        k++
+    }
+    return 0
+}
+# pushd_word_class(tok) -- a pushd word the way bash reads it: quotes removed
+# and a same-command literal assignment resolved, the same two steps the cd
+# block takes before it classifies a cd argument (strip_cd_quoting, then
+# resolve_var). Backslash escapes and an unexpanded `$` survive, which is
+# what tells pushd_apply() the value is not proven.
+function pushd_word_class(tok,   u, r) {
+    u = strip_cd_quoting(tok)
+    r = resolve_var(u)
+    return (r != u) ? strip_cd_quoting(r) : u
+}
+# pushd_apply() -- fold the list pushd_parse() gathered into the cwd / stack
+# model. Returns 1 when bash changes directory to PD_WORD (the ordinary
+# `pushd DIR`: the saved cwd is pushed here, the caller resolves PD_WORD
+# exactly like a cd argument), 2 when PD_WORD goes onto the stack WITHOUT a
+# cd (`pushd -n DIR` inserts it right under the top entry), 0 when this
+# function already applied the whole effect.
+#
+# Everything whose directory depends on the stack the SHELL carried into this
+# command cannot be known here: a rotation (`+N`, `-N`, and `-0`, which
+# brings the bottom entry up), a bare `pushd` (exchanges the top two and
+# cds), `pushd -` (OLDPWD), and a list this guard cannot read. pend_unknown
+# turns the cwd into the UNKNOWN sentinel for the LATER segments, exactly
+# like an unresolvable command word (repo#600), so a relative write fails
+# closed. `+0` alone is a rotation that provably keeps the top entry.
+#
+# A rotation can be spelled any way a word can (`"+1"`, `N=-1; pushd "$N"`),
+# so the directory word is classified as bash reads it (pushd_word_class).
+# A directory is PROVEN only by a slash in its value, or by a plain word
+# (`src`, `..`, `~`): a rotation or an option never contains one. A value
+# with no slash and another character in it (a glob, a brace, an unexpanded
+# `$`, a backslash escape, whitespace) may still turn into `+1`, `-n` or
+# several words when the shell expands it.
+#
+# pd_poisoned marks pd_stack as no longer mirroring the shell own (a
+# rotation, a bare `pushd`, a bare `pushd -n`, an unreadable list): a later
+# `popd` of this command then makes the cwd unknown rather than restoring an
+# entry that is no longer where the model keeps it.
+function pushd_apply(   pdw, pdplain) {
+    if (PD_BAD) { pd_poisoned = 1; pend_unknown = 1; return 0 }
+    if (!PD_POS) {
+        pd_poisoned = 1
+        if (!PD_NOCD) pend_unknown = 1
+        return 0
+    }
+    pdw = pushd_word_class(PD_WORD)
+    if (pdw ~ /^[-+][0-9]+$/) {
+        if (pdw ~ /^\++0+$/) return 0
+        pd_poisoned = 1
+        if (!PD_NOCD) pend_unknown = 1
+        return 0
+    }
+    pdplain = (pdw != "" && pdw != "-" && \
+               (index(pdw, "/") > 0 || pdw ~ /^[-+A-Za-z0-9._~@,%:=]+$/))
+    # `-n` never changes directory, whatever the word is.
+    if (PD_NOCD) {
+        if (pdplain && !PD_EXTRA) return 2
+        pd_poisoned = 1
+        return 0
+    }
+    # `pushd ""` is a no-op in bash (the directory does not change).
+    if (pdw == "") { pd_poisoned = 1; return 0 }
+    if (!pdplain || PD_EXTRA) { pd_poisoned = 1; pend_unknown = 1; return 0 }
+    pd_depth++; pd_stack[pd_depth] = curcwd
+    return 1
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
@@ -12065,13 +12195,18 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; pd_poisoned = sw_poisoned[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                # A subshell starts with a COPY of the directory stack and
+                # throws it away on exit (#17013): whether the modelled stack
+                # is still trustworthy is part of that state, so it is saved
+                # and restored with the cwd.
+                sw_poisoned[sw_depth] = pd_poisoned
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
@@ -12160,9 +12295,39 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
+            # pushd ARGUMENT LIST CUT BY qsplit() (#17013). `pushd 2>&1 "$MAIN"`
+            # reaches this scan as `pushd 2>` + `1 "$MAIN"`: the one-byte `&`
+            # of `2>&1` (the `|` of `>|log` alike) is a separator to qsplit(),
+            # so the operator head ends the pushd segment and its operand
+            # opens the next one. The pushd arm below suspended its parse on
+            # that dangling operator (pd_cont); this segment then holds the
+            # operand and the REST of the argument list, and nothing else.
+            # Its redirections are write targets like any other, opened in the
+            # cwd the pushd STARTS in, so they are emitted before the pushd
+            # takes effect. The tokens are re-read from the RAW segment (never
+            # the assignment-stripped toks[] above): a word such as `X=1` is
+            # the operand of a `>|X=1` redirect here, and stripping it as an
+            # assignment would hand the pushd its own directory back as the
+            # operand. The segment is then done: the ordinary scan below would
+            # read the operand (`1`, `log`) as a command word.
+            pd_from = 0
+            if (pd_cont) {
+                pd_cont = 0; pd_from = 1
+                cstrip = 0
+                if (match(segs[i], /^[ \t]+/)) cstrip = RLENGTH
+                m = split(substr(wsegs[i], cstrip + 1), toks, /[ \t]+/)
+                for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+                mm = split(substr(gsegs[i], cstrip + 1), mtoks, /[ \t]+/)
+                emit_redirs(curcwd)
+            }
+
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
-            if (!testseg[i] && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+            # After a pushd this scan could not model (pd_poisoned, #17013) the
+            # entry it would restore is not where the model keeps it, so the
+            # cwd becomes unknown for the later segments instead.
+            if (!pd_from && !testseg[i] && toks[1] == "popd") {
+                if (pd_poisoned) pend_unknown = 1
+                else if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -12170,12 +12335,36 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
             # token after it (cdtok, computed above). pushd keeps its own
-            # literal-word arm. An unprovable command word sets pend_unknown,
+            # literal-word arm, reading its ARGUMENT LIST through
+            # pushd_parse() / pushd_apply() (#17013) instead of the raw token
+            # after the word. An unprovable command word sets pend_unknown,
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
-            if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
-                emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+            ispd = pd_from
+            if (!pd_from && !testseg[i] && toks[1] == "pushd") ispd = 1
+            if (cdk == "cd" || ispd) {
+                if (!pd_from) emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                if (ispd) {
+                    # A fresh pushd starts an empty list; a continuation keeps
+                    # what the cut segment already gathered.
+                    if (!pd_from) { PD_NOCD = 0; PD_DASHDASH = 0; PD_POS = 0; PD_EXTRA = 0; PD_BAD = 0; PD_WORD = "" }
+                    pdrc = pushd_parse(toks, mtoks, m, (pd_from ? 1 : 2), (pd_from ? 1 : 0))
+                    if (pdrc == 2) {
+                        # Dangling operator: the list continues in the next
+                        # segment only when this one was cut at the one-byte
+                        # `&` / `|` of an operator (and the operator table
+                        # still has one entry per boundary). Any other cut
+                        # (a `&&`, `;`, a newline) leaves the list unreadable,
+                        # which fails closed like an unmodelled pushd.
+                        if (i < n && qsplit_nops == n - 1 && qsplit_op[i] ~ /^[&|]$/) pd_cont = 1
+                        else { pd_poisoned = 1; pend_unknown = 1 }
+                        continue
+                    }
+                    pd_kind = pushd_apply()
+                    if (pd_kind == 0) continue
+                    if (pd_kind == 2) pd_saved = curcwd
+                    cdtok = PD_WORD
+                }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
@@ -12287,6 +12476,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         curcwd = curcwd "/" cdarg
                     }
                 }
+                # `pushd -n DIR` (pd_kind == 2): the block above resolved DIR
+                # against the incoming cwd exactly like a cd, but bash only
+                # puts it on the stack, right under the top entry, and never
+                # changes directory -- so the resolved directory becomes the
+                # next entry a `popd` restores, and the cwd is given back.
+                if (ispd && pd_kind == 2) { pd_depth++; pd_stack[pd_depth] = curcwd; curcwd = pd_saved }
                 continue
             }
 
@@ -13813,14 +14008,16 @@ if worktree_isolation_guard_enabled && \
         # -------------------------------------------------------------
         # Unknown cwd (repo#600). extract_write_targets() emits the
         # _LOOM_UNKNOWN_CWD sentinel as the cwd once a segment ran a command
-        # word it cannot resolve statically (c$()d, ${C:-c}d, $X, a glob) or
-        # a cd behind a conditional prefix: bash may have changed directory
-        # there, so a RELATIVE write after it lands somewhere this guard
-        # cannot name -- possibly the main checkout, even when the previous
-        # tracked cwd was /tmp or a proven mktemp directory. Fail closed for a
-        # relative target; an absolute one, a `$NAME`-rooted one (judged by
-        # the root-unknown rules below), and the no-isolation case keep their
-        # existing treatment.
+        # word it cannot resolve statically (c$()d, ${C:-c}d, $X, a glob), a
+        # cd behind a conditional prefix, or a pushd whose directory depends
+        # on the directory stack the shell carried into the command -- a
+        # rotation, a bare pushd, `pushd -` (#17013): bash may have changed
+        # directory there, so a RELATIVE write after it lands somewhere this
+        # guard cannot name -- possibly the main checkout, even when the
+        # previous tracked cwd was /tmp or a proven mktemp directory. Fail
+        # closed for a relative target; an absolute one, a `$NAME`-rooted one
+        # (judged by the root-unknown rules below), and the no-isolation case
+        # keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
             mark_expandable_dollars "$_wtarget"
@@ -13829,7 +14026,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a pushd whose resulting directory cannot be read here: a stack rotation such as pushd +1 or pushd -1, a bare pushd, pushd - (the previous directory), or a pushd carrying a word this guard does not recognise, #17013), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally (for pushd, give it one literal directory and nothing else), or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi

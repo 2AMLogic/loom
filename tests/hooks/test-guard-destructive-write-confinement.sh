@@ -3042,6 +3042,231 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #17013: the pushd arm of the write scan reads an ARGUMENT LIST, not the
+# raw token after the word. It took that token for the directory and skipped
+# the whole command when the token began with `-`. bash reads a list: `--`
+# ends the options, `2>&1` is a redirection, `+N` / `-N` rotate the directory
+# stack. Four spellings of one directory changed the real cwd into the main
+# checkout while curcwd stayed on the acting worktree or on /tmp, and the
+# relative write after them ALLOWED.
+#
+# Fixture = the issue's: cwd is the builder's linked `.loom-managed`
+# worktree. Probed on origin/main @ 01d1a2a4e: every deny row that names a
+# main-checkout target ALLOWED there, except the `pushd MAIN; pushd /tmp;
+# popd` control, `pushd "MAIN" 2>&1` (the directory before the cut) and the
+# pushd's own absolute redirection -- those already denied. The unknown-cwd
+# rows newly DENY: the directory stack the shell carried into the command is
+# not visible to the guard, so a relative write after a rotation fails
+# closed (repo#600). Real bash 5.2.21 (fresh shell, cwd = the worktree) was
+# run for the probed shapes: every row whose directory is MAIN wrote
+# probe.txt into the main checkout.
+_C17013_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C17013_TMP="/tmp/loom-test-$$-17013"
+
+# 1. The issue's four reproductions, each denying with the target named.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -- \"MAIN\" then a relative write denies and names the target" \
+    "pushd -- \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd MAIN; pushd /tmp; pushd -1 denies as unknown-cwd (a stack rotation the guard cannot model)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd $_C17013_TMP >/dev/null; pushd -1 >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd MAIN; pushd /tmp; pushd +1 denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd $_C17013_TMP >/dev/null; pushd +1 >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd 2>&1 \"MAIN\" (directory behind the cut 2>&1) denies and names the target" \
+    "pushd 2>&1 \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+# ...and with LOOM_WORKTREE_PATH pinned to the worktree, like a real session.
+assert_deny_in_worktree "write-confinement (#17013): CWD=linked worktree, pushd -- \"MAIN\" then a relative write denies (worktree-pinned session)" \
+    "pushd -- \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" "$WT_LINKED_DIR"
+
+# 2. The issue's controls keep their verdicts.
+assert_deny "write-confinement (#17013 control): CWD=linked worktree, pushd \"MAIN\" then a relative write still denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013 control): CWD=linked worktree, pushd /tmp then a relative write still allows" \
+    "pushd $_C17013_TMP >/dev/null && echo hi > probe.txt" "$WT_LINKED_DIR"
+
+# 3. `--` only ends the options: the directory after it is tracked exactly
+#    like the plain form, in both directions.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -- \"MAIN\" ; relative write denies and names the target" \
+    "pushd -- \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -- MAIN/defaults then a relative write names the joined target" \
+    "pushd -- $WT_REPO_LINKED/defaults >/dev/null && echo x > hooks/f.sh" \
+    "write to '$_C17013_MAIN_RE/defaults/hooks/f\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd -- /tmp then a relative write allows" \
+    "pushd -- $_C17013_TMP >/dev/null && echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd -- src (inside the worktree) then a relative write allows" \
+    "pushd -- src >/dev/null && echo x > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, a pushd -- MAIN inside a subshell does not leak past its closing paren" \
+    "( pushd -- \"$WT_REPO_LINKED\" >/dev/null ); echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd -- MAIN then popd restores the worktree cwd" \
+    "pushd -- \"$WT_REPO_LINKED\" >/dev/null; popd >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+
+# 4. A numeric argument rotates the directory stack. The stack the shell
+#    carried into this command is not visible to the guard, so the rotated-to
+#    directory is unknown and a relative write fails closed (repo#600), even
+#    for a rotation bash would reject on a one-entry stack. An absolute write
+#    and an absolute cd are unaffected.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -1 denies as unknown-cwd" \
+    "pushd -1 >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd +1 denies as unknown-cwd" \
+    "pushd +1 >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -0 (bottom entry to the top) denies as unknown-cwd" \
+    "pushd -0 >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, a bare pushd (exchanges the top two) denies as unknown-cwd" \
+    "pushd >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd +0 keeps the top entry, relative write allows" \
+    "pushd +0 >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd /tmp; pushd +0 allows (still /tmp)" \
+    "pushd $_C17013_TMP >/dev/null; pushd +0 >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd +1 then an ABSOLUTE write allows (unknown cwd judges relative targets only)" \
+    "pushd +1 >/dev/null; echo hi > /tmp/loom-test-$$-17013-abs.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd +1 then an ABSOLUTE cd replaces the unknown cwd" \
+    "pushd +1 >/dev/null; cd $_C17013_TMP >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+# Once a rotation moved the entries, a later popd must not restore one from
+# the old order: it makes the cwd unknown too.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, popd after a rotation denies as unknown-cwd (no stale stack entry is restored)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd +1 >/dev/null; popd >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+
+# 5. `pushd -n DIR` puts DIR on the stack without a cd: the cwd is unchanged,
+#    and the next popd lands in DIR.
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd -n \"MAIN\" does not change the cwd, relative write allows" \
+    "pushd -n \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd -n /tmp then a relative write allows" \
+    "pushd -n $_C17013_TMP >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -n \"MAIN\"; popd lands in MAIN and denies naming the target" \
+    "pushd -n \"$WT_REPO_LINKED\" >/dev/null; popd >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -n MAIN; pushd /tmp; popd; popd lands in MAIN" \
+    "pushd -n \"$WT_REPO_LINKED\" >/dev/null; pushd $_C17013_TMP >/dev/null; popd >/dev/null; popd >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd -n /tmp; pushd MAIN; popd lands back in the worktree" \
+    "pushd -n $_C17013_TMP >/dev/null; pushd \"$WT_REPO_LINKED\" >/dev/null; popd >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, a pushd -n MAIN inside a subshell does not leak" \
+    "( pushd -n \"$WT_REPO_LINKED\" >/dev/null ); echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, popd after pushd -n +1 (rotation without cd) denies as unknown-cwd" \
+    "pushd -n +1 >/dev/null; popd >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+
+# 6. A list this guard cannot read fails closed: an option it does not know
+#    (bash: usage error; another shell may cd), a second positional word
+#    (bash 5.2 rejects it; this guard does not rely on every shell doing
+#    the same), and `pushd -` (the previous directory).
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -x \"MAIN\" denies as unknown-cwd" \
+    "pushd -x \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd \"MAIN\" extra denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" extra >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd \"MAIN\" -n (an option after the directory) denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" -n >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd -n \"MAIN\" extra keeps the cwd (-n never cds), relative write allows" \
+    "pushd -n \"$WT_REPO_LINKED\" extra >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd - (previous directory) denies as unknown-cwd" \
+    "pushd - >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+
+# 7. A redirection in the list is not the directory: the directory is read
+#    past it, also when qsplit() cut the command at its one-byte `&` / `|`
+#    (`2>&1`, `>|log`, `<&0`) and the rest of the list sits in the next
+#    segment. Real bash 5.2.21, fresh shell, cwd = the worktree: the rows
+#    whose directory is MAIN created probe.txt in the main checkout (they
+#    all ALLOWED on origin/main @ 01d1a2a4e except `pushd "MAIN" 2>&1`);
+#    `pushd 2>&1 /tmp` and the subshell row kept it in the worktree.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd 2>&1 \"MAIN\" ; relative write denies naming the target" \
+    "pushd 2>&1 \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd >|log \"MAIN\" denies naming the target" \
+    "pushd >|log \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd <&0 \"MAIN\" denies naming the target" \
+    "pushd <&0 \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd 2>&1 \"MAIN\" 2>&2 (list cut twice) denies naming the target" \
+    "pushd 2>&1 \"$WT_REPO_LINKED\" 2>&2 >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd 2>&1 -- \"MAIN\" denies naming the target" \
+    "pushd 2>&1 -- \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd >|X=1 \"MAIN\" (an operand that looks like an assignment) denies naming the target" \
+    "pushd >|X=1 \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd &> /dev/null \"MAIN\" denies naming the target" \
+    "pushd &> /dev/null \"$WT_REPO_LINKED\" && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd 2>&1 /tmp is tracked exactly, relative write allows" \
+    "pushd 2>&1 $_C17013_TMP >/dev/null && echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd 2>&1 src (inside the worktree) allows" \
+    "pushd 2>&1 src >/dev/null && echo x > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, a pushd 2>&1 MAIN inside a subshell does not leak" \
+    "( pushd 2>&1 \"$WT_REPO_LINKED\" >/dev/null ); echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, the pushd own redirection behind the cut is still a write target" \
+    "pushd 2>&1 $_C17013_TMP >\"$WT_REPO_LINKED/defaults/hooks/f.sh\" && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/defaults/hooks/f\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd MAIN 2>&1 (directory before the cut) still denies naming the target" \
+    "pushd \"$WT_REPO_LINKED\" 2>&1 >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, bare pushd behind a cut redirection denies as unknown-cwd" \
+    "pushd 2>&1 >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+
+# 8. Plain shapes keep their verdicts.
+assert_allow "write-confinement (#17013 control): CWD=linked worktree, pushd /tmp; popd allows (back in the worktree)" \
+    "pushd $_C17013_TMP >/dev/null; popd >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013 control): CWD=linked worktree, pushd MAIN; popd allows (back in the worktree)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013 control): CWD=linked worktree, pushd /tmp twice then popd twice allows" \
+    "pushd $_C17013_TMP >/dev/null; pushd $_C17013_TMP >/dev/null; popd >/dev/null; popd >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013 control): CWD=linked worktree, pushd MAIN; pushd /tmp; popd lands in MAIN" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd $_C17013_TMP >/dev/null; popd >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013 control): CWD=linked worktree, an inert pushd mention in an argument is not a cwd change" \
+    "echo pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013 control): CWD=linked worktree, a bare pushd inside a subshell does not leak" \
+    "( pushd ); echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013 control): CWD=linked worktree, pushd \"MAIN\" then an ABSOLUTE write allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > /tmp/loom-test-$$-17013-abs2.txt" "$WT_LINKED_DIR"
+
+# 9. A word is classified as bash reads it -- quotes off, a same-command
+#    literal assignment resolved -- because a rotation or an option can be
+#    spelled like any other word. On origin/main @ 01d1a2a4e `pushd "MAIN";
+#    pushd /tmp; pushd "-1"`, `pushd "--" "MAIN"` and `O=--; pushd "$O"
+#    "MAIN"` all ALLOWED; real bash lands each of them in MAIN.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, a QUOTED rotation pushd \"-1\" denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd \"-1\" >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd MAIN; pushd /tmp; pushd \"-1\" denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd $_C17013_TMP >/dev/null; pushd \"-1\" >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, a rotation through a variable (N=-1; pushd \"\$N\") denies as unknown-cwd" \
+    "N=-1; pushd \"$WT_REPO_LINKED\" >/dev/null; pushd \"\$N\" >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, an escaped rotation pushd \\+1 denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd \\+1 >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, a glob word (pushd +?) may expand to a number, denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd +? >/dev/null; echo hi > probe.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, a QUOTED end-of-options pushd \"--\" \"MAIN\" denies naming the target" \
+    "pushd \"--\" \"$WT_REPO_LINKED\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, an end-of-options through a variable (O=--; pushd \"\$O\" \"MAIN\") denies naming the target" \
+    "O=--; pushd \"\$O\" \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, a QUOTED no-cd option pushd \"-n\" \"MAIN\" keeps the cwd, relative write allows" \
+    "pushd \"-n\" \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+# ...and a directory spelled through a variable is still tracked like a
+# literal one, by the same-command resolver the cd argument uses (#7294).
+assert_allow "write-confinement (#17013): CWD=linked worktree, a variable directory resolving to /tmp allows" \
+    "D=$_C17013_TMP; pushd \"\$D\" >/dev/null && echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, a variable directory resolving to MAIN denies naming the target" \
+    "D=\"$WT_REPO_LINKED\"; pushd \"\$D\" >/dev/null && echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd \"\" is a no-op, relative write allows" \
+    "pushd \"\" >/dev/null; echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd . keeps the cwd, relative write allows" \
+    "pushd . >/dev/null && echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17013): CWD=linked worktree, pushd .. (the worktree parent, inside MAIN) then a relative write denies" \
+    "pushd .. >/dev/null && echo x > f.sh" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
