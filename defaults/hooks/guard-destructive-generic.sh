@@ -11898,6 +11898,177 @@ _extract_write_targets_scan() {
     # when it lands in the main checkout). Fail-closed by construction: this
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
+# word_end(j) / mark_word(arr, j) / heredoc_skip(j) -- the reach of ONE SHELL
+# WORD in toks[] (#16838).
+#
+# THE GAP. toks[] comes from `split(wseg, toks, /[ \t]+/)`, and mask_ws()
+# keeps only a QUOTED span together. A word built from a backslash-escaped
+# space (`> /tmp/lo\ g.txt`), an unquoted `$( ... )` / `<( ... )` / `>( ... )`
+# or an unquoted backtick span therefore arrives as SEVERAL tokens, while
+# every redirect exclusion below consumed exactly ONE token after a bare
+# operator -- the stdin / numbered-fd loops, the heredoc skip in each branch
+# and the cp/mv OUTPUT-REDIRECT EXCLUSION -- or one token alone for the
+# attached forms. The rest of the word flowed on as an operand, and the
+# cp/mv branch takes the LAST operand as the destination, so the last
+# fragment took the destination slot: from a managed worktree,
+# `cp src <main>/defaults/hooks/g > /tmp/lo\ g.txt` judged `g.txt` (a
+# relative path, inside the worktree) and ALLOWED a copy over a guard hook
+# in the main checkout -- the #4178 incident shape reached with one trailing
+# redirect operand, no ask, no telemetry.
+#
+# WHAT ONE WORD IS. An unmasked space or tab continues the word only when the
+# bytes before it left the shell where that byte is not a separator:
+#   * it is backslash-escaped (odd backslash parity, outside single quotes);
+#   * it sits inside an active quote or expansion frame (`"..."`, `$(...)`,
+#     `<(...)`, `>(...)`, `${...}`, `'...'`) -- `mask_ws()` uses a flat quote
+#     model, so spaces inside nested double quotes like `"${g:-"hi $p"}"` or
+#     unquoted `${...}` arrive unmasked here;
+#   * it sits inside an unescaped backtick span.
+#
+# HOW. calc_word_ends() walks wseg -- the mask_ws() OUTPUT, so the walk and
+# the split cannot disagree about where a token starts -- with a nested frame
+# stack (`"Q"` double quote, `"P"` `$(`/`<(`/`>(`/`(`, `"B"` `${`) alongside
+# single-quote `mode`, `esc`, and `btick`.
+# It marks each in-word whitespace byte, re-derives the token boundaries and
+# sets wend[t] to the index of the LAST token of the word token t belongs to
+# (wend[t] == t when t ends a word). The walk runs once per segment and only
+# when an exclusion asks for it (word_end() is lazy): a segment with no
+# redirect operator pays nothing.
+#
+# The walk starts every segment at state 0. A segment that qsplit() cut
+# inside an unterminated `$( ... )` or backtick span (#16842) therefore
+# reaches it without the state an earlier segment held. That is deliberate:
+# bash parses the text of a substitution as a command of its own, so the
+# fresh state is the one that matches what runs there, and the walk can only
+# join what was opened INSIDE this segment. Where it is still wrong -- a
+# closing backtick of a span opened in an earlier segment, read here as an
+# opening -- the extra join reaches text bash hands to the OUTER command,
+# after that backtick; the operands of the command the segment started with
+# all precede it and are still judged.
+#
+# FALLBACK, NEVER A GUESS. wend[] starts as the identity. If the runs the
+# walk re-derives do not line up with the non-empty tokens `split()` gave
+# this awk (same count, same length each, in order), calc_word_ends()
+# returns early and leaves it there, so every caller keeps the pre-#16838
+# one-token rule.
+#
+# DELIBERATELY NOT DONE HERE:
+#   * mask_ws() and the shared toks[] split are untouched. Merging tokens
+#     there can hide a command word from toks[1] -- the gate of every branch
+#     below -- which is the fail-OPEN direction #8211 records. wend[] changes
+#     only how FAR AN EXCLUSION reaches and nothing else about a verdict.
+#   * cp/mv OPERANDS are not joined: `cp src <main>/lo\ g.txt` is still judged
+#     on its last fragment. That is a tokenizer change, not this rule.
+#   * a process substitution stays an OPERAND. The walk does treat `<( ... )`
+#     as one word (it is one, and a real `< <( ... )` redirect consumes it
+#     whole), but the stdin exclusion deliberately leaves its continuation
+#     tokens as operands -- the stdin_redir loop says why (the cp/mv
+#     two-operand gate).
+#   * emit_redirs() still emits the first fragment of a bare `>` target.
+function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode, esc, btick, sp, stk, top, SQ, DQ, cont) {
+    delete wend
+    wend_ready = 1
+    for (t = 1; t <= m; t++) wend[t] = t
+    if (wseg == "" || m < 1) return
+    n = split(wseg, C, "")    # C[i] is character i of wseg (#16267)
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    # Frames: "Q" an open double quote, "P" an open `$(`/`<(`/`>(`/`(` and "B"
+    # an open `${`. A double quote INSIDE `"$( ... )"` / `"${ ... }"` opens a
+    # fresh quote rather than closing the outer one (bash nests them), so a
+    # quoted `<(` there never counts as a substitution. `mode` is only the
+    # single-quote state; `btick` suspends every frame transition (#8211: the
+    # quote model is off inside a backtick span).
+    mode = 0; esc = 0; btick = 0; sp = 0
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        if (c == " " || c == "\t") {
+            # Unmasked whitespace continues the word when backslash-escaped or
+            # inside any active quote, expansion, or backtick frame; always
+            # consumes a pending escape, matching mask_ws().
+            if (esc || btick || mode != 0 || sp > 0) kind[i] = 1
+            esc = 0
+            continue
+        }
+        if (esc) { esc = 0; continue }
+        if (c == "\\" && mode != 1) { esc = 1; continue }
+        if (mode == 1) {
+            # The embedded-apostrophe idiom (#6968) stays inside the span.
+            if (c == SQ) {
+                if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) { i += 3; continue }
+                mode = 0
+            }
+            continue
+        }
+        top = (sp > 0) ? stk[sp] : ""
+        if (c == "`") { btick = 1 - btick; continue }
+        if (btick) continue
+        nx = C[i + 1]
+        if (top == "Q") {
+            if (c == DQ) { sp--; continue }
+        } else if (c == DQ) { stk[++sp] = "Q"; continue }
+        else if (c == SQ) { mode = 1; continue }
+        if ((c == "$" || c == "<" || c == ">") && nx == "(" && (c == "$" || top != "Q")) { stk[++sp] = "P"; i++; continue }
+        if (c == "$" && nx == "{") { stk[++sp] = "B"; i++; continue }
+        if (top == "P" && c == "(") { stk[++sp] = "P" }
+        else if (top == "P" && c == ")") { sp-- }
+        else if (top == "B" && c == "}") sp--
+    }
+    # Fail closed: any frame, backtick or single quote still open means the
+    # walk cannot say where a word ends -- keep the one-token rule.
+    if (sp != 0 || btick || mode != 0) return
+    # Token boundaries, re-derived: the maximal runs of non-whitespace, in
+    # order. The empty field a separator run at the front or back of wseg
+    # leaves in toks[] (what the `toks[j] == ""` guards in the branches are
+    # for) holds no bytes and can never be part of a word, and where this awk
+    # puts it is not something to rely on: only the NON-EMPTY tokens are
+    # matched below, so the alignment holds on every engine.
+    nt = 0; cur = 0
+    for (i = 1; i <= n; i++) {
+        if (C[i] == " " || C[i] == "\t") {
+            if (cur) { e[cur] = i - 1; cur = 0 }
+            continue
+        }
+        if (!cur) { nt++; s[nt] = i; cur = nt }
+    }
+    if (cur) e[cur] = n
+    # Alignment with the real split: every non-empty token, in order, is one
+    # whole run (rtok[k] is the token index of run k). Anything else leaves
+    # wend[] at the identity (the one-token rule).
+    k = 0
+    for (t = 1; t <= m; t++) {
+        if (toks[t] == "") continue
+        k++
+        if (k > nt || length(toks[t]) != e[k] - s[k] + 1) return
+        rtok[k] = t
+    }
+    if (k != nt) return
+    # Two neighbouring runs share a word when EVERY whitespace byte between
+    # them is in-word. wend[] is already final for the later token, so one
+    # right-to-left pass chains a whole word onto each of its tokens.
+    for (k = nt; k > 1; k--) {
+        cont = 1
+        for (i = e[k - 1] + 1; i < s[k]; i++) if (kind[i] != 1) { cont = 0; break }
+        if (cont) wend[rtok[k - 1]] = wend[rtok[k]]
+    }
+}
+function word_end(j) {
+    if (!wend_ready) calc_word_ends()
+    return (j in wend) ? wend[j] : j
+}
+# Mark token j AND every later token of the shell word j belongs to.
+function mark_word(arr, j,   k, last) {
+    last = word_end(j)
+    for (k = j; k <= last; k++) arr[k] = 1
+}
+# For a token matching /^<<-?/, the index of the LAST token the operator
+# takes with it: the operator and its ONE word (heredoc delimiter, herestring
+# content). Attached forms (`<<EOF`, `<<<word`) carry the word in-token; a
+# bare form takes the word after it.
+function heredoc_skip(j) {
+    if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") return (j < m) ? word_end(j + 1) : j
+    return word_end(j)
+}
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
 # the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
@@ -12148,6 +12319,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             m = split(wseg, toks, /[ \t]+/)
             if (m < 1) continue
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+            # wend[] is a per-SEGMENT table (see word_end() below): drop the
+            # previous segment cache here, with the toks[] it was derived from.
+            wend_ready = 0
 
             # Quote-aware parallel tokenization (#4245, threaded whole-buffer
             # per #5157 above): mseg is byte-for-byte identical to wseg except
@@ -12347,6 +12521,25 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # heredoc machinery above (mask_heredoc_bodies_selective) and by
             # #5232/#5233; the `[^<]` guard below keeps this fix strictly
             # disjoint from that one.
+            #
+            # ONE SHELL WORD, NOT ONE TOKEN (#16838): the file read FROM can
+            # be one word split into several tokens (`< /tmp/lo\ g.txt`,
+            # `< $(cat f)`, the attached `</dev/null\ x`), so the exclusion is
+            # marked through the end of that WORD (mark_word()), for the bare
+            # and the attached form alike. It consumed one token, the rest of
+            # the word flowed on as an operand, and in the cp/mv branch --
+            # LAST operand wins -- that displaced the real destination.
+            #
+            # A PROCESS SUBSTITUTION is an OPERAND, not an operator: a token
+            # that starts with `<(` (`<(cat /etc/hostname)`) is the cp SOURCE.
+            # It keeps exactly its pre-#16838 treatment -- this token alone,
+            # its continuation tokens left as operands -- because absorbing
+            # the whole word drops `cp <(cat f) <main>/g` to ONE counted
+            # operand, under the two-operand gate (`nf >= 2`) that tells a
+            # copy from a one-argument no-op, and the copy stops being judged
+            # at all. A real stdin redirect INTO a process substitution
+            # (`< <(cat f)`, the `while read` idiom) is the bare form above
+            # and takes the whole word as usual.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -12354,11 +12547,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     stdin_redir[j] = 1
                     for (k = j + 1; k <= m; k++) {
                         if (toks[k] == "") continue
-                        stdin_redir[k] = 1
+                        mark_word(stdin_redir, k)
                         break
                     }
-                } else if (mtoks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (mtoks[j] ~ /^[0-9]*<\(/) {
                     stdin_redir[j] = 1
+                } else if (mtoks[j] ~ /^[0-9]*<[^<]/) {
+                    mark_word(stdin_redir, j)
                 }
             }
 
@@ -12396,16 +12591,21 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Attached form (`2>/dev/null`, `2>>/tmp/log`): the single token
             # already carries both the operator and its target, so only that
             # one token needs excluding.
+            #
+            # Both forms run through mark_word() (#16838, as the stdin_redir
+            # exclusion above): the target can be ONE word split into several
+            # tokens (`2> /tmp/lo\ g.txt`, `2>/tmp/lo\ g.txt`, ``2> `echo a` ``),
+            # and a fragment left behind is an operand again.
             delete numfd_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
                 if (mtoks[j] ~ /^[0-9]+>>?$/) {
                     numfd_redir[j] = 1
                     if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                        numfd_redir[j+1] = 1
+                        mark_word(numfd_redir, j + 1)
                     }
                 } else if (mtoks[j] ~ /^[0-9]+>>?[^ \t&(>]/) {
-                    numfd_redir[j] = 1
+                    mark_word(numfd_redir, j)
                 }
             }
 
@@ -12431,11 +12631,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # herestring content. Consuming exactly one word is
                     # shell-accurate for both: a herestring takes a single
                     # word, so in `tee f <<< a b` the `b` really IS a tee
-                    # operand and must still be scanned.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
+                    # operand and must still be scanned. ONE WORD is not
+                    # always one token (#16838): heredoc_skip() returns the
+                    # last token of that word, for a `<<< $(...)` herestring
+                    # or a `<<EOF\ x` delimiter as much as for a bare `<< E`.
+                    if (toks[j] ~ /^<<-?/) { j = heredoc_skip(j); continue }
                     print curcwd SEP resolve_var_q(toks[j])
                 }
             } else if (toks[1] == "sed") {
@@ -12484,10 +12684,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     if (!end_opts && toks[j] == "--") { end_opts = 1; continue }
                     if (end_opts) {
                         if (toks[j] == "") continue
-                        if (toks[j] ~ /^<<-?/) {
-                            if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                            continue
-                        }
+                        if (toks[j] ~ /^<<-?/) { j = heredoc_skip(j); continue }
                         nf++
                         nfargs[nf] = toks[j]
                         bare_i_pending = 0
@@ -12515,10 +12712,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # `... <<< word`) must not misread the redirection
                     # operator, its delimiter, or the herestring content as an
                     # extra file operand.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
+                    if (toks[j] ~ /^<<-?/) { j = heredoc_skip(j); continue }
                     nf++
                     nfargs[nf] = toks[j]
                     if (bare_i_pending && nf == 1 && strip_cd_quoting(toks[j]) == "") {
@@ -12580,6 +12774,16 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # `>` with an attached `>` and leave its real operand in the
                     # destination slot.
                     #
+                    # ONE WORD, NOT ONE TOKEN (#16838). Both arms run to the
+                    # END of the operand word (word_end()): `> /tmp/lo\ g.txt`
+                    # is three tokens (`>`, `/tmp/lo\`, `g.txt`), `>$(echo a)`
+                    # two (`>$(echo`, `a)`). Skipping the one token the arms
+                    # used to skip left `g.txt` / `a)` in the destination slot,
+                    # resolved against the worktree cwd, and allowed the copy.
+                    # Exactly ONE word is consumed, no more: the operand after a
+                    # multi-token one still takes the destination slot
+                    # (`cp a b > /tmp/lo\ g.txt <main>/c` judges `<main>/c`).
+                    #
                     # `>(` is NOT matched: a process substitution is a WORD (for
                     # cp/mv, the destination /dev/fd/N pipe), not an operator --
                     # the carve-out emit_redirs() makes (#13814).
@@ -12590,20 +12794,18 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # real destination is what gets judged, and the redirect
                     # target itself is still emitted by emit_redirs().
                     if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
-                        if (j + 1 <= m && toks[j+1] != "") j++
+                        if (j + 1 <= m && toks[j+1] != "") j = word_end(j + 1)
                         continue
                     }
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) { j = word_end(j); continue }
                     # Same heredoc/herestring exclusion as the `tee` branch
                     # above (#5232) -- without it a trailing `<<EOF` (or
                     # `<<< word`) after the real cp/mv operands was misread as
                     # the LAST non-flag token (the field this branch treats as
                     # the destination), so it would win over the real
-                    # destination entirely.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
+                    # destination entirely. One WORD per operator (#16838):
+                    # `<<< $(cat f)` is two tokens of herestring content.
+                    if (toks[j] ~ /^<<-?/) { j = heredoc_skip(j); continue }
                     nf++
                     nfargs[nf] = toks[j]
                 }
@@ -12634,11 +12836,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # Same heredoc/herestring exclusion as the `tee`/`cp`/`mv`
                     # branches above (#5232) -- a trailing `<<EOF` (or
                     # `<<< word`) after the real mkdir operands must not be
-                    # misread as an extra directory target.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
+                    # misread as an extra directory target. One WORD per
+                    # operator (#16838), see heredoc_skip().
+                    if (toks[j] ~ /^<<-?/) { j = heredoc_skip(j); continue }
                     if (toks[j] ~ /^-/) {
                         # `-m MODE` / `--mode MODE` (SEPARATE-argument form,
                         # e.g. `mkdir -m 0755 dir`) consumes the NEXT token
