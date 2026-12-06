@@ -3143,18 +3143,34 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, pushd /tmp >/dev/
 
 # 6. The bare builtin keeps restoring the saved cwd, whatever redirections
 #    ride on it. bash runs each of these as a plain popd.
-for _c16955_tail in ">/dev/null" "> /dev/null" "2>&1" ">/dev/null 2>&1" "2>& 1" "2>/dev/null" "&>/dev/null" "< /dev/null" "</dev/null" ">&/dev/null" ">& /dev/null" "<> /dev/null" "3<> /dev/null" "<>/dev/null" "3<>/dev/null"; do
+for _c16955_tail in ">/dev/null" "> /dev/null" "2>&1" ">/dev/null 2>&1" "2>& 1" "2>/dev/null" "&>/dev/null" "< /dev/null" "</dev/null" ">&/dev/null" ">& /dev/null" "<> /dev/null" "3<> /dev/null" "<>/dev/null" "3<>/dev/null" \
+    '1>&/dev/null' '01>& /dev/null' '2>&"1"' '0<&0' '2>&-' '3>&2-'; do
     assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd $_c16955_tail; echo x > f.txt allows (redirect-only tail is the bare builtin)" \
         "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo x > f.txt" "$WT_LINKED_DIR"
 done
 assert_deny "write-confinement (#16955): CWD=main checkout, pushd /tmp >/dev/null; popd 2>&1; echo x > f.txt denies (the bare popd returned to the main checkout)" \
     "pushd $_C16955_OUT >/dev/null; popd 2>&1; echo x > f.txt" "$WT_REPO_LINKED"
-# The option may legally follow the redirections; the scan does not place it
-# there, so it fails closed instead of reading the segment as the bare builtin.
-assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd 2>&1 -n; echo hi > evil-popd-n.sh denies as unknown-cwd (the -n after a redirection is the builtin own)" \
-    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd 2>&1 -n; echo hi > evil-popd-n.sh" 'repo#600' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd 2>/dev/null -n; echo hi > evil-popd-n.sh denies as unknown-cwd" \
-    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd 2>/dev/null -n; echo hi > evil-popd-n.sh" 'repo#600' "$WT_LINKED_DIR"
+# Only stdout supports the filename form of >&. Invalid or unproven
+# duplication operands must not establish a directory change.
+for _c16955_tail in '0>&/dev/null' '2>& /dev/null' '3>&/dev/null' '<&/dev/null' '2>&1-2' '2<&1--' '2>&--' '2>&"1-"'; do
+    assert_deny_reason_matches "write-confinement (#16955): popd $_c16955_tail leaves cwd unknown" \
+        "pushd src >/dev/null; popd $_c16955_tail; echo hi > local.txt" 'repo#600' "$WT_LINKED_DIR"
+done
+# Redirections consume their own operands. Only the remaining words are
+# builtin arguments, irrespective of where the redirections occurred.
+for _c16955_tail in '>/dev/null -n' '> /dev/null -n' '2>/dev/null -n' '2>&1 -n' \
+    "'-n'" '"-n"' '-n -n' '-n >/dev/null -n' '-n --' '2>&1 "-n" --' '-n>/dev/null'; do
+    assert_allow "write-confinement (#16955): popd $_c16955_tail stays in the worktree subdirectory" \
+        "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd $_c16955_tail; echo hi > local.txt" "$WT_REPO_LINKED"
+done
+for _c16955_tail in '--' '> /dev/null --' '-- -n'; do
+    assert_allow "write-confinement (#16955): popd $_c16955_tail restores the worktree" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo hi > local.txt" "$WT_LINKED_DIR"
+done
+for _c16955_tail in '2>&1 -n' '2>/dev/null -n'; do
+    assert_deny_reason_matches "write-confinement (#16955): popd $_c16955_tail keeps the resolved checkout target" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo hi > evil-popd-n.sh" "$_C16955_NAMED" "$WT_LINKED_DIR"
+done
 # ...and a redirection TARGET that happens to be spelled -n is not the option.
 #    Read as the option this would be `popd -n`, which stays in the pushed
 #    directory; the bare builtin returns to the main checkout instead.

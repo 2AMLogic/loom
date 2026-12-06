@@ -11951,75 +11951,56 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
-# popd_form(i) -- which form of the popd builtin segment i is (#16955).
-# toks[1] is the word `popd`; the words after it decide whether bash changes
-# directory at all:
-#   "cd"    the bare builtin: nothing follows it but redirections. bash drops
-#           the top stack entry and changes to the one under it.
-#   "nocd"  the -n option, then nothing but redirections. bash drops the entry
-#           under the top and does NOT change directory.
-#   "other" a +N / -N count, another option or operand word, anything this
-#           scan cannot place. Which entry such a popd removes -- the top one
-#           (a cd) or one further down (no cd) -- depends on the depth of a
-#           directory stack this scan cannot see, so the caller must not
-#           guess either.
-# A redirection is recognised on the quote-masked mtoks[] only (never a `>`
-# that is quoted data, #4245) and only in the two token shapes bash lexes: a
-# BARE operator (the token is nothing but the operator) takes the ONE word
-# after it as its target, an ATTACHED one is complete in itself. Every other
-# word is "other", so an operand of the builtin is never mistaken for a
-# redirect target: a word is swallowed as a target only behind an operator
-# that is provably one. No io number is accepted in front of `&>` / `&>>`
-# (bash reads `2&>` as the word `2` plus the operator, and the word is an
-# operand), and `<(` is not an input redirect either (a process substitution
-# is a WORD of the builtin). qsplit() cuts `2>&1` at its `&` (read as the
-# background operator), which leaves the segment dangling in a bare operator:
-# that is a real dup-to-fd only when the next segment opens with the fd
-# number, and the words after it are still this popd own, so the walk
-# continues there.
-# NOT proven: that these redirections succeed. bash skips the builtin when
-# one of them fails to open, and the cwd stays where it was (#16979).
-function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn, op) {
-    si = i
-    km = m
-    for (k = 1; k <= m; k++) { tk[k] = toks[k]; tm[k] = mtoks[k] }
-    nocd = (m >= 2 && tk[2] == "-n")
-    k = nocd ? 3 : 2
+# Bash accepts an fd number, a close (-), or a move (fd followed by an
+# unquoted -). Only stdout also accepts a filename with >&. A leading
+# unquoted - is a close token, so any suffix is not part of a filename.
+function popd_dup_ok(op, raw,   value) {
+    if (raw ~ /^-/) return raw == "-"
+    value = cmdword_static(raw)
+    if (CMDW_UNKNOWN || value == "") return 0
+    if (value ~ /^[0-9]+$/ || value == "-") return 1
+    if (raw ~ /-$/) {
+        value = cmdword_static(substr(raw, 1, length(raw) - 1))
+        return !CMDW_UNKNOWN && value ~ /^[0-9]+$/
+    }
+    return op ~ /^(0*1)?>&$/
+}
+# Classify popd after consuming its shell redirections (#16955). Read one
+# operator and operand at a time, so an adjacent redirect starts a new token
+# and a redirect target named -n is never a builtin option. Counts and
+# unrecognized words leave the stack and cwd unknown. Filesystem and fd
+# availability at execution time are outside this syntax check (#16979).
+function popd_form(si, rest,   op, raw, value, nocd, endopts) {
     while (1) {
-        if (k > km) return nocd ? "nocd" : "cd"
-        if (tm[k] == "") { k++; continue }
-        if (tm[k] ~ /^(&>>?|>>?|>\||<<<|<<-?|<>|<)$/ || tm[k] ~ /^[0-9]+(>>?|>\||<<<|<<-?|<>|<)$/) {
-            # BARE operator: its target is the next word. A trailing separator
-            # leaves empty tokens, which are not one.
-            nk = k + 1
-            while (nk <= km && tm[nk] == "") nk++
-            if (nk <= km) { k = nk + 1; continue }
-            # Dangling at the end of the segment: a dup-to-fd qsplit cut.
-            if (qsplit_op[si] != "&" || si >= n || segs[si] !~ /[^ \t]$/) return "other"
-            if (tm[k] !~ /^[0-9]*[<>]$/) return "other"
-            op = tm[k]
-            nseg = segs[si + 1]
-            sub(/^[ \t]+/, "", nseg)
-            noff = length(segs[si + 1]) - length(nseg) + 1
-            nn = split(substr(wsegs[si + 1], noff), tk, /[ \t]+/)
-            split(substr(gsegs[si + 1], noff), tm, /[ \t]+/)
-            # `>&word` / `N>&word` with a word that is not an fd number is a
-            # redirect to the FILE `word` (bash: stdout and stderr, or fd N):
-            # the next segment first word is its target, consumed here.
-            if (nn < 1) return "other"
-            if (tm[1] !~ /^[0-9-]+$/) {
-                if (op !~ /^[0-9]*>$/ || tm[1] == "" || tm[1] ~ /^[<>(]/) return "other"
+        sub(/^[ \t]+/, "", rest)
+        if (rest == "") return nocd ? "nocd" : "cd"
+        op = ""
+        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
+            op = substr(rest, 1, RLENGTH)
+            rest = substr(rest, RLENGTH + 1)
+            # qsplit cuts >& and <& at the ampersand. Rejoin only when it
+            # immediately follows the operator; a spaced & is a separator.
+            if (rest == "" && op ~ /^[0-9]*[<>]$/ && qsplit_op[si] == "&" && si < n) {
+                op = op "&"
+                rest = segs[++si]
             }
-            si++
-            km = nn
-            k = 2
-            continue
+            sub(/^[ \t]+/, "", rest)
         }
-        # ATTACHED operator, complete in one token.
-        if (tm[k] ~ /^(&>>?|>>?|>\|)[^ \t&(>]/ || tm[k] ~ /^[0-9]+(>>?|>\|)[^ \t&(>]/ || \
-            tm[k] ~ /^[0-9]*<<<[^ \t]/ || tm[k] ~ /^[0-9]*<<-?[^ \t<]/ || \
-            tm[k] ~ /^[0-9]*<[^ \t<&<(]/ || tm[k] ~ /^[0-9]*[<>]&[0-9-]+$/) { k++; continue }
-        return "other"
+        # One shell word made up of literal, escaped, or quoted pieces.
+        # Preserve quoting for cmdword_static; a metacharacter outside a
+        # word either starts the next redirect or leaves the form unknown.
+        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
+        raw = substr(rest, 1, RLENGTH)
+        rest = substr(rest, RLENGTH + 1)
+        if (op != "") {
+            if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
+        } else {
+            value = cmdword_static(raw)
+            if (CMDW_UNKNOWN) return "other"
+            if (value == "--") endopts = 1
+            else if (value == "-n") { if (!endopts) nocd = 1 }
+            else return "other"
+        }
     }
 }
     BEGIN {
@@ -12240,7 +12221,7 @@ function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn, op) {
             # stays in d -- a relative write was judged against the directory
             # pushd saved while it landed in d.
             if (!testseg[i] && toks[1] == "popd") {
-                pd_form = popd_form(i)
+                pd_form = popd_form(i, substr(seg, 5))
                 if (pd_form == "nocd") {
                     # `popd -n` never changes directory, so the cwd tracked
                     # (or re-established by an absolute cd) stays valid even
