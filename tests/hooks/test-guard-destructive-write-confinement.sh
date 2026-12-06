@@ -515,6 +515,16 @@ assert_deny_reason_matches "#17021: quoted append preserves the next command wor
     "X+='two words' tee \"$WT_REPO_LINKED/target\"" "$WT_REPO_LINKED/target" "$WT_LINKED_DIR"
 assert_allow "#17021: quoted append prefix before a worktree write" \
     "X+='two words' tee \"$WT_LINKED_DIR/src/f.sh\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: mixed command-local prefix does not bind a later cd" \
+    "TAG+=z DIR=/dev true; cd \"\$DIR\" && tee target" "write target 'target' has an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: mixed command-local prefix does not bind a later write target" \
+    "TAG+=z DIR=/tmp true; tee \"\$DIR/file\"" '[$]DIR/file' "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: plain command-local prefix does not bind a later cd" \
+    "DIR=/dev true; cd \"\$DIR\" && tee target" "write target 'target' has an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_allow "#17021: standalone mixed assignment preserves the later literal binding" \
+    "TAG+=z DIR=/tmp; cd \"\$DIR\" && tee loom-test-$$-17021.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: standalone mixed assignment keeps the appended name unresolved" \
+    "TAG+=z DIR=/tmp; tee \"\$TAG/file\"" '[$]TAG/file' "$WT_LINKED_DIR"
 
 # Sibling-allow checks from the same worktree CWD: writing inside the worktree
 # and to /tmp must still be permitted (no over-blocking from the new main root).

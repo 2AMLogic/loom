@@ -398,6 +398,14 @@ cd \"\$DOCS_WT\" && git reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
 
 assert_ask "#17021: appending a pwd capture invalidates the known checkout" \
     "W=\"$FORCE_DETACHED_WT\"; W+=\$(pwd); git -C \"\$W\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
+assert_ask "#17021: mixed command-local prefix does not bind a later git -C target" \
+    "TAG+=z W=\"$FORCE_DETACHED_WT\" true; git -C \"\$W\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
+assert_ask "#17021: mixed command-local prefix does not bind a later cd target" \
+    "TAG+=z W=\"$FORCE_DETACHED_WT\" true; cd \"\$W\" && git reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
+assert_ask "#17021: plain command-local prefix does not bind a later git -C target" \
+    "W=\"$FORCE_DETACHED_WT\" true; git -C \"\$W\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
+assert_allow "#17021: standalone mixed assignment preserves the later literal binding" \
+    "TAG+=z W=\"$FORCE_DETACHED_WT\"; git -C \"\$W\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
 
 # Control: an UNRESOLVABLE variable (no matching same-command assignment at
 # all) must NOT be guessed -- stays exactly the pre-#6152 literal-unexpanded-

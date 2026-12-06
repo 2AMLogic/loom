@@ -3073,9 +3073,21 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
 # binding before either scanner can treat the suffix as a literal or cwd.
 function record_append(word,   eqpos) {
     eqpos = index(word, "=")
-    if (substr(word, eqpos - 1, 1) != "+") return 0
+    if (eqpos < 3 || substr(word, eqpos - 1, 1) != "+") return 0
     varmap[substr(word, 1, eqpos - 2)] = AMBIG
     return 1
+}
+# Mark a command-local prefix assignment (NAME=val or NAME+=val) ambiguous so
+# its temporary value cannot leak to later commands and an earlier binding
+# cannot survive a redirection-only or POSIX-builtin mutation.
+function poison_assign(word,   eqpos, vname) {
+    eqpos = index(word, "=")
+    if (eqpos < 2) return
+    vname = substr(word, 1, eqpos - 1)
+    if (substr(vname, length(vname), 1) == "+") {
+        vname = substr(vname, 1, length(vname) - 1)
+    }
+    if (vname != "") varmap[vname] = AMBIG
 }
 function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
     eqpos = index(word, "=")
@@ -6153,78 +6165,90 @@ parse_force_ops() {
             # same segment (the `A=1 cmd …` env-prefix shape) — whatever
             # remains after the assignment words keeps flowing into the
             # existing dispatch below.
+            _has_decl_kw = 0
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+                _has_decl_kw = 1
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            _n_aw = 0
             while ((_alen = next_assignword_len(seg)) > 0) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
-                if (record_append(assignword)) continue
-                # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
-                # NAME="`pwd`" -- trust curcwd instead of letting
-                # record_assign() store the un-evaluable substitution text
-                # (see the header comment above for the full rationale and
-                # the narrow scope: pwd only, never for a single-quoted
-                # literal). curcwd is ALWAYS correct here whether or not a
-                # same-command `cd` actually ran: it is seeded from startcwd
-                # (the hook'"'"'s own already-trusted invocation cwd, #9885) and
-                # only ever advanced by a real `cd` segment in THIS loop, so
-                # a bare, argument-less `pwd` evaluated before any such `cd`
-                # is -- by definition, not a guess -- startcwd itself; no
-                # cd_proven gate is needed (unlike #7532'"'"'s cat-file carve-out
-                # below, which trusts separately-written file CONTENT rather
-                # than curcwd itself, and so keeps requiring a proven `cd`).
-                pwdeq = index(assignword, "=")
-                pwdname = substr(assignword, 1, pwdeq - 1)
-                pwdval = substr(assignword, pwdeq + 1)
-                if (curcwd != "" && (pwdval == "$(pwd)" || pwdval == "\"$(pwd)\"" || pwdval == "`pwd`" || pwdval == "\"`pwd`\"")) {
-                    varmap[pwdname] = curcwd
-                } else if (cd_proven && curcwd != "" && (catfile = extract_cat_file(pwdval)) != "" && catfile ~ /^\// && read_cwd_capture_file(catfile) == curcwd) {
-                    # #7532: NAME=$(cat <file>) / NAME=`cat <file>` -- <file>
-                    # is read off disk RIGHT NOW and its (first-line) content
-                    # compared verbatim against the same-command proven
-                    # curcwd; only an EXACT match resolves varmap[NAME] =
-                    # curcwd, see the header comment above parse_force_ops()
-                    # for the full rationale and narrow scope.
-                    varmap[pwdname] = curcwd
-                } else if ((cdpwdpath = extract_realpath_path(pwdval)) != "") {
-                    # #9312: NAME=$(realpath <literal-path>) -- SELF-CONTAINED
-                    # cwd capture (no internal shell separator, so qsplit()
-                    # never splits it -- unlike the `cd <path> && pwd` shape
-                    # just below), no cd_proven gate needed (see the header
-                    # comment above parse_force_ops() for the full rationale).
-                    # Resolve the extracted literal against curcwd exactly
-                    # like a literal `cd <literal-path>` argument does a few
-                    # hundred lines below; an unresolvable join (relative
-                    # literal, no curcwd yet) falls through to record_assign()
-                    # unresolved, same fail-toward-asking default as
-                    # everywhere else in this scan.
-                    cdpwdresolved = resolve_cdpwd_literal(cdpwdpath, curcwd, home)
-                    if (cdpwdresolved != "") {
-                        varmap[pwdname] = cdpwdresolved
+                _n_aw++
+                _aw[_n_aw] = assignword
+            }
+            if (!_has_decl_kw && seg != "" && seg !~ /^#/) {
+                for (_ai = 1; _ai <= _n_aw; _ai++) poison_assign(_aw[_ai])
+            } else {
+                for (_ai = 1; _ai <= _n_aw; _ai++) {
+                    assignword = _aw[_ai]
+                    if (record_append(assignword)) continue
+                    # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
+                    # NAME="`pwd`" -- trust curcwd instead of letting
+                    # record_assign() store the un-evaluable substitution text
+                    # (see the header comment above for the full rationale and
+                    # the narrow scope: pwd only, never for a single-quoted
+                    # literal). curcwd is ALWAYS correct here whether or not a
+                    # same-command `cd` actually ran: it is seeded from startcwd
+                    # (the hook'"'"'s own already-trusted invocation cwd, #9885) and
+                    # only ever advanced by a real `cd` segment in THIS loop, so
+                    # a bare, argument-less `pwd` evaluated before any such `cd`
+                    # is -- by definition, not a guess -- startcwd itself; no
+                    # cd_proven gate is needed (unlike #7532'"'"'s cat-file carve-out
+                    # below, which trusts separately-written file CONTENT rather
+                    # than curcwd itself, and so keeps requiring a proven `cd`).
+                    pwdeq = index(assignword, "=")
+                    pwdname = substr(assignword, 1, pwdeq - 1)
+                    pwdval = substr(assignword, pwdeq + 1)
+                    if (curcwd != "" && (pwdval == "$(pwd)" || pwdval == "\"$(pwd)\"" || pwdval == "`pwd`" || pwdval == "\"`pwd`\"")) {
+                        varmap[pwdname] = curcwd
+                    } else if (cd_proven && curcwd != "" && (catfile = extract_cat_file(pwdval)) != "" && catfile ~ /^\// && read_cwd_capture_file(catfile) == curcwd) {
+                        # #7532: NAME=$(cat <file>) / NAME=`cat <file>` -- <file>
+                        # is read off disk RIGHT NOW and its (first-line) content
+                        # compared verbatim against the same-command proven
+                        # curcwd; only an EXACT match resolves varmap[NAME] =
+                        # curcwd, see the header comment above parse_force_ops()
+                        # for the full rationale and narrow scope.
+                        varmap[pwdname] = curcwd
+                    } else if ((cdpwdpath = extract_realpath_path(pwdval)) != "") {
+                        # #9312: NAME=$(realpath <literal-path>) -- SELF-CONTAINED
+                        # cwd capture (no internal shell separator, so qsplit()
+                        # never splits it -- unlike the `cd <path> && pwd` shape
+                        # just below), no cd_proven gate needed (see the header
+                        # comment above parse_force_ops() for the full rationale).
+                        # Resolve the extracted literal against curcwd exactly
+                        # like a literal `cd <literal-path>` argument does a few
+                        # hundred lines below; an unresolvable join (relative
+                        # literal, no curcwd yet) falls through to record_assign()
+                        # unresolved, same fail-toward-asking default as
+                        # everywhere else in this scan.
+                        cdpwdresolved = resolve_cdpwd_literal(cdpwdpath, curcwd, home)
+                        if (cdpwdresolved != "") {
+                            varmap[pwdname] = cdpwdresolved
+                        } else {
+                            record_assign(assignword)
+                        }
+                    } else if ((cdpwdpath = extract_cdpwd_open(pwdval)) != "") {
+                        # #9312: NAME=$(cd <literal-path> && pwd) / `` `cd
+                        # <literal-path> && pwd` `` -- this is the OPEN half only
+                        # (qsplit() has already split this segment right before
+                        # the live `&&`, see extract_cdpwd_open()'"'"'s header
+                        # comment); do not resolve yet -- thread it to the very
+                        # next segment via pending_cdpwd_name/pending_cdpwd_path,
+                        # where the matching `pwd)`/`` pwd` `` close (checked at
+                        # the top of this per-segment loop, above) actually
+                        # resolves it into varmap. If that close never arrives
+                        # (any other shape), the pending capture is simply
+                        # abandoned there -- fail closed, never guessed.
+                        pending_cdpwd_name = pwdname
+                        pending_cdpwd_path = cdpwdpath
                     } else {
                         record_assign(assignword)
                     }
-                } else if ((cdpwdpath = extract_cdpwd_open(pwdval)) != "") {
-                    # #9312: NAME=$(cd <literal-path> && pwd) / `` `cd
-                    # <literal-path> && pwd` `` -- this is the OPEN half only
-                    # (qsplit() has already split this segment right before
-                    # the live `&&`, see extract_cdpwd_open()'"'"'s header
-                    # comment); do not resolve yet -- thread it to the very
-                    # next segment via pending_cdpwd_name/pending_cdpwd_path,
-                    # where the matching `pwd)`/`` pwd` `` close (checked at
-                    # the top of this per-segment loop, above) actually
-                    # resolves it into varmap. If that close never arrives
-                    # (any other shape), the pending capture is simply
-                    # abandoned there -- fail closed, never guessed.
-                    pending_cdpwd_name = pwdname
-                    pending_cdpwd_path = cdpwdpath
-                } else {
-                    record_assign(assignword)
                 }
             }
             if (seg == "") continue
@@ -12116,18 +12140,30 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
+            _has_decl_kw = 0
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+                _has_decl_kw = 1
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            _n_aw = 0
             while ((_alen = match_assignword(seg)) > 0) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
-                if (record_append(assignword)) continue
-                record_assign(assignword)
+                _n_aw++
+                _aw[_n_aw] = assignword
+            }
+            if (!_has_decl_kw && seg != "" && seg !~ /^#/) {
+                for (_ai = 1; _ai <= _n_aw; _ai++) poison_assign(_aw[_ai])
+            } else {
+                for (_ai = 1; _ai <= _n_aw; _ai++) {
+                    assignword = _aw[_ai]
+                    if (record_append(assignword)) continue
+                    record_assign(assignword)
+                }
             }
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below
