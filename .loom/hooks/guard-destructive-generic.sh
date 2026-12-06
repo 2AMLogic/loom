@@ -4125,7 +4125,75 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
+# interp_seg_class(seg) -- classify ONE `;`/`&`/`|`-delimited command segment
+# of a heredoc opener line by its command word (#16890 split out of
+# interpreter_opener_kind() below, which folds these per-segment results; the
+# walk is the pre-split one, byte for byte):
+#   "shell"         bash/sh/zsh/dash/ksh/eval/source/. -- the body is shell code
+#   "structured"    python[0-9.]*/perl/ruby/node/nodejs
+#   "unresolvable"  a command word that resolves to no name at all (fail-closed)
+#   ""              no command word here, or one that is no interpreter
+# Side effect: INTERP_SEG_BASE holds the resolved command word whenever the
+# class is "shell" or "unresolvable" (for callers that need to know WHICH).
+function interp_seg_class(seg,   m, toks, j, base) {
+    sub(/^[ \t]+/, "", seg)
+    m = split(seg, toks, /[ \t]+/)
+    if (m == 0) return ""
+    j = 1
+    # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
+    # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
+    # most common prefix in practice; before #5226 it fell straight
+    # through, because assignments were only skipped AFTER an
+    # env/command/exec/builtin token had already been seen.
+    while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+    # (2) Strip leading wrapper commands that do not change what runs,
+    # each followed by its own -flags, `VAR=value` assignments and
+    # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
+    # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
+    # The wrapper word goes through _interp_basename() too, so
+    # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
+    while (j <= m) {
+        base = _interp_basename(toks[j])
+        if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
+            j++
+            while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
+            continue
+        }
+        break
+    }
+    if (j > m) return ""
+    base = _interp_basename(toks[j])
+    # SHELL-family interpreters treat a heredoc body as genuine SHELL
+    # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
+    # idioms extract_write_targets() looks for -- so this kind keeps the
+    # body scanned exactly as before (the original #5351 behavior, no
+    # change here).
+    if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) {
+        INTERP_SEG_BASE = base
+        return "shell"
+    }
+    # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
+    # the body to a language with its OWN grammar, in which a bare `>` is
+    # routinely a comparison/generic operator, not a redirection (#331:
+    # `while depth > 0 and i < len(src):` inside a Python heredoc was
+    # misread by the extract_write_targets() shell-syntax `>` scan as a
+    # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
+    # below applies a dedicated write-marker scan for this kind instead of
+    # handing the raw body to the shell-syntax scanner.
+    if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) return "structured"
+    # (3) Fail CLOSED on a command word that resolves to no name at all --
+    # a variable / command substitution, or an empty word. See the
+    # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
+    # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
+    # same as "shell" (body stays fully visible, unmasked) since this
+    # guard cannot prove what the resolved interpreter actually is.
+    if (base == "" || base ~ /[$`]/) {
+        INTERP_SEG_BASE = base
+        return "unresolvable"
+    }
+    return ""
+}
+function interpreter_opener_kind(line,   n, segs, i, cls, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4134,70 +4202,18 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     # ported with repo#722 for Loom #16442): "shell" (bash/sh/zsh/dash/ksh/
     # eval/source/.), "structured" (python[0-9.]*/perl/ruby/node/nodejs),
     # "unresolvable" (fail-closed tail: a command word that resolves to no
-    # name at all), or "" (not interpreter-fed).
+    # name at all), or "" (not interpreter-fed). interp_seg_class() above
+    # classifies one segment; this returns at the FIRST shell/unresolvable
+    # word. A structured token does NOT end the scan: a LATER segment may be
+    # the shell that actually owns the heredoc (`python3 -c pass; bash <<EOF`,
+    # `cat <<EOF | python3 | bash`). shell/unresolvable anywhere on the line
+    # wins over structured, so it is remembered and returned only if no
+    # segment resolves to a shell/unresolvable word.
     n = split(line, segs, /[;&|]+/)
     for (i = 1; i <= n; i++) {
-        seg = segs[i]
-        sub(/^[ \t]+/, "", seg)
-        m = split(seg, toks, /[ \t]+/)
-        if (m == 0) continue
-        j = 1
-        # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
-        # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
-        # most common prefix in practice; before #5226 it fell straight
-        # through, because assignments were only skipped AFTER an
-        # env/command/exec/builtin token had already been seen.
-        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
-        # (2) Strip leading wrapper commands that do not change what runs,
-        # each followed by its own -flags, `VAR=value` assignments and
-        # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
-        # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
-        # The wrapper word goes through _interp_basename() too, so
-        # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
-        while (j <= m) {
-            base = _interp_basename(toks[j])
-            if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
-                j++
-                while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
-                continue
-            }
-            break
-        }
-        if (j > m) continue
-        base = _interp_basename(toks[j])
-        # SHELL-family interpreters treat a heredoc body as genuine SHELL
-        # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
-        # idioms extract_write_targets() looks for -- so this kind keeps the
-        # body scanned exactly as before (the original #5351 behavior, no
-        # change here).
-        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
-            return "shell"
-        # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
-        # the body to a language with its OWN grammar, in which a bare `>` is
-        # routinely a comparison/generic operator, not a redirection (#331:
-        # `while depth > 0 and i < len(src):` inside a Python heredoc was
-        # misread by the extract_write_targets() shell-syntax `>` scan as a
-        # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
-        # below applies a dedicated write-marker scan for this kind instead of
-        # handing the raw body to the shell-syntax scanner.
-        #
-        # A structured token does NOT end the scan: a LATER segment may be the
-        # shell that actually owns the heredoc (`python3 -c pass; bash <<EOF`,
-        # `cat <<EOF | python3 | bash`). shell/unresolvable anywhere on the
-        # line wins over structured, so remember it and keep walking; it is
-        # returned only if no segment resolves to a shell/unresolvable word.
-        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) {
-            seen_structured = 1
-            continue
-        }
-        # (3) Fail CLOSED on a command word that resolves to no name at all --
-        # a variable / command substitution, or an empty word. See the
-        # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
-        # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
-        # same as "shell" (body stays fully visible, unmasked) since this
-        # guard cannot prove what the resolved interpreter actually is.
-        if (base == "" || base ~ /[$`]/)
-            return "unresolvable"
+        cls = interp_seg_class(segs[i])
+        if (cls == "shell" || cls == "unresolvable") return cls
+        if (cls == "structured") seen_structured = 1
     }
     if (seen_structured) return "structured"
     return ""
@@ -4223,6 +4239,170 @@ function is_interpreter_opener(line, shell_only,   kind) {
     kind = interpreter_opener_kind(line)
     if (shell_only) return (kind == "shell" || kind == "unresolvable")
     return (kind != "")
+}
+# _hd_body_runs_in_child(line, p) -- 1 unless the heredoc whose `<<` sits at
+# byte p of opener line `line` is PROVEN to run its body in the CURRENT
+# shell (#16890).
+#
+# WHY. A heredoc body that mask_heredoc_bodies_selective() leaves visible is
+# scanned as ordinary segments, so its `NAME=value` words reach
+# record_assign() -- and one varmap serves the WHOLE scan. For a body fed to
+# a child (`bash <<EOF`, `cat <<EOF | bash`) that is wrong: real bash keeps
+# the assignment inside the child, so the later `$NAME` write target of the
+# OUTER command must not be resolved through it
+#     bash <<EOF              cat > "$PWD/../../evil.sh"
+#     PWD=/tmp          then  wrote <main>/.loom/evil.sh while the scan,
+#     EOF                      reading PWD=/tmp off the body, judged
+#                              /tmp/../../evil.sh and ALLOWed.
+# Only a body the current shell itself runs -- `eval "$(cat <<EOF ... EOF)"`,
+# `source /dev/stdin <<EOF`, `. /dev/stdin <<EOF` -- holds assignments of the
+# outer shell itself; those keep reaching varmap exactly as before.
+#
+# WHO RUNS THE BODY. The line is cut into command segments exactly as
+# interpreter_opener_kind() cuts it (`;` `&` `|`, so `&&`/`||` too) and the
+# walk starts at the segment that owns this `<<`: stdin of its command is
+# the body, and a `|` hands it on rightward. In `eval x; bash <<EOF` the
+# body belongs to bash, not to eval. Two rules then decide:
+#   1. No child-shell WORD and nothing unresolvable in any token of that
+#      segment or of the segments piped after it. Command position or not:
+#      `eval "$(bash <<EOF ...)` and `eval "$(cat <<EOF | bash)` carry the
+#      shell INSIDE a token of the eval segment (`"$(bash`, `bash)"`), and
+#      `xargs "$SHELL"` names it by a variable -- both unseen by a
+#      command-word-only walk.
+#   2. Walking the same segments, the FIRST command word that is a shell
+#      family interpreter must be one that runs in the current shell --
+#      `eval`, `source`, `.` -- and an unresolvable command word ends the
+#      walk as "child". A chain with no interpreter at all never runs the
+#      body as shell code (`tee /dev/null <<EOF ; eval true`), so it is
+#      "child" too: nothing in it is an assignment of the outer shell.
+#
+# DIRECTION. A wrong "child" only drops an assignment from the OUTER map,
+# and an unresolvable `$NAME` write target fails closed (#4921); a wrong
+# "current shell" would leave the bypass above open. When in doubt this
+# returns 1.
+function _hd_body_runs_in_child(line, p,   n2, segs, send, sops, soff, s, S, n, toks, i, t, w, rest, cls, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    BQ = sprintf("%c", 96)    # backtick
+    # Segments with their last byte and the operator run that follows each.
+    n2 = 0
+    soff = 1
+    while (match(substr(line, soff), /[;&|]+/)) {
+        n2++
+        segs[n2] = substr(line, soff, RSTART - 1)
+        send[n2] = soff + RSTART - 2
+        sops[n2] = substr(line, send[n2] + 1, RLENGTH)
+        soff = send[n2] + RLENGTH + 1
+    }
+    n2++
+    segs[n2] = substr(line, soff)
+    send[n2] = length(line)
+    sops[n2] = ""
+    S = 1
+    while (S < n2 && send[S] < p) S++
+    # Rule 1 -- every whitespace token of the owning segment and of each
+    # segment piped after it.
+    for (s = S; s <= n2; s++) {
+        if (s > S && sops[s - 1] != "|") break
+        n = split(segs[s], toks, /[ \t]+/)
+        for (i = 1; i <= n; i++) {
+            t = toks[i]
+            gsub(SQ, "", t)
+            gsub(DQ, "", t)
+            gsub(/\\/, "", t)     # same quote/escape removal as _interp_basename()
+            if (t == "") continue
+            # A word that IS a variable reference (`"$SHELL"`, `${X}`,
+            # `$X/bin`) names who knows what.
+            if (substr(t, 1, 1) == "$" && substr(t, 2, 1) != "(") return 1
+            # `"$(cat`, `$(bash`, `` `bash `` : the reader inside a substitution.
+            w = t
+            sub(/^[$]?\(/, "", w)
+            if (substr(w, 1, 1) == BQ) w = substr(w, 2)
+            # The word proper, detached from whatever is glued after it
+            # (`bash<<EOF`, `bash)"`, `/usr/bin/bash`).
+            match(w, /^[A-Za-z0-9_.\/-]*/)
+            rest = substr(w, RLENGTH + 1)
+            w = substr(w, 1, RLENGTH)
+            if (index(rest, "$") > 0 || index(rest, BQ) > 0) return 1
+            if (w == "") continue
+            sub(/^.*\//, "", w)
+            if (w ~ /^(bash|sh|zsh|dash|ksh)$/) return 1
+        }
+    }
+    # Rule 2 -- the first interpreter command word along the pipe must run
+    # in the current shell.
+    for (s = S; s <= n2; s++) {
+        if (s > S && sops[s - 1] != "|") break
+        cls = interp_seg_class(segs[s])
+        if (cls == "unresolvable") return 1
+        if (cls == "shell") return (INTERP_SEG_BASE !~ /^(eval|source|\.)$/)
+    }
+    return 1
+}
+# CHILD-FED HEREDOC BODY LINES (#16890). extract_write_targets() asks the
+# masker (its `mark_child` argument) to prefix every line of a child-fed body
+# with one marker byte, so the write scan can tell those segments apart and
+# scope its variable map across them: the marker rides through qsplit()
+# verbatim as an ordinary byte, is located in the SEGMENTED text by
+# _hd_strip_child_marks() (in that scan), and is stripped there before any
+# other scan stage sees the buffer. Nothing outside that one awk program
+# ever observes it. ACK (0x06): no other placeholder byte in this file.
+# A line is marked at most once: a second byte would outlive the strip.
+function hd_child_mark() { return sprintf("%c", 6) }
+function _hd_mark_range(lines, from, to,   j) {
+    for (j = from; j <= to; j++) {
+        if (substr(lines[j], 1, 1) == hd_child_mark()) continue
+        lines[j] = hd_child_mark() lines[j]
+        _HD_CHILD_MARKS++
+    }
+}
+# _hd_mark_line(lines, k, prev, to, defer, off) -- heredocs opened on line k
+# at or after byte `off`, whose bodies start after line `prev` and end by
+# line `to`. bash feeds several heredocs of one line in the order their `<<`
+# appear, one body after another. A body the current shell does not run
+# (child-fed, or inert data nobody parses) is marked; one it does run is
+# walked for NESTED bodies by _hd_mark_walk(). Same closed-block test as the
+# masker: bare delimiter line, `<<-` permitting leading tabs. Returns the
+# last delimiter line found, 0 if none -- the caller resumes after it,
+# never inside a body.
+#
+# defer: the masker walk itself still visits these lines (they follow the
+# one body it recognises per opener line) and must not see a mark, so a
+# child-fed body is only RECORDED in _HD_PEND_FROM/_HD_PEND_TO and marked
+# after that walk; its own nested heredocs are left to the walk.
+function _hd_mark_line(lines, k, prev, to, defer, off,   p, d, c, j, t, first) {
+    first = prev
+    while ((p = index(substr(lines[k], off), "<<")) > 0) {
+        p = off + p - 1
+        off = p + 2
+        d = heredoc_delim_at(lines[k], p)
+        if (d == "") continue
+        c = 0
+        for (j = prev + 1; j <= to; j++) {
+            t = lines[j]
+            sub(/^\t+/, "", t)
+            if (t == d) { c = j; break }
+        }
+        if (c == 0) continue
+        if (_hd_body_runs_in_child(lines[k], p)) {
+            if (defer) {
+                _HD_PEND++
+                _HD_PEND_FROM[_HD_PEND] = prev + 1
+                _HD_PEND_TO[_HD_PEND] = c - 1
+            } else _hd_mark_range(lines, prev + 1, c - 1)
+        } else if (!defer) _hd_mark_walk(lines, prev + 1, c - 1)
+        prev = c
+    }
+    return (prev > first) ? prev : 0
+}
+# Heredocs opened inside lines from..to -- a body the current shell runs.
+# The masker walk skips that body whole, so nothing here can disturb it;
+# the nested walk is free to recognise every heredoc of a line.
+function _hd_mark_walk(lines, from, to,   k, lastc) {
+    for (k = from; k <= to; k++) {
+        lastc = _hd_mark_line(lines, k, k, to, 0, 1)
+        if (lastc) k = lastc
+    }
 }
 # structured_body_has_write_marker() (repo#331) -- true when a heredoc body fed to
 # a STRUCTURED (non-shell) interpreter -- python/perl/ruby/node, per
@@ -4421,8 +4601,22 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
+#
+# mark_child (#16890): an OPTIONAL FOURTH argument, passed as 1 ONLY by the
+# extract_write_targets() write-confinement scan. For a body left VISIBLE
+# here -- interpreter-fed, so scanned as live segments -- it prefixes every
+# line of a body the current shell does not run with hd_child_mark(), so
+# that scan can keep the assignments made in the body out of the variable
+# map of the outer shell (see _hd_body_runs_in_child() for the decision and
+# _hd_strip_child_marks(), in that scan, for the consumer). Marking happens
+# only on lines this walk never revisits (the body it is about to skip), or
+# once the walk is over (later heredocs of the same opener line), so its own
+# view of the buffer is unchanged; every caller that leaves it unset gets
+# byte-for-byte the previous output.
+function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
+    _HD_CHILD_MARKS = 0
+    _HD_PEND = 0
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
@@ -4520,11 +4714,26 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
+            } else if (mark_child) {
+                # VISIBLE body (#16890, write-confinement caller only): the
+                # scan reads these lines as live segments, so a body the
+                # current shell does not run is marked, and one it does run
+                # is walked for nested child-fed bodies. `p` is the byte of
+                # the `<<` that opened THIS block -- _hd_body_runs_in_child()
+                # classifies the command that owns it, not just the line.
+                # This walk resolves ONE heredoc per opener line; any further
+                # `<<` on it opens a body it is about to visit as ordinary
+                # lines, so those are only recorded here and marked below.
+                if (_hd_body_runs_in_child(line, p))
+                    _hd_mark_range(lines, i + 1, closeat - 1)
+                else _hd_mark_walk(lines, i + 1, closeat - 1)
+                _hd_mark_line(lines, i, closeat, nl, 1, off)
             }
             i = closeat            # resume scanning after the delimiter line
             break
         }
     }
+    if (mark_child) for (j = 1; j <= _HD_PEND; j++) _hd_mark_range(lines, _HD_PEND_FROM[j], _HD_PEND_TO[j])
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
     return out
@@ -11847,6 +12056,19 @@ rm_scope_literal_same_command_resolve() {
 # lands outside the repo — it never flips the default for anything else. (The
 # file's broader "ambiguity never widens a deny" contract is about not
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
+#
+# CHILD-FED HEREDOC BODIES GET A SCOPE OF THEIR OWN (#16890). The scan reads an
+# interpreter-fed body as live segments (mask_heredoc_bodies_selective(),
+# #5351), so its `NAME=value` words reach record_assign() too -- but for
+# `bash <<'EOF'`, `cat <<'EOF' | bash` they are the CHILD's assignments, and one
+# map for the whole scan resolved a LATER outer `$NAME` target through them.
+# The masker now marks each line of such a body; across those segments varmap
+# is a copy that is discarded when the body ends. A write inside the body still
+# resolves through the body's assignments; a body the current shell runs
+# (`eval "$(cat <<EOF ...)`, `source /dev/stdin <<EOF`) is not marked and
+# resolves as before. See _hd_body_runs_in_child() for the decision and the
+# scope swap in the loop below.
+#
 # UNQUOTED-HEREDOC-BODY SUBSTITUTION SPANS ARE SCANNED AS A SECOND PASS (#8035)
 #
 # extract_write_targets() is the public entry point and is now THREE scans of
@@ -11951,10 +12173,49 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# _hd_strip_child_marks(buf, flags) -- buf is the masked command AFTER the
+# masker marked child-fed heredoc body lines (#16890: each such line starts
+# with hd_child_mark()). Returns that buffer with every mark byte removed
+# and sets flags[i] for each SEGMENT i of the returned text: 1 when the
+# segment lies on a marked line, else 0.
+#
+# WHY SEGMENT, NOT LINE. qsplit() turns a line into one or more segments and
+# joins continued lines into one; a plain line count cannot be mapped onto
+# segment indexes afterwards. The mark byte itself is the anchor: qsplit()
+# copies it verbatim, so a segment that BEGINS with one starts a marked
+# line, and a segment that follows a `;` `&` `|` operator lies on the same
+# line as its predecessor -- qsplit_op[] names that operator. Only an
+# operator table the segment count agrees with is trusted; otherwise a
+# marked line runs to the end of the command, which can only drop MORE
+# assignments from the outer map (the fail-closed side).
+#
+# A mark that qsplit() carried into the middle of a segment (a `<<` opener
+# line ending in a backslash joins the first body line to it) marks nothing:
+# that segment starts on the outer line. The byte is still removed.
+function _hd_strip_child_marks(buf, flags,   marked, m, L, opsok, clean, i, l, inch, op, MK) {
+    MK = hd_child_mark()
+    marked = qsplit(buf, 0, 1)
+    m = split(marked, L, "\n")
+    opsok = (qsplit_nops == m - 1)
+    split("", flags)
+    clean = ""
+    inch = 0
+    for (i = 1; i <= m; i++) {
+        l = L[i]
+        op = (i > 1 && opsok) ? qsplit_op[i - 1] : ""
+        if (substr(l, 1, 1) == MK) inch = 1
+        else if (i == 1 || op == "\n" || op == "quoted-newline") inch = 0
+        flags[i] = inch
+        if (index(l, MK) > 0) gsub(MK, "", l)
+        clean = (i == 1) ? l : clean "\n" l
+    }
+    return clean
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        hd_in_body = 0                              # #16890 inside a child-fed heredoc body
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12001,7 +12262,17 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # still scans and still denies -- shell_only=1 only removes
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
-        buf = mask_heredoc_bodies_selective(buf, 1)
+        buf = mask_heredoc_bodies_selective(buf, 1, "", 1)
+        # CHILD-FED HEREDOC BODY SCOPE (#16890). The masker has marked every
+        # line of a body the current shell does not run (`bash <<EOF`,
+        # `cat <<EOF | bash`); those lines are still scanned as live code
+        # (#5351), but their `NAME=value` words belong to the child. Locate
+        # the marks in the SEGMENTED text -- a line may span several segments
+        # -- into hd_child[i], then take them out again so that everything
+        # below sees exactly the buffer it saw before this fix. The loop at
+        # the first segment of such a body swaps varmap for a copy and puts
+        # the outer one back at the first segment after it.
+        if (_HD_CHILD_MARKS) buf = _hd_strip_child_marks(buf, hd_child)
         $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -12035,6 +12306,26 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
         for (i = 1; i <= n; i++) {
+            # CHILD-FED HEREDOC BODY SCOPE (#16890). First segment of a
+            # marked body: varmap is saved and the body records into it as
+            # before, so a write INSIDE the body still resolves through the
+            # assignments made in it (and the outer ones, as today). First
+            # segment after the body: the outer map is put back, so nothing
+            # the child assigned can resolve a LATER outer `$NAME` target
+            # (`bash <<EOF` / `PWD=/tmp` / `EOF` / `cat > "$PWD/../x"`).
+            # Runs before every `continue` below, so a body made of empty or
+            # skipped segments is entered and left correctly as well.
+            if (_HD_CHILD_MARKS) {
+                if (hd_child[i] && !hd_child[i - 1]) {
+                    split("", hd_vmsave)
+                    for (hd_k in varmap) hd_vmsave[hd_k] = varmap[hd_k]
+                    hd_in_body = 1
+                } else if (hd_in_body && !hd_child[i]) {
+                    split("", varmap)
+                    for (hd_k in hd_vmsave) varmap[hd_k] = hd_vmsave[hd_k]
+                    hd_in_body = 0
+                }
+            }
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
