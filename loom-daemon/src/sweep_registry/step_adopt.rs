@@ -33,14 +33,15 @@ impl SweepRegistry {
         &mut self,
         item: u32,
         role: StepRole,
-        sweep_id: &str,
-        started_at: DateTime<Utc>,
+        owner: &LockOwner,
     ) {
+        let sweep_id = owner.sweep_id.as_str();
+        let started_at = Self::lock_started_at(owner);
         // The step's end, as the reaper runs it for a step it saw die
         // (#11906): its listed leases reaped (a Judge's no-verdict record
         // included, and the lease file removed), its capture emitted.
         let end = super::step_spawn::capture::StepEnd::Exited(None);
-        self.end_step(sweep_id, item, role, started_at, end);
+        self.end_step(sweep_id, item, role, started_at, end, owner.resume_handle.as_ref());
         if self.config.skip_label_flip {
             return;
         }
@@ -127,8 +128,7 @@ impl SweepRegistry {
                     self.reap_orphaned_group(&owner.sweep_id, Some(pr), pgid);
                 }
                 let _ = std::fs::remove_dir_all(&path);
-                let started_at = Self::lock_started_at(&owner);
-                self.restore_dead_step_at_startup(item, role, &owner.sweep_id, started_at);
+                self.restore_dead_step_at_startup(item, role, &owner);
                 continue;
             }
             let pgid = owner.pgid.filter(|&recorded| {
