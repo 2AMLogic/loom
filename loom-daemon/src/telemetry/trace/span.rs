@@ -358,6 +358,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 || crate::host_loss::KEYS.contains(&key.as_str())
                 || crate::observability::lifecycle::role_runtime::KEYS.contains(&key.as_str())
                 || crate::observability::lifecycle::role_draw::KEYS.contains(&key.as_str())
+                || crate::telemetry::trace::journal::role_session::KEYS.contains(&key.as_str())
                 || crate::role_runner::ratification_lane::KEYS.contains(&key.as_str())
                 // #16859: which key and outcome on a `ratification_lane.key`
                 // span; its repo, PR and head ride the generic keys above.

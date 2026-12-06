@@ -68,14 +68,19 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// which the Judge prompt's independent second review reads (#16709). It was
 /// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
 /// from the commit before #16723 merged, so it lacks the verb.
-/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851).
-/// The published v0.20.91 daemon lacks the verb. The provisional floor is
-/// 0.20.92 (`VERSION` + 1). Recheck it if main bumps again before merge.
+/// The Builder, Doctor, Judge, Sweep and cargo-target-isolation prompts call
+/// `scratch dir` (#16718). Its floor is 0.20.99: versions 0.20.85 through
+/// 0.20.98 were cut before #16735 merged and lack the subcommand. It was set
+/// provisionally to 0.20.97 (`VERSION` + 1), but v0.20.97 and v0.20.98 were
+/// cut from the commit before #16735 merged, so they lack the verb (#14985,
+/// #16999).
+/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
+/// floor (0.20.92) the same constant already covers.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.92";
+pub const REQUIRES_DAEMON: &str = "0.20.99";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

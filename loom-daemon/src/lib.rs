@@ -436,6 +436,8 @@ pub mod self_update;
 pub mod serve;
 pub mod session_filter;
 pub mod session_reconcile;
+/// Session-owned scratch directories (#8460 carve-out, #16718 create side).
+pub mod session_scratch;
 pub mod session_status;
 pub mod shell_quote;
 pub mod short_hash;
