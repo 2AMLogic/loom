@@ -14,6 +14,10 @@
 //! - [`fallback`]: the worker's fail-open hysteresis, pure (#12450).
 //! - [`filing_slot`]: the captain's fleet-wide issue-filing slot, pure
 //!   (#13918); [`filing`]: the worker's side of it.
+//! - [`key_marks`]: the captain's exchange of scoped API-key observations,
+//!   pure on an injected wall clock (#16596): where a host publishes a
+//!   shared key's exhaustion or rate limit and its recovery, and where the
+//!   next host reads them before choosing a key.
 //! - [`worker`]: the worker's claim, refuse, release and heartbeat, behind
 //!   the per-host `fleetDispatch.enabled` flag (#12450).
 //! - [`table`]: the soft assignment table and its policy, pure, on an
@@ -34,6 +38,7 @@ pub mod fallback;
 pub mod filing;
 pub mod filing_slot;
 pub mod identity;
+pub mod key_marks;
 pub mod proto;
 pub mod queue;
 pub mod request;
