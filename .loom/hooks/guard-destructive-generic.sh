@@ -5493,6 +5493,334 @@ dq_subst_span_text() {
         END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }')
 }
 
+# =============================================================================
+# PROCESS SUBSTITUTION -- THE INNER VIEW (#16913)
+#
+# `<( … )` / `>( … )` runs its body as a command of its own, but to
+# extract_write_targets() the FIRST command of that body was invisible. The
+# command-word idioms (tee / sed -i / cp / mv / mkdir) are keyed on toks[1] of
+# a `;`/`&`/`|`-delimited segment, `<(` is not a segment boundary, and the
+# default cut makes only the NEXT inner command a segment of its own, once an
+# inner separator follows. Measured fail-OPEN from a managed worktree (cwd =
+# the worktree, MAIN = the main checkout); every row ALLOWED on main at
+# 217a5d5d2 while real bash 5.2.21 wrote the file:
+#
+#   echo <(cp /tmp/src.txt MAIN/evil.sh)       one segment, command word `echo`
+#   echo >(cp /tmp/src.txt MAIN/evil.sh)       the same, in the output form
+#   X=<(cp /tmp/src.txt MAIN/evil.sh)          the same, as an assignment word
+#   diff <(cp /tmp/src.txt MAIN/evil.sh) <(echo x)
+#                                             the first body is never a segment
+#
+# `echo <(echo x; cp …)` denied on main ONLY because the inner `;` cut the
+# text and handed `cp` a segment of its own.
+#
+# WHAT THIS DOES. procsub_inner_view() (below) returns the INNER VIEW: the same
+# text with every process substitution body spliced out as a statement of its
+# own, IN PLACE -- `echo <(cp a MAIN/f)` becomes `echo ; cp a MAIN/f ;` -- and
+# extract_write_targets() scans it in an independent pass. The body's first
+# command is then the command word of its own segment and is judged exactly as
+# the bare form is. Because the body stays where bash runs it, it inherits
+# what the scanner already threads through a command: a `cd` earlier in the
+# same command (`cd MAIN && echo <(cp a f)` is judged in MAIN) and
+# same-command variable resolution in source order (`D=MAIN; echo <(cp a
+# "$D/f")` resolves D). The #8035 / #16823 span passes extract a body and scan
+# it standalone, so neither reaches those; this pass does, by not extracting
+# anything.
+#
+# THE FIRST SCAN IS UNCHANGED. qsplit()'s output stays byte-for-byte what it
+# was: the default cut is also what surfaces an inner command that FOLLOWS an
+# inner separator, and qsplit() is shared with extract_rm_targets() /
+# parse_force_ops() / lifecycle_or_cloud_reason(). The inner view has its own
+# awk state, so the pass can only ADD write targets to the caller's list: it
+# can turn an ALLOW into a DENY, never the reverse.
+#
+# WHICH `<(` / `>(` OPENS A SUBSTITUTION (bash 5.2.21, each row run): one
+# reached OUTSIDE single quotes with even backslash parity, anywhere a word
+# can hold it -- after whitespace, glued to an argument (`x<(cmd)`), to an fd
+# digit (`2>(cmd)`) or to an assignment (`X=<(cmd)`) -- inside `$( … )`,
+# backticks and an unquoted `${x:-…}`. `"a<(b)"` alone is literal text: no
+# substitution is performed inside double quotes. `$(( 1 <(2) ))` is
+# arithmetic, a comparison with a parenthesised operand: not an opener.
+#
+# WHERE THE BODY ENDS: at the matching `)`, counting parens past quotes,
+# escapes, a nested `$( … )`, `${ … }`, backtick or substitution, and
+# arithmetic (`$(( (1) )`). NOT MODELLED, each degrading to what the first
+# scan already does with the same bytes: a `case` pattern paren
+# (`<(case $x in a) cp …;; esac)`) ends the body early, so the rest of the
+# body is read exactly as the first scan reads it; and a bare `(( x <(y) ))`
+# arithmetic command is not told apart, so its operand is spliced like a body
+# -- arithmetic text, which the scan's own `(( ))` masking (mask_gt()) keeps
+# from reading as a write. An UNTERMINATED body yields NO view at all: the
+# text is left as it was, and `bash -n` rejects the input anyway.
+#
+# HEREDOCS. The walk is line-aware, the way dq_subst_spans()'s is: every
+# closed block opened from a code context (found with the masker's own
+# heredoc_delim_at(), one body per opener on the line, in delimiter order) is
+# jumped over, so prose in a body never opens a quote that hides a later
+# substitution. A body that is data for its sink comes back BLANKED, line
+# breaks kept: the scan reads the view with the same whole-buffer quote
+# walkers as the first scan, and one apostrophe in a live line of an unquoted
+# heredoc would otherwise quote every later token out of it -- the lexer leak
+# #16825 / #16832 measure in the first scan. A body fed to a SHELL
+# (is_interpreter_opener(line, 1), the same whole-line test the masker
+# applies) is live code instead, and is walked as its own program, depth + 1:
+# `bash <<'EOF'` really runs the `echo <(cp …)` in its body, quoted delimiter
+# or not. The pass therefore judges a body exactly where the first scan
+# judges it: one the masker leaves visible is walked, one it masks is blanked.
+#
+# LIMITS, stated rather than claimed away:
+#   * The pass runs over the command text and over the two span texts the
+#     #8035 / #16823 passes extract, nothing deeper: a substitution inside a
+#     span of a span is not reached.
+#   * A substitution inside a quoted heredoc that is fed to a shell FROM
+#     INSIDE a substitution (`<(bash <<'EOF' … EOF)`) is masked as inert
+#     before this walk: the masker's interpreter test reads the opener line
+#     `<(bash <<'EOF'` and takes `<(bash` for the command word. That is the
+#     heredoc-sink limit #16827 records, one level down; not covered here.
+#   * A body fed to a shell is walked, not blanked, so lexer state it leaves
+#     open (an unterminated quote in a `bash <<'EOF'` script) flows on into
+#     the view exactly as it flows on into the first scan: the leak #16832
+#     measures and rescans. This pass adds no rescan of its own.
+#   * The walk is bounded at 8 levels. Past that a text is returned as it is
+#     -- not covered, never newly allowed.
+# =============================================================================
+_PSBODY_AWK='
+# psb_fill(k) -- k inert-body placeholders (ETB, the byte mask_heredoc_bodies()
+# uses), built by doubling.
+function psb_fill(k,   r, u) {
+    r = ""
+    u = sprintf("%c", 23)
+    while (k > 0) {
+        if (k % 2) r = r u
+        u = u u
+        k = int(k / 2)
+    }
+    return r
+}
+# psb_blank(C, a, b) -- append the bytes C[a..b] to the output buffer with
+# every byte but a line break replaced by the inert-body placeholder.
+function psb_blank(C, a, b,   k, e) {
+    for (k = a; k <= b; k = e + 1) {
+        for (e = k; e <= b && C[e] != "\n"; e++) ;
+        if (e > k) ob_lit(psb_fill(e - k))
+        if (e <= b) ob_lit("\n")
+    }
+}
+# psb_view(s, depth) -- the INNER VIEW of s (the shell-comment block above):
+# s with every `<( … )` / `>( … )` body spliced out as a statement of its own.
+# The opener becomes "; " and the closer " ;", so the first command of the
+# body is the command word of its own segment. Line breaks are neither added
+# nor removed, which is what keeps the heredoc blocks where the scanner finds
+# them. A heredoc body that is data for its sink comes back BLANKED (psb_blank)
+# and one fed to a shell is walked as its own program. Returns s UNCHANGED
+# when no body was spliced, or when a spliced body never closes; PSB_SPLITS
+# counts the splices, at every depth.
+#
+# A context stack models the quoting, the way bash does:
+#   u  unquoted code        s  single-quoted       d  double-quoted
+#   q  $-quoted (ANSI-C: a backslash escapes)
+#   c  "$( … )"             a  "$(( … ))" arithmetic
+#   p  a substitution body  b  a backtick body     e  "${ … }"
+# Parens are counted in c, a and p. A `<(` / `>(` opens a substitution in
+# every code context but arithmetic, never inside single or double quotes.
+# Output goes through the ob_* buffer in input order; psb_view() saves and
+# restores that buffer around the nested walk of a heredoc body.
+# Per-character access is by ARRAY, never substr(str, i, 1) (#16267).
+function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx, sp, st, dep, hdn, hdd, hdsh, k, j, cur, to, trimmed, delim, closeat, body, run, popen, SQ, DQ, BT, so, sb, son, r) {
+    if (depth > 8) return s
+    n = split(s, C, "")
+    if (n == 0) return s
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    nl = split(s, lines, "\n")
+    nlt = 1
+    loff[1] = 1
+    for (i = 1; i <= n; i++) if (C[i] == "\n") loff[++nlt] = i + 1
+    sp = 0
+    st[0] = "u"
+    hdn = 0
+    ln = 1
+    i = 1
+    run = 1
+    popen = 0
+    so = _oo; sb = _ob; son = _obn
+    ob_reset()
+    while (i <= n) {
+        c = C[i]
+        if (c == "\n") {
+            # End of a line: the heredoc blocks opened on it start HERE, one
+            # body per opener, in delimiter order.
+            cur = ln
+            ln++
+            i++
+            if (hdn == 0) continue
+            for (k = 1; k <= hdn; k++) {
+                closeat = 0
+                for (j = cur + 1; j <= nl; j++) {
+                    trimmed = lines[j]
+                    sub(/^\t+/, "", trimmed)
+                    if (trimmed == hdd[k]) { closeat = j; break }
+                }
+                # Unterminated: nothing is jumped over, exactly as the
+                # masker masks nothing for it (#5087).
+                if (closeat == 0) continue
+                ob_run(s, C, run, loff[cur + 1])
+                if (hdsh[k] && closeat > cur + 1) {
+                    # A body fed to a shell is walked as its own program, in place.
+                    body = ""
+                    for (j = cur + 1; j < closeat; j++)
+                        body = body (body == "" ? "" : "\n") lines[j]
+                    ob_lit(psb_view(body, depth + 1))
+                } else {
+                    # Any other body is data for its sink, with the line breaks
+                    # that hold the block in place: blanked, so an apostrophe
+                    # in a live prose line cannot open a quote that the scan
+                    # reads the text AFTER the heredoc through.
+                    psb_blank(C, loff[cur + 1], loff[closeat] - 2)
+                }
+                # The line break in front of the delimiter line is not part of
+                # the body: it stays in the pending run.
+                run = loff[closeat] - 1
+                cur = closeat
+            }
+            to = cur + 1
+            if (to <= nlt) { i = loff[to]; ln = to } else { i = n + 1 }
+            hdn = 0
+            continue
+        }
+        ctx = st[sp]
+        nx = (i < n) ? C[i + 1] : ""
+        if (ctx == "s") {
+            # A backslash is an ordinary byte inside single quotes.
+            if (c == SQ) sp--
+            i++
+            continue
+        }
+        if (ctx == "q") {
+            if (c == "\\") { if (nx == "\n") ln++; i += 2; continue }
+            if (c == SQ) sp--
+            i++
+            continue
+        }
+        if (ctx == "d") {
+            # No substitution and no expansion context inside double quotes;
+            # a command substitution or a backtick is live code again.
+            if (c == "\\") { if (nx == "\n") ln++; i += 2; continue }
+            if (c == DQ) { sp--; i++; continue }
+            if (c == BT) { sp++; st[sp] = "b"; i++; continue }
+            if (c == "$" && nx == "(") {
+                sp++
+                dep[sp] = 0
+                if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
+                continue
+            }
+            i++
+            continue
+        }
+        # ctx is u, c, a, p, b or e: shell code.
+        if (c == "\\") { if (nx == "\n") ln++; i += 2; continue }
+        # A comment starts at a "#" that begins a word (the mask_comment()
+        # rule) and ends the line -- in code only, so the apostrophes of a
+        # note cannot flip the quote state for what follows.
+        if ((ctx == "u" || ctx == "c" || ctx == "a" || ctx == "p") && c == "#" &&
+            (i == 1 || C[i - 1] == "\n" || C[i - 1] == " " || C[i - 1] == "\t")) {
+            while (i <= n && C[i] != "\n") i++
+            continue
+        }
+        if (c == SQ) { sp++; st[sp] = "s"; i++; continue }
+        if (c == DQ) { sp++; st[sp] = "d"; i++; continue }
+        if (c == BT) {
+            if (ctx == "b") { sp--; i++; continue }
+            sp++; st[sp] = "b"; i++; continue
+        }
+        if (c == "$" && nx == "(") {
+            sp++
+            dep[sp] = 0
+            # "$((" is arithmetic, never a command.
+            if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
+            continue
+        }
+        # $-quoted word -- but not the closing "$" of "$$" (the PID).
+        if (c == "$" && nx == SQ && C[i - 1] != "$") { sp++; st[sp] = "q"; i += 2; continue }
+        if (c == "$" && nx == "{") { sp++; st[sp] = "e"; i += 2; continue }
+        if (ctx == "e" && c == "}") { sp--; i++; continue }
+        if (c == "<" && nx == "<") {
+            # A heredoc opener in code: never inside arithmetic (`$(( 1 << 3 ))`)
+            # or an expansion. A body opened inside a backtick span is not
+            # walked as a program (the dq_subst_spans() rule).
+            if (ctx != "a" && ctx != "e") {
+                delim = heredoc_delim_at(lines[ln], i - loff[ln] + 1)
+                if (delim != "") {
+                    hdn++
+                    hdd[hdn] = delim
+                    # A body fed to a shell is live code whatever quotes its
+                    # delimiter: bash runs the `<( … )` the outer shell left
+                    # alone (a bare EOF delimiter measures the same as a
+                    # quoted one).
+                    hdsh[hdn] = (ctx != "b" && is_interpreter_opener(lines[ln], 1))
+                }
+            }
+            i += 2
+            continue
+        }
+        if ((ctx == "c" || ctx == "a" || ctx == "p") && c == "(") { dep[sp]++; i++; continue }
+        if (c == ")" && (ctx == "c" || ctx == "a" || ctx == "p")) {
+            if (dep[sp] > 0) { dep[sp]--; i++; continue }
+            if (ctx == "p") { ob_run(s, C, run, i); ob_lit(" ;"); i++; run = i; sp--; popen--; continue }
+            if (ctx == "a") { sp--; i += (nx == ")") ? 2 : 1; continue }
+            sp--; i++
+            continue
+        }
+        # The opener: `<` or `>` + `(` in a code context that is not
+        # arithmetic. Not `<<(` / `<<<(` (a heredoc opener), not `>>(` /
+        # `<>(` / `&>(` (redirect operators bash reads as a file name or
+        # rejects).
+        if (ctx != "a" && nx == "(" && (c == "<" || c == ">")) {
+            pv = (i > 1) ? C[i - 1] : ""
+            if (pv != "<" && (c == "<" || (pv != ">" && pv != "&"))) {
+                ob_run(s, C, run, i); ob_lit("; "); i += 2; run = i
+                sp++; st[sp] = "p"; dep[sp] = 0; popen++; PSB_SPLITS++
+                continue
+            }
+        }
+        i++
+    }
+    # A body that never closed: no view (never a statement invented from the
+    # rest of the text).
+    if (popen > 0) { _oo = so; _ob = sb; _obn = son; return s }
+    ob_run(s, C, run, n + 1)
+    r = ob_done()
+    _oo = so; _ob = sb; _obn = son
+    return r
+}
+'
+
+# procsub_inner_view <command-text>
+#
+# Set $_PS_INNER_VIEW to the INNER VIEW of <command-text> -- the same text with
+# every `<( … )` / `>( … )` body spliced out as a statement of its own (see
+# "PROCESS SUBSTITUTION -- THE INNER VIEW (#16913)" above) -- or leave it
+# EMPTY when nothing was spliced, so the caller skips its extra scan.
+#
+# Global-not-stdout for the same hot-path reason as dq_subst_span_text().
+# HOT PATH: the awk fork is gated behind a pure-bash substring test for `<(`
+# or `>(`. A command whose every `<(` / `>(` is quoted, escaped, arithmetic or
+# unclosed splices nothing, and awk then prints nothing (a heredoc body it
+# blanked is not a reason to scan again), so the caller pays no second scan
+# either.
+_PS_INNER_VIEW=""
+procsub_inner_view() {
+    _PS_INNER_VIEW=""
+    case "$1" in
+        *'<('*|*'>('*) ;;
+        *) return 0 ;;
+    esac
+    _PS_INNER_VIEW=$(printf '%s' "$1" | _run_awk_prog -- "$_HASLIVESUBST_AWK""$_MASKHEREDOC_AWK""$_PSBODY_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { PSB_SPLITS = 0; out = psb_view(buf, 0); if (PSB_SPLITS > 0 && out != buf) printf "%s", out }')
+}
+
 
 # =============================================================================
 # QUOTE-AWARE COMMENT STRIPPING (#6252) -- mask_comment()
@@ -11884,6 +12212,27 @@ extract_write_targets() {
     dq_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
+    fi
+    # The inner view over process substitutions (#16913): every `<( … )` /
+    # `>( … )` body spliced out as a statement of its own, so the FIRST command
+    # of a body reaches the command-word idioms. Only when a body was actually
+    # spliced (see procsub_inner_view()). Same fail-closed contract as the
+    # scans above.
+    procsub_inner_view "$1" || _wt_rc=$?
+    if [[ -n "$_PS_INNER_VIEW" ]]; then
+        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" || _wt_rc=$?
+    fi
+    # A substitution nested inside a span the heredoc and double-quoted passes
+    # above extracted (`$(echo <(cp …))` behind a double quote) is read by
+    # their scanner alone, so each of those texts, still held by its wrapper,
+    # gets the inner view too.
+    procsub_inner_view "$_HD_SPAN_TEXT" || _wt_rc=$?
+    if [[ -n "$_PS_INNER_VIEW" ]]; then
+        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" || _wt_rc=$?
+    fi
+    procsub_inner_view "$_DQ_SPAN_TEXT" || _wt_rc=$?
+    if [[ -n "$_PS_INNER_VIEW" ]]; then
+        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
