@@ -11970,8 +11970,8 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 #   ts_clean  1 when ts_shut and the closing `)` / backtick is the LAST byte
 #             of the token: nothing is glued behind the substitution.
 #
-# Rules, per token. A quoted span is one token already (mask_ws(), #4934), so
-# quote state is kept per token and every token starts outside quotes:
+# A nested command substitution has its own quoting context. Keep that
+# context across tokens and resume the enclosing quote at the matching close.
 #   \x          outside single quotes both bytes are literal data.
 #   a single-quoted span: inert, nothing in it opens or closes anything.
 #   " ... "     inert, except that `$(` and a backtick stay live inside it.
@@ -11984,14 +11984,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # A `$(` / backtick that does not START its token (`x$( ... )`) raises and
 # lowers ts_dp / ts_bt the same way but is never a word: text glued in front
 # of a substitution is outside this walker (#16882).
-function tok_subst_step(tok,   n, i, c, sq, dq, SQC, DQC, BTC, BSL) {
+function tok_subst_step(tok,   n, i, c, SQC, DQC, BTC, BSL) {
     SQC = sprintf("%c", 39); DQC = sprintf("%c", 34)
     BTC = sprintf("%c", 96); BSL = sprintf("%c", 92)
     n = length(tok)
     ts_open = 0; ts_shut = 0; ts_clean = 0
     i = 1
-    sq = 0; dq = 0
-    if (!ts_dp && !ts_bt) {
+    if (!ts_dp && !ts_bt && ts_quote == "") {
         if (substr(tok, 1, 2) == "$(") { ts_open = 1; ts_kind = "$"; ts_dp = 1; i = 3 }
         else if (substr(tok, 1, 1) == BTC) { ts_open = 1; ts_kind = "`"; ts_bt = 1; i = 2 }
     }
@@ -12003,28 +12002,31 @@ function tok_subst_step(tok,   n, i, c, sq, dq, SQC, DQC, BTC, BSL) {
             i++
             continue
         }
-        if (sq) { if (c == SQC) sq = 0; i++; continue }
+        if (ts_quote == SQC) { if (c == SQC) ts_quote = ""; i++; continue }
         if (c == BSL) { i += 2; continue }
-        if (dq) {
-            if (c == DQC) dq = 0
-            else if (c == BTC) ts_bt = 1
-            else if (c == "$" && substr(tok, i + 1, 1) == "(") { ts_dp++; i++ }
-            i++
-            continue
-        }
-        if (c == SQC) sq = 1
-        else if (c == DQC) dq = 1
+        if (c == DQC) ts_quote = (ts_quote == DQC ? "" : DQC)
         else if (c == BTC) ts_bt = 1
-        else if (c == "$" && substr(tok, i + 1, 1) == "(") { ts_dp++; i++ }
-        else if (ts_dp && c == "(") ts_dp++
-        else if (ts_dp && c == ")") { ts_dp--; if (!ts_dp) { ts_shut = 1; ts_clean = (i == n) } }
+        else if (c == "$" && substr(tok, i + 1, 1) == "(") {
+            ts_parent_quote[++ts_dp] = ts_quote
+            ts_quote = ""
+            i++
+        } else if (ts_quote == "") {
+            if (c == SQC) ts_quote = SQC
+            else if (ts_dp && c == "(") ts_parent_quote[++ts_dp] = ""
+            else if (ts_dp && c == ")") {
+                ts_quote = ts_parent_quote[ts_dp]
+                delete ts_parent_quote[ts_dp]
+                ts_dp--
+                if (!ts_dp) { ts_shut = 1; ts_clean = (i == n) }
+            }
+        }
         i++
     }
 }
 # cp_mv_tail_subst() -- read the LAST cp/mv operand as the shell words it
 # (#16918). Runs after the operand loop of the `cp` / `mv` branch, over the
-# same segment: toks[1..m] its raw tokens, nfargs[1..nf] the operands the
-# loop kept and nfidx[1..nf] their token indices. Returns 1, and sets the
+# same segment: toks[1..m] its raw tokens and nfidx[1..nf] the token
+# indices of the operands the loop kept. Returns 1, and sets the
 # TS_* results, when that last operand is an unquoted command substitution,
 # or a run of them.
 #
@@ -12094,13 +12096,30 @@ function subst_word_text(kind, text) {
     if (kind != "`") return text
     return "$(" substr(text, 2, length(text) - 2) ")"
 }
+# A target-directory option in the leading options fixes the destination.
+# Stop at --, an operand, or an unfamiliar option that might consume the
+# next word as its value. Never interpret the text of a source as an option.
+function cp_mv_target_dir(args, argc,   i, opt) {
+    for (i = 1; i <= argc; i++) {
+        opt = args[i]
+        if (opt == "--target-directory") return args[i + 1]
+        if (sub(/^--target-directory=/, "", opt)) return opt
+        if (opt ~ /^--(archive|force|interactive|no-clobber|recursive|verbose)$/) continue
+        if (opt !~ /^-[^-]/) break
+        sub(/^-[abdfHilLnPpRrsTuvxZ]*/, "", opt)
+        if (opt == "") continue
+        if (sub(/^t/, "", opt)) return (opt == "" ? args[i + 1] : opt)
+        break
+    }
+    return ""
+}
 function cp_mv_tail_subst(   j, k, u, t, ws, wtext, wkind, nw, wf, wl, wt, wk, wc, live, firstop, argafter, between) {
     TS_WHOLE = 0; TS_EMPTY = 0; TS_TEXT = ""; TS_LIDX = 0
     delete wf; delete wl; delete wt; delete wk; delete wc
     live = 0
     for (j = 2; j <= m; j++) if (toks[j] ~ /[$(`]/) { live = 1; break }
     if (!live) return 0
-    ts_dp = 0; ts_bt = 0
+    ts_dp = 0; ts_bt = 0; ts_quote = ""; delete ts_parent_quote
     ws = 0; nw = 0
     for (j = 2; j <= m; j++) {
         tok_subst_step(toks[j])
@@ -12719,12 +12738,12 @@ function cp_mv_tail_subst(   j, k, u, t, ws, wtext, wkind, nw, wf, wl, wt, wk, w
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
-                delete nfargs
+                cp_argc = 0
+                delete cp_args
                 delete nfidx
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
-                    if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
                     # attached to the command is a REDIRECTION OPERATOR (plus, in
@@ -12790,10 +12809,11 @@ function cp_mv_tail_subst(   j, k, u, t, ws, wtext, wkind, nw, wf, wl, wt, wk, w
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
-                    nf++
-                    nfargs[nf] = toks[j]
-                    nfidx[nf] = j
+                    cp_args[++cp_argc] = toks[j]
+                    if (toks[j] !~ /^-/) nfidx[++nf] = j
                 }
+                cp_dir = cp_mv_target_dir(cp_args, cp_argc)
+                if (cp_dir != "") print curcwd SEP resolve_var_q(cp_dir)
                 # TRAILING SUBSTITUTION (#16918) -- an unquoted `$( ... )` or
                 # backtick substitution after the last literal operand is
                 # several tokens, and its `)` / last fragment took the
@@ -12806,10 +12826,14 @@ function cp_mv_tail_subst(   j, k, u, t, ws, wtext, wkind, nw, wf, wl, wt, wk, w
                 # closed on that word; the caller judges in order and stops at
                 # the first deny, so a main-checkout operand before the run is
                 # the path the deny names.
-                if (cp_mv_tail_subst()) {
-                    if (TS_WHOLE && TS_LIDX) print curcwd SEP resolve_var_q(toks[TS_LIDX])
-                    if (!(TS_WHOLE && TS_EMPTY)) print curcwd SEP TS_TEXT
-                } else if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                # Keep the positional check unless the option names one
+                # literal directory. A dynamic value can expand to no field.
+                if (cp_dir == "" || cp_dir ~ /[<>()]/ || cmdword_static(cp_dir) == "") {
+                    if (cp_mv_tail_subst()) {
+                        if (TS_WHOLE && TS_LIDX) print curcwd SEP resolve_var_q(toks[TS_LIDX])
+                        if (!(TS_WHOLE && TS_EMPTY)) print curcwd SEP TS_TEXT
+                    } else if (nf >= 2) print curcwd SEP resolve_var_q(toks[nfidx[nf]])
+                }
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but

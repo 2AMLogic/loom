@@ -2588,6 +2588,32 @@ assert_allow "write-confinement (#16918): cp with '\$( true )' among its sources
     "cp /tmp/a \$( true ) $_16918_WTD/" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16918): cp with a backtick substitution among its sources and a worktree destination directory allows" \
     "cp /tmp/a \`true\` $_16918_WTD/" "$WT_LINKED_DIR"
+
+# A quoted source substitution ends before the fixed positional destination.
+assert_allow "write-confinement (#16918): literal source with a trailing empty word" \
+    'cp source.txt src/ $()' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): quoted source with a trailing empty word" \
+    'cp "$(printf source.txt)" src/ $()' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): nested quoted source with a trailing empty word" \
+    'cp "$(printf "%s" "$(printf source.txt)")" src/ $()' "$WT_LINKED_DIR"
+
+# With a named target directory, the words after -- are all sources.
+for _16918_cmd in cp mv; do
+    for _16918_opt in '-t ' '--target-directory='; do
+        assert_allow "write-confinement (#16918): $_16918_cmd ${_16918_opt}src with an expanded source" \
+            "$_16918_cmd ${_16918_opt}src -- \$( printf %s a.txt )" "$WT_LINKED_DIR"
+        assert_deny_reason_matches "write-confinement (#16918): $_16918_cmd checks the directory named by $_16918_opt" \
+            "$_16918_cmd ${_16918_opt}$_16918_MAIN -- source.txt" 'defaults/hooks' "$WT_LINKED_DIR"
+    done
+done
+assert_allow "write-confinement (#16918): a clustered target option with a quoted directory" \
+    'cp -vt"src dir/" -- $(printf source.txt)' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): a separate long-option directory after a copy flag" \
+    'cp --recursive --target-directory src/ -- $(printf source.txt)' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): -t after -- is a source filename" \
+    'cp -- -t src/ $(printf name)' 'unexpanded shell variable' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): -t as a backup suffix is option data" \
+    'mv -S -t src/ $(printf name)' 'unexpanded shell variable' "$WT_LINKED_DIR"
 # A trailing substitution with an EMPTY command body supplies no field, so
 # the literal operand before it is the only possible destination.
 assert_allow "write-confinement (#16918): cp to a /tmp path with a trailing empty '\$( )' allows" \
