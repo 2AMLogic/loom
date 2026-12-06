@@ -39,14 +39,10 @@
 //! - `observed_at` may lead the captain's clock by at most
 //!   [`MAX_CLOCK_SKEW_SECS`] and lag it by at most [`MAX_OBSERVATION_AGE_SECS`]:
 //!   an older observation is not accepted, however it arrives.
-//! - Every record is kept for [`MAX_OBSERVATION_AGE_SECS`] after its
-//!   `observed_at`; a failure is *visible* to readers only until its
-//!   deadline. An expired failure stays as ordering history, so a replay of
-//!   an older observation cannot take its place while it could still be
-//!   accepted. That retention is what makes the age bound enough: by the
-//!   time a record is forgotten, every observation older than it is too old
-//!   to be accepted, so a forgotten record can never let an older
-//!   observation back in.
+//! - A failure stays visible until its reset, even if the reset is weeks
+//!   away. Every record also preserves ordering for [`MAX_OBSERVATION_AGE_SECS`]
+//!   after its `observed_at`. If a failure expires sooner, readers stop
+//!   seeing it at the reset, but its record still rejects older replays.
 //!
 //! # Bounds
 //!
@@ -266,14 +262,13 @@ impl Exchange {
         self.records.is_empty()
     }
 
-    /// Forget the records too old to matter: one is kept, live or not, while
-    /// an observation it supersedes could still be accepted — that is, for
-    /// [`MAX_OBSERVATION_AGE_SECS`] after its `observed_at`. An expired
-    /// failure stays as a tombstone, hidden from readers by [`is_live`], so a
-    /// replay of an older observation cannot take its place.
+    /// Keep outstanding failures until reset and all records while an
+    /// observation they supersede could still be accepted.
     fn prune(&mut self, now: u64) {
-        self.records
-            .retain(|_, record| now.saturating_sub(record.observed_at) <= MAX_OBSERVATION_AGE_SECS);
+        self.records.retain(|_, record| {
+            record.resets_at.is_some_and(|reset| reset > now)
+                || now.saturating_sub(record.observed_at) <= MAX_OBSERVATION_AGE_SECS
+        });
     }
 }
 
@@ -521,6 +516,15 @@ mod tests {
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].resets_at, Some(NOW + 3_600));
             assert_eq!(records[0].kind, KeyMarkKind::Exhausted);
+        }
+
+        // At the same observation time and deadline, exhaustion wins in either order.
+        let limited = failure(KeyMarkKind::RateLimited, NOW, NOW + 3_600);
+        for (first, second) in [(&limited, &strong), (&strong, &limited)] {
+            let mut exchange = Exchange::new();
+            report(&mut exchange, A, std::slice::from_ref(first));
+            report(&mut exchange, B, std::slice::from_ref(second));
+            assert_eq!(live(&mut exchange, NOW)[0].kind, KeyMarkKind::Exhausted);
         }
 
         // Identical observations from two hosts: one record, the first

@@ -4,6 +4,7 @@ use super::*;
 use crate::discovery::chain::Tier;
 use crate::discovery::snapshot::{RepoSnapshot, RepoStatus, Source};
 use crate::fleet_dispatch::identity::{StaticIdentity, TailnetNode};
+use crate::fleet_dispatch::key_marks::MAX_OBSERVATION_AGE_SECS;
 use crate::fleet_dispatch::proto::RefusalReason;
 use crate::fleet_dispatch::roster::RosterHost;
 use crate::forge_listing::RestIssue;
@@ -1956,15 +1957,18 @@ fn a_mark_is_live_immediately_before_its_reset_and_gone_at_the_instant() {
     for kind in ["exhausted", "rate_limited"] {
         let wall = pinned_wall(T0);
         let s = open_key_server("node-a");
-        let failure = observation(kind, T0, Some(T0 + 120));
+        let reset = T0 + 7 * 24 * 3_600;
+        let failure = observation(kind, T0, Some(reset));
         assert_eq!(report(&s, A, std::slice::from_ref(&failure)), (1, 0));
 
-        wall.set(T0 + 119);
-        let records = read(&s, B);
-        assert_eq!(records.len(), 1, "{kind}: one second before the reset");
-        assert_eq!(records[0]["resets_at"], json!(T0 + 120));
+        for now in [T0 + MAX_OBSERVATION_AGE_SECS + 1, reset - 1] {
+            wall.set(now);
+            let records = read(&s, B);
+            assert_eq!(records.len(), 1, "{kind} should still be live at {now}");
+            assert_eq!(records[0]["resets_at"], json!(reset));
+        }
 
-        wall.set(T0 + 120);
+        wall.set(reset);
         assert!(read(&s, B).is_empty(), "{kind}: at the reset instant");
         assert_eq!(
             report(&s, A, std::slice::from_ref(&failure)),
@@ -1972,6 +1976,28 @@ fn a_mark_is_live_immediately_before_its_reset_and_gone_at_the_instant() {
             "{kind}: lapsed evidence holds nothing"
         );
         assert!(read(&s, A).is_empty());
+    }
+}
+
+#[test]
+fn replay_after_a_short_failure_expires_does_not_restore_a_long_failure() {
+    for class in [None, Some("glm-5.4")] {
+        let wall = pinned_wall(T0);
+        let s = open_key_server("node-a");
+        let mark = |kind, at, reset| match class {
+            Some(class) => scoped(class, kind, at, reset),
+            None => observation(kind, at, reset),
+        };
+        let exhausted = mark("exhausted", T0, Some(T0 + 100));
+        assert_eq!(report(&s, A, std::slice::from_ref(&exhausted)), (1, 0));
+        wall.set(T0 + 1);
+        assert_eq!(report(&s, B, &[mark("recovered", T0 + 1, None)]), (1, 0));
+        wall.set(T0 + 2);
+        assert_eq!(report(&s, A, &[mark("rate_limited", T0 + 2, Some(T0 + 5))]), (1, 0));
+
+        wall.set(T0 + 5);
+        assert_eq!(report(&s, A, &[exhausted]), (0, 1));
+        assert!(read(&s, B).is_empty());
     }
 }
 
@@ -2098,6 +2124,32 @@ fn a_recovery_clears_a_failure_and_replays_and_empty_reports_change_nothing() {
     assert_eq!(glm.len(), 1);
     assert_eq!(glm[0]["kind"], json!("recovered"));
     assert_eq!(glm[0]["reported_by"], json!(B));
+}
+
+#[test]
+fn key_mark_registration_uses_the_configured_pool_file_names() {
+    let _wall = pinned_wall(T0);
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = "fixture-key-marks";
+    let dir = workspace.path().join(".loom/api-keys").join(provider);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent-7.env"), [0xff]).unwrap();
+
+    let clock = Arc::new(ManualClock::default());
+    let server =
+        Server::new(identity("node-a"), clock, roster(), Policy::default(), "epoch-test".into());
+    let mark = with(observation("recovered", T0, None), "provider", json!(provider));
+    let body = key_report(A, json!([mark])).to_string();
+    let (reply, _) = server.handle(A, KEY_MARKS_PATH, body.as_bytes());
+    assert_eq!(reply.status, 400);
+    assert!(read(&server, B).is_empty());
+
+    let server = server.with_api_key_pool(workspace.path().to_owned());
+    assert_eq!(report(&server, A, &[mark]), (1, 0));
+    let records = read(&server, B);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["provider"], json!(provider));
+    assert_eq!(records[0]["account"], json!("agent-7"));
 }
 
 /// #16596 AC3: a mismatched reporting host, an unregistered account, an
