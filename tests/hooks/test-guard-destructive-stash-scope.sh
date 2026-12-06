@@ -559,6 +559,41 @@ assert_ask_env "stash-scope (#5315): 'cd ~ && git stash pop' (HOME=main root) st
 assert_ask_env "stash-scope (#5315): 'cd '\''~/.loom/worktrees/issue-1'\''' (quoted tilde stays literal) still asks (ambiguous)" \
     "HOME=$CD_ST_REPO" "cd '~/.loom/worktrees/issue-1' && git stash pop" "$CD_ST_REPO"
 
+# #16990: a cd with NO directory word. bash runs a bare `cd` -- and `cd -P`,
+# `cd --`, `cd 2>/dev/null`, `cd > /dev/null`, which are options and
+# redirections rather than the operand -- to $HOME. With HOME set to the main
+# repo root the stash op below therefore restores the MAIN checkout's stack
+# and must ASK citing it, exactly like the `cd ~` row above. The tracker used
+# to act on a cd only when a directory word followed it, so it kept the
+# worktree cwd and ALLOWED the op as if the worktree's own stash were popped.
+for _c16990_cd in 'cd' 'cd 2>/dev/null' 'cd > /dev/null' 'cd -P' 'cd --'; do
+    assert_ask_reason_matches_env "stash-scope (#16990): '$_c16990_cd && git stash pop' (HOME=main root) asks citing the MAIN checkout like 'cd ~'" \
+        "HOME=$CD_ST_REPO" "$_c16990_cd && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+done
+unset _c16990_cd
+# `cd -` runs to $OLDPWD, which no static scan can know: the cwd is UNKNOWN
+# and the op asks instead of being judged against the worktree it left.
+assert_ask_reason_matches "stash-scope (#16990): 'cd - && git stash pop' asks as unknown-cwd" \
+    "cd - && git stash pop" "may change the working directory in a way this guard cannot resolve statically" "$CD_ST_WT_DIR"
+assert_ask_reason_matches "stash-scope (#16990): 'cd - && git stash drop' asks as unknown-cwd" \
+    "cd - && git stash drop" "may change the working directory in a way this guard cannot resolve statically" "$CD_ST_WT_DIR"
+# The cd is really resolved to $HOME, not turned into a blanket ask: with HOME
+# set to the worktree the same cd leaves the op on the worktree's own stack
+# and allows, like `cd ~/.loom/worktrees/issue-1` above; an ABSOLUTE cd after
+# `cd -` makes the cwd known again.
+assert_allow_env "stash-scope (#16990): 'cd && git stash pop' (HOME=the worktree) allows" \
+    "HOME=$CD_ST_WT_DIR" "cd && git stash pop" "$CD_ST_REPO"
+assert_allow "stash-scope (#16990): an ABSOLUTE cd into the worktree after 'cd -' allows" \
+    "cd - && cd $CD_ST_WT_DIR && git stash pop" "$CD_ST_REPO"
+# An option or a redirection before the directory word does not hide it.
+assert_ask_reason_matches "stash-scope (#16990 control): 'cd -P <main root> && git stash pop' asks citing the MAIN checkout like the plain cd" \
+    "cd -P $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+assert_ask_reason_matches "stash-scope (#16990 control): 'cd 2>/dev/null <main root> && git stash pop' asks citing the MAIN checkout like the plain cd" \
+    "cd 2>/dev/null $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+# The directory word is still the operand when only a redirection follows it.
+assert_allow "stash-scope (#16990 control): 'cd \"<worktree>\" 2>/dev/null && git stash pop' allows (hook cwd=main root)" \
+    "cd \"$CD_ST_WT_DIR\" 2>/dev/null && git stash pop" "$CD_ST_REPO"
+
 # #5372: resolve_stash_cwd()'s `cd`-argument classification now reuses
 # strip_cd_quoting() (#5363), mirroring extract_write_targets() and
 # parse_force_ops() (above). A FULLY quoted absolute `cd` argument
