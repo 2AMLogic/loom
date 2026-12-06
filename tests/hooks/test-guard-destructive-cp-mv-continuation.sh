@@ -708,6 +708,21 @@ assert_allow "cp-mv-continuation (cp) SAFETY: destination after the cut, inside 
 assert_allow "cp-mv-continuation (cq) SAFETY: a main-checkout SOURCE before the body, destination outside -> allow" \
     'cp '"$WT16861_MAIN"'/oos/a $(echo x; :) /tmp/outside-16861/' "$WT16861_DIR"
 
+# --- (cs)-(cw) a file READ inside the substitution is not an outer write
+# target (review of #16895). `src/` is the literal prefix; the fallback reads
+# the main checkout's VERSION. Allowed on base, must stay allowed.
+_16861_RD='$(cat local-version 2>/dev/null || cat '"$WT16861_MAIN"'/VERSION)'
+assert_allow "cp-mv-continuation (cs) cp: read inside a destination substitution -> allow" \
+    "cp source src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (ct) mv twin of (cs) -> allow" \
+    "mv source src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cu) mkdir -p twin of (cs) -> allow" \
+    "mkdir -p src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cv) tee twin of (cs) -> allow" \
+    "echo x | tee src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cw) sed -i twin of (cs) -> allow" \
+    "sed -i s/a/b/ src/$_16861_RD" "$WT16861_DIR"
+
 # --- (cr) the worktree-isolation opt-out still turns the new deny off.
 assert_allow_env "cp-mv-continuation (cr) PIN: LOOM_GUARD_WORKTREE_ISOLATION=0 still allows (ay)" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" 'cp /tmp/a $(echo x; :) '"$WT16861_MAIN"'/oos/' "$WT16861_DIR"

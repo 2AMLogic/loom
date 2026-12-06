@@ -11993,11 +11993,10 @@ extract_write_targets() {
 #     is still unjudged here.
 #   * A backtick at the OUTER level opens no level: #16842 owns that spelling.
 #
-# The substituted text's own fragments are still tokens of the outer command
-# in this view (`$(echo`, `x`, `:)`). cp/mv judge only their last argument, so
-# they are not judged when a real destination follows. tee / sed -i / mkdir
-# judge every fragment -- and already deny these commands in the first pass
-# through the `$`-led first fragment, so their verdict is the same.
+# The OUTERMOST `$( … )` body is collapsed to a placeholder (`$(_)`) in this
+# view (review of #16895): its fragments are not operands of the outer command,
+# so a read inside it (`src/$(cat a || cat MAIN/VERSION)`) is never judged as an
+# outer write target. The inner commands are still judged by the first pass.
 # =============================================================================
 _SUBSTOUTER_AWK="$_HASLIVESUBST_AWK"'
 # dp_kw(C, i, n, kw) -- is kw the WHOLE word at C[i]? A word ends at
@@ -12071,6 +12070,10 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
             if (c == BQ) { lvl--; i++; continue }
         } else {
             if (c == "$" && nx == "(") {
+                # The OUTERMOST body is opaque in this view (#16861 review):
+                # emit `$(_` and resume at its closing `)`, so a file read or
+                # operand inside the body is never an outer argument.
+                if (lvl == 0) { ob_run(s, C, run, i + 2); ob_lit("_"); run = n + 1 }
                 lvl++
                 q[lvl] = ""; par[lvl] = 0; kind[lvl] = "P"
                 cpos[lvl] = 1; cdep[lvl] = 0; cpat[lvl] = 0; cwait[lvl] = 0; cpp[lvl] = 0
@@ -12132,7 +12135,7 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
                     if (c == "(") { par[lvl]++; cpos[lvl] = 1; i++; continue }
                     if (c == ")") {
                         if (par[lvl] > 0) par[lvl]--
-                        else lvl--
+                        else { lvl--; if (lvl == 0) run = i }
                         i++
                         continue
                     }
@@ -12146,9 +12149,7 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
         # A statement separator inside a level is not a boundary of the outer
         # command. `&` before `>` is the `&>` / `&>>` redirection: left alone.
         if (lvl > 0 && (c == ";" || c == "\n" || c == "|" || (c == "&" && nx != ">"))) {
-            ob_run(s, C, run, i)
-            ob_lit(" ")
-            if ((c == "&" || c == "|") && nx == c) { ob_lit(" "); i += 2 }
+            if ((c == "&" || c == "|") && nx == c) i += 2
             else i++
             if (kind[lvl] == "P") {
                 cpos[lvl] = 1
@@ -12158,7 +12159,6 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
                 if (!cpat[lvl] && cdep[lvl] > 0 && c == ";" && nx == "&") { cpat[lvl] = 1; cpp[lvl] = 0 }
             }
             masked = 1
-            run = i
             continue
         }
         # Any other byte of a word: the command word, if it was next, is read.
