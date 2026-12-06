@@ -428,6 +428,88 @@ assert_bypass_denied "redirect-operand ($n) FIX: cp with trailing double-quoted 
     "cp /bin/true $HOOKS <<< ${DQ}${BT}echo ${DQ}a b${DQ}${BT}${DQ}" "$HOOKS"
 
 echo ""
+echo -e "${YELLOW}--- (12) active quote/expansion frames join unmasked in-word whitespace (review of 7f63fae74) ---${NC}"
+# =========================================================================
+# mask_ws() has a flat quote model, so a space inside a nested double-quoted
+# parameter default ("${greeting:-"hi $person"}") or an unquoted ${...}
+# arrives unmasked in wseg. calc_word_ends() tracks the active quote and
+# expansion frames, so it must join unmasked whitespace while any frame or
+# quote is open, and still stop right before the next independent word.
+
+n=$((n + 1))
+NESTED_HS="${DQ}\${greeting:-${DQ}hi \$person${DQ}}${DQ}"
+NESTED_HS_LIT="${DQ}\${greeting:-${DQ}hi there${DQ}}${DQ}"
+
+# Worktree-local targets across all five here-string callers (cp, mv, tee,
+# mkdir -p, sed -i, plus sed -i -- end-of-options and attached <<<form):
+# the trailing `$person"}"` fragment must stay inside the here-string word
+# and never leak as a phantom write target.
+assert_allow "redirect-operand ($n) FIX: cp worktree-local with nested double-quoted parameter default here-string -> allow" \
+    "cp src/a src/b <<< ${NESTED_HS}" "$WT"
+n=$((n + 1))
+assert_allow "redirect-operand ($n) FIX: mv worktree-local with nested double-quoted parameter default here-string -> allow" \
+    "mv src/a src/b <<< ${NESTED_HS}" "$WT"
+n=$((n + 1))
+assert_allow "redirect-operand ($n) FIX: tee worktree-local with nested double-quoted parameter default here-string -> allow" \
+    "tee src/out <<< ${NESTED_HS}" "$WT"
+n=$((n + 1))
+assert_allow "redirect-operand ($n) FIX: mkdir -p worktree-local with nested double-quoted parameter default here-string -> allow" \
+    "mkdir -p src/dir <<< ${NESTED_HS}" "$WT"
+n=$((n + 1))
+assert_allow "redirect-operand ($n) FIX: sed -i worktree-local with nested double-quoted parameter default here-string -> allow" \
+    "sed -i s/old/new/ src/f <<< ${NESTED_HS}" "$WT"
+n=$((n + 1))
+assert_allow "redirect-operand ($n) FIX: sed -i -- worktree-local with nested double-quoted parameter default here-string -> allow" \
+    "sed -i s/old/new/ -- src/f <<< ${NESTED_HS}" "$WT"
+n=$((n + 1))
+assert_allow "redirect-operand ($n) FIX: cp worktree-local with attached nested double-quoted parameter default here-string -> allow" \
+    "cp src/a src/b <<<${NESTED_HS}" "$WT"
+n=$((n + 1))
+
+# Boundary controls: the here-string ends right after its closing `"`, so an
+# operand that follows it is still judged and denied.
+for verb in "cp /bin/true" "mv /bin/true" "tee" "mkdir -p" "sed -i s/old/new/" "sed -i s/old/new/ --"; do
+    assert_bypass_denied "redirect-operand ($n) CONTROL: $verb target after nested parameter-default here-string -> deny, destination named" \
+        "$verb <<< ${NESTED_HS} $HOOKS" "$HOOKS"
+    n=$((n + 1))
+done
+
+# Trailing nested parameter-default here-string with a plain-word second token
+# ("hi there") or unquoted ${greeting:-hi there}: must not displace a real
+# main-checkout destination on cp/mv, and still stops before a following target.
+assert_bypass_denied "redirect-operand ($n) FIX: cp main target + nested parameter-default here-string with literal fragment -> deny, destination named" \
+    "cp /bin/true $HOOKS <<< ${NESTED_HS_LIT}" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: mv main target + nested parameter-default here-string with literal fragment -> deny, destination named" \
+    "mv /bin/true $HOOKS <<< ${NESTED_HS_LIT}" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: cp main target + unquoted \${greeting:-hi there} here-string -> deny, destination named" \
+    "cp /bin/true $HOOKS <<< \${greeting:-hi there}" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) CONTROL: cp target after unquoted \${greeting:-hi there} here-string -> deny, destination named" \
+    "cp /bin/true <<< \${greeting:-hi there} $HOOKS" "$HOOKS"
+n=$((n + 1))
+
+# Other redirect operators (<, >, 2>) with the same nested parameter-default word.
+assert_bypass_denied "redirect-operand ($n) FIX: cp main target + < /tmp/nested parameter-default -> deny, destination named" \
+    "cp /bin/true $HOOKS < /tmp/${NESTED_HS_LIT}" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: cp main target + 2> /tmp/nested parameter-default -> deny, destination named" \
+    "cp /bin/true $HOOKS 2> /tmp/${NESTED_HS_LIT}" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: cp main target + > /tmp/nested parameter-default -> deny, destination named" \
+    "cp /bin/true $HOOKS > /tmp/${NESTED_HS_LIT}" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) CONTROL: cp target after > /tmp/nested parameter-default -> deny, destination named" \
+    "cp /bin/true > /tmp/${NESTED_HS} $HOOKS" "$HOOKS"
+n=$((n + 1))
+
+# Fail-closed control: an unclosed ${...} must not join across to swallow a
+# trailing main-checkout destination.
+assert_bypass_denied "redirect-operand ($n) CONTROL: unclosed \${ does not swallow trailing target -> deny, destination named" \
+    "cp /bin/true <<< \${greeting:-hi there $HOOKS" "$HOOKS"
+
+echo ""
 
 # =========================================================================
 

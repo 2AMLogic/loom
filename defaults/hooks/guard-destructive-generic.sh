@@ -11919,16 +11919,16 @@ _extract_write_targets_scan() {
 # WHAT ONE WORD IS. An unmasked space or tab continues the word only when the
 # bytes before it left the shell where that byte is not a separator:
 #   * it is backslash-escaped (odd backslash parity, outside single quotes);
-#   * it sits inside an unquoted `$( ... )` / `<( ... )` / `>( ... )`;
-#   * it sits inside an unquoted backtick span.
-# Quoted whitespace never reaches this test at all: mask_ws() already
-# replaced it with a placeholder byte (the #4934 contract).
+#   * it sits inside an active quote or expansion frame (`"..."`, `$(...)`,
+#     `<(...)`, `>(...)`, `${...}`, `'...'`) -- `mask_ws()` uses a flat quote
+#     model, so spaces inside nested double quotes like `"${g:-"hi $p"}"` or
+#     unquoted `${...}` arrive unmasked here;
+#   * it sits inside an unescaped backtick span.
 #
 # HOW. calc_word_ends() walks wseg -- the mask_ws() OUTPUT, so the walk and
-# the split cannot disagree about where a token starts -- with the quote
-# model of mask_ws() (esc / mode / btick: byte for byte its transitions,
-# kept in lockstep the same way mask_gt() keeps its own) plus the `(`-depth
-# after an unquoted `$(`/`<(`/`>(`, which mask_ws() has no reason to track.
+# the split cannot disagree about where a token starts -- with a nested frame
+# stack (`"Q"` double quote, `"P"` `$(`/`<(`/`>(`/`(`, `"B"` `${`) alongside
+# single-quote `mode`, `esc`, and `btick`.
 # It marks each in-word whitespace byte, re-derives the token boundaries and
 # sets wend[t] to the index of the LAST token of the word token t belongs to
 # (wend[t] == t when t ends a word). The walk runs once per segment and only
@@ -11965,7 +11965,7 @@ _extract_write_targets_scan() {
 #     tokens as operands -- the stdin_redir loop says why (the cp/mv
 #     two-operand gate).
 #   * emit_redirs() still emits the first fragment of a bare `>` target.
-function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode, esc, btick, pd, sp, stk, top, SQ, DQ, cont) {
+function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode, esc, btick, sp, stk, top, SQ, DQ, cont) {
     delete wend
     wend_ready = 1
     for (t = 1; t <= m; t++) wend[t] = t
@@ -11979,14 +11979,14 @@ function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode
     # quoted `<(` there never counts as a substitution. `mode` is only the
     # single-quote state; `btick` suspends every frame transition (#8211: the
     # quote model is off inside a backtick span).
-    mode = 0; esc = 0; btick = 0; pd = 0; sp = 0
+    mode = 0; esc = 0; btick = 0; sp = 0
     for (i = 1; i <= n; i++) {
         c = C[i]
         if (c == " " || c == "\t") {
-            # Unmasked whitespace, so mask_ws() was in its unquoted mode here
-            # too. It continues the word in the three states of the header,
-            # and consumes a pending escape exactly as mask_ws() does.
-            if (mode == 0 && (esc || btick || pd > 0)) kind[i] = 1
+            # Unmasked whitespace continues the word when backslash-escaped or
+            # inside any active quote, expansion, or backtick frame; always
+            # consumes a pending escape, matching mask_ws().
+            if (esc || btick || mode != 0 || sp > 0) kind[i] = 1
             esc = 0
             continue
         }
@@ -12008,10 +12008,10 @@ function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode
             if (c == DQ) { sp--; continue }
         } else if (c == DQ) { stk[++sp] = "Q"; continue }
         else if (c == SQ) { mode = 1; continue }
-        if ((c == "$" || c == "<" || c == ">") && nx == "(" && (c == "$" || top != "Q")) { stk[++sp] = "P"; pd++; i++; continue }
+        if ((c == "$" || c == "<" || c == ">") && nx == "(" && (c == "$" || top != "Q")) { stk[++sp] = "P"; i++; continue }
         if (c == "$" && nx == "{") { stk[++sp] = "B"; i++; continue }
-        if (top == "P" && c == "(") { stk[++sp] = "P"; pd++ }
-        else if (top == "P" && c == ")") { sp--; pd-- }
+        if (top == "P" && c == "(") { stk[++sp] = "P" }
+        else if (top == "P" && c == ")") { sp-- }
         else if (top == "B" && c == "}") sp--
     }
     # Fail closed: any frame, backtick or single quote still open means the
