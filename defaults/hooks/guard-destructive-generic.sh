@@ -4756,11 +4756,8 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines,
                 }
             } else if (shell_only && kind == "shell" && closeat > i + 1 && (depth + 0) < 5 &&
                 (delim_quoted || _heredoc_body_plain_literal(lines, i + 1, closeat))) {
-                # A quoted-delimiter shell script body (or an UNQUOTED one the
-                # outer shell expands to itself: no `$`, backtick or backslash)
-                # runs verbatim in the
-                # inner shell, so an inert nested heredoc inside it (e.g.
-                # `cat <<...`) keeps its own data boundary (#16891). Recurse
+                # When the outer shell passes the script through verbatim,
+                # nested heredocs keep their own data boundaries (#16891). Recurse
                 # strictly within [i + 1, closeat) so an inner delimiter can
                 # never cross the enclosing heredoc boundary.
                 bodytext = ""
@@ -4888,13 +4885,17 @@ function _heredoc_body_expansion_free(lines, from, to,   j, line, k, n, c, BTC) 
     }
     return 1
 }
-# True when an UNQUOTED-delimiter heredoc body is unchanged by the outer
-# shell expansion pass: no `$`, backtick or backslash anywhere, so the inner
-# shell receives exactly the text written (#16891).
-function _heredoc_body_plain_literal(lines, from, to,   j, BTC) {
-    BTC = sprintf("%c", 96)
-    for (j = from; j < to; j++)
-        if (index(lines[j], "$") > 0 || index(lines[j], BTC) > 0 || index(lines[j], "\\") > 0) return 0
+# True if the outer shell passes each line of an unquoted heredoc through verbatim.
+function _heredoc_body_plain_literal(lines, from, to,   j, line) {
+    for (j = from; j < to; j++) {
+        line = lines[j]
+        # Backticks expand. Backslash survives except before another backslash,
+        # a dollar, a backtick or a newline (the end of this split line).
+        if (line ~ /`|\\([\\$]|$)/) return 0
+        # Named, positional or special parameters and compound expansions
+        # ($(...), ${...}, $[...]) start here. A standalone dollar survives.
+        if (line ~ /\$([[:alnum:]_@*#?$!-]|\(|\{|\[)/) return 0
+    }
     return 1
 }
 # Line-granular sibling of _heredoc_body_expansion_free() above (#7421).

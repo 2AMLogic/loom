@@ -262,9 +262,28 @@ DOC
 SCRIPT
 )
 printf '%s\n' \"\$result\"" "$WT8035_DIR"
+assert_allow_in_worktree "a literal backslash in the printf header preserves the inner document" \
+    "result=\$(bash <<SCRIPT
+printf 'header\n'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)" "$WT8035_DIR"
+for literal in 'C:\docs' 'currency $' 'a $ sign'; do
+    assert_allow_in_worktree "literal text in the inner document stays data ($literal)" \
+        "result=\$(bash <<SCRIPT
+cat <<'DOC'
+$literal
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)" "$WT8035_DIR"
+done
 LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
     "write after nested cat heredoc inside unquoted bash script still denies" \
     "result=\$(bash <<SCRIPT
+printf 'header\n'
 cat <<'DOC'
 Documentation > $WT8035_REPO/manual.txt
 DOC
