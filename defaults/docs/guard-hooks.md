@@ -1353,6 +1353,25 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**Lexer state does not leak out of a shell-fed heredoc (issue #16832).**
+`bash <<'EOF' … EOF` keeps its body *visible* to the write scan (#5351): the
+body is live code for the inner shell, and a write inside it must still be
+judged. The scan reads that body with the same whole-buffer quote walkers it
+reads the outer command with, so one unterminated quote in the body — a single
+stray apostrophe — left them in "quoted" mode to the end of the command, and
+the write **after** the heredoc, which the outer shell really runs (only the
+inner script fails to parse), was silently allowed. An unterminated `"`, `$((`
+or `[[` leaked the same way. `extract_write_targets()` now puts one inert
+**state probe** after the delimiter of every interpreter-fed heredoc that has
+text after it, reads what the walkers made of that line, and only when
+something was left open runs the same scanner a second time over the **outer
+view** of the command — every closed heredoc body blanked, which is what the
+scan saw before #5351. The rescan is purely additive (it can turn an allow
+into a deny, never the reverse) and a body that leaks nothing costs no second
+scan. It covers lexer state only: a heredoc *nested* inside an interpreter-fed
+body is not scanned as a heredoc (#16851), and an inner script's own `cd`
+still reaches the cwd the scan resolves the later text against (#16850).
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.
