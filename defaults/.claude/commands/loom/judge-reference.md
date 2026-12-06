@@ -170,7 +170,7 @@ The run command is the Step 3 scoped one narrowed to that path (`run-tests.sh <p
 
 ```bash
 # spec_reconcile [prior-spec-line]   (#10862)
-# stdin: `loom-daemon forge trusted-comments --fetch <N> --with-body` (REST listing;
+# stdin: `loom-daemon forge trusted-comments --fetch "$ISSUE_NUMBER" --repo "$ISSUE_REPO" --with-body` (REST listing;
 # the issue itself is the one item without `issue_url`, and survives only if trusted).
 # Prints `spec=<16 hex of whitespace-normalized body> comments=<id>@<updated_at>,...`
 # then a `baseline:` line. Pass a `spec=... comments=...` line from an earlier
