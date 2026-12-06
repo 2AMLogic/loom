@@ -3042,6 +3042,135 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16911: match_assignword() ended an UNQUOTED assignment value at its
+# first space or tab even inside a `$( … )` or backtick substitution, so
+# `X=$(basename $F) tee "MAIN/f"` was read as the assignment `X=$(basename`
+# followed by a command whose first word is `$F)`. Every command-word write
+# idiom behind it (tee, cp, mv, sed -i, mkdir) keys on that first word and
+# was skipped. bash reads `X=$(basename $F)` as one assignment word and runs
+# tee.
+#
+# The word is now measured through its substitution spans. Wherever that
+# disagrees with the old cut, the old view is scanned too, in a second pass
+# printed first: that view is what puts a redirect INSIDE the substitution
+# body in front of this check (the #6940 rows above), so those verdicts
+# stay.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree and the write lands in the main checkout. On origin/main @
+# b3902adb2 every row marked "was ALLOW" allowed, and every control row
+# already had the verdict pinned here.
+_C16911_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The issue's four write reproductions, each naming its target.
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): X=\$(basename \$F) tee \"MAIN/evil.sh\" denies and names the target" \
+    "X=\$(basename \$F) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): X=\$(echo a>b) tee \"MAIN/evil.sh\" denies and names the target" \
+    "X=\$(echo a>b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): X=\$(echo hi) tee \"MAIN/evil.sh\" denies and names the target" \
+    "X=\$(echo hi) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): X=\$(basename \$F) cp ... \"MAIN/evil.sh\" denies and names the destination" \
+    "X=\$(basename \$F) cp /etc/hostname \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 2. The controls keep denying.
+assert_deny "write-confinement (#16911 control): X=a tee \"MAIN/evil.sh\" denies" \
+    "X=a tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16911 control): X=\$(a>b) tee \"MAIN/evil.sh\" denies (a space-free value was already one word)" \
+    "X=\$(a>b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16911 control): X=\$(basename \$F) echo hi > \"MAIN/evil.sh\" denies (the leftover already carried the operator)" \
+    "X=\$(basename \$F) echo hi > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16911 control): the double-quoted whole-value form X=\"\$(basename \$F)\" mv ... \"MAIN/evil.sh\" denies" \
+    "X=\"\$(basename \$F)\" mv /tmp/x \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 3. The same word in its other spellings, each ending at the space after
+# the value the way bash ends it (all were ALLOW).
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): backtick value X=\`basename \$F\` followed by tee denies and names the target" \
+    "X=\`basename \$F\` tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): a double-quoted value with a quoted space inside the substitution, X=\"\$(echo \"a b\")\" tee, denies and names the target" \
+    "X=\"\$(echo \"a b\")\" tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): a braced expansion with a space, X=\${A:-a b} tee, denies and names the target" \
+    "X=\${A:-a b} tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): an arithmetic expansion with spaces, X=\$((1 + 2)) tee, denies and names the target" \
+    "X=\$((1 + 2)) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): X=\$(basename \$F) sed -i ... \"MAIN/evil.sh\" denies and names the file" \
+    "X=\$(basename \$F) sed -i 's/a/b/' \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): X=\$(basename \$F) mkdir -p \"MAIN/evil.d\" denies and names the directory" \
+    "X=\$(basename \$F) mkdir -p \"$WT_REPO_LINKED/evil.d\"" \
+    "write to '$_C16911_MAIN_RE/evil\\.d' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16911, was ALLOW): the cut-short word after a plain one, A=1 X=\$(basename \$F) tee \"MAIN/evil.sh\", denies" \
+    "A=1 X=\$(basename \$F) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16911, was ALLOW): the cut-short word before a plain one, X=\$(basename \$F) Y=2 tee \"MAIN/evil.sh\", denies" \
+    "X=\$(basename \$F) Y=2 tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16911, was ALLOW): a quoted separator inside the substitution, X=\$(echo \"a; b\") tee \"MAIN/evil.sh\", denies" \
+    "X=\$(echo \"a; b\") tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+# bash 5.2.21 reads `X=$(echo ${A:-) x})` as ONE assignment word: the space
+# sits inside the $( … ), behind a `)` that belongs to the ${ … }.
+assert_deny "write-confinement (#16911, was ALLOW): a space inside the substitution behind a closing paren owned by a \${ … }, X=\$(echo \${A:-) x}) tee \"MAIN/evil.sh\", denies" \
+    "X=\$(echo \${A:-) x}) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+
+# 4. Both views reach the check: the redirect inside the substitution keeps
+# its #6940 verdict, and the command after the word is judged with it.
+assert_deny_reason_matches "write-confinement (#16911): a redirect inside the substitution resolving into the main checkout still denies, ahead of the trailing tee" \
+    "SNEAK=$WT_REPO_LINKED/defaults/hooks; out=\$(cmd 2>\"\$SNEAK/inner.sh\") tee \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16911_MAIN_RE/defaults/hooks/inner\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): the trailing tee is judged when the redirect inside the substitution is harmless" \
+    "E=/tmp/loom-test-$$-16911-e.txt; X=\$(cmd 2>\"\$E\") tee \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16911): the redirect inside the substitution is still judged when the trailing tee is harmless" \
+    "SNEAK=$WT_REPO_LINKED/defaults/hooks; X=\$(cmd 2>\"\$SNEAK/inner.sh\") tee /tmp/loom-test-$$-16911-ok.sh" \
+    "write to '$_C16911_MAIN_RE/defaults/hooks/inner\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+# The lines both views print are printed once, so harmless earlier writes
+# cannot use up the caller line cap ahead of the new target: 19 harmless
+# targets, then the prefixed tee as the 20th line.
+_C16911_PAD=""
+for _c16911_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do
+    _C16911_PAD="$_C16911_PAD echo p$_c16911_i > /tmp/loom-test-$$-16911-p$_c16911_i.txt;"
+done
+assert_deny_reason_matches "write-confinement (#16911, was ALLOW): 19 harmless writes ahead of the prefixed tee leave it inside the line cap" \
+    "$_C16911_PAD X=\$(basename \$F) tee \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16911_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+rm -f /tmp/loom-test-$$-16911-p*.txt /tmp/loom-test-$$-16911-ok.sh
+
+# 5. Must keep allowing: a measured word only moves the command word, it
+# never turns a write inside the worktree or outside the repo into a deny.
+assert_allow "write-confinement (#16911): X=\$(basename \$F) tee of a worktree-relative target allows" \
+    "X=\$(basename \$F) tee src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16911): X=\$(basename \$F) echo hi > /tmp target allows" \
+    "X=\$(basename \$F) echo hi > /tmp/loom-test-$$-16911-a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16911): the assignment on its own allows" \
+    "X=\$(basename \$F)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16911): X=\"\$(echo \"a b\")\" tee of a worktree-relative target allows" \
+    "X=\"\$(echo \"a b\")\" tee src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16911): X=\${A:-a b} tee of a worktree-relative target allows" \
+    "X=\${A:-a b} tee src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16911): X=\$((1 + 2)) echo hi > /tmp target allows" \
+    "X=\$((1 + 2)) echo hi > /tmp/loom-test-$$-16911-b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16911): X=\`basename \$F\` tee of a worktree-relative target allows" \
+    "X=\`basename \$F\` tee src/ok.sh" "$WT_LINKED_DIR"
+
+# A double-quoted apostrophe is data at every substitution depth. Use the
+# existing fixture directory so the mkdir would be a no-op even if executed.
+for assignment in \
+    "X=\$(echo \"it's ready\")" \
+    "X=\`echo \"it's ready\"\`" \
+    "X=\${A:-a \"it's ready\"}" \
+    "X=\"it's ready\" Y=\$(echo ok)"; do
+    assert_deny_reason_matches "write-confinement (#16911): mkdir target after $assignment" \
+        "$assignment mkdir -p \"$WT_REPO_LINKED\"" \
+        "write to '$_C16911_MAIN_RE' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#16911): directory assignment after a double-quoted apostrophe resolves" \
+    "A=\"it's ready\" D=\"$WT_LINKED_DIR\"; echo ok > \"\$D/ok.txt\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
