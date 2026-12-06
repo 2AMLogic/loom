@@ -101,6 +101,7 @@ use crate::telemetry::{
     RepoVisibility, RoleTickActions, RoleTickOutcomeRecord, RoleTickResult, TelemetryEnvelope,
     TelemetryRecord,
 };
+use crate::usage_source::UsageSource;
 
 /// How far outside a tick's `[started_at, ended_at]` window a transcript's
 /// mtime may fall and still be attributed to it.
@@ -275,6 +276,33 @@ pub struct LaunchOutput {
     /// the invocation's region only — a launch on the static path writes no
     /// marker, so the whole per-role log's last one was an earlier tick's.
     pub(crate) metered_backstop: bool,
+    /// Only Agy and Pi use the launch stream itself as their usage store.
+    stream_usage: Option<InvocationUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InvocationUsage {
+    Agy(Option<Vec<ModelUsageTotals>>),
+    Pi(Vec<crate::pi_usage::PiMessageUsage>),
+}
+
+impl InvocationUsage {
+    fn rows(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<ModelUsageTotals>, UsageMissing> {
+        match self {
+            Self::Agy(rows) => rows.clone(),
+            Self::Pi(messages) => crate::pi_usage::fold_messages(
+                messages
+                    .iter()
+                    .filter(|msg| start <= msg.at && msg.at <= end)
+                    .cloned(),
+            ),
+        }
+        .ok_or(UsageMissing::NoAttributableUsage)
+    }
 }
 
 impl LaunchOutput {
@@ -288,12 +316,29 @@ impl LaunchOutput {
         let region = crate::usage_source::invocation_region(output)
             .collect::<Vec<_>>()
             .join("\n");
+        let launch = crate::launch_record::last_launch_runtime(&region);
+        let resolved_runtime = crate::launch_record::last_resolved_runtime(&region);
+        let runtime = crate::usage_source::resolved_usage_runtime(
+            launch.as_ref().map(|record| record.runtime.as_str()),
+            resolved_runtime.clone(),
+        );
+        let stream_usage = match UsageSource::for_runtime(runtime.as_deref()) {
+            UsageSource::AgyLaunchStream => Some(InvocationUsage::Agy(
+                crate::agy_usage::results_in_stream(output)
+                    .and_then(crate::agy_usage::fold_launches),
+            )),
+            UsageSource::PiLaunchStream => {
+                Some(InvocationUsage::Pi(crate::pi_usage::messages_in_stream(output, None)))
+            }
+            _ => None,
+        };
         Self {
             codex_session_id: crate::usage_source::role_tick_codex_session_id(output),
             opencode_session_ids: crate::usage_source::native_session_ids(&region).opencode,
             evidence: crate::usage_source::SessionEvidence::of(Some(&region)),
-            launch: crate::launch_record::last_launch_runtime(&region),
-            resolved_runtime: crate::launch_record::last_resolved_runtime(&region),
+            launch,
+            resolved_runtime,
+            stream_usage,
             metered_backstop: region_records_metered_backstop(&region),
         }
     }
@@ -1212,15 +1257,23 @@ fn emit_correlated(
                 return (None, Some(UsageMissing::NoStepLog));
             }
             let log = tick.step_log.as_deref().unwrap_or(&role_log);
-            return match crate::usage_source::native_close_usage(
-                usage_runtime_name.as_deref(),
-                &tick.root,
-                tick.step_item,
-                log,
-                Some((tick.started_at, tick.ended_at)),
-                &session_ids,
-                evidence,
-            ) {
+            let usage = match (tick.step_log.as_ref(), source) {
+                (None, UsageSource::AgyLaunchStream | UsageSource::PiLaunchStream) => output
+                    .stream_usage
+                    .as_ref()
+                    .ok_or(UsageMissing::StoreUnreadable)
+                    .and_then(|stream| stream.rows(tick.started_at, tick.ended_at)),
+                _ => crate::usage_source::native_close_usage(
+                    usage_runtime_name.as_deref(),
+                    &tick.root,
+                    tick.step_item,
+                    log,
+                    Some((tick.started_at, tick.ended_at)),
+                    &session_ids,
+                    evidence,
+                ),
+            };
+            return match usage {
                 // Native stores expose model totals, not Claude actions. No
                 // reader returns an empty row set (#15911), but a spawned run
                 // that read one still says so rather than journal nothing.

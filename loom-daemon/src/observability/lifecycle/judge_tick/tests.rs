@@ -113,3 +113,118 @@ fn observe_reads_the_live_journal_without_consuming_it() {
     // With no journal attached at all, nothing was observed.
     assert!(!observe(root, None).found_work);
 }
+
+#[test]
+fn judge_log_cursor_parses_only_appended_records_skips_unchanged_and_resets_on_truncation() {
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("role-judge.log");
+    let marker = crate::launch_record::RUNTIME_RESOLVED_MARKER;
+    let first = format!(
+        "{marker}claude\nLOOM_STEP_OUTCOME role=judge target=1 class=noop reason=first_reason\n"
+    );
+    std::fs::write(&log, &first).unwrap();
+    let first_len = first.len() as u64;
+    let cache = Mutex::new(JudgeLogCursorCache::default());
+
+    // 1. Initial read parses the whole file once.
+    assert_eq!(session_reason_for_log_in(&cache, &log).as_deref(), Some("first_reason"));
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 1);
+        assert_eq!(guard.bytes_parsed, first_len);
+    }
+
+    // 2. Unchanged file: never opened (chmod 000 + open count check).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    assert_eq!(session_reason_for_log_in(&cache, &log).as_deref(), Some("first_reason"));
+    assert_eq!(cache.lock().unwrap().opens, 1, "unchanged judge log must not be opened");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // 3a. Appended new tick marker without outcome clears the previous tick's reason.
+    let second = format!("{marker}claude\nprose\n");
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(second.as_bytes()).unwrap();
+    }
+    assert_eq!(session_reason_for_log_in(&cache, &log), None);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 2);
+        assert_eq!(guard.bytes_parsed, first_len + second.len() as u64);
+    }
+
+    // 3b. Appended outcome line parses only new bytes and matches full parse.
+    let third = "LOOM_STEP_OUTCOME role=judge target=2 class=noop reason=already_judged\n";
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(third.as_bytes()).unwrap();
+    }
+    let got = session_reason_for_log_in(&cache, &log);
+    let full = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(got, session_reason(&full));
+    assert_eq!(got.as_deref(), Some("already_judged"));
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 3);
+        assert_eq!(guard.bytes_parsed, first_len + second.len() as u64 + third.len() as u64);
+    }
+
+    // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
+    let rotated = format!(
+        "{marker}claude\nLOOM_STEP_OUTCOME role=judge target=3 class=noop reason=rotated\n"
+    );
+    assert!((rotated.len() as u64) < std::fs::metadata(&log).unwrap().len());
+    std::fs::write(&log, &rotated).unwrap();
+    let got_trunc = session_reason_for_log_in(&cache, &log);
+    assert_eq!(got_trunc, session_reason(&rotated));
+    assert_eq!(got_trunc.as_deref(), Some("rotated"));
+    assert_eq!(cache.lock().unwrap().opens, 4);
+}
+
+#[test]
+fn regrown_judge_log_uses_current_outcome_before_unchanged_padding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("role-judge.log");
+    let cache = Mutex::new(JudgeLogCursorCache::default());
+    let marker = crate::launch_record::RUNTIME_RESOLVED_MARKER;
+    let body = |reason| {
+        format!(
+            "{marker}codex\nLOOM_STEP_OUTCOME role=judge reason={reason}\n{}\n",
+            "p".repeat(100)
+        )
+    };
+    std::fs::write(&path, body("old")).unwrap();
+    assert_eq!(session_reason_for_log_in(&cache, &path).as_deref(), Some("old"));
+    let rewritten = body("new") + "done\n";
+    std::fs::write(&path, &rewritten).unwrap();
+    assert_eq!(session_reason_for_log_in(&cache, &path), session_reason(&rewritten));
+    assert_eq!(session_reason_for_log_in(&cache, &path).as_deref(), Some("new"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn append_io_includes_cursor_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("role-judge.log");
+    std::fs::write(&path, format!("{}codex\n", crate::launch_record::RUNTIME_RESOLVED_MARKER))
+        .unwrap();
+    let cache = Mutex::new(JudgeLogCursorCache::default());
+    crate::observability::ops::quota::tail::assert_bounded_append_io(&path, || {
+        assert_eq!(session_reason_for_log_in(&cache, &path), None);
+        assert!(cache
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&path.canonicalize().unwrap()));
+    });
+}
