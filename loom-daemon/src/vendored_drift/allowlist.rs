@@ -341,7 +341,7 @@ pub fn render_finding(f: &Finding, label: &str) -> String {
 }
 
 /// The one-line verdict. With findings it is the FAIL form and names the
-/// first divergence in vendored file order.
+/// first diverging function in vendored file order when one is known.
 #[must_use]
 pub fn render_summary(findings: &[Finding], pin: &Pin, stats: &Stats, label: &str) -> String {
     if findings.is_empty() {
@@ -357,10 +357,9 @@ pub fn render_summary(findings: &[Finding], pin: &Pin, stats: &Stats, label: &st
     }
     let first = findings
         .iter()
-        .find_map(|f| {
-            f.position()
-                .map(|(name, unit, line)| describe_position(name, unit, line, label))
-        })
+        .filter_map(Finding::position)
+        .min_by_key(|(_, kind, _)| *kind == UnitKind::TopLevel)
+        .map(|(name, unit, line)| describe_position(name, unit, line, label))
         .unwrap_or_else(|| {
             render_finding(&findings[0], label)
                 .trim_start_matches("DRIFT: ")
@@ -467,18 +466,8 @@ struct Loaded {
     stats: Stats,
 }
 
-fn normalize(text: String) -> String {
-    if text.contains("\r\n") {
-        text.replace("\r\n", "\n")
-    } else {
-        text
-    }
-}
-
 fn read_text(path: &Path) -> Result<String> {
-    let raw =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(normalize(raw))
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
 fn could_not_run(reason: anyhow::Error) -> Outcome {
@@ -516,8 +505,8 @@ fn load(
         String::from_utf8(bytes).map_err(|_| anyhow!("the pinned source {origin} is not UTF-8"))?;
     let vendored_units =
         parse_units(&vendored).map_err(|e| anyhow!("{}: {e}", target.vendored_label))?;
-    let source_units = parse_units(&normalize(source_text))
-        .map_err(|e| anyhow!("the pinned source {origin}: {e}"))?;
+    let source_units =
+        parse_units(&source_text).map_err(|e| anyhow!("the pinned source {origin}: {e}"))?;
     let deltas = compare(&vendored_units, &source_units);
     let stats = Stats::of(&vendored_units, &source_units, &deltas);
     Ok(Loaded { pin, deltas, stats })

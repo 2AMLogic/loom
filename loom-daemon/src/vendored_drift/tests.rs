@@ -170,23 +170,12 @@ fn scanner_extracts_file_scope_functions_and_the_rest() {
     let top = &units[0];
     assert_eq!(top.kind, UnitKind::TopLevel);
     assert_eq!(top.line, 7, "first kept top-level line is the TOP= assignment");
-    assert_eq!(
-        top.text,
-        "TOP=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n\
-         _AWK='\n\
-         # not a shell comment\n\
-         function awk_function(   a, b) {\n\
-         \x20   print \"}\"\n\
-         }\n\
-         '\n\
-         if [[ -d \"$TOP\" ]]; then\n\
-         fi\n\
-         TOP_LEVEL_AWK=$(cat <<'AWK'\n\
-         BEGIN { print \"{\" }\n\
-         AWK\n\
-         )\n\
-         outer \"$@\""
-    );
+    // Keep the outer bytes verbatim, including a function defined inside an if.
+    let mut expected = vendored_body();
+    for fun in units.iter().filter(|u| u.kind == UnitKind::Function) {
+        expected = expected.replace(&fun.text, &format!("{}() {{}}", fun.name));
+    }
+    assert_eq!(top.text, expected);
 
     assert_eq!(
         unit(&units, "shared_identical").text,
@@ -223,8 +212,9 @@ fn scanner_handles_dash_heredocs_ansi_c_quotes_continuations_and_arithmetic() {
     let text = "fn() {\n    cat <<-EOF\n\tbody } $x\n\tEOF\n    echo $'a\\'b' \\\n      c\n    (( shift = 1 << 3 ))\n    x=$((1 << 3))\n    y=$(case $z in a) echo a ;; esac)\n}\n";
     let units = parse_units(text).unwrap();
     assert_eq!(names(&units), ["fn"]);
-    assert_eq!(units[0].line, 0, "no top-level code");
-    assert!(units[0].text.is_empty());
+    let top = unit(&units, TOPLEVEL);
+    assert_eq!(top.line, 1);
+    assert_eq!(top.text, "fn() {}\n");
 }
 
 #[test]
@@ -505,25 +495,38 @@ fn adding_or_removing_a_function_fails() {
     let added =
         vendored().replace("outer \"$@\"\n", "brand_new() {\n    echo x\n}\n\nouter \"$@\"\n");
     let findings = judged(&added, SOURCE, &allowlist);
-    assert_eq!(findings.len(), 1);
     assert!(
-        matches!(&findings[0], Finding::Unlisted { delta } if delta.name == "brand_new" && delta.kind == DeltaKind::VendoredOnly)
+        matches!(&findings[0], Finding::Changed { name, side: Side::Vendored, .. } if name == TOPLEVEL)
     );
+    assert_eq!(findings.len(), 2);
+    assert!(
+        matches!(&findings[1], Finding::Unlisted { delta } if delta.name == "brand_new" && delta.kind == DeltaKind::VendoredOnly)
+    );
+
+    let summary =
+        render_summary(&findings, &Pin::parse(&added).unwrap(), &Stats::default(), "guard.sh");
+    assert!(summary.contains("first: function \"brand_new\""), "{summary}");
 
     let removed =
         vendored().replace(&unit(&parse_units(&vendored()).unwrap(), "vendored_only").text, "");
     let findings = judged(&removed, SOURCE, &allowlist);
-    assert_eq!(findings.len(), 1);
-    assert!(matches!(&findings[0], Finding::Stale { entry } if entry.name == "vendored_only"));
-    let line = render_finding(&findings[0], "guard.sh");
+    assert!(
+        matches!(&findings[0], Finding::Changed { name, side: Side::Vendored, .. } if name == TOPLEVEL)
+    );
+    assert_eq!(findings.len(), 2);
+    assert!(matches!(&findings[1], Finding::Stale { entry } if entry.name == "vendored_only"));
+    let line = render_finding(&findings[1], "guard.sh");
     assert!(line.contains("stale allowlist entry `vendored-only vendored_only`"), "{line}");
 
     let removed_modified =
         vendored().replace(&unit(&parse_units(&vendored()).unwrap(), "shared_modified").text, "");
     let findings = judged(&removed_modified, SOURCE, &allowlist);
-    assert_eq!(findings.len(), 1);
+    assert!(
+        matches!(&findings[0], Finding::Changed { name, side: Side::Vendored, .. } if name == TOPLEVEL)
+    );
+    assert_eq!(findings.len(), 2);
     assert!(matches!(
-        &findings[0],
+        &findings[1],
         Finding::KindChanged { delta, recorded }
             if delta.name == "shared_modified"
                 && delta.kind == DeltaKind::SourceOnly
@@ -536,11 +539,14 @@ fn a_gained_function_changes_kind() {
     let gained = vendored()
         .replace("outer \"$@\"\n", "source_only() {\n    echo local take\n}\n\nouter \"$@\"\n");
     let findings = judged(&gained, SOURCE, &baseline_allowlist());
-    assert_eq!(findings.len(), 1);
     assert!(
-        matches!(&findings[0], Finding::KindChanged { delta, recorded } if delta.name == "source_only" && delta.kind == DeltaKind::Modified && *recorded == DeltaKind::SourceOnly)
+        matches!(&findings[0], Finding::Changed { name, side: Side::Vendored, .. } if name == TOPLEVEL)
     );
-    let line = render_finding(&findings[0], "guard.sh");
+    assert_eq!(findings.len(), 2);
+    assert!(
+        matches!(&findings[1], Finding::KindChanged { delta, recorded } if delta.name == "source_only" && delta.kind == DeltaKind::Modified && *recorded == DeltaKind::SourceOnly)
+    );
+    let line = render_finding(&findings[1], "guard.sh");
     assert!(line.contains("now is modified, but is allowlisted as source-only"), "{line}");
 }
 
@@ -704,6 +710,44 @@ fn check_passes_on_main_and_fails_on_a_hand_edit_of_the_vendored_copy() {
     assert_eq!(again.exit_code(), EXIT_OK, "{again:?}");
 }
 
+/// Exercise the same entry points as CI, starting with an empty reviewed delta.
+fn check_top_level_edit(source: &str, edited: &str) {
+    let pin = pin_line(source);
+    let fx = Fixture::new(&format!("{pin}\n{source}"));
+    let mut fetch = |_: &Pin| Ok(source.as_bytes().to_vec());
+    let base = write_allowlist(&fx.target(), SourceSpec::Fetch, &mut fetch);
+    assert_eq!(base.exit_code(), EXIT_OK, "{base:?}");
+    assert!(Allowlist::parse(&std::fs::read_to_string(&fx.allowlist_path).unwrap())
+        .unwrap()
+        .entries
+        .is_empty());
+    fx.set_vendored(&format!("{pin}\n{edited}"));
+    let changed = check(&fx.target(), SourceSpec::Fetch, &mut fetch);
+    assert_eq!(changed.exit_code(), EXIT_DRIFT, "{changed:?}");
+    assert!(changed.stderr().contains("top-level code"));
+}
+
+#[test]
+fn moving_a_definition_across_its_call_is_drift() {
+    check_top_level_edit(
+        "announce() { echo ready; }\nannounce\n",
+        "announce\nannounce() { echo ready; }\n",
+    );
+}
+
+#[test]
+fn top_level_heredocs_and_multiline_quotes_keep_literal_whitespace() {
+    let source = "cat <<'END'\napple\n\npear  \nEND\nvalue='first\nsecond \n'\n";
+    for edited in [
+        source.replace("apple\n\n", "apple\n"),
+        source.replace("pear  ", "pear"),
+        source.replace("second ", "second"),
+        source.replace("apple\n", "apple\r\n"),
+    ] {
+        check_top_level_edit(source, &edited);
+    }
+}
+
 #[test]
 fn check_fails_closed_when_the_pin_is_unreachable() {
     let fx = Fixture::new(&vendored());
@@ -796,6 +840,42 @@ fn write_allowlist_shrinks_to_empty_once_the_copy_is_re_vendored() {
 // ---------------------------------------------------------------------------
 // Fetch layer
 // ---------------------------------------------------------------------------
+
+#[test]
+fn release_tag_must_exist_and_peel_to_the_pinned_commit() {
+    use crate::test_git_helpers::{commit_file, run};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    run(repo, &["init", "-q"]);
+    let mut pin = Pin::parse(&vendored()).unwrap();
+    pin.commit = commit_file(repo, "guard.sh", SOURCE, "source");
+    run(repo, &["tag", "lightweight"]);
+    run(repo, &["tag", "-a", "release/v1", "-m", "annotated release"]);
+    let remote = repo.to_str().unwrap();
+    for tag in ["lightweight", "release/v1"] {
+        pin.tag = tag.to_string();
+        super::fetch::verify_release_tag(&pin, remote).unwrap();
+    }
+    run(repo, &["branch", "only-a-branch"]);
+    for tag in ["missing", "only-a-branch", "release/v1^{}"] {
+        pin.tag = tag.to_string();
+        assert!(super::fetch::verify_release_tag(&pin, remote).is_err());
+    }
+    let original = pin.commit.clone();
+    commit_file(repo, "notes", "same source, new commit", "retag");
+    run(repo, &["tag", "-f", "lightweight"]);
+    pin.tag = "lightweight".to_string();
+    assert!(super::fetch::verify_release_tag(&pin, remote)
+        .unwrap_err()
+        .to_string()
+        .contains(&original));
+    pin.tag = "release/v1".to_string();
+    pin.commit = run(repo, &["rev-parse", "refs/tags/release/v1"]);
+    assert!(super::fetch::verify_release_tag(&pin, remote)
+        .unwrap_err()
+        .to_string()
+        .contains("resolves to"));
+}
 
 #[test]
 fn fetch_returns_the_body_on_a_success_status() {

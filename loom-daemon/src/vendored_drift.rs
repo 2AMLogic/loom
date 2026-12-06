@@ -25,14 +25,14 @@
 //!
 //! 1. Reads the pin. No pin, a malformed pin, or a pin outside the leading
 //!    comment block is a failure, never a skip.
-//! 2. Fetches the source at exactly the pinned commit and refuses it unless
-//!    its sha256 is the pinned digest, so a moved tag, a rewritten file or a
-//!    tampered transport cannot pass.
+//! 2. Verifies the release tag resolves to the pinned commit, fetches the file
+//!    at that commit and checks its bytes against the pinned sha256.
 //! 3. Splits both files into units with a quote-, comment- and heredoc-aware
 //!    scanner: every file-scope shell function (by name), plus one
-//!    `<toplevel>` unit for the code outside functions (comment-only and blank
-//!    lines dropped). A function the vendored copy lacks is a `source-only`
-//!    unit, so an upstream addition is drift too.
+//!    `<toplevel>` unit preserving the code outside functions and their definition
+//!    order (only the leading comment header is omitted). A function the
+//!    vendored copy lacks is a `source-only` unit, so an upstream addition
+//!    is drift too.
 //! 4. Compares unit text byte for byte. A unit that differs is allowed only
 //!    when the allowlist beside the file names it under the same kind **and**
 //!    records the sha256 of each side's current text. The allowlist is
@@ -98,7 +98,7 @@ pub const EXIT_COULD_NOT_RUN: i32 = 2;
 pub struct Pin {
     /// `owner/repo` of the owning repository.
     pub repo: String,
-    /// Release tag, for humans. The commit is what gets fetched.
+    /// Release tag that must resolve to the pinned commit on a live fetch.
     pub tag: String,
     /// Full 40-hex commit SHA.
     pub commit: String,
@@ -276,12 +276,12 @@ pub struct Unit {
     pub text: String,
 }
 
-/// Split `text` (a bash file, LF line endings) into its units, in file order:
+/// Split `text` (a bash file) into its units, in file order:
 /// every function defined at file scope — directly, inside a brace group, or
 /// inside a compound command such as a top-level `if` — plus one
-/// `<toplevel>` unit holding the remaining code with comment-only and blank
-/// lines dropped. A function defined inside another function is part of that
-/// function's text, not a unit.
+/// `<toplevel>` unit holding the remaining bytes after the leading comment
+/// header, with a named placeholder for each definition. Each function's text
+/// includes any nested functions.
 ///
 /// Fails on anything the scanner cannot close (an unterminated function,
 /// quote or heredoc, unbalanced braces) and on a duplicate function name:
@@ -363,9 +363,9 @@ struct Lexer<'a> {
     brace: i64,
     active: Option<ActiveFn>,
     functions: Vec<Unit>,
-    top_ranges: Vec<(usize, usize)>,
+    top_text: String,
+    first_code: usize,
     top_start: usize,
-    comments: Vec<(usize, usize)>,
 }
 
 fn is_ident(b: u8) -> bool {
@@ -378,6 +378,16 @@ fn is_space(b: u8) -> bool {
 
 impl<'a> Lexer<'a> {
     fn new(text: &'a str) -> Self {
+        // The vendored header carries the pin and provenance comments. From the
+        // first statement onward, even a blank line can be shell literal data.
+        let first_code = text
+            .split_inclusive('\n')
+            .take_while(|line| {
+                let trimmed = line.trim_start_matches([' ', '\t', '\r', '\n']);
+                trimmed.is_empty() || trimmed.starts_with('#')
+            })
+            .map(str::len)
+            .sum();
         Self {
             text,
             b: text.as_bytes(),
@@ -390,9 +400,9 @@ impl<'a> Lexer<'a> {
             brace: 0,
             active: None,
             functions: Vec::new(),
-            top_ranges: Vec::new(),
-            top_start: 0,
-            comments: Vec::new(),
+            top_text: String::new(),
+            first_code,
+            top_start: first_code,
         }
     }
 
@@ -408,7 +418,7 @@ impl<'a> Lexer<'a> {
 
     fn run(&mut self) -> Result<()> {
         let n = self.b.len();
-        let mut i = 0;
+        let mut i = self.first_code;
         while i < n {
             let layer = match self.stack.last() {
                 Some(Ctx::Heredoc { .. }) => Layer::Heredoc,
@@ -458,8 +468,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn finish(mut self) -> Result<Vec<Unit>> {
-        let n = self.b.len();
-        self.top_ranges.push((self.top_start, n));
+        self.top_text.push_str(&self.text[self.top_start..]);
         let mut units = std::mem::take(&mut self.functions);
         let mut seen = BTreeSet::new();
         for u in &units {
@@ -468,38 +477,15 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let mut lines: Vec<String> = Vec::new();
-        let mut first_line = 0;
-        for &(start, end) in &self.top_ranges {
-            let base = self.line_of(start);
-            let mut offset = 0;
-            for (idx, line) in self.text[start..end].split('\n').enumerate() {
-                let line_start = start + offset;
-                offset += line.len() + 1;
-                let mut kept = line.as_bytes().to_vec();
-                for &(cs, ce) in &self.comments {
-                    let a = cs.max(line_start);
-                    let z = ce.min(line_start + line.len());
-                    if a < z {
-                        kept[a - line_start..z - line_start].fill(b' ');
-                    }
-                }
-                let kept = String::from_utf8_lossy(&kept);
-                let kept = kept.trim_end();
-                if kept.is_empty() {
-                    continue;
-                }
-                if first_line == 0 {
-                    first_line = base + idx;
-                }
-                lines.push(kept.to_string());
-            }
-        }
         units.push(Unit {
             kind: UnitKind::TopLevel,
             name: TOPLEVEL.to_string(),
-            line: first_line,
-            text: lines.join("\n"),
+            line: if self.top_text.is_empty() {
+                0
+            } else {
+                self.line_of(self.first_code)
+            },
+            text: self.top_text,
         });
         units.sort_by_key(|u| u.line);
         Ok(units)
@@ -567,11 +553,7 @@ impl<'a> Lexer<'a> {
                 self.stack.push(Ctx::AnsiC);
                 i + 2
             }
-            b'#' if self.comment_starts(i) => {
-                let eol = self.line_end(i);
-                self.comments.push((i, eol));
-                eol
-            }
+            b'#' if self.comment_starts(i) => self.line_end(i),
             b'<' => self.heredoc_or_plain(i),
             b'\n' => {
                 if let Some((delim, dash)) = self.pending_heredocs.pop_front() {
@@ -726,6 +708,9 @@ impl<'a> Lexer<'a> {
     }
 
     fn finish_function(&mut self, f: ActiveFn, end: usize) {
+        self.top_text.push_str(&self.text[self.top_start..f.start]);
+        self.top_text.push_str(&f.name);
+        self.top_text.push_str("() {}");
         self.functions.push(Unit {
             kind: UnitKind::Function,
             name: f.name,
@@ -913,7 +898,6 @@ impl<'a> Lexer<'a> {
         } else {
             FnBody::Paren
         };
-        self.top_ranges.push((self.top_start, s));
         self.active = Some(ActiveFn {
             name: name.to_string(),
             start: s,

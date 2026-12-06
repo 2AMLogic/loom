@@ -55,9 +55,8 @@ pub(crate) struct DriftArgs {
     #[arg(long, value_name = "PATH")]
     allowlist: Option<PathBuf>,
 
-    /// Read the pinned source from this file instead of fetching it. Its
-    /// sha256 must still be the pinned digest, so this changes the transport
-    /// only — an offline or cached copy of the pin, never a way around it.
+    /// Read a local source file and verify its pinned sha256 offline.
+    /// Omit this option to verify the live release tag and fetch the source.
     #[arg(long, value_name = "PATH")]
     source: Option<PathBuf>,
 }

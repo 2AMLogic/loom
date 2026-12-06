@@ -7,6 +7,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 
 use super::Pin;
+use crate::fleet_sync::checkout_ff::git;
+use std::path::Path;
 
 const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const FETCH_ATTEMPTS: u32 = 3;
@@ -18,7 +20,44 @@ const FETCH_BACKOFF: Duration = Duration::from_secs(1);
 /// 5xx answers are retried; a 404 is final — the pin names something that
 /// does not exist.
 pub fn fetch_pinned(pin: &Pin) -> Result<Vec<u8>> {
+    verify_release_tag(pin, &format!("https://github.com/{}.git", pin.repo))?;
     block_on_thread(fetch_url(pin.raw_url(), FETCH_ATTEMPTS, FETCH_BACKOFF))?
+}
+
+/// Git advertises a lightweight tag directly and an annotated tag's target
+/// under its peeled ref. Request both exact names in one read.
+pub(super) fn verify_release_tag(pin: &Pin, remote: &str) -> Result<()> {
+    let tag = format!("refs/tags/{}", pin.tag);
+    git::ok_as("vendored_drift", Path::new("."), &["check-ref-format", &tag], FETCH_TIMEOUT)
+        .map_err(|_| anyhow!("invalid release tag {}", pin.tag))?;
+    let peeled = format!("{tag}^{{}}");
+    let listing = git::ok_as(
+        "vendored_drift",
+        Path::new("."),
+        &[
+            "ls-remote",
+            "--exit-code",
+            "--tags",
+            "--",
+            remote,
+            &tag,
+            &peeled,
+        ],
+        FETCH_TIMEOUT,
+    )
+    .map_err(|_| anyhow!("pin unreachable: cannot resolve tag {} in {}", pin.tag, pin.repo))?;
+    let mut refs = listing.lines().filter_map(|row| row.split_once('\t'));
+    let (direct, _) = refs
+        .clone()
+        .find(|(_, name)| *name == tag)
+        .ok_or_else(|| anyhow!("pin unreachable: missing tag {tag}"))?;
+    let target = refs
+        .find(|(_, name)| *name == peeled)
+        .map_or(direct, |(sha, _)| sha);
+    if target != pin.commit {
+        bail!("tag {tag} resolves to {target}, expected {}", pin.commit);
+    }
+    Ok(())
 }
 
 /// GET `url`, up to `attempts` times, sleeping `backoff * attempt` between
