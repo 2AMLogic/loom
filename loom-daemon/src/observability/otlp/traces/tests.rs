@@ -196,6 +196,8 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         // And what the tick read (#15864).
         assert_eq!(count("loom.ratification.settled"), 0);
         assert_eq!(count("loom.ratification.read"), 0);
+        // And how many reviews a marker that landed meanwhile kept off the PR (#16859).
+        assert_eq!(count("loom.ratification.superseded"), 0);
     }
     assert_eq!(
         nonzero,
@@ -213,6 +215,66 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         "/fixture/private-prompt-path",
     ] {
         assert!(!wire.contains(private));
+    }
+}
+
+/// #16859: the per-key `ratification_lane.key` span is the one that says
+/// which PR was minted, so its repo, PR, head, key and outcome must survive
+/// every allowlist between the lane and the store: the record's own bound,
+/// the OTLP encoder and the gateway collector's span `keep_keys`.
+#[test]
+fn ratification_key_span_attributes_survive_export() {
+    use crate::role_runner::ratification_lane::{key_span, Key};
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let record = key_span(
+        "example-org/part-repo",
+        810,
+        &head.to_ascii_uppercase(),
+        Key::Ee,
+        "superseded",
+        Utc::now(),
+    );
+    let expected = [
+        ("loom.repo", "example-org/part-repo"),
+        ("loom.pr_number", "810"),
+        ("loom.head_sha", head),
+        ("loom.ratification.key", "ee"),
+        ("loom.ratification.outcome", "superseded"),
+    ];
+    for (key, value) in expected {
+        assert_eq!(record.clone().bounded().attributes[key], value, "bounding lost {key}");
+    }
+    let request = build_traces_request(&[TelemetryEnvelope::new(
+        "host",
+        TelemetryRecord::Span(record),
+    )])
+    .unwrap();
+    let wire = request.encode_to_vec();
+    let json =
+        serde_json::to_value(ExportTraceServiceRequest::decode(wire.as_slice()).unwrap()).unwrap();
+    let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["name"], "ratification_lane.key");
+    let attrs = span["attributes"].as_array().unwrap();
+    for (key, value) in expected {
+        assert!(
+            attrs
+                .iter()
+                .any(|pair| pair["key"] == key && pair["value"]["stringValue"] == value),
+            "OTLP lost {key}"
+        );
+    }
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+    for (key, _) in expected {
+        assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
     }
 }
 
