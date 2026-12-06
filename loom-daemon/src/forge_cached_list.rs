@@ -3,7 +3,7 @@
 //! # Why this exists
 //!
 //! The daemon's polling loops already read issue lists nearly for free via
-//! [`crate::forge_listing::list_issues_cached`] — a REST `GET` with
+//! [`crate::forge_listing::list_issues_cached_as`] — a REST `GET` with
 //! `If-None-Match` that a matching ETag answers with a **304 at zero
 //! rate-limit cost**. Agent role prompts never had that: their `gh issue list`
 //! / `gh pr list` invocations are **GraphQL**, which has no conditional-request
@@ -14,7 +14,7 @@
 //! This module exposes that same ETag/REST/304 mechanism to agents as
 //! `loom-daemon forge issue list --cached …` / `forge pr list --cached …`,
 //! backed by the **disk-persistent** variant
-//! [`crate::forge_listing::list_issues_cached_persistent`] (agents run each
+//! [`crate::forge_listing::list_issues_cached_persistent_as`] (agents run each
 //! query as a fresh short-lived process, so the ETag must survive process
 //! exit for the second reader to get a free `304`).
 //!
@@ -127,7 +127,7 @@ fn default_fetcher(labels: &str, state: &str, repo: Option<&str>) -> Option<Cach
     // cwd whenever `cwd` is `None` here (Command::current_dir is simply never
     // called, so the OS default applies) — so passing it through explicitly
     // changes nothing about *what gh requests*. What it fixes is the
-    // disk-persistent cache KEY: `list_issues_cached_persistent` needs the
+    // disk-persistent cache KEY: `list_issues_cached_persistent_as` needs the
     // real cwd to resolve which repo's git remote (and therefore which repo)
     // this query is actually for, so two hosts/repos sharing a label
     // convention never collide on the same on-disk cache file.
@@ -135,21 +135,6 @@ fn default_fetcher(labels: &str, state: &str, repo: Option<&str>) -> Option<Cach
     let gh = Path::new(&gh_bin);
     list_issues_cached_persistent_as("agent_cached_list", gh, cwd.as_deref(), repo, labels, state)
         .ok()
-}
-
-/// [`build_output`] against an explicit `gh`, recorded against `caller` in
-/// `forge_call_stats` — the agent `gh` front's in-process entry (#10331).
-#[must_use]
-pub fn build_output_via(
-    caller: &'static str,
-    entity: &str,
-    args: &[String],
-    gh_bin: &Path,
-) -> Option<String> {
-    let cwd = std::env::current_dir().ok();
-    build_output(entity, args, &|labels, state, repo| {
-        list_issues_cached_persistent_as(caller, gh_bin, cwd.as_deref(), repo, labels, state).ok()
-    })
 }
 
 /// Core, side-effect-free (given the `fetch` closure) pipeline: parse → fetch →

@@ -524,23 +524,11 @@ pub fn parent_repo_of(worktree: &Path) -> Option<PathBuf> {
 }
 
 /// The `origin` remote URL of `worktree`, or `None` (no origin / git failed).
+/// The shared cached read (#16638): asked once per root, again when the
+/// checkout's config changes.
 #[must_use]
 pub fn origin_url(worktree: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if url.is_empty() {
-        None
-    } else {
-        Some(url)
-    }
+    crate::git_utils::origin_url(worktree)
 }
 
 /// The `owner/repo` for a GitHub `origin` URL, shared with every other

@@ -2,6 +2,10 @@
 //! back off its own `loom.runtime.run` span — for every runtime, since the
 //! launcher is the one that knows, and for every close, since the journal is
 //! the one that copies it.
+//!
+//! #16598: the same close carries `loom.pool.key`, the API-key pool label the
+//! launch selected, on the same rule — read off the attempt's own run span,
+//! whatever became of the attempt and whatever model it launched.
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
@@ -12,7 +16,7 @@ use crate::observability::lifecycle::{
     attributes, role_command, role_invocation, RoleSlot, ROLE_CONTEXT,
 };
 use crate::role_runner::RoleTickOutcome;
-use crate::telemetry::trace::journal::role_model::MODEL;
+use crate::telemetry::trace::journal::role_model::{MODEL, POOL_KEY};
 use crate::telemetry::trace::{
     journal::Journal, store::TraceStore, SpanName, SpanRecord, SpanStatus, TraceContext,
 };
@@ -159,16 +163,41 @@ fn step_attempt(
     execution: &str,
     runtime: &str,
     model: Option<&str>,
+    pool_key: Option<&str>,
     finish_run: bool,
 ) -> (tempfile::TempDir, Span) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
-    std::fs::write(
-        dir.path().join(".loom/config.json"),
-        r#"{"observability":{"enabled":true,"exporter":"otlp","endpoint":"http://127.0.0.1:4318"}}"#,
-    )
-    .unwrap();
+    let dir = traced_root();
     let sweep = begin(dir.path(), execution, SpanName::Sweep, TraceAttributes::new()).unwrap();
+    step_launch(&sweep, runtime, model, pool_key, finish_run);
+    (dir, sweep)
+}
+
+/// The launch's `loom.runtime.run` attributes, as `worker_spawn` opens them:
+/// the runtime, and the model and API-key pool label it resolved, if any.
+fn launch_attributes(
+    runtime: &str,
+    model: Option<&str>,
+    pool_key: Option<&str>,
+) -> TraceAttributes {
+    let mut launch = attributes(&[("loom.runtime", runtime)]);
+    if let Some(model) = model {
+        launch.insert(MODEL.into(), model.into());
+    }
+    if let Some(pool_key) = pool_key {
+        launch.insert(POOL_KEY.into(), pool_key.into());
+    }
+    launch
+}
+
+/// Open a step's attempt under `sweep` — the shape `sweep-checkpoint begin`
+/// journals — and the launcher's run span under it. The attempt, still open.
+fn step_launch(
+    sweep: &Span,
+    runtime: &str,
+    model: Option<&str>,
+    pool_key: Option<&str>,
+    finish_run: bool,
+) -> Span {
     let begun = checkpoint_begin_observation(
         &sweep.journal,
         sweep.context(),
@@ -180,20 +209,43 @@ fn step_attempt(
         "o/r",
     )
     .unwrap();
-    let mut launch = attributes(&[("loom.runtime", runtime)]);
-    if let Some(model) = model {
-        launch.insert(MODEL.into(), model.into());
-    }
-    let run = Span {
+    let attempt = Span {
         journal: sweep.journal.clone(),
         active: begun,
-    }
-    .child(SpanName::RuntimeRun, launch)
-    .unwrap();
+    };
+    let run = attempt
+        .child(SpanName::RuntimeRun, launch_attributes(runtime, model, pool_key))
+        .unwrap();
     if finish_run {
         run.finish("success", SpanStatus::Ok);
     }
-    (dir, sweep)
+    attempt
+}
+
+/// A second attempt under the same sweep, opened beside the first. The
+/// checkpoint open supersedes an active attempt of the same role, which a
+/// real retry never meets (it is a new step), so this journals the step's
+/// shape directly.
+fn sibling_attempt(
+    sweep: &Span,
+    runtime: &str,
+    model: Option<&str>,
+    pool_key: Option<&str>,
+    finish_run: bool,
+) -> Span {
+    let step = attributes(&[("loom.phase", "builder"), ("loom.role", "builder")]);
+    let attempt = sweep
+        .child(SpanName::Phase, step.clone())
+        .unwrap()
+        .child(SpanName::RoleAttempt, step)
+        .unwrap();
+    let run = attempt
+        .child(SpanName::RuntimeRun, launch_attributes(runtime, model, pool_key))
+        .unwrap();
+    if finish_run {
+        run.finish("success", SpanStatus::Ok);
+    }
+    attempt
 }
 
 fn step_attempt_span(sweep: &Span) -> SpanRecord {
@@ -210,7 +262,7 @@ fn step_attempt_span(sweep: &Span) -> SpanRecord {
 #[test]
 fn a_step_attempt_swept_by_its_sweep_close_carries_the_run_spans_model() {
     for (runtime, model) in [("opencode", "glm-5.4"), ("claude", "sonnet")] {
-        let (dir, sweep) = step_attempt("step-observed", runtime, Some(model), true);
+        let (dir, sweep) = step_attempt("step-observed", runtime, Some(model), None, true);
         let observed = StepEndObserved {
             result: "success".into(),
             runtime: Some(runtime.into()),
@@ -238,7 +290,7 @@ fn a_step_attempt_swept_by_its_sweep_close_carries_the_run_spans_model() {
 
     // A close that observed nothing (a kill, a lost step) still names the
     // launch, from a run span that is still open.
-    let (dir, sweep) = step_attempt("step-unobserved", "opencode", Some("glm-5.4"), false);
+    let (dir, sweep) = step_attempt("step-unobserved", "opencode", Some("glm-5.4"), None, false);
     finish_execution(
         dir.path(),
         "step-unobserved",
@@ -251,7 +303,7 @@ fn a_step_attempt_swept_by_its_sweep_close_carries_the_run_spans_model() {
     assert_eq!(attempt.attributes["loom.model"], "glm-5.4");
 
     // Recovery's own close of a whole abandoned journal.
-    let (_dir, sweep) = step_attempt("step-abandoned", "opencode", Some("glm-5.4"), true);
+    let (_dir, sweep) = step_attempt("step-abandoned", "opencode", Some("glm-5.4"), None, true);
     sweep
         .journal
         .finish_abandoned(|_| true, attributes(&[("loom.result", "process_lost")]))
@@ -261,7 +313,7 @@ fn a_step_attempt_swept_by_its_sweep_close_carries_the_run_spans_model() {
     assert_eq!(attempt.attributes["loom.model"], "glm-5.4");
 
     // A launch that named none leaves the swept attempt without one.
-    let (dir, sweep) = step_attempt("step-unnamed", "opencode", None, true);
+    let (dir, sweep) = step_attempt("step-unnamed", "opencode", None, None, true);
     finish_execution(dir.path(), "step-unnamed", "success", TraceAttributes::new()).unwrap();
     let attempt = step_attempt_span(&sweep);
     assert!(!attempt.attributes.contains_key("loom.model"));
@@ -271,7 +323,7 @@ fn a_step_attempt_swept_by_its_sweep_close_carries_the_run_spans_model() {
 /// opened; one that launched first closes the same way.
 #[test]
 fn finish_attempt_carries_the_run_spans_model() {
-    let (_dir, sweep) = step_attempt("step-rejected", "opencode", Some("glm-5.4"), true);
+    let (_dir, sweep) = step_attempt("step-rejected", "opencode", Some("glm-5.4"), None, true);
     let active = sweep
         .journal
         .active()
@@ -287,6 +339,165 @@ fn finish_attempt_carries_the_run_spans_model() {
     let attempt = step_attempt_span(&sweep);
     assert_eq!(attempt.attributes["loom.model"], "glm-5.4");
     assert_eq!(attempt.attributes["loom.attempt.worked"], "false");
+}
+
+/// #16598: a role-runner tick's own close carries `loom.pool.key`, the API-key
+/// pool label its launch selected, beside the outcome — for the launch that
+/// succeeded and the one the provider refused alike.
+#[test]
+#[serial_test::serial]
+fn a_standalone_attempt_carries_the_pool_key_of_its_launch_however_it_ended() {
+    let dir = traced_root();
+    let (_, trace) = role_invocation(dir.path(), "builder", || {
+        launch_run(
+            "opencode",
+            launch_attributes("opencode", Some("glm-5.4"), Some("zai-seat-a")),
+            true,
+        );
+        RoleTickOutcome::Success
+    });
+    let trace = trace.expect("a launched tick returns its trace");
+    let spans = drained(dir.path(), &trace);
+    let attempt = attempt_of(&spans, &trace.context);
+    assert_eq!(attempt.attributes["loom.result"], "success");
+    assert_eq!(attempt.attributes["loom.pool.key"], "zai-seat-a");
+    assert_eq!(attempt.attributes["loom.model"], "glm-5.4");
+    // The key is the allowlist's own, so export keeps it.
+    assert_eq!(attempt.clone().bounded().attributes["loom.pool.key"], "zai-seat-a");
+
+    // The launch the provider refused: the attempt still names the seat.
+    let dir = traced_root();
+    let (_, trace) = role_invocation(dir.path(), "builder", || {
+        launch_run(
+            "opencode",
+            launch_attributes("opencode", Some("glm-5.4"), Some("zai-seat-a")),
+            false,
+        );
+        note_role_failure(step::PROVIDER_EXHAUSTED.failure(Some(1)));
+        RoleTickOutcome::Failure("provider exhausted".into())
+    });
+    let trace = trace.unwrap();
+    let spans = drained(dir.path(), &trace);
+    let attempt = attempt_of(&spans, &trace.context);
+    assert_eq!(attempt.attributes["loom.result"], "failure");
+    assert_eq!(attempt.attributes[FAILURE_CLASS], "step-provider-exhausted");
+    assert_eq!(attempt.attributes["loom.pool.key"], "zai-seat-a");
+}
+
+/// A subscription seat is not an API-key pool label: a launch that named only
+/// `llm.account`, or no seat at all, leaves the attempt without `loom.pool.key`.
+#[test]
+#[serial_test::serial]
+fn a_standalone_attempt_without_an_api_pool_selection_carries_no_pool_key() {
+    for seat in [Some("agent-9"), None] {
+        let dir = traced_root();
+        let (_, trace) = role_invocation(dir.path(), "champion", || {
+            let mut launch = launch_attributes("claude", Some("sonnet"), None);
+            if let Some(seat) = seat {
+                launch.insert("llm.account".into(), seat.into());
+            }
+            launch_run("claude", launch, true);
+            RoleTickOutcome::Success
+        });
+        let trace = trace.unwrap();
+        let spans = drained(dir.path(), &trace);
+        let attempt = attempt_of(&spans, &trace.context);
+        assert_eq!(attempt.attributes["loom.model"], "sonnet");
+        assert!(!attempt.attributes.contains_key("loom.pool.key"), "{seat:?}");
+    }
+}
+
+/// A step's attempt, swept by the step's `loom.sweep` close (#14407 — every
+/// Builder step): the label lands beside the mirrored outcome, for the step
+/// that succeeded and the one that ended provider-exhausted alike.
+#[test]
+fn a_step_attempt_carries_the_pool_key_of_its_launch_however_it_ended() {
+    let (dir, sweep) =
+        step_attempt("step-ok", "opencode", Some("glm-5.4"), Some("zai-seat-b"), true);
+    let observed = StepEndObserved {
+        result: "success".into(),
+        runtime: Some("opencode".into()),
+    };
+    finish_execution_observing(
+        dir.path(),
+        "step-ok",
+        "success",
+        TraceAttributes::new(),
+        Some(&observed),
+    )
+    .unwrap();
+    let attempt = step_attempt_span(&sweep);
+    assert_eq!(attempt.attributes["loom.result"], "success");
+    assert_eq!(attempt.attributes["loom.pool.key"], "zai-seat-b");
+    assert_eq!(attempt.attributes["loom.model"], "glm-5.4");
+
+    let (dir, sweep) =
+        step_attempt("step-exhausted", "opencode", Some("glm-5.4"), Some("zai-seat-a"), true);
+    let observed = StepEndObserved {
+        result: "failure".into(),
+        runtime: Some("opencode".into()),
+    };
+    finish_execution_observing(
+        dir.path(),
+        "step-exhausted",
+        "failure",
+        step::PROVIDER_EXHAUSTED.failure(Some(1)).attributes(),
+        Some(&observed),
+    )
+    .unwrap();
+    let spans = drained_spans(&sweep);
+    let attempt = spans
+        .iter()
+        .find(|s| s.name == SpanName::RoleAttempt)
+        .unwrap();
+    assert_eq!(attempt.attributes["loom.result"], "failure");
+    assert_eq!(attempt.attributes[FAILURE_CLASS], "step-provider-exhausted");
+    assert_eq!(attempt.attributes["loom.pool.key"], "zai-seat-a");
+    // The key is the allowlist's own, so export keeps it.
+    assert_eq!(attempt.clone().bounded().attributes["loom.pool.key"], "zai-seat-a");
+    // The phase above the attempt is not the launch.
+    let phase = spans.iter().find(|s| s.name == SpanName::Phase).unwrap();
+    assert!(!phase.attributes.contains_key("loom.pool.key"));
+}
+
+/// A retry is another account in the same trace (#16598): the attempt the
+/// provider exhausted and its successful retry each keep their own label,
+/// located by their exact trace and span ids. The retry's run names no model,
+/// so the label is read off the run span on its own, never with the model.
+#[test]
+fn each_attempt_in_one_trace_keeps_its_own_pool_key_across_a_retry() {
+    let dir = traced_root();
+    let sweep = begin(dir.path(), "step-retry", SpanName::Sweep, TraceAttributes::new()).unwrap();
+    let exhausted = step_launch(&sweep, "opencode", Some("glm-5.4"), Some("zai-seat-a"), true);
+    let retried = sibling_attempt(&sweep, "opencode", None, Some("zai-seat-b"), true);
+    // The retry closes first, with the exhausted attempt's run in the journal.
+    retried.finish_attempt("success", SpanStatus::Ok, Some(true));
+    // The exhausted attempt is swept by the step's close.
+    let observed = StepEndObserved {
+        result: "failure".into(),
+        runtime: Some("opencode".into()),
+    };
+    finish_execution_observing(
+        dir.path(),
+        "step-retry",
+        "failure",
+        step::PROVIDER_EXHAUSTED.failure(Some(1)).attributes(),
+        Some(&observed),
+    )
+    .unwrap();
+
+    let spans = drained_spans(&sweep);
+    let first = attempt_of(&spans, exhausted.context());
+    let second = attempt_of(&spans, retried.context());
+    assert_eq!(first.context.trace_id, second.context.trace_id);
+    assert_ne!(first.context.span_id, second.context.span_id);
+    assert_eq!(first.attributes["loom.result"], "failure");
+    assert_eq!(first.attributes[FAILURE_CLASS], "step-provider-exhausted");
+    assert_eq!(first.attributes["loom.pool.key"], "zai-seat-a");
+    assert_eq!(first.attributes["loom.model"], "glm-5.4");
+    assert_eq!(second.attributes["loom.result"], "success");
+    assert_eq!(second.attributes["loom.pool.key"], "zai-seat-b");
+    assert!(!second.attributes.contains_key("loom.model"));
 }
 
 fn drained_spans(sweep: &Span) -> Vec<SpanRecord> {

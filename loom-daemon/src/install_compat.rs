@@ -64,12 +64,36 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// merge gate fails closed on (#14915, #15639). 0.20.58 is the first with
 /// `branch-update apply`, which the Doctor prompt's update blocks call (#15913).
 /// 0.20.62 is the first with `forge pr-stack`, which the Guide and Champion
-/// prompts call (#15970).
+/// prompts call (#15970). 0.20.84 is the first with `forge verdict-proof`,
+/// which the Judge prompt's independent second review reads (#16709). It was
+/// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
+/// from the commit before #16723 merged, so it lacks the verb.
+/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851).
+/// The published v0.20.91 daemon lacks the verb. The provisional floor is
+/// 0.20.92 (`VERSION` + 1). Recheck it if main bumps again before merge.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.62";
+pub const REQUIRES_DAEMON: &str = "0.20.92";
+
+/// Installed scripts advertise this contract so a daemon can reject an old
+/// Builder recipe and helper before dispatch, without executing workspace code.
+pub(crate) const STRICT_BUILDER_CAPABILITY: &str = "# loom:capability strict-builder-ownership";
+
+pub(crate) fn require_builder_worktree(script: &Path) -> Result<(), String> {
+    let source = std::fs::read_to_string(script).map_err(|err| {
+        format!("cannot read Builder worktree helper {}: {err}", script.display())
+    })?;
+    if source.lines().any(|line| line == STRICT_BUILDER_CAPABILITY) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} lacks strict Builder ownership support; resync the installed Loom scripts before dispatch",
+            script.display()
+        ))
+    }
+}
 
 // compat:invoked-files:begin
 /// The installed files this daemon executes in a workspace. An installed tree
@@ -83,6 +107,8 @@ pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[
     ".loom/scripts/claude-wrapper.sh",
     ".loom/scripts/sweep-lease-publish.sh",
     ".loom/scripts/sweep-lease-renew.sh",
+    ".loom/scripts/docs-guide-lock.sh",
+    ".loom/scripts/guide-docs-telemetry.sh",
 ];
 // compat:invoked-files:end
 
@@ -434,6 +460,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge verdict-lock",
     "forge doctor-handback",
     "forge journal-ci-refusal",
+    "forge journal-pr-opened",
     "forge parent link",
     "forge merge-queue mode",
     "forge merge-queue preflight",

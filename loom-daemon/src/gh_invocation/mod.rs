@@ -421,6 +421,7 @@ pub struct GhInvocation {
     stripped_env: Vec<&'static str>,
     /// The [`OutputContract::CredentialHelper`] request written to stdin.
     stdin_input: Vec<u8>,
+    inherit_stdin: bool,
     /// Never route this read to a reader App (#9872).
     writer_only: bool,
     /// This read may never run on the ambient writer credential (#12555),
@@ -491,6 +492,7 @@ impl GhInvocation {
             strip_token_env: false,
             stripped_env: Vec::new(),
             stdin_input: Vec::new(),
+            inherit_stdin: false,
             writer_only: false,
             reader_only: false,
             site_credential: None,
@@ -872,6 +874,13 @@ impl GhInvocation {
         self
     }
 
+    /// Leave stdin connected to the caller when capturing a command's output.
+    #[must_use]
+    pub fn inherit_stdin(mut self) -> Self {
+        self.inherit_stdin = true;
+        self
+    }
+
     /// Switch to interactive passthrough (inherited stdio, no deadline).
     #[must_use]
     pub fn passthrough(mut self) -> Self {
@@ -1112,7 +1121,11 @@ impl GhInvocation {
         let mut cmd = self.command(program, span.child_context(&self.parent));
         match self.contract {
             OutputContract::Captured { timeout } => {
-                cmd.stdin(Stdio::null());
+                cmd.stdin(if self.inherit_stdin {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                });
                 let result = proc_exec::run_bounded(cmd, timeout);
                 let (outcome, code) = telemetry::classify_captured(&result);
                 let captured = match &result {

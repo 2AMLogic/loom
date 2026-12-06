@@ -192,6 +192,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`checkout.freshness`](#checkoutfreshness) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_freshness.rs` |
 | [`checkout.external_change`](#checkoutexternal_change) | log, OTLP only | `fleet_sync/checkout_ff/external_change.rs` |
 | [`checkout.fast_forward`](#checkoutfast_forward) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_fast_forward.rs` |
+| [`checkout.branch_parked`](#checkoutbranch_parked) | log, OTLP only | `fleet_sync/checkout_ff/self_heal.rs` → `observability/otlp/mapping/checkout_branch_parked.rs` |
 | [`roster.change`](#rosterchange) | log, OTLP only | `fleet_sync/roster_clone.rs` |
 | [`daemon.run_state_request`](#daemonrun_state_request--who-asked-the-daemon-to-pause-drain-stop-or-restart) | log, OTLP only | `ipc.rs` (`handle_client` run-state verbs), `observability/run_state_request.rs` |
 | [`completion.narrated`](#completionnarrated--a-public-feed-completion-the-narration-sink-built) | log, OTLP only | *none: no longer emitted since #13946; the kind stays defined* |
@@ -973,6 +974,21 @@ same key and the same rules, so step duration and load can be read by size:
   `loom.role_draw.attempt >= 2` over all `loom.role_attempt` spans, grouped by
   `loom.role` and `loom.role_draw.pick`. The same query on `loom.dispatch.step`
   stays flat at attempt 1 until #14235.
+- **GLM-to-Codex escalation** (#16802). After two Builder attempts on an issue
+  ran on the GLM route (OpenCode) and failed, the issue's next Builder draw is
+  pinned to Codex. That attempt's `loom.dispatch.step` span — refused or
+  launched — and, when it launched, its `loom.sweep` close carry
+  `loom.role_draw.escalated` (`true`), `loom.role_draw.escalated_from` (the
+  GLM route, `opencode`) and `loom.role_draw.escalated_failures` (the
+  consecutive failures behind the pin). An ordinary draw carries none of the
+  three, never `false`, so a filter on `loom.role_draw.escalated` selects
+  escalated runs; on the close they sit beside `loom.result` and
+  `loom.failure_class`, so escalated runs score by outcome with no join. A
+  pinned draw no Codex seat could serve is refused before any claim with
+  `loom.dispatch.reason=codex_unavailable`: the step waits for headroom (the
+  ledger's fixed refusal cooldown, never the doubling admission streak) and
+  never falls back to Claude. The launch's preference marker ends
+  `source=escalation escalated_from=opencode failures=2`.
 - **The model that launched** (#16148), so outcomes split by model with no
   join against `loom.runtime.usage`: a `loom.role_attempt` carries `loom.model`
   (copied off its own `loom.runtime.run` child at the close; see
@@ -983,6 +999,41 @@ same key and the same rules, so step duration and load can be read by size:
   is the model the child's run span names). Absent, never empty, when neither
   names one. `loom.role_draw.model` / `loom.step.model_selected` stay the
   draw's selection beside them.
+- **The API account that launched** (#16598), so a provider-exhausted attempt
+  is countable per account with no join: a `loom.role_attempt` carries
+  `loom.pool.key` — copied off its own `loom.runtime.run` child at the close
+  like `loom.model`, and independently of it — whenever the launch selected
+  an API-key pool account (see [Pool seat](#pool-seat-15291-15418)). Absent,
+  never empty, for an environment credential, a gateway route, a subscription
+  seat, or when the attempt's run spans disagree on the label.
+- **The Judge spawn gate's answer** (#16728). Every
+  `loom.dispatch.step` of a Judge step that reached the gate — spawned or
+  refused, by the gate or after it — carries `loom.step.ci_state` (the
+  no-verdict backstop's reading of the head: `young`, `stuck` or `settled`,
+  or `unread` when no CI page answered), `loom.step.ci_settled_red`
+  (**`true`** when a completed failure a Judge can read mid-run lifted the
+  hold, #15946, which is how a young head is admitted),
+  `loom.step.ci_check_runs` and `loom.step.ci_statuses` (the rows read, each
+  page counted once), `loom.step.ci_pending_rows` (rows among them not yet
+  concluded), `loom.step.ci_cache_hit` (**`true`** when the answer came from
+  the 60 s per-head cache, which then carries the state and counts of the
+  read that filled it), and `loom.step.ci_head_sha` — the head the gate read,
+  absent when the PR page did not resolve one. With no forge target the gate
+  reads nothing: `unread`, no head. A Judge step refused before the gate (the
+  captain, the launch admission, a credential pool) carries none of the keys,
+  and no other role carries them. The gate's own refusal stays
+  `loom.dispatch.reason=ci_pending`. A `young` reading with zero pending rows
+  can mean a required context has yet to register on the head. The same
+  6 h hold applies as for young pending CI (#16721).
+
+  To find Judge sessions that launched and later reported pending CI, select
+  `loom.sweep` closes with `loom.role=judge` and `loom.step.outcome.reason=ci_pending`.
+  Match each close to the `loom.dispatch.step` span with the same `loom.repo`
+  and `loom.sweep_id` and `loom.dispatch.admission_result=spawned`. Inspect
+  the recorded head SHA, CI state, cache-hit and settled-red flags, and the
+  check-run, status and pending row counts on that span. For example,
+  `loom.step.ci_state=settled` with `loom.step.ci_cache_hit=true` shows that
+  the gate reused a settled reading before the Judge reported pending CI.
 - **The step's `loom.sweep` close** (#12253) carries the same
   `loom.story_points` the step was spawned with, so step duration by
   `(loom.role, loom.story_points)` is one query.
@@ -1488,9 +1539,10 @@ the parser accepts all three, one test each). The close carries, beside the
 
 | span attribute | value |
 |---|---|
-| `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). A Champion step writes a `CHAMPION-STEP` line instead, so it closes `none` here; its class is on its `pass.verdict` record. |
-| `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. Absent when the class is `none`. A later issue may close the vocabulary. |
-| `loom.step.outcome.agrees` | **`true`** / **`false`** (#14234): whether the class the forge post-state gives the step is the class its line claimed. The daemon computes it at the close with the ledger's own `outcome_ledger::classify`, never the session, so a step that claimed `verdict` while the item did not move records `false` (the ledger still classifies it `failed`; `loom.result`, `loom.step.outcome.class` and the ledger are unchanged). **Absent** when there is nothing to compare, which is *not* agreement: the step wrote no line (`class=none`, including every Champion step, whose `CHAMPION-STEP` line is not a `LOOM_STEP_OUTCOME`), or no post-state was noted by the close (the release had not run yet, the step was a `skip_label_flip` or `ChampionMerge` step, the item was held by another claimant so no release ran, or the forge read failed), or the step ended on `provider-exhausted`. Roles whose classifier has no post-state rule for a step carry no `agrees` for the same reason. Class only: reasons are not compared. |
+| `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). A Champion step writes a `CHAMPION-STEP` line instead (#16720): its class is that line's outcome word folded onto the four classes (`merged`/`rejected`/`triaged`/`promoted`/… → `verdict`, `held`/`requeued`/`skipped`/`blocked` → `noop`, `head-moved`/`not-eligible` → `refused`, `failed` → `failed`), read from the step's own dispatch section of its log — the same value its captain release folds, computed once at the end. A Champion step with no matching line in its own section (none, another item or mode, an unknown word, or only an earlier dispatch's line) still closes `none`. Its `pass.verdict` record keeps its own projection. |
+| `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. For a Champion step, its outcome word (`-` folded to `_`: `merged`, `held`, `requeued`, `head_moved`, …), or `broker_unavailable` for a stop that named the placement miss (#16588, #16720). Absent when the class is `none`. A later issue may close the vocabulary. |
+| `loom.step.outcome.gate` | Champion steps only (#16720): the merge gate a `requeued` or `skipped` stop named with `reason=`, bounded by `step_verdict::champion::stop_reason` — a `STOP_REASONS` token (`ci_pending`, `facts_unread`, `janitor_rc3`, …) or `merge_rc<N>`, else `unspecified`. The line's free text never reaches the span. Absent for every other outcome, including a `broker_unavailable` stop (its `reason` already is the gate), and for every non-Champion role. |
+| `loom.step.outcome.agrees` | **`true`** / **`false`** (#14234): whether the class the forge post-state gives the step is the class its line claimed. The daemon computes it at the close with the ledger's own `outcome_ledger::classify`, never the session, so a step that claimed `verdict` while the item did not move records `false` (the ledger still classifies it `failed`; `loom.result`, `loom.step.outcome.class` and the ledger are unchanged). **Absent** when there is nothing to compare, which is *not* agreement: the step wrote no `LOOM_STEP_OUTCOME` line (`class=none`, and every Champion step, whose `CHAMPION-STEP` class above is not compared), or no post-state was noted by the close (the release had not run yet, the step was a `skip_label_flip` or `ChampionMerge` step, the item was held by another claimant so no release ran, or the forge read failed), or the step ended on a provider refusal (`provider-exhausted` #13966 or `rate-limited` #16599: the ledger records the refusal whatever the forge shows). Roles whose classifier has no post-state rule for a step carry no `agrees` for the same reason. Class only: reasons are not compared. |
 | `loom.step.outcome.verdict` | The Judge verdict of record (#14898): `approved` or `changes_requested` (a confirmed verdict-labels write, reason set `judge_v1`) or `reviewed` (the line-only fallback, reason set `judge_step_v1`). Judge steps only, and only when the projection is a verdict — the raw `class` above is unchanged, so a posted verdict that survived a missing line reads `class=none` with its verdict beside it. Computed at the close from the same step-scoped evidence the `pass.verdict` record projects (the step's journal, peeked not taken, and its own dispatch's log section); local reads only, no forge request under the registry lock. |
 | `loom.step.outcome.reason_set` | Which of the Judge's two reason sets supplied `verdict`: `judge_v1` (a confirmed write) or `judge_step_v1` (the line-only fallback). |
 | `loom.step.outcome.head_sha` | The head the verdict was evaluated against: the write's own `--sha`, else the latest head `forge verdict-gate --sha` journaled before that write. A line-only verdict uses the latest evaluation for that PR in the step. Absent when neither named one — never a fresh read of the PR tip, so a head that moved after the evaluation cannot misattribute the reviewed commit. |
@@ -2400,6 +2452,8 @@ chain has no worklist tier, never a 0):
 | `loom.discovery.live_reads.landed` | Closes-graph queries the landed pre-filter sent this tick (#12317). The mirror lists open items only, so "has a merged PR closed this candidate?" stays a live forge read (`purpose = discovery`; GitHub only). It and `.markers` are the only discovery reads left while `tier = mirror`; the way to zero is for the mirror to serve merged PRs that close #N (count) |
 | `loom.discovery.live_reads.markers` | Trusted-comment reads for the hold markers of `loom:blocked` PRs this tick (#12317). Comments are outside the mirror's scope by design, so these stay live (`purpose = discovery`; count) |
 | `loom.discovery.live_reads.ci` | Judge heads the snapshot had no check summary for, so the gather read CI at the head itself (`pr_planning`, cached 60 s per head). `0` while the worklist summarises every head; always `0` on the direct backend, which reads CI as before (count) |
+| `loom.dispatch.judge_inputs.set` | Drawn Judge steps that carried an input fingerprint to the captain this tick (#16722, #16781), summed over repos (count) |
+| `loom.dispatch.judge_inputs.skip.<reason>` | Drawn Judge steps that carried none, by the first missing input (#16781; every key present, `0` included): `backend_direct` (no CI source at all), `no_checks` (no worklist summary, and no CI read of the head made whole in this gather pass), `checks_undecided` (CI `none`, empty or stuck at the head), `no_row`, `no_head`, `no_listing` (no cached comment listing for the row's `updated_at`), `count_mismatch` (the listing's total differs from the row's comment count), `untrusted_listing` (a trusted comment could not be read whole), `incomplete`, `second_review` (#16709: time-only by design). On the direct backend the CI input is the Judge CI hold's own read at the head (`d`-prefixed, never equal to a worklist value), so these add no forge read (count) |
 | `loom.discovery.stale_repos` | Repos whose newest watermark evidence is older than `forge.mirror.maxStalenessSecs`. They are served anyway (worklist only; count) |
 | `loom.discovery.oldest_watermark_age_secs` | Age of the stalest repo's newest watermark evidence (worklist only; seconds) |
 
@@ -2533,7 +2587,7 @@ Guard denies (Issue #11582):
 | `reaper.pass` span | one per worktree-reaper pass over one repo and worktree class, through the ops sink: an instant span, its own root (#12461) | `loom.repo` (workspace directory name, never a path), `loom.reaper.class` (`issue` / `pr` / `seat` — the last the private-workspace seat pass, whose `loom.repo` is the seat's account name, #14678), `loom.reaper.phase` (`reap` removes worktrees; `reclaim` removes build-artifact directories from kept ones), `loom.reaper.scanned` / `removed` / `failed` / `preserved` (worktrees for `reap`; artifact directories removed and worktrees left whole for `reclaim`), `loom.reaper.bytes` (bytes freed; `reap` measures only while an ops sink is registered), `loom.reaper.preserved.<reason>` with `<reason>` one of `in_use` / `unmanaged` / `editable_install` / `issue_open` / `pr_open` / `pr_unknown` / `not_merged` / `grace` / `uncommitted` / `private_workspace` / `backup_failed` / `other` (the gate's fixed category, never its wording; absent when 0), `loom.reaper.backed_up` (open-item worktrees whose whole state was pushed to a remote backup ref before removal, #12458; always `0` for `reclaim`), `loom.reaper.backup_refs` (those refs, space-separated — `refs/loom/backup/<issue-N or pr-N>/<branch or detached>/<UTC stamp>` on `origin`, the restore handle; absent when none) | what the reaper scanned, removed, kept and freed per pass, where #12453 had only host logs and `du`. Status `error` when a removal failed. Carries the daemon version and full SHA like every span |
 | `main_red.autofile` span | instant, its own root, through the ops sink; one per change the daemon makes to a red `main`'s auto-filed fix issue (Issue #11766) | `loom.repo`, `loom.issue`, `loom.main_red.sha` (the failing or green SHA, `unknown` when not known), `loom.main_red.action` (`created` / `reused` / `closed` / `closed_duplicate`; `reused` once per issue per daemon process), `loom.main_red.source` (`gate` / `ci`) | when a red `main` got its fix issue, and when it was closed again. Status `ok` |
 | `review_lane.park` span | instant, its own root, through the ops sink; one per change to a repo's parked review lane (Issue #15971: once K of a red repo's PRs are held for one cause, its Judge and Doctor steps leave the draw) | `loom.repo`, `loom.review_lane_park.ci` (the cause's `ci=` token: `p0:<16 hex>`, a digest of the held heads' failing checks), `loom.review_lane_park.holds` (the PRs held on it, on a `parked` action), `loom.review_lane_park.action` (`parked` / `unparked` / `filed` / `closed` / `closed_duplicate`), `loom.issue` (the repo-level item, on the item actions) | when a repo's review lane parked and unparked, and the one `loom:operator` item that names the cause. Status `ok` |
-| `loom.fleet_dispatch.call` span | its own root, through the ops sink; one per call on each side, `loom.fleet_dispatch.side` says which: `captain`, one per request the fleet-dispatch captain (`loom-daemon fleet-dispatch serve`, #12449) answered; `worker`, one per call a worker makes to it (#12450). Spec `docs/design/fleet-captain-dispatch.md` | `loom.fleet_dispatch.side` (`captain` / `worker`), `loom.fleet_dispatch.host` (on the captain the caller's roster host id, `-` before it is identified; on a worker its own), `loom.fleet_dispatch.endpoint` (`/v1/heartbeat` / `/v1/claim` / `/v1/refuse` / `/v1/release`, `other` for a path the captain does not serve), `loom.fleet_dispatch.latency_ms`, `loom.fleet_dispatch.status` (HTTP status; on a worker `0` with no answer), `loom.fleet_dispatch.result` (`granted` / `refused` / `ok` / `error`, the same set on both sides), `loom.fleet_dispatch.reason` (the refusal reason, `refuse` token, release outcome, or the error class: on a worker `transport` / `status_5xx` / `status_4xx` / `malformed`), `loom.fleet_dispatch.server_epoch`, `loom.assignment.id`, `loom.fleet_dispatch.step` (the step's wire name, when the call names an item), and on a refused claim (#12707) `loom.fleet_dispatch.retry_after_s` (integer seconds), `loom.fleet_dispatch.held_by` (the holding host, only when the captain names one: absent on a no-progress hold), `loom.fleet_dispatch.holder_assignment_id` (#12740: the holder's assignment id, on the captain's span only, only on a `held` refusal from a live row, so absent on a no-progress hold; the wire response does not carry it) and, when the refusal is a no-progress hold (`reason` `no_progress_cooldown` on the captain, `cooldown` on a worker), `loom.fleet_dispatch.hold_until` (RFC 3339 UTC wall clock: the span's time plus `retry_after_s`; no monotonic value is exported). The captain's span also carries that hold's `loom.fleet_dispatch.hold_rung` (consecutive no-progress releases), `loom.fleet_dispatch.hold_set_by_outcome` and `loom.fleet_dispatch.hold_set_by_assignment_id` (the release that set it). On a `champion_merge` claim, release or expiry (#13009) the captain's span also carries `loom.fleet_dispatch.merge_slot_holder`: the repo's `champion_merge` holder (an assignment id) after the call, or `none`, so a holder that outlives its release is visible without joining refusals. Key ETA queries on `reason`, not on `held_by`. Each key is emitted only when known. And `loom.repo` with `loom.issue` or `loom.pr_number` (by whether the step acts on a PR) when the call names an item; a worker's span also carries `loom.role` (the step's role name, as on `loom.dispatch.step`) | which host asked for what and what the captain answered, and when a worker could not reach it (design §12). Both sides use the same keys and values, so one query joins them. Status `error` on a captain's non-200 answer and on a worker's call with no usable answer. `loom.dispatch.step` carries the same `loom.assignment.id` on a granted step, and on a step a captain refused `loom.dispatch.held_by`, `loom.dispatch.retry_after_s` and (for `captain_cooldown`) `loom.dispatch.hold_until` (#12707), and (#12875) on a step the captain granted after an earlier assignment of the same repo, item and step ended: `loom.dispatch.attempt` (how many earlier assignments ended), `loom.dispatch.prev_assignment_id` (join it to the earlier step's `loom.assignment.id`) and `loom.dispatch.prev_end` (`released` / `expired` / `host_lost`, the last when the worker released it because its host was lost to a spot interruption, #12876). A first grant, and a renewed one, carries none of the three. The captain's lineage record is bounded (4096 steps, 24 h) and in memory only: a captain restart resets `attempt`. Each assignment that expires also gets a captain span with `loom.fleet_dispatch.endpoint` `expire`, `loom.fleet_dispatch.result` `expired` and `loom.fleet_dispatch.reason` `lease_expired`, carrying the host, `loom.repo`, `loom.issue` or `loom.pr_number`, `loom.fleet_dispatch.step` and `loom.assignment.id` of the row (a held row's expiry emits none). The captain also hosts the fleet issue-filing lock (#13918): `/v1/filing-lock` (`result` `granted` / `refused`; `reason` `granted`, `refreshed` or `held`, with `held_by` and `retry_after_s` on a refusal) and `/v1/filing-unlock` (`reason` `released`, `not_holder` or `empty`, and `loom.fleet_dispatch.hold_ms`: how long the slot was held, on `released` only), and a hold whose holder never unlocked ends in a captain span with `loom.fleet_dispatch.endpoint` `filing-expire`, `result` `expired`, `reason` `lease_expired` and `hold_ms`. A worker's filing span is one per acquire, whose `latency_ms` is the whole wait: `result` `granted`, `refused` with `reason` `deferred` (the slot stayed held past the bounded wait; the burst did not file), or `error` with `reason` `fallback` or the failed call's token (the burst filed under the host lock alone: the fallback count). The worker side runs in the one-shot `fleet-dispatch filing-lock` subcommand, which registers the standalone ops sink at startup and flushes its queue once at exit (#14129); what a flush could not export within its bound stays queued, retried by the next filing's flush |
+| `loom.fleet_dispatch.call` span | its own root, through the ops sink; one per call on each side, `loom.fleet_dispatch.side` says which: `captain`, one per request the fleet-dispatch captain (`loom-daemon fleet-dispatch serve`, #12449) answered; `worker`, one per call a worker makes to it (#12450). Spec `docs/design/fleet-captain-dispatch.md` | `loom.fleet_dispatch.side` (`captain` / `worker`), `loom.fleet_dispatch.host` (on the captain the caller's roster host id, `-` before it is identified; on a worker its own), `loom.fleet_dispatch.endpoint` (`/v1/heartbeat` / `/v1/claim` / `/v1/refuse` / `/v1/release`, `other` for a path the captain does not serve), `loom.fleet_dispatch.latency_ms`, `loom.fleet_dispatch.status` (HTTP status; on a worker `0` with no answer), `loom.fleet_dispatch.result` (`granted` / `refused` / `ok` / `error`, the same set on both sides), `loom.fleet_dispatch.reason` (the refusal reason, `refuse` token, release outcome, or the error class: on a worker `transport` / `status_5xx` / `status_4xx` / `malformed`), `loom.fleet_dispatch.server_epoch`, `loom.assignment.id`, `loom.fleet_dispatch.step` (the step's wire name, when the call names an item), and on a refused claim (#12707) `loom.fleet_dispatch.retry_after_s` (integer seconds), `loom.fleet_dispatch.held_by` (the holding host, only when the captain names one: absent on a no-progress hold), `loom.fleet_dispatch.holder_assignment_id` (#12740: the holder's assignment id, on the captain's span only, only on a `held` refusal from a live row, so absent on a no-progress hold; the wire response does not carry it) and, when the refusal is a no-progress hold (`reason` `no_progress_cooldown` on the captain, `cooldown` on a worker), `loom.fleet_dispatch.hold_until` (RFC 3339 UTC wall clock: the span's time plus `retry_after_s`; no monotonic value is exported). The captain's span also carries that hold's `loom.fleet_dispatch.hold_rung` (consecutive no-progress releases), `loom.fleet_dispatch.hold_set_by_outcome` and `loom.fleet_dispatch.hold_set_by_assignment_id` (the release that set it), and `loom.fleet_dispatch.hold_kind` (the step kind, e.g. `champion_hold_reevaluate`, whose inputs the hold stored; absent on a time-only hold, #16722). A claim refused because its inputs are unchanged has `reason` `unchanged_inputs` on the captain and `unchanged` on a worker, with the same hold keys; its `hold_rung` is the rung it re-armed. On a `champion_merge` claim, release or expiry (#13009) the captain's span also carries `loom.fleet_dispatch.merge_slot_holder`: the repo's `champion_merge` holder (an assignment id) after the call, or `none`, so a holder that outlives its release is visible without joining refusals. Key ETA queries on `reason`, not on `held_by`. Each key is emitted only when known. And `loom.repo` with `loom.issue` or `loom.pr_number` (by whether the step acts on a PR) when the call names an item; a worker's span also carries `loom.role` (the step's role name, as on `loom.dispatch.step`) | which host asked for what and what the captain answered, and when a worker could not reach it (design §12). Both sides use the same keys and values, so one query joins them. Status `error` on a captain's non-200 answer and on a worker's call with no usable answer. `loom.dispatch.step` carries the same `loom.assignment.id` on a granted step, and on a step a captain refused `loom.dispatch.held_by`, `loom.dispatch.retry_after_s` and (for `captain_cooldown`, and for `skipped_unchanged`: a claim the captain refused because its inputs equal those of the last no-progress run of its kind, #16722) `loom.dispatch.hold_until` (#12707), and (#12875) on a step the captain granted after an earlier assignment of the same repo, item and step ended: `loom.dispatch.attempt` (how many earlier assignments ended), `loom.dispatch.prev_assignment_id` (join it to the earlier step's `loom.assignment.id`) and `loom.dispatch.prev_end` (`released` / `expired` / `host_lost`, the last when the worker released it because its host was lost to a spot interruption, #12876). A first grant, and a renewed one, carries none of the three. The captain's lineage record is bounded (4096 steps, 24 h) and in memory only: a captain restart resets `attempt`. Each assignment that expires also gets a captain span with `loom.fleet_dispatch.endpoint` `expire`, `loom.fleet_dispatch.result` `expired` and `loom.fleet_dispatch.reason` `lease_expired`, carrying the host, `loom.repo`, `loom.issue` or `loom.pr_number`, `loom.fleet_dispatch.step` and `loom.assignment.id` of the row (a held row's expiry emits none). The captain also hosts the fleet issue-filing lock (#13918): `/v1/filing-lock` (`result` `granted` / `refused`; `reason` `granted`, `refreshed` or `held`, with `held_by` and `retry_after_s` on a refusal) and `/v1/filing-unlock` (`reason` `released`, `not_holder` or `empty`, and `loom.fleet_dispatch.hold_ms`: how long the slot was held, on `released` only), and a hold whose holder never unlocked ends in a captain span with `loom.fleet_dispatch.endpoint` `filing-expire`, `result` `expired`, `reason` `lease_expired` and `hold_ms`. A worker's filing span is one per acquire, whose `latency_ms` is the whole wait: `result` `granted`, `refused` with `reason` `deferred` (the slot stayed held past the bounded wait; the burst did not file), or `error` with `reason` `fallback` or the failed call's token (the burst filed under the host lock alone: the fallback count). The worker side runs in the one-shot `fleet-dispatch filing-lock` subcommand, which registers the standalone ops sink at startup and flushes its queue once at exit (#14129); what a flush could not export within its bound stays queued, retried by the next filing's flush |
 
 GitHub rate limit (Issue #10022):
 
@@ -2559,7 +2613,7 @@ GitHub rate limit (Issue #10022):
 | `loom.feed.reconcile_passes` | delta `Sum` | `{pass}`; label `outcome` | merge-reconciliation ticks of the narration sink that had a workspace to visit (#12152), by `outcome`: `ran` (the forge answered; the workspace's watermark advanced), `deferred` (the rate-limit breaker was cooling; the tick is not spent and the workspace catches up from its watermark later) or `failed` (the forge read failed; the watermark holds). Accumulated only while an ops sink is registered |
 | `loom.ci.queue_depth` | `Gauge` | `{run}`; label `repo` | workflow runs with `status == "queued"` in the page the CI telemetry poll fetched for the repo (#11993), one point per repo per cycle (`0` when none), counted from the run listing `poll_repo` already reads, so it adds no GitHub request. A run older than the rescan floor that is still queued is not counted. Fleet CI contention at that instant, beside the per-run `loom.ci.queued_ms` on `ci.run` / `ci.job` |
 | `loom.fleet_dispatch.fallback_ticks` | `DeltaCounter` | `{tick}`; label `reason` | step ticks a fleet-dispatch worker ran in fallback (Issue #12450), `reason` the failed call's token that entered it (`transport`, `status_5xx`, `status_4xx`, `malformed`). Fallback ticks draw one round with no free `claim_lost`. Host-level: the resource names the host |
-| `loom.fleet_dispatch.refusals` | `Sum` (delta) | `{claim}`; labels `kind` (`claim` / `refuse`), `reason` | claims the captain refused, by reason (`held` / `grace` / `not_eligible` / `cap`, and `no_progress_cooldown` for a refusal by a no-progress hold, #12541; the wire reason is `cooldown`, #12551), and workers' `refuse` calls, by token (#12449) |
+| `loom.fleet_dispatch.refusals` | `Sum` (delta) | `{claim}`; labels `kind` (`claim` / `refuse`), `reason` | claims the captain refused, by reason (`held` / `grace` / `not_eligible` / `cap`, and `no_progress_cooldown` for a refusal by a no-progress hold, #12541; the wire reason is `cooldown`, #12551; `unchanged_inputs` for a claim whose inputs equal those of the last no-progress run of its kind, #16722, wire reason `unchanged`), and workers' `refuse` calls, by token (#12449) |
 | `loom.fleet_dispatch.expired` | `Sum` (delta) | `{assignment}`; label `kind` (`assignment` / `hold`) | captain rows that reached their TTL: a granted or live row nobody renewed, released or refused, or a `claim_lost` hold that ran out (#12449) |
 | `loom.fleet_dispatch.claim_lost_after_grant` | `Sum` (delta) | `{claim}` | grants whose worker then lost the forge order (`refuse` with `claim_lost`): the split-brain and attended-claim measure (#12449) |
 | `loom.fleet_dispatch.rows` | `Gauge` | `{row}`; labels `host`, `state` ∈ `granted` / `live`; or `state="held"` with no `host` | the captain's assignment rows, read from its table after expiry on every server sweep (every 15 s, #12873). Per worker host, for every host that has a row **or** a fresh heartbeat, `0` included; a host that stopped heartbeating keeps its `rows` points while its rows last (they are the stale claims). Held rows have no host, so `held` is one fleet-wide point, `0` included. `rows{host, state="live"}` − `live_reported{host}` is a host's stale-claim count |
@@ -2726,6 +2780,7 @@ failures and usage can be counted per seat instead of per provider:
 |---|---|---|
 | `llm.account` | a validated account name (`agent-2`, `zai-seat-7`, …) | Present whenever the launch resolved a pool seat. |
 | `loom.codex.account` | the identical value | Codex only: #15291's original key, kept as a transition alias. |
+| `loom.pool.key` | a validated account name | #16598: the API-key pool's selection alone, on `loom.runtime.run` (and the accepted `loom.runtime.preflight`, the same launch identity) and — copied at its close — on the `loom.role_attempt` above. Absent for a Claude or Codex subscription seat, an environment credential and a gateway route. |
 
 The value is the seat **resolved for the child**, never a name the launcher
 merely inherited — a Claude token seat, a Codex seat and an API-key pool seat
@@ -2733,6 +2788,14 @@ merely inherited — a Claude token seat, a Codex seat and an API-key pool seat
 passes the conservative account charset the egress proxy accepts; otherwise the
 key is absent, never redacted or rewritten. No key, token or path is emitted
 under either key.
+
+`loom.pool.key` (#16598) is the API-key pool's own decision under its own
+key. `llm.account` names whichever seat the launch resolved, a Claude or Codex
+subscription seat included, so it cannot group provider-exhausted attempts by
+API account; `loom.pool.key` carries the label only when the pool selected it,
+and the `loom.role_attempt` above the run takes it at its close (see
+[`tracing.md`](tracing.md)), beside `loom.model` and on the same agreement
+rule.
 
 Where each runtime's seat is resolved:
 
@@ -2795,7 +2858,7 @@ roll it reported; no record carries it any more.)
 |---|---|---|
 | `tick_id` | string | derived, never random: `derived_hex(["loom.auto_update.tick", host_id, tick start], 32)` |
 | `started_at` | RFC3339 | the tick's start |
-| `decision` | string | `skip` (nothing to roll onto; since #10885 this includes a fleet host at or above its floor, or whose floor is not known, whatever newer release exists), `defer` (a target is tracked, but a gate held it: settle window, backoff, terminal failure, in-flight sweeps, or the failed-roll guard holding a target whose last roll did not take, #10880), `stale_repo` (a WARN-level "nothing to roll onto": the artifact resolved from a repo other than the one this binary was built from, #8513, or a below-floor host with no release resolved, #11029/#14224 — tell the two apart with `floor_not_rolling` = `no_release`, set only for the below-floor cause, or the `reason` text), `fetch`, `rebuild`, `drain_wait` (a roll or drain is already armed), `config_restart` (restart-required config changed since boot; the tick armed a same-binary restart for it, #12425), `panic` (the tick panicked; the loop keeps running) |
+| `decision` | string | `skip` (nothing to roll onto; since #10885 this includes a fleet host at or above its floor, or whose floor is not known, whatever newer release exists), `defer` (a target is tracked, but a gate held it: settle window, backoff, terminal failure, in-flight sweeps, or the failed-roll guard holding a target whose last roll did not take, #10880), `stale_repo` (a WARN-level "nothing to roll onto": the artifact resolved from a repo other than the one this binary was built from, #8513, or a below-floor host with no release resolved, #11029/#14224 — tell the two apart with `floor_not_rolling` = `no_release`, set only for the below-floor cause, or the `reason` text), `fetch`, `rebuild`, `drain_wait` (a roll or drain is already armed), `config_restart` (restart-required config changed since boot; the tick armed a same-binary restart for it, #12425), `rss_restart` (daemon RSS exceeded its threshold and a supervised restart was requested), `panic` (the tick panicked; the loop keeps running) |
 | `reason` | string | the tick's note, the same text as `last tick:` in `loom-daemon status` |
 | `outcome` | string? | `success` / `retryable` / `terminal`, for `fetch` and `rebuild` |
 | `roll_armed` | bool | the fetch or rebuild succeeded and its pause-and-roll started (#10831) |
@@ -2808,7 +2871,7 @@ roll it reported; no record carries it any more.)
 | `floor_not_rolling` | string? | #11042: why a host below its fleet floor did not roll this tick; absent while the host is at or above the floor, has no fleet store, or is rolling to the floor. One of `unsatisfiable` (no published release meets the floor — the #10712 stall), `no_release` (no release resolved this tick, or its version cannot be compared), `unsupervised` (no launchd/systemd supervisor would relaunch the daemon, so the roll cannot start; the release is fetched once per target, then not again), `backoff` (the last fetch for this target failed; the loop is backing off), `terminal` (the last fetch for this target failed terminally) or `roll_refused` (the release is installed but the pause-and-roll refused to start for another reason — a live pause manifest, a roll-attempt backoff, no state directory; the daemon log names it) |
 | `roll_held` | object? | #10880: a release roll this tick left held, raised on every such tick: `{floor?, running, target, cause, attempts, last_failure?, next_retry?}`. `cause` is `failed_roll` (an armed roll did not take; the failed-roll guard holds it), `fetch_backoff` (three or more consecutive fetch failures) or `fetch_terminal`. `floor` is set when the host is below its fleet floor. `next_retry` is absent only for a terminal failure on a target that is not the floor's |
 | `host_state` | string? | #12420: the host's update state at the end of the tick — `H0` current, `H1` settling, `H2` fetching, `H3` staged, `H4` pausing, `H5` verifying, `H7` stalled or `unknown` (there is no `H6`; the states are the ones `status`'s `Host update:` line reports, defined in [`daemon-reference.md`](daemon-reference.md)). Absent from a record written before the projection. Body-only |
-| `target_source` | string? | #12420: who would choose the roll target — `floor`, `repo-ahead`, `autoUpdate` or `none`; `config_restart` (#12425) on a tick that armed a same-binary restart for restart-required config. Exported as `loom.auto_update.target_source` |
+| `target_source` | string? | #12420: who would choose the roll target — `floor`, `repo-ahead`, `autoUpdate` or `none`; `config_restart` (#12425) on a tick that armed a same-binary restart for restart-required config, or `rss_restart` for the configured RSS threshold. Exported as `loom.auto_update.target_source` |
 | `config_restart_paths` | integer? | #12425: how many restart-required paths asked for the restart. A count, never the paths. Exported as `loom.auto_update.config_restart_paths` |
 | `consecutive_failures` | integer | retryable failures for the tracked target |
 | `duration_ms` | integer | wall time of the tick |
@@ -3151,7 +3214,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v2`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
+| `reason_set` | `champion_merge_v3`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715) |
 | `ledger_class` / `ledger_reason` | the outcome ledger's own classification. It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the ledger says `failed unclassified` where the projection says `refused ci_failing`. `probe_failed` when the mirror was not fresh |
@@ -3162,17 +3225,38 @@ projected reason, so `passVerdictQuery` still parses both):
 | `fact_id` | derived, never random: `derived_hex(["loom.pass.verdict", mechanism, repo, number, head_sha, criterion_key, reason_key, evaluated_at hour], 32)`. A duplicate from another host dedups on read |
 | `version` / `revision` | the deciding build |
 
-**Champion merge gate (`champion_merge_v2`, `step=champion_pr`).**
+**Champion merge gate (`champion_merge_v3`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
 `size`, `critical_file`, `stale`, `head_moved`, `not_eligible` or `unknown`
 (an unnamed criterion). `noop` carries `held`, or, for a `skipped` / `requeued`
 step, the gate it names with `reason=` (#12715): `facts_unread`, `janitor_rc3` (a foreign park, a failed read, or a PR stacked on a Loom `feature/issue-<N>` base),
-`verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`, `merge_rc<N>`,
+`verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`,
+`broker_unavailable`, `merge_rc<N>`,
 or `unspecified` when it named none or an unknown one. `ci_pending` is never
 inferred from the word `requeued`. A `skipped` / `requeued` step is never
 ledgered `failed`, even with no readable journal. `failed` carries
 `failed` or `unclassified`. A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
+
+**`broker_unavailable` (v3, #16588).** The session that ran the step could not
+resolve or probe the status broker the target requires
+(`forge.mergeQueue.statusCommand` invisible from its checkout — a private-clone
+container or another isolated checkout — or a broker whose `--dry-run` probe
+refused). `forge merge-queue step` prints
+`LOOM-MERGE-QUEUE-REFUSED pr=<N> reason=broker_unavailable` before any grant,
+direct status write or enqueue; Step 3 surfaces it as
+`CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE`; the step ends
+`CHAMPION-STEP … outcome=requeued reason=broker_unavailable` and releases its
+lease with the same token. The ledger reads the token from that line
+(`ledger_reason=broker_unavailable`, class `noop`), the captain's release is
+the neutral outcome `broker_unavailable` (the row ends, nothing held, no
+no-progress rung, the fast-fail streak untouched), and the local ledger cools
+the pair for the refusal window only — a placement miss is never a repeat-cap
+run. A `champion_merge` step refused at spawn for the same cause (no
+host-checkout runtime on the worker: `loom.dispatch.step`
+`loom.dispatch.reason=broker_unavailable`) takes the same cooldown. v2
+(#12715) had no token for this stop: it projected `unspecified` and, on
+`skipped`, climbed the no-progress ladder.
 
 **Champion PR triage (`champion_triage_v1`, `step=champion_pr`, #12499).**
 A `--pr` step on an open, non-draft PR with no stage label and no hold.
@@ -3954,6 +4038,39 @@ evidence. Git invoked by a person *through Loom's own tagged environment* (a
 shell inheriting `GIT_REFLOG_ACTION=loom:ff`) is indistinguishable from the
 pass. **Zero rows on a host whose repositories did not advance is expected**,
 so the kind is exempt from the export-silence watch (`kind_silence.rs`).
+
+
+### `checkout.branch_parked`
+
+A clean primary checkout left on a non-default branch with unpushed commits (not
+a pull request's head) was parked by `checkout_ff` self-heal (operator ruling on
+#16000, 2026-12-02): the local branch stays intact at its tip, a
+`refs/loom/rescue/<ts>` ref is written, and the checkout returns to the default
+branch. Emitted as a `WARN` OTLP log record (held in memory across the startup
+pass until the exporter starts, capped at 64 records, as for
+`checkout.fast_forward`).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `change_id` | string | 16-hex SHA-256 of `(root, ref, from_sha, to_sha, at)` |
+| `repo` | string? | `owner/repo` from `origin`, when it parses |
+| `visibility` | `"private"` / `"public"` | defaults to `"private"` |
+| `root` | string | registered primary checkout path |
+| `host` | string | host id whose checkout was parked |
+| `branch` | string | short name of the non-default branch that was kept |
+| `ref` | string | full ref of the parked branch (`refs/heads/<branch>`) |
+| `default_branch` | string | default branch the checkout returned to |
+| `rescue_ref` | string | rescue ref at `from_sha` (`refs/loom/rescue/<ts>`) |
+| `unpushed_commits` | uint64 | commits on the parked branch not on `origin/<default_branch>` |
+| `from_sha` | string | full commit SHA of the parked branch tip |
+| `to_sha` | string | full commit SHA after switching back to `default_branch` |
+| `at` | RFC3339 | when the self-heal parked the branch |
+| `loom` | object | the observing build's provenance (required) |
+
+Attributes: `loom.checkout.change_id`, `.kind` (always `park-branch`), `.ref`,
+`.from_sha`, `.to_sha`, and the build as `.version`, `.revision`,
+`.tree_state`, `.provenance_complete`. Exempt from the export-silence watch
+(`kind_silence.rs`).
 
 
 ### `roster.change`
@@ -4775,7 +4892,8 @@ telemetry journal shares.
 
 The write is best-effort like its siblings: a failure is logged and swallowed,
 and can never change whether a role keeps ticking. The emit runs inside the
-tick's existing blocking task, costs one local `git remote get-url origin`, the
+tick's existing blocking task, costs one local `git remote get-url origin`
+(cached per checkout since #16638: none once the root is warm), the
 1h-TTL-memoized visibility probe (a conditional read, #10512), and a single pass over the tick's own
 transcripts (folding token usage and forge actions together rather than reading
 each file twice).

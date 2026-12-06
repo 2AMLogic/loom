@@ -17,6 +17,11 @@ fn worker(root: &std::path::Path, runtime: &str) -> Command {
         .env("LOOM_CONFIG_DEFAULTS_FILE", "")
         // Never let a test reach the operator's real `~/.loom/api-keys` (#8401).
         .env("LOOM_SHARED_API_KEYS_DIR", "")
+        // #15975: the fixture adapter brings its own credential. An unpinned
+        // Claude launch would otherwise draw a real seat from the host's
+        // `~/.loom/tokens` (or be refused where none exists); no test here is
+        // about pool selection.
+        .env("LOOM_SPAWN_NO_EXPORT", "1")
         // The spawned binary resolves forge repo facts into the host-shared
         // `${TMPDIR:-/tmp}/loom-forge-listing-cache` store; a stub answering
         // on a cold record must never overwrite the real repo's record there

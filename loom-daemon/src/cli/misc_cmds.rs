@@ -32,6 +32,25 @@ pub(crate) struct InitArgs {
     #[arg(long, value_name = "MODE", default_value = "default")]
     pub(crate) mode: crate::init::InstallMode,
 
+    /// Linked install mode (#16399): deliver the Loom payload as the layout's
+    /// directory symlinks into a host install instead of copying it in, and
+    /// commit them. `--link` alone is the `stable` channel; `--link=canary`
+    /// names another. Copy mode stays the default.
+    #[arg(
+        long,
+        value_name = "CHANNEL",
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "stable"
+    )]
+    pub(crate) link: Option<String>,
+
+    /// The link root a `--link` install points at: the directory holding
+    /// `loom/`. Committed in every symlink, so it must be the same absolute
+    /// path on every machine that opens the repository.
+    #[arg(long, value_name = "DIR", default_value = crate::init::linked::DEFAULT_LINK_ROOT)]
+    pub(crate) link_root: String,
+
     /// Print what would be done without making changes
     #[arg(long)]
     pub(crate) dry_run: bool,
@@ -46,6 +65,8 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
         defaults,
         force,
         mode,
+        link,
+        link_root,
         dry_run,
     } = args;
     let workspace_path = std::path::Path::new(&workspace);
@@ -58,6 +79,20 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
     let workspace_str = absolute_workspace
         .to_str()
         .ok_or_else(|| anyhow!("Invalid workspace path"))?;
+
+    // Linked install mode (#16399) has its own plan, its own refusals and its
+    // own report: a dry run runs the same checks and prints what would change.
+    if let Some(channel) = link {
+        return super::linked_install::run_init_link(
+            workspace_str,
+            &defaults,
+            force,
+            mode,
+            dry_run,
+            &channel,
+            &link_root,
+        );
+    }
 
     if dry_run {
         println!("Dry run mode - no changes will be made\n");
@@ -156,8 +191,12 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
             if !report.added.is_empty()
                 || !report.preserved.is_empty()
                 || !report.removed.is_empty()
+                || !report.linked.is_empty()
                 || !report.preserved_repo_owned.is_empty()
                 || !report.preserved_unmanaged.is_empty()
+                || !report.migrated_repo_owned.is_empty()
+                || !report.migration_conflicts.is_empty()
+                || !report.migration_kept.is_empty()
             {
                 println!();
                 if !report.added.is_empty() {
@@ -186,6 +225,17 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                         println!("  - {file}");
                     }
                 }
+                // #16390: a managed directory committed as a symlink (linked
+                // install mode) is never written through — named here so the
+                // operator can see the install left it to its link target.
+                if !report.linked.is_empty() {
+                    println!("\nLinked directories skipped ({}):", report.linked.len());
+                    for dir in &report.linked {
+                        println!("  > {dir}");
+                    }
+                    println!("\n  These directories are symlinks. Loom does not clean, copy");
+                    println!("  or remove anything through them; update the link target instead.");
+                }
                 // Issue #5971: a file inside a managed .loom/ directory that
                 // Loom cannot attribute to itself is preserved, never silently
                 // deleted — and named here so the outcome is reviewable.
@@ -211,6 +261,41 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                     println!(
                         "     path per line) to declare that intent; delete the rest by hand."
                     );
+                }
+                if !report.migrated_repo_owned.is_empty() {
+                    println!(
+                        "\nRepo-owned files moved to .loom-project/ ({}):",
+                        report.migrated_repo_owned.len()
+                    );
+                    for file in &report.migrated_repo_owned {
+                        println!("  > {file}");
+                    }
+                    println!(
+                        "\n  Loom reads .loom-project/ first, so nothing else needs to change."
+                    );
+                    println!("  Commit the new location; .loom/hooks and .loom/roles are Loom's.");
+                }
+                if !report.migration_conflicts.is_empty() {
+                    println!(
+                        "\nRepo-owned files NOT moved, a different file is already there ({}):",
+                        report.migration_conflicts.len()
+                    );
+                    for file in &report.migration_conflicts {
+                        println!("  ! {file}");
+                    }
+                    println!("\n  Both copies were kept. .loom-project/ wins at resolution time;");
+                    println!("     delete the .loom/ copy once you have confirmed which is right.");
+                }
+                if !report.migration_kept.is_empty() {
+                    println!(
+                        "\nRepo-owned files left in place, something is wired to that path ({}):",
+                        report.migration_kept.len()
+                    );
+                    for file in &report.migration_kept {
+                        println!("  = {file}");
+                    }
+                    println!("\n  They still work where they are. To move one to .loom-project/:");
+                    println!("     move it, update whatever names its old path, and drop its pin.");
                 }
                 if !report.verification_failures.is_empty() {
                     eprintln!(

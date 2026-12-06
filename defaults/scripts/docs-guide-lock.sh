@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Loom Docs Guide Lock - atomic guard around the Guide role's Document
 # Maintenance phase, from Step 1's open-docs-PR check through Step 5's
-# `gh pr create` (issue #5573).
+# `loom-daemon guide create-docs-pr` (issue #5573), which releases it.
 #
 # Usage:
 #   ./.loom/scripts/docs-guide-lock.sh acquire   # exit 0 = acquired, 1 = busy
@@ -31,7 +31,8 @@
 # .loom/locks/docs-guide-lock/ — the same primitive worktree.sh's
 # worktree-add lock and lib/build-slot.sh use (`flock` is not available on
 # stock macOS, so `mkdir` is the only portable atomic filesystem op we can
-# rely on).
+# rely on), issued through lib/atomic-mkdir.sh so uutils coreutils on Ubuntu
+# 26.04 (GitHub-hosted runners) cannot double-grant (#14292).
 #
 # Staleness is AGE-based only, deliberately NOT PID-liveness (unlike
 # worktree.sh's lock). worktree.sh's lock is held by one continuously running
@@ -80,15 +81,17 @@
 # host. Do NOT assume acquiring this lock guarantees you are the only Guide
 # tick in flight fleet-wide -- it only guarantees that for THIS host.
 #
-# The cross-host gap is closed separately, in guide-documents.md's create_docs_pr()
-# (Step 5): an immediate re-check of the open-docs-PR search right before
-# `gh pr create`, using an uncached `gh` call so a PR opened moments earlier
-# by another host is never masked by gh-cached's read TTL. That shrinks the
-# cross-host TOCTOU window from "the entire Step 1-5 phase" (this lock's
-# window) down to "the gap between that recheck and `gh pr create`" -- the
+# The cross-host gap is closed separately, inside Step 5's verb
+# (`loom-daemon guide create-docs-pr`, issue #15851): an immediate re-check
+# of the open-docs-PR search right before `gh pr create`, using an uncached
+# `gh` call so a PR opened moments earlier by another host is never masked
+# by gh-cached's read TTL. That shrinks the cross-host TOCTOU window from
+# "the entire Step 1-5 phase" (this lock's window) down to "the gap between
+# that recheck and `gh pr create`" -- the
 # same narrowing tactic Judge/Champion's Verdict-Time CAS Recheck uses for
 # the analogous PR-label race, not a hard fleet-wide guarantee. See
-# guide-documents.md's Step 1 and Step 5 comments for the full mechanism.
+# guide-documents.md's Step 1 comment and loom-daemon/src/cli/guide_docs_pr.rs for
+# the full mechanism.
 
 set -euo pipefail
 
@@ -177,16 +180,28 @@ _lock_is_stale() {
     (( $(_lock_age_secs "$LOCK_PATH") > LOOM_DOCS_GUIDE_LOCK_STALE_SECS ))
 }
 
+# Atomic mkdir for the lock (#14292): a bare `mkdir` is not mutual exclusion on
+# uutils coreutils (Ubuntu 26.04's /usr/bin/mkdir swallows EEXIST under a
+# race, so two concurrent acquires can both win). Defensive like worktree.sh's
+# source: a partially-resynced .loom/ with no lib/atomic-mkdir.sh degrades to
+# plain mkdir (the pre-#14292 behaviour, atomic on GNU coreutils), never
+# breaks acquire or the always-exit-0 release.
+# shellcheck source=lib/atomic-mkdir.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/atomic-mkdir.sh" 2>/dev/null || true
+if ! declare -F loom_atomic_mkdir >/dev/null; then
+    loom_atomic_mkdir() { mkdir "$1" 2>/dev/null; }
+fi
+
 case "$CMD" in
     acquire)
         mkdir -p "$LOCKS_DIR" 2>/dev/null || true
 
-        if mkdir "$LOCK_PATH" 2>/dev/null; then
+        if loom_atomic_mkdir "$LOCK_PATH"; then
             : # acquired on the first try
         elif _lock_is_stale; then
             print_info "Reaping stale docs-guide lock (age > ${LOOM_DOCS_GUIDE_LOCK_STALE_SECS}s) — a prior tick likely crashed mid-phase"
             rm -rf "$LOCK_PATH" 2>/dev/null || true
-            if ! mkdir "$LOCK_PATH" 2>/dev/null; then
+            if ! loom_atomic_mkdir "$LOCK_PATH"; then
                 print_info "Lost the race to re-acquire after reaping — another tick got there first"
                 exit 1
             fi
