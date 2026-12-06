@@ -400,6 +400,261 @@ fi
 rm -rf "$BADAWK9870"
 
 echo ""
+echo -e "${YELLOW}--- The heredoc span pass reads the command BEFORE heredoc masking (#17071) ---${NC}"
+# =========================================================================
+# #17071 — a quoted heredoc opened INSIDE the end-of-input body of an
+# unterminated unquoted one is body text, not an opener
+# =========================================================================
+#
+# `cat <<U`, newline, `cat <<'V'`, newline, `$( cp … <main>/pwned.txt )`,
+# newline, `V`, with U never terminated: bash warns "here-document delimited
+# by end-of-file" and reads EVERY later line as the body of U, expanding it
+# because U's delimiter is unquoted -- so the `$( … )` on line 3 runs and the
+# write lands in the main checkout (measured in a throwaway fixture). To bash
+# the `cat <<'V'` line is body text, not a command.
+#
+# The guard's masker placed it as an opener line all the same: `<<U` had been
+# dropped as an unterminated candidate (#5087 -- it masks nothing, since it
+# may be a false opener), so `<<'V'` was placed on the next line, closed at
+# the `V` line, and the quoted-delimiter branch blanked line 3 as V's inert
+# body. The #8035 span pass (heredoc_unquoted_subst_spans()) received that
+# same pre-masked buffer, so it saw only placeholder bytes, and the primary
+# write scan never sees a command word inside `$( … )` at all. From a
+# `.loom-managed` worktree cwd the write was ALLOWED.
+#
+# The rule now, in two parts. In the span pass an unterminated UNQUOTED
+# opener is a block delimited by END OF INPUT, and its body is collected for
+# live spans like a closed block's. And the span pass no longer reads the
+# masked copy: extract_write_targets() / extract_rm_targets() are handed
+# COMMAND_SPAN_SOURCE, the ask-scan copy taken BEFORE heredoc-body masking,
+# so that body arrives unblanked. The masker itself is unchanged on purpose.
+# Blanking less of COMMAND_ASK_SCAN would also show an inert quoted body to
+# the pattern scans and to the cwd/variable trackers that read it -- after an
+# unquoted FALSE opener, a quoted-body line `cd /tmp` would move the tracked
+# cwd off the real one -- and it would be right to do so only when the first
+# opener is a real one, which the quote-blind detector cannot tell.
+#
+# Consequences pinned below. The quoted-text and arithmetic-shift controls
+# from the issue keep their verdicts: a later quoted heredoc's PLAIN body
+# lines stay masked, and its `cd` line never reaches the cwd tracker. The one
+# stated cost, fail-closed: after an unquoted false opener, a `$( … )` in a
+# quoted heredoc body is scanned as code and can deny where bash writes
+# nothing.
+#
+# Every expected verdict below was checked against real bash in a throwaway
+# fixture. NOTHING IN THIS BLOCK EXECUTES -- each command is a string handed to
+# the guard as JSON.
+WT17071_REPO=$(make_wt_repo_linked)
+WT17071_DIR="$WT17071_REPO/.loom/worktrees/issue-1"
+
+# wt17071_deny_names <description> <command> <target> -- from the worktree
+# cwd the command is DENIED and the deny names the write target: `write to
+# '<target>' resolves to the main repository checkout` (the shape
+# dq_deny_names pins in test-guard-destructive-dq-subst.sh).
+wt17071_deny_names() {
+    local output reason
+    TOTAL=$((TOTAL + 1))
+    output=$(run_guard_in_worktree "$2" "$WT17071_DIR") || true
+    reason=$(printf '%s' "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if printf '%s' "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       printf '%s' "$reason" | grep -qF -- "write to '$3' resolves to the main repository checkout"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $2"
+        echo -e "       Expected: deny naming '$3'"
+        echo -e "       Got: $output"
+    fi
+}
+
+# --- DENY: the live end-of-input body, wherever the quoted opener sits ------
+wt17071_deny_names "write-confinement (#17071): an UNTERMINATED <<U followed by a quoted <<'V' on the NEXT line -- the \$( cp ) masked as V's body still denies, target named (the issue repro)" \
+    "cat <<U
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_REPO/pwned.txt"
+assert_deny_in_worktree "write-confinement (#17071): the quoted opener two lines down, after a prose line -- cp denies" \
+    "cat <<U
+some prose
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): the backtick spelling of the span denies" \
+    "cat <<U
+cat <<'V'
+\` cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" \`
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): a double-quoted later delimiter (<<\"V\") is placed the same way -- cp denies" \
+    "cat <<U
+cat <<\"V\"
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): a tab-stripping <<-U is the same unterminated unquoted opener -- cp denies" \
+    "cat <<-U
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): a later opener fed to a shell interpreter (bash <<'V') is body text too -- cp denies" \
+    "cat <<U
+bash <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): a later opener fed to a structured interpreter (python3 <<'V') likewise -- cp denies" \
+    "cat <<U
+python3 <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): two quoted openers on later lines, both closed -- cp denies" \
+    "cat <<U
+cat <<'V'
+cat <<'W'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+W
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): a span AFTER the later opener's delimiter line is still the outer body -- cp denies" \
+    "cat <<U
+cat <<'V'
+V
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): mkdir -p inside the outer body denies" \
+    "cat <<U
+cat <<'V'
+\$( mkdir -p \"$WT17071_REPO/pwned-dir\" )
+V" "$WT17071_DIR"
+# The rm scan reads the same span text (#8217). Its `rm -rf` gate has to look
+# at the unmasked copy too, or the extraction is skipped before it starts.
+assert_deny_in_worktree "rm-scope (#17071 via #8217): rm inside the outer body denies, although no rm is visible in the masked scan buffer" \
+    "cat <<U
+cat <<'V'
+\$( rm -rf /opt/vendor )
+V" "$WT17071_DIR"
+# Both halves at once: a quoted opener on the opener's own line (#17062) and
+# another one on the next line.
+assert_deny_in_worktree "write-confinement (#17071): a quoted opener on the SAME line and another on the NEXT line -- cp denies" \
+    "cat <<U <<'V'
+cat <<'W'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+W
+V" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071): the unterminated <<U on a LATER line, after a closed quoted block -- cp denies" \
+    "cat <<'A'
+body of A
+A
+cat <<U
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+
+# --- ALLOW: the quoted control keeps its verdict -----------------------------
+# Real bash writes nothing here: U's delimiter is quoted, so its end-of-input
+# body is literal and V never gets one.
+assert_allow_in_worktree "write-confinement (#17071, control): the outer delimiter QUOTED, <<'U' unterminated -- the body is literal and the same \$( cp ) still allows" \
+    "cat <<'U'
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071, control): an unterminated <<\"U\" followed by <<'V' on the next line allows too" \
+    "cat <<\"U\"
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071, control): a backslash-escaped \\\$( ) in the outer body is literal text and allows" \
+    "cat <<U
+cat <<'V'
+\\\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071): a span writing INSIDE the acting worktree still allows" \
+    "cat <<U
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_DIR/src/ok.txt\" )
+V" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071, control): an outer body with nothing that looks like a write still allows" \
+    "cat <<U
+cat <<'V'
+just prose, nothing that writes
+V" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071, control): after a closed quoted block, a plain quoted heredoc is still placed and its body still allows" \
+    "cat <<'A'
+body of A
+A
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V" "$WT17071_DIR"
+
+# --- UNCHANGED: a terminated first opener was never this bug -----------------
+wt17071_deny_names "write-confinement (#17071 control): a TERMINATED <<U keeps its own verdict -- cp denies, target named (denied before the fix as well)" \
+    "cat <<U
+cat <<'V'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+V
+U" "$WT17071_REPO/pwned.txt"
+
+# --- CONTROLS from the issue: only live spans are scanned, and the masker is
+# --- left alone, so quoted text and arithmetic shifts keep their verdicts -----
+# Real bash writes nothing but out.txt in the first three and nothing at all
+# in the fourth: the `<<` on the first line is quoted text / an arithmetic
+# shift, so the quoted heredoc after it is real and its body is inert. The
+# masker still blanks that body (it cannot tell the false opener from a real
+# one), so a plain write-idiom line in it is not scanned, and neither is a
+# plain one in a REAL unterminated body.
+assert_allow_in_worktree "write-confinement (#17071 control): a quoted-text false opener (\"shift a << b\") on an earlier line -- the next quoted heredoc's plain cp line stays masked and allows, as before" \
+    "echo \"shift a << b\"
+cat > out.txt <<'EOF'
+cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\"
+EOF" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071 control): an arithmetic-shift false opener (\$(( a << b ))) on an earlier line -- the same plain cp line allows, as before" \
+    "x=\$(( a << b ))
+cat > out.txt <<'EOF'
+cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\"
+EOF" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071 control): a plain write-idiom line in a REAL unterminated body is not a live span -- it stays masked and allows" \
+    "cat <<U
+cat <<'V'
+cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\"
+V" "$WT17071_DIR"
+assert_allow_in_worktree "write-confinement (#17071 control): the same quoted heredoc with a \$( cp ) in its body and NO false opener allows" \
+    "cat > out.txt <<'EOF'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+EOF" "$WT17071_DIR"
+# Why the masker is not asked to blank less: the cwd/variable trackers read
+# the masked buffer. Had the quoted body been left visible after the false
+# opener, its inert `cd /tmp` line would have moved the tracked cwd, and the
+# relative cp after it would have been judged from /tmp and allowed. Real
+# bash runs the cp from the worktree: it writes into the main checkout.
+wt17071_deny_names "write-confinement (#17071 control): an arithmetic-shift false opener, a quoted heredoc whose body says cd /tmp, then a RELATIVE cp into the main checkout -- the cd line never reaches the cwd tracker, cp denies, target named" \
+    "x=\$(( a << b ))
+cat > out.txt <<'EOF'
+cd /tmp
+EOF
+cp /tmp/loom-17071-src-$$ ../../../pwned.txt" "$WT17071_REPO/pwned.txt"
+wt17071_deny_names "write-confinement (#17071 control): the same with a quoted-text false opener -- cp denies, target named" \
+    "echo \"shift a << b\"
+cat > out.txt <<'EOF'
+cd /tmp
+EOF
+cp /tmp/loom-17071-src-$$ ../../../pwned.txt" "$WT17071_REPO/pwned.txt"
+
+# --- STATED COST: fail-closed denies where bash writes nothing (pinned) ------
+# Real bash writes nothing but out.txt: the heredoc body is quoted and inert.
+# The unmasked copy hands its `$( … )` to the span pass, which reads only
+# bodies of unquoted heredocs and takes the end-of-input body after the false
+# opener for one. Possible false deny, never a missed one.
+assert_deny_in_worktree "write-confinement (#17071, stated cost): an arithmetic-shift false opener on an earlier line leaves a \$( cp ) in the next quoted heredoc's body visible to the span pass -- denies although bash writes nothing" \
+    "x=\$(( a << b ))
+cat > out.txt <<'EOF'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+EOF" "$WT17071_DIR"
+assert_deny_in_worktree "write-confinement (#17071, stated cost): the same with a quoted-text false opener" \
+    "echo \"shift a << b\"
+cat > out.txt <<'EOF'
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+EOF" "$WT17071_DIR"
+
+rm -rf "$WT17071_REPO"
+
+echo ""
 
 # =========================================================================
 

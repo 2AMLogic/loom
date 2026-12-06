@@ -1397,6 +1397,35 @@ original cwd, so a *relative* target behind an outer `cd`
 (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
 
+**The heredoc span pass reads the command before heredoc masking (issue
+#17071).** `cat <<U`, newline, `cat <<'V'`, newline,
+`$( cp /tmp/src.txt <main>/pwned.txt )`, newline, `V`, with `U` never
+terminated, really writes that file: bash reads every later line as the body
+of `U` and expands it, so to bash the `cat <<'V'` line is body text, not a
+command. The masker placed it as an opener line all the same — the
+unterminated `<<U` had been dropped (#5087), so `V` was placed on the next
+line and the quoted-delimiter branch blanked the `$( … )` line as inert text.
+The #8035 span pass read that pre-masked buffer and saw no span, and the
+primary write scan never sees a command word inside `$( … )`. From a
+`.loom-managed` worktree cwd the write was **allowed**. The span pass now
+treats an unterminated **unquoted** opener as a block delimited by end of
+input, and `extract_write_targets()` and `extract_rm_targets()` hand it
+`COMMAND_SPAN_SOURCE`, the ask-scan copy taken *before* heredoc-body masking,
+so that body arrives unblanked; the `rm -rf` gate that precedes the rm scan
+reads that copy too. The masker is deliberately unchanged. Blanking less of
+`COMMAND_ASK_SCAN` would also show an inert quoted body to the pattern scans
+and to the cwd and variable trackers, and after an unquoted *false* opener
+that is a fail-open: a quoted-body line `cd /tmp` would move the tracked cwd,
+and a relative write into the main checkout after it would be judged from the
+wrong directory. So the quoted-text and arithmetic-shift false openers keep
+their verdicts — a later quoted heredoc's plain body lines stay masked — and
+an unterminated **quoted** opener stays inert. Stated cost, in the safe
+direction: after an unquoted false opener, a `$( … )` inside a quoted heredoc
+body is scanned as code and can deny where bash writes nothing. Only the two
+span-pass consumers changed; the pattern tiers that read `COMMAND_ASK_SCAN`
+directly still do not see that line (#17089). Regression coverage:
+`tests/hooks/test-guard-destructive-heredoc-subst.sh`.
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.
