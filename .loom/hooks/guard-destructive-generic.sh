@@ -67,11 +67,11 @@
 #   interpreter bodies visible for #5198/#5205.
 # ------------------------------------------------------------------------
 # FORWARD-PORT (Loom #16821, 2026-12-05) -- same route as above: the fix for
-# example-org/tool-repo#930 (`<>` read-write redirection is not seen as a write) went
+# rjwalters/repo#930 (`<>` read-write redirection is not seen as a write) went
 # upstream first and is forward-ported here so this copy stops carrying the
 # gap while #16470 waits for a pinned release.
 #
-#   Source : 2AMLogic/repo PR #934, branch feature/issue-930 @
+#   Source : rjwalters/repo PR #934, branch feature/issue-930 @
 #            ba33659a5fe44f5b6fc2d52aac8a96144ba95a57 -- UNMERGED upstream at
 #            port time, so there is no release commit to pin; re-check the
 #            upstream state at the #16470 re-vendor.
@@ -11932,7 +11932,7 @@ _extract_write_targets_scan() {
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
 #
 # rw_redir(mt) -- `<>` read-write redirection (#16821, forward-ported from the
-# upstream fix for the same defect, example-org/tool-repo#930). bash opens its target
+# upstream fix for the same defect, rjwalters/repo#930). bash opens its target
 # for reading AND writing and creates it when missing (`cat <> f` leaves an
 # empty `f`; a descriptor opened this way is written through), so for this
 # scan it is an OUTPUT redirection, not the stdin redirect the
