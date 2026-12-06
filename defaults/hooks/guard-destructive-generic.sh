@@ -11954,7 +11954,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        sw_depth = 0; sw_pending = 0; pd_depth = 0; case_depth = 0   # #12082 subshell / pushd stacks, #17027 case depth
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12058,8 +12058,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # (the main checkout) and was denied although it lands in /tmp/x.
             #   * A subshell `(` saves curcwd on a stack and its matching `)`
             #     restores it, because a cd inside a subshell never leaks out.
-            #     Restoring on an unmatched `)` can only RESTORE the pre-group
-            #     cwd, so a miscount errs toward more denials, not fewer.
+            #     Restoring on an unmatched `)` puts back the PRE-GROUP cwd.
+            #     That is only right when bash is really back out of the group:
+            #     done early, it makes every later relative write of the still-
+            #     open group be judged against a directory the shell is not in
+            #     (#17027), so an excess `)` is honoured only where it can be
+            #     a subshell closer (see the `case` depth rule below).
             #   * A brace group `{ ` runs in the current shell, so it is only
             #     stripped; its cd correctly persists.
             # Quoted spans are blanked before counting parens so a `(` or `)`
@@ -12072,15 +12076,83 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_case[sw_depth] = case_depth
                 sub(/^\([ \t]*/, "", seg)
             }
-            if (!testseg[i] && sw_depth > 0) {
+            # `case` DEPTH (#17027). Every arm of a `case` command ends its
+            # pattern with a bare `)`: `case $y in a) ...;; esac`. That `)`
+            # is not a subshell closer, but it is an unquoted excess `)`
+            # exactly like one, so `(cd <main>; case $y in a) ;; esac; echo
+            # > rel.txt)` popped the subshell at the `case` segment and
+            # judged the write against the pre-group cwd: allowed, while
+            # the file landed in <main>. A subshell cannot be closed from
+            # inside a `case` command that it encloses, and a subshell
+            # opened INSIDE a `case` arm is closed before the arm ends --
+            # so each pushed subshell remembers the `case` depth it was
+            # opened at, and an excess `)` can only pop an entry opened at
+            # the depth current NOW. One opened outside every `case` stays
+            # open across all the pattern closers of a `case` inside it.
+            #
+            # Both keywords are reserved words, so bash reads them only as
+            # the FIRST word of a command, and the depth counts exactly
+            # that: a `case` / `esac` word at a COMMAND POSITION. Inside a
+            # qsplit segment (whose ; & | operators are already gone) a
+            # command begins at the segment start, right after a `(` that
+            # is not an array assignment, right after a brace-group `{`,
+            # and right after one of the words that take a command -- if,
+            # then, elif, else, while, until, do, `!`, time. That covers
+            # `then case`, `do (case`, `time (case`, a function body that
+            # opens on a `case`, and `$(case ... ;; esac)`: qsplit() splits
+            # a live substitution on its own `;;`, so that `esac` arrives at
+            # a segment start like any other. The `)` of a subshell around a
+            # whole `case` may be attached to the word (`esac)`).
+            # In argument position (`echo case`, `a=(case b)`, `$case`) the
+            # word is not counted. A depth this cannot follow leaves the
+            # entry unpopped: the cwd stays the subshell one, which denies
+            # the <main> shape above.
+            #
+            # The depth is kept for the WHOLE command -- a `case` opened while
+            # no subshell is tracked still sets the depth a later `(` inside
+            # it is tagged with -- so this block does not key on sw_depth
+            # alone any more. The two index() probes on the raw segment keep
+            # a segment that mentions neither keyword, with no subshell open,
+            # as cheap as before.
+            if (!testseg[i] && (sw_depth > 0 || index(seg, "case") || index(seg, "esac"))) {
                 _pq = seg
                 gsub(/"[^"]*"/, "", _pq)
                 gsub(/'"'"'[^'"'"']*'"'"'/, "", _pq)
-                _po = gsub(/\(/, "", _pq)
-                _pc = gsub(/\)/, "", _pq)
-                if (_pc > _po) sw_pending = _pc - _po
+                if (index(_pq, "case") || index(_pq, "esac")) {
+                    # One pass over every `case` / `esac` word of the quote-stripped
+                    # segment. _pre is what precedes the word, less trailing
+                    # blanks; a command position is _pre empty (segment start), a
+                    # brace-group `{`, a `(` that is not an array assignment
+                    # (`a=(case b)`) or a backtick, or one of the command-taking
+                    # words. Only whitespace can follow `case` (its word comes
+                    # next); `esac` may carry the subshell `)` or a redirect.
+                    _rest = _pq; _off = 0
+                    while (match(_rest, /(case[ \t]|case$|esac[ \t)>]|esac$)/)) {
+                        _rs = RSTART; _rl = RLENGTH   # sub() below resets RSTART/RLENGTH
+                        _pos = _off + _rs
+                        _pre = substr(_pq, 1, _pos - 1)
+                        if (_pos == 1 || substr(_pq, _pos - 1, 1) ~ /[^A-Za-z0-9_]/) {
+                            sub(/[ \t]+$/, "", _pre)
+                            if (_pre == "" || _pre ~ /\{$/ || _pre ~ /(^|[^=])[(`]$/ || \
+                                _pre ~ /(^|[ \t{(])(if|elif|then|else|while|until|do|time|!)$/) {
+                                if (substr(_rest, _rs, 1) == "c") case_depth++
+                                else if (case_depth > 0) case_depth--
+                            }
+                        }
+                        # Re-sync on the last matched byte (the blank after the word,
+                        # or its last letter at end of segment).
+                        _adv = _rs + _rl - 1
+                        _rest = substr(_rest, _adv); _off += _adv - 1
+                    }
+                }
+                if (sw_depth > 0) {
+                    _po = gsub(/\(/, "", _pq)
+                    _pc = gsub(/\)/, "", _pq)
+                    if (_pc > _po && sw_case[sw_depth] == case_depth) sw_pending = _pc - _po
+                }
             }
             if (seg == "") continue
 

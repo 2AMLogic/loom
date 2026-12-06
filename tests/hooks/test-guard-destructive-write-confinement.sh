@@ -3042,6 +3042,60 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #17027: a `case` pattern closer is not a subshell closer. The #12082
+# tracker took any unquoted excess `)` for the close of the tracked `(`, so
+# the `a)` of `(cd <main>; case $y in a) ;; esac; echo hi > rel.txt)` restored
+# the pre-group cwd while bash was still inside the subshell, and the relative
+# write -- judged against the WORKTREE cwd -- was allowed although it lands in
+# the main checkout. The tracker now keeps a `case` depth (`case` / `esac` are
+# reserved words, so they count only at a command position), and an excess `)`
+# only pops a subshell that was opened at the depth current now. cwd is the
+# linked managed worktree: from the main-checkout cwd of the #12082 block
+# above, a relative write into <main> denies whatever the tracker thinks.
+# Every row was run in real bash 5.2.21 from the worktree cwd: each `deny`
+# row's file lands in <main>, each `allow` row's in the worktree.
+assert_deny "write-confinement (#17027): a case pattern ')' inside a tracked subshell does not close it" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) ;; esac; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17027): ...and the write is denied because it resolves into the main checkout (the subshell cd still holds)" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) ;; esac; echo hi > rel.txt)" \
+    'rel\.txt. resolves to the main repository checkout' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): the reproduction's second row, behind a pushd" \
+    "pushd $WT_LINKED_DIR/src >/dev/null; (cd $WT_REPO_LINKED >/dev/null; case \$y in a) ;; esac; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027 control): the same subshell without any case keeps denying" \
+    "(cd $WT_REPO_LINKED >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17027 control): a REAL subshell close still restores the pre-group cwd" \
+    "( cd $WT_REPO_LINKED >/dev/null; echo hi > /tmp/loom-test-$$-17027-a.txt ); echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): several arms, each with its own pattern ')'" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) echo x ;; b) echo y ;; esac; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): the default '*)' arm" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) echo x ;; *) echo y ;; esac; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): a subshell opened inside the arm, its ')' netted against the pattern ')'" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) (echo x > /tmp/loom-test-$$-17027-b.txt) ;; esac; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): the case behind if/then" \
+    "(cd $WT_REPO_LINKED >/dev/null; if true; then case \$y in a) ;; esac; fi; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): a quoted pattern ')' is data; the closer is still not counted" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in \"a)\") echo x ;; b) echo y ;; esac; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027 control): a write INSIDE an arm body is judged against the subshell cd" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) echo hi > rel.txt ;; esac)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17027): the subshell's own ')' attached to esac restores" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) ;; esac); echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): the arm's subshell on its own line opens and closes inside the case; the outer one is still open" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a)
+(echo x > /tmp/loom-test-$$-17027-c.txt)
+;; esac; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): a case nested behind a mid-segment '(' inside an arm -- its esac is not the outer one" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) (case \$z in b) echo x ;; esac) ;; b) echo hi > rel.txt ;; esac)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17027): a case in a function body inside an arm -- a function header opens a command position" \
+    "(cd $WT_REPO_LINKED >/dev/null; case \$y in a) f() { case \$z in b) echo x ;; esac; } ;; b) echo hi > rel.txt ;; esac)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17027 control): an arm subshell opened and closed at the same case depth is tracked normally, and the outer one closes after esac" \
+    "(cd /tmp >/dev/null; case \$y in a)
+(echo x > /tmp/loom-test-$$-17027-d.txt)
+;; esac); echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17027 control): 'case' in argument position is not the keyword -- a real close still restores" \
+    "(cd /tmp >/dev/null; echo case); echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17027 control): an array literal 'a=(case b)' is not a case command -- a real close still restores" \
+    "(cd /tmp >/dev/null; a=(case b)); echo hi > rel.txt" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
