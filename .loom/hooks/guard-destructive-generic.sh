@@ -5047,8 +5047,9 @@ heredoc_subst_span_text() {
 }
 
 # =============================================================================
-# DOUBLE-QUOTED COMMAND SUBSTITUTION -> LIVE WRITE IDIOMS AS EXECUTABLE TEXT
-# (#16823 -- the double-quoted sibling of the #8035 heredoc-body pass above)
+# COMMAND SUBSTITUTION -> LIVE WRITE IDIOMS AS EXECUTABLE TEXT
+# (#16823 -- the double-quoted sibling of the #8035 heredoc-body pass above;
+# #16827 -- the unquoted `$( ... )` / backtick / process-substitution forms)
 #
 # THE GAP THIS CLOSES. `"$( cmd )"` runs `cmd` exactly as `$( cmd )` does; the
 # double quotes only join the captured output into one word. But the primary
@@ -5080,7 +5081,10 @@ heredoc_subst_span_text() {
 # backtick substitution that has a DOUBLE-QUOTED ancestor. extract_write_targets()
 # runs the SAME write-idiom scan over that text as an independent second pass
 # (see its own body), so `cat` / `tee` / `cp` above become the command word of
-# their own segment and deny exactly as the bare form does.
+# their own segment and deny exactly as the bare form does. Since #16827 it
+# also returns the FIRST COMMAND of every live substitution that has no
+# double-quoted ancestor, when that command is a command-word idiom -- see
+# UNQUOTED SUBSTITUTIONS below.
 #
 # WHY A SECOND PASS AND NOT AN APPEND: the #8035 reason, unchanged -- sharing
 # qsplit()'s quote state with the original command is how an unbalanced quote
@@ -5091,8 +5095,8 @@ heredoc_subst_span_text() {
 # extract_rm_targets() / parse_force_ops() / lifecycle_or_cloud_reason() and
 # must reach the same quote-state conclusion at every byte (the
 # #6472/#8025/#8166 lockstep fixes). Inside a double-quoted `$( … )` the
-# inner quotes start a FRESH context, so the outer quote does not close at the
-# first inner one -- teaching either scanner that is a rewrite of the
+# inner quotes start a FRESH context, so the outer quote does not close at
+# the first inner one -- teaching either scanner that is a rewrite of the
 # lockstep, not a patch. The walker keeps its own state and touches neither.
 #
 # WHAT IS DELIBERATELY LEFT OUT:
@@ -5101,11 +5105,10 @@ heredoc_subst_span_text() {
 #     to mask it, and from a main-checkout cwd the phantom relative target
 #     (`0`) would be DENIED -- a false positive on the commonest shell
 #     arithmetic. A `$( … )` nested inside it is still live and still emitted.
-#   * A substitution with NO double-quoted ancestor, i.e. the plain unquoted
-#     `$(cp … )` form. The primary scan already sees its unquoted `>`; that
-#     its command-word idioms are the same toks[1] gap in another quoting form
-#     is a sibling defect, left to its own change (#16823 is scoped to the
-#     double-quoted form).
+#   * An unquoted span's later commands and its own redirections, for the
+#     reason given under UNQUOTED SUBSTITUTIONS below: they were never
+#     invisible, and re-scanning them from the hook cwd denied legitimate
+#     writes.
 #
 # THE PRELUDE. A span is scanned on its own, so a variable the OUTER command
 # assigns is invisible inside it: `D=/tmp/out; X="$(cat > "$D/f")"` would
@@ -5139,7 +5142,41 @@ heredoc_subst_span_text() {
 #     bash/sh/eval/..., or a word the guard cannot resolve) is walked as its
 #     own program, depth + 1: `bash <<'EOF'` really runs its body. Its plain
 #     redirections stay visible to the primary scan; its double-quoted
-#     substitutions are what the walk collects.
+#     substitutions are what the walk collects, and since #16827 the first
+#     command of its unquoted ones too.
+#
+# UNQUOTED SUBSTITUTIONS (#16827). A bare `$( cmd )`, a backtick span and a
+# process substitution (`<( cmd )` / `>( cmd )`) run `cmd` exactly as
+# `"$( cmd )"` does, and the second blind spot above is the same for them:
+# `echo $(cp /tmp/src.txt <main>/evil.sh)` is one segment whose word is `echo`.
+# Measured from a `.loom-managed` worktree cwd on the pre-#16827 guard:
+# `echo $(cp /tmp/src.txt <main>/evil.sh)`, `echo $(mv ...)`,
+# `echo $(mkdir -p <main>/evil-dir>)`, `echo $(sed -i s/a/b/ <main>/evil.sh)`,
+# the assignment capture `X=$(cp ...)`, the backtick spelling of `echo $(cp ...)`
+# and the process substitutions `cat <(cp ...)` / `cat >(cp ...)` all ALLOWED,
+# while the `echo $(cat > <main>/evil.sh)` control DENIED.
+#
+# What the primary scan could not see is exactly ONE thing per span: its FIRST
+# command, from the opener up to the first `;` / `&` / `|` / newline at the
+# span's own depth. Everything else about an unquoted span it already reads:
+#
+#   * the span's own `>` / `>>` are unquoted for the OUTER shell too, so
+#     mask_gt() leaves them alone and emit_redirs() prints their targets --
+#     with an outer `cd` threaded into them by the primary scan's own cwd
+#     tracker;
+#   * every LATER command of the span stands behind a separator qsplit()
+#     splits on, so it was already a segment of its own, judged from that same
+#     tracked cwd.
+#
+# So the walker hands over the first command of an unquoted `$( ... )` /
+# backtick / process-substitution span, and only when it holds one of the five
+# command words (dq_span_cmdword()). Re-scanning the rest would not close
+# anything: this pass starts from the hook cwd, not the tracked one, so each
+# cut of this change that re-scanned one of them turned a legitimate command
+# into a DENY -- `cd /tmp/x && echo $(cat > notes.txt)`,
+# `cd <worktree> && echo $(echo hi | tee notes.txt)` and
+# `cd <worktree> && echo $(echo hi && cp /tmp/src.txt notes.txt)`, all run
+# from the main checkout. All three keep their ALLOW and are pinned.
 #
 # DIRECTION / LIMITS, stated rather than claimed away:
 #   * Purely ADDITIVE like #8035: the primary scan sees exactly what it saw.
@@ -5147,21 +5184,31 @@ heredoc_subst_span_text() {
 #   * The span pass starts from the ORIGINAL cwd (the #8035 limit, unchanged):
 #     a `cd` earlier in the command is not threaded into it, so
 #     `cd <main> && echo "$(cat > evil.sh)"` -- a RELATIVE target behind an
-#     outer cd -- still resolves against the hook cwd.
+#     outer cd -- still resolves against the hook cwd. An unquoted span's first
+#     command inherits the same limit, in both directions: `cd <main> && echo
+#     $(cp /tmp/src.txt evil.sh)` run from a worktree cwd still ALLOWs (the
+#     target is judged against the worktree), and `cd <worktree> && echo
+#     $(mkdir -p out)` run from the main checkout now DENIES where it allowed
+#     before #16827 -- the one verdict this change turns from allow to deny
+#     on a write that lands outside the main checkout. Threading the primary
+#     scan's tracked cwd into this pass is the separate mechanism #16827
+#     leaves open.
 #   * Only the buffer this pass RECEIVES is walked, and that buffer has
 #     already been through mask_heredoc_bodies_selective(), whose interpreter
 #     test reads the whole OPENER LINE. A quoted heredoc fed to a shell from
 #     inside a substitution whose opener line names an ordinary sink
 #     (`echo "$(bash <<'EOF' ... EOF)"`) is masked as inert before the walk
-#     starts and keeps its pre-fix ALLOW.
+#     starts and keeps its pre-fix ALLOW. That test cannot find the shell
+#     behind an assignment capture either (`X=$(bash <<'EOF' ... EOF)`: it
+#     strips `X=$(bash` as an assignment word and reads `<<'EOF'` as the
+#     command word), so that shape keeps its ALLOW as well.
 #   * A `case` pattern `)` inside a substitution closes it early: the text up
 #     there is emitted, the rest is missed.
 #   * An UNQUOTED-delimiter heredoc nested inside a walked program is not
 #     collected: its live spans are command substitutions, and those are this
-#     pass's subject only behind a double quote.
+#     pass's subject only as a first command or behind a double quote.
 #   * A walked heredoc program is 5 levels deep. Past that nothing more is
 #     collected -- not-covered, never newly allowed.
-# =============================================================================
 _DQSUBST_AWK='
 # Could the write-idiom scan find ANY target in span text t? Every target
 # _extract_write_targets_scan() prints needs one of three things: a ">" byte
@@ -5173,23 +5220,64 @@ _DQSUBST_AWK='
 # delimited by non-word bytes). A span with none of them cannot yield a
 # target and is dropped here, which is what keeps a routine
 # "$(git rev-parse HEAD)" at one small fork instead of a second full scan.
-# A WRITE IDIOM ADDED TO _extract_write_targets_scan() MUST BE ADDED HERE TOO
-# -- tests/hooks/test-guard-destructive-dq-subst.sh pins the command-word list
-# against the scanner source.
 function dq_span_scanworthy(t) {
     if (index(t, ">") > 0) return 1
     if (index(t, "<<") > 0) return 1
+    return dq_span_cmdword(t)
+}
+# dq_span_cmdword(t) -- does span text t hold one of the five COMMAND-WORD
+# idioms at a token boundary? For a span with NO double-quoted ancestor this
+# is the whole test (dq_span_wanted(), #16827).
+# A WRITE IDIOM ADDED TO _extract_write_targets_scan() MUST BE ADDED HERE AND
+# TO THE BASH GATE IN dq_subst_span_text() TOO -- tests/hooks/test-guard-
+# destructive-dq-subst.sh pins both lists against the scanner source.
+function dq_span_cmdword(t) {
     return t ~ /(^|[^A-Za-z0-9_])(tee|sed|cp|mv|mkdir)([^A-Za-z0-9_]|$)/
 }
+# dq_span_wanted(t, quoted) -- is the text t of a closing substitution worth a
+# second scan? quoted is the number of double quotes open AROUND the span.
+#   quoted > 0: the span sat inside a double quote, where the primary scan is
+#     blind to its ">" too, so any of the three can yield a target -- and the
+#     whole span is offered (dq_span_text()).
+#   quoted == 0: the span was UNQUOTED -- a bare `$( ... )` / backtick span or
+#     a process substitution (#16827) -- and t is only its FIRST COMMAND. The
+#     primary scan reads that command as part of the segment the `$(` sits in
+#     (`echo $(cp ...)` is one segment whose command word is `echo`), so its
+#     command word never reached toks[1]: that, and only that, is what was
+#     invisible. Its redirections were unquoted for the primary scan and were
+#     already read there -- WITH an outer `cd` threaded into them, which this
+#     pass cannot do (it starts from the hook cwd) -- and every LATER command
+#     of the span stands behind a `;` / `&` / `|` / newline the primary scan
+#     splits on, so it was already a segment of its own and judged from the
+#     cwd in effect. Re-scanning either would only duplicate a target or deny
+#     a relative one against the wrong directory (`cd /tmp/x && echo $(cat >
+#     notes.txt)` from the main checkout).
+function dq_span_wanted(t, quoted) {
+    if (quoted > 0) return dq_span_scanworthy(t)
+    return dq_span_cmdword(t)
+}
+# dq_span_text(s, a, b, cut, quoted, nbl, bstart, bend) -- the text of a
+# closing substitution, for dq_span_wanted(): s[a..b). cut > 0 is the offset
+# of the first top-level `;` / `&` / `|` / newline of the span, i.e. the end
+# of its first command; inside a double quote, or when there is no such
+# separator, the whole span is taken (see dq_span_wanted()).
+function dq_span_text(s, a, b, cut, quoted, nbl, bstart, bend) {
+    if (quoted > 0 || cut == 0) cut = b
+    return dq_inner(s, a, cut, nbl, bstart, bend)
+}
 # dq_subst_spans(s, depth) -- append to _DQSPANS the inner text of every LIVE
-# "$( ... )" / backtick substitution of s that sits inside a double-quoted
-# span, and return _DQSPANS (one span per line, each behind a "\n"). A context
-# stack models the quoting, the way bash does:
+# `$( ... )` / backtick / process substitution of s that dq_span_wanted()
+# admits, and return _DQSPANS (one span per line, each behind a "\n"). The
+# name is the form the walker was born with (#16823); since #16827 it walks
+# every live span, quoted or not. A context stack models the quoting, the way
+# bash does:
 #   u  unquoted code      s  single-quoted       d  double-quoted
 #   q  $-quoted (ANSI-C: a backslash escapes)
 #   c  "$( ... )"         b  backtick span      a  "$(( ... ))" arithmetic
+#   p  "<( ... )" / ">( ... )" process substitution
 # Pushing a context never hides the ones below it, and dc counts the open
-# double quotes: a closing c/b emits its inner text exactly when dc > 0.
+# double quotes: a closing c/b/p hands its inner text to dq_span_wanted()
+# with dc as the number of double quotes open around it.
 # Per-character access is by ARRAY, never substr(str, i, 1) (#16267).
 function dq_spaces(k,   r, u) {
     r = ""
@@ -5251,7 +5339,7 @@ function dq_emit_assign(t,   nm, q1, q2, tmp) {
         t = nm "=$__loom_ambig__"
     _DQSPANS = _DQSPANS "\n" t
 }
-function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, dc, hdn, hdd, hdsh, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
+function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, cut, dc, hdn, hdd, hdsh, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
@@ -5282,6 +5370,12 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                 if (apend) { dq_emit_assign(substr(s, aw, i - aw)); apend = 0 }
                 segstart = 1
                 lead = 1
+            } else if (hdn == 0 && cut[sp] == 0 && \
+                       (st[sp] == "b" || ((st[sp] == "c" || st[sp] == "p") && dep[sp] == 0))) {
+                # The first top-level newline of an unquoted span ends its
+                # first command (dq_span_text()). A line that opened a heredoc
+                # does not: the body is not code, and the command goes on after it.
+                cut[sp] = i
             }
             cur = ln
             ln++
@@ -5334,14 +5428,17 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
         if (ctx == "b") {
             if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
             if (c == BT) {
-                if (dc > 0) {
-                    body = dq_unbs(dq_inner(s, opn[sp] + 1, i, nbl, bstart, bend))
-                    if (dq_span_scanworthy(body)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
-                }
+                body = dq_span_text(s, opn[sp] + 1, i, cut[sp], dc, nbl, bstart, bend)
+                # Inside double quotes a backslash before $ ` " \ or a newline
+                # is removed (dq_unbs()); UNQUOTED it is an ordinary byte of
+                # the inner command (#16827).
+                if (dc > 0) body = dq_unbs(body)
+                if (dq_span_wanted(body, dc)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
                 sp--
                 i++
                 continue
             }
+            if ((c == "<" || c == ">") && C[i + 1] == "(") { sp++; st[sp] = "p"; dep[sp] = 0; opn[sp] = i; cut[sp] = 0; i += 2; continue }
             if (c == "<" && C[i + 1] == "<") {
                 delim = heredoc_delim_at(lines[ln], i - loff[ln] + 1)
                 if (delim != "") {
@@ -5352,25 +5449,28 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                 i += 2
                 continue
             }
-            if (c == "$" && C[i + 1] == "(") { sp++; st[sp] = "c"; dep[sp] = 0; opn[sp] = i; i += 2; continue }
+            if (c == "$" && C[i + 1] == "(") { sp++; st[sp] = "c"; dep[sp] = 0; opn[sp] = i; cut[sp] = 0; i += 2; continue }
+            # `;` / `&` / `|` end the first command of a backtick span too.
+            if (cut[sp] == 0 && (c == ";" || c == "|" || c == "&")) cut[sp] = i
             i++
             continue
         }
         if (ctx == "d") {
             if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
             if (c == DQ) { sp--; dc--; i++; continue }
-            if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; i++; continue }
+            if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; cut[sp] = 0; i++; continue }
             if (c == "$" && C[i + 1] == "(") {
                 sp++
                 dep[sp] = 0
                 opn[sp] = i
+                cut[sp] = 0
                 if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
                 continue
             }
             i++
             continue
         }
-        # ctx is u, c or a: shell code.
+        # ctx is u, c, p or a: shell code.
         if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
         # A comment starts at a "#" that begins a word (the mask_comment()
         # rule) and ends the line -- in code only, so the apostrophes of a
@@ -5381,11 +5481,12 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
         }
         if (c == SQ) { sp++; st[sp] = "s"; i++; continue }
         if (c == DQ) { sp++; st[sp] = "d"; dc++; i++; continue }
-        if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; i++; continue }
+        if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; cut[sp] = 0; i++; continue }
         if (c == "$" && C[i + 1] == "(") {
             sp++
             dep[sp] = 0
             opn[sp] = i
+            cut[sp] = 0
             # "$((" is arithmetic, never a command.
             if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
             continue
@@ -5393,7 +5494,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
         # $-quoted word -- but not the closing "$" of "$$" (the PID).
         if (c == "$" && C[i + 1] == SQ && C[i - 1] != "$") { sp++; st[sp] = "q"; i += 2; continue }
         if (c == "<" && C[i + 1] == "<") {
-            # A heredoc opener only in unquoted code or a command
+            # A heredoc opener only in unquoted code or a command / process
             # substitution; never inside arithmetic (`$(( 1 << 3 ))`).
             if (ctx != "a") {
                 delim = heredoc_delim_at(lines[ln], i - loff[ln] + 1)
@@ -5406,14 +5507,31 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             i += 2
             continue
         }
+        # A process substitution (`<( ... )` / `>( ... )`) runs its inner
+        # command exactly as `$( ... )` does (#16827). Live in code only:
+        # never inside arithmetic, where `$(( a < (b) ))` is a comparison,
+        # and never inside a double quote, where it is literal text.
+        if (ctx != "a" && (c == "<" || c == ">") && C[i + 1] == "(") {
+            sp++
+            st[sp] = "p"
+            dep[sp] = 0
+            opn[sp] = i
+            cut[sp] = 0
+            i += 2
+            continue
+        }
+        # The first top-level `;` / `&` / `|` of a `$( ... )` or process
+        # substitution ends its first command (dq_span_text()). `&>` is the
+        # combined output redirection, not a separator; a parenthesised group
+        # is one command.
+        if ((ctx == "c" || ctx == "p") && dep[sp] == 0 && cut[sp] == 0 && \
+            (c == ";" || c == "|" || (c == "&" && C[i + 1] != ">"))) cut[sp] = i
         if (ctx != "u" && c == "(") { dep[sp]++; i++; continue }
         if (ctx != "u" && c == ")") {
             if (dep[sp] > 0) { dep[sp]--; i++; continue }
             if (ctx == "a") { sp--; i += (C[i + 1] == ")") ? 2 : 1; continue }
-            if (dc > 0) {
-                body = dq_inner(s, opn[sp] + 2, i, nbl, bstart, bend)
-                if (dq_span_scanworthy(body)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
-            }
+            body = dq_span_text(s, opn[sp] + 2, i, cut[sp], dc, nbl, bstart, bend)
+            if (dq_span_wanted(body, dc)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
             sp--
             i++
             continue
@@ -5462,30 +5580,36 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
 
 # dq_subst_span_text <command-text>
 #
-# Set $_DQ_SPAN_TEXT to the inner text of every live `$( … )`/backtick span of
-# <command-text> that sits inside a double-quoted span and could hold a write
-# target, one span per line, preceded by the command's leading assignment
-# words (one per line, THE PRELUDE above); set it EMPTY when there is no such
-# span. Thin shell wrapper around dq_subst_spans() above -- the same shape as
-# heredoc_subst_span_text() (#8035), and it returns a GLOBAL for the same
-# reason: no command-substitution subshell on the hot path just to learn that
-# there is no such span.
+# Set $_DQ_SPAN_TEXT to the inner text of every live `$( … )`/backtick/
+# process-substitution span of <command-text> that dq_span_wanted() admits
+# and could hold a write target, one span per line, preceded by the command's
+# leading assignment words (one per line, THE PRELUDE above); set it EMPTY
+# when there is no such span. Thin shell wrapper around dq_subst_spans()
+# above -- the same shape as heredoc_subst_span_text() (#8035), and it
+# returns a GLOBAL for the same reason: no command-substitution subshell on
+# the hot path just to learn that there is no such span.
 #
-# HOT PATH: the awk fork is gated behind two pure-bash substring tests. A
-# double quote AND a `$(`/backtick must both appear -- the necessary condition
-# for a double-quoted live substitution -- so every other command pays nothing.
-# dq_span_scanworthy() then keeps a routine `"$(git rev-parse HEAD)"` at this
-# one small fork: the second write-idiom scan runs only for a span that can
-# actually hold a target.
+# HOT PATH: the awk fork is gated behind pure-bash substring tests. A
+# substitution opener (`$(` / backtick / `<(` / `>(`) must appear, and then
+# EITHER a double quote -- the necessary condition for a double-quoted span,
+# which is scanned for every idiom -- OR one of the five command words
+# spelled anywhere in the command, the necessary condition for an UNQUOTED
+# span to be scanned at all (#16827). `echo $(git rev-parse HEAD)` names none
+# of them, so every routine substitution still pays nothing. The word list is
+# the bash twin of dq_span_cmdword() above and must change with it.
+# dq_span_scanworthy()/dq_span_cmdword() then keep a benign quoted span at
+# this one small fork: the second write-idiom scan runs only for a span that
+# can actually hold a target.
 _DQ_SPAN_TEXT=""
 dq_subst_span_text() {
     _DQ_SPAN_TEXT=""
     case "$1" in
-        *'"'*) ;;
+        *'$('*|*'`'*|*"<("*|*">("*) ;;
         *) return 0 ;;
     esac
     case "$1" in
-        *'$('*|*'`'*) ;;
+        *'"'*) ;;
+        *tee*|*sed*|*cp*|*mv*|*mkdir*) ;;
         *) return 0 ;;
     esac
     _DQ_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
@@ -11856,17 +11980,20 @@ rm_scope_literal_same_command_resolve() {
 # _hd_collect_subst_spans() above for why bash executes that text, why a quoted
 # delimiter is excluded, and why this is a separate pass rather than a buffer
 # append); and, as of #16823, the inner text of every live substitution that
-# hides behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED
-# COMMAND SUBSTITUTION" block comment above). The passes never share awk
-# process state, so the later ones can only ever ADD write targets to the
-# caller's list; every pre-#8035 verdict reachable without such a span is
-# byte-for-byte unchanged.
+# hides behind a double quote (dq_subst_spans(), see the "COMMAND
+# SUBSTITUTION" block comment above) -- plus, as of #16827, the first command
+# of every unquoted `$( … )` / backtick / process-substitution span that is
+# one of the five command-word idioms, which the first scan reads as part of
+# the segment the opener sits in. The passes never share awk process state,
+# so the later ones can only ever ADD write targets to the caller's list;
+# every pre-#8035 verdict reachable without such a span is byte-for-byte
+# unchanged.
 #
 # HOT PATH: each extra awk fork is gated inside its wrapper behind pure-bash
 # substring tests for the constructs it handles — a `<<` AND a `$(`/backtick
-# for heredoc_subst_span_text(), a double quote AND a `$(`/backtick for
-# dq_subst_span_text(); see each wrapper's own header. A command with none of
-# them pays nothing at all.
+# for heredoc_subst_span_text(), a substitution opener AND (a double quote OR
+# one of the five command words) for dq_subst_span_text(); see each wrapper's
+# own header. A command with none of them pays nothing at all.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11879,8 +12006,9 @@ extract_write_targets() {
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
-    # A third text over the same scanner (#16823): the live substitutions that
-    # hide behind a double quote, which the first scan cannot see through.
+    # A third text over the same scanner (#16823, #16827): the live
+    # substitutions the first scan cannot see as commands of their own --
+    # those behind a double quote, and the first command of each unquoted one.
     dq_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
