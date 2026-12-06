@@ -1769,11 +1769,16 @@ fn the_root_union_publishes_the_freshest_learned_at() {
 /// A later release can distinguish several shorter readings behind the
 /// longest deadline. Exercise persistence, cross-root reporting and relay.
 #[test]
+#[serial_test::serial]
 fn delayed_releases_uncover_the_deadlines_the_newer_readings_actually_reported() {
+    let _local_stores = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        "",
+    );
     let roots: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let paths: Vec<_> = roots.iter().map(|root| root.path().to_owned()).collect();
     let peer = tempfile::tempdir().unwrap();
-    let seat = codex_id("seat");
+    let seat = codex_id("reading-history");
     for ((until, observed_at), root) in [(5000, 100), (2000, 200), (1000, 300)]
         .into_iter()
         .zip(&roots)
@@ -1791,9 +1796,9 @@ fn delayed_releases_uncover_the_deadlines_the_newer_readings_actually_reported()
     assert_eq!(
         holds,
         [
-            learned_hold("seat", 5000, 100),
-            learned_hold("seat", 2000, 200),
-            learned_hold("seat", 1000, 300)
+            learned_hold("reading-history", 5000, 100),
+            learned_hold("reading-history", 2000, 200),
+            learned_hold("reading-history", 1000, 300)
         ]
     );
     merge_codex_holds(peer.path(), &holds, 400);
@@ -1822,7 +1827,10 @@ fn delayed_releases_uncover_the_deadlines_the_newer_readings_actually_reported()
         )
         .unwrap();
         for (released, until) in [(150, 2000), (250, 1000)] {
-            assert_eq!(apply_codex_releases(root, &[release("seat", released)], "watch", 401), 1);
+            assert_eq!(
+                apply_codex_releases(root, &[release("reading-history", released)], "watch", 401),
+                1
+            );
             let entry = account_health(root, &seat).unwrap().unwrap();
             assert_eq!(entry.cooldown_until, Some(until));
             assert!(entry.is_eligible_for_class_at(until, Some("other")));
@@ -2234,6 +2242,7 @@ fn a_newer_release_on_a_healthy_account_outlives_a_delayed_exhaustion() {
 #[test]
 #[serial_test::serial]
 fn a_pending_workspace_clear_cannot_extend_a_post_release_hold() {
+    let seat = "pending-workspace";
     let host = tempfile::tempdir().unwrap();
     let _env = crate::env_test_support::EnvGuard::set(
         crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
@@ -2241,20 +2250,20 @@ fn a_pending_workspace_clear_cannot_extend_a_post_release_hold() {
     );
     let stale = tempfile::tempdir().unwrap();
     let fresh = tempfile::tempdir().unwrap();
-    local_exhaustion(stale.path(), "seat", 5000);
+    local_exhaustion(stale.path(), seat, 5000);
     let session = CodexAccountHold {
         reason: "session_limit".into(),
-        ..learned_hold("seat", 1200, 110)
+        ..learned_hold(seat, 1200, 110)
     };
     assert_eq!(merge_codex_holds(stale.path(), std::slice::from_ref(&session), 111), 1);
-    apply_codex_releases(fresh.path(), &[release("seat", 150)], "watch", 151);
-    let short = learned_hold("seat", 600, 180);
+    apply_codex_releases(fresh.path(), &[release(seat, 150)], "watch", 151);
+    let short = learned_hold(seat, 600, 180);
     assert_eq!(merge_codex_holds(fresh.path(), std::slice::from_ref(&short), 200), 1);
     let roots = [stale.path().to_owned(), fresh.path().to_owned()];
     let report = live_codex_holds_across(&roots, 200).unwrap();
     assert_eq!(report, [short, session.clone()]);
     assert_eq!(merge_codex_holds(stale.path(), &report, 201), 1);
-    let entry = held_entry(stale.path(), "seat").unwrap();
+    let entry = held_entry(stale.path(), seat).unwrap();
     assert_eq!(entry.reason, HealthReason::SessionLimit);
     assert_eq!(entry.cooldown_until, Some(1200));
     assert!(!entry.is_eligible_at(601));

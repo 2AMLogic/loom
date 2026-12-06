@@ -1782,9 +1782,9 @@ fn a_shorter_hold_after_a_captain_release_expires_at_its_own_deadline() {
         AvailabilityOutcome,
     };
     let base = ahead(0);
-    let seat = codex_agent("seat");
-    let old = plan_hold("seat", at(base, 86_400), at(base, -300));
-    let shorter = plan_hold("seat", at(base, 60), at(base, -100));
+    let seat = codex_agent("deadline-order");
+    let old = plan_hold("deadline-order", at(base, 86_400), at(base, -300));
+    let shorter = plan_hold("deadline-order", at(base, 60), at(base, -100));
     for delayed_release in [false, true] {
         let captain = tempfile::tempdir().unwrap();
         let peer = tempfile::tempdir().unwrap();
@@ -1857,14 +1857,14 @@ fn a_returning_workers_hold_cannot_outlive_the_captains_release_evidence() {
     let observed_at = now - RELEASE_EVIDENCE_TTL_SECS - 1;
     let captain = tempfile::tempdir().unwrap();
     let peer = tempfile::tempdir().unwrap();
-    let _registry = super::super::test_server::RegistryEnv::empty(captain.path());
-    let old = plan_hold("seat", now + 3600, observed_at - 60);
     let sibling = tempfile::tempdir().unwrap();
-    let shared = tempfile::tempdir().unwrap();
-    let host = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
-        shared.path(),
-    );
+    let registry_path = captain.path().join("workspaces.json");
+    let mut registry = crate::workspace_registry::WorkspaceRegistry::default();
+    registry.add(captain.path(), None).unwrap();
+    registry.add(sibling.path(), None).unwrap();
+    registry.save(&registry_path).unwrap();
+    let _registry = super::super::test_server::RegistryEnv::set(&registry_path);
+    let old = plan_hold("returning-worker", now + 3600, observed_at - 60);
     // The sibling saved the release while the captain's own row was still held.
     assert_eq!(
         merge_codex_holds(
@@ -1877,7 +1877,7 @@ fn a_returning_workers_hold_cannot_outlive_the_captains_release_evidence() {
     apply_codex_releases(
         sibling.path(),
         &[CodexQuotaRelease {
-            name: "seat".into(),
+            name: "returning-worker".into(),
             observed_at,
         }],
         "watch",
@@ -1899,18 +1899,17 @@ fn a_returning_workers_hold_cannot_outlive_the_captains_release_evidence() {
     assert!(response.codex_releases.is_none());
     let holds = response.codex_holds.unwrap_or_default();
     s.reconcile_codex_releases();
-    assert!(account_health(captain.path(), &codex_agent("seat"))
+    assert!(account_health(captain.path(), &codex_agent("returning-worker"))
         .unwrap()
         .unwrap()
         .is_eligible_at(now));
-    let newer = plan_hold("seat", now + 60, observed_at + 1);
+    let newer = plan_hold("returning-worker", now + 60, observed_at + 1);
     assert_eq!(
         beat(&s, A, &hb_with(A, Some(json!([newer])), None))["codex_holds"],
         json!([newer])
     );
-    drop(host); // a fresh recipient has its own release store
     assert_eq!(merge_codex_holds(peer.path(), &holds, now), 0);
-    assert!(account_health(peer.path(), &codex_agent("seat"))
+    assert!(account_health(peer.path(), &codex_agent("returning-worker"))
         .unwrap()
         .is_none());
     assert!(holds.is_empty());
