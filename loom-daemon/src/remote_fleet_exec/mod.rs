@@ -1138,9 +1138,9 @@ pub fn check(
 }
 
 /// [`check`] against the process's own environment, config and roster. The
-/// store is the one configured in the command's directory — the config the
-/// toggle reads — and failing that whatever the host's fleet-sync snapshot
-/// recorded ([`resolve_record_store`]).
+/// store is the one configured for the workspace enclosing the command's
+/// directory — the config the toggle reads — and failing that whatever the
+/// host's fleet-sync snapshot recorded ([`resolve_record_store`]).
 #[must_use]
 pub fn check_process(command: &str, cwd: &Path) -> Option<String> {
     let ctx = Context {
