@@ -2839,6 +2839,187 @@ assert_allow "write-confinement (#16846 control): CWD=main checkout, 'sed -i s/a
 assert_allow_env "write-confinement (#16846): LOOM_GUARD_WORKTREE_ISOLATION=0 -> 'cat src >& MAIN/evil.sh' allows" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cat src >&$_16846_TARGET" "$WT_LINKED_DIR"
 
+# --- (e) the operand ends where bash ends it --------------------------------
+# A first cut of the fix took the WHOLE whitespace token for the operand.
+# `cat src >& MAIN/f` is one token, and so is the `2>&1)` of `(git status
+# 2>&1)`: the dup in its commonest spelling was read for a file. From the main
+# checkout `(git status 2>&1)`, `out=$(git log 2>&1)` and `(ls 2>&1)` denied
+# on a write to `<main>/1`, and `(cd <main> && git status 2>&1)` denied from
+# the worktree as well -- the cd moves that phantom into the main checkout.
+# The same cut read `cmd 2>&1>MAIN/f` as a write to `<worktree>/1>MAIN/f` and
+# so ALLOWED the real write that origin/main denied (`1>MAIN/f` reached its
+# attached arm once the `&` had cut the segment).
+#
+# bash ends a word at the first unquoted `(`, `)`, `<`, `>` or backtick, and
+# reads what follows in the same token as further redirections: `cmd 2>&1>f`
+# writes `f` (stderr stays where it was), `cmd 2>&1>&f` writes it as well,
+# `cmd 2>&1<in` and `cmd 2>&1>&2` write nothing (bash 5.2.21). The operand is
+# judged after it is cut, and after the same-command variable resolution, so
+# `V=2; cmd >&$V` is a dup too.
+#
+# Verdicts probed on origin/main @ 5c482b2ad and on the first cut (5645f9898):
+# the first cut fails 37 of the 70 rows; origin/main fails 11 -- nine real
+# writes it never saw as one (`2>&1>&MAIN/evil.sh` and its twins, a redirect
+# after the closer or the backtick, `V=<main>/f; cat src 2>&$V`, `>&1x`) and
+# the two unresolved operands it allowed. Every other row keeps the verdict
+# it has on main.
+
+# --- (e1) a dup followed by the closer of its subshell / substitution -------
+assert_allow "write-confinement (#16846): CWD=main checkout, '(git status 2>&1)' allows (the closer is not part of the dup)" \
+    "(git status 2>&1)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, '(ls 2>&1) | cat' allows" \
+    "(ls 2>&1) | cat" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, 'out=\$(git log 2>&1); echo \"\$out\"' allows" \
+    "out=\$(git log 2>&1); echo \"\$out\"" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'if true; then git status 2>&1; fi' allows" \
+    "if true; then git status 2>&1; fi" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, '{ git status 2>&1; }' allows" \
+    "{ git status 2>&1; }" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=linked worktree, '(cd <main> && git status 2>&1)' allows (a phantom would land in the main checkout)" \
+    "(cd $WT_REPO_LINKED && git status 2>&1)" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16846): CWD=linked worktree, '(cd <main> && git status 2>&1)' allows with LOOM_WORKTREE_PATH set" \
+    "(cd $WT_REPO_LINKED && git status 2>&1)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, '(cd <worktree> && git status 2>&1)' allows" \
+    "(cd $WT_LINKED_DIR && git status 2>&1)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'x=\$(cd <main> && git log 2>&1); echo \"\$x\"' allows" \
+    "x=\$(cd $WT_REPO_LINKED && git log 2>&1); echo \"\$x\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846): CWD=main checkout, '(git status 2>&\"1\")' (quoted digit, then the closer) allows" \
+    '(git status 2>&"1")' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, \"(git status 2>&'1')\" (single-quoted digit) allows" \
+    "(git status 2>&'1')" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, '(git status 2>& 1)' (spaced dup, then the closer) allows" \
+    "(git status 2>& 1)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, 'v=\`git status 2>&1\`; echo \"\$v\"' (closing backtick) allows" \
+    'v=`git status 2>&1`; echo "$v"' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'v=\`cd <main> && git status 2>&1\`; echo \"\$v\"' allows (a phantom stays inside the worktree here)" \
+    'v=`cd '"$WT_REPO_LINKED"' && git status 2>&1`; echo "$v"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846): CWD=main checkout, '(echo x | tee /tmp/… 2>&1)' allows" \
+    "(echo x | tee $_16846_LOG-tee 2>&1)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, '(mkdir -p /tmp/… 2>&1)' allows" \
+    "(mkdir -p $_16846_LOG-dir 2>&1)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, 'cat src >&2)' (no fd number) allows" \
+    "cat src >&2)" "$WT_REPO_LINKED"
+
+# --- (e2) a dup followed by ANOTHER redirection: that one writes -------------
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src 2>&1>MAIN/evil.sh' (dup, then a redirect in the same token) denies naming the target" \
+    "cat src 2>&1>$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src 2>&1>>MAIN/evil.sh' (dup, then an append) denies naming the target" \
+    "cat src 2>&1>>$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src 2>&1>&MAIN/evil.sh' (dup, then the combined redirect) denies naming the target" \
+    "cat src 2>&1>&$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src 2>&1>&\"MAIN/evil.sh\"' (quoted) denies naming the target" \
+    "cat src 2>&1>&\"$_16846_TARGET\"" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src >&1>MAIN/evil.sh' denies naming the target" \
+    "cat src >&1>$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src >&2>&MAIN/evil.sh' denies naming the target" \
+    "cat src >&2>&$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src>&1>MAIN/evil.sh' (operator glued to the word before) denies naming the target" \
+    "cat src>&1>$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src 2>&1> MAIN/evil.sh' (the second operator ends its token) denies naming the target" \
+    "cat src 2>&1> $_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src 2>&1>& MAIN/evil.sh' denies naming the target" \
+    "cat src 2>&1>& $_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1> >(tee MAIN/evil.sh)' denies naming the tee operand" \
+    "cat src 2>&1> >(tee $_16846_TARGET)" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cp /tmp/a /tmp/b 2>&1>MAIN/evil.sh' denies naming the redirect target" \
+    "cp /tmp/a /tmp/b 2>&1>$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16846 control): CWD=main checkout, 'cat src 2>&1>evil3.sh' (relative target) denies" \
+    "cat src 2>&1>evil3.sh" "$WT_REPO_LINKED"
+# After the closer, or after the backtick, a later redirect in the same token
+# is a write of its own: bash applies it to the command AROUND the
+# substitution (measured: `v=`echo x 2>&1`>f` creates `f`).
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'echo \$(cat src 2>&1)>MAIN/evil.sh' (after the closer) denies naming the target" \
+    "echo \$(cat src 2>&1)>$_16846_TARGET" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'v=\`cat src 2>&1\`>MAIN/evil.sh; echo \"\$v\"' (after the backtick) denies naming the target" \
+    'v=`cat src 2>&1`>'"$_16846_TARGET"'; echo "$v"' "$_16846_REASON" "$WT_LINKED_DIR"
+
+# --- (e3) a dup followed by a read, a close or another dup: still allows ------
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1>/dev/null' allows" \
+    "cat src 2>&1>/dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1>>/dev/null' allows" \
+    "cat src 2>&1>>/dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1>&2' (dup, then another dup) allows" \
+    "cat src 2>&1>&2" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1<in.txt' (dup, then an input redirect) allows" \
+    "cat src 2>&1<in.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1>&-' (dup, then a close) allows" \
+    "cat src 2>&1>&-" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1>out.txt' (relative, inside the worktree) allows" \
+    "cat src 2>&1>out.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src 2>&1> /tmp/…' allows" \
+    "cat src 2>&1> $_16846_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src >&1>>/tmp/…' allows" \
+    "cat src >&1>>$_16846_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'cat src 2>&1>/dev/null' allows" \
+    "cat src 2>&1>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'cat src 2>&1>&2' allows" \
+    "cat src 2>&1>&2" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'cat src 2>&1>>/dev/null' allows" \
+    "cat src 2>&1>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'echo \$(cat src 2>&1)>/dev/null' allows" \
+    "echo \$(cat src 2>&1)>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'echo \$(cat src 2>&1)>out.txt' (relative, inside the worktree) allows" \
+    "echo \$(cat src 2>&1)>out.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'v=\`cat src 2>&1\`>/dev/null; echo \"\$v\"' allows" \
+    'v=`cat src 2>&1`>/dev/null; echo "$v"' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src >&01' (a leading zero is still a descriptor) allows" \
+    "cat src >&01" "$WT_LINKED_DIR"
+
+# --- the other write idioms: that later operand is a redirect target, not a
+# cp destination or a sed file (#16830 kept)
+assert_allow "write-confinement (#16846, #16830 kept): CWD=linked worktree, 'cp /tmp/a /tmp/b 2>&1> /dev/null' allows" \
+    "cp /tmp/a /tmp/b 2>&1> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846, #16830 kept): CWD=linked worktree, 'cp /tmp/a /tmp/b 2>&1< /dev/null' allows" \
+    "cp /tmp/a /tmp/b 2>&1< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846, #16830 kept): CWD=linked worktree, 'cp /tmp/a /tmp/b 2>&1>&2' allows" \
+    "cp /tmp/a /tmp/b 2>&1>&2" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846, #16830 kept): CWD=linked worktree, cp into the main checkout with '2>&1> /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16846_MAIN/p.sh 2>&1> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846, #16830 kept): CWD=linked worktree, cp into the main checkout with '2>&1< /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16846_MAIN/p.sh 2>&1< /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846, #16830 kept): CWD=linked worktree, cp into the main checkout with '2>&1>&2' denies naming the real destination" \
+    "cp /tmp/a $_16846_MAIN/p.sh 2>&1>&2" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846, #16830 kept): CWD=linked worktree, cp into the main checkout with a '2>&1>' that ends the command denies naming the real destination" \
+    "cp /tmp/a $_16846_MAIN/p.sh 2>&1>" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16846, #16830 kept): CWD=linked worktree, 'mv /tmp/a MAIN/p.sh 2>&1> MAIN/evil.sh' denies (the destination and the redirect target are both in the main checkout)" \
+    "mv /tmp/a $_16846_MAIN/p.sh 2>&1>$_16846_TARGET" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'sed -i s/a/b/ /tmp/… 2>&1> /dev/null' allows" \
+    "sed -i s/a/b/ $_16846_LOG-sed 2>&1> /dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'sed -i s/a/b/ /tmp/… 2>&1> out.txt' (relative, inside the worktree) allows" \
+    "sed -i s/a/b/ $_16846_LOG-sed 2>&1> out.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'echo x | tee /tmp/… 2>&1> out.txt' (relative, inside the worktree) allows" \
+    "echo x | tee $_16846_LOG-tee 2>&1> out.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'echo x | tee /tmp/… 2>&1> /dev/null' allows" \
+    "echo x | tee $_16846_LOG-tee 2>&1> /dev/null" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'echo x | tee /tmp/… 2>&1> out.txt' (the relative target lands in the main checkout) denies" \
+    "echo x | tee $_16846_LOG-tee 2>&1> out.txt" "$WT_REPO_LINKED"
+
+# --- (e4) the operand is judged AFTER the same-command variable resolution ---
+assert_allow "write-confinement (#16846): CWD=main checkout, 'V=1; cat src 2>&\$V' (resolves to a dup) allows" \
+    "V=1; cat src 2>&\$V" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, 'V=2; cat src >&\$V' (no fd number) allows" \
+    "V=2; cat src >&\$V" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=linked worktree, 'V=1; cat src 2>&\$V' allows" \
+    "V=1; cat src 2>&\$V" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16846): CWD=main checkout, 'V=1; r=\$(git log 2>&\$V); echo \"\$r\"' allows" \
+    "V=1; r=\$(git log 2>&\$V); echo \"\$r\"" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=linked worktree, 'V=2; cat src 2>&1>&\$V' (dup, then a resolved dup) allows" \
+    "V=2; cat src 2>&1>&\$V" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'V=MAIN/evil.sh; cat src 2>&\$V' denies naming the file" \
+    "V=$_16846_TARGET; cat src 2>&\$V" "$_16846_REASON" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'V=MAIN/evil.sh; cat src 2>&1>&\$V' (dup, then a resolved file) denies naming the file" \
+    "V=$_16846_TARGET; cat src 2>&1>&\$V" "$_16846_REASON" "$WT_LINKED_DIR"
+# A dup operand the command does not resolve fails closed, the verdict
+# `2>$VAR` has (origin/main allowed both: the cut left the operand alone).
+assert_deny_reason_matches "write-confinement (#16846): CWD=linked worktree, 'cat src 2>&\$C16846_UNSET_VAR' (a dup operand the command does not resolve) fails closed" \
+    "cat src 2>&\$C16846_UNSET_VAR" 'unexpanded shell variable' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16846): CWD=main checkout, 'exec {fd}>&1; cat src 2>&\$fd' (the {varname} fd idiom) fails closed" \
+    "exec {fd}>&1; cat src 2>&\$fd" 'unexpanded shell variable' "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src >&1x' (not only digits: a file) denies" \
+    "cat src >&1x" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'cat src >&1x' (relative, inside the worktree) allows" \
+    "cat src >&1x" "$WT_LINKED_DIR"
+
 # -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target

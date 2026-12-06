@@ -2192,9 +2192,10 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # command word, never saw it. `a\\>&b` (an even run) is the word `a\` and a
 # real redirect to `b`.
 #
-# MEASURED, pre-fix guard against this one over the 30 tests/hooks/test-guard-*.sh
-# suites (#8217 differential): no pre-existing assertion changed verdict. The
-# only flips are the 50 new #16846 rows in the write-confinement suite -- 45
+# MEASURED, pre-fix guard (origin/main @ 5c482b2ad) against this one over the
+# 30 tests/hooks/test-guard-*.sh suites (#8217 differential), 4117 assertion
+# verdicts per side: no pre-existing assertion changed verdict. The
+# only flips are the 61 new #16846 rows in the write-confinement suite -- 56
 # allow -> deny, and 5 deny -> allow, each of those five a phantom (`tee /tmp/f
 # >&2` from the main checkout was denied for a write to `<main />`, the lone
 # `>` the cut left in the tee segment). Three consumers had to learn the
@@ -11966,25 +11967,82 @@ _extract_write_targets_scan() {
 # attached to its operand (`>&file`, `2>&1`) -- and none of the three
 # `([0-9]*|&)>>?` arms below matches it: the attached one refuses an operand
 # that begins with `&`, which is right for a file-descriptor operand and
-# wrong for a filename. The operand names a FILE unless it names a file DESCRIPTOR: a
-# word that is all digits after quote removal, or exactly `-`, is a dup or a
-# close (`2>&1`, `>&2`, `>& 2`, `>&"1"`) and writes nothing. Anything else is
-# opened for writing exactly as `>word` is -- bash does so for `>&word` and
+# wrong for a filename. The operand names a FILE unless it names a file
+# DESCRIPTOR: a word that is all digits after the same-command variable
+# resolution and quote removal, or exactly `-`, is a dup or a close (`2>&1`,
+# `>&2`, `>& 2`, `>&"1"`, `V=2; cmd >&$V`) and writes nothing. Anything else
+# is opened for writing exactly as `>word` is -- bash does so for `>&word` and
 # `1>&word`, zsh for every fd and for `>>&word` -- so it is printed as a write
 # target and resolved like every other. A `$` operand therefore takes the
 # ordinary paths: one assigned in the same command resolves (`T=<main>/f; cat
 # src >&$T` denies naming the file), an unresolvable one fails closed
 # (#4921), the verdict `>$T` and `&>$T` (#16826) already get. An
 # operand that is a process substitution is a WORD, not a file (#13814):
-# `>(tee F ...)` writes its own operands, any other `>(...)` writes no file.
+# `>(tee F ...)` writes its own operands, any other `>(...)` writes no file
+# of its own (a write nested inside it is still met by the walk below).
+#
+# THE OPERAND ENDS WHERE BASH ENDS THE WORD (#16846). bash ends a word at the
+# first unquoted `(`, `)`, `<`, `>` or backtick, and reads what follows in the
+# same token on its own -- so a whitespace token is NOT one operand:
+#   cmd 2>&1)               the dup `1`, then the closer of the subshell;
+#   out=$(git log 2>&1)     the same, in its commonest spelling;
+#   cmd 2>&1>MAIN/f         the dup `1`, then a redirect that WRITES f;
+#   cmd 2>&1>&MAIN/f        the dup `1`, then a second `>&` that writes f;
+#   cmd 2>&1<in, 2>&1>&2    a read, another dup: nothing is written;
+#   v=`cmd 2>&1`>MAIN/f     the dup, the closing backtick, then a write.
+# A first cut of this change took the whole token (`1)`, `1>MAIN/f`). The dup
+# was read for a file, so `(cd <main> && git status 2>&1)` DENIED from a
+# managed worktree on a phantom `<main>/1`, and `cat src 2>&1>MAIN/f` was
+# read as a write to `<worktree>/1>MAIN/f` and the real write ALLOWED where
+# origin/main had denied it. Now gtamp_word_end() cuts the word, gtamp_judge()
+# judges it, and gtamp_rest() walks the rest of the token operator by
+# operator. An operator that ends its token takes its operand from the next
+# one, exactly as the token-start arms do, and that hop is recorded for the
+# idiom loops (GT_MARK, see the numbered-fd exclusion in the END block).
 # Each new arm can only ADD a target -- those tokens matched nothing before
 # -- so no pre-existing verdict flips from deny to allow through them.
-# gtamp_names_file(word) -- does this operand of `>&` / `>>&` name a file?
-function gtamp_names_file(word,   w) {
-    if (word ~ /^>/) return 0                    # >(process substitution), or no word bash accepts
-    w = strip_cd_quoting(word)
-    if (w == "" || w == "-" || w ~ /^[0-9]+$/) return 0   # dup to fd / close: no file
-    return 1
+# GT_MARK: set only by that recording pass. The `>&` walk then prints nothing
+# and records, in GT_HOP, the one token an operator takes from the next.
+# gtamp_word_end(T, n, from) -- the index in T[] of the LAST byte of the shell
+# word that starts at T[from] (T[] is one token split into bytes, n its
+# length): the byte before the first unquoted, unescaped `(`, `)`, `<`, `>`
+# or backtick. A backslash outside single quotes escapes the next byte; an
+# unterminated quote runs to the end of the token. from > n answers n, which
+# makes the word empty.
+function gtamp_word_end(T, n, from,   q, c, in_s, in_d, esc, SQ, DQ) {
+    SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+    in_s = 0; in_d = 0; esc = 0
+    for (q = from; q <= n; q++) {
+        c = T[q]
+        if (esc) { esc = 0; continue }
+        if (c == "\\") { if (!in_s) esc = 1; continue }
+        if (in_s) { if (c == SQ) in_s = 0; continue }
+        if (in_d) { if (c == DQ) in_d = 0; continue }
+        if (c == SQ) { in_s = 1; continue }
+        if (c == DQ) { in_d = 1; continue }
+        if (c == "(" || c == ")" || c == "<" || c == ">" || c == "`") return q - 1
+    }
+    return n
+}
+# gtamp_judge(cwd, word) -- print the operand of `>&` / `>>&` as a write
+# target unless it names a file descriptor: all digits after resolve_var_q()
+# and quote removal, or exactly `-`, is a dup or a close. An empty word
+# writes nothing either (bash: "ambiguous redirect").
+function gtamp_judge(cwd, word,   r, w) {
+    r = resolve_var_q(word)
+    w = strip_cd_quoting(r)
+    if (w == "" || w == "-" || w ~ /^[0-9]+$/) return
+    if (!GT_MARK) print cwd SEP r
+}
+# gtamp_nextok(j) -- the token after j when it can be the operand of an
+# operator that ended token j, else 0. One that starts with `&` is the spaced
+# dup spelling (`> &1`); one that starts with `>` is a process substitution or
+# another redirect, which the token-start arms of emit_redirs() judge on
+# their own.
+function gtamp_nextok(j,   k) {
+    k = j + 1
+    if (k > m || toks[k] == "" || mtoks[k] ~ /^[&>]/) return 0
+    return k
 }
 # emit_tee_operands(cwd, j) -- the write targets of a `>(tee F ...)` process
 # substitution whose operator token is j: every operand up to the closing
@@ -11999,13 +12057,113 @@ function emit_tee_operands(cwd, j,   k, op, closed) {
         if (closed) break
     }
 }
-# emit_gtamp_operand(cwd, teeat, word) -- judge ONE operand of `>&` / `>>&`
-# (#16846): `word` is the raw operand token, `teeat` the index of that token
-# (only read when the word is a `>(tee` substitution the token-START arms
-# never reach, i.e. glued to the operator itself).
-function emit_gtamp_operand(cwd, teeat, word) {
-    if (word == ">(tee") { emit_tee_operands(cwd, teeat); return }
-    if (gtamp_names_file(word)) print cwd SEP resolve_var_q(word)
+# gtamp_from(cwd, j, q, gtamp, T, M, n) -- judge the operand of a redirection
+# that starts at byte q of token j (T[] its bytes, M[] the quote-masked
+# parallel, n its length), then the rest of that token (gtamp_rest()).
+#   gtamp = 1  the operator was `>&` / `>>&`: gtamp_judge() decides.
+#   gtamp = 0  the operator was `>` / `>>`: the operand is a file.
+#   q > n      the operator ended its token: the operand is the NEXT token.
+# Per-character access is by ARRAY, never substr() (#16267/#16488).
+function gtamp_from(cwd, j, q, gtamp, T, M, n,   e, k, s, word) {
+    if (q > n) {
+        # The operator ended its token: its operand is the next token.
+        k = gtamp_nextok(j)
+        if (!k) return
+        if (GT_MARK) { GT_HOP = k; return }
+        n = split(toks[k], T, "")
+        split(mtoks[k], M, "")
+        j = k; q = 1
+    }
+    e = gtamp_word_end(T, n, q)
+    word = substr(toks[j], q, e - q + 1)
+    if (e < q) {
+        # No word at all: `>(tee`, the one process substitution that writes
+        # files of its own (#13814), glued to the operator at the end of the
+        # token -- its operands are the tokens up to the closing parenthesis.
+        # Any other `>(...` is stepped over by gtamp_rest(), which still meets
+        # a write nested inside it.
+        s = q
+        if (T[s] == "(" && s > 1 && T[s - 1] == ">") s--
+        if (s + 4 == n && substr(toks[j], s, 5) == ">(tee" && !GT_MARK) emit_tee_operands(cwd, j)
+    } else if (gtamp) {
+        gtamp_judge(cwd, word)
+    } else if (!GT_MARK) {
+        print cwd SEP resolve_var_q(word)
+    }
+    gtamp_rest(cwd, j, e + 1, T, M, n)
+}
+# gtamp_rest(cwd, j, p, T, M, n) -- judge the rest of token j from byte p,
+# once its operand is judged: the shell reads each operator there on its own.
+#   `>` / `>>`          another output redirection: its operand is a write target;
+#   `>&` / `>>&`        another `>&`: gtamp_from() judges its operand;
+#   `<` / `<<` / `<<<`  an INPUT redirection: it only reads, so the operator
+#                       and its operand are stepped over;
+#   a run of three `>`  not a redirection: stepped over;
+#   anything else       `)`, `(`, a backtick, data: stepped over byte by byte,
+#                       so a redirect AFTER a subshell closer or a closing
+#                       backtick is still judged (`$(cmd 2>&1)>f` writes f).
+# M[] is the quote-masked parallel (#4245), so a `>`/`<` that is quoted data
+# never matches here. Every recursive call starts past the operator that
+# made it, so the walk always ends.
+function gtamp_rest(cwd, j, p, T, M, n,   k, r) {
+    while (p <= n) {
+        if (M[p] == "<") {
+            while (p <= n && M[p] == "<") p++
+            if (p > n) {
+                # The operator ends the token: the next token is what it reads.
+                k = gtamp_nextok(j)
+                if (GT_MARK && k) GT_HOP = k
+                return
+            }
+            p = gtamp_word_end(T, n, p) + 1
+        } else if (M[p] == ">") {
+            r = 1
+            while (p + r <= n && M[p + r] == ">") r++
+            if (p + r <= n && M[p + r] == "&") { gtamp_from(cwd, j, p + r + 1, 1, T, M, n); return }
+            if (r > 2) { p += r; continue }
+            gtamp_from(cwd, j, p + r, 0, T, M, n)
+            return
+        } else {
+            p++
+        }
+    }
+}
+# gtamp_token(cwd, j, q, gtamp) -- gtamp_from() on token j from byte q.
+function gtamp_token(cwd, j, q, gtamp,   T, M, n) {
+    n = split(toks[j], T, "")
+    split(mtoks[j], M, "")
+    gtamp_from(cwd, j, q, gtamp, T, M, n)
+}
+# gtamp_next(cwd, j) -- a `>&` ENDED token j: judge the token after it as its
+# operand (gtamp_from() with q past the end does the same from inside a walk).
+# T and M are two distinct arrays here, never one passed twice: the walk that
+# finds a glued operator holds only the MASKED bytes.
+function gtamp_next(cwd, j,   T, M, n, k) {
+    k = gtamp_nextok(j)
+    if (!k) return
+    if (GT_MARK) { GT_HOP = k; return }
+    n = split(toks[k], T, "")
+    split(mtoks[k], M, "")
+    gtamp_from(cwd, k, 1, 1, T, M, n)
+}
+# judge_gtamp(cwd, j) -- token j STARTS with `>&` / `>>&` (#16846): judge it
+# and return 1. Any other token: return 0, nothing judged.
+#   BARE (`>&`, `2>&`, `{o}>&`): the next token is its operand. An operand
+#   starting with `&` is the spaced dup spelling, excluded as ever; a
+#   separate `>(tee` word is left for the `>(tee` arm of emit_redirs().
+#   ATTACHED (`>&file`, `2>&1)`, `{o}>&file`): judged inside the token.
+function judge_gtamp(cwd, j,   mt) {
+    mt = mtoks[j]
+    if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&$/) {
+        gtamp_next(cwd, j)
+        return 1
+    }
+    if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&[^ \t&(]/) {
+        match(mt, /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&/)
+        gtamp_token(cwd, j, RLENGTH + 1, 1)
+        return 1
+    }
+    return 0
 }
 # emit_glued_gtamp(cwd, j) -- `>&` / `>>&` GLUED to the word before it, inside
 # token j (`src>&MAIN/f`, `src>& MAIN/f`, `src>>&MAIN/f`), #16846. bash splits
@@ -12025,11 +12183,13 @@ function emit_gtamp_operand(cwd, teeat, word) {
 #     is a brace group or expansion, where bash DOES redirect.
 # A `>` not followed by `&`, and a run of three or more `>`, are not this
 # operator and are skipped; a later `>&` in the same token is another
-# redirection (`src>file>&x` writes both). A token ending in the operator
-# takes its operand from the next token, like the bare form.
-function emit_glued_gtamp(cwd, j,   mt, t, n, C, q, r, e, esc, op) {
-    mt = mtoks[j]; t = toks[j]
-    n = split(mt, C, "")    # C[q] is character q of mt; positions index t too
+# redirection (`src>file>&x` writes both). The operand and what follows it in
+# the token are judged by gtamp_token(), so `src>&1)` is a dup and
+# `src>&1>file` a write; a token ending in the operator takes its operand
+# from the next token, like the bare form.
+function emit_glued_gtamp(cwd, j,   mt, n, C, q, r, e, esc) {
+    mt = mtoks[j]
+    n = split(mt, C, "")    # C[q] is character q of mt; positions index toks[j] too
     e = 0; esc = 0
     for (q = 1; q <= n; q++) {
         if (esc) { esc = 0; continue }
@@ -12041,15 +12201,8 @@ function emit_glued_gtamp(cwd, j,   mt, t, n, C, q, r, e, esc, op) {
         while (q + r <= n && C[q + r] == ">") r++
         if (r > 2 || C[q + r] != "&") { q += r - 1; continue }
         q += r + 1               # q = first byte of the operand
-        if (q > n) {
-            # The operator ends the token: its operand is the next token
-            # (a `>(tee` one is judged by the token-START arm when the loop
-            # reaches it).
-            if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/ && \
-                gtamp_names_file(toks[j+1])) print cwd SEP resolve_var_q(toks[j+1])
-            return
-        }
-        emit_gtamp_operand(cwd, j, substr(t, q))
+        if (q > n) { gtamp_next(cwd, j); return }
+        gtamp_token(cwd, j, q, 1)
         return
     }
 }
@@ -12057,23 +12210,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
-        # `>&` / `>>&`, BARE operator token (`>&`, `2>&`, `{o}>&`): the next
-        # token is its operand (#16846, see the header above). An operand
-        # starting with `&` is the spaced dup spelling, excluded as ever; a
-        # separate `>(tee` word is left for the `>(tee` arm below, which
-        # already judges its operands.
-        if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&$/) {
-            if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/ && \
-                gtamp_names_file(toks[j+1])) print cwd SEP resolve_var_q(toks[j+1])
-            continue
-        }
-        # `>&` / `>>&`, ATTACHED to its operand (`>&file`, `2>&1`, `{o}>&file`).
-        if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&[^ \t&(]/) {
-            op = toks[j]
-            sub(/^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&/, "", op)
-            emit_gtamp_operand(cwd, j, op)
-            continue
-        }
+        # `>&` / `>>&` at the token START, bare or attached (#16846, see the
+        # header above): judge_gtamp().
+        if (judge_gtamp(cwd, j)) continue
         if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
@@ -12108,6 +12247,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
+        GT_MARK = 0; GT_HOP = 0                      # #16846 `>&` operand-recording pass
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12574,6 +12714,23 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 } else if (mtoks[j] ~ /^[0-9]+>>?[^ \t&(>]/) {
                     numfd_redir[j] = 1
                 }
+            }
+
+            # `>&` / `>>&` (#16846), an operator that ENDS its token inside the
+            # tail walk (`2>&1>`, `2>&1>&`, `2>&1<`, `cat src>&`): the operand
+            # it takes from the NEXT token is excluded the same way, so a
+            # `cp src <main>/f 2>&1> /dev/null` cannot have `/dev/null`
+            # displace the destination (#16830) and a sed / tee / mkdir
+            # cannot take `2>&1> out.txt` for one of their own. GT_MARK runs
+            # the very walk emit_redirs() runs -- printing nothing, recording
+            # only that hop -- so the two cannot disagree about what is an
+            # operand. Only a token that carries the operator can make one.
+            for (j = 1; j <= m; j++) {
+                if (index(mtoks[j], ">&") == 0) continue
+                GT_MARK = 1; GT_HOP = 0
+                if (!judge_gtamp(curcwd, j)) emit_glued_gtamp(curcwd, j)
+                GT_MARK = 0
+                if (GT_HOP) numfd_redir[GT_HOP] = 1
             }
 
             if (toks[1] == "tee") {
