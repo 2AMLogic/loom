@@ -27,7 +27,7 @@
 # `cp /tmp/src <main>/evil.sh <> /tmp/in` was allowed as well.
 #
 # Ported from the upstream fix for the same defect in Repo Skills' canonical
-# guard (2AMLogic/repo#930, PR 2AMLogic/repo#934), adapted to this copy: the
+# guard (example-org/tool-repo#930, PR example-org/tool-repo#934), adapted to this copy: the
 # `rw_redir()` / `rw_target()` classifier and the cases, minus the ln/install
 # /touch creator scans this copy does not carry, plus an mv displacement case
 # and the mkdir scan this copy does carry.
