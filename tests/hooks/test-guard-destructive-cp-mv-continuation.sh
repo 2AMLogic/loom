@@ -512,6 +512,174 @@ assert_deny "cp-mv-continuation (aw) PIN: a > inside a \`…\` span is still a l
     "echo ${BTC}cat /tmp/a > $WT_REPO/pwned-aw.txt${BTC}" "$WT_DIR"
 
 echo ""
+echo -e "${YELLOW}--- PROCESS SUBSTITUTION: a ; inside <( … ) / >( … ) is not a statement boundary (#16877) ---${NC}"
+# =========================================================================
+#
+# A `<( … )` / `>( … )` substitution runs a body of its own. A `;` / `|` /
+# `&&` / newline INSIDE that body separates commands of the body, never
+# commands of the outer command line -- but qsplit() has no branch for the
+# opener, so it emitted a boundary for each one and cut ONE simple command in
+# the middle of an operand:
+#
+#     tee >(sed s/a/b/; cat) MAIN/x     -> `tee >(sed s/a/b/` + ` cat) MAIN/x`
+#     cp /tmp/a <(echo b; :) MAIN/d/    -> `cp /tmp/a <(echo b` + ` :) MAIN/d/`
+#
+# In the first, the tee scan judged `>(sed` and `s/a/b/` and MAIN/x sat in a
+# segment whose command word is `cat)`; in the second, the cp/mv scan took `b`
+# for its last operand. Both ALLOWED from a managed worktree while real bash
+# wrote the file (measured on main at 4c6c33f64). Neither fragment starts
+# with `$`, so the #4921 fail-closed backstop does not fire. Same fail-OPEN
+# class as (aa)-(ak) and (al)-(aw) above, a fourth delimiter: #13814 carved
+# `>(` out of emit_redirs() as a word, not an operator, and gave the body no
+# span.
+#
+# DIRECTION (why these cases are not optional): the fix is a SECOND text, the
+# outer view (every substitution body dropped, both delimiters kept), scanned
+# as one more independent pass that can only ADD write targets -- so a verdict
+# can only move allow -> deny. (ba)/(bb)/(bg)-(bl)/(by) are the rows that must
+# flip (ALLOW on main at 4c6c33f64), and (bz) flips with them as a recorded
+# cost; (bc)-(be)/(bf) and (bm)-(bx) pin what must NOT move: the controls keep
+# denying, the default cut still surfaces an inner command that follows an
+# inner separator, a separator OUTSIDE the substitution still splits, and an
+# in-worktree destination behind a substitution still allows.
+
+# CWD is the worktree itself, as in (j)-(aw): a Builder acting from inside
+# its own managed worktree and writing out into the main checkout.
+
+# --- SAFETY (ba): the issue's first row. The `;` belongs to the substitution
+# body, so the tee scan must reach the operand after it -> must DENY, naming
+# that operand. ALLOWed before #16877.
+assert_deny_reason_matches "cp-mv-continuation (ba) SAFETY: ; inside >( … ) does not end the tee scan; operand after it is named -> deny" \
+    "tee >(sed s/a/b/; cat) \"$WT_REPO/pwned-ba.txt\"" 'pwned-ba\.txt' "$WT_DIR"
+
+# --- SAFETY (bb): the issue's second row. `MAIN/d/` in the report is an
+# existing directory: real bash copies BOTH /tmp/a and the pipe into it.
+assert_deny_reason_matches "cp-mv-continuation (bb) SAFETY: ; inside <( … ) does not end the cp scan; destination after it is named -> deny" \
+    "cp /tmp/a <(echo b; :) \"$WT_REPO/pwned-bb-dir/\"" 'pwned-bb-dir' "$WT_DIR"
+
+# --- CONTROL (bc)-(be): the issue's three controls. Each denied before
+# #16877 and must keep denying after -- the rows that prove (ba)/(bb) are
+# about the separator inside the body and nothing else.
+assert_deny "cp-mv-continuation (bc) CONTROL: no substitution at all -> deny (unchanged baseline)" \
+    "tee \"$WT_REPO/pwned-bc.txt\"" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bd) CONTROL: >( … ) with no separator inside -> deny (unchanged baseline)" \
+    "tee >(sed s/a/b/) \"$WT_REPO/pwned-bd.txt\"" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (be) CONTROL: <( … ) with no separator inside -> deny (unchanged baseline)" \
+    "cp /tmp/a <(echo b) \"$WT_REPO/pwned-be-dir/\"" "$WT_DIR"
+
+# --- SAFETY (bf): a destination that PRECEDES the substitution keeps its
+# verdict (the issue's own control). It denied on main through the first
+# segment and must still deny -- now through both passes.
+assert_deny "cp-mv-continuation (bf) SAFETY: destination before >( … ; …) -> deny (verdict kept)" \
+    "tee \"$WT_REPO/pwned-bf.txt\" >(sed s/a/b/; cat)" "$WT_DIR"
+
+# --- SAFETY (bg)-(bi): the other separators a body can carry. Each one cut
+# the command before #16877 exactly as the `;` did.
+assert_deny "cp-mv-continuation (bg) SAFETY: | inside >( … ) does not end the tee scan -> deny" \
+    "tee >(sed s/a/b/ | cat) \"$WT_REPO/pwned-bg.txt\"" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bh) SAFETY: && inside >( … ) does not end the tee scan -> deny" \
+    "tee >(sed s/a/b/ && cat) \"$WT_REPO/pwned-bh.txt\"" "$WT_DIR"
+
+CMD_BI="tee >(
+  sed s/a/b/;
+  cat
+) \"$WT_REPO/pwned-bi.txt\""
+assert_deny "cp-mv-continuation (bi) SAFETY: a multi-line >( … ) body does not end the tee scan -> deny" \
+    "$CMD_BI" "$WT_DIR"
+
+# --- SAFETY (bj)-(bl): the same displacement through the other toks[1]-keyed
+# idioms, so the fix is proven at the gate they all share. The mv destination
+# is a directory, as in (bb): real mv moves BOTH the source and the pipe into
+# it (measured).
+assert_deny_reason_matches "cp-mv-continuation (bj) SAFETY: mv source is <( … ; …), directory after it is named -> deny" \
+    "mv /tmp/a <(echo b; :) \"$WT_REPO/pwned-bj-dir/\"" 'pwned-bj-dir' "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bk) SAFETY: mkdir target after <( … ; …) -> deny" \
+    "mkdir -p <(echo x; :) \"$WT_REPO/pwned-bk-dir\"" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bl) SAFETY: a substitution nested inside a substitution -> deny" \
+    "tee <(cat <(echo a; echo b); echo c) \"$WT_REPO/pwned-bl.txt\"" "$WT_DIR"
+
+# --- PIN (bm): the #13814 shape -- a `>(tee …)` substitution whose body
+# writes. The first pass already judges it through the default cut; the outer
+# view must not lose it.
+assert_deny "cp-mv-continuation (bm) PIN: >(tee <main>/f; …) operands stay judged -> deny" \
+    "echo >(tee \"$WT_REPO/pwned-bm.txt\"; cat)" "$WT_DIR"
+
+# --- PIN (bn)-(bo): WHY THE DEFAULT CUT IS KEPT. The cut that strands an
+# operand in (ba) is also what makes an INNER command that follows an inner
+# separator reach the toks[1]-keyed scanners at all. The outer view is a
+# second pass, never a replacement, so these two keep their deny.
+assert_deny "cp-mv-continuation (bn) PIN: an inner cp after an inner ; still reaches the scan -> deny" \
+    "echo <(echo x; cp /tmp/src.txt \"$WT_REPO/pwned-bn.txt\"; echo done)" "$WT_DIR"
+
+assert_deny_reason_matches "cp-mv-continuation (bo) PIN: an inner lifecycle command after an inner ; still denies" \
+    "echo <(echo x; halt; echo y)" 'lifecycle' "$WT_DIR"
+
+# --- SAFETY (bp)-(bs): a `;` / `|` / `&&` / newline genuinely OUTSIDE every
+# substitution keeps splitting (the issue's third criterion, in this suite's
+# own vocabulary). Each second statement writes out of the worktree and must
+# be seen as its own command.
+assert_deny "cp-mv-continuation (bp) SAFETY: ; after a closed <( … ) is a real boundary -> deny" \
+    "echo <(echo a; echo b); cp /tmp/src.txt \"$WT_REPO/pwned-bp.txt\"" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bq) SAFETY: | after a closed <( … ) is a real boundary -> deny" \
+    "cat <(echo a; echo b) | tee \"$WT_REPO/pwned-bq.txt\"" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (br) SAFETY: && after a closed <( … ) is a real boundary -> deny" \
+    "diff <(echo a; echo b) <(echo c) && cp /tmp/src.txt \"$WT_REPO/pwned-br.txt\"" "$WT_DIR"
+
+CMD_BS="cat <(echo a; echo b)
+cp /tmp/src.txt \"$WT_REPO/pwned-bs.txt\""
+assert_deny "cp-mv-continuation (bs) SAFETY: a newline after a closed <( … ) is a real boundary -> deny" \
+    "$CMD_BS" "$WT_DIR"
+
+# --- SAFETY (bt)-(bw): a substitution must not manufacture a phantom write.
+# The same shapes as (ba)/(bb)/(bk) with an IN-worktree destination: the
+# collapsed `>()` / `<()` token and the real operand both resolve inside the
+# acting worktree -> allow.
+assert_allow "cp-mv-continuation (bt) SAFETY: >( … ; …) followed by an IN-worktree tee target -> allow" \
+    "tee >(sed s/a/b/; cat) \"$WT_DIR/src/out.txt\"" "$WT_DIR"
+
+assert_allow "cp-mv-continuation (bu) SAFETY: <( … ; …) source, IN-worktree cp destination -> allow" \
+    "cp /tmp/a <(echo b; :) \"$WT_DIR/src/\"" "$WT_DIR"
+
+assert_allow "cp-mv-continuation (bv) SAFETY: mkdir after <( … ; …), IN-worktree target -> allow" \
+    "mkdir -p <(echo x; :) \"$WT_DIR/src/pwned-bv-dir\"" "$WT_DIR"
+
+assert_allow "cp-mv-continuation (bw) SAFETY: a quoted <( is literal text, not a substitution -> allow" \
+    "echo \"a <(b; c)\" && tee \"$WT_DIR/src/out.txt\"" "$WT_DIR"
+
+# --- SAFETY (bx): `<( ` is a comparison and a paren inside `(( … ))`, not a
+# substitution opener (`$(( x <(y) ))` is valid arithmetic). The arithmetic
+# span must neither drop text nor produce a target.
+assert_allow "cp-mv-continuation (bx) SAFETY: <( inside (( … )) is arithmetic, IN-worktree cp after it -> allow" \
+    "x=3; y=2; (( x <(y) )); cp /tmp/src.txt \"$WT_DIR/src/\"" "$WT_DIR"
+
+# --- SAFETY (by): an OUTPUT substitution in the SOURCE position. Real bash
+# copies BOTH /tmp/a and the pipe into the directory (measured), and the
+# default cut stranded the directory behind the `;` exactly as in (bb).
+assert_deny_reason_matches "cp-mv-continuation (by) SAFETY: >( … ; …) in the source position, directory after it is named -> deny" \
+    "cp /tmp/a >(echo b; :) \"$WT_REPO/pwned-by-dir/\"" 'pwned-by-dir' "$WT_DIR"
+
+# --- RECORDED (bz): a `<()` AFTER the destination. The view skips `<()` as
+# a stdin redirect, so the destination becomes the last operand and is
+# judged. Real cp refuses this command (its target is the pipe: "Not a
+# directory"), so the deny is a false one -- recorded here as failing closed
+# today, not as an endorsement.
+assert_deny "cp-mv-continuation (bz) RECORDED: <( … ; …) after the destination -> deny (real cp refuses the command; conservative)" \
+    "cp /tmp/a \"$WT_REPO/pwned-bz-dir/\" <(echo b; :)" "$WT_DIR"
+
+# --- RECORDED control (ca): the same shape with an IN-worktree destination
+# allows, so the cost recorded in (bz) is confined to a protected destination
+# behind a command cp never runs.
+assert_allow "cp-mv-continuation (ca) RECORDED control: <( … ; …) after an IN-worktree destination -> allow" \
+    "cp /tmp/a \"$WT_DIR/src/\" <(echo b; :)" "$WT_DIR"
+
+echo ""
 
 # =========================================================================
 
