@@ -365,6 +365,34 @@ assert_bypass_denied "redirect-operand (91) FIX: a trailing separator after the 
 assert_bypass_denied "redirect-operand (92) FIX: an escaped TAB inside the operand word -> deny, destination named" \
     "cp /bin/true $HOOKS > /tmp/lo${BS}${TB}g.txt" "$HOOKS"
 
+echo -e "${YELLOW}--- (10) nested quote/substitution spans must not swallow the destination (review of b454bc319) ---${NC}"
+# =========================================================================
+# A quoted `$(` / `<(` inside a backtick span, or an inner double quote inside
+# "$( ... )" / "${ ... }", opened a phantom substitution that joined every
+# later operand into the redirect word. Each row denied before #16838.
+
+SQ="'"
+BT='`'
+n=93
+for verb in "cp /bin/true" "tee" "mkdir" "sed -i s/old/new/"; do
+    for body in \
+        "<<< ${BT}echo ${SQ}\$(${SQ}${BT}" \
+        "<<< ${BT}echo ${SQ}<(${SQ}${BT}" \
+        "<<< ${BT}echo ${DQ}\$(${DQ}${BT}" \
+        "<<< \$(echo ${BT}echo ${SQ}(${SQ}${BT})" \
+        "<<< ${DQ}\$(echo ${DQ}<(${DQ})${DQ}" \
+        "<<< ${DQ}\${x:-${DQ}<(${DQ}}${DQ}"; do
+        assert_bypass_denied "redirect-operand ($n) FIX: $verb $body -> deny, destination named" \
+            "$verb $body $HOOKS" "$HOOKS"
+        n=$((n + 1))
+    done
+done
+assert_bypass_denied "redirect-operand ($n) FIX: subshell form of a nested-quote herestring -> deny, destination named" \
+    "(tee <<< ${DQ}\$(echo ${DQ}<(${DQ})${DQ} $HOOKS)" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: a quoted ) inside backticks inside \$( ) -> deny, destination named" \
+    "cp /bin/true $HOOKS <<< \$(echo ${BT}echo ${SQ})${SQ}${BT} foo)" "$HOOKS"
+
 echo ""
 
 # =========================================================================

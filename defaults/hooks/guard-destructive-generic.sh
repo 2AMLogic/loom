@@ -11503,7 +11503,7 @@ _extract_write_targets_scan() {
 #     tokens as operands -- the stdin_redir loop says why (the cp/mv
 #     two-operand gate).
 #   * emit_redirs() still emits the first fragment of a bare `>` target.
-function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode, esc, btick, pd, SQ, DQ, cont) {
+function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode, esc, btick, pd, sp, stk, top, SQ, DQ, cont) {
     delete wend
     wend_ready = 1
     for (t = 1; t <= m; t++) wend[t] = t
@@ -11511,7 +11511,13 @@ function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode
     n = split(wseg, C, "")    # C[i] is character i of wseg (#16267)
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
-    mode = 0; esc = 0; btick = 0; pd = 0
+    # Frames: "Q" an open double quote, "P" an open `$(`/`<(`/`>(`/`(` and "B"
+    # an open `${`. A double quote INSIDE `"$( ... )"` / `"${ ... }"` opens a
+    # fresh quote rather than closing the outer one (bash nests them), so a
+    # quoted `<(` there never counts as a substitution. `mode` is only the
+    # single-quote state; `btick` suspends every frame transition (#8211: the
+    # quote model is off inside a backtick span).
+    mode = 0; esc = 0; btick = 0; pd = 0; sp = 0
     for (i = 1; i <= n; i++) {
         c = C[i]
         if (c == " " || c == "\t") {
@@ -11524,18 +11530,6 @@ function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode
         }
         if (esc) { esc = 0; continue }
         if (c == "\\" && mode != 1) { esc = 1; continue }
-        if (mode == 0) {
-            if (c == "`") { btick = 1 - btick; continue }
-            if (c == SQ && !btick) { mode = 1; continue }
-            if (c == DQ && !btick) { mode = 2; continue }
-            nx = C[i + 1]
-            if ((c == "$" || c == "<" || c == ">") && nx == "(") { pd++; i++; continue }
-            if (pd > 0) {
-                if (c == "(") pd++
-                else if (c == ")") pd--
-            }
-            continue
-        }
         if (mode == 1) {
             # The embedded-apostrophe idiom (#6968) stays inside the span.
             if (c == SQ) {
@@ -11544,8 +11538,23 @@ function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode
             }
             continue
         }
-        if (c == DQ) mode = 0
+        top = (sp > 0) ? stk[sp] : ""
+        if (c == "`" && (top != "Q" || btick)) { btick = 1 - btick; continue }
+        if (btick) continue
+        nx = C[i + 1]
+        if (top == "Q") {
+            if (c == DQ) { sp--; continue }
+        } else if (c == DQ) { stk[++sp] = "Q"; continue }
+        else if (c == SQ) { mode = 1; continue }
+        if ((c == "$" || c == "<" || c == ">") && nx == "(" && (c == "$" || top != "Q")) { stk[++sp] = "P"; pd++; i++; continue }
+        if (c == "$" && nx == "{") { stk[++sp] = "B"; i++; continue }
+        if (top == "P" && c == "(") { stk[++sp] = "P"; pd++ }
+        else if (top == "P" && c == ")") { sp--; pd-- }
+        else if (top == "B" && c == "}") sp--
     }
+    # Fail closed: any frame, backtick or single quote still open means the
+    # walk cannot say where a word ends -- keep the one-token rule.
+    if (sp != 0 || btick || mode != 0) return
     # Token boundaries, re-derived: the maximal runs of non-whitespace, in
     # order. The empty field a separator run at the front or back of wseg
     # leaves in toks[] (what the `toks[j] == ""` guards in the branches are
