@@ -3,7 +3,7 @@
 //! that answers the PR's comments, its closing issue's comments, the PR read
 //! and the branch activity read separately.
 
-use super::super::{Common, Ctx, Gh, Identity, Role, Row, EXIT_HELD};
+use super::super::{Common, Ctx, Gh, Identity, Role, RoleLeaseRow, EXIT_HELD};
 use super::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -32,11 +32,12 @@ fn who(role: Role, sweep: &str) -> Identity {
         host: HOST.into(),
         sweep: sweep.into(),
         step: None,
+        runtime: None,
     }
 }
 
-fn pr_row(id: u64, age_min: i64, holder: &Identity) -> Row {
-    Row {
+fn pr_row(id: u64, age_min: i64, holder: &Identity) -> RoleLeaseRow {
+    RoleLeaseRow {
         id,
         updated_at: now() - chrono::Duration::minutes(age_min),
         body: format!("{}\nprose", holder.lease_marker()),
@@ -80,7 +81,7 @@ fn another_roles_live_pr_lease_counts_and_a_doctor_peer_is_left_to_the_claim() {
     // activity.
     let stale = [pr_row(20, 16, &judge)];
     assert!(other_role_leases(&stale, &me, now(), ttl()).is_empty());
-    let released = [Row {
+    let released = [RoleLeaseRow {
         id: 20,
         updated_at: now(),
         body: judge.released_marker(),
@@ -266,6 +267,7 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             watch_pid: None,
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
+            runtime: None,
         },
         me,
         gh: Gh {

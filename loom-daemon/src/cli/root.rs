@@ -781,6 +781,15 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Sample one process's memory from `/proc` on a fixed cadence and write
+    /// the series as TSV (issue #16591): `Rss`, `Pss`, `Anonymous`, the thread
+    /// count and a breakdown of resident bytes by owner, with glibc's
+    /// non-main arenas recognised by their 64 MiB reservations. Read-only: it
+    /// never attaches, stops or signals the target, so it is safe against the
+    /// running daemon, which is the default target. Exits `4` when the process
+    /// ends or its PID is reused before the window closes.
+    AllocatorProbe(super::allocator_probe::AllocatorProbeArgs),
+
     /// Native port of `loom-cleanup` (Issue #4272): log archival, the only
     /// cleanup.py functionality that survived the daemon-brain retirement
     /// (#3396). Purely file-based; does not require a running daemon.
@@ -2485,6 +2494,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         } => {
             super::tmpfs_scratch_gc::handle_tmpfs_scratch_gc_command(staleness_secs, dry_run, json)
         }
+        Commands::AllocatorProbe(args) => args.run(),
         Commands::Cleanup { action } => handle_cleanup_command(action),
         Commands::RecoverOrphans {
             workspace,

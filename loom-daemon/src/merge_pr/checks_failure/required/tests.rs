@@ -10,6 +10,11 @@ fn run(name: &str, status: &str, conclusion: Option<&str>, started: Option<&str>
         settled: status == "completed",
         conclusion: conclusion.map(String::from),
         started_at: started.map(|t| t.parse().unwrap()),
+        completed_at: if status == "completed" {
+            started.map(|t| t.parse().unwrap())
+        } else {
+            None
+        },
     }
 }
 
@@ -21,6 +26,7 @@ fn status(context: &str, state: &str) -> Status {
     Status {
         context: context.into(),
         state: state.into(),
+        created_at: None,
     }
 }
 

@@ -1,5 +1,5 @@
 //! Champion's projections (#12027): its merge-gate decisions
-//! (`champion_merge_v2`), its promotion verdicts (`champion_promotion_v1`)
+//! (`champion_merge_v3`), its promotion verdicts (`champion_promotion_v1`)
 //! and its PR triage (`champion_triage_v1`, #12499), each a closed, versioned
 //! reason set. A new
 //! reason is a new version, never a silent addition.
@@ -13,7 +13,7 @@
 use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector, StoreOp};
 
 /// The merge gate's reason set.
-pub const MERGE_REASON_SET: &str = "champion_merge_v2";
+pub const MERGE_REASON_SET: &str = "champion_merge_v3";
 
 /// The promotion verdict's reason set.
 pub const PROMOTION_REASON_SET: &str = "champion_promotion_v1";
@@ -29,8 +29,10 @@ pub const TRIAGE_REASONS: [&str; 3] = ["review_requested", "blocked", "operator"
 ///
 /// v2 (#12715) adds the stop gates a non-merging step names with `reason=`
 /// ([`STOP_REASONS`], plus `merge_rc<N>`, see [`stop_reason`]) and
-/// `unspecified` for a stop that named none.
-pub const MERGE_REASONS: [&str; 22] = [
+/// `unspecified` for a stop that named none. v3 (#16588) adds
+/// `broker_unavailable`: the step's execution context could not resolve or
+/// probe the status broker the target requires — a session-placement miss.
+pub const MERGE_REASONS: [&str; 23] = [
     "merged",
     "ci_failing",
     "conflict",
@@ -51,6 +53,7 @@ pub const MERGE_REASONS: [&str; 22] = [
     "mergeable_unknown",
     "pin_missing",
     "guard_refused",
+    "broker_unavailable",
     "unspecified",
     "skipped",
 ];
@@ -58,7 +61,7 @@ pub const MERGE_REASONS: [&str; 22] = [
 /// The `reason=` tokens a `requeued` or `skipped` step may name, besides
 /// `merge_rc<N>`: the gate it stopped at. `ci_pending` is one of them only
 /// when the step says so, never by default.
-pub const STOP_REASONS: [&str; 7] = [
+pub const STOP_REASONS: [&str; 8] = [
     "facts_unread",
     "janitor_rc3",
     "verdict_rc11",
@@ -66,6 +69,7 @@ pub const STOP_REASONS: [&str; 7] = [
     "mergeable_unknown",
     "pin_missing",
     "guard_refused",
+    "broker_unavailable",
 ];
 
 /// Every reason of [`PROMOTION_REASON_SET`].

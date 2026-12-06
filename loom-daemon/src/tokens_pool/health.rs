@@ -583,6 +583,13 @@ pub struct NoHealthyAccountError {
 
 impl std::fmt::Display for NoHealthyAccountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.reasons.is_empty() {
+            return write!(
+                f,
+                "no healthy {:?} account is available (no eligible accounts)",
+                self.provider
+            );
+        }
         write!(
             f,
             "no healthy {:?} account is available: {}",
@@ -1402,9 +1409,7 @@ pub fn live_codex_holds(workspace: &Path, now: u64) -> Option<Vec<CodexAccountHo
 /// host root.
 #[must_use]
 pub fn codex_health_roots(fallback: &Path) -> Vec<PathBuf> {
-    crate::workspace_registry::WorkspaceRegistry::load_default()
-        .unwrap_or_default()
-        .effective_roots(fallback)
+    crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback)
         .into_iter()
         .filter(|root| root.is_dir())
         .collect()

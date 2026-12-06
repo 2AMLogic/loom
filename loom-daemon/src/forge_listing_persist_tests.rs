@@ -105,7 +105,8 @@ fn an_etag_survives_a_simulated_restart_via_the_disk_store() {
     let repo = format!("test/restart-{}", std::process::id());
 
     set_test_daemon_store_dir(Some(store.path().to_path_buf()));
-    let first = list_issues_cached(&gh, Some(base.path()), Some(&repo), "loom:issue", "open");
+    let first =
+        list_issues_cached_as("test", &gh, Some(base.path()), Some(&repo), "loom:issue", "open");
     // "Restart": forget only this test's in-memory entry (never the whole map,
     // which parallel tests are using).
     let url = build_issues_url(Some(&repo), "loom:issue", "open");
@@ -113,7 +114,7 @@ fn an_etag_survives_a_simulated_restart_via_the_disk_store() {
         daemon_cache_key(Some(base.path()), &resolve_target(Some(base.path()), Some(&repo)), &url);
     cache().lock().unwrap().remove(&key);
     let after_restart =
-        list_issues_cached(&gh, Some(base.path()), Some(&repo), "loom:issue", "open");
+        list_issues_cached_as("test", &gh, Some(base.path()), Some(&repo), "loom:issue", "open");
     set_test_daemon_store_dir(None);
 
     assert_eq!(first.unwrap(), after_restart.unwrap());
@@ -142,7 +143,8 @@ fn the_daemon_disk_layer_is_off_by_default_in_tests() {
         &url
     )
     .starts_with(&dir.path().display().to_string()));
-    list_issues_cached(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open").unwrap();
+    list_issues_cached_as("test", &gh, Some(dir.path()), Some(&repo), "loom:issue", "open")
+        .unwrap();
 }
 
 /// #9252 blocking fix: a `304` validates exactly the ETag that was SENT, so it
@@ -154,7 +156,8 @@ fn a_304_serves_the_body_stored_with_the_sent_etag_not_a_swapped_entry() {
     let log = dir.path().join("calls.log");
     let gh = write_logging_fake_gh(dir.path(), &log);
     let repo = format!("test/swap-race-{}", std::process::id());
-    let first = list_issues_cached(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open");
+    let first =
+        list_issues_cached_as("test", &gh, Some(dir.path()), Some(&repo), "loom:issue", "open");
     let first = first.unwrap();
 
     // Mid-flight, another writer stores a DIFFERENT (etag, body) under the key.
@@ -174,7 +177,8 @@ fn a_304_serves_the_body_stored_with_the_sent_etag_not_a_swapped_entry() {
         };
         cache().lock().unwrap().insert(hook_key.clone(), entry);
     })));
-    let second = list_issues_cached(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open");
+    let second =
+        list_issues_cached_as("test", &gh, Some(dir.path()), Some(&repo), "loom:issue", "open");
     super::set_after_send_hook(None);
 
     assert!(logged_calls(&log)[1].contains("If-None-Match: W/\"shared\""));
@@ -205,7 +209,7 @@ fn the_url_names_the_origin_repo_even_when_an_upstream_remote_exists() {
     let log = dir.path().join("calls.log");
     let gh = write_logging_fake_gh(dir.path(), &log);
 
-    list_issues_cached(&gh, Some(dir.path()), None, "loom:issue", "open").unwrap();
+    list_issues_cached_as("test", &gh, Some(dir.path()), None, "loom:issue", "open").unwrap();
     let call = &logged_calls(&log)[0];
     assert!(call.contains(&format!("repos/{origin}/issues?")), "{call}");
     assert!(!call.contains("{owner}") && !call.contains("upstream-owner"), "{call}");
@@ -224,7 +228,7 @@ fn an_unresolvable_cwd_keeps_the_placeholder_url() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls.log");
     let gh = write_logging_fake_gh(dir.path(), &log);
-    list_issues_cached(&gh, Some(dir.path()), None, "loom:issue", "open").unwrap();
+    list_issues_cached_as("test", &gh, Some(dir.path()), None, "loom:issue", "open").unwrap();
     let call = &logged_calls(&log)[0];
     assert!(call.contains("repos/{owner}/{repo}/issues?"), "{call}");
     assert!(!call.contains("--hostname"), "{call}");

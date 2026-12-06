@@ -2272,3 +2272,25 @@ fn fresh_watch_readings_keep_healthy_files_untouched_and_advance_replay_protecti
     assert_eq!(live_codex_releases_across(&roots, 1131), Some(vec![release("seat", 1130)]));
     assert_eq!(merge_codex_holds_across(&roots, &[learned_hold("seat", 5000, 1100)], 1131), 0);
 }
+
+/// The reasons are named when there are any, and an empty list is spelled out
+/// rather than left as a dangling `: ` (issue #16458).
+#[test]
+fn no_healthy_account_error_names_reasons_only_when_there_are_any() {
+    let mut error = NoHealthyAccountError {
+        provider: AccountProvider::Codex,
+        reasons: vec![
+            "alice=reauth_required".to_string(),
+            "bob=disabled".to_string(),
+        ],
+    };
+    assert_eq!(
+        error.to_string(),
+        "no healthy Codex account is available: alice=reauth_required, bob=disabled"
+    );
+    error.reasons.clear();
+    assert_eq!(
+        error.to_string(),
+        "no healthy Codex account is available (no eligible accounts)"
+    );
+}

@@ -8,7 +8,8 @@
 #
 # Callers must provide the install.sh logging helpers `info`, `success` and
 # `warning`. Defining this file has no side effects beyond the function and
-# the LOOM_RETIRED_FILES table below.
+# the LOOM_RETIRED_FILES table below, plus sourcing manifest.sh for the
+# symlink-ancestor guard the function uses (#16391).
 #
 # A handful of files Loom once shipped were later RETIRED outright (deleted
 # upstream, not renamed). The generic stale-file sweep deliberately will NOT
@@ -44,6 +45,12 @@
 # The Rust mirror of this table is RETIRED_FILES in
 # loom-daemon/src/init/retired.rs; a parity test there parses the heredoc below
 # (keep its delimiter and row format).
+
+# Provides _has_symlink_ancestor_under. manifest.sh defines functions and one
+# table only, so sourcing it is side-effect free -- including when a test
+# sources this file directly (scripts/test-installer.sh Section 5b).
+# shellcheck source=scripts/install/manifest.sh
+source "$(dirname "${BASH_SOURCE[0]}")/manifest.sh"
 
 _loom_sha256() {
   # Portable sha256 -> bare hex digest (shasum on macOS, sha256sum on Linux).
@@ -105,6 +112,17 @@ loom_remove_retired_files() {
   while IFS= read -r retired_path; do
     [[ -n "$retired_path" ]] || continue
     [[ -f "$read_root/$retired_path" ]] || continue
+    # Linked install (issue #16391): the `[[ -f ]]` above is TRUE through a
+    # symlinked directory (`.claude/commands/loom -> /opt/.../commands/loom`),
+    # so hashing would read -- and the `git rm` below would delete -- the file
+    # INSIDE the shared host install, for every consumer on the host. A retired
+    # path reached through a symlinked ancestor under either root is not this
+    # repo's to touch; the link itself is the uninstaller's business.
+    if _has_symlink_ancestor_under "$read_root" "$retired_path" \
+        || _has_symlink_ancestor_under "$git_root" "$retired_path"; then
+      info "skipping ${retired_path} (reached through a symlinked directory -- linked install; the link target is left untouched)"
+      continue
+    fi
     file_hash=$(_loom_sha256 "$read_root/$retired_path")
     hash_matched=false
     if [[ -n "$file_hash" ]]; then

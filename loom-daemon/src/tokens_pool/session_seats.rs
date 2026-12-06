@@ -81,12 +81,11 @@ pub fn seats_from(
 /// registry cannot be read).
 #[must_use]
 pub fn seats(fallback_root: &Path) -> Vec<Seat> {
-    let registry = crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    let inventories: Vec<Vec<AccountDescriptor>> = registry
-        .effective_roots(fallback_root)
-        .iter()
-        .filter_map(|root| account_inventory_quiet(root, AccountProvider::Codex).ok())
-        .collect();
+    let inventories: Vec<Vec<AccountDescriptor>> =
+        crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root)
+            .iter()
+            .filter_map(|root| account_inventory_quiet(root, AccountProvider::Codex).ok())
+            .collect();
     let slices: Vec<&[AccountDescriptor]> = inventories.iter().map(Vec::as_slice).collect();
     seats_from(&slices, &is_session_managed)
 }

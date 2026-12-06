@@ -353,6 +353,94 @@ fn an_alias_line_in_the_launch_log_names_the_resolved_id_for_that_launch() {
     );
 }
 
+/// #16152 AC 4 (post-result adapter copy): `spawn-agy.sh` emits this launch's
+/// `model alias "<requested>" resolved to "<resolved>"` line onto `stderr`
+/// after `spawn-generic-launch.sh` exits, so in a real launch log the alias
+/// line lands after `{"event":"result",...}` and `# LOOM_TERMINAL_RESULT`.
+/// `results_in_stream`, `close` and `close_last_invocation` must resolve that
+/// launch's model without leaking across `# LOOM_LAUNCH` boundaries in either
+/// direction, and keep the first valid alias line within a segment.
+#[test]
+fn an_alias_line_copied_after_result_resolves_that_launch_without_crossing_launch_boundaries() {
+    let adapter_region = format!("{}{ALIAS_LINE}\n", region(RECORDED_STREAM));
+    let launches = results_in_stream(&adapter_region).unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].model, "gemini-4-neon-medium");
+
+    let expected = ModelUsageTotals {
+        model: "gemini-4-neon-medium".to_string(),
+        ..recorded_row()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let step = write(tmp.path(), "step-builder-16152.log", &adapter_region);
+    assert_eq!(close(&step), Ok(vec![expected.clone()]));
+
+    let role = write(
+        tmp.path(),
+        "role-guide.log",
+        &format!(
+            "{}{}",
+            invocation("role-guide-1-1", &launch("gemini-4-neon-high", small_usage())),
+            invocation("role-guide-1-2", &format!("{RECORDED_STREAM}\n{ALIAS_LINE}")),
+        ),
+    );
+    assert_eq!(close_last_invocation(&role), Ok(vec![expected]));
+
+    // No forward leak: a post-result alias in launch 1 never rewrites launch 2.
+    let no_forward_leak = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}{ALIAS_LINE}\n\
+         # LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}",
+        launch("gemini-4-neon", recorded_usage()),
+        launch("gemini-4-neon-low", small_usage()),
+    );
+    assert_eq!(
+        results_in_stream(&no_forward_leak)
+            .unwrap()
+            .iter()
+            .map(|l| l.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gemini-4-neon-medium", "gemini-4-neon-low"]
+    );
+
+    // No backward leak: a post-result alias in launch 2 never rewrites launch 1.
+    let second_alias =
+        "I1202 02:13:00.000001       1 model_resolver.go:155] model alias \"gemini-4-neon-low\" resolved to \"gemini-4-neon-high\"";
+    let no_backward_leak = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}\
+         # LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}{second_alias}\n",
+        launch("gemini-4-neon", recorded_usage()),
+        launch("gemini-4-neon-low", small_usage()),
+    );
+    assert_eq!(
+        results_in_stream(&no_backward_leak)
+            .unwrap()
+            .iter()
+            .map(|l| l.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gemini-4-neon", "gemini-4-neon-high"]
+    );
+
+    // Within one segment, the first valid alias line wins over a later one.
+    let two_aliases_in_one_segment = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}{ALIAS_LINE}\n\
+         I1202 02:12:26.000000       1 model_resolver.go:155] model alias \"gemini-4-neon\" resolved to \"gemini-4-neon-xhigh\"\n",
+        launch("gemini-4-neon", recorded_usage()),
+    );
+    assert_eq!(
+        results_in_stream(&two_aliases_in_one_segment).unwrap()[0].model,
+        "gemini-4-neon-medium"
+    );
+
+    // An alias line in the NEXT launch never attributes a model-less result in
+    // the previous launch.
+    let across_boundary = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}\n\
+         # LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{ALIAS_LINE}\n",
+        result_event(recorded_usage()),
+    );
+    assert_eq!(results_in_stream(&across_boundary), None);
+}
+
 /// The per-role log is append-only: a tick's close reads its last invocation,
 /// so the second tick reports its own launch and not the first tick's too.
 #[test]
@@ -488,22 +576,14 @@ fn a_model_line_the_model_printed_or_a_malformed_alias_line_is_never_believed() 
     assert_eq!(resolved_model(&twice).as_deref(), Some("gemini-4-neon-medium"));
 }
 
-/// The gate: every Loom launch log shape is admitted, and the CLI's own state
-/// tree, the operator's, and every decoy is refused before any open.
+/// The gate: re-exported `is_launch_log_path` admits Loom launch logs and
+/// refuses the CLI's own state tree and per-launch `HOME` before any open.
+/// Generic filename/directory decoy coverage lives in `launch_record::tests`.
 #[test]
-fn is_launch_log_path_admits_every_loom_launch_log_and_refuses_the_cli_state_and_decoys() {
+fn is_launch_log_path_refuses_agy_cli_state_and_per_launch_home() {
     let logs = Path::new("/w/loom/.loom/logs");
-    for accepted in [
-        "sweep-issue-16152.log",
-        "role-curator.log",
-        "role-judge_2.log",
-        "step-builder-16152.log",
-        "step-judge-7.log",
-        "step-champion_promote-16152.log",
-        "step-champion_merge-7.log",
-    ] {
-        assert!(is_launch_log_path(&logs.join(accepted)), "{accepted}");
-    }
+    assert!(is_launch_log_path(&logs.join("sweep-issue-16152.log")));
+    assert!(is_launch_log_path(&logs.join("step-builder-16152.log")));
     for refused in [
         // the per-launch HOME the adapter builds, and the CLI's state under it
         PathBuf::from("/tmp/loom-agy-XXXXXX/settings.json"),
@@ -512,23 +592,7 @@ fn is_launch_log_path_admits_every_loom_launch_log_and_refuses_the_cli_state_and
         PathBuf::from("/tmp/loom-agy-XXXXXX/.gemini/antigravity-cli/log/cli-20261202_021225.log"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/settings.json"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/updater/update_status.json"),
-        // right directory, wrong name
         logs.join("settings.json"),
-        logs.join("sweep-issue-.log"),
-        logs.join("sweep-issue-12a.log"),
-        logs.join("role-.log"),
-        logs.join("step-builder.log"),
-        logs.join("step-builder-.log"),
-        logs.join("step--1.log"),
-        logs.join("step-builder-x.log"),
-        logs.join("step-builder-1.log.bak"),
-        logs.join("step-builder-1.jsonl"),
-        logs.join("role-../../x.log"),
-        logs.join("step-..-1.log"),
-        logs.join("daemon.log"),
-        // right name, wrong directory
-        PathBuf::from("/w/loom/logs/step-builder-1.log"),
-        PathBuf::from("/w/loom/.loom/step-builder-1.log"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/logs/role-x.log"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/logs/step-builder-1.log"),
     ] {
@@ -649,7 +713,9 @@ fn the_only_file_open_in_this_module_is_the_guarded_log_reader() {
     // of a credential-bearing tree at one remove. The one `_usage` module this
     // code may name is the observability one, for the `UsageMissing` reason
     // type — an enum, not a reader — so every `_usage::` in the code must be
-    // a `runtime_usage::`. This module owns its gate outright for that reason.
+    // a `runtime_usage::`. The pure path predicate (`is_launch_log_path`) is
+    // shared via `launch_record` rather than a sibling `*_usage` reader, while
+    // `read_log` remains module-owned.
     assert_eq!(
         code.matches("_usage::").count(),
         code.matches("runtime_usage::").count(),

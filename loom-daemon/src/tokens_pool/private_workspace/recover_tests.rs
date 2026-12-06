@@ -3110,6 +3110,7 @@ fn idle_refusal_uses_the_draw_snapshot_when_inventory_changes() {
             "fixture",
             "curator",
             dispatch::ForgeNeed::Writer,
+            None,
         );
         assert_eq!(std::fs::read(file).unwrap(), changed, "snapshot must have run");
         let error = result.err().expect("the matching account is not healthy");
@@ -3334,6 +3335,7 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
             owner,
             "curator",
             dispatch::ForgeNeed::Writer,
+            None,
         )
         .unwrap()
         .unwrap()
@@ -3383,6 +3385,143 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
     drop(busy);
 }
 
+/// Give the fixture's disposable workspace what a role draw reads: a Git
+/// origin, the shipped manifest for `role` plus both runtime manifests,
+/// executable launcher stubs, and a first-attempt draw table weighted
+/// `codex` 1000 : `claude` 1.
+fn install_role_draw_fixture(env: &Env, role: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = env.workspace.path();
+    crate::test_git_helpers::run(root, &["init", "-q"]);
+    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    for file in [
+        format!("roles/{role}.json"),
+        "runtimes/codex.json".to_owned(),
+        "runtimes/claude.json".to_owned(),
+    ] {
+        let dest = root.join(".loom").join(&file);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(shipped.join(&file), dest).unwrap();
+    }
+    for runtime in ["codex", "claude"] {
+        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    save(
+        &root.join(".loom/config.json"),
+        &json!({"runtimes":{"roleDraw":{role:{"1":{"codex":1000,"claude":1}}}}}),
+    )
+    .unwrap();
+}
+
+/// Champion has no worktreeIsolation requirement. Its ordinary admission
+/// reserves a Codex seat, including on the static (pinned runtime) path.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_broker_required_champion_reserves_only_host_seats() {
+    use crate::env_test_support::EnvGuard;
+    use crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+    use crate::step_role::StepRole;
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+    use crate::tokens_pool::codex_hooks::test_support::guard_ready_in_workspace;
+
+    let _home = crate::tokens_pool::codex_home_env::lock();
+    let _runtime = builder_runtime_env();
+    let env = setup();
+    let root = env.workspace.path();
+    let _config = EnvGuard::clear(&["LOOM_RUNTIME_CHAMPION", "LOOM_MERGE_MODE"])
+        .and_set("GH_HOST", Some("forge.example".as_ref()))
+        .and_set("LOOM_CODEX_SESSION_PROBE", Some("0".as_ref()))
+        .and_set("LOOM_CONFIG_DEFAULTS_FILE", Some(root.join("defaults.json").as_os_str()))
+        .and_set(
+            crate::workspace_registry::REGISTRY_PATH_ENV,
+            Some(root.join("registry.json").as_os_str()),
+        );
+    install_role_draw_fixture(&env, "champion");
+    super::super::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let controls = tempfile::tempdir().unwrap();
+    let recorded = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(recorded.join(file), env.config.profile.join(file)).unwrap();
+    }
+    let (tokens, _pool) = token_pool();
+    let config = SweepRegistryConfig::new(root.to_owned());
+    let role = StepRole::ChampionMerge;
+    let launch = |mode: &str, order: &[&str]| {
+        save(
+            &root.join(".loom/config.json"),
+            &json!({
+                "champion": {"mergeMode": mode},
+                "forge": {"mergeQueue": {"statusCommand": ["true"]}},
+                "runtimes": {"rolePreference": {"champion": order}}
+            }),
+        )
+        .unwrap();
+        SweepRegistry::resolve_step_launch(
+            &config,
+            role,
+            &crate::types::SweepKind::Step { item: 7, role },
+            None,
+        )
+    };
+    // The same healthy private seat can serve this role in direct mode.
+    let direct = launch("direct", &["codex"]).unwrap();
+    assert!(direct.selection.unwrap().lease().is_some());
+    let before = env.engine().calls.len();
+
+    let fallback = launch("queue", &["codex", "claude"]).unwrap();
+    assert_eq!(fallback.admission.admitted.unwrap().runtime, "claude");
+    assert!(fallback.selection.is_none());
+
+    // An unlisted, unprovisioned static Claude default must not mask why
+    // the only listed runtime was refused.
+    std::fs::remove_file(tokens.path().join("fixture.token")).unwrap();
+    let check_refused = || {
+        let refusal = launch("queue", &["codex"])
+            .err()
+            .expect("only a private seat");
+        assert_eq!(refusal.reason, BROKER_UNAVAILABLE_REASON, "{refusal}");
+        assert!(!refusal.seat_unavailable);
+    };
+    check_refused();
+    {
+        let _pin = EnvGuard::set("LOOM_RUNTIME_CHAMPION", "codex");
+        let _profile = EnvGuard::set("LOOM_CODEX_HOME", &env.config.profile);
+        check_refused();
+    }
+    {
+        let _skip = EnvGuard::set("LOOM_SPAWN_NO_EXPORT", "1");
+        check_refused();
+    }
+
+    // A mixed inventory can keep Codex and pin its actual shared profile.
+    let service = AccountLifecycle::new(root, ProcessCodexRunner).unwrap();
+    service
+        .import_with_email("host", &env.config.profile.join("auth.json"), None)
+        .unwrap();
+    let profile = env.config.profile.parent().unwrap().join("host");
+    guard_ready_in_workspace(root, &profile);
+    let host = launch("queue", &["codex"]).unwrap();
+    assert_eq!(host.admission.admitted.unwrap().runtime, "codex");
+    let selection = host.selection.expect("a host profile pinned through spawn");
+    assert_eq!(selection.name, "host");
+    assert!(selection.lease().is_none());
+    assert_eq!(env.engine().calls.len(), before, "broker-bound launches never prepared a clone");
+}
+
 #[test]
 #[serial]
 fn concurrent_judge_draws_share_one_idle_seat() {
@@ -3415,34 +3554,8 @@ fn concurrent_judge_draws_share_one_idle_seat() {
     env.seed_container(CONTAINER_ID, true);
     env.seed_volume();
     let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/judge.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    install_role_draw_fixture(&env, "judge");
     let (_tokens_dir, _tokens) = token_pool();
-
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
 
     let draw = |owner: String| {
         let mut preparer =
@@ -3456,6 +3569,7 @@ fn concurrent_judge_draws_share_one_idle_seat() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -3756,34 +3870,7 @@ fn builder_draw_env(env: &Env, trusted: bool) -> Seat {
         std::fs::copy(recorded.join(file), env.config.profile.join(file)).unwrap();
     }
     let bob = seed_seat(env, "bob", OTHER_ID, trusted);
-    let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/builder.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"builder":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
+    install_role_draw_fixture(env, "builder");
     bob
 }
 
@@ -3811,6 +3898,7 @@ fn builder_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -4071,7 +4159,7 @@ fn builder_pool_recovery_backs_off_busy_seats_and_excludes_exhausted_accounts() 
     let role = StepRole::Builder;
     let item = 8715;
     let kind = crate::types::SweepKind::Step { item, role };
-    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind)
+    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind, None)
         .err()
         .unwrap();
     assert_eq!(refusal.reason, "pool_exhausted", "{refusal}");
@@ -4304,34 +4392,7 @@ fn judge_draw_env(env: &Env) {
     .unwrap();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
-    let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/judge.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
+    install_role_draw_fixture(env, "judge");
 }
 
 /// One Judge draw over [`judge_draw_env`]'s table, reporting the runtime it
@@ -4359,6 +4420,7 @@ fn judge_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -4454,6 +4516,7 @@ fn a_judge_draw_with_only_stale_image_seats_names_each_refusal() {
         "judge-13",
         "judge",
         dispatch::ForgeNeed::of_role("judge"),
+        None,
     ) {
         Ok(_) => panic!("a walk with only stale-image seats must refuse"),
         Err(error) => error,
@@ -4889,6 +4952,7 @@ fn a_judge_draw_on_a_workspace_without_a_writer_keeps_its_earlier_path() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )

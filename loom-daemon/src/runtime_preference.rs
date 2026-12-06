@@ -133,6 +133,9 @@ pub enum PreferenceSource {
     FleetPreference,
     /// `runtimes.roleDraw.<role>` — the weighted per-attempt draw (#11726).
     RoleDraw,
+    /// A Builder draw pinned to Codex after two failed GLM attempts on its
+    /// issue (#16802): the walk ran over that one tap.
+    Escalation,
 }
 
 impl PreferenceSource {
@@ -142,6 +145,7 @@ impl PreferenceSource {
             Self::RolePreference => "role-preference",
             Self::FleetPreference => "preference",
             Self::RoleDraw => "role-draw",
+            Self::Escalation => "escalation",
         }
     }
 }
@@ -183,6 +187,9 @@ pub enum Decision {
         /// The weighted draw's decision record when `roleDraw` decided
         /// (#11726): the walk ran over the drawn order.
         draw: Option<Box<role_draw::RoleDrawRecord>>,
+        /// #16802: the Builder escalation that pinned this walk to one tap,
+        /// Codex, when one did.
+        escalation: Option<Box<crate::step_dispatch::glm_escalation::Escalation>>,
     },
 }
 
@@ -219,10 +226,18 @@ impl Decision {
                 resolution,
                 backstop,
                 draw,
+                escalation,
             } => {
                 let mut line = format!("{} source={}", resolution.marker_line(), source.as_str());
                 if let Some(draw) = draw {
                     line.push_str(&format!(" {}", draw.marker_fragment()));
+                }
+                // #16802: why this launch runs on one pinned tap.
+                if let Some(escalation) = escalation {
+                    line.push_str(&format!(
+                        " escalated_from={} failures={}",
+                        escalation.from, escalation.failures
+                    ));
                 }
                 // How much of the metered ceiling this launch consumed, so
                 // "the fleet is pinned at its backstop ceiling" is greppable
@@ -252,6 +267,7 @@ impl Decision {
             source,
             resolution,
             draw,
+            escalation,
             ..
         } = self
         else {
@@ -261,6 +277,7 @@ impl Decision {
         if let Some(line) = self.marker_line() {
             stamp.marker = line;
         }
+        stamp.escalation = escalation.clone();
         Some(stamp)
     }
 
@@ -454,6 +471,7 @@ pub fn resolve_for_dispatch_with(
     let context = DispatchContext {
         intent: Intent::Dispatch,
         role_tick: false,
+        escalation: None,
     };
     let mut decision = resolve_runtime_contained(root, role, explicit, now, context, preparer)?;
     if let Some(marker) = decision.marker_line() {
@@ -639,7 +657,7 @@ pub fn check_runtimes_preference_config(config: &Value) -> Vec<String> {
 /// It is a struct rather than a bare argument so a later admission question
 /// can be added without re-churning every call site.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DispatchContext {
+pub struct DispatchContext<'a> {
     /// Whether this resolution precedes a real launch (and so may take a
     /// metered slot) or is a read-only probe. Defaults to
     /// [`Intent::Probe`] — `work_finder::pool_preflight` re-resolves on every
@@ -653,11 +671,16 @@ pub struct DispatchContext {
     /// ([`launch_failure_hold`], #11453); a sweep dispatch and every
     /// `work_finder::pool_preflight` probe default to `false` and ignore it.
     pub role_tick: bool,
+    /// #16802: a Builder draw escalated to Codex. The walk then runs over
+    /// that one tap alone — no draw table, no preference list — so it never
+    /// lands on Claude; with no Codex headroom it fails closed. An operator
+    /// pin still wins, as it does over every preference.
+    pub escalation: Option<&'a crate::step_dispatch::glm_escalation::Escalation>,
 }
 
 /// The operator pin in force for `role`, if any — the three tiers that
 /// outrank a preference list and disable fall-through.
-fn operator_pin(canonical: &str, explicit: Option<&str>) -> Option<RuntimeSource> {
+pub(crate) fn operator_pin(canonical: &str, explicit: Option<&str>) -> Option<RuntimeSource> {
     let set = |value: Option<String>| value.is_some_and(|v| !v.trim().is_empty());
     if set(explicit.map(str::to_string)) {
         return Some(RuntimeSource::Explicit);
@@ -1059,8 +1082,21 @@ fn resolve_runtime_in(
     // #11726: a `runtimes.roleDraw` table for this role and attempt replaces
     // the ordered list — the walk below runs over the seeded, weighted order
     // instead. With no table, `rolePreference` decides exactly as before.
-    let draw_plan = role_draw::prepare(root, canonical, now, context.role_tick);
-    let (source, taps) = if let Some(plan) = &draw_plan {
+    // #16802: an escalated Builder draw replaces both with its one pinned
+    // tap, so neither table nor list can offer it Claude.
+    let draw_plan = context
+        .escalation
+        .is_none()
+        .then(|| role_draw::prepare(root, canonical, now, context.role_tick))
+        .flatten();
+    let (source, taps) = if context.escalation.is_some() {
+        (
+            PreferenceSource::Escalation,
+            vec![Tap::runtime(
+                crate::step_dispatch::glm_escalation::ESCALATION_ROUTE,
+            )],
+        )
+    } else if let Some(plan) = &draw_plan {
         (PreferenceSource::RoleDraw, plan.taps())
     } else {
         let listed = preference_for(&config, canonical).map_err(|reason| RuntimeRejection {
@@ -1151,6 +1187,9 @@ fn resolve_runtime_in(
         resolution,
         backstop: reservation,
         draw,
+        escalation: context
+            .escalation
+            .map(|escalation| Box::new(escalation.clone())),
     })
 }
 
@@ -1160,6 +1199,9 @@ mod binary_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod containment_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod escalation_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod excluded_role_tests;
