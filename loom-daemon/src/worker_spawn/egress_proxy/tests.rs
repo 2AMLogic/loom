@@ -474,6 +474,55 @@ async fn a_second_credential_header_cannot_ride_along_upstream() {
     );
 }
 
+/// The proxy reads a body by the same framing rules as the OTLP relay
+/// (#16519). The ambiguity a smuggler needs — a repeated length, both framings
+/// at once, a transfer coding nothing here implements, a chunk that does not
+/// end where its size line says — is refused, never read one way and forwarded
+/// another, and a chunk size near `usize::MAX` is refused rather than added.
+#[tokio::test]
+async fn ambiguous_or_oversized_framing_is_refused_and_never_forwarded() {
+    let (upstream_addr, seen) = fake_upstream("{\"ok\":true}").await;
+    let (addr, _registry, placeholder) = start_proxy(&format!("http://{upstream_addr}")).await;
+    let head = format!(
+        "POST /v1/messages HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n",
+        placeholder.as_str()
+    );
+    let cases = [
+        (format!("{head}content-length: 2\r\ncontent-length: 2\r\n\r\n{{}}"), "400"),
+        (
+            format!("{head}content-length: 2\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n"),
+            "400",
+        ),
+        (format!("{head}transfer-encoding: gzip\r\n\r\n"), "400"),
+        (format!("{head}transfer-encoding: chunked\r\n\r\n2\r\n{{}}XX0\r\n\r\n"), "400"),
+        (
+            format!("{head}transfer-encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n"),
+            "413",
+        ),
+    ];
+    for (request, status) in &cases {
+        let response = raw_request(addr, request).await;
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")), "{request:?}: {response}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nothing ambiguously framed may be forwarded");
+
+    // What is well framed still goes through: a chunked body is reassembled,
+    // and a bodyless GET needs no length.
+    let chunked = format!("{head}transfer-encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n");
+    let response = raw_request(addr, &chunked).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let get = format!(
+        "GET /v1/messages HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {}\r\n\r\n",
+        placeholder.as_str()
+    );
+    let response = raw_request(addr, &get).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].body, "{}");
+    assert_eq!(seen[1].body, "");
+}
+
 // ----------------------------------------------------- container argv (AC1)
 
 fn containment_profile() -> containment::Profile {

@@ -164,23 +164,6 @@ pub fn issue_state_rest(repo_root: &Path, issue: u32) -> String {
     }
 }
 
-/// The issue's REST `.closed_at`: its own close timestamp (issue #6653), REST
-/// rather than GraphQL for the same quota-isolation reason as
-/// [`issue_state_rest`], and the same fresh conditional read.
-///
-/// Used to gate the grace period for a closed issue whose worktree never had
-/// a PR opened at all (`clean::PrStatus::NoPr`) — there is no PR
-/// `closedAt`/`mergedAt` to read in that case, so the issue's own close time
-/// is the only timestamp available. `None` on any failure, an empty/`null`
-/// value, or an issue that is not (yet) closed — a probe failure must
-/// never be read as "grace period already elapsed".
-#[must_use]
-pub fn issue_closed_at_rest(repo_root: &Path, issue: u32) -> Option<String> {
-    super::forge_state::issue_facts(repo_root, issue, "worktree.issue_closed_at")
-        .ok()?
-        .closed_at
-}
-
 /// REST `.state` of an **explicitly named** repo's ticket — `OPEN` /
 /// `CLOSED` / `UNKNOWN` — for a repo that is not `repo_root`'s own (the
 /// scratch-root reaper's foreign-repo gate, #14952). `cwd` only anchors the
@@ -911,28 +894,15 @@ pub fn merged_branch_pr_args(owner: &str, repo: &str, issue: u32) -> Vec<String>
     ]
 }
 
-/// Classify the raw stdout of the [`merged_branch_pr_args`] listing.
+/// Every merged, unlinked PR in the [`merged_branch_pr_args`] listing as
+/// `(number, merged_at)`; `None` when the output is not a readable listing.
 ///
 /// A PR counts only when it is merged (`merged_at` non-null) and its body does
 /// not mention `issue` through [`linkage_refs`] at all: `Part of #N` /
 /// `Contributes to #N` declares a partial increment (slice-branch reuse is
 /// legitimate, #3667), and a closing keyword means GitHub closed the issue
 /// itself, so a still-open issue was reopened on purpose. Anything that is not
-/// a JSON array is [`MergedBranchPrProbe::ProbeFailed`], never an absence.
-#[must_use]
-pub fn parse_merged_branch_pr(stdout: &str, issue: u32) -> MergedBranchPrProbe {
-    match merged_branch_pr_candidates(stdout, issue) {
-        None => MergedBranchPrProbe::ProbeFailed,
-        Some(c) => c
-            .iter()
-            .map(|(n, _)| *n)
-            .min()
-            .map_or(MergedBranchPrProbe::NoneMerged, MergedBranchPrProbe::Merged),
-    }
-}
-
-/// Every merged, unlinked PR in the [`merged_branch_pr_args`] listing as
-/// `(number, merged_at)`; `None` when the output is not a readable listing.
+/// a JSON array is `None`, never an absence.
 fn merged_branch_pr_candidates(stdout: &str, issue: u32) -> Option<Vec<(u32, String)>> {
     let serde_json::Value::Array(prs) = serde_json::from_str::<serde_json::Value>(stdout).ok()?
     else {
@@ -1358,30 +1328,30 @@ mod tests {
     fn merged_branch_pr_classifies_blocked_clean_partial_and_malformed() {
         let merged_plain =
             r#"[{"number":12512,"merged_at":"2026-10-16T01:00:00Z","body":"Summary"}]"#;
-        assert_eq!(parse_merged_branch_pr(merged_plain, 12509), MergedBranchPrProbe::Merged(12512));
+        assert_eq!(
+            merged_branch_pr_candidates(merged_plain, 12509),
+            Some(vec![(12512, "2026-10-16T01:00:00Z".to_string())])
+        );
         // Closed unmerged is not a blocker.
         let unmerged = r#"[{"number":9,"merged_at":null,"body":"Summary"}]"#;
-        assert_eq!(parse_merged_branch_pr(unmerged, 5), MergedBranchPrProbe::NoneMerged);
-        assert_eq!(parse_merged_branch_pr("[]", 5), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(merged_branch_pr_candidates(unmerged, 5), Some(vec![]));
+        assert_eq!(merged_branch_pr_candidates("[]", 5), Some(vec![]));
         // Partial increment and closing keyword both skip.
         let partial = r#"[{"number":9,"merged_at":"t","body":"Part of #5"}]"#;
-        assert_eq!(parse_merged_branch_pr(partial, 5), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(merged_branch_pr_candidates(partial, 5), Some(vec![]));
         let closes = r#"[{"number":9,"merged_at":"t","body":"Closes #5"}]"#;
-        assert_eq!(parse_merged_branch_pr(closes, 5), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(merged_branch_pr_candidates(closes, 5), Some(vec![]));
         // A partial reference to a different issue does not protect this one.
         let other = r#"[{"number":9,"merged_at":"t","body":"Part of #6"}]"#;
-        assert_eq!(parse_merged_branch_pr(other, 5), MergedBranchPrProbe::Merged(9));
+        assert_eq!(merged_branch_pr_candidates(other, 5), Some(vec![(9, "t".to_string())]));
         // Null body is a plain, non-linking PR.
         let nobody = r#"[{"number":9,"merged_at":"t","body":null}]"#;
-        assert_eq!(parse_merged_branch_pr(nobody, 5), MergedBranchPrProbe::Merged(9));
+        assert_eq!(merged_branch_pr_candidates(nobody, 5), Some(vec![(9, "t".to_string())]));
         // Not an array / unreadable number: no verdict.
-        assert_eq!(
-            parse_merged_branch_pr("{\"message\":\"x\"}", 5),
-            MergedBranchPrProbe::ProbeFailed
-        );
-        assert_eq!(parse_merged_branch_pr("garbage", 5), MergedBranchPrProbe::ProbeFailed);
+        assert_eq!(merged_branch_pr_candidates("{\"message\":\"x\"}", 5), None);
+        assert_eq!(merged_branch_pr_candidates("garbage", 5), None);
         let nonum = r#"[{"merged_at":"t","body":""}]"#;
-        assert_eq!(parse_merged_branch_pr(nonum, 5), MergedBranchPrProbe::ProbeFailed);
+        assert_eq!(merged_branch_pr_candidates(nonum, 5), None);
     }
 
     #[test]

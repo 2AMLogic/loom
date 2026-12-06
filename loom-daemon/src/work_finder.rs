@@ -141,7 +141,6 @@ pub const WORK_FINDER_EXTRA_SKIP_LABELS_ENV: &str = "LOOM_WORK_FINDER_EXTRA_SKIP
 pub mod affected_files;
 pub mod build_backoff;
 pub mod dispatch_plan;
-pub mod dispatch_plan_merge;
 pub mod halt_cause;
 mod labels;
 pub mod landed_prefilter;
@@ -1614,10 +1613,9 @@ pub use config::{
 /// change).
 #[must_use]
 pub fn resolve_enabled(config: &WorkFinderConfig) -> bool {
-    if let Ok(v) = std::env::var(WORK_FINDER_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(WORK_FINDER_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve the tick interval with precedence **env > config > default**.

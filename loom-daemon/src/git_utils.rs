@@ -2,16 +2,22 @@
 //! statistics.
 //!
 //! Shared runners (`git_run`, `get_current_commit`, `is_git_repo`), the
-//! `--git-common-dir` resolvers (`git_common_dir`, `git_common_dir_bounded`)
-//! plus the `git diff --numstat` probes that size a worktree's own changes
-//! against its mainline — the aggregate lines-added/lines-removed pair and the
-//! per-path rows sweep-outcome telemetry records. Every probe is a local `git`
-//! invocation inside the worktree; none calls the forge.
+//! `--git-common-dir` resolvers (`git_common_dir`, `git_common_dir_bounded`),
+//! the cached per-checkout facts ([`origin_url`], [`origin_url_bounded`];
+//! see [`checkout_facts`]), the local `<remote>/HEAD` symbolic-ref probes
+//! (`remote_head_ref`, `remote_head_ref_bounded`, `remote_head_short`,
+//! `remote_head_branch`), plus the `git diff --numstat` probes that size a
+//! worktree's own changes against its mainline — the aggregate
+//! lines-added/lines-removed pair and the per-path rows sweep-outcome
+//! telemetry records. Every probe is a local `git` invocation inside the
+//! worktree; none calls the forge.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+
+pub(crate) mod checkout_facts;
+pub use checkout_facts::{origin_url, origin_url_bounded};
 
 /// Run `git -C <dir> <args>` and return the raw [`Output`].
 ///
@@ -61,55 +67,86 @@ pub fn is_git_repo(working_dir: &Path) -> bool {
 /// `<repo>/a/b/../..`. Git does the anchoring here instead, so every caller
 /// gets the same normalized `<repo>/.git`.
 ///
-/// `None` when `git` cannot be run, exits non-zero (`dir` is not inside a
-/// repository), or answers nothing. Unbounded — callers with an explicit hang
-/// ceiling use [`git_common_dir_bounded`].
+/// Cached per checkout (#16638): the answer is reused while the checkout's
+/// `.git` (and, for a linked worktree, its `commondir`) still `stat`s as it
+/// did, so a warm lookup runs no subprocess. `None` when `git` cannot be run,
+/// exits non-zero (`dir` is not inside a repository), or answers otherwise
+/// than with a path; that is asked again every time. Unbounded — callers with
+/// an explicit hang ceiling use [`git_common_dir_bounded`].
 #[must_use]
 pub fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let output = git_run(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
-    parse_common_dir_output(&output)
+    checkout_facts::common_dir_as("git", dir, None)
 }
 
 /// [`git_common_dir`], bounded by `timeout`: `None` also when `git` outlives
 /// it, so a caller with an explicit hang ceiling keeps that exact budget.
 #[must_use]
 pub fn git_common_dir_bounded(dir: &Path, timeout: Duration) -> Option<PathBuf> {
-    let outcome = crate::cmd_out::run(
-        "git",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        dir,
-        timeout,
-    );
-    parse_common_dir_output(outcome.ok_output()?)
+    checkout_facts::common_dir_as("git", dir, Some(timeout))
 }
 
-/// Decode one `--git-common-dir` answer: `None` unless `git` exited zero and
-/// printed a path. Only the trailing `\r`/`\n` terminator is stripped; the
-/// path bytes are kept raw on Unix, so a non-UTF-8 path survives intact
-/// instead of being lossily rewritten.
-fn parse_common_dir_output(output: &Output) -> Option<PathBuf> {
+/// `git symbolic-ref refs/remotes/<remote>/HEAD` in `dir`: the target of the
+/// local remote-tracking `HEAD`, spelled in full (`refs/remotes/origin/trunk`).
+///
+/// Reads the symbolic ref and nothing else — it does not check that the target
+/// exists, so a dangling `origin/HEAD` still answers with the name it points
+/// at. A ref git must be able to *resolve* (one end of a commit range) is not
+/// this answer: `rev-parse --abbrev-ref origin/HEAD` is the revision-resolving
+/// form, and fails where this succeeds.
+///
+/// `None` when the symbolic ref is unset (a clone that never ran `git remote
+/// set-head`), `dir` is not a repository, `git` cannot run, or nothing is
+/// printed. Unbounded — a caller with an explicit hang ceiling uses
+/// [`remote_head_ref_bounded`].
+#[must_use]
+pub fn remote_head_ref(dir: &Path, remote: &str) -> Option<String> {
+    parse_symbolic_ref_output(&git_run(dir, &["symbolic-ref", &remote_head_symref(remote)]).ok()?)
+}
+
+/// [`remote_head_ref`], bounded by `timeout`: `None` also when `git` outlives
+/// it, so a caller with an explicit hang ceiling keeps that exact budget.
+#[must_use]
+pub fn remote_head_ref_bounded(dir: &Path, remote: &str, timeout: Duration) -> Option<String> {
+    parse_symbolic_ref_output(
+        crate::cmd_out::run("git", &["symbolic-ref", &remote_head_symref(remote)], dir, timeout)
+            .ok_output()?,
+    )
+}
+
+/// `git symbolic-ref --short refs/remotes/<remote>/HEAD` in `dir`: Git's own
+/// short spelling of the same target. Usually `<remote>/<branch>`, but when a
+/// local branch shares that name Git disambiguates it (`remotes/origin/trunk`),
+/// which is why the answer is taken from Git rather than rebuilt from a parsed
+/// branch name. `None` on every non-zero exit, like [`remote_head_ref`].
+#[must_use]
+pub fn remote_head_short(dir: &Path, remote: &str) -> Option<String> {
+    parse_symbolic_ref_output(
+        &git_run(dir, &["symbolic-ref", "--short", &remote_head_symref(remote)]).ok()?,
+    )
+}
+
+/// The branch [`remote_head_ref`] names with `refs/remotes/<remote>/` taken
+/// off (`trunk`). `None` for every case [`remote_head_ref`] is, and when the
+/// answer does not sit under that prefix.
+#[must_use]
+pub fn remote_head_branch(dir: &Path, remote: &str) -> Option<String> {
+    remote_head_ref(dir, remote)?
+        .strip_prefix(&format!("refs/remotes/{remote}/"))
+        .map(str::to_string)
+}
+
+fn remote_head_symref(remote: &str) -> String {
+    format!("refs/remotes/{remote}/HEAD")
+}
+
+/// Decode one `symbolic-ref` answer: `None` unless `git` exited zero and
+/// printed a name.
+fn parse_symbolic_ref_output(output: &Output) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let mut end = output.stdout.len();
-    while end > 0 && matches!(output.stdout[end - 1], b'\n' | b'\r') {
-        end -= 1;
-    }
-    if end == 0 {
-        return None;
-    }
-    Some(path_from_raw_bytes(output.stdout[..end].to_vec()))
-}
-
-#[cfg(unix)]
-fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt as _;
-    PathBuf::from(OsString::from_vec(bytes))
-}
-
-#[cfg(not(unix))]
-fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(&bytes).to_string())
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Local lines-added/lines-removed for `working_dir`'s current branch against
@@ -151,7 +188,7 @@ pub fn diff_stat_since_merge_base(working_dir: &Path, base_ref: &str) -> Option<
 /// resolve against `HEAD` wins.
 fn mainline_candidates(repo: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(branch) = crate::worktree_ops::clean::default_branch(repo) {
+    if let Some(branch) = remote_head_branch(repo, "origin") {
         out.push(format!("origin/{branch}"));
     }
     for candidate in ["origin/main", "origin/master", "main", "master"] {
@@ -711,5 +748,126 @@ mod tests {
         // The binary row is absent from `rows`, so it adds nothing.
         assert_eq!(sum_diff_rows(&rows), (13, 6));
         assert_eq!(sum_diff_rows(&[]), (0, 0));
+    }
+
+    // --- remote_head_* (#16490) ---
+
+    /// One commit on `main`, a remote-tracking `origin/trunk` at it, and
+    /// `refs/remotes/origin/HEAD` pointing at that — the shape of a clone
+    /// whose default branch is not `main`.
+    fn repo_with_remote_head_trunk() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "--initial-branch=main"]);
+        git(p, &["config", "user.email", "loom@example.com"]);
+        git(p, &["config", "user.name", "Loom Test"]);
+        std::fs::write(p.join("README.md"), "line1\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "init"]);
+        git(p, &["remote", "add", "origin", "https://example.invalid/r.git"]);
+        git(p, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        git(
+            p,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        );
+        dir
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn remote_head_probes_resolve_a_non_main_default_branch() {
+        let dir = repo_with_remote_head_trunk();
+        let t = Duration::from_secs(5);
+        let full = Some("refs/remotes/origin/trunk".to_string());
+        assert_eq!(remote_head_ref(dir.path(), "origin"), full);
+        assert_eq!(remote_head_ref_bounded(dir.path(), "origin", t), full);
+        assert_eq!(remote_head_short(dir.path(), "origin").as_deref(), Some("origin/trunk"));
+        assert_eq!(remote_head_branch(dir.path(), "origin").as_deref(), Some("trunk"));
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn remote_head_probes_answer_for_the_remote_they_are_asked_about() {
+        let dir = repo_with_remote_head_trunk();
+        // `upstream/HEAD` was never set: no answer, and `origin`'s is not borrowed.
+        assert_eq!(remote_head_ref(dir.path(), "upstream"), None);
+        assert_eq!(remote_head_short(dir.path(), "upstream"), None);
+        assert_eq!(remote_head_branch(dir.path(), "upstream"), None);
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn remote_head_probes_are_none_when_the_symref_is_unset() {
+        let dir = repo_with_remote_head_trunk();
+        git(dir.path(), &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+        assert_eq!(remote_head_ref(dir.path(), "origin"), None);
+        assert_eq!(remote_head_ref_bounded(dir.path(), "origin", Duration::from_secs(5)), None);
+        assert_eq!(remote_head_short(dir.path(), "origin"), None);
+        assert_eq!(remote_head_branch(dir.path(), "origin"), None);
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn remote_head_probes_are_none_outside_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let answered = Command::new("git")
+            .current_dir(dir.path())
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .expect("git runs");
+        if answered.status.success() {
+            return; // temp dir lives inside a repo on this host; nothing to test
+        }
+        assert_eq!(remote_head_ref(dir.path(), "origin"), None);
+        assert_eq!(remote_head_ref_bounded(dir.path(), "origin", Duration::from_secs(5)), None);
+        assert_eq!(remote_head_short(dir.path(), "origin"), None);
+        assert_eq!(remote_head_branch(dir.path(), "origin"), None);
+
+        let missing = Path::new("/nonexistent/loom-git-utils");
+        assert_eq!(remote_head_ref(missing, "origin"), None);
+        assert_eq!(remote_head_ref_bounded(missing, "origin", Duration::from_secs(5)), None);
+    }
+
+    /// A dangling `origin/HEAD` still answers with the name it points at —
+    /// the probe reads the symbolic ref, it does not resolve it. Callers that
+    /// need a usable range end use `rev-parse` (`validate_phase`'s recovery).
+    #[test]
+    #[parallel(loom_config_env)]
+    fn remote_head_probes_report_a_dangling_target_by_name() {
+        let dir = repo_with_remote_head_trunk();
+        git(dir.path(), &["update-ref", "-d", "refs/remotes/origin/trunk"]);
+        assert_eq!(
+            remote_head_ref(dir.path(), "origin").as_deref(),
+            Some("refs/remotes/origin/trunk")
+        );
+        assert_eq!(remote_head_branch(dir.path(), "origin").as_deref(), Some("trunk"));
+    }
+
+    /// With a local branch literally named `origin/trunk` beside the
+    /// remote-tracking ref, Git's `--short` spelling is the disambiguated
+    /// `remotes/origin/trunk`. The short probe must pass Git's answer through
+    /// untouched, not rebuild `origin/<branch>` from a parsed name.
+    #[test]
+    #[parallel(loom_config_env)]
+    fn remote_head_short_keeps_gits_disambiguation_when_a_local_branch_collides() {
+        let dir = repo_with_remote_head_trunk();
+        git(dir.path(), &["branch", "origin/trunk"]);
+        let gits_own = git(dir.path(), &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+        assert_eq!(gits_own, "remotes/origin/trunk", "fixture must actually collide");
+        assert_eq!(remote_head_short(dir.path(), "origin"), Some(gits_own));
+        // The full-form probe is unaffected by the collision.
+        assert_eq!(remote_head_branch(dir.path(), "origin").as_deref(), Some("trunk"));
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn mainline_candidates_leads_with_the_remote_head_branch() {
+        let dir = repo_with_remote_head_trunk();
+        let candidates = mainline_candidates(dir.path());
+        assert_eq!(candidates.first().map(String::as_str), Some("origin/trunk"));
     }
 }

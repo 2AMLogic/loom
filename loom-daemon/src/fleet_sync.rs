@@ -57,7 +57,7 @@
 //!   ([`resolve_startup_timeout`]), because the `gh` child it shells out to has
 //!   no timeout of its own. A failure or a timeout is recorded and boot
 //!   continues.
-//! - **The roster stays fail-closed.** [`roster_pass`] loads under
+//! - **The roster stays fail-closed.** `roster_half` loads under
 //!   [`Policy::FailClosed`]: the snapshot must have been confirmed current by
 //!   the forge in this pass (a `304` counts), there is no cached fallback, and
 //!   a both-flags (`fleet: true` + `firewall: true`) record is a hard error for
@@ -91,7 +91,7 @@ use crate::fleet_state::{self, Enforcement, Enforcer, StatePass};
 use crate::fleet_store::fetch::{self, Freshness, Policy, Transport};
 use crate::fleet_store::floor::{self, FloorRead};
 use crate::fleet_store::render::{self, Drift};
-use crate::fleet_store::roster::{self, Change, Plan, Registered};
+use crate::fleet_store::roster::{self, Change, Registered};
 use crate::fleet_store::{self as store, StoreLocation};
 
 // `applied` is `pub` so the OTLP resource code and its tests reach
@@ -478,6 +478,9 @@ pub fn describe_drift(drift: &Drift) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RosterPass {
+    /// Origin repair authority from this live roster read only. Never restored from disk.
+    #[serde(skip)]
+    expected_origins: std::collections::HashMap<PathBuf, String>,
     /// One line per planned change, in apply order.
     pub drift: Vec<String>,
     /// Changes this pass actually applied.
@@ -510,51 +513,20 @@ impl RosterPass {
     }
 }
 
-/// Diff the store's roster against `registered`, fail-closed.
-///
-/// Unlike [`config_pass`] this **can** fail: `Policy::FailClosed` means the
-/// snapshot must have been confirmed current by the forge in this very pass,
-/// with no cached fallback — the roster carries the fleet's firewall inputs, so
-/// an unconfirmable roster is an error, never a stale answer.
-#[allow(clippy::too_many_arguments)] // pure decision seam: each arg is a distinct injected evidence source, matching the convention in claim_reconciliation.rs
-pub fn roster_pass(
-    transport: &dyn Transport,
-    cache_dir: &Path,
-    location: &StoreLocation,
-    home: &Path,
-    registered: &[Registered],
-    normalize: &dyn Fn(&Path) -> PathBuf,
-    is_cloned: &dyn Fn(&Path) -> bool,
-    now: DateTime<Utc>,
-) -> Result<Plan> {
-    let loaded = fetch::load(transport, cache_dir, location, Policy::FailClosed, now)?;
-    plan_snapshot(&loaded.snapshot, home, registered, normalize, is_cloned)
-}
-
-/// [`roster_pass`] on an already-loaded fail-closed snapshot.
+/// The roster [`Plan`] for an already-loaded snapshot. The caller loads it
+/// fail-closed ([`fetch::load`] with [`Policy::FailClosed`]), as the timer's
+/// `roster_half` does, so one snapshot drives both planning and cloning.
+#[cfg(test)]
 fn plan_snapshot(
     snapshot: &fetch::Snapshot,
     home: &Path,
     registered: &[Registered],
     normalize: &dyn Fn(&Path) -> PathBuf,
     is_cloned: &dyn Fn(&Path) -> bool,
-) -> Result<Plan> {
+) -> Result<roster::Plan> {
     let parsed = roster::from_snapshot(snapshot, home)?
         .ok_or_else(|| anyhow!(roster::missing_message(snapshot)))?;
     Ok(roster::plan(&parsed, registered, normalize, is_cloned))
-}
-
-/// Turn a [`Plan`] into a [`RosterPass`], applying it through `apply` when
-/// `auto_apply` is set, and never cloning: a missing clone is counted
-/// unapplied. `apply` is a seam so tests never touch a real registry;
-/// production passes [`apply_change`]. The timer clones through
-/// [`roster_clone::summarize`] instead (#11218).
-pub fn summarize_roster(
-    plan: &Plan,
-    auto_apply: bool,
-    apply: &mut dyn FnMut(&Change) -> Result<()>,
-) -> RosterPass {
-    roster_clone::summarize(plan, auto_apply, &roster_clone::Clones::off(), apply)
 }
 
 /// Apply one planned change to the machine-level workspace registry at
@@ -1147,8 +1119,14 @@ fn run_pass(inputs: &PassInputs, pass: &str, mode: Mode, now: DateTime<Utc>) -> 
     };
     // #11218: only a timer pass on a host free to dispatch clones.
     let clone = pass == "timer" && enforced == Enforcement::Proceed;
-    let (roster, repo_config) =
-        roster_half(inputs, &transport, &config, (mode, config_mode, clone), now);
+    let (roster, repo_config) = roster_half(
+        inputs,
+        &transport,
+        &config,
+        (mode, config_mode, clone),
+        now,
+        crate::workspace_registry::default_registry_path,
+    );
     // #10711: the floor, from the snapshot the halves above just refreshed,
     // into the process-wide value — never the config tiers, whose
     // `autonomous.autoUpdate` changes need a restart.
@@ -1201,6 +1179,7 @@ fn roster_half(
     config: &ConfigPass,
     (mode, config_mode, clone): (Mode, Mode, bool),
     now: DateTime<Utc>,
+    registry_path: impl FnOnce() -> Result<PathBuf>,
 ) -> (RosterPass, repo_config::RepoConfigPass) {
     let failed = |error: String| {
         let roster = RosterPass {
@@ -1220,7 +1199,7 @@ fn roster_half(
         };
         return (roster, repo_config::RepoConfigPass::default());
     }
-    let registry_path = match crate::workspace_registry::default_registry_path() {
+    let registry_path = match registry_path() {
         Ok(p) => p,
         Err(e) => return failed(format!("{e:#}")),
     };
@@ -1246,11 +1225,25 @@ fn roster_half(
             Ok(l) => l,
             Err(e) => return failed(format!("{e:#}")),
         };
-    let normalize = crate::workspace_registry::normalize_path;
-    let plan = match plan_snapshot(&loaded.snapshot, &home, &registered, &normalize, &is_cloned) {
-        Ok(plan) => plan,
+    let parsed = match roster::from_snapshot(&loaded.snapshot, &home) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return failed(roster::missing_message(&loaded.snapshot)),
         Err(e) => return failed(format!("{e:#}")),
     };
+    let normalize = crate::workspace_registry::normalize_path;
+    let expected_origins: std::collections::HashMap<PathBuf, String> = parsed
+        .records
+        .iter()
+        .filter(|r| r.fleet && !r.firewall)
+        .filter_map(|r| {
+            let url = r
+                .remote
+                .as_deref()
+                .and_then(checkout_ff::canonical_origin_url)?;
+            Some((normalize(&parsed.root.join(&r.dir)), url))
+        })
+        .collect();
+    let plan = roster::plan(&parsed, &registered, &normalize, &is_cloned);
     let clones = if clone {
         let memory = roster_clone::memory::global();
         roster_clone::Clones::on(&roster_clone::GitCloner, inputs.clones, memory, Instant::now())
@@ -1258,8 +1251,9 @@ fn roster_half(
         roster_clone::Clones::off()
     };
     let write = mode == Mode::Write && inputs.auto_apply.roster;
-    let roster =
+    let mut roster =
         roster_clone::summarize(&plan, write, &clones, &mut |c| apply_change(&registry_path, c));
+    roster.expected_origins = expected_origins;
     // After the roster, so a repo cloned this pass gets its tier this pass.
     let repos = repo_config::pass(&loaded.snapshot, &home, &is_cloned, config_mode, now);
     (roster, repos)

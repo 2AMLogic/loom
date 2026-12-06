@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+use serial_test::serial;
 
 const WT: &str = "/work/repo/.loom/worktrees/issue-1";
 
@@ -14,6 +15,8 @@ fn ctx() -> Context {
         main_root: Some(PathBuf::from("/work/repo")),
         owned: Vec::new(),
         configured: None,
+        session_id: None,
+        scratch_root_env: None,
     }
 }
 
@@ -375,4 +378,234 @@ fn main_checkout_target_is_called_shared_not_unowned() {
     assert!(!msg.contains("Nothing owns"), "{msg}");
     let d = evaluate("CARGO_TARGET_DIR=/tmp/x cargo test", &c).unwrap();
     assert!(deny_reason(&d).contains("Nothing owns"));
+}
+
+// ---- session-owned scratch dir (#16718) ---------------------------------------
+//
+// The create side is `loom-daemon scratch dir` (`crate::session_scratch`); these
+// pin that a build it lays out is admitted here, with the session id the hook
+// read off its stdin, and nothing else under the scratch root is.
+
+const SID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+const PEER: &str = "bbbbbbbb-5555-6666-7777-888888888888";
+
+/// A real `home` under a tempdir, a marked session dir `scratch` made by the
+/// helper under `<home>/.cache/loom/session-scratch` (the default root), and a
+/// context for the session that made it.
+fn scratch_fixture() -> (tempfile::TempDir, Context, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let scratch = crate::session_scratch::create(
+        Some(&repo),
+        Some(&home),
+        None,
+        Some(std::ffi::OsStr::new(SID)),
+        "cargo-target",
+    )
+    .unwrap();
+    let mut c = ctx();
+    c.home = Some(home);
+    c.session_id = Some(SID.to_string());
+    (tmp, c, scratch)
+}
+
+#[test]
+fn the_sessions_own_scratch_dir_is_admitted() {
+    let (_tmp, c, scratch) = scratch_fixture();
+    assert!(
+        scratch
+            .display()
+            .to_string()
+            .contains("/.cache/loom/session-scratch/"),
+        "{scratch:?}"
+    );
+    for cmd in [
+        format!("CARGO_TARGET_DIR={} cargo test", scratch.display()),
+        format!("CARGO_TARGET_DIR={}/debug cargo build", scratch.display()),
+        format!("cargo test --target-dir {}", scratch.display()),
+        // The session dir itself, as the rm-scope carve-out admits it.
+        format!("CARGO_TARGET_DIR={} cargo check", scratch.parent().unwrap().display()),
+    ] {
+        allowed(&cmd, &c);
+    }
+}
+
+#[test]
+fn an_unproven_scratch_path_keeps_the_status_quo_deny() {
+    let (_tmp, c, scratch) = scratch_fixture();
+    let cmd = format!("CARGO_TARGET_DIR={} cargo test", scratch.display());
+
+    // No session id on the hook's stdin: the carve-out is inert.
+    let mut c = c.clone();
+    c.session_id = None;
+    let d = evaluate(&cmd, &c).unwrap_or_else(|| panic!("expected a deny for: {cmd}"));
+    assert_eq!(d.root, Root::HomeCache);
+    let msg = deny_reason(&d);
+    assert!(msg.contains("It is under the session-scratch root"), "{msg}");
+    assert!(msg.contains("loom-daemon scratch dir <name>"), "{msg}");
+
+    // A peer's id, or an implausible one.
+    for sid in [PEER, "..", "short"] {
+        let mut c = c.clone();
+        c.session_id = Some(sid.to_string());
+        assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::HomeCache), "{sid}");
+    }
+}
+
+#[test]
+fn a_peer_session_cannot_build_into_ours() {
+    let (tmp, c, scratch) = scratch_fixture();
+    // A second session builds into the first one's dir: refused.
+    let mut peer = c.clone();
+    peer.session_id = Some(PEER.to_string());
+    let cmd = format!("CARGO_TARGET_DIR={} cargo test", scratch.display());
+    assert_eq!(evaluate(&cmd, &peer).map(|d| d.root), Some(Root::HomeCache));
+    // Its own dir is admitted.
+    let repo = tmp.path().join("repo");
+    let theirs = crate::session_scratch::create(
+        Some(&repo),
+        c.home.as_deref(),
+        None,
+        Some(std::ffi::OsStr::new(PEER)),
+        "cargo-target",
+    )
+    .unwrap();
+    assert_eq!(
+        theirs
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        PEER
+    );
+    allowed(&format!("CARGO_TARGET_DIR={} cargo test", theirs.display()), &peer);
+}
+
+#[test]
+fn an_unmarked_or_misnamed_session_dir_is_not_admitted() {
+    let (_tmp, c, scratch) = scratch_fixture();
+    let dir = scratch.parent().unwrap();
+    let cmd = format!("CARGO_TARGET_DIR={} cargo test", scratch.display());
+    let marker = dir.join(crate::session_scratch::MARKER);
+    let original = std::fs::read_to_string(&marker).unwrap();
+
+    std::fs::write(&marker, format!("session={PEER}\n")).unwrap();
+    assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::HomeCache), "mis-named marker");
+    std::fs::write(&marker, "not a marker").unwrap();
+    assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::HomeCache), "malformed marker");
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::HomeCache), "no marker");
+
+    std::fs::write(&marker, original).unwrap();
+    allowed(&cmd, &c);
+}
+
+#[test]
+fn dotdot_and_symlink_tunnels_out_of_the_session_dir_are_refused() {
+    let (tmp, c, scratch) = scratch_fixture();
+    let precious = tmp.path().join("precious");
+    std::fs::create_dir_all(&precious).unwrap();
+    std::os::unix::fs::symlink(&precious, scratch.join("tunnel")).unwrap();
+
+    // Physical escape through a symlink inside the session dir.
+    let cmd = format!("CARGO_TARGET_DIR={}/tunnel/x cargo test", scratch.display());
+    assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::HomeCache));
+    // A raw `..` segment: refused outright, as the rm-scope half refuses it,
+    // even where it would land back inside.
+    let cmd = format!("CARGO_TARGET_DIR={}/tunnel/../x cargo test", scratch.display());
+    assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::HomeCache));
+    // Outside the session dir under the same root: an ordinary `~/.cache` deny.
+    let cmd = format!(
+        "CARGO_TARGET_DIR={}/{PEER}/x cargo test",
+        crate::session_scratch::default_root(c.home.as_deref().unwrap()).display()
+    );
+    assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::HomeCache));
+}
+
+#[test]
+fn the_scratch_root_env_and_config_tier_are_honoured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".loom")).unwrap();
+    let env_root = tmp.path().join("env-root/scratch");
+    let sid = std::ffi::OsStr::new(SID);
+    let child = crate::session_scratch::create(
+        Some(&repo),
+        Some(&home),
+        Some(env_root.as_os_str()),
+        Some(sid),
+        "t",
+    )
+    .unwrap();
+    assert_eq!(child, env_root.join(SID).join("t"));
+
+    let mut c = ctx();
+    c.home = Some(home.clone());
+    // Pin $TMPDIR to the fixture so the "ordinary deny" below is the same
+    // forbidden root on every platform.
+    c.tmpdir = Some(tmp.path().to_path_buf());
+    c.session_id = Some(SID.to_string());
+    let cmd = format!("CARGO_TARGET_DIR={} cargo test", child.display());
+    // Without the root the guard cannot know where to look: ordinary deny.
+    assert_eq!(evaluate(&cmd, &c).map(|d| d.root), Some(Root::TmpDir));
+    c.scratch_root_env = Some(env_root.as_os_str().to_os_string());
+    allowed(&cmd, &c);
+
+    // The config tier, read from the working tree's `.loom/config.json`.
+    let cfg_root = tmp.path().join("cfg-root/scratch");
+    std::fs::write(
+        repo.join(".loom/config.json"),
+        format!(r#"{{"guards":{{"scratchRoot":"{}"}}}}"#, cfg_root.display()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let child =
+        crate::session_scratch::create(Some(&repo), Some(&home), None, Some(sid), "t").unwrap();
+    assert_eq!(child, cfg_root.join(SID).join("t"));
+    let c = Context {
+        cwd: repo.clone(),
+        worktree: Some(repo.clone()),
+        main_root: Some(repo),
+        home: Some(home),
+        session_id: Some(SID.to_string()),
+        ..Default::default()
+    };
+    allowed(&format!("CARGO_TARGET_DIR={} cargo test", child.display()), &c);
+}
+
+#[test]
+#[serial]
+fn from_process_reads_the_hook_forwarded_session_id_through_the_shape_gate() {
+    use crate::env_test_support::EnvGuard;
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("wt");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let _env = EnvGuard::clear(&[
+        crate::session_scratch::HOOK_SESSION_ENV,
+        crate::session_scratch::ROOT_ENV,
+    ]);
+    assert_eq!(Context::from_process(&cwd).session_id, None);
+    for bad in ["", "..", "a/b", "short"] {
+        std::env::set_var(crate::session_scratch::HOOK_SESSION_ENV, bad);
+        assert_eq!(Context::from_process(&cwd).session_id, None, "{bad:?}");
+    }
+    std::env::set_var(crate::session_scratch::HOOK_SESSION_ENV, SID);
+    assert_eq!(Context::from_process(&cwd).session_id.as_deref(), Some(SID));
+    std::env::set_var(crate::session_scratch::ROOT_ENV, "");
+    assert_eq!(Context::from_process(&cwd).scratch_root_env, None, "an empty root env is unset");
+    std::env::set_var(crate::session_scratch::ROOT_ENV, "/mnt/x/scratch");
+    assert_eq!(
+        Context::from_process(&cwd)
+            .scratch_root_env
+            .as_deref()
+            .map(std::path::Path::new),
+        Some(std::path::Path::new("/mnt/x/scratch"))
+    );
 }

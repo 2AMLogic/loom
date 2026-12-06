@@ -458,40 +458,6 @@ fn refail_works_in_a_dormant_build() {
     assert!(q.try_merge().is_empty());
 }
 
-#[test]
-fn queue_ref_parsing() {
-    let sha = HA;
-    assert_eq!(
-        parse_queue_ref(&format!("refs/heads/gh-readonly-queue/main/pr-42-{sha}")),
-        Some((42, sha.into()))
-    );
-    assert_eq!(
-        parse_queue_ref(&format!("gh-readonly-queue/release/v1/pr-7-{}", sha.to_uppercase())),
-        Some((7, sha.into()))
-    );
-    for bad in [
-        "main",
-        "gh-readonly-queue/main/pr-x-aaaa",
-        "gh-readonly-queue/main/pr-42-abc",
-        "feature/gh-readonly-queue/main/pr-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    ] {
-        assert_eq!(parse_queue_ref(bad), None, "{bad}");
-    }
-    let queue = [
-        Member {
-            pr: A,
-            head: HA.into(),
-        },
-        Member {
-            pr: B,
-            head: HB.into(),
-        },
-    ];
-    assert_eq!(members_for(B, &queue).unwrap().len(), 2);
-    assert_eq!(members_for(A, &queue).unwrap().len(), 1);
-    assert_eq!(members_for(9, &queue), None);
-}
-
 /// Residual window 1: the status API is unreachable when the revocation
 /// lands after the final evaluation passed, and the dequeue fails too.
 /// Nothing Loom controls can withdraw the pass; it is reported, not hidden.

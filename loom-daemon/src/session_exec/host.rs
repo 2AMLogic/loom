@@ -364,6 +364,7 @@ pub(super) fn seat_context_env() -> Vec<String> {
                         | "LOOM_MODEL"
                         | "LOOM_EFFORT"
                         | "LOOM_SERVICE_TIER"
+                        | "LOOM_MERGE_QUEUE_BROKER_REQUIRED"
                         | "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
                         | "CARGO_PROFILE_DEV_DEBUG"
                         | "CARGO_PROFILE_TEST_DEBUG"

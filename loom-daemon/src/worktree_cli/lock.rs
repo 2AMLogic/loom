@@ -46,7 +46,10 @@
 //!   `acquire` now breaks it once it is older than the caller's whole timeout
 //!   (a claimant between the two steps owns a fresh one), never breaks a
 //!   readable lock whose owner is alive, and takes the lock back itself when
-//!   its own record cannot be written.
+//!   its own record cannot be written. That verdict gets the same guard and
+//!   re-check as the dead-PID one (#16312): under the break guard the lock
+//!   must still name nobody and still be as old, so a waiter cannot remove
+//!   one that another waiter broke and re-took after its age read.
 
 use crate::script_helpers::now_iso;
 use std::io;
@@ -205,8 +208,8 @@ fn break_guard_path(lock: &Path) -> PathBuf {
 enum Break {
     /// It removed the lock: the one break this acquisition is allowed.
     Broken,
-    /// Under the guard the lock no longer recorded the acquisition it had
-    /// judged stale — another waiter broke that lock first, or it was
+    /// Under the guard the lock no longer was what this waiter had judged
+    /// stale — another waiter broke that lock first and took it, or it was
     /// released. Nothing was removed.
     Reassigned,
     /// Another breaker holds the guard. Nothing was read or removed.
@@ -240,20 +243,36 @@ fn take_break_guard(guard: &Path) -> bool {
     std::fs::create_dir(guard).is_ok()
 }
 
-/// Break the lock whose record `judged` — read a moment ago, its owner found
-/// dead — is the one this waiter judged stale (#15838).
+/// The age leg's verdict on `lock` (#15836), given the pid its record named
+/// when read — `None` when it named none. Such a lock offers no pid to probe
+/// and no token to match, so age is the only evidence left, and it counts
+/// only once the lock is older than this caller's ENTIRE wait: a claimant
+/// that has `mkdir`ed but not yet renamed its record into place owns a fresh
+/// one. A zero timeout ages nothing, since every lock is 0s old.
+fn unreadable_and_aged(lock: &Path, holder_pid: Option<u32>, timeout: Duration) -> bool {
+    holder_pid.is_none() && !timeout.is_zero() && age_of(lock).is_some_and(|age| age >= timeout)
+}
+
+/// Break the lock this waiter judged stale (#15838).
 ///
-/// The guard comes first and the record is re-read under it: only a lock
-/// that still records exactly that acquisition is removed. While the guard
-/// is held no other breaker can remove the lock, so it cannot be broken and
-/// re-taken between the re-read and the remove.
-fn break_stale(lock: &Path, judged: &Owner) -> Break {
+/// The guard comes first and the verdict is tested once more under it, on a
+/// fresh read: only a lock that still is what it was judged to be is removed.
+/// While the guard is held no other breaker can remove the lock, so it cannot
+/// be broken and re-taken between that re-test and the remove.
+///
+/// `still_stale` is what tells the two legs apart. The dead-PID leg re-reads
+/// the record and asks whether it is still the acquisition judged stale. The
+/// age leg (#16312) has no acquisition to match, so it asks the verdict
+/// itself again — the lock still names nobody, and is still as old. A lock
+/// re-taken since the verdict is young and records its new owner, so it fails
+/// both.
+fn break_stale(lock: &Path, still_stale: impl Fn(&Path) -> bool) -> Break {
     let guard = break_guard_path(lock);
     if !take_break_guard(&guard) {
         return Break::GuardBusy;
     }
     let _held = RemoveOnDrop(&guard);
-    if !recorded(lock).is_some_and(|now| now.is_same_acquisition(judged)) {
+    if !still_stale(lock) {
         return Break::Reassigned;
     }
     let _ = std::fs::remove_dir_all(lock);
@@ -296,11 +315,11 @@ pub fn acquire(
     acquire_with(repo, issue, owner_pid, timeout, poll, record_owner, &|| {})
 }
 
-/// What [`acquire_with`] does in the gap #15838 is about: after it has read a
-/// record and judged its lock stale, and before it acts on that. A parameter
-/// for one reason — a unit test can let a second waiter break the same stale
-/// lock and take it inside the gap, which no arrangement of two threads can
-/// be relied on to produce.
+/// What [`acquire_with`] does in the gap #15838 is about: after it has judged
+/// a lock stale — a record naming a dead owner, or an age read (#16312) — and
+/// before it acts on that. A parameter for one reason — a unit test can let a
+/// second waiter break the same stale lock and take it inside the gap, which
+/// no arrangement of two threads can be relied on to produce.
 type StaleVerdictHook<'a> = &'a dyn Fn();
 
 /// How [`acquire_with`] writes a fresh lock's `owner.json`. A parameter for
@@ -373,9 +392,10 @@ fn acquire_with(
         // Stale-lock recovery, ONCE. Two processes racing to break the same
         // dead lock must not livelock breaking each other's fresh one.
         //
-        // #15838: the verdict is about a record read a moment ago, and
-        // another waiter may have broken that lock and taken it since. It is
-        // acted on only under the break guard, against a re-read.
+        // #15838 / #16312: either verdict is about a read taken a moment ago,
+        // and another waiter may have broken that lock and taken it since. It
+        // is acted on only under the break guard, against a re-verification
+        // made there.
         if !stale_retry_done {
             // Leg 1: a readable record naming a dead owner. Decisive, at once.
             let judged_stale = holder.as_ref().filter(|o| {
@@ -383,26 +403,31 @@ fn acquire_with(
                     .is_some_and(|pid| !crate::sweep_registry::is_pid_alive(pid))
             });
             // Leg 2 (#15836): no readable pid at all — the record is missing,
-            // empty or truncated. Nothing here can probe such a holder, so
-            // age is the only evidence left, and it counts only once the lock
-            // is older than this caller's ENTIRE wait: a claimant that has
-            // `mkdir`ed but not yet renamed its record into place owns a
-            // fresh one. A zero timeout ages nothing, since every lock is 0s
-            // old.
-            let unreadable_and_aged = holder_pid.is_none()
-                && !timeout.is_zero()
-                && age_of(&lock).is_some_and(|age| age >= timeout);
-            if let Some(judged) = judged_stale {
+            // empty or truncated. Nothing here can probe such a holder.
+            let judged_aged = unreadable_and_aged(&lock, holder_pid, timeout);
+            let broken = if let Some(judged) = judged_stale {
                 after_stale_verdict();
-                match break_stale(&lock, judged) {
+                Some(break_stale(&lock, |lock| {
+                    recorded(lock).is_some_and(|now| now.is_same_acquisition(judged))
+                }))
+            } else if judged_aged {
+                after_stale_verdict();
+                Some(break_stale(&lock, |lock| {
+                    unreadable_and_aged(lock, recorded(lock).as_ref().and_then(Owner::pid), timeout)
+                }))
+            } else {
+                None
+            };
+            if let Some(broken) = broken {
+                match broken {
                     Break::Broken => {
                         stale_retry_done = true;
                         continue;
                     }
                     Break::Reassigned => {
                         // The lock is somebody else's now. Name them, not the
-                        // dead pid, should this be the iteration that runs
-                        // out of time.
+                        // pid judged dead, should this be the iteration that
+                        // runs out of time.
                         holder = recorded(&lock);
                         holder_pid = holder.as_ref().and_then(Owner::pid);
                     }
@@ -410,12 +435,6 @@ fn acquire_with(
                     // waiter rather than spin on the guard.
                     Break::GuardBusy => {}
                 }
-            } else if unreadable_and_aged {
-                // No record to re-read under the guard: an unreadable lock
-                // has no acquisition to match, so it is removed on age alone.
-                let _ = std::fs::remove_dir_all(&lock);
-                stale_retry_done = true;
-                continue;
             }
         }
 

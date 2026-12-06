@@ -45,17 +45,19 @@ use crate::discovery::mirror::TickWorklist;
 
 use super::filing_slot::{ExpiredFiling, FilingSlot, LockDecision, UnlockOutcome};
 use super::identity::{Identity, IdentityError};
+use super::key_marks::Exchange;
 use super::proto::{
     AckResponse, Assignment, ClaimRequest, ClaimResponse, ErrorResponse, FilingLockRequest,
-    FilingLockResponse, FilingUnlockRequest, HeartbeatRequest, HeartbeatResponse, NextRequest,
+    FilingLockResponse, FilingUnlockRequest, HeartbeatRequest, HeartbeatResponse,
+    KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest, KeyMarksResponse, NextRequest,
     NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest, ReleaseRequest,
     TokensRefreshRequest, TokensRefreshResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH,
-    HEARTBEAT_PATH, MAX_HOLDER_LEN, NEXT_PATH, PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH,
-    TOKENS_REFRESH_PATH,
+    HEARTBEAT_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH,
+    PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, TOKENS_REFRESH_PATH,
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
 use super::roster::{Roster, RosterSource};
-use super::table::{ClaimDecision, ExpiredAssignment, Mono, Policy, RefuseOutcome, Table};
+use super::table::{ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, Table};
 use super::telemetry::{self, Call, Counters, HoldFacts};
 use crate::step_role::StepRole;
 use crate::telemetry::ops::MetricPoint;
@@ -65,9 +67,19 @@ use crate::telemetry::ops::MetricPoint;
 /// (#12551), so a worker tells it from another host's live claim.
 pub const NO_PROGRESS_REASON: &str = "no_progress_cooldown";
 
-/// Wall-clock epoch seconds, the domain Codex hold deadlines live in (#15091)
-/// — the server's [`Clock`] is uptime-based and cannot weigh them.
+/// The span reason of a claim refused because its inputs equal those of the
+/// last no-progress run of the same kind (#16722). On the wire it is
+/// [`RefusalReason::Unchanged`].
+pub const UNCHANGED_REASON: &str = "unchanged_inputs";
+
+/// Wall-clock epoch seconds, the domain Codex hold deadlines (#15091) and
+/// API-key observation deadlines (#16596) live in — the server's [`Clock`]
+/// is uptime-based and cannot weigh them.
 fn wall_epoch_now() -> u64 {
+    #[cfg(test)]
+    if let Some(pinned) = crate::api_keys_pool::bad_marks::test_clock::pinned() {
+        return pinned;
+    }
     u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
 }
 
@@ -174,7 +186,18 @@ pub struct Server<I: Identity> {
         Option<Arc<dyn Fn() -> crate::token_ranking_refresh::RefreshOutcome + Send + Sync>>,
     /// The on-demand probe's coalescing slot (#13943).
     token_refresh_slot: tokio::sync::Mutex<TokenRefreshSlot>,
+    /// The fleet's scoped API-key observations (#16596): what each roster
+    /// host reported about a shared key, one record per scope, kept on the
+    /// wall clock. Soft state like the rest: a restart starts it empty.
+    key_marks: Mutex<Exchange>,
+    /// Whether `(provider, account)` is registered in the captain's API-key
+    /// pool (#16596). `None` on a server built without one: no account can
+    /// be confirmed, so every key-mark report is refused (fail closed).
+    account_registry: Option<AccountRegistry>,
 }
+
+/// Answers whether a pool account is registered, from names alone.
+type AccountRegistry = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// What one on-demand probe left behind (#13943): why it failed (or did
 /// not) and the probe instant the fleet now carries.
@@ -221,7 +244,39 @@ impl<I: Identity> Server<I> {
             fleet_codex_holds: Mutex::new(std::collections::BTreeMap::new()),
             token_refresh: None,
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
+            key_marks: Mutex::new(Exchange::new()),
+            account_registry: None,
         }
+    }
+
+    /// Accept key-mark reports only for accounts registered in the API-key
+    /// pool of `workspace` (#16596): an account is registered when its
+    /// `<account>.env` file exists under the provider's directory in any pool
+    /// root. Only file names are read, never credential values.
+    #[must_use]
+    pub fn with_api_key_pool(self, workspace: PathBuf) -> Self {
+        self.with_account_registry(move |provider, account| {
+            crate::api_keys_pool::paths::pool_roots(&workspace)
+                .iter()
+                .filter_map(|root| {
+                    crate::api_keys_pool::paths::list_account_files(
+                        &crate::api_keys_pool::paths::provider_dir(root, provider),
+                    )
+                    .ok()
+                })
+                .flatten()
+                .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(account))
+        })
+    }
+
+    /// Like [`Self::with_api_key_pool`], with the membership test supplied.
+    #[must_use]
+    pub fn with_account_registry(
+        mut self,
+        registry: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.account_registry = Some(Arc::new(registry));
+        self
     }
 
     /// Publish the token-pool probe of the pool at `tokens_dir` on every
@@ -599,6 +654,8 @@ impl<I: Identity> Server<I> {
             FILING_UNLOCK_PATH => self.filing_unlock(host, body, &mut call),
             TOKENS_REFRESH_PATH => Err(self
                 .error(404, "the tokens-refresh route is served async (Server::tokens_refresh)")),
+            KEY_MARKS_PATH => self.key_marks_report(host, body),
+            KEY_MARKS_READ_PATH => self.key_marks_read(host, body),
             _ => Err(self.error(404, "not found")),
         };
         let reply = reply.unwrap_or_else(|e| e);
@@ -638,18 +695,31 @@ impl<I: Identity> Server<I> {
     fn claim(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: ClaimRequest = self.parse(host, body)?;
         call.item = Some((req.repo.clone(), req.item, req.step.clone()));
+        let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
         let decision = self.with_table(|t, now, counters| {
-            let (mut d, cooled) = t.claim_traced(now, host, &req.repo, req.item, &req.step);
+            let (mut d, cooled) =
+                t.claim_with_inputs(now, host, &req.repo, req.item, &req.step, inputs.as_ref());
             if let ClaimDecision::Refused { reason, .. } = &mut d {
                 if let Some(hold) = cooled {
-                    counters.claim_cooled();
-                    call.reason = Some(NO_PROGRESS_REASON.to_string());
+                    let unchanged = *reason == RefusalReason::Unchanged;
+                    if unchanged {
+                        counters.claim_unchanged();
+                    } else {
+                        counters.claim_cooled();
+                        *reason = RefusalReason::Cooldown;
+                    }
+                    let span_reason = if unchanged {
+                        UNCHANGED_REASON
+                    } else {
+                        NO_PROGRESS_REASON
+                    };
+                    call.reason = Some(span_reason.to_string());
                     call.hold = Some(HoldFacts {
                         rung: hold.streak,
                         set_by_outcome: hold.set_by_outcome,
                         set_by_assignment_id: hold.set_by_assignment_id,
+                        kind: hold.inputs.map(|i| i.kind),
                     });
-                    *reason = RefusalReason::Cooldown;
                 } else {
                     counters.claim_refused(*reason);
                 }
@@ -892,6 +962,58 @@ impl<I: Identity> Server<I> {
         }))
     }
 
+    /// `POST /v1/key-marks` (#16596): `host` reports what it saw of pooled
+    /// API keys. The exchange is applied before this returns, so the answer
+    /// is written only once another host's read can see what it accepted. A
+    /// malformed report is refused whole (`400`) and changes nothing, and the
+    /// reporter is the verified caller, whatever the body says. Soft state
+    /// like the filing slot, so not gated on the grace window.
+    fn key_marks_report(&self, host: &str, body: &[u8]) -> Result<Reply, Reply> {
+        let req: KeyMarksRequest = self.parse(host, body)?;
+        let outcome = {
+            let mut exchange = self
+                .key_marks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let registry = self.account_registry.as_ref();
+            exchange
+                .report(host, &req.observations, wall_epoch_now(), &|provider, account| {
+                    registry.is_some_and(|known| known(provider, account))
+                })
+                .map_err(|rejection| self.error(400, &rejection.message()))?
+        };
+        if outcome.accepted > 0 {
+            log::info!(
+                "fleet-dispatch: {host} reported {} API-key observation(s), {} discarded",
+                outcome.accepted,
+                outcome.discarded
+            );
+        }
+        let (accepted, discarded) = outcome.counts();
+        Ok(self.ok(&KeyMarksResponse {
+            server_epoch: self.epoch.clone(),
+            accepted,
+            discarded,
+        }))
+    }
+
+    /// `POST /v1/key-marks-read` (#16596): every live observation, on
+    /// demand, for a host about to choose a key.
+    fn key_marks_read(&self, host: &str, body: &[u8]) -> Result<Reply, Reply> {
+        let _req: KeyMarksReadRequest = self.parse(host, body)?;
+        let observations = {
+            let mut exchange = self
+                .key_marks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            exchange.snapshot(wall_epoch_now())
+        };
+        Ok(self.ok(&KeyMarksReadResponse {
+            server_epoch: self.epoch.clone(),
+            observations,
+        }))
+    }
+
     fn release(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: ReleaseRequest = self.parse(host, body)?;
         call.assignment_id = Some(req.assignment_id.clone());
@@ -900,7 +1022,9 @@ impl<I: Identity> Server<I> {
             if let Some(((repo, item), row)) = t.row_by_id(&req.assignment_id) {
                 call.item = Some((repo.clone(), *item, row.step.clone()));
             }
-            let released = t.release_ordered(now, host, &req.assignment_id, &req.outcome);
+            let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
+            let released =
+                t.release_with_inputs(now, host, &req.assignment_id, &req.outcome, inputs);
             if let Some((repo, _, step)) = &call.item {
                 if step_is_merge(step) {
                     call.merge_slot_holder = Some(slot_holder(t, repo));
@@ -1076,7 +1200,9 @@ host_body!(
     ParkEndedRequest,
     FilingLockRequest,
     FilingUnlockRequest,
-    TokensRefreshRequest
+    TokensRefreshRequest,
+    KeyMarksRequest,
+    KeyMarksReadRequest
 );
 
 /// A parsed request head.
