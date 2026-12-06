@@ -2475,6 +2475,171 @@ assert_allow "write-confinement (#16876): the file a glued '<' reads is not misr
 assert_deny_reason_matches "write-confinement (#16876): a real tee operand AFTER a glued herestring word is still scanned" \
     "echo x | tee /tmp/f<<< word $WT_REPO_LINKED/defaults/hooks/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
 
+# --- split output redirections stay out of the file operand list while still
+# reaching emit_redirs() for confinement checks ---
+# Out-of-tree target + glued stdin + out-of-tree output redirect from the main
+# checkout cwd: the split `>/dev/null` / `>>/dev/null` / `> /dev/null` must
+# NOT be resolved as a relative `<main>/>/dev/null` file operand.
+assert_allow "write-confinement (#16876): tee out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "tee /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): tee out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "tee /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): tee out-of-tree target with glued '</dev/null> /dev/null' allows from main checkout cwd" \
+    "tee /tmp/report</dev/null> /dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): sed -i out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "sed -i 's/a/b/' /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): sed -i out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "sed -i 's/a/b/' /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mkdir out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "mkdir -p /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mkdir out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "mkdir -p /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): cp out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "cp /tmp/a /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): cp out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "cp /tmp/a /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mv out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "mv /tmp/a /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mv out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "mv /tmp/a /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+
+# Companion assertions: a real protected output target after a glued stdin
+# redirection MUST still receive confinement checks (naming the real target,
+# not a bogus `>/...` relative path).
+assert_deny_reason_matches "write-confinement (#16876): tee with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "tee /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): tee with glued '</dev/null>><main>/p.sh' denies naming the real output target" \
+    "tee /tmp/report</dev/null>>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): tee with glued '</dev/null> <main>/p.sh' denies naming the real output target" \
+    "tee /tmp/report</dev/null> $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): sed -i with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "sed -i 's/a/b/' /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): mkdir with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "mkdir -p /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "cp /tmp/a /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp with glued '</dev/null> <main>/p.sh' denies naming the real output target" \
+    "cp /tmp/a /tmp/report</dev/null> $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): mv with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "mv /tmp/a /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): a real tee operand AFTER glued '</dev/null>/dev/null' is still scanned" \
+    "tee /tmp/report</dev/null>/dev/null $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+
+# --- linear character-walk scaling on a long quoted argument containing '<' ---
+# One-true-awk makes each substr(s, i, 1) scan O(length(s)), turning a per-byte
+# substr loop in glued_stdin_lex() quadratic on a long quoted token holding a
+# literal '<'. Meter simulated one-true-awk substr byte-walks across 2 KB vs
+# 8 KB quoted arguments (4x size): linear scaling stays <= 6.5x (not ~16x).
+_16876_OT_DIR=$(mktemp -d)
+_16876_OT_ENV="$_16876_OT_DIR/otawk-meter.bash"
+cat >"$_16876_OT_ENV" <<'EOF'
+_otawk_rewrite() {
+    command awk '
+    function rw(src,   out, n, i, c, q, dep, a1, a2, c1, c2, j, ch, C, DQ, BS) {
+        DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
+        n = split(src, C, ""); out = ""; i = 1; q = ""
+        while (i <= n) {
+            c = C[i]
+            if (q == DQ) {
+                out = out c
+                if (c == BS && i < n) { i++; out = out C[i] }
+                else if (c == DQ) q = ""
+                i++; continue
+            }
+            if (c == "#") {
+                while (i <= n && C[i] != "\n") { out = out C[i]; i++ }
+                continue
+            }
+            if (c == DQ) { q = DQ; out = out c; i++; continue }
+            if (c == "s" && substr(src, i, 7) == "substr(" && (i == 1 || C[i - 1] !~ /[A-Za-z0-9_]/)) {
+                j = i + 7; dep = 1; c1 = 0; c2 = 0; q = ""
+                while (j <= n && dep > 0) {
+                    ch = C[j]
+                    if (q == DQ) {
+                        if (ch == BS && j < n) j++
+                        else if (ch == DQ) q = ""
+                    } else {
+                        if (ch == DQ) q = DQ
+                        else if (ch == "(") dep++
+                        else if (ch == ")") { dep--; if (dep == 0) break }
+                        else if (ch == "," && dep == 1) {
+                            if (c1 == 0) c1 = j; else if (c2 == 0) c2 = j
+                        }
+                    }
+                    j++
+                }
+                if (dep == 0 && c1 > 0) {
+                    a1 = rw(substr(src, i + 7, c1 - (i + 7)))
+                    if (c2 == 0) {
+                        a2 = rw(substr(src, c1 + 1, j - c1 - 1))
+                        out = out "_otawk2(" a1 "," a2 ")"
+                    } else {
+                        a2 = rw(substr(src, c1 + 1, c2 - c1 - 1))
+                        out = out "_otawk3(" a1 "," a2 "," rw(substr(src, c2 + 1, j - c2 - 1)) ")"
+                    }
+                    i = j + 1; q = ""; continue
+                }
+            }
+            out = out c; i++
+        }
+        return out
+    }
+    BEGIN { src = "" }
+    { src = src (NR > 1 ? "\n" : "") $0 }
+    END {
+        hdr = "function _otawk2(s,p){_OTAWK_W+=length(s);return substr(s,p)}\n"
+        hdr = hdr "function _otawk3(s,p,l){_OTAWK_W+=length(s);return substr(s,p,l)}\n"
+        trl = "\nEND{if(ENVIRON[\"OTAWK_LOG\"]!=\"\")printf \"%d\\n\",_OTAWK_W+0 >> ENVIRON[\"OTAWK_LOG\"]}\n"
+        printf "%s", hdr rw(src) trl
+    }'
+}
+awk() {
+    local _ot_args=() _ot_done=0 _ot_skip=0 _ot_file=0 _ot_arg _ot_rw _ot_tmp=""
+    for _ot_arg in "$@"; do
+        if [[ $_ot_skip -eq 1 ]]; then
+            _ot_args+=("$_ot_arg"); _ot_skip=0; continue
+        fi
+        if [[ $_ot_file -eq 1 ]]; then
+            _ot_tmp=$(mktemp "${OTAWK_TMPDIR}/rw.XXXXXX")
+            _otawk_rewrite <"$_ot_arg" >"$_ot_tmp"
+            _ot_args+=("$_ot_tmp"); _ot_file=0; _ot_done=1; continue
+        fi
+        if [[ $_ot_done -eq 0 ]]; then
+            case "$_ot_arg" in
+                -F|-v) _ot_args+=("$_ot_arg"); _ot_skip=1; continue ;;
+                -f) _ot_args+=("-f"); _ot_file=1; continue ;;
+                -F*|-v*|--*) _ot_args+=("$_ot_arg"); continue ;;
+                *)
+                    _ot_rw=$(printf '%s' "$_ot_arg" | _otawk_rewrite)
+                    _ot_args+=("$_ot_rw"); _ot_done=1; continue ;;
+            esac
+        fi
+        _ot_args+=("$_ot_arg")
+    done
+    command awk ${_ot_args[@]+"${_ot_args[@]}"}
+}
+EOF
+_16876_otawk_work() {
+    local cmd="$1" log="$_16876_OT_DIR/$2"
+    make_input "$cmd" "$WT_LINKED_DIR" \
+        | env "BASH_ENV=$_16876_OT_ENV" "OTAWK_LOG=$log" "OTAWK_TMPDIR=$_16876_OT_DIR" "$GUARD" >/dev/null 2>&1 || true
+    awk '{s+=$1} END{print s+0}' "$log" 2>/dev/null || echo 0
+}
+_16876_p2=$(printf '%*s' 2048 '' | tr ' ' a)
+_16876_p8=$(printf '%*s' 8192 '' | tr ' ' a)
+_16876_w2=$(_16876_otawk_work "tee /tmp/report '${_16876_p2}<${_16876_p2}'" "w2.log")
+_16876_w8=$(_16876_otawk_work "tee /tmp/report '${_16876_p8}<${_16876_p8}'" "w8.log")
+TOTAL=$((TOTAL + 1))
+if [[ "$_16876_w2" -gt 0 && "$_16876_w8" -gt 0 ]] \
+   && (( _16876_w8 * 10 <= _16876_w2 * 65 )); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16876): glued_stdin_lex scales linearly on a long quoted '<' argument (2KB=${_16876_w2}, 8KB=${_16876_w8})"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16876): glued_stdin_lex must scale linearly on a long quoted '<' argument (2KB=${_16876_w2}, 8KB=${_16876_w8})"
+fi
+rm -rf "$_16876_OT_DIR"
+unset _16876_OT_DIR _16876_OT_ENV _16876_p2 _16876_p8 _16876_w2 _16876_w8
+unset -f _16876_otawk_work
+
 # --- the category toggle still switches the whole check off ---
 assert_allow_env "write-confinement (#16876): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with '< /dev/null' glued to the destination allows" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "$WT_LINKED_DIR"

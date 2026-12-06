@@ -11940,13 +11940,13 @@ _extract_write_targets_scan() {
 #
 # Only a word of at least one byte before a `<` is split, so no piece is ever
 # empty and the first is the operand that was hidden.
-function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, run, SQ, DQ) {
+function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, run, SQ, DQ, C) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
-    n = length(mt)
     P[1] = tok
     Q[1] = mt
-    if (n < 2 || index(mt, "<") == 0 || index(mt, "`") > 0) return 1
+    if (length(mt) < 2 || index(mt, "<") == 0 || index(mt, "`") > 0) return 1
+    n = split(mt, C, "")    # C[i] is character i of mt (#16267, linear walk on one-true-awk)
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     esc = 0      # the previous byte was an unescaped backslash (mode 0/2 only)
     first = 0    # position of the first operator byte, 0 while none was seen
@@ -11954,7 +11954,7 @@ function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, ru
     from = 1     # first byte of the piece being collected
     run = 0      # inside a run of operator bytes (one operator)
     for (i = 1; i <= n; i++) {
-        c = substr(mt, i, 1)
+        c = C[i]
         if (esc) { esc = 0; run = 0; continue }
         if (c == "\\" && mode != 1) { esc = 1; run = 0; continue }
         if (mode == 1) {
@@ -11962,7 +11962,7 @@ function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, ru
             # reopen-quote) is ONE unbroken shell word -- the same 4-byte skip
             # mask_gt() takes, so the two stay in lockstep.
             if (c == SQ) {
-                if (substr(mt, i + 1, 3) == "\\" SQ SQ) i += 3
+                if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) i += 3
                 else mode = 0
             }
             run = 0
@@ -12469,19 +12469,23 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # cleans the judged text (`f<` was denied as that text); for
             # cp / mv it is the destination that is judged again.
             #
-            # Scope of the re-lex: the idiom scans alone. It runs for any
-            # segment that holds a `<` (the cheapest test that cannot miss a
-            # split; nothing else is done for a token with none), never on
-            # the command word (an operator glued to THAT, `cp< /dev/null`,
-            # is the command-word class of #16848), and the tokens as
-            # tokenized are put back before emit_redirs() runs, so the
-            # `>`/`>>` scan below reads exactly what it read before. The
-            # arrays are rebuilt only when some token did split (m then
-            # counts the pieces).
+            # Scope of the re-lex: it runs for any segment that holds a `<`
+            # (the cheapest test that cannot miss a split; nothing else is
+            # done for a token with none), never on the command word (an
+            # operator glued to THAT, `cp< /dev/null`, is the command-word
+            # class of #16848). The arrays are rebuilt only when some token
+            # did split (m then counts the pieces), and `_rl_split[j]` marks
+            # every operator piece split off from the word before `<`
+            # (`_rl_i >= 2`) so split-out output redirections are kept out of
+            # the tee / sed -i / mkdir file operand lists below while staying
+            # in toks[]/mtoks[] for emit_redirs() to confinement-check their
+            # real output targets.
+            delete _rl_split
             if (index(mseg, "<") > 0) {
                 _rl_n = 0
                 delete _rl_t
                 delete _rl_m
+                delete _rl_s
                 for (j = 1; j <= m; j++) {
                     _rl_p[1] = toks[j]
                     _rl_q[1] = mtoks[j]
@@ -12490,16 +12494,19 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         _rl_n++
                         _rl_t[_rl_n] = _rl_p[_rl_i]
                         _rl_m[_rl_n] = _rl_q[_rl_i]
+                        if (_rl_i >= 2) _rl_s[_rl_n] = 1
                     }
                 }
                 delete _rl_p
                 delete _rl_q
                 if (_rl_n != m) {
-                    _sv_n = m
-                    for (j = 1; j <= m; j++) { _sv_t[j] = toks[j]; _sv_m[j] = mtoks[j] }
                     delete toks
                     delete mtoks
-                    for (j = 1; j <= _rl_n; j++) { toks[j] = _rl_t[j]; mtoks[j] = _rl_m[j] }
+                    for (j = 1; j <= _rl_n; j++) {
+                        toks[j] = _rl_t[j]
+                        mtoks[j] = _rl_m[j]
+                        if (j in _rl_s) _rl_split[j] = 1
+                    }
                     m = _rl_n
                 }
             }
@@ -12565,10 +12572,37 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             }
 
+            # SPLIT OUTPUT-REDIRECT EXCLUSION (#16876) -- when glued_stdin_lex()
+            # splits a token such as `/tmp/report</dev/null>/dev/null` or
+            # `/tmp/report</dev/null> /dev/null`, pieces after the first can be
+            # output redirections (`>` / `>>`, attached or bare). Keep them
+            # (and for the bare form, their single target token) out of the
+            # tee / sed -i / mkdir file operand lists so `>/dev/null` is never
+            # misread as a relative file operand `<curcwd>/>/dev/null`. Only
+            # split-created tokens (`j in _rl_split`) are marked here, leaving
+            # non-split bare `>`/`>>` tokens untouched (#6326). The split
+            # tokens remain in toks[]/mtoks[] for emit_redirs() below, which
+            # still extracts and confinement-checks the real output target.
+            delete split_out_redir
+            for (j = 1; j <= m; j++) {
+                if (!(j in _rl_split) || toks[j] == "") continue
+                if (mtoks[j] ~ /^>>?$/) {
+                    split_out_redir[j] = 1
+                    for (k = j + 1; k <= m; k++) {
+                        if (toks[k] == "") continue
+                        if (mtoks[k] !~ /^&/) split_out_redir[k] = 1
+                        break
+                    }
+                } else if (mtoks[j] ~ /^>>?[^ \t&(>]/) {
+                    split_out_redir[j] = 1
+                }
+            }
+
             if (toks[1] == "tee") {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    if (j in split_out_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
                     # Heredoc/herestring redirection (attached or quoted
                     # delimiter, or the bare double-angle-bracket / dashed
@@ -12634,6 +12668,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    if (j in split_out_redir) continue
                     # `--` ends options (#11074): every later token -- even one
                     # spelled `-e`/`-f`/`--file=x` -- is an operand, never a
                     # script option that could swallow the next file.
@@ -12785,6 +12820,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    if (j in split_out_redir) continue
                     if (toks[j] == "") continue
                     if (j in mkdir_skip) continue
                     # Same heredoc/herestring exclusion as the `tee`/`cp`/`mv`
@@ -12811,18 +12847,6 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     }
                     print curcwd SEP resolve_var_q(toks[j])
                 }
-            }
-
-            # Tokens split at a glued stdin operator (#16876) are put back as
-            # tokenized here: the output-redirect scan below reads the same
-            # tokens it read before that re-lex, so this change cannot alter
-            # its verdicts.
-            if (_sv_n > 0) {
-                delete toks
-                delete mtoks
-                for (j = 1; j <= _sv_n; j++) { toks[j] = _sv_t[j]; mtoks[j] = _sv_m[j] }
-                m = _sv_n
-                _sv_n = 0
             }
 
             # >/>> (and &>/&>>, #16826) redirection — token-boundary
