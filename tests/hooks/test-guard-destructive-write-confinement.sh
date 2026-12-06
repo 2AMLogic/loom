@@ -2836,6 +2836,62 @@ assert_deny_reason_matches "write-confinement (#16979): || exit inside a conditi
 assert_allow_env "write-confinement (#16979): isolation opted out -- a stalled cd adds no deny" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" 'cd /tmp/x > /nonexistent/f; echo hi > f.txt' "$WT_REPO_LINKED"
 
+# #16979 review. Every directory in these probes is the same managed
+# worktree. The final redirection names the directory itself: it gives the
+# scanner a relative operand without naming any writable file. A deny must
+# specifically come from the cwd becoming unknown.
+_rd_cwd_reason='own redirection.*repo#600'
+for _rd_dup in '2>&/dev/null' '3>& /dev/null' '<&/dev/null' '0<&/dev/null'; do
+    assert_deny_reason_matches "write-confinement: descriptor duplication rejects a pathname ($_rd_dup)" \
+        "cd . $_rd_dup; : > ." "$_rd_cwd_reason" "$WT_LINKED_DIR"
+done
+
+# Older slots cannot be restored by either the first or the second pop
+# after an uncertain nested push. Check both an immediate and a delayed join.
+for _rd_join in ';' '&& true;'; do
+    for _rd_pop in 'popd' 'popd; popd'; do
+        assert_deny_reason_matches "write-confinement: nested optional push invalidates older stack slots ($_rd_join $_rd_pop)" \
+            "pushd .; pushd .; pushd . < /dev/zero $_rd_join $_rd_pop; : > ." "$_rd_cwd_reason" "$WT_LINKED_DIR"
+    done
+    assert_deny_reason_matches "write-confinement: optional pop invalidates the remaining stack ($_rd_join)" \
+        "pushd .; pushd .; popd < /dev/zero $_rd_join popd; : > ." "$_rd_cwd_reason" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement: a conditional push leaves the underlying stack uncertain" \
+    'pushd .; cd . < /dev/zero || pushd .; popd; : > .' "$_rd_cwd_reason" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement: a conditional pop leaves the underlying stack uncertain" \
+    'pushd .; pushd .; cd . < /dev/zero || popd; popd; : > .' "$_rd_cwd_reason" "$WT_LINKED_DIR"
+assert_allow "write-confinement: an exit confirming a nested push preserves the known stack" \
+    'pushd .; pushd . < /dev/zero || exit 1; popd; popd; : > .' "$WT_LINKED_DIR"
+assert_allow "write-confinement: an optional pop has a known success path inside its chain" \
+    'pushd .; pushd .; popd < /dev/zero && popd && : > .' "$WT_LINKED_DIR"
+
+for _rd_rhs in 'exit | cat;' 'exit &' 'exit < /dev/zero;' 'exit 2>&5;'; do
+    for _rd_lhs in 'cd . < /dev/zero' 'cd . < /dev/zero && true'; do
+        assert_deny_reason_matches "write-confinement: only a terminating exit confirms the cwd ($_rd_lhs, $_rd_rhs)" \
+            "$_rd_lhs || $_rd_rhs : > ." "$_rd_cwd_reason" "$WT_LINKED_DIR"
+    done
+done
+
+assert_allow "write-confinement: bare combined output can open the null device" \
+    'cd . >& /dev/null; : > .' "$WT_LINKED_DIR"
+
+for _rd_move in '3>&1-' '3<&1-'; do
+    assert_deny_reason_matches "write-confinement: a descriptor move consumes its source ($_rd_move)" \
+        "exec $_rd_move; cd . 2>&1; : > ." "$_rd_cwd_reason" "$WT_LINKED_DIR"
+done
+for _rd_opts in '--' '-c' '-l' '-a name' '-cla name'; do
+    assert_deny_reason_matches "write-confinement: exec options alone leave a descriptor closed ($_rd_opts)" \
+        "exec $_rd_opts 2>&-; cd . 1>&2; : > ." "$_rd_cwd_reason" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement: exec options following a move still leave its source closed" \
+    'exec 3>&1- -a name ; cd . 2>&1; : > .' "$_rd_cwd_reason" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement: a later dup accounts for an earlier close on the same builtin" \
+    'cd . 2>&- 1>&2; : > .' "$_rd_cwd_reason" "$WT_LINKED_DIR"
+assert_allow "write-confinement: exec duplicating an open descriptor preserves its source" \
+    'exec 3>&1; cd . 2>&1; : > .' "$WT_LINKED_DIR"
+assert_allow "write-confinement: a real exec command following its options still replaces the shell" \
+    'exec -a name -- true 2>&-; cd . 1>&2; : > .' "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`

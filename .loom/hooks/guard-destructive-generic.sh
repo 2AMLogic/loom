@@ -11999,20 +11999,37 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # not take effect and may be skipped when it did, so nothing it does to the
 # cwd is trusted past it (rd_cond), except an `exit` there, which stops the
 # shell and leaves the builtin confirmed. rd_resolve() carries both.
-function fd_known_open(fd) { return (fd != "" && fd + 0 < 3 && !rd_closed[fd + 0]) }
-# redir_target_class(tgt, dup) -- classify one redirection OPERAND as "close",
-# "dup", "null" or "file". dup = 1: the operand sits right behind `&`, so a
-# bare number or `-` names a descriptor instead of a file. rd_fd_src receives
-# the source descriptor of a "dup".
-function redir_target_class(tgt, dup) {
-    if (tgt ~ /^&-$/) return "close"
-    if (tgt ~ /^&[0-9]+$/) { rd_fd_src = substr(tgt, 2); return "dup" }
-    if (tgt == "" || tgt ~ /^&/) return "file"
+function fd_known_open(fd) {
+    return (fd != "" && fd + 0 < 3 && !rd_closed[fd + 0] && !((fd + 0) in rd_local_closed))
+}
+# A descriptor duplication takes a descriptor operand. The null-device
+# exception applies when bash opens a file. Moving a descriptor also
+# closes its source; keep moves fallible on directory-changing builtins.
+function redir_target_class(tgt, dup, bare_output) {
     if (dup) {
+        sub(/^&/, "", tgt)
+        tgt = cmdword_static(tgt)
         if (tgt == "-") return "close"
+        if (tgt ~ /^[0-9]+-$/) { rd_fd_src = substr(tgt, 1, length(tgt)-1); return "move" }
         if (tgt ~ /^[0-9]+$/) { rd_fd_src = tgt; return "dup" }
+        # Bash also accepts bare >&file as a combined output redirection.
+        return (bare_output && tgt == "/dev/null") ? "null" : "file"
     }
     return (strip_cd_quoting(tgt) == "/dev/null") ? "null" : "file"
+}
+# Only a proven command operand makes exec replace this shell. Options and
+# their arguments may be interleaved with redirections across qsplit segments.
+function exec_word(word) {
+    if (rd_exec == "" || rd_exec == "command" || rd_exec == "unknown") return
+    word = cmdword_static(word)
+    if (CMDW_UNKNOWN) { rd_exec = "unknown"; return }
+    if (rd_exec == "name") { rd_exec = "options"; return }
+    if (rd_exec == "options") {
+        if (word == "--") { rd_exec = "operand"; return }
+        if (word ~ /^-[cl]*a$/) { rd_exec = "name"; return }
+        if (word ~ /^-[cl]*a./ || word ~ /^-[cl]+$/) return
+    }
+    rd_exec = "command"
 }
 # redir_peek(i) -- the first word of segment i + 1, or "" when there is none.
 function redir_peek(i,   t, a) {
@@ -12024,42 +12041,49 @@ function redir_peek(i,   t, a) {
     return unmask_ws(a[1])
 }
 # redirs_walk(tk, mk, km, from, i) -- the tokens `from`..km of one segment
-# (tk = toks, mk = their mask_gt twins) for segment i. Adds to rd_stall,
-# rd_words and rd_closes, and leaves rd_trailing = 1 when the segment ends in
+# (tk = toks, mk = their mask_gt twins) for segment i. Updates rd_stall,
+# rd_exec and rd_local_closed, and leaves rd_trailing = 1 when the segment ends in
 # a bare operator, i.e. its operand opens the next segment.
-function redirs_walk(tk, mk, km, from, i,    j, mt, p, q, s, fd, rest, tgt, cls) {
+function redirs_walk(tk, mk, km, from, i,    j, mt, p, q, s, fd, rest, tgt, dup, cls) {
     rd_trailing = 0
     for (j = from; j <= km; j++) {
         mt = mk[j]
         # First unquoted operator byte: quoted ones are masked in mk[].
         p = index(mt, ">"); q = index(mt, "<")
         if (q == 0 || (p > 0 && p < q)) q = p
-        if (q == 0) { if (j > 1) rd_words++; continue }
+        if (q == 0) { if (j > 1 && tk[j] != "") exec_word(tk[j]); continue }
         # The bytes before the operator are an fd prefix only when they are
         # all digits (bash reads `2>` as fd 2 wherever it stands); otherwise
         # they start a word the operator is glued to.
         fd = substr(mt, 1, q - 1)
-        if (fd !~ /^[0-9]*$/) { fd = ""; rd_words++ }
+        if (fd !~ /^[0-9]*$/) {
+            if (fd != "&" && j > 1) exec_word(substr(tk[j], 1, q - 1))
+            fd = ""
+        }
         s = substr(mt, q)
         if (s ~ /^<</ || s ~ /^[<>]\(/) { rd_stall = 1; continue }
         rest = s
         if (substr(rest, 1, 2) == "<>") sub(/^<>/, "", rest)
         else if (substr(rest, 1, 1) == ">") sub(/^>>?/, "", rest)
         else sub(/^</, "", rest)
-        if (substr(rest, 1, 1) == "&") {
-            cls = redir_target_class(rest, 1)
-        } else if (rest != "") {
-            cls = redir_target_class(rest, 0)
+        if (rest != "") {
+            tgt = rest
+            dup = (substr(tgt, 1, 1) == "&")
         } else if (j + 1 <= km) {
-            j++; tgt = tk[j]
-            cls = redir_target_class(tgt, (substr(tgt, 1, 1) == "&"))
+            tgt = tk[++j]
+            dup = (substr(tgt, 1, 1) == "&")
         } else {
             rd_trailing = 1
             tgt = redir_peek(i)
-            cls = redir_target_class(tgt, (qsplit_op[i] == "&"))
+            dup = (qsplit_op[i] == "&")
         }
-        if (cls == "file" || (cls == "dup" && !fd_known_open(rd_fd_src))) rd_stall = 1
-        if (cls == "close") rd_closes = rd_closes " " ((fd != "") ? fd : ((substr(s, 1, 1) == ">") ? "1" : "0"))
+        cls = redir_target_class(tgt, dup, q == 1 && (s == ">" || s ~ /^>&/))
+        if (cls == "move") rd_local_closed[rd_fd_src + 0] = 1
+        if (cls == "file" || cls == "move" || (cls == "dup" && !fd_known_open(rd_fd_src))) rd_stall = 1
+        if (cls == "close") {
+            if (fd == "") fd = (substr(s, 1, 1) == ">") ? 1 : 0
+            rd_local_closed[fd + 0] = 1
+        }
     }
 }
 # redirs_cont_tokens(k, ct, cmk) -- tokenise segment k the way the main loop
@@ -12076,8 +12100,10 @@ function redirs_cont_tokens(k, ct, cmk,    t, u, n, j) {
 # builtin_redirs_stall(i) -- 1 when a redirection of the tokenised segment i
 # can keep its builtin from running; records the standard descriptors an
 # `exec` of this segment closes (rd_closed[], read by fd_known_open()).
-function builtin_redirs_stall(i,    k, cm, ct, cmk, nc, j, ca) {
-    rd_stall = 0; rd_words = 0; rd_closes = ""
+function builtin_redirs_stall(i,    k, cm, ct, cmk, j) {
+    for (j in rd_local_closed) delete rd_local_closed[j]
+    rd_stall = 0
+    rd_exec = (toks[1] == "exec") ? "options" : ""
     redirs_walk(toks, mtoks, m, 1, i)
     # A segment that ends in a bare operator was cut at that operator: its
     # operand opens the next segment and the rest of that segment still
@@ -12093,17 +12119,27 @@ function builtin_redirs_stall(i,    k, cm, ct, cmk, nc, j, ca) {
     # 0 / 1 / 2 stays closed for the rest of this command, so a later dup of
     # it can fail. With a command word the shell is replaced, nothing later
     # runs in it, and there is nothing to remember.
-    if (toks[1] == "exec" && rd_words == 0 && rd_closes != "") {
-        nc = split(rd_closes, ca, /[ \t]+/)
-        for (j = 1; j <= nc; j++) if (ca[j] != "") rd_closed[ca[j] + 0] = 1
-    }
+    if (rd_exec != "" && rd_exec != "command")
+        for (j in rd_local_closed) rd_closed[j] = 1
     return rd_stall
 }
-# rd_chain_keeps(i) -- true when the next command runs only after the builtin
-# of segment i took effect: an `&&` continuation, or a `||` RHS of `exit`,
-# which stops the shell before anything else runs.
-function rd_chain_keeps(i) {
-    return (qsplit_op[i] == "&&" || (qsplit_op[i] == "||" && redir_peek(i) == "exit"))
+# A plain exit at the end of an AND-OR list terminates this shell on
+# failure. A redirection on exit, or a pipeline or background list, cannot
+# establish that. Use the whole segment in both success-path checks.
+function rd_exit_confirms(i) {
+    return (qsplit_op[i] == "||" && wsegs[i+1] ~ /^[ \t]*exit([ \t]+[0-9]+)?[ \t]*$/ &&
+            (qsplit_op[i+1] == "" || qsplit_op[i+1] == ";" || qsplit_op[i+1] == "\n"))
+}
+function rd_chain_keeps(i) { return (qsplit_op[i] == "&&" || rd_exit_confirms(i)) }
+# At a conditional join, discarded stack entries may still exist in bash.
+# Keep an unknown base beneath any future unconditional pushes. The only
+# recoverable case is one optional first push: if skipped, its saved cwd
+# is already current and popd on the empty stack leaves it there.
+function pd_forget() { pd_depth = 0; pd_unknown_base = 1; pd_optional = 0 }
+function pd_join(confirmed) {
+    if (!confirmed && pd_pending == "unknown") pd_forget()
+    if (!confirmed && pd_pending == "first-push") pd_optional = 1
+    pd_pending = ""
 }
 # rd_resolve(i, keep) -- what a possibly skipped cd / pushd / popd of segment
 # i leaves behind. The cwd it threaded in is provisional where the next command
@@ -12113,19 +12149,13 @@ function rd_chain_keeps(i) {
 # either way (a popd with no tracked pushd to undo). A `||` RHS is a
 # conditional context of its own either way (rd_cond, armed through
 # rd_cond_next for the next iteration).
-function rd_resolve(i, keep,   was) {
-    was = rd_provisional
+function rd_resolve(i, keep) {
     if (rd_chain_keeps(i)) {
         rd_provisional = 1
         # A chain that itself sits in a conditional context (rd_cond), or
         # continues one that does, stays conditional: its `|| exit` proves
         # only the cd of that RHS.
         if (rd_cond) rd_prov_cond = 1
-        # A pushd whose own stall is the ONLY open cause can be resolved: a
-        # later popd that runs puts the shell back in the pre-pushd cwd
-        # whether or not the pushd did. One pushed inside the chain of an
-        # earlier cause cannot (pd_uncertain, set at the push).
-        if (toks[1] == "pushd") pd_prov[pd_depth] = was ? 0 : 1
     } else {
         if (!keep) curcwd = UNK
         if (qsplit_op[i] == "||") rd_cond_next = 1
@@ -12231,7 +12261,10 @@ function rd_resolve(i, keep,   was) {
             # the previous segment own writes were already emitted against
             # the cwd they really ran in. An unmatched `)` restore below can
             # still replace it with the pre-group cwd (a real restore).
-            if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
+            if (pend_unknown) {
+                curcwd = UNK; pend_unknown = 0
+                if (pd_optional) pd_forget()
+            }
 
             # #16979: the cwd a POSSIBLY SKIPPED cd / pushd / popd threaded in
             # (rd_provisional, set in the arms below) holds only for the
@@ -12246,9 +12279,11 @@ function rd_resolve(i, keep,   was) {
             # have run and a cd there holds for that RHS alone.
             rd_cond = rd_cond_next; rd_cond_next = 0
             if (rd_provisional && !(i > 1 && qsplit_op[i-1] == "&&")) {
-                if (!rd_prov_cond && i > 1 && qsplit_op[i-1] == "||" && redir_peek(i - 1) == "exit") {
+                if (!rd_prov_cond && i > 1 && rd_exit_confirms(i - 1)) {
+                    pd_join(1)
                     rd_provisional = 0; rd_prov_cond = 0
                 } else {
+                    pd_join(0)
                     curcwd = UNK; rd_provisional = 0; rd_prov_cond = 0
                     if (i > 1 && qsplit_op[i-1] == "||") rd_cond = 1
                 }
@@ -12277,6 +12312,7 @@ function rd_resolve(i, keep,   was) {
                     sw_depth--; sw_pending--
                 }
                 sw_pending = 0
+                pd_join(0)
                 rd_provisional = 0; rd_prov_cond = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
@@ -12377,38 +12413,18 @@ function rd_resolve(i, keep,   was) {
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             if (!testseg[i] && toks[1] == "popd") {
-                # #16979: a popd whose own redirection can fail may have been
-                # skipped, and so may one in the `||` RHS of an earlier
-                # possibly skipped builtin -- the shell is then still in the
-                # pushed directory. Only where the next command runs after a
-                # popd that DID run (`&&`, or a `||` RHS of `exit`) is the
-                # pre-pushd cwd what it sees: restored here, provisional like
-                # any possibly skipped builtin. Otherwise a stalled popd with
-                # a tracked pushd to undo leaves the cwd unknown, and a
-                # conditional popd that feeds no such continuation restores
-                # nothing. With no tracked pushd to undo the builtin changes
-                # the cwd nothing either way -- but its failure still gates
-                # what follows, so the chain semantics apply with the cwd kept.
-                if (rd_stall || rd_cond) {
-                    if (rd_chain_keeps(i) && pd_depth > 0) {
-                        curcwd = pd_stack[pd_depth]; pd_depth--
-                        rd_provisional = 1
-                        if (rd_cond) rd_prov_cond = 1
-                    }
-                    else if (pd_depth == 0) rd_resolve(i, 1)
-                    else if (rd_stall) rd_resolve(i, 0)
-                    else curcwd = UNK
-                } else if (pd_depth > 0) {
-                    # An entry pushed inside the chain of an earlier,
-                    # unresolved possibly skipped builtin may never have been
-                    # pushed at all: restoring it proves nothing.
-                    if (pd_uncertain[pd_depth]) curcwd = UNK
-                    else {
-                        curcwd = pd_stack[pd_depth]
-                        if (pd_prov[pd_depth]) { rd_provisional = 0; rd_prov_cond = 0 }
-                    }
-                    pd_depth--
-                }
+                # Simulate success for the commands gated by this pop. If a
+                # path can skip it, the remaining slots have different depths
+                # on the two paths and must be discarded when the paths join.
+                pd_empty = (pd_depth == 0 && !pd_unknown_base)
+                if (!pd_empty && (rd_provisional || rd_stall || rd_cond))
+                    pd_pending = "unknown"
+                if (pd_depth > 0) {
+                    curcwd = pd_stack[pd_depth--]
+                    pd_optional = 0
+                } else if (pd_unknown_base) curcwd = UNK
+                if (rd_stall || rd_cond) rd_resolve(i, pd_empty)
+                if (!rd_provisional) pd_join(0)
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -12421,11 +12437,14 @@ function rd_resolve(i, keep,   was) {
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                # #16979: remember whether this entry was pushed inside the
-                # chain of an earlier, unresolved possibly skipped builtin.
+                # After a possibly skipped first push, another cd can
+                # change even the empty-stack path before a pop recovers it.
+                if (pd_optional) pd_forget()
                 if (toks[1] == "pushd") {
-                    pd_depth++; pd_stack[pd_depth] = curcwd
-                    pd_uncertain[pd_depth] = rd_provisional; pd_prov[pd_depth] = 0
+                    if (rd_provisional || rd_cond || rd_stall) {
+                        pd_pending = (pd_depth == 0 && !pd_unknown_base && !rd_provisional && !rd_cond) ? "first-push" : "unknown"
+                    }
+                    pd_stack[++pd_depth] = curcwd
                     cdtok = toks[2]
                 }
                 if (cdtok != "" && cdtok != "-") {
@@ -12539,16 +12558,8 @@ function rd_resolve(i, keep,   was) {
                         curcwd = curcwd "/" cdarg
                     }
                 }
-                # #16979: bash does not run the cd / pushd when one of its own
-                # redirections fails, so the shell may still be in the incoming
-                # directory. Fail closed. A stalled pushd keeps its stack
-                # entry: a later popd that runs restores the pre-pushd cwd
-                # whether or not the pushd did. A cd inside the `||` RHS of a
-                # possibly skipped builtin (rd_cond) holds for that RHS alone
-                # for the same reason. In both cases the tracked cwd stands
-                # only for the commands the builtin success lets run
-                # (rd_resolve: provisional behind `&&`, unknown otherwise).
                 if (rd_stall || rd_cond) rd_resolve(i, 0)
+                if (!rd_provisional) pd_join(0)
                 continue
             }
 
