@@ -11486,13 +11486,25 @@ _extract_write_targets_scan() {
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
 #
+# The operator prefix (#16826) is an optional fd number OR the `&` of the
+# combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
+# form of `&>`. #16203 stopped qsplit() from reading that `&` as the
+# background operator, but the three operator tests below still anchored on
+# `^[0-9]*>>?`, so a token starting with `&` never matched and NO target was
+# emitted: from a managed worktree, `cmd &> <main>/f` and its `&>>` / attached
+# twins ALLOWED while the plain `>` twin denied. bash opens the `&>` target
+# for writing exactly as `>` does (a shell without the operator, such as
+# dash, reads it as `&` plus a redirect-only command that truncates the same
+# file), so each test takes the same alternative. It can only ADD a target --
+# those tokens matched nothing before -- so no pre-existing verdict flips
+# from deny to allow.
 # `>&` / `>>&` (#16846): the legacy combined redirect, with or without an fd
 # prefix (`2>&`, `{o}>&`). qsplit() no longer cuts the segment at its `&`, so
 # the operator reaches this scan as ONE token -- bare (`>&`, `2>&`), or
 # attached to its operand (`>&file`, `2>&1`) -- and none of the three
-# `^[0-9]*>>?` arms below matches it: the attached one refuses an operand that
-# begins with `&`, which is right for a file-descriptor operand and wrong for
-# a filename. The operand names a FILE unless it names a file DESCRIPTOR: a
+# `([0-9]*|&)>>?` arms below matches it: the attached one refuses an operand
+# that begins with `&`, which is right for a file-descriptor operand and
+# wrong for a filename. The operand names a FILE unless it names a file DESCRIPTOR: a
 # word that is all digits after quote removal, or exactly `-`, is a dup or a
 # close (`2>&1`, `>&2`, `>& 2`, `>&"1"`) and writes nothing. Anything else is
 # opened for writing exactly as `>word` is -- bash does so for `>&word` and
@@ -11500,7 +11512,7 @@ _extract_write_targets_scan() {
 # target and resolved like every other. A `$` operand therefore takes the
 # ordinary paths: one assigned in the same command resolves (`T=<main>/f; cat
 # src >&$T` denies naming the file), an unresolvable one fails closed
-# (#4921), the verdict `>$T` already gets (and `&>$T` takes with #16826). An
+# (#4921), the verdict `>$T` and `&>$T` (#16826) already get. An
 # operand that is a process substitution is a WORD, not a file (#13814):
 # `>(tee F ...)` writes its own operands, any other `>(...)` writes no file.
 # Each new arm can only ADD a target -- those tokens matched nothing before
@@ -11600,7 +11612,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             emit_gtamp_operand(cwd, j, op)
             continue
         }
-        if (mt ~ /^[0-9]*>>?$/) {
+        if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
@@ -11608,18 +11620,18 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             }
             continue
         }
-        if (mt ~ /^[0-9]*>>?\(tee$/) {
+        if (mt ~ /^([0-9]*|&)>>?\(tee$/) {
             # Output process substitution into tee (`>(tee F ...)`,
             # #13814): not a file named `(tee`, but its operands ARE
             # write targets, so emit them to keep nested writes judged.
             emit_tee_operands(cwd, j)
             continue
         }
-        if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
-            # Attached form (`>file`, `2>file`, `>>file`). `>(` is
+        if (mt ~ /^([0-9]*|&)>>?[^ \t&(>]/) {
+            # Attached form (`>file`, `2>file`, `>>file`, `&>file`). `>(` is
             # process substitution, not an attached target (#13814).
             op = toks[j]
-            sub(/^[0-9]*>>?/, "", op)
+            sub(/^([0-9]*|&)>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
         # `>&` / `>>&` glued to the word before it (#16846). Runs after the
@@ -12364,7 +12376,8 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             }
 
-            # >/>>  redirection — token-boundary detection only (never a
+            # >/>> (and &>/&>>, #16826) redirection — token-boundary
+            # detection only (never a
             # mid-token char scan), so scanning stays anchored to whitespace
             # boundaries rather than manufacturing a target out of a `>`
             # sitting inside an already-multi-char token. The MATCH test reads
