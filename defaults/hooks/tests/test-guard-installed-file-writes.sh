@@ -275,6 +275,30 @@ assert_eq "extract: a spaced digit before > is an operand, not an fd number" \
     "/dev/null 2 " "$(targets_of 'cp /tmp/b.md .loom/roles/b.md 2 >/dev/null')"
 assert_eq "extract: a quoted digit before > is an operand, not an fd number" \
     "/dev/null 2 " "$(targets_of "cp /tmp/b.md .loom/roles/b.md '2'>/dev/null")"
+# Bash's IO_NUMBER only accepts a base-10 value in 0..2147483647 (32-bit signed
+# int, ignoring leading zeros); larger numeric filenames stay operands for both
+# output (`>`) and input (`<`) redirections, including values above 2^63-1 that
+# would wrap in 64-bit shell arithmetic (#16854).
+assert_eq "extract: INT_MAX before > is an fd number" \
+    "/dev/null .loom/roles/b.md " "$(targets_of 'cp /tmp/a .loom/roles/b.md 2147483647>/dev/null')"
+assert_eq "extract: leading-zero INT_MAX before > is an fd number" \
+    "/dev/null .loom/roles/b.md " "$(targets_of 'cp /tmp/a .loom/roles/b.md 000000000002147483647>/dev/null')"
+assert_eq "extract: INT_MAX+1 before > is an operand, not an fd number" \
+    "/dev/null 2147483648 " "$(targets_of 'cp one .loom/roles/b.md 2147483648>/dev/null')"
+assert_eq "extract: leading-zero INT_MAX+1 before > is an operand" \
+    "/dev/null 02147483648 " "$(targets_of 'cp one .loom/roles/b.md 02147483648>/dev/null')"
+assert_eq "extract: 2^63 before > stays an operand without arithmetic wrap" \
+    "/dev/null 9223372036854775808 " "$(targets_of 'cp one .loom/roles/b.md 9223372036854775808>/dev/null')"
+assert_eq "extract: 2^64 before > stays an operand without arithmetic wrap" \
+    "/dev/null 18446744073709551616 " "$(targets_of 'cp one .loom/roles/b.md 18446744073709551616>/dev/null')"
+assert_eq "extract: fd 0 before < is an fd number" \
+    ".loom/roles/b.md " "$(targets_of 'cp /tmp/a .loom/roles/b.md 0</dev/null')"
+assert_eq "extract: INT_MAX before < is an fd number" \
+    ".loom/roles/b.md " "$(targets_of 'cp /tmp/a .loom/roles/b.md 2147483647</dev/null')"
+assert_eq "extract: INT_MAX+1 before < is an operand, not an fd number" \
+    "2147483648 " "$(targets_of 'cp one .loom/roles/b.md 2147483648</dev/null')"
+assert_eq "extract: 2^64 before < stays an operand without arithmetic wrap" \
+    "18446744073709551616 " "$(targets_of 'cp one .loom/roles/b.md 18446744073709551616</dev/null')"
 # Under a UTF-8 collation a `[0-9]` RANGE also matches other Unicode digits,
 # which bash never takes for an fd number: the fd test spells its digits out.
 IFW_UTF8_LOCALE="$(locale -a 2>/dev/null | grep -m1 -ixE 'en_US\.utf-?8|C\.utf-?8')"
@@ -305,6 +329,10 @@ assert_eq "extract: install -t DIR" \
     ".loom/bin/ " "$(targets_of 'install -m 755 -t .loom/bin/ /tmp/loom')"
 assert_eq "extract: cp -t DIR: a managed SOURCE is not a target" \
     "/tmp/dir " "$(targets_of 'cp -t /tmp/dir .loom/hooks/g.sh')"
+assert_eq "extract: cp -t DIR with managed SOURCE and 2>/dev/null names DIR, not the source (#16854)" \
+    "/dev/null /tmp/out " "$(targets_of 'cp -t /tmp/out .loom/docs/readme.md 2>/dev/null')"
+assert_eq "extract: cp -t DIR with managed SOURCE and 2>&1 names DIR, not the source (#16854)" \
+    "/tmp/out " "$(targets_of 'cp -t /tmp/out .loom/docs/readme.md 2>&1')"
 assert_eq "extract: cp -t DIR: only the directory is named, never a source" \
     ".loom/hooks/ " "$(targets_of 'cp -r -t .loom/hooks/ /tmp/a.sh /tmp/b.sh /tmp/c.sh')"
 assert_eq "extract: cp -t DIR with no visible operand (xargs) still names DIR" \
@@ -433,6 +461,14 @@ assert_deny "consumer repo: install INTO .loom/bin/ followed by 2>/dev/null -> d
     "$(run_bash_hook "$CONSUMER" "install -m 755 /tmp/loom .loom/bin/loom 2>/dev/null")"
 assert_allow "consumer repo: cp FROM the installed tree, stderr redirected -> allow (#16854)" \
     "$(run_bash_hook "$CONSUMER" "cp .loom/hooks/guard-destructive.sh /tmp/backup.sh 2>&1")"
+assert_allow "consumer repo: cp FROM installed tree into out-of-range numeric dir before > -> allow (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cp one .loom/roles/builder.md 2147483648>/dev/null")"
+assert_allow "consumer repo: cp FROM installed tree into out-of-range numeric dir before < -> allow (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cp one .loom/roles/builder.md 2147483648</dev/null")"
+assert_allow "consumer repo: cp -t FROM installed tree with 2>/dev/null -> allow (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cp -t /tmp/out .loom/docs/readme.md 2>/dev/null")"
+assert_allow "consumer repo: cp -t FROM installed tree with 2>&1 -> allow (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cp -t /tmp/out .loom/docs/readme.md 2>&1")"
 assert_deny "consumer repo: '>' redirection into .loom/hooks/ followed by 2>&1 -> deny (#16854)" \
     "$(run_bash_hook "$CONSUMER" "echo x > .loom/hooks/guard-destructive.sh 2>&1")"
 assert_allow "consumer repo: READING an installed file, stderr redirected -> allow (#16854)" \

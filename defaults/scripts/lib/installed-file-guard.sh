@@ -297,7 +297,7 @@ loom_bash_write_targets() {
     # `local` command before performing any of its assignments, so an
     # `n=${#s}` sharing the statement that assigns `s` would read the OLD `s`.
     local n=${#s}
-    local i=0 c q='' tok='' started=0 quoted=0
+    local i=0 c q='' tok='' fd='' started=0 quoted=0
     local -a toks=()
     while (( i < n )); do
         c="${s:i:1}"
@@ -319,8 +319,20 @@ loom_bash_write_targets() {
                 quoted=0
                 toks+=($'\002SEP') ;;  # \002 not \001: bash 3.2 doubles a literal \001 (CTLESC) in array assignment (#12043)
             '<'|'>')
-                # A digits-only word GLUED to its redirection (`2>`, `2>&1`) is bash's IO_NUMBER -- the fd being redirected, not an operand. `&` then ends the simple command, so keeping it would make the digit the last operand and hide a cp/mv destination (#16854). Spaced or quoted digits are an ordinary operand. Digits are spelled out: a `[0-9]` RANGE also matches other Unicode digits under a UTF-8 collation.
-                if (( started )) && { (( quoted )) || [[ "$tok" == *[!0123456789]* ]]; }; then toks+=("$tok"); fi
+                # A digits-only word GLUED to its redirection (`2>`, `2>&1`) is bash's IO_NUMBER -- the fd being redirected, not an operand -- only when its base-10 value fits in a 32-bit signed int (<= 2147483647, ignoring leading zeros); larger numbers are ordinary operands (#16854). `&` then ends the simple command, so keeping a real IO_NUMBER would make the digit the last operand and hide a cp/mv destination. Spaced or quoted digits are an ordinary operand. Digits are spelled out: a `[0-9]` RANGE also matches other Unicode digits under a UTF-8 collation.
+                if (( started )); then
+                    if (( quoted )) || [[ "$tok" == *[!0123456789]* ]]; then
+                        toks+=("$tok")
+                    else
+                        # Strip leading zeros before checking length so values above 2^63-1
+                        # never wrap in shell arithmetic and leading-zero tokens are not octal.
+                        fd="${tok%%[!0]*}"
+                        fd="${tok#"$fd"}"
+                        if (( ${#fd} > 10 )) || { (( ${#fd} == 10 )) && (( fd > 2147483647 )); }; then
+                            toks+=("$tok")
+                        fi
+                    fi
+                fi
                 tok=''; started=0; quoted=0
                 if [[ "$c" == '>' ]]; then
                     while [[ "${s:i+1:1}" == '>' || "${s:i+1:1}" == '|' ]]; do (( i++ )); done
