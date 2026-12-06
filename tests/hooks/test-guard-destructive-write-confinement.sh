@@ -2634,6 +2634,36 @@ assert_allow "write-confinement (#16886): 'cd <main root> && cp' to /tmp inside 
 assert_allow "write-confinement (#16886): a group redirect glued behind the closer and pointing at /tmp allows from the main cwd" \
     "( echo x )> /tmp/loom-test-$$-16886-e.log" "$WT_REPO_LINKED"
 
+# --- review: a redirect attached to the group opens in the directory the group
+# STARTED in, not where the body's last `cd` left off ---
+assert_allow "write-confinement (#16886): '( cd <main root> && pwd )>f' writes f in the group's start dir (worktree) -> allows" \
+    "( cd $WT_REPO_LINKED && pwd )>listing.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): the same with a space after '>' allows" \
+    "( cd $WT_REPO_LINKED && pwd ) > listing.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): the same appending ('>>') allows" \
+    "( cd $WT_REPO_LINKED && pwd )>>listing.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): the same with a numbered stderr ('2>') allows" \
+    "( cd $WT_REPO_LINKED && pwd )2>listing.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): the same with the combined '&>' allows" \
+    "( cd $WT_REPO_LINKED && pwd )&>listing.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): a relative redirect INSIDE the group after 'cd <main root>' still denies" \
+    "( cd $WT_REPO_LINKED && pwd >listing.txt )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): a group redirect after an outer 'cd <main root>' still denies" \
+    "cd $WT_REPO_LINKED && ( pwd )>listing.txt" "$WT_LINKED_DIR"
+
+# --- review: an assignment inside a subshell (or a one-line function body)
+# never reaches the caller's variable table ---
+assert_allow "write-confinement (#16886): an outer binding survives a 'f() ( out=... )' definition -> allows" \
+    'out=/tmp/loom-test-16886-o; f() ( out=/tmp/loom-test-16886-unused ); printf ok > "$out/result"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): an outer binding survives the definition for a later cp -> allows" \
+    'out=/tmp/loom-test-16886-o; f() ( out=/tmp/loom-test-16886-unused ); cp /tmp/a "$out/result"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): an outer binding survives a plain '( out=... )' subshell -> allows" \
+    'out=/tmp/loom-test-16886-o; ( out=/tmp/loom-test-16886-unused ); printf ok > "$out/result"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): an outer binding to the main checkout is still judged after the subshell" \
+    "out=$_16886_MAIN; f() ( out=/tmp/loom-test-16886-unused ); printf ok > \"\$out/result\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): a binding made inside the group still resolves inside it" \
+    "( out=$_16886_MAIN; printf ok > \"\$out/result\" )" "$WT_LINKED_DIR"
+
 # --- the category toggle still switches the whole check off ---
 assert_allow_env "write-confinement (#16886): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout inside '( ... )' allows" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "( cp /tmp/a $_16886_MAIN/p.sh )" "$WT_LINKED_DIR"

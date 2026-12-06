@@ -11925,12 +11925,24 @@ _extract_write_targets_scan() {
 # only ADD a target -- `)>f` matched nothing before -- and without it the
 # cp/mv SUBSHELL-CLOSE EXCLUSION would drop exactly the redirect that used to
 # be judged by accident, as the displaced "destination".
-function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
+function emit_redirs(cwd,   j, k, mt, tk, op, closed, after, oc, c) {
+    # A redirect that FOLLOWS a group closer belongs to the group, which bash
+    # opens in the directory the group STARTED in -- not the current cwd of the body
+    # (`( cd <main> && pwd )>f` writes `f` where the group began, #16886
+    # review). sw_pending closers end in this segment, so the outermost of them
+    # was entered with sw_stack[sw_depth - sw_pending + 1] as its cwd. Redirects
+    # before the closer stay with the body (`cwd`).
+    oc = cwd
+    if (sw_pending > 0 && sw_depth >= sw_pending) oc = sw_stack[sw_depth - sw_pending + 1]
+    after = 0
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
         tk = toks[j]
+        c = after ? oc : cwd
         if (mt ~ /^\)/) {
+            after = 1
+            c = oc
             sub(/^\)+/, "", mt)
             sub(/^\)+/, "", tk)
             if (mt == "") continue
@@ -11939,7 +11951,7 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                print cwd SEP resolve_var_q(toks[j+1])
+                print c SEP resolve_var_q(toks[j+1])
             }
             continue
         }
@@ -11952,7 +11964,7 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
                 op = toks[k]
                 closed = (op ~ /\)$/)
                 sub(/\)+$/, "", op)
-                if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
+                if (op != "" && op !~ /^-/) print c SEP resolve_var_q(op)
                 if (closed) break
             }
             continue
@@ -11962,9 +11974,25 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
             # process substitution, not an attached target (#13814).
             op = tk
             sub(/^([0-9]*|&)>>?/, "", op)
-            if (op != "") print cwd SEP resolve_var_q(op)
+            if (op != "") print c SEP resolve_var_q(op)
         }
     }
+}
+# sw_save(d) / sw_restore(d) -- a subshell `( ... )` runs in a COPY of the
+# shell, so a `NAME=value` assigned inside it never reaches the caller (#16886
+# review: `out=/tmp; f() ( out=/x ); printf ok > "$out/r"` writes under /tmp).
+# The #12082 tracker already saves curcwd on `(` and restores it on the
+# matching `)`; these do the same for the same-command variable table varmap.
+# A group that miscounts can only restore an OLDER table, which leaves a name
+# unresolved and so fails closed, never resolved to a value it did not have.
+function sw_save(d,   k, n) {
+    sw_vnames[d] = ""
+    for (k in varmap) { sw_vnames[d] = sw_vnames[d] k SUBSEP; sw_vvals[d, k] = varmap[k] }
+}
+function sw_restore(d,   k, n, i, a) {
+    for (k in varmap) delete varmap[k]
+    n = split(sw_vnames[d], a, SUBSEP)
+    for (i = 1; i < n; i++) varmap[a[i]] = sw_vvals[d, a[i]]
 }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -12080,7 +12108,7 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_restore(sw_depth); sw_depth--; sw_pending-- }
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
@@ -12098,6 +12126,7 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_save(sw_depth)
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
