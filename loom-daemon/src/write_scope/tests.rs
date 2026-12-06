@@ -843,6 +843,7 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("cli/forge_action.rs", Gated),
+        ("cli/guide_docs_pr.rs", Gated),
         ("cli/forge_verdict_cmd.rs", ShellVetted("post-verdict.sh")),
         ("cli/forge_verdict_cmd/held_review.rs", Gated),
         ("role_runner/launch.rs", Gated),
@@ -902,16 +903,8 @@ fn daemon_write_paths_are_scoped() {
             NotAWrite("reads the forge and runs local git; only its test names git's `-X theirs`"),
         ),
         (
-            "gh_invocation/accounting.rs",
-            NotAWrite("classifies an invocation's argv for call accounting, runs none"),
-        ),
-        (
             "gh_invocation/affinity.rs",
             NotAWrite("derives a read's routing key from argv; only its tests name `--method`"),
-        ),
-        (
-            "gh_invocation/cwd_route.rs",
-            NotAWrite("classifies an invocation's argv to refuse mutations a reader route, runs none"),
         ),
         (
             "gh_invocation/api_kind.rs",
@@ -947,6 +940,14 @@ fn daemon_write_paths_are_scoped() {
         (
             "observability/pick_journal.rs",
             NotAWrite("classifies an agent gh argv for pick.decision, runs none"),
+        ),
+        (
+            "forge_cmd/passthrough_output.rs",
+            NotAWrite("reads issue/PR state with gh view and records the observed changes in the local trace journal"),
+        ),
+        (
+            "telemetry/trace/journal/forge_output.rs",
+            NotAWrite("parses gh arguments and records forge outputs in the local trace journal"),
         ),
         (
             "cli/forge_read.rs",
@@ -1103,7 +1104,9 @@ fn daemon_write_paths_are_scoped() {
 
                 let shared = std::fs::read_to_string(src.join("script_helpers/mod.rs")).unwrap();
                 let body = resolve_repo_body(&shared);
-                let origin = body.find(r#"["remote", "get-url", "origin"]"#);
+                // The origin read is the shared cached `git remote get-url
+                // origin` (#16638); it must still come before the gh fallback.
+                let origin = body.find("git_utils::origin_url_bounded(dir");
                 let fallback = body.find(r#"["repo", "view""#);
                 assert!(
                     matches!((origin, fallback), (Some(origin), Some(fallback)) if origin < fallback),

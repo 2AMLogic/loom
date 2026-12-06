@@ -484,7 +484,7 @@ fn probe_needle(envelope: &TelemetryEnvelope) -> Result<String, JoinError> {
 
 /// Credentials may not be provisioned inside any repository/worktree, including
 /// through a symlinked parent. Check before creating missing directories.
-fn ensure_external_path(path: &Path) -> Result<(), JoinError> {
+pub(crate) fn ensure_external_path(path: &Path) -> Result<(), JoinError> {
     if path
         .components()
         .any(|c| c == std::path::Component::ParentDir)

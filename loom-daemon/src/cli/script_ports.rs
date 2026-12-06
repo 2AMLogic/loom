@@ -328,14 +328,19 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     WorkDocs(super::work_docs_archive::WorkDocsCommand),
 
-    /// Guide Step 3's WORK_PLAN.md write path (#15219): `work-plan-receipt
-    /// record|reset|read` owns the `.loom-work-plan-receipt` file, and
-    /// `work-plan-splice` replaces the `guide:plan-body` marker region from
-    /// stdin. Behind a verb because the role prompt pastes Step 3 into a
-    /// Bash tool call verbatim: the inline `rm`/redirect/`mktemp` shapes it
-    /// used were denied by the default guard before execution, leaving the
-    /// #13923 provenance gate unreachable from a guarded shell. Not a port:
-    /// the shell it replaces lived inline in the role prompt.
+    /// Guide's document-maintenance phase, behind verbs because the role
+    /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
+    /// on a runtime that reads them as a spec, hand-written around: `guide
+    /// work-plan-receipt record|reset|read` owns the
+    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
+    /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
+    /// default guard before execution, leaving the #13923 provenance gate
+    /// unreachable from a guarded shell); `create-docs-pr` is all of Step 5
+    /// (#15851 — the inline function's commit message, PR body and WORK_PLAN
+    /// receipt line never reached the PR when the tick re-implemented the
+    /// tail by hand). Not a port: the shell they replace lived inline in the
+    /// role prompt.
     #[command(subcommand)]
     Guide(super::guide_work_plan::GuideCommand),
 
@@ -570,6 +575,14 @@ pub(crate) enum ScriptPortCommand {
     /// shell-language policy.
     HooksHome(super::hooks_home_cmd::HooksHomeArgs),
 
+    /// Linked install mode (#16399): install this release once per machine
+    /// under `<link-root>/loom/versions/<version>/` and point `stable` /
+    /// `canary` channels at it (`install`, `activate`, `list`, `prune`). The
+    /// consumer side is `loom-daemon init --link`. Not a port: brand-new
+    /// logic, native per the shell-language policy.
+    #[command(subcommand)]
+    LinkedInstall(super::linked_install::LinkedCommand),
+
     /// Print this host's identity (#11530): `fleet.hostId` > `LOOM_HOST_ID` >
     /// the persisted `~/.loom/host-id`, never the hostname. One line on
     /// stdout, exit 0; exits non-zero (nothing on stdout) on `unknown-host`.
@@ -618,6 +631,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::DaemonWatchdog(args) => args.run(),
             ScriptPortCommand::DaemonStart(args) => args.run(),
             ScriptPortCommand::Host(cmd) => cmd.run(),
+            ScriptPortCommand::LinkedInstall(args) => args.run(),
             ScriptPortCommand::DaemonUpdate(args) => args.run(),
             ScriptPortCommand::InstallBinary(cmd) => cmd.run(),
             ScriptPortCommand::FleetSend(args) => args.run(),
@@ -960,6 +974,14 @@ pub(crate) enum MergePrCommand {
     /// see `cli::merge_pr_pr_state`.
     PrState(super::merge_pr_pr_state::PrStateArgs),
 
+    /// The synchronous merge-retry loop and post-merge verification (#8191
+    /// slice): executes `forge_merge_pr`, classifies failures in-process
+    /// (`merge_pr::response`), routes retries in-process (`merge_pr::merge_route`),
+    /// and verifies `.merged` twice. Emits `LEVEL<TAB>msg` records ending in a
+    /// `LOOM-MERGE-EXEC ` sentinel, exiting 0 (merged), 1 (failed), 3 (head
+    /// moved), 5 (required check hold), or the status of a failed text helper.
+    MergeExec(super::merge_pr_merge_exec::MergeExecArgs),
+
     /// The per-attempt route of the synchronous merge-retry loop (#8191
     /// slice): stdin is the failed merge's response; prints `LOOM-MERGE-ROUTE
     /// AWAIT|SYNC|FAIL` plus its narration, exit 0. The shell routes on the
@@ -1022,6 +1044,7 @@ impl MergePrCommand {
             MergePrCommand::RemoveGate(args) => args.run(),
             MergePrCommand::DiscoveredWorktree(args) => args.run(),
             MergePrCommand::PrState(args) => args.run(),
+            MergePrCommand::MergeExec(args) => args.run(),
             MergePrCommand::MergeRoute(args) => args.run(),
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),

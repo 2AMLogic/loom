@@ -38,7 +38,14 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-HOOK="$REPO_ROOT/.loom/hooks/post-worktree.sh"
+# The hook is this repo's own, so it resolves the way worktree.sh resolves it
+# (#16396): the consumer-owned .loom-project/hooks/ first, the legacy
+# .loom/hooks/ second. Resync moves it to the former; this test follows it
+# rather than pinning one location.
+HOOK="$REPO_ROOT/.loom-project/hooks/post-worktree.sh"
+if [[ ! -x "$HOOK" ]]; then
+    HOOK="$REPO_ROOT/.loom/hooks/post-worktree.sh"
+fi
 CARGO_TARGET_DIR_SCRIPT_SRC="$REPO_ROOT/scripts/cargo-target-dir.sh"
 
 RED='\033[0;31m'

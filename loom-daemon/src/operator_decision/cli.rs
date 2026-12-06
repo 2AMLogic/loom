@@ -17,6 +17,7 @@ use super::validate::{parse, validate};
 use super::{Decision, DECISION_LABEL, MALFORMED_LABEL};
 use crate::cmd_out::{run_command, CmdOutcome};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::telemetry::trace::journal::forge_output::record_labels;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -228,6 +229,7 @@ pub fn apply(
                     );
                     return exit::FORGE;
                 }
+                record_labels(issue, add.clone(), vec![]);
             }
             for l in &remove {
                 if let Err(e) = forge.remove_label(issue, l) {
@@ -235,6 +237,7 @@ pub fn apply(
                         writeln!(err, "operator-decision: removing {l} from #{issue} failed: {e}");
                     return exit::FORGE;
                 }
+                record_labels(issue, vec![], vec![l.clone()]);
             }
             let _ = writeln!(out, "APPLIED=true");
             let _ = writeln!(out, "ISSUE={issue}");
@@ -637,6 +640,15 @@ impl super::resolve::ResolveForge for GhForge {
         };
         super::resolution::parse_body_history(&o.stdout)
             .ok_or_else(|| "the userContentEdits response does not parse".to_string())
+    }
+
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        crate::cli::collaborator_permission(
+            "operator_decision.permission",
+            repo,
+            login,
+            &self.repo_root,
+        )
     }
 
     fn post_comment(&mut self, issue: u64, body: &str) -> Result<(), String> {

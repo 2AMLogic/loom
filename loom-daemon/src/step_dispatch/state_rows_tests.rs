@@ -34,6 +34,8 @@ fn input(issue: Option<u32>, pr: Option<u32>, verdict: Verdict) -> DrawInput {
             hold_auth: None,
             pr_review: false,
             operator_hold_issue: None,
+            inputs: None,
+            second_review: None,
         },
         labels: Vec::new(),
         host_constraint: crate::host_affinity::HostConstraint::default(),
@@ -98,6 +100,7 @@ fn pooled_and_weight_zero_items_each_get_a_row_with_their_gate() {
                 step: StepRole::ChampionMerge,
                 rung: 2,
                 next,
+                head: None,
             },
         )]),
     );
@@ -152,6 +155,7 @@ fn an_issue_promote_marker_is_read_for_the_issue_row() {
                 step: StepRole::ChampionPromote,
                 rung: 4,
                 next,
+                head: None,
             },
         )]),
     )]);

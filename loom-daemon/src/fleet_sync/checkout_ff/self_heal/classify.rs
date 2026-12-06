@@ -392,6 +392,10 @@ pub(super) struct Strand {
     /// A stale, empty `index.lock` to remove before the checkout, and its
     /// age in minutes for the log (#16000).
     pub lock: Option<(PathBuf, u64)>,
+    /// True when `unique > 0` and HEAD was not confirmed as a PR head, so this
+    /// clean non-default branch is parked intact and recorded in the store
+    /// (operator ruling on #16000, 2026-12-02).
+    pub parked: bool,
 }
 
 /// Is `root` stranded off `branch` with everything on its HEAD safe elsewhere?
@@ -465,17 +469,28 @@ pub(super) fn stranded(
     if live_git(root) {
         return Err("a git process is running in the repository".to_string());
     }
-    if unique > 0 && (env.pr_head)(root, &head) != Some(true) {
-        return Err(format!(
-            "{unique} commit(s) are not on {tracking} and HEAD is not a pull request's head"
-        ));
-    }
+    let parked = if unique > 0 && (env.pr_head)(root, &head) != Some(true) {
+        // Operator ruling on #16000 (2026-12-02): a clean tree on a named
+        // non-default branch with unpushed commits may be parked — keep the
+        // branch intact, record it in the store, and return the checkout to
+        // the default branch. Detached HEADs and dirty trees stay declined.
+        if current.is_some() && dirty.is_empty() {
+            true
+        } else {
+            return Err(format!(
+                "{unique} commit(s) are not on {tracking} and HEAD is not a pull request's head"
+            ));
+        }
+    } else {
+        false
+    };
     Ok(Some(Strand {
         from: current,
         head,
         unique,
         dirty,
         lock,
+        parked,
     }))
 }
 
