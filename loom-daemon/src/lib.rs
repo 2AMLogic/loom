@@ -347,6 +347,7 @@ pub mod observability;
 /// `VACUUM INTO` an archive, verify it, and replace the live file only in a
 /// moment no process holds it. Rides the scheduled `worktree_reaper` tick.
 pub mod opencode_db_rotation;
+pub mod opencode_finish;
 pub mod opencode_usage;
 pub mod operator_decision;
 pub mod operator_stop;
