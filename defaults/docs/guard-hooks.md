@@ -1156,6 +1156,20 @@ attempt to catch every conceivable write vector (an interpreter one-liner like
 fallback an agent reaches for after an Edit/Write denial, not building a full
 security boundary.
 
+**Every write target is judged, up to a ceiling (issue #16878).** The Bash-side
+check extracts one target per recognized write idiom (`>`, `>>`, `tee`, `sed -i`,
+`cp`/`mv`, `mkdir`) and used to judge only the first twenty. Twenty harmless
+statements in front of a real write into the main checkout — `echo > /tmp/pad-N;`
+twenty times, then `cp … <main>/…` — filled those twenty slots, the copy was
+never judged, and the command ran. It now judges every extracted target. A
+command with more than **500** write targets is denied before any is judged
+(`worktree-write-confinement-target-limit`) instead of being judged in part:
+split it into several Bash commands with at most 500 write targets each. The
+ceiling bounds hook latency only — about 2.7 s unpinned and 4.0 s under a
+`LOOM_WORKTREE_PATH` pin for a command at the ceiling, measured on an 8-vCPU
+Linux worker — and it follows the same fail-open rule as the rest of the check:
+a repository with no managed worktree and no session pin is unaffected by it.
+
 **Worktrees git knows about, but Loom did not create (issue #7415).** The
 `.loom-managed` sentinel is written only by `worktree.sh`, so a worktree
 created with a plain `git worktree add` carries none. That is harmless while
@@ -1974,6 +1988,8 @@ The rm-scope guard is **repo (on) by default**. It is resolved in this order (hi
 3. **Default** — repo (safe-by-default, outside-repo deep `rm` denied).
 
 The config read is best-effort: a missing, empty, or malformed `.loom/config.json` falls through to **repo** (the safe default) and never causes the hook to exit non-zero. The permissive opt-out does not weaken any other guard — the catastrophic denies stay active.
+
+**Every `rm` target is judged, up to a ceiling (issue #16878).** The rm scan extracts one target per `rm -r`/`rm -f` invocation and used to judge only the first twenty. Twenty harmless removals in front of a catastrophic one — `rm -rf /tmp/x-N;` twenty times, then `rm -rf /tmp` — hid it, in both modes. It now judges every extracted target. A command with more than **500** `rm` targets is denied outright (`rm-target-limit`) instead of being judged in part, in both modes, because the catastrophic rule it shields is not toggleable; split it into several commands.
 
 **In-scope targets** (allowed under `repo` mode):
 

@@ -2970,6 +2970,69 @@ fi
 
 rm -rf "$_C16766_DIR"
 
+# -------------------------------------------------------------------------
+# #16878: the write-confinement loop judged only the FIRST 20 extracted
+# targets (`WRITE_TARGETS | head -20`, from #4210). extract_write_targets()
+# emits one line per recognized write idiom, so twenty harmless statements in
+# front of a real write filled the twenty lines and the loop never saw the
+# real one: `echo > /tmp/pad-N;` x20, then `cp /tmp/a.sh <main>/...` ALLOWED
+# from a managed-worktree cwd (reported on main at f826e04c4, reproduced at
+# 4c6c33f64), and bash then made the copy. Every extracted target is now
+# judged, up to a fixed ceiling (_TARGET_JUDGE_MAX in the guard); a command
+# past the ceiling is DENIED, never truncated. cwd is the linked worktree
+# throughout, the canonical builder setup and the one the bypass was
+# observed in.
+_C16878_DST="$WT_REPO_LINKED/defaults/hooks/oos-16878.sh"
+_C16878_DST_RE=$(printf '%s' "$_C16878_DST" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_c16878_pad() { # <n> -> n harmless `echo > /tmp/...` write targets
+    local _n="$1" _s="" _j
+    for (( _j = 1; _j <= _n; _j++ )); do _s+="echo > /tmp/loom-test-$$-c16878-$_j; "; done
+    printf '%s' "$_s"
+}
+
+# Control: the bare copy denies and names its destination.
+assert_deny_reason_matches "write-confinement (#16878 control): cp into the main checkout denies and names the destination" \
+    "cp /tmp/a.sh $_C16878_DST" "$_C16878_DST_RE" "$WT_LINKED_DIR"
+# The reported row: twenty harmless targets first, so the copy is target 21.
+assert_deny_reason_matches "write-confinement (#16878): a cp into the main checkout is judged as the 21st write target, not truncated away" \
+    "$(_c16878_pad 20)cp /tmp/a.sh $_C16878_DST" "$_C16878_DST_RE" "$WT_LINKED_DIR"
+# No false positive: the same twenty harmless targets plus a harmless 21st allow.
+assert_allow "write-confinement (#16878): twenty-one harmless write targets allow" \
+    "$(_c16878_pad 20)echo > /tmp/loom-test-$$-c16878-21" "$WT_LINKED_DIR"
+
+# The ceiling. 500 is the bound the guard states (_TARGET_JUDGE_MAX); the
+# three rows pin it from both sides so moving the constant must move them.
+_C16878_LIMIT=500
+assert_allow "write-confinement (#16878): exactly ${_C16878_LIMIT} harmless write targets are all judged and allow" \
+    "$(_c16878_pad "$_C16878_LIMIT")" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16878): the ${_C16878_LIMIT}th write target is still judged (cp into the main checkout denies and names it)" \
+    "$(_c16878_pad $((_C16878_LIMIT - 1)))cp /tmp/a.sh $_C16878_DST" "$_C16878_DST_RE" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16878): ${_C16878_LIMIT} harmless write targets plus one more deny and name the limit -- never a truncated allow" \
+    "$(_c16878_pad $((_C16878_LIMIT + 1)))" \
+    "more than ${_C16878_LIMIT} write targets" "$WT_LINKED_DIR"
+# Fail-open contract of this block is unchanged: with no managed worktree
+# anywhere and no session pin, no target of this loop can deny, so a command
+# past the ceiling is not denied for its size alone.
+assert_allow "write-confinement (#16878): no managed worktree anywhere -> a command past the ceiling still allows (fail-open)" \
+    "$(_c16878_pad $((_C16878_LIMIT + 1)))" "$WT_REPO_NOWT"
+# ...but a VALID SESSION PIN alone keeps the ceiling in force. The fixture is
+# a registered worktree with no `.loom-managed` sentinel, so worktree
+# isolation is not in play; the peer-worktree deny needs only the pin, so an
+# unjudged target could still be a write into a sibling worktree.
+_C16878_PIN_REPO=$(mktemp -d 2>/dev/null)
+_C16878_PIN_REPO=$(cd "$_C16878_PIN_REPO" && pwd -P)
+git -C "$_C16878_PIN_REPO" init -q >/dev/null 2>&1
+git -C "$_C16878_PIN_REPO" -c user.email=loom@test -c user.name=loom \
+    commit -q --allow-empty -m init >/dev/null 2>&1
+git -C "$_C16878_PIN_REPO" worktree add -q "$_C16878_PIN_REPO/.claude/worktrees/x" \
+    -b nested/x >/dev/null 2>&1
+assert_allow "write-confinement (#16878): same unpinned fixture -> a command past the ceiling allows (nothing to protect)" \
+    "$(_c16878_pad $((_C16878_LIMIT + 1)))" "$_C16878_PIN_REPO/.claude/worktrees/x"
+assert_deny_env "write-confinement (#16878): a valid LOOM_WORKTREE_PATH pin alone keeps the ceiling in force" \
+    "LOOM_WORKTREE_PATH=$_C16878_PIN_REPO/.claude/worktrees/x" \
+    "$(_c16878_pad $((_C16878_LIMIT + 1)))" "$_C16878_PIN_REPO/.claude/worktrees/x"
+
+rm -rf "$_C16878_PIN_REPO"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

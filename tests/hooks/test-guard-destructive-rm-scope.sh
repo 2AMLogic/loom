@@ -2098,6 +2098,73 @@ assert_deny_reason_matches "#15218: the word cd as data also makes the heredoc d
     $'echo cd && cat <<EOF\n$(rm -f missing-file)\nEOF' "$_HEREDOC_PHRASE" "$REPO_ROOT"
 assert_deny_reason_matches "#15218: a mark byte in a target with no cd gets the generic advice" \
     $'rm -f missing\035file' 'could not resolve \(guards\.rmScope=repo\)\. Use an absolute rm target\.$' "$REPO_ROOT"
+
+# -------------------------------------------------------------------------
+# #16878: the rm loop judged only the FIRST 20 extracted targets
+# (`RM_TARGETS | head -20`, from #4210). extract_rm_targets() emits one line
+# per `rm -r/-f` invocation, so twenty harmless removals in front hid the
+# twenty-first from BOTH rules that read the list: the unconditional
+# catastrophic one (bare /tmp, /, $HOME) and the default repo-scope one
+# (reproduced on main at 4c6c33f64: 20x `rm -rf /tmp/rpad-N; rm -rf /tmp`
+# ALLOWED). Every extracted target is now judged, up to a fixed ceiling
+# (_TARGET_JUDGE_MAX in the guard, the same one the write-confinement loop
+# uses); a command past the ceiling is DENIED, never truncated.
+_c16878_rpad() { # <n> -> n harmless `rm -rf /tmp/...` targets
+    local _n="$1" _s="" _j
+    for (( _j = 1; _j <= _n; _j++ )); do _s+="rm -rf /tmp/loom-test-$$-c16878-$_j; "; done
+    printf '%s' "$_s"
+}
+_C16878_RPAD20=$(_c16878_rpad 20)
+# assert_deny_reason_matches takes no env (same local sibling the
+# peer-worktree suite carries): the ceiling deny must be shown to fire with
+# the scope rule opted out, not merely to deny.
+_assert_deny_reason_matches_env() {
+    local description="$1" env_kv="$2" cmd="$3" pattern="$4" cwd="${5:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (env: $env_kv, cwd: $cwd)"
+        echo -e "       Expected: deny with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
+# Controls: each rule fires on its own.
+assert_deny "rmScope (#16878 control): bare /tmp denies (protected system path)" \
+    "rm -rf /tmp" "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#16878 control): an outside-repo rm denies" \
+    "rm -rf /opt/some-vendor/important" 'outside repo scope' "$REPO_ROOT"
+# The catastrophic rule: bare /tmp as the 21st rm target.
+assert_deny_reason_matches "rmScope (#16878): bare /tmp is judged as the 21st rm target, not truncated away" \
+    "${_C16878_RPAD20}rm -rf /tmp" 'rm on protected system path: /tmp$' "$REPO_ROOT"
+# The repo-scope rule: an outside-repo path as the 21st rm target.
+assert_deny_reason_matches "rmScope default (#16878): an outside-repo rm is judged as the 21st rm target, not truncated away" \
+    "${_C16878_RPAD20}rm -rf /opt/some-vendor/important" 'outside repo scope.*some-vendor' "$REPO_ROOT"
+# ...and it is still only the scope rule: the opt-out keeps allowing that row,
+# since every target here is otherwise harmless.
+assert_allow_env "rmScope env-off (#16878): twenty harmless rms plus an outside-repo rm allow again" \
+    "LOOM_RM_SCOPE=off" "${_C16878_RPAD20}rm -rf /opt/some-vendor/important" "$REPO_ROOT"
+
+# The ceiling, pinned from both sides (500 = the guard's _TARGET_JUDGE_MAX).
+_C16878_LIMIT=500
+assert_allow "rmScope (#16878): exactly ${_C16878_LIMIT} harmless rm targets are all judged and allow" \
+    "$(_c16878_rpad "$_C16878_LIMIT")" "$REPO_ROOT"
+assert_deny_reason_matches "rmScope (#16878): the ${_C16878_LIMIT}th rm target is still judged (bare /tmp denies)" \
+    "$(_c16878_rpad $((_C16878_LIMIT - 1)))rm -rf /tmp" 'rm on protected system path: /tmp$' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope (#16878): ${_C16878_LIMIT} harmless rm targets plus one more deny and name the limit -- never a truncated allow" \
+    "$(_c16878_rpad $((_C16878_LIMIT + 1)))" \
+    "more than ${_C16878_LIMIT} rm targets" "$REPO_ROOT"
+# The ceiling deny is unconditional, like the catastrophic rule it guards.
+_assert_deny_reason_matches_env "rmScope env-off (#16878): the ceiling denies even with the scope rule opted out" \
+    "LOOM_RM_SCOPE=off" "$(_c16878_rpad $((_C16878_LIMIT + 1)))" \
+    "more than ${_C16878_LIMIT} rm targets" "$REPO_ROOT"
+
 echo ""
 
 # =========================================================================

@@ -12363,6 +12363,50 @@ expand_leading_tilde() {
     esac
 }
 
+# =============================================================================
+# TARGET-LIST CEILING (#16878)
+#
+# extract_rm_targets() and extract_write_targets() emit one line per target
+# they recognize, and the two consumer loops below used to cut their list to
+# the first twenty lines (`| head -20`, from #4210) and judge only those.
+# Dropping the tail is a fail-open. Twenty harmless statements in front of a
+# real write filled the twenty lines, so the write-confinement loop never saw
+# the real one: `echo > /tmp/pad-N;` x20, then `cp /tmp/a <main>/f` ALLOWED
+# from a managed-worktree cwd (reported on main at f826e04c4, reproduced at
+# 4c6c33f64). The same padding hid the twenty-first `rm -rf /tmp` from the
+# protected-path rule. The cut is gone: EVERY extracted target is judged, up
+# to the ceiling below. A command past the ceiling is DENIED, never
+# truncated, because a target this guard has not judged cannot be shown to
+# be safe.
+#
+# The ceiling is a latency bound and nothing else. Judging one write target
+# costs this hook about 5 ms, and about 8 ms under a valid LOOM_WORKTREE_PATH
+# pin (a subshell for the physical path spelling plus the peer-worktree
+# walk); one rm target about 1.5 ms. Measured on a shared Linux dispatch
+# worker (gawk 5.2.1), a command at the ceiling takes about 2.7 s to judge
+# unpinned and 4.0 s pinned, against a 0.16 s floor for a command with no
+# target. A command past it is denied before any target is judged: the count
+# stops at ceiling + 1. The bound covers the judging loops only; the awk
+# passes that extract the targets run over the whole command first, as they
+# always have.
+# =============================================================================
+_TARGET_JUDGE_MAX=500
+
+# True when $1 -- a newline-separated target list from extract_rm_targets()
+# or extract_write_targets() -- carries more entries than _TARGET_JUDGE_MAX.
+# Both extractors print one target per line, so counting lines counts
+# targets. The count can only run OVER (never under) the number of targets,
+# which errs toward the deny. Forks nothing; the walk stops at the ceiling
+# plus one entry.
+_target_list_over_limit() {
+    local _list="$1" _seen=0 _entry
+    while IFS= read -r _entry; do
+        _seen=$((_seen + 1))
+        [[ "$_seen" -gt "$_TARGET_JUDGE_MAX" ]] && return 0
+    done <<< "$_list"
+    return 1
+}
+
 # SCANS COMMAND_ASK_SCAN, NOT COMMAND_NO_LITERAL_TEXT (#5216, widened #6519).
 # extract_rm_targets() segments with qsplit(), which — like every
 # quote-tracking scan in this file — is driven one PHYSICAL LINE at a time and
@@ -12423,11 +12467,16 @@ if [[ "$COMMAND_RM_SCAN" == *"<<"* ]]; then
     END { printf "%s", mask_heredoc_bodies_selective(buf, 1, origcmd) }') || _mask_failed rm_scan_heredoc_mask "$?"
 fi
 if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
-    # Split from `| head -20` (#16331): the pipe handed the guard head's exit
-    # status, so a failed awk pass inside extract_rm_targets was invisible
-    # even once that function propagated it. Truncate separately below.
+    # #16331 split this off the old `| head -20` pipe so a failed awk pass
+    # inside extract_rm_targets propagates; #16878 removed the cut itself
+    # (see _target_list_over_limit()).
     RM_TARGETS=$(extract_rm_targets "$COMMAND_RM_SCAN") || _mask_failed extract_rm_targets "$?"
-    RM_TARGETS=$(printf '%s\n' "$RM_TARGETS" | head -20)
+    # Past the ceiling, deny rather than judge a prefix of the list. Like the
+    # protected-path rule below, this is unconditional: targets this loop has
+    # not judged include ones that rule exists for.
+    if _target_list_over_limit "$RM_TARGETS"; then
+        deny "BLOCKED: this command has more than ${_TARGET_JUDGE_MAX} rm targets (rm -r / rm -f), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible rm on a protected system path -- so the command is denied rather than allowed unchecked (#16878). Split it into several commands with at most ${_TARGET_JUDGE_MAX} rm targets each; every target of each part is then judged." "rm-target-limit"  # scan-reads: COMMAND_ASK_SCAN
+    fi
 
     for target in $RM_TARGETS; do
         # Strip the #8217 provenance mark (0x1E) the span pass prefixes onto
@@ -13296,9 +13345,17 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
-    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
+    # #16331 split this off the old `| head -20` pipe so a failed awk pass
+    # inside extract_write_targets propagates; #16878 removed the cut itself
+    # (see _target_list_over_limit()). Past the ceiling, deny rather than
+    # judge a prefix of the list -- but only where this loop can deny at all,
+    # which keeps the block's fail-open contract intact: with no managed
+    # worktree and no valid session pin, no target of this loop could deny,
+    # so nothing is left unjudged that would have mattered.
+    if _target_list_over_limit "$WRITE_TARGETS" && { _wt_isolation_in_play || _wt_pin_valid; }; then
+        deny "BLOCKED: this Bash command has more than ${_TARGET_JUDGE_MAX} write targets (> / >> / tee / sed -i / cp / mv / mkdir), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible write into the main repository checkout ('${_WT_MAIN_ROOT}') or into another session's worktree -- so the command is denied rather than allowed unchecked (#16878). Split it into several Bash commands with at most ${_TARGET_JUDGE_MAX} write targets each; every target of each part is then judged. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-target-limit"  # scan-reads: COMMAND_ASK_SCAN
+    fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
