@@ -2,6 +2,7 @@ hooks/gh-front-env.sh
 hooks/guard-background-subagents.sh
 hooks/guard-codex-bridge.sh
 hooks/guard-destructive-generic.sh
+hooks/guard-destructive-generic.sh.allowlist
 hooks/guard-destructive.sh
 hooks/guard-loom-workflow.sh
 hooks/guard-mcp-tools.sh
