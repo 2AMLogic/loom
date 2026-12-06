@@ -2169,11 +2169,16 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
+function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, pline) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
     qsplit_nops = 0
+    if (multiline_ops) {
+        split("", qsplit_seg_line)
+        pline = 1
+        qsplit_seg_line[1] = 1
+    }
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
     # the whole left operand at EVERY concatenation, so building `out` one
@@ -2270,8 +2275,10 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
                 # Reserve the slots for quoted data too, so a later operator
                 # is indexed by the actual segment it follows.
                 if (multiline_ops && index(inner, "\n")) {
-                    for (k = gsub(/\n/, "", inner); k > 0; k--)
+                    for (k = gsub(/\n/, "", inner); k > 0; k--) {
                         qsplit_op[++qsplit_nops] = "quoted-newline"
+                        qsplit_seg_line[qsplit_nops + 1] = ++pline
+                    }
                 }
                 i = ci + 1
                 continue
@@ -2304,16 +2311,19 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             k = i + 1
             while (k < ci) {
                 ch = C[k]
-                if (multiline_ops && ch == "\n") qsplit_op[++qsplit_nops] = "\n"
-                if (ch == ";") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; k++; run = k; continue }
+                if (multiline_ops && ch == "\n") {
+                    qsplit_op[++qsplit_nops] = "\n"
+                    qsplit_seg_line[qsplit_nops + 1] = ++pline
+                }
+                if (ch == ";") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; k++; run = k; continue }
                 if (ch == "&") {
-                    if (C[k + 1] == "&") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
+                    if (C[k + 1] == "&") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; k += 2; run = k; continue }
                     if (C[k + 1] == ">") { k++; continue }   # &> / &>> redirection (#16203, see header)
-                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; k++; run = k; continue
+                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; k++; run = k; continue
                 }
                 if (ch == "|") {
-                    if (C[k + 1] == "|") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; k += 2; run = k; continue }
-                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; k++; run = k; continue
+                    if (C[k + 1] == "|") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; k += 2; run = k; continue }
+                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; k++; run = k; continue
                 }
                 k++
             }
@@ -2389,6 +2399,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             # genuinely the escape character and the newline is genuinely
             # elided by the shell.
             ob_run(s, C, run, i)
+            if (multiline_ops) pline++
             i += 2
             run = i
             continue
@@ -2396,16 +2407,19 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
         # The rm scanner first joins continued physical lines, then uses the
         # operators from a separate qsplit call for each logical line.
         if (join_lines_only) { i++; continue }
-        if (multiline_ops && c == "\n") qsplit_op[++qsplit_nops] = "\n"
-        if (c == ";") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; i++; run = i; continue }
+        if (multiline_ops && c == "\n") {
+            qsplit_op[++qsplit_nops] = "\n"
+            qsplit_seg_line[qsplit_nops + 1] = ++pline
+        }
+        if (c == ";") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; i++; run = i; continue }
         if (c == "&") {
-            if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
+            if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; i += 2; run = i; continue }
             if (i < n && C[i + 1] == ">") { i++; continue }   # &> / &>> redirection (#16203, see header)
-            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
+            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; i++; run = i; continue
         }
         if (c == "|") {
-            if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
-            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
+            if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; i += 2; run = i; continue }
+            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; if (multiline_ops) qsplit_seg_line[qsplit_nops + 1] = pline; i++; run = i; continue
         }
         i++
     }
@@ -3896,9 +3910,10 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #      LEAK PLUGGED (#16850): leaving a shell-interpreter body visible also
 #      handed its `cd` to the per-segment cwd tracker of the write-target
 #      scan, which then resolved the text AFTER the heredoc against the inner
-#      directory. That text is now judged a second time, in an outer view
-#      with every body blanked; see the #16850 block above
-#      extract_write_targets().
+#      directory. That command is now judged a second time, in a scoped outer
+#      view where parser metadata brackets every closed heredoc body (including
+#      nested ones) with cwd save/restore boundaries; see the #16850 block
+#      above extract_write_targets().
 #
 #   2. Crafted false opener whose delimiter later appears. Opener detection
 #      (heredoc_delim_at()) runs on a single physical line, before qsplit()
@@ -4375,9 +4390,8 @@ function _hd_trailing_text(lines, closeat, nl,   j, t) {
 # scan (the END-block call below) -- so a write into the main checkout
 # inside an interpreter-fed heredoc body is no longer masked out of the
 # confinement check. Plain mask_heredoc_bodies() above is retained as the
-# reference primitive (identical minus the interpreter carve-out); its one
-# runtime caller is the OUTER-VIEW pass of the write-confinement scan
-# (#16850, see below).
+# reference primitive (identical minus the interpreter carve-out) but now
+# has no runtime caller.
 #
 # shell_only (#6353): an OPTIONAL second argument, forwarded verbatim to
 # is_interpreter_opener() -- see the header comment on that function for the
@@ -4421,16 +4435,18 @@ function _hd_trailing_text(lines, closeat, nl,   j, t) {
 # OUTER-VIEW RESCAN REQUEST (#16850, shell_only-only): an interpreter-fed body
 # is left visible here, and the write-target scan then reads it with its own
 # per-segment cwd tracker -- a `cd` INSIDE the body sets `curcwd`, which then
-# resolves every relative target in the text AFTER the heredoc, although the
-# outer shell never left its directory. When such a block has non-blank text
-# after its delimiter line, this sets _HD_TRAILING, and the scan asks
-# extract_write_targets() for one more pass over the OUTER view of the command
-# (every closed heredoc body blanked). Nothing is masked here and no line is
-# added, so no write inside the body can be hidden: the first scan is
-# byte-for-byte the pre-#16850 scan. Scoped to shell_only for the same reason
-# #7247 is: only the write-confinement scan resolves targets against a tracked
-# cwd, and the gh-api-rawfield check and the COMMAND_ASK_SCAN heredoc pass
-# keep their buffers byte-for-byte unchanged.
+# resolves every relative target in the text AFTER the heredoc (or after a
+# nested heredoc inside an enclosing body), although the enclosing shell never
+# left its directory. When such a block (including a nested one) has non-blank
+# text after its delimiter line within its enclosing range, this sets
+# _HD_TRAILING, and the scan asks extract_write_targets() for one more pass
+# over the scoped OUTER view of the command (parser metadata brackets every
+# closed heredoc body, recursively, with cwd save/restore boundaries). Nothing
+# is masked here and no line is added, so no write inside the body can be
+# hidden: the first scan is byte-for-byte the pre-#16850 scan. Scoped to
+# shell_only for the same reason #7247 is: only the write-confinement scan
+# resolves targets against a tracked cwd, and the gh-api-rawfield check and
+# the COMMAND_ASK_SCAN heredoc pass keep their buffers byte-for-byte unchanged.
 #
 # QUOTED-DELIMITER CAPTURE READ CHECK (#8156): `orig` is an OPTIONAL THIRD
 # argument -- the TRUE original command buffer. When it is non-empty, the
@@ -4455,15 +4471,14 @@ function _hd_trailing_text(lines, closeat, nl,   j, t) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
-    MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
-    # Per-call rescan request (#16850). Reset only for the one caller that can
-    # raise it; _HD_TRAILING stays 0 for every other caller, which never enters
-    # the branch below and pays nothing for the flag.
-    if (shell_only) _HD_TRAILING = 0
-    nl = split(s, lines, "\n")
-    if (nl == 0) return ""
-    for (i = 1; i <= nl; i++) {
+# _hd_scan_nested(lines, lo, hi, shell_only, depth) -- scan lines[lo..hi]
+# inside a visible interpreter-fed heredoc body for nested closed heredocs
+# that leave executable lines visible with non-blank text following their
+# delimiter INSIDE [lo..hi], setting _HD_TRAILING = 1 without mutating lines[].
+# Keeps the first-pass masked buffer byte-for-byte identical to pre-#16850.
+function _hd_scan_nested(lines, lo, hi, shell_only, depth,   i, j, line, trimmed, delim, delim_quoted, closeat, p, off, anylive) {
+    if (depth > 32) return
+    for (i = lo; i <= hi; i++) {
         line = lines[i]
         off = 1
         while (1) {
@@ -4475,7 +4490,52 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             delim_quoted = HEREDOC_DELIM_QUOTED
             if (delim == "") continue
             closeat = 0
-            for (j = i + 1; j <= nl; j++) {
+            for (j = i + 1; j <= hi; j++) {
+                trimmed = lines[j]
+                sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { closeat = j; break }
+            }
+            if (closeat == 0) continue
+            if (interpreter_opener_kind(line) == "structured") {
+                # Structured-interpreter body carries no shell cd.
+            } else if (!delim_quoted && !is_interpreter_opener(line, shell_only)) {
+                delete _HBEF_LIVE
+                _HBEF_DEPTH = 0
+                _HBEF_BTOPEN = 0
+                _heredoc_mark_live_lines(lines, i + 1, closeat)
+                anylive = 0
+                for (j = i + 1; j < closeat; j++) {
+                    if (_HBEF_LIVE[j]) { anylive = 1; break }
+                }
+                if (anylive && _hd_trailing_text(lines, closeat, hi))
+                    _HD_TRAILING = 1
+            } else if (is_interpreter_opener(line, shell_only)) {
+                if (_hd_trailing_text(lines, closeat, hi))
+                    _HD_TRAILING = 1
+                if (!_HD_TRAILING && closeat > i + 1)
+                    _hd_scan_nested(lines, i + 1, closeat - 1, shell_only, depth + 1)
+            }
+            i = closeat
+            break
+        }
+        if (_HD_TRAILING) return
+    }
+}
+function _mask_heredoc_range(lines, lo, hi, shell_only, orig, MASKC, depth,   i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, hasmarker, first, anylive) {
+    if (depth > 32) return
+    for (i = lo; i <= hi; i++) {
+        line = lines[i]
+        off = 1
+        while (1) {
+            p = index(substr(line, off), "<<")
+            if (p == 0) break
+            p = off + p - 1
+            off = p + 2
+            delim = heredoc_delim_at(line, p)
+            delim_quoted = HEREDOC_DELIM_QUOTED
+            if (delim == "") continue
+            closeat = 0
+            for (j = i + 1; j <= hi; j++) {
                 trimmed = lines[j]
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
@@ -4561,34 +4621,58 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 }
                 # A live line left visible can carry a `cd` (#17042), so text
                 # after this body needs the outer-view pass too.
-                if (anylive && !_HD_WRAP && _hd_trailing_text(lines, closeat, nl))
+                if (anylive && !_HD_WRAP && _hd_trailing_text(lines, closeat, hi))
                     _HD_TRAILING = 1
-            } else if (shell_only && is_interpreter_opener(line, shell_only) &&
-                       _hd_trailing_text(lines, closeat, nl)) {
-                # INTERPRETER-FED BODY, TEXT AFTER IT (#16850 -- see the OUTER-
-                # VIEW RESCAN REQUEST paragraph on this function). Every branch
-                # above requires !is_interpreter_opener() or hasmarker, so an
+            } else if (shell_only && is_interpreter_opener(line, shell_only)) {
+                # INTERPRETER-FED BODY (#16850 -- see the OUTER-VIEW RESCAN
+                # REQUEST paragraph on this function). Every branch above
+                # requires !is_interpreter_opener() or hasmarker, so an
                 # interpreter-fed body lands here fully visible. Its lines are
                 # live code for the INNER shell, yet the scan reads them with
                 # the cwd tracker it uses for the outer command: ask for the
-                # outer-view pass, which judges the text after the delimiter in
-                # the directory the outer shell is really in.
-                if (!_HD_WRAP) _HD_TRAILING = 1
+                # outer-view pass when non-blank text follows this delimiter
+                # OR follows a nested heredoc inside this body.
+                if (!_HD_WRAP) {
+                    if (_hd_trailing_text(lines, closeat, hi))
+                        _HD_TRAILING = 1
+                    else if (closeat > i + 1)
+                        _hd_scan_nested(lines, i + 1, closeat - 1, shell_only, depth + 1)
+                }
             }
-            # OUTER-VIEW SCOPING (#17042): bracket every body with an enter
-            # marker (prefixed to its first line) and a leave marker (in place
-            # of its delimiter line) so the write-target scan saves the cwd on
-            # entry and restores it on exit. A `cd` inside one body then stays
-            # inside that body: a later heredoc body, or any text after it, is
-            # judged in the directory the outer shell is really in.
-            if (_HD_WRAP && closeat > i + 1) {
-                lines[i + 1] = _HD_ENTER "\n" lines[i + 1]
-                lines[closeat] = _HD_LEAVE
+            # OUTER-VIEW SCOPING (#17042): record parser metadata (never in-band
+            # command text) on physical line numbers so the scoped pass saves
+            # cwd/pushd/subshell state on body entry and restores it on exit.
+            # Descend into visible interpreter-fed bodies so nested heredocs
+            # receive their own scope boundaries too.
+            if (_HD_WRAP) {
+                if (closeat > i + 1) {
+                    _HD_ENTER_AT[i + 1]++
+                    _HD_LEAVE_AT[closeat]++
+                }
+                _HD_DELIM_AT[closeat] = 1
+                if (shell_only && !hasmarker && is_interpreter_opener(line, shell_only) && closeat > i + 1) {
+                    _mask_heredoc_range(lines, i + 1, closeat - 1, shell_only, orig, MASKC, depth + 1)
+                }
             }
             i = closeat            # resume scanning after the delimiter line
             break
         }
     }
+}
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, MASKC) {
+    MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
+    # Per-call rescan request (#16850). Reset only for the one caller that can
+    # raise it; _HD_TRAILING stays 0 for every other caller, which never enters
+    # the branch below and pays nothing for the flag.
+    if (shell_only) _HD_TRAILING = 0
+    if (_HD_WRAP) {
+        split("", _HD_ENTER_AT)
+        split("", _HD_LEAVE_AT)
+        split("", _HD_DELIM_AT)
+    }
+    nl = split(s, lines, "\n")
+    if (nl == 0) return ""
+    _mask_heredoc_range(lines, 1, nl, shell_only, orig, MASKC, 0)
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
     return out
@@ -11932,18 +12016,22 @@ rm_scope_literal_same_command_resolve() {
 # for `cat <<'EOF' | bash`, and for an opener that never even reads its stdin
 # (`eval <<'EOF'`).
 #
-# The fix is a SECOND scan over the OUTER view of the command: every closed
-# heredoc body blanked by the plain mask_heredoc_bodies() primitive, which is
-# what this scan read before #5351. In that view the body has no segments, so
-# the text after the heredoc is resolved against the cwd the outer shell is
+# The fix is a SECOND scan over the scoped OUTER view of the command: the same
+# masking pass, plus parser metadata (never in-band command text) that records
+# enter/leave boundaries on every closed heredoc body, recursively for nested
+# heredocs (#17042). The scoped pass saves cwd/pushd/subshell state on body
+# entry and restores it on exit, so a `cd` inside one body stays inside that
+# body while a later heredoc body (shell-fed or structured-interpreter), any
+# interval after a nested heredoc inside an enclosing body, and the text after
+# the outer delimiter are all resolved against the cwd the enclosing shell is
 # really in. Two awk processes never share tracker state, so the second scan
 # can only ever ADD write targets to the ones the first printed: a write
 # INSIDE the body is still judged by the first scan exactly as before, and a
 # write AFTER the heredoc is now judged by both. It runs only when the first
-# scan reports an interpreter-fed body with non-blank text after its
-# delimiter (the one reserved line _HD_RESCAN_MARK, raised by the masker and
-# held back by _wt_scan_stripped()) -- a command with no heredoc pays nothing,
-# and a heredoc with nothing after it pays one output capture.
+# scan reports a visible heredoc body (including a nested one) with non-blank
+# text after its delimiter (the one reserved line _HD_RESCAN_MARK, raised by
+# the masker and held back by _wt_scan_stripped()) -- a command with no heredoc
+# pays nothing, and a heredoc with nothing after it pays one output capture.
 #
 # WHY AN ADDITIVE PASS AND NOT A RESTORE OF THE CWD. Restoring `curcwd` after
 # the body would be the exact model of a child shell, and would also lift the
@@ -12016,7 +12104,7 @@ extract_write_targets() {
     # extract_rm_targets() just above; a `return 0` here used to hand the
     # caller an empty list with a clean status (silent allow for every
     # worktree-write-confinement deny site).
-    local _wt_rc=0
+    local _wt_rc=0 _rescan_main=0 _rescan_hd=0 _rescan_dq=0
     # No heredoc anywhere in the command: no body can have moved the tracked
     # cwd, so the first scan keeps streaming straight to the caller exactly as
     # before #16850 -- no capture, no extra fork. The double-quoted-
@@ -12031,41 +12119,43 @@ extract_write_targets() {
         return "$_wt_rc"
     fi
     # A heredoc is in play, so a scan may end with the one reserved line that
-    # asks for the outer-view pass. Its output is captured to read that line;
-    # every target line is re-emitted verbatim, so the caller sees the same
-    # bytes as before.
+    # asks for the scoped outer-view pass. Run the base scans first in their
+    # original order, then run any requested outer-view rescans directly
+    # (wt_outer_view=1 never emits _HD_RESCAN_MARK, so no capture is needed).
     _wt_scan_stripped "$1" "$2" || _wt_rc=$?
-    # OUTER-VIEW RESCAN (#16850). The first scan read the body of an
-    # interpreter-fed heredoc (`bash <<'EOF' … EOF`) as live segments, and its
-    # cwd tracker carried a `cd` from inside the body on into the text AFTER
-    # the heredoc, which the outer shell runs in the directory it never left:
-    # a real out-of-worktree write there resolved against the inner directory
-    # and was silently ALLOWed. The same scanner now runs once more over the
-    # command as the outer shell reads it, every closed heredoc body blanked.
-    # The two scans never share awk process state, so this can only ever ADD
-    # write targets: a write INSIDE the body stays judged by the first scan,
-    # and a write AFTER the heredoc is judged by both. It runs only when the
-    # first scan reported such a body with text after it -- a command with no
-    # such heredoc, or one with nothing after it, pays nothing but the capture
-    # above.
-    if [[ "$_WT_RESCAN" == 1 ]]; then
-        _wt_scan_stripped "$1" "$2" outer || _wt_rc=$?
-    fi
+    _rescan_main=$_WT_RESCAN
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _wt_scan_stripped "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
-        if [[ "$_WT_RESCAN" == 1 ]]; then
-            _wt_scan_stripped "$_HD_SPAN_TEXT" "$2" outer || _wt_rc=$?
-        fi
+        _rescan_hd=$_WT_RESCAN
     fi
     # A third text over the same scanner (#16823): the live substitutions that
     # hide behind a double quote, which the first scan cannot see through.
     dq_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _wt_scan_stripped "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
-        if [[ "$_WT_RESCAN" == 1 ]]; then
-            _wt_scan_stripped "$_DQ_SPAN_TEXT" "$2" outer || _wt_rc=$?
-        fi
+        _rescan_dq=$_WT_RESCAN
+    fi
+    # OUTER-VIEW RESCAN (#16850, #17042). The first scan read the body of an
+    # interpreter-fed heredoc (`bash <<'EOF' … EOF`) as live segments, and its
+    # cwd tracker carried a `cd` from inside the body on into the text AFTER
+    # the heredoc (or after a nested heredoc inside an enclosing body), which
+    # the enclosing shell runs in the directory it never left: a real
+    # out-of-worktree write there resolved against the inner directory and was
+    # silently ALLOWed. The same scanner now runs once more over the scoped
+    # outer view, where parser metadata brackets every closed heredoc body
+    # (recursively) with cwd save/restore boundaries. The two scans never share
+    # awk process state, so this can only ever ADD write targets: a write
+    # INSIDE the body stays judged by the first scan, and a write AFTER the
+    # heredoc is judged by both.
+    if [[ "$_rescan_main" == 1 ]]; then
+        _extract_write_targets_scan "$1" "$2" outer || _wt_rc=$?
+    fi
+    if [[ "$_rescan_hd" == 1 ]]; then
+        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" outer || _wt_rc=$?
+    fi
+    if [[ "$_rescan_dq" == 1 ]]; then
+        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" outer || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
@@ -12144,7 +12234,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_depth = 0; hd_depth = 0   # #12082 subshell / pushd stacks
+        sw_depth = 0; sw_pending = 0; pd_depth = 0; hd_depth = 0; hd_line = 0   # #12082 subshell / pushd / #17042 heredoc stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
         _HD_TRAILING = 0                             # #16850 outer-view rescan request
     }
@@ -12193,27 +12283,21 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
         #
-        # OUTER VIEW (#16850): with wt_outer_view set, this same scan reads the
-        # command the way the OUTER shell does -- the same masking as the
-        # first scan, but with every closed heredoc body bracketed by enter /
-        # leave markers (#17042) that save and restore the cwd tracker, so a
-        # `cd` of one body stays scoped to that body while a later body
-        # (shell-fed or structured-interpreter) and the text after it are
-        # still scanned in the outer cwd. extract_write_targets()
-        # runs it as a SECOND, independent scan when the first found an
-        # interpreter-fed body with text after it: the first read the body as
-        # live segments, so a `cd` inside it moved the per-segment cwd
-        # tracker, and the write AFTER the heredoc -- which the outer shell
-        # runs in the directory it never left -- was resolved against a
-        # directory it never entered. The two scans never share awk process
-        # state, so the second can only ever ADD write targets to the first:
-        # a write INSIDE the body is still judged by the first scan exactly as
-        # before, and a write after the heredoc is judged by the second
-        # against the outer cwd. This is the same "second pass, never an
-        # append" shape #8035 uses for heredoc_unquoted_subst_spans():
-        # appending the two texts would share the tracker of one scan and
-        # reopen the very leak.
-        _HD_ENTER = "__loom_heredoc_enter__"; _HD_LEAVE = "__loom_heredoc_leave__"
+        # OUTER VIEW (#16850, #17042): with wt_outer_view set, this same scan
+        # reads the command the way the enclosing shell does -- the same
+        # masking as the first scan, plus parser metadata (_HD_ENTER_AT /
+        # _HD_LEAVE_AT / _HD_DELIM_AT keyed by physical line number, never
+        # in-band command text) for every closed heredoc body, recursively for
+        # nested heredocs. The scoped pass saves cwd/pushd/subshell state on
+        # body entry and restores it on exit, so a `cd` inside one body stays
+        # scoped to that body while a later body (shell-fed or structured-
+        # interpreter), any interval after a nested heredoc inside an enclosing
+        # body, and the text after the outer delimiter are all scanned in the
+        # enclosing cwd. extract_write_targets() runs it as a SECOND,
+        # independent scan when the first found a visible heredoc body with
+        # text after its delimiter (including a nested one): the two scans
+        # never share awk process state, so the second can only ever ADD write
+        # targets to the first.
         _HD_WRAP = wt_outer_view ? 1 : 0
         buf = mask_heredoc_bodies_selective(buf, 1)
         $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
@@ -12264,12 +12348,6 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # the cwd they really ran in. An unmatched `)` restore below can
             # still replace it with the pre-group cwd (a real restore).
             if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
-            # Outer-view heredoc bracket markers (#17042): scope the cwd of each body.
-            if (seg == _HD_ENTER) { hd_depth++; hd_stack[hd_depth] = curcwd; hd_pd[hd_depth] = pd_depth; continue }
-            if (seg == _HD_LEAVE) {
-                if (hd_depth > 0) { curcwd = hd_stack[hd_depth]; pd_depth = hd_pd[hd_depth]; hd_depth-- }
-                continue
-            }
 
             # GROUPING OPENERS AND CLOSERS AROUND A `cd` (#12082). The cd
             # tracker below only fires when the segment WORD is `cd`, so
@@ -12287,6 +12365,36 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             if (sw_pending > 0) {
                 while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
+            }
+            # Outer-view heredoc scope boundaries (#17042): driven solely by
+            # parser metadata (_HD_ENTER_AT / _HD_LEAVE_AT / _HD_DELIM_AT) from
+            # mask_heredoc_bodies_selective() and qsplit_seg_line[], never by
+            # matching command text, and consumed ONLY in the scoped pass.
+            if (wt_outer_view) {
+                seg_line = qsplit_seg_line[i]
+                while (hd_line < seg_line) {
+                    hd_line++
+                    for (_h = 0; _h < _HD_LEAVE_AT[hd_line]; _h++) {
+                        if (hd_depth > 0) {
+                            curcwd = hd_stack[hd_depth]
+                            pd_depth = hd_pd[hd_depth]
+                            for (_k = 1; _k <= pd_depth; _k++) pd_stack[_k] = hd_pd_snap[hd_depth, _k]
+                            sw_depth = hd_sw[hd_depth]
+                            for (_k = 1; _k <= sw_depth; _k++) sw_stack[_k] = hd_sw_snap[hd_depth, _k]
+                            sw_pending = 0
+                            hd_depth--
+                        }
+                    }
+                    for (_h = 0; _h < _HD_ENTER_AT[hd_line]; _h++) {
+                        hd_depth++
+                        hd_stack[hd_depth] = curcwd
+                        hd_pd[hd_depth] = pd_depth
+                        for (_k = 1; _k <= pd_depth; _k++) hd_pd_snap[hd_depth, _k] = pd_stack[_k]
+                        hd_sw[hd_depth] = sw_depth
+                        for (_k = 1; _k <= sw_depth; _k++) hd_sw_snap[hd_depth, _k] = sw_stack[_k]
+                    }
+                }
+                if (_HD_DELIM_AT[seg_line]) continue
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
@@ -12888,12 +12996,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # confirmed.
             emit_redirs(curcwd)
         }
-        # The masker left an interpreter-fed heredoc body visible with text
-        # after it (#16850). Say so on the one reserved line;
+        # The masker left a visible heredoc body with trailing text after its
+        # delimiter (#16850, #17042). Say so on the one reserved line;
         # _wt_scan_stripped() holds it back and extract_write_targets()
-        # answers it with the outer-view scan. Every target this scan found
-        # has already been printed above. The outer view masks with the plain
-        # primitive, which never raises the flag, so it asks for nothing.
+        # answers it with the scoped outer-view scan. Every target this scan
+        # found has already been printed above. In the outer view _HD_WRAP is
+        # 1, so the masker never raises _HD_TRAILING and asks for nothing.
         if (_HD_TRAILING) print hd_rescan_mark
     }'
 }
@@ -13999,9 +14107,10 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
-    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
+    # Evaluate EVERY extracted write target (#17042): do not truncate with
+    # `head -20`, or an outer-view rescan (or a command with >20 writes) could
+    # push a real write target past the cut and silently allow it.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

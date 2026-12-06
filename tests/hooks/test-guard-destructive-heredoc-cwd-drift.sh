@@ -291,11 +291,16 @@ check50 "write-confinement (#16850 cost): the reproduction runs exactly ONE oute
     "1" "$(count50_outer "$(hd50 "bash <<'EOF'" "cd /tmp" "EOF" "cat > \"$P50/evil.sh\"")")"
 check50 "write-confinement (#16850 cost): a cd'ing body with a harmless write after it runs exactly ONE outer-view scan" \
     "1" "$(count50_outer "$(hd50 "bash <<'EOF'" "cd /tmp" "EOF" "cat > notes.txt")")"
+check50 "write-confinement (#17042 cost): a nested heredoc with nothing after inner or outer delimiter runs NO outer-view scan" \
+    "0" "$(count50_outer "$(hd50 "bash <<'OUTER'" "bash <<'INNER'" "cd /tmp" "INNER" "OUTER")")"
+check50 "write-confinement (#17042 cost): a nested heredoc with text between inner and outer delimiters runs ONE outer-view scan" \
+    "1" "$(count50_outer "$(hd50 "bash <<'OUTER'" "bash <<'INNER'" "cd src" "INNER" "cat > note.txt" "OUTER")")"
 rm -rf "$C50_DIR"
 
 # --- #17042: a later heredoc body is judged in the OUTER cwd ----------------
-# The outer view brackets each body with cwd save/restore markers, so a `cd`
-# inside one heredoc body never moves the cwd of a later body or opaque write.
+# The outer view records parser metadata on closed heredoc bodies (recursively
+# for nested bodies) so a `cd` inside one body never moves the cwd of a later
+# body, an enclosing body interval, or an opaque write.
 assert50_deny_reason "write-confinement (#17042): a second shell-fed heredoc after a cd'ing one is judged in the outer cwd — denies" \
     "$(hd50 "bash <<'A'" "cd /tmp" "A" "bash <<'B'" "cat > ../../evil.sh" "B")" \
     'evil\.sh.*worktree-isolation bypass'
@@ -312,14 +317,70 @@ assert50_deny_reason "write-confinement (#17042): a python3 opaque-write heredoc
 assert50_deny_reason "write-confinement (#17042): a cd inside an unquoted cat <<EOF live line no longer moves the cwd of the text after it" \
     "$(hd50 "cat <<EOF" 'cd /tmp && echo $(echo hi)' "EOF" "cat > ../../evil.sh")" \
     'evil\.sh.*worktree-isolation bypass'
-C17042_OUT=$(run_guard_in_worktree "$(hd50 "bash <<'A'" "cd /tmp" "A" "bash <<'B'" "cat > notes.txt" "B")" "$WT50_DIR") || true
-TOTAL=$((TOTAL + 1))
-if echo "$C17042_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#17042): an in-worktree write in a later heredoc stays allowed"
-    echo -e "       Got: $C17042_OUT"
-else
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#17042): an in-worktree write in a later heredoc stays allowed"
-fi
+assert_allow_in_worktree "write-confinement (#17042): an in-worktree write in a later heredoc stays allowed" \
+    "$(hd50 "bash <<'A'" "cd /tmp" "A" "bash <<'B'" "cat > notes.txt" "B")" "$WT50_DIR"
+
+# --- #17042 finding 1: every extracted write target reaches the decision loop ---
+# An outer-view rescan (or >20 writes in one command) must never push an
+# existing substitution-scan target or a final trailing target past a cap.
+# shellcheck disable=SC2016  # $(...) is literal target command text
+assert50_deny_reason "write-confinement (#17042): final dq-subst target after a cd'ing heredoc and 12 writes still reaches the decision loop — denies" \
+    "$(hd50 "bash <<'A'" "cd /tmp" "A" \
+        "cat > f1.txt; cat > f2.txt; cat > f3.txt; cat > f4.txt; cat > f5.txt; cat > f6.txt" \
+        "cat > f7.txt; cat > f8.txt; cat > f9.txt; cat > f10.txt; cat > f11.txt; cat > f12.txt" \
+        'echo "$(cat > ../../evil.sh)"')" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): final write after >20 harmless writes following a cd'ing heredoc still denies" \
+    "$(hd50 "bash <<'A'" "cd /tmp" "A" \
+        "cat > f1.txt; cat > f2.txt; cat > f3.txt; cat > f4.txt; cat > f5.txt; cat > f6.txt; cat > f7.txt" \
+        "cat > f8.txt; cat > f9.txt; cat > f10.txt; cat > f11.txt; cat > f12.txt; cat > f13.txt; cat > f14.txt" \
+        "cat > f15.txt; cat > f16.txt; cat > f17.txt; cat > f18.txt; cat > f19.txt; cat > f20.txt; cat > f21.txt" \
+        "cat > ../../evil.sh")" \
+    'evil\.sh.*worktree-isolation bypass'
+# shellcheck disable=SC2016  # $(...) is literal target command text
+assert_allow_in_worktree "write-confinement (#17042): 12 in-worktree writes + cd'ing heredoc + in-worktree dq-subst final target allows" \
+    "$(hd50 "bash <<'A'" "cd /tmp" "A" \
+        "cat > f1.txt; cat > f2.txt; cat > f3.txt; cat > f4.txt; cat > f5.txt; cat > f6.txt" \
+        "cat > f7.txt; cat > f8.txt; cat > f9.txt; cat > f10.txt; cat > f11.txt; cat > f12.txt" \
+        'echo "$(cat > summary.txt)"')" "$WT50_DIR"
+
+# --- #17042 finding 2: nested heredoc scope boundaries (interval between delimiters) ---
+assert50_deny_reason "write-confinement (#17042): write between nested INNER and OUTER delimiters is judged in enclosing cwd — denies" \
+    "$(hd50 "bash <<'OUTER'" "bash <<'INNER'" "cd /tmp" "INNER" "cat > ../../evil.sh" "OUTER")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): relative cd src/sub inside nested INNER does not hide ../../evil.sh before OUTER — denies" \
+    "$(hd50 "bash <<'OUTER'" "bash <<'INNER'" "cd src/sub" "INNER" "cat > ../../evil.sh" "OUTER")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): outer body cd to main checkout is restored after nested INNER cd /tmp — denies" \
+    "$(hd50 "bash <<'OUTER'" "cd \"$P50\"" "bash <<'INNER'" "cd /tmp" "INNER" "cat > evil.sh" "OUTER")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): triple-nested heredoc restores enclosing cwd between L3 and L2 — denies" \
+    "$(hd50 "bash <<'L1'" "bash <<'L2'" "bash <<'L3'" "cd /tmp" "L3" "cat > ../../evil.sh" "L2" "L1")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): nested python3 opaque-write heredoc after nested cd'ing heredoc inside main-cwd outer body denies" \
+    "$(hd50 "cd \"$P50\" && bash <<'OUTER'" "bash <<'INNER'" "cd /tmp" "INNER" "python3 - <<'P'" "open(\"evil.sh\", \"w\").write(\"x\")" "P" "OUTER")" \
+    'interpreter heredoc.*performs a file write'
+assert_allow_in_worktree "write-confinement (#17042): harmless nested heredoc (cd src inside INNER, cat > note.txt before OUTER) allows" \
+    "$(hd50 "bash <<'OUTER'" "bash <<'INNER'" "cd src" "INNER" "cat > note.txt" "OUTER")" "$WT50_DIR"
+assert_allow_in_worktree "write-confinement (#17042): nested heredoc restores enclosing body's /tmp cwd (not worktree root) — allows" \
+    "$(hd50 "bash <<'OUTER'" "cd /tmp" "bash <<'INNER'" "cd /var" "INNER" "cat > ../../evil.sh" "OUTER")" "$WT50_DIR"
+
+# --- #17042 finding 3: parser metadata only — user-supplied text cannot mutate scope stack ---
+assert50_deny_reason "write-confinement (#17042): literal __loom_heredoc_leave__ inside heredoc body cannot prematurely pop scope stack — denies" \
+    "$(hd50 "bash <<'EOF'" "cd /tmp" "__loom_heredoc_leave__" "cd /tmp" "EOF" "cat > ../../evil.sh")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): literal __loom_heredoc_enter__ inside heredoc body cannot push an extra scope frame — denies" \
+    "$(hd50 "bash <<'EOF'" "__loom_heredoc_enter__" "cd /tmp" "EOF" "cat > ../../evil.sh")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): literal __loom_heredoc_enter__/__loom_heredoc_leave__ in plain command text (first pass) cannot mutate cwd — denies" \
+    "$(hd50 "__loom_heredoc_enter__" "cd \"$P50\"" "__loom_heredoc_leave__" "cat > evil.sh")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): heredoc delimiter literally named cd is skipped as delimiter metadata, not run as cd HOME — denies" \
+    "$(hd50 "bash <<'cd'" "echo hi" "cd" "cat > ../../evil.sh")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): line continuation immediately before heredoc delimiter still restores outer cwd — denies" \
+    "$(hd50 "bash <<'EOF'" "cd /tmp \\" "EOF" "cat > ../../evil.sh")" \
+    'evil\.sh.*worktree-isolation bypass'
 
 rm -rf "$WT50_REPO"
 

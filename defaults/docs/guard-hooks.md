@@ -1409,16 +1409,19 @@ the bare `cat > ../../evil.sh` denied; the file lands two levels above the
 worktree, in the main checkout. `pushd`, a relative `cd a/b`,
 `cat <<'EOF' | bash` and an opener that never reads its stdin (`eval <<'EOF'`)
 moved it the same way. `extract_write_targets()` now runs the same scanner a
-second time over the **outer view** of the command — every closed heredoc body
-bracketed by markers that save the cwd on entry and restore it on exit
-(#17042), so a `cd` inside one body stays inside that body — whenever the first
-scan found a shell-fed heredoc (or an unquoted heredoc with a live body line)
-with non-blank text after its delimiter. The second scan shares no state with
-the first, so it can only add targets: a write *inside* a body keeps its
-verdict from the first scan, and a write *after* the heredoc — in the text
-that follows it, or inside a *later* shell-fed or structured-interpreter
-(`python3 - <<'P'`) heredoc body — is judged in the outer directory as well as
-the drifted one. It is additive on purpose. The
+second time over the **outer view** of the command — using parser metadata
+(never in-band command text) to bracket every closed heredoc body, recursively
+for nested heredocs (#17042), saving the cwd/`pushd`/subshell state on body
+entry and restoring it on exit so a `cd` inside one body stays inside that
+body — whenever the first scan found a shell-fed heredoc (or an unquoted
+heredoc with a live body line), including a nested one, with non-blank text
+after its delimiter within its enclosing range. The second scan shares no state
+with the first, so it can only add targets, and every extracted write target
+reaches the decision loop: a write *inside* a body keeps its verdict from the
+first scan, and a write *after* a heredoc — in the text that follows it,
+between a nested inner delimiter and its enclosing outer delimiter, or inside a
+*later* shell-fed or structured-interpreter (`python3 - <<'P'`) heredoc body —
+is judged in the enclosing directory as well as the drifted one. It is additive on purpose. The
 scan cannot prove the body ran in a child — `source`/`.`/`eval`-fed bodies, an
 unresolvable opener, or a `bash` shadowed by a shell function run it in the
 outer shell, where the `cd` is real — so the inner directory is never
