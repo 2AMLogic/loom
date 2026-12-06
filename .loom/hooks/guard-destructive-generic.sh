@@ -12954,6 +12954,7 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
     # word-splits AND globs, so one record can yield many items. Expanding once
     # into an array (same expansion the loop used) lets the ceiling apply to
     # what is judged, not to the record count.
+    # shellcheck disable=SC2206  # intentional: same word-split + glob the loop always did
     _rm_items=( $RM_TARGETS )
     if [[ "${#_rm_items[@]}" -gt "$_TARGET_JUDGE_MAX" ]]; then
         deny "BLOCKED: this command has more than ${_TARGET_JUDGE_MAX} rm targets (rm -r / rm -f), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible rm on a protected system path -- so the command is denied rather than allowed unchecked (#16878). Split it into several commands with at most ${_TARGET_JUDGE_MAX} rm targets each; every target of each part is then judged." "rm-target-limit"  # scan-reads: COMMAND_ASK_SCAN
