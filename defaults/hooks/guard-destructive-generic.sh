@@ -8475,13 +8475,20 @@ mask_catastrophic_forloop_wordlist() {
 #      unmasked by this pass and stays hard-denied (mirrors the accepted-gap
 #      convention documented on mask_catastrophic_var_assignment() above).
 #   2. QUOTE-AWARE: tracks single-/double-quote state across the WHOLE
-#      (possibly multi-line) buffer exactly like mask_comment() does, so a
+#      (possibly multi-line) buffer the way mask_comment() does, so a
 #      `#` that merely LOOKS like a line-start because it sits on its own
 #      physical line, but is actually still inside an unterminated quoted
 #      span from a PRIOR line, is never treated as a comment — it stays
-#      fully visible to the raw scan and still denies. Same accepted
-#      simplification as mask_comment()/mask_gt(): no backslash-escaped-quote
-#      modeling.
+#      fully visible to the raw scan and still denies. A backslash-escaped
+#      quote inside a span IS modeled (#16928): within `"…"` and within
+#      `$'…'` a backslash escapes the next character, so `\"` and `\'` do
+#      not end the span. Ending the span early there let this pass take a
+#      `#`-led line that was still quoted data for a whole-line comment and
+#      drop it together with the live text after the real closing quote. A
+#      plain `'…'` span gives a backslash no meaning and is tracked as
+#      before, and `$'` opens an ANSI-C span only where bash reads one: the
+#      `$` is neither backslash-escaped nor the second half of a `$$` (PID)
+#      pair.
 #   3. HEREDOC-CONSERVATIVE: fails closed (does nothing) for the WHOLE buffer
 #      whenever a `<<` heredoc redirect appears anywhere in it, rather than
 #      attempting to reason about heredoc body boundaries or interpreter-fed
@@ -8492,6 +8499,26 @@ mask_catastrophic_forloop_wordlist() {
 #      exactly like a plain (non-interpreter) heredoc body line does today.
 mask_catastrophic_comment_lines() {
     printf '%s' "$1" | awk '
+    function ansi_opens(s, i,    j, k, m) {
+        # s[i] is "$" and s[i+1] is a single quote: would bash open an
+        # ANSI-C string there? Only when this `$` starts an expansion of
+        # its own, i.e. it is neither backslash-escaped nor the second half
+        # of a `$$` (PID) pair. Walk the run of `\` and `$` characters that
+        # ends at this `$` the way bash reads it, left to right: a backslash
+        # takes the next character with it, `$$` is one unit, and a `$`
+        # before anything else stands alone as a literal. The `$` at i
+        # opens a string exactly when the run before it splits into whole
+        # units (k lands past its end) instead of pairing with it.
+        j = i
+        while (j > 1 && (substr(s, j - 1, 1) == "\\" || substr(s, j - 1, 1) == "$")) j--
+        k = j
+        m = i - 1
+        while (k < m) {
+            if (substr(s, k, 1) == "\\" || substr(s, k + 1, 1) == "$") k += 2
+            else k += 1
+        }
+        return (k != m)
+    }
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -8509,11 +8536,18 @@ mask_catastrophic_comment_lines() {
             out = ""
             n = length(s)
             i = 1
-            mode = 0      # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+            mode = 0      # 0 = unquoted, 1 = single-quoted, 2 = double-quoted,
+                          # 3 = ANSI-C single-quoted ($ before the quote)
             atline = 1    # true at buffer start and right after an unquoted \n
             while (i <= n) {
                 c = substr(s, i, 1)
                 if (mode == 0) {
+                    if (c == "$" && substr(s, i + 1, 1) == SQ && ansi_opens(s, i)) {
+                        # A dollar that starts an expansion opens an ANSI-C
+                        # string: a single-quoted span in which a backslash
+                        # DOES escape the next character (mode 3).
+                        mode = 3; out = out c SQ; atline = 0; i += 2; continue
+                    }
                     if (c == SQ) { mode = 1; out = out c; atline = 0; i++; continue }
                     if (c == DQ) { mode = 2; out = out c; atline = 0; i++; continue }
                     if (c == "\n") { out = out c; atline = 1; i++; continue }
@@ -8531,13 +8565,22 @@ mask_catastrophic_comment_lines() {
                     continue
                 }
                 if (mode == 1) {
+                    # A plain single-quoted span: no escapes, a backslash is
+                    # an ordinary character.
                     if (c == SQ) mode = 0
                     out = out c
                     i++
                     continue
                 }
-                # mode == 2 (double-quoted)
-                if (c == DQ) mode = 0
+                # mode == 2 (double-quoted) or 3 (ANSI-C single-quoted). In
+                # both a backslash escapes the next character, so an escaped
+                # quote does not end the span (#16928): consume the pair.
+                if (c == "\\") {
+                    out = out c substr(s, i + 1, 1)
+                    i += 2
+                    continue
+                }
+                if ((mode == 2 && c == DQ) || (mode == 3 && c == SQ)) mode = 0
                 out = out c
                 i++
             }
