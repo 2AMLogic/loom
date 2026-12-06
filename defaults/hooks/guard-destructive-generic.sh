@@ -11940,7 +11940,7 @@ _extract_write_targets_scan() {
 #
 # Only a word of at least one byte before a `<` is split, so no piece is ever
 # empty and the first is the operand that was hidden.
-function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, run, SQ, DQ, C) {
+function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, run, depth, SQ, DQ, C) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     P[1] = tok
@@ -11975,6 +11975,21 @@ function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, ru
         }
         if (c == SQ) { mode = 1; run = 0; continue }
         if (c == DQ) { mode = 2; run = 0; continue }
+        if (c == "$" && i < n && C[i + 1] == "{") {
+            # A parameter expansion (`${v#<p>}`, `${v%>x}`, `${v:-<d>}`) is
+            # ONE word part: the `<` / `>` inside it is a pattern or default
+            # byte, never a redirection, so skip to the matching `}` (nesting
+            # counted, a backslash-escaped brace ignored). An unterminated
+            # `${` runs to the end of the token and splits nothing.
+            depth = 0
+            for (; i <= n; i++) {
+                if (C[i] == "\\") { i++; continue }
+                if (C[i] == "{") depth++
+                else if (C[i] == "}" && --depth == 0) break
+            }
+            run = 0
+            continue
+        }
         if (c != "<" && c != ">") { run = 0; continue }
         if (run) continue
         if (first == 0) {

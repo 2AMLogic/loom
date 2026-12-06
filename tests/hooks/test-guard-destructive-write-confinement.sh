@@ -2640,6 +2640,28 @@ rm -rf "$_16876_OT_DIR"
 unset _16876_OT_DIR _16876_OT_ENV _16876_p2 _16876_p8 _16876_w2 _16876_w8
 unset -f _16876_otawk_work
 
+# --- parameter-expansion patterns keep their `<` / `>` (review of #16927) ---
+# `${v#<p>}` is a prefix pattern, not a redirection: it must not be split.
+assert_allow "write-confinement (#16876): printf with a \${v#<p>} prefix-removal pattern allows" \
+    "value='<p>hello'; printf '%s\\n' \${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): printf with a \${v%>x} suffix-removal pattern allows" \
+    "value='a>x'; printf '%s\\n' \${value%>x}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): printf with a \${v:-<d>} default allows" \
+    "printf '%s\\n' \${value:-<d>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to /tmp with a \${v#<p>} pattern in the destination allows" \
+    "cp /tmp/a /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): mv to /tmp with a \${v#<p>} pattern in the destination allows" \
+    "mv /tmp/a /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): tee to /tmp with a \${v#<p>} pattern allows" \
+    "echo x | tee /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): sed -i on /tmp with a \${v#<p>} pattern allows" \
+    "sed -i s/a/b/ /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): mkdir in /tmp with a \${v#<p>} pattern allows" \
+    "mkdir /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+# The expansion is skipped, not the rest of the word: a real operator after it still splits.
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued after a \${v} expansion still denies naming the destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh\${x}< /dev/null" "defaults/hooks/p\\.sh" "$WT_LINKED_DIR"
+
 # --- the category toggle still switches the whole check off ---
 assert_allow_env "write-confinement (#16876): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with '< /dev/null' glued to the destination allows" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "$WT_LINKED_DIR"
