@@ -617,6 +617,12 @@ assert_guard_parse "a hash following an escaped space is inside a word" \
     "echo \$'one; two; \$(example)' word\\ #don't" '2 0'
 assert_guard_parse "a hash attached to a substitution is inside the same word" \
     "echo \$'one; two; \$(example)' \$(echo ok)#don't" '2 0'
+assert_guard_parse "ordinary quotes after the PID parameter keep semicolons literal" \
+    "printf '%s\\n' \$\$'\\' 'one; two; three\\'" '0 0'
+assert_guard_parse "the third dollar after a PID parameter opens an ANSI-C quote" \
+    "printf '%s\\n' \$\$\$'one; two; \$(example) don\\'t'" '0 0'
+assert_guard_parse "an escaped first dollar leaves the second dollar free to open an ANSI-C quote" \
+    "printf '%s\\n' \\\$\$'one; two; \$(example) don\\'t'" '0 0'
 
 # --- (be) UNCHANGED-VERDICT PIN, genuinely unterminated: no `'` ever closes
 # the ANSI-C span (bash reports "unexpected EOF" and runs NOTHING). The

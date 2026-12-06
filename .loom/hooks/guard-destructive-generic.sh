@@ -2187,8 +2187,9 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # (The last one needs mask_ws() to tokenize the rest of the line correctly
 # too, so it only denies once #16834 has landed as well -- see LOCKSTEP.)
 #
-# The rule: a `'` opened directly after an unescaped `$` starts an ANSI-C
-# span, and the closer scan asks that span the same even/odd backslash-parity
+# Bash consumes each unescaped dollar pair as its PID parameter. A remaining
+# dollar directly followed by a single quote opens an ANSI-C span.
+# The closer scan asks that span the same even/odd backslash-parity
 # question it already asks a double-quoted span (#8166) -- an odd run behind a
 # candidate quote means escaped data, so the scan keeps going. The `$` itself
 # must have even parity behind it: `\$'a\'b'` is an ESCAPED dollar followed by
@@ -2241,6 +2242,7 @@ function has_open_quote(seg, from,   C, n, i, c, ctx, stack, depth, word_start, 
             continue
         }
         if (c == "`") { stack[++depth] = "`"; word_start = 0; continue }
+        if (c == "$" && C[i + 1] == "$") { i++; word_start = 0; continue }
         if (c == "$" && C[i + 1] == "(") {
             stack[++depth] = "$("
             word_start = 1
@@ -2300,17 +2302,14 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
     i = 1
     while (i <= n) {
         c = C[i]
+        # Consume the PID parameter before looking for a dollar-quoted span.
+        if (c == "$" && C[i + 1] == "$") { i += 2; continue }
+        ansic = ansic_aware && c == "$" && C[i + 1] == SQ
+        if (ansic) { qsplit_saw_ansic = 1; c = C[++i] }
         if (c == DQ || c == SQ) {
             qc = c
             ci = 0
             scanfrom = i + 1
-            # Only an unescaped dollar opens an ANSI-C span (#16844).
-            ansic = 0
-            if (ansic_aware && qc == SQ && C[i - 1] == "$") {
-                bs = 0
-                for (bk = i - 2; bk >= 1 && C[bk] == "\\"; bk--) bs++
-                if (bs % 2 == 0) { ansic = 1; qsplit_saw_ansic = 1 }
-            }
             while (1) {
                 ci = 0
                 for (j = scanfrom; j <= n; j++) {
@@ -2465,7 +2464,8 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
             i += 2
             continue
         }
-        if (c == "\\" && i < n && (C[i + 1] == DQ || C[i + 1] == SQ)) {
+        # An escaped dollar is literal too, so it cannot start a PID pair or ANSI-C span.
+        if (c == "\\" && i < n && (C[i + 1] == DQ || C[i + 1] == SQ || C[i + 1] == "$")) {
             # ESCAPED QUOTE (#8025 -- MUST stay BELOW the `\\` pair branch
             # directly above, so backslash parity is already settled by the
             # time this is reached). Only a backslash with EVEN parity behind
@@ -3254,8 +3254,8 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # a backslash-quote is not the closer. Mode 1 is right for an ORDINARY
 # '"'"'…'"'"' value -- a backslash is literal there -- and stays parity-free,
 # for the reason qsplit()'"'"'s #8166 comment gives. A quote opened directly
-# after an UNESCAPED `$` starts a dollar-quoted value instead and enters
-# mode 3, where a backslash consumes the byte after it.
+# after an unescaped dollar outside a PID pair starts a dollar-quoted value
+# and enters mode 3, where a backslash consumes the byte after it.
 #
 # Measured before this (#16844): with X set to a dollar-quoted a, backslash-
 # quote, b (`X=$'"'"'a\'"'"'b'"'"'`), `cat > "<main>/f"` and
@@ -3279,7 +3279,7 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # returns the pre-fix length. This also applies if an ordinary quote remains
 # open in the same word or in a later argument.
 #
-function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq, used3) {
+function match_assignword(seg,   n, i, c, following, mode, ansic, valeq, used3) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
     valeq = RSTART + RLENGTH   # first byte of the value
@@ -3293,16 +3293,18 @@ function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq, used3) {
             if (mode == 0) {
                 if (c == SQ) { mode = 1; i++; continue }
                 if (c == DQ) { mode = 2; i++; continue }
-                # ANSI-C (#16844): a dollar directly followed by a single
-                # quote opens a dollar-quoted value -- but only when the
-                # dollar itself is UNESCAPED (even backslash parity behind
-                # it). An escaped dollar is a plain byte and the quote after
-                # it opens an ORDINARY single-quoted value, which mode 1
-                # reads correctly.
-                if (ansic && c == "$" && i < n && substr(seg, i + 1, 1) == SQ) {
-                    bs = 0
-                    for (bk = i - 1; bk >= 1 && substr(seg, bk, 1) == "\\"; bk--) bs++
-                    if (bs % 2 == 0) { mode = 3; used3 = 1; i += 2; continue }
+                # Consume escaped backslashes, escaped dollars and PID pairs
+                # left to right. Only a remaining dollar can introduce mode 3.
+                if (ansic && (c == "\\" || c == "$")) {
+                    following = substr(seg, i + 1, 1)
+                    if (following == "$" || (c == "\\" && following == "\\")) {
+                        i += 2
+                        continue
+                    }
+                    if (c == "$" && following == SQ) {
+                        mode = 3; used3 = 1; i += 2
+                        continue
+                    }
                 }
                 if (c == " " || c == "\t") break
                 i++

@@ -1090,6 +1090,14 @@ assert_guard_parse "unfinished plain quote attached to a dollar-quoted value kee
     "X=\$'a\\'b'' printf hello" '0 11'
 assert_guard_parse "a comment with a quote preserves the assignment boundary" \
     "X=\$'a\\'b' printf hello # don't" '0 10'
+assert_guard_parse "unfinished ordinary quoting after the PID parameter keeps the legacy length" \
+    "X=\$\$'isn\\'t finished' printf hello" '0 12'
+assert_guard_parse "ordinary quotes after the PID parameter in a later argument are balanced" \
+    "X=\$'a\\'b' printf \$\$'\\'" '0 10'
+assert_guard_parse "a PID parameter followed by an ANSI-C quote stays in the assignment" \
+    "X=\$\$\$'a\\'b' printf hello" '0 12'
+assert_guard_parse "an escaped dollar followed by an ANSI-C quote stays in the assignment" \
+    "X=\\\$\$'a\\'b' printf hello" '0 12'
 assert_guard_parse "a comment inside a quoted substitution ends at its newline" \
     "X=\$'a\\'b' printf \"%s\" \"\$(echo ok # don't
 )\"" '0 10'
