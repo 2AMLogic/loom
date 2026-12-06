@@ -19,6 +19,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-06
 
+- **PR #16818**: fix(hooks): read a dangling .loom/hooks target with readlink -n
+- **PR #16816**: feat: add opt-in linked install mode with host version channels
+- **PR #16831**: fix(guard): read &> / &>> redirect targets as writes in worktree confinement
+- **PR #16807**: fix: share one install-metadata reader between installer and verifier
+- **Issue #16399** (closed): Linked install mode: opt-in linked installer and host version layout
+- **Issue #16826** (closed): [title redacted]
+- **Issue #16867** (closed): [title redacted]
+- **Issue #16872** (closed): Guide render_plan_body: exclude issues linked to any open PR, not only loom:pr PRs
+- **Issue #16787** (closed): manifest.sh jq-less awk fallbacks truncate installed_links/installed_files on bracketed or quoted paths
 - **PR #16840**: fix(guard): skip output redirects when locating the cp/mv destination
 - **Issue #16830** (closed): [title redacted]
 
