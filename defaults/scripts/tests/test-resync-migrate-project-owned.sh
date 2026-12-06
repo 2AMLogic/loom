@@ -821,6 +821,55 @@ for mode in output in-place; do
     fi
 done
 
+echo "Test group 24: Git's active hooks directory survives resync with its helpers"
+for mode in in-place output; do
+    REPO="$(make_fixture)"
+    printf '#!/bin/sh\n. "$(dirname "$0")/helper.sh"\n' > "$REPO/.loom/hooks/post-commit"
+    printf 'echo post-commit-ran\n' > "$REPO/.loom/hooks/helper.sh"
+    chmod +x "$REPO/.loom/hooks/post-commit"
+    git -C "$REPO" add .loom/hooks
+    git -C "$REPO" commit -qm 'Install a Git hook with a sibling helper'
+
+    receiver="$REPO"
+    if [[ "$mode" == output ]]; then
+        receiver="$WORKDIR/git-hook-receiver"
+        git -C "$REPO" worktree add -qb git-hook-test "$receiver"
+        git -C "$REPO" config extensions.worktreeConfig true
+        # Only the receiving worktree uses the hooks, through a directory alias.
+        ln -s .loom/hooks "$receiver/.githooks"
+        git -C "$receiver" config --worktree core.hooksPath .githooks
+    else
+        git -C "$REPO" config core.hooksPath .loom/hooks
+    fi
+    if marker="$(git -C "$receiver" hook run post-commit 2>&1)" && [[ "$marker" == post-commit-ran ]]; then
+        pass "$mode: Git runs the hook and helper before resync"
+    else
+        fail "$mode: fixture hook failed before resync: $marker"
+        continue
+    fi
+
+    if [[ "$mode" == output ]]; then
+        stage="$WORKDIR/git-hook-stage"
+        if (cd "$receiver" && bash "$SCRIPT" --output "$stage") >/dev/null &&
+           git -C "$stage" add -A && git -C "$stage" commit -qm 'Apply staged resync' &&
+           git -C "$stage" ls-files --error-unmatch -- .loom/hooks/{post-commit,helper.sh} >/dev/null &&
+           git -C "$receiver" merge --ff-only "$(git -C "$stage" rev-parse HEAD)" >/dev/null; then
+            pass "the staged commit retains both hook files and applies to the receiving worktree"
+        else
+            fail "the staged commit lost a hook file or could not be applied to the receiving worktree"
+            continue
+        fi
+    elif ! run_resync "$REPO" >/dev/null; then
+        fail "in-place resync failed"
+        continue
+    fi
+    if marker="$(git -C "$receiver" hook run post-commit 2>&1)" && [[ "$marker" == post-commit-ran ]]; then
+        pass "$mode: Git still runs the hook and its sibling helper after resync"
+    else
+        fail "$mode: Git hook failed after resync: $marker"
+    fi
+done
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"
