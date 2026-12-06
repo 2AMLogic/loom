@@ -506,6 +506,184 @@ assert_allow "write-confinement: CWD=linked worktree, write to /tmp allows (#421
     "echo x > /tmp/loom-test-$$-linked.sh" "$WT_LINKED_DIR"
 
 # -------------------------------------------------------------------------
+# `cp`/`mv` TARGET-DIRECTORY option (#16837). GNU cp and mv take `-t DIR`,
+# `-tDIR`, `--target-directory DIR` and `--target-directory=DIR`: DIR is the
+# destination and EVERY other operand is a source. The cp/mv branch of
+# extract_write_targets() skipped each `-…` word as a flag and judged the
+# LAST remaining operand, so under `-t` it judged the last SOURCE (resolved
+# against the worktree cwd) and never the directory the copy really lands in.
+# Measured on main at a7a400415 from a linked `.loom-managed` worktree cwd:
+# `cp -t <main>/defaults/hooks /bin/true` ALLOWED while its no-`-t` twin
+# `cp /bin/true <main>/defaults/hooks/g` DENIED.
+#
+# Every case below runs with cwd == WT_LINKED_DIR: a Builder acting from
+# inside its own managed worktree and writing out into the main checkout.
+TD_MAIN="$WT_REPO_LINKED/defaults/hooks"
+TD_OUT="/tmp/loom-test-$$-tdir"
+
+# --- the issue's own deny rows ----------------------------------------------
+assert_deny "write-confinement (#16837): cp -t <main>/dir src denies" \
+    "cp -t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp --target-directory=<main>/dir src denies" \
+    "cp --target-directory=$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp --target-directory <main>/dir src denies" \
+    "cp --target-directory $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t<main>/dir (attached form) src denies" \
+    "cp -t$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): mv -t <main>/dir src denies" \
+    "mv -t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): mv --target-directory=<main>/dir src denies" \
+    "mv --target-directory=$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): mv --target-directory <main>/dir src denies" \
+    "mv --target-directory $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t <main>/dir with several sources denies" \
+    "cp -t $TD_MAIN /tmp/a.txt /tmp/b.txt" "$WT_LINKED_DIR"
+# Pin WHICH check denies, so a later refactor cannot satisfy the rows above
+# with an unrelated deny (unresolved-var, masker-failed, ...).
+assert_deny_reason_matches "write-confinement (#16837): the -t deny is the worktree-write-confinement one" \
+    "cp -t $TD_MAIN /tmp/src.txt" 'worktree-isolation bypass' "$WT_LINKED_DIR"
+# From the main-checkout cwd (a worktree exists elsewhere) the same -t copy
+# denies exactly like the no-`-t` twin (#4210).
+assert_deny "write-confinement (#16837): CWD=main checkout, cp -t <main>/dir src denies (#4210 parity)" \
+    "cp -t $TD_MAIN /tmp/src.txt" "$WT_REPO_LINKED"
+
+# --- the issue's own allow rows ----------------------------------------------
+assert_allow "write-confinement (#16837): cp -t /tmp/dir src allows" \
+    "cp -t $TD_OUT /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -t /tmp/dir <main>/src allows (the main-checkout path is a source)" \
+    "cp -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -t <worktree>/src (relative) allows" \
+    "cp -t src /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): mv -t /tmp/dir <main>/src allows (a source, never a destination)" \
+    "mv -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+
+# --- a source AFTER the destination keeps its current verdict -----------------
+assert_deny "write-confinement (#16837): no -t: cp src <main>/dir still denies (unchanged baseline)" \
+    "cp /tmp/src.txt $TD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): no -t: mv src <main>/dir still denies (unchanged baseline)" \
+    "mv /tmp/src.txt $TD_MAIN" "$WT_LINKED_DIR"
+
+# --- short-option clusters: getopt reads a cluster letter by letter and
+# `t` takes the REST of the cluster or, when it is the last letter, the next
+# word. `S` is the only other short option of cp/mv that takes an argument,
+# and it ends the cluster's option letters: a `t` after an `S` is suffix
+# data (`-Stmp` is `-S tmp`), never a target-directory.
+assert_deny "write-confinement (#16837): cp -rt <main>/dir src denies (cluster, separate directory)" \
+    "cp -rt $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -vt<main>/dir src denies (cluster, attached directory)" \
+    "cp -vt$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): mv -ft <main>/dir src denies (cluster)" \
+    "mv -ft $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+# `t` takes the REST of its cluster when there is one: to getopt `-tr DIR` is
+# `-t r` with DIR a plain source, so the copy lands in ./r and the main-checkout
+# path is never written. Asserting the allow proves the scan does not read
+# every cluster containing a t as the separate form.
+assert_allow "write-confinement (#16837): cp -tr <main>/dir src allows (the directory is the attached r)" \
+    "cp -tr $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -tr<main>/dir src allows (the attached directory is the relative r<main>/dir)" \
+    "cp -tr$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -S.tmp src <main>/dir denies (a t inside a -S argument is not -t)" \
+    "cp -S.tmp /tmp/src.txt $TD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -S .bak src <main>/dir denies (separate suffix is not an operand)" \
+    "cp -S .bak /tmp/src.txt $TD_MAIN" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -S.tmp src <worktree>/dst allows" \
+    "cp -S.tmp /tmp/src.txt dst.txt" "$WT_LINKED_DIR"
+
+# --- long-option abbreviations getopt_long accepts: any unambiguous prefix of
+# `--target-directory` (cp and mv have no other `--t…` long option).
+assert_deny "write-confinement (#16837): cp --t <main>/dir src denies (shortest unambiguous abbreviation)" \
+    "cp --t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp --target-dir=<main>/dir src denies (abbreviated, attached)" \
+    "cp --target-dir=$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): mv --tar <main>/dir src denies (abbreviated, separate)" \
+    "mv --tar $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+
+# --- `-T` / `--no-target-directory` is the OPPOSITE option: the destination
+# stays the last operand. A substring match on `target-directory` would read
+# `--no-target-directory` as `-t` and wave both rows through.
+assert_deny "write-confinement (#16837): cp -T src <main>/dir denies (-T is not -t)" \
+    "cp -T /tmp/src.txt $TD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp --no-target-directory src <main>/dir denies (not a -t spelling)" \
+    "cp --no-target-directory /tmp/src.txt $TD_MAIN" "$WT_LINKED_DIR"
+
+# --- bash removes quotes before cp ever sees the word, so a quoted or escaped
+# spelling is the same `-t` to getopt as the bare one.
+assert_deny "write-confinement (#16837): cp \"-t\" <main>/dir src denies (double-quoted flag)" \
+    "cp \"-t\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp '-t' <main>/dir src denies (single-quoted flag)" \
+    "cp '-t' $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -''t <main>/dir src denies (quote inside the flag)" \
+    "cp -''t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -backslash-t <main>/dir src denies (backslash-escaped flag)" \
+    "cp -\\t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp \"-t\"<main>/dir src denies (quoted flag, attached directory)" \
+    "cp \"-t\"$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+
+# --- the directory reaches the ordinary write-target path, so a quoted token
+# and the same-command $VAR resolution behave exactly as for a plain
+# destination (#4881 / #6444), and an unresolvable one fails closed (#4921).
+assert_deny "write-confinement (#16837): cp -t \"\$DEST\" src denies when DEST resolves into <main> (#4881)" \
+    "DEST=$TD_MAIN
+cp -t \"\$DEST\" /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -t \"\$DEST\" src allows when DEST resolves to /tmp (#4881)" \
+    "DEST=$TD_OUT
+cp -t \"\$DEST\" /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t \$DEST src with DEST never assigned denies (fail closed, #4921)" \
+    "cp -t \$DEST /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t<main>/dir inside quotes denies (\"-t\$DEST\" with DEST resolved)" \
+    "DEST=/defaults/hooks
+cp \"-t$WT_REPO_LINKED\$DEST\" /tmp/src.txt" "$WT_LINKED_DIR"
+
+# --- redirections are removed before option parsing, so the directory is the
+# next word that is not a redirection operator or its target.
+assert_deny "write-confinement (#16837): cp -t 2>/dev/null <main>/dir src denies (redirect between -t and DIR)" \
+    "cp -t 2>/dev/null $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t <main>/dir src </dev/null denies (stdin redirect after the operands)" \
+    "cp -t $TD_MAIN /tmp/src.txt </dev/null" "$WT_LINKED_DIR"
+
+# --- `--` ends the options: every later word is an operand, `-t` included.
+assert_deny "write-confinement (#16837): cp -- -p <main>/dir denies (after -- the last operand is the destination)" \
+    "cp -- -p $TD_MAIN" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -- -t <main>/dir src allows (after -- both are sources, dest is src)" \
+    "cp -- -t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -t /tmp/dir -- -p <main>/src allows (a source after --)" \
+    "cp -t $TD_OUT -- -p $TD_MAIN/g" "$WT_LINKED_DIR"
+
+# --- FAIL CLOSED: an option whose spelling needs runtime state (`-$OPT`, a
+# glob) may expand to `-t`, so no operand can be proven to be only a source.
+assert_deny "write-confinement (#16837): cp -\$OPT <main>/dir src denies (runtime-dependent option spelling)" \
+    "cp -\$OPT $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -? <main>/dir src denies (a glob may expand to -t)" \
+    "cp -? $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -\$OPT src <worktree>/dst allows (no operand under the main checkout)" \
+    "cp -\$OPT /tmp/src.txt dst.txt" "$WT_LINKED_DIR"
+# Brace expansion runs before cp sees its words: -{,t} IS `-t` to the real
+# cp (it expands to `- -t`), and the scan cannot know that statically -- the
+# same fail-closed path as the rows above.
+assert_deny "write-confinement (#16837): cp -{,t} <main>/dir src denies (a brace may expand to -t)" \
+    "cp -{,t} $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+
+# --- the directory is judged like any other destination, wherever it is spelled
+# from and whatever else sits on the line.
+assert_deny "write-confinement (#16837): cd <main> && cp -t defaults/hooks src denies (relative directory after a cd)" \
+    "cd $WT_REPO_LINKED && cp -t defaults/hooks /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t <main>/dir src > /dev/null denies (trailing redirect changes nothing)" \
+    "cp -t $TD_MAIN /tmp/src.txt > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t <main>/dir \"\$@\" denies (a quoted source list)" \
+    "cp -t $TD_MAIN \"\$@\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp --target-directory= <main>/dir src allows (an empty attached argument names no directory)" \
+    "cp --target-directory= $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+# A mktemp scratch directory reaches the -t argument through the ordinary
+# write-target path too, so the same-command mktemp proof (#6949) applies to
+# it exactly as to a plain last-operand destination.
+assert_allow "write-confinement (#16837): T=\$(mktemp -d); cp -t \"\$T\" src allows (mktemp proof, as for a plain destination)" \
+    "T=\$(mktemp -d)
+cp -t \"\$T\" /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): T=\$(mktemp -d); cp src \"\$T\" allows (the plain-destination twin)" \
+    "T=\$(mktemp -d)
+cp /tmp/src.txt \"\$T\"" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Unresolvable `$…` write targets fail CLOSED from a LINKED-WORKTREE cwd
 # (#4921).
 #
