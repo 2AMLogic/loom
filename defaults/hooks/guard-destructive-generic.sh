@@ -3165,7 +3165,7 @@ function match_assignword(seg,   n, i, c, nx, q, lvl, par, kind, qs, SQ, DQ, BQ,
             continue
         }
         if (c == DQ) { qs[lvl] = (q == DQ) ? "" : DQ; i++; continue }
-        if (c == SQ) { qs[lvl] = SQ; i++; continue }
+        if (q == "" && c == SQ) { qs[lvl] = SQ; i++; continue }
         if (lvl > 0 && q == "" && kind[lvl] == "P" && (c == "(" || c == ")")) {
             if (c == "(") par[lvl]++
             else if (par[lvl] > 0) par[lvl]--
@@ -3238,14 +3238,13 @@ function match_assignword_legacy(seg,   n, i, c, mode) {
 }
 # assignword_len() -- what the assignment scans read for the leading
 # assignment word of `seg` (0 when there is none): the span-aware length, or
-# the frozen one while ma_legacy is set. Sets ma_swallowed when the two walks
-# disagree on a word this scan consumed, which is the signal for the additive
-# legacy pass; with ma_legacy unset or 0 the behavior is the span-aware one.
+# the frozen one while ma_legacy is set. The span-aware pass sets ma_swallowed
+# when the lengths differ so the caller knows to run the legacy pass.
 function assignword_len(seg,   l_new, l_old) {
+    if (ma_legacy) return match_assignword_legacy(seg)
     l_new = match_assignword(seg)
     l_old = match_assignword_legacy(seg)
     if (l_new != l_old) ma_swallowed = 1
-    if (ma_legacy) return l_old
     return l_new
 }
 # strip_subst_close_parens() -- drop the closing paren(s) of an ENCLOSING

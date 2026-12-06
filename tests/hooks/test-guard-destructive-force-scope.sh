@@ -1000,6 +1000,16 @@ assert_allow "force-op (#16911): X=\$(basename \$F) git status allows" \
 assert_allow "force-op (#16911): X=\"\$(basename \$F)\" git -C \"MAIN\" rev-parse HEAD allows" \
     "X=\"\$(basename \$F)\" git -C \"$FORCE_16911_REPO\" rev-parse HEAD" "$FORCE_16911_WT"
 
+# Use a dry-run push to the fixture itself to check which branch the guard sees.
+for assignment in "X=\$(echo \"it's ready\")" "X=\"it's ready\" Y=\$(echo ok)"; do
+    assert_ask_env "force-op (#16911): protected checkout after $assignment asks" \
+        "LOOM_FORCE_SCOPE=protected" \
+        "$assignment git -C \"$FORCE_16911_REPO\" push --dry-run --force-with-lease . HEAD" "$FORCE_16911_WT"
+done
+assert_allow_env "force-op (#16911): directory assignment after a double-quoted apostrophe resolves to the working branch" \
+    "LOOM_FORCE_SCOPE=protected" \
+    "A=\"it's ready\" D=\"$FORCE_16911_WT\"; git -C \"\$D\" push --dry-run --force-with-lease . HEAD" "$FORCE_16911_REPO"
+
 rm -rf "$FORCE_16911_REPO"
 
 # Clean up force-scope temp repos.

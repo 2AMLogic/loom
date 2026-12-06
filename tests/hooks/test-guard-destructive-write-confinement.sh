@@ -3157,6 +3157,20 @@ assert_allow "write-confinement (#16911): X=\$((1 + 2)) echo hi > /tmp target al
 assert_allow "write-confinement (#16911): X=\`basename \$F\` tee of a worktree-relative target allows" \
     "X=\`basename \$F\` tee src/ok.sh" "$WT_LINKED_DIR"
 
+# A double-quoted apostrophe is data at every substitution depth. Use the
+# existing fixture directory so the mkdir would be a no-op even if executed.
+for assignment in \
+    "X=\$(echo \"it's ready\")" \
+    "X=\`echo \"it's ready\"\`" \
+    "X=\${A:-a \"it's ready\"}" \
+    "X=\"it's ready\" Y=\$(echo ok)"; do
+    assert_deny_reason_matches "write-confinement (#16911): mkdir target after $assignment" \
+        "$assignment mkdir -p \"$WT_REPO_LINKED\"" \
+        "write to '$_C16911_MAIN_RE' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#16911): directory assignment after a double-quoted apostrophe resolves" \
+    "A=\"it's ready\" D=\"$WT_LINKED_DIR\"; echo ok > \"\$D/ok.txt\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
