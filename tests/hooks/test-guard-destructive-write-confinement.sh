@@ -2347,6 +2347,189 @@ assert_deny "write-confinement (#6326): a relative filename ending in a digit be
     "tee file9 > /tmp/loom-test-$$-out.log" "$WT_REPO"
 
 # -------------------------------------------------------------------------
+# `>|` -- bash's clobber-override OUTPUT REDIRECTION -- is a write target,
+# not a pipe (#16835).
+#
+# bash reads `cmd >| f` and `cmd >|f` as ONE simple command whose output
+# redirect truncates and writes `f` exactly as `>` does. qsplit() cut the
+# command at every unquoted `|` without looking at the `>` before it, so the
+# scan saw two segments, `cmd >` and `f`: the first ends in a bare `>` with no
+# operand to emit and the second has no operator at all. No target was
+# emitted, and every `>|` write into the main checkout ALLOWED from a managed
+# worktree while the plain `>` twin denied. In the cp/mv branch the cut left
+# that lone `>` behind in the destination slot, so the real destination was
+# never named either.
+#
+# Fixture = the issue's: cwd is the builder's linked `.loom-managed` worktree
+# and the target sits in the main checkout. Verdicts were probed against the
+# pre-fix hook (origin/main @ a7a400415) and are named per block: a run of
+# this suite against that hook differs from a run against the fixed one in
+# exactly the 24 #16835 rows -- 22 going allow -> deny, 2 going deny -> allow.
+_C16835_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The issue's three repro rows (cwd AND LOOM_WORKTREE_PATH = the worktree).
+assert_deny_in_worktree "write-confinement (#16835): CWD=linked worktree, echo x >| MAIN/defaults/hooks/g denies" \
+    "echo x >| $WT_REPO_LINKED/defaults/hooks/g" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16835): CWD=linked worktree, attached >|MAIN/defaults/hooks/g denies" \
+    "echo x >|$WT_REPO_LINKED/defaults/hooks/g" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16835): CWD=linked worktree, cat /dev/null >| MAIN/defaults/hooks/g denies" \
+    "cat /dev/null >| $WT_REPO_LINKED/defaults/hooks/g" "$WT_LINKED_DIR"
+
+# 2. Every token shape of the operator, each deny naming the target.
+assert_deny_reason_matches "write-confinement (#16835): bare spaced >| target denies and names the target" \
+    "echo x >| $WT_REPO_LINKED/defaults/hooks/g" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): attached >|target denies with the WHOLE target (operator stripped)" \
+    "echo x >|$WT_REPO_LINKED/defaults/hooks/g" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): quoted >| target denies and names the target" \
+    "echo x >| \"$WT_REPO_LINKED/defaults/hooks/g\"" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): numbered-fd 2>| target denies and names the target" \
+    "echo x 2>| $WT_REPO_LINKED/defaults/hooks/g" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): attached numbered-fd 2>|target denies and names the target" \
+    "echo x 2>|$WT_REPO_LINKED/defaults/hooks/g" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): exec 3>| target denies and names the target" \
+    "exec 3>| $WT_REPO_LINKED/defaults/hooks/g" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): non-echo command word with a clobber redirect denies" \
+    "make build >| \"$WT_REPO_LINKED/build.log\"" "$WT_LINKED_DIR"
+
+# 3. The operator keeps its meaning in every command position.
+assert_deny_reason_matches "write-confinement (#16835): after a cd, the relative clobber target names the main-checkout path" \
+    "cd $WT_REPO_LINKED && echo x >| defaults/hooks/g" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): clobber redirect in the second statement of a ';' list denies" \
+    "echo y; echo x >| $WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): clobber redirect in a '&&' list denies" \
+    "true && echo x >| $WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): clobber redirect before a REAL pipe still denies (the later '|' still splits)" \
+    "echo x >| $WT_REPO_LINKED/evil.sh | cat" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): clobber redirect on the read side of a pipe denies" \
+    "echo x | cat >| $WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): >| whose target is a >(tee MAIN/x) process substitution denies (tee operand stays scanned)" \
+    "cat x >| >(tee $WT_REPO_LINKED/evil.sh)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): clobber target inside an unquoted command substitution denies, like its '>' twin" \
+    "echo \$(cat >| $WT_REPO_LINKED/evil.sh)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835 control): plain '>' target inside an unquoted command substitution denies" \
+    "echo \$(cat > $WT_REPO_LINKED/evil.sh)" "$WT_LINKED_DIR"
+
+# 4. cp/mv: the clobber redirect and its operand are not file operands, so
+#    the deny names the REAL destination.
+assert_deny_reason_matches "write-confinement (#16835): cp into the main checkout with a trailing '>| /dev/null' denies naming the destination" \
+    "cp /bin/true $WT_REPO_LINKED/defaults/hooks/g >| /dev/null" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): cp with an attached >|/dev/null denies naming the destination" \
+    "cp /bin/true $WT_REPO_LINKED/defaults/hooks/g >|/dev/null" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): cp with a numbered 2>| /dev/null denies naming the destination" \
+    "cp /bin/true $WT_REPO_LINKED/defaults/hooks/g 2>| /dev/null" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16835): mv into the main checkout with a trailing '>| /dev/null' denies naming the destination" \
+    "mv /tmp/loom-test-$$-16835-src $WT_REPO_LINKED/defaults/hooks/g >| /dev/null" \
+    "write to '$_C16835_MAIN_RE/defaults/hooks/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 5. tee / sed -i / mkdir keep denying with a trailing clobber redirect (they
+#    scan every operand, so these denied before the fix too).
+assert_deny "write-confinement (#16835): tee into the main checkout with a trailing '>| /dev/null' denies" \
+    "echo x | tee $WT_REPO_LINKED/evil.sh >| /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): sed -i on a main-checkout file with a trailing '>| /dev/null' denies" \
+    "sed -i 's/a/b/' $WT_REPO_LINKED/README.md >| /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): mkdir under the main checkout with a trailing '>| /dev/null' denies" \
+    "mkdir -p $WT_REPO_LINKED/defaults/hooks/newdir >| /dev/null" "$WT_LINKED_DIR"
+
+# 6. A `>` that is NOT a live operator byte in front of the `|` leaves a REAL
+#    pipe, so the write idiom on its right is still its own command. An
+#    escaped `\>` is the literal word `>`; a `>` inside a quote is data.
+assert_deny "write-confinement (#16835): an escaped \\> before '|' is a literal word, not a clobber -- the pipe into tee still denies" \
+    "echo \\>| tee $WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): a double-quoted '>' before '|' is data -- the pipe into tee still denies" \
+    "echo \">\"| tee $WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): a single-quoted '>' before '|' is data -- the pipe into tee still denies" \
+    "echo '>'| tee $WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+
+# 7. cwd = main checkout: a relative clobber write denies like its `>` twin.
+assert_deny "write-confinement (#16835): CWD=main checkout, relative >| target denies (same as the '>' twin)" \
+    "echo x >| defaults/hooks/f.txt" "$WT_REPO_LINKED"
+
+# 8. Control: the plain `>` twins of the rows above already deny.
+assert_deny "write-confinement (#16835 control): CWD=linked worktree, plain '>' into the main checkout denies" \
+    "echo x > $WT_REPO_LINKED/defaults/hooks/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835 control): cp into the main checkout with a trailing numbered '2> /dev/null' denies (#6326)" \
+    "cp /bin/true $WT_REPO_LINKED/defaults/hooks/g 2> /dev/null" "$WT_LINKED_DIR"
+
+# 9. Must keep allowing.
+assert_allow "write-confinement (#16835): CWD=linked worktree, >| to an out-of-tree /tmp target allows" \
+    "cmd >| /tmp/loom-test-$$-16835-a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): CWD=linked worktree, attached >|/tmp target allows" \
+    "cmd >|/tmp/loom-test-$$-16835-b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): CWD=linked worktree, numbered 2>| /tmp target allows" \
+    "cmd 2>| /tmp/loom-test-$$-16835-c.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): CWD=linked worktree, relative >| target inside the worktree allows" \
+    "echo x >| src/f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): CWD=linked worktree, >| to an absolute in-worktree path allows" \
+    "echo x >| $WT_LINKED_DIR/src/f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a real pipe keeps its verdict" \
+    "echo a | cat" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a '||' list keeps its verdict" \
+    "false || echo b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a pipe into a write idiom with an out-of-tree target allows" \
+    "echo a | tee /tmp/loom-test-$$-16835-d.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a pipe whose read side holds a clobber redirect to /tmp allows" \
+    "echo x | cat >| /tmp/loom-test-$$-16835-e.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a single-quoted '>|' is data, not an operator" \
+    "echo 'a >| b'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a double-quoted '>|' is data, not an operator" \
+    "echo \"a >| b\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a '>|' inside a commit message is data, not an operator" \
+    "git commit -m \"x >| y\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): cp to /tmp with a trailing '>| /dev/null' allows" \
+    "cp /bin/true /tmp/loom-test-$$-16835-f >| /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): cp to /tmp with an attached >|/dev/null allows" \
+    "cp /bin/true /tmp/loom-test-$$-16835-g >|/dev/null" "$WT_LINKED_DIR"
+
+# 10. What follows the bar is the redirect TARGET plus the command's own
+#     arguments, never a second command. Before the fix qsplit() cut this
+#     very line at the `|`, so `rm` was scanned as a command of its own and
+#     its unexpanded variable failed closed -- a false positive: the line
+#     creates a file named `rm` inside the worktree and runs no rm. The
+#     bare-pipe twin is a real pipe and still denies.
+assert_allow "write-confinement (#16835): the words after a >| bar are a redirect target and arguments, never a second command" \
+    "echo done >|rm -rf \"\$NOT_ASSIGNED_16835/.p\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835 control): the same rm behind a bare '|' is a real pipe and still denies" \
+    "echo done |rm -rf \"\$NOT_ASSIGNED_16835/.p\"" "$WT_LINKED_DIR"
+
+# 11. The bar is the clobber half only behind a REAL `>` operator byte. An
+#     EVEN run of backslashes before the `>` leaves it the operator (the
+#     shell first eats `\\` into one literal backslash), so the `|` that
+#     follows is still the clobber bar: `tee` below is the name of a file
+#     written inside the worktree, not a command. Before the fix this was
+#     cut at the `|` and denied on a `tee` that never runs. The odd-run twin
+#     (`\>|`, one backslash) is block 6 above and still denies.
+assert_allow "write-confinement (#16835): an even backslash run before '>' leaves the bar a clobber -- the following tee is a file name, not a command" \
+    'printf x a \\>| tee '"$WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+
+# 12. The two operator bytes may be split by a line continuation: bash
+#     deletes the backslash-newline pair and reads `>|`. The bar is found
+#     behind every TRUE continuation, and only behind a true one -- an
+#     escaped `>` in front of it still leaves a real pipe.
+assert_deny_reason_matches "write-confinement (#16835): a line continuation between '>' and '|' still reads as the clobber operator and denies naming the target" \
+    "echo x >\\
+| $WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16835_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): a line continuation between '>' and '|' after a non-echo command word denies" \
+    "make build >\\
+| $WT_REPO_LINKED/build.log" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16835): an escaped '>' before a line continuation leaves a real pipe -- the tee after it still denies" \
+    "echo x \\>\\
+| tee $WT_REPO_LINKED/evil.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16835): a line continuation between '>' and '|' to an out-of-tree target allows" \
+    "cmd >\\
+| /tmp/loom-test-$$-16835-i.txt" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced

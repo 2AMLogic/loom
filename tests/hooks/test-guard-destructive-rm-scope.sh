@@ -869,6 +869,30 @@ assert_allow "#16203: &> directly attached to a subshell close is a redirection,
 assert_deny_reason_matches "#16203 (control): an out-of-repo operand before an attached close and &> is still checked" \
     'finish() (rm -f /opt/loom-fixture)&>/dev/null; finish' '/opt/loom-fixture$' "$REPO_ROOT"
 
+# ---- #16835: `>|` is bash's clobber-override OUTPUT REDIRECTION, not a pipe
+# ---- -- the same family as #16203. qsplit() cut the command at the `|`, so a
+# ---- `cd` before a `>|` redirect looked like the first stage of a PIPELINE,
+# ---- which runs in a child shell: the cd link to a later relative rm was
+# ---- dropped and the rm was judged against the session cwd, while the same
+# ---- command with a plain `>` redirect denied.
+assert_deny_reason_matches "#16835: plain command redirected with >| keeps the cd link to the next rm" \
+    'cd /usr && echo hi >|/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16835: spaced >| keeps the cd link to the next rm" \
+    'cd /usr && echo hi >| /dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+# A real pipe still runs in a child shell and still drops the link: an escaped
+# `\>` is the literal word `>`, so the `|` after it is the pipe operator.
+assert_allow "#16835: escaped \\> before '|' is a real pipe and still drops the cd link" \
+    'cd /usr && echo hi \>| cat && rm -f local-note' "$REPO_ROOT"
+# The text after a redirect is its TARGET, never a command. Before the fix
+# qsplit() cut this line at the `|`, so the `rm` was scanned as a command of
+# its own and its unexpanded variable failed closed -- a false positive: the
+# line creates a file named `rm` and runs no rm. Run from the throwaway cwd
+# rather than this suite's real checkout -- the target is a relative write,
+# which worktree confinement refuses in the real checkout whenever a managed
+# worktree exists.
+assert_allow "#16835: rm spelled right after the bar is the >| redirect target, not an rm" \
+    'echo done >|rm -rf "$NOPE/.p"' "$TEST_REPO"
+
 # ---- #15246: the function-definition header must also be recognised when
 # ---- the parens are spaced (`name ( ) {`, the spelling POSIX's own grammar
 # ---- uses) and when the name holds a char outside the old allowlist (`!`,
