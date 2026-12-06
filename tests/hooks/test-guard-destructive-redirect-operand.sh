@@ -394,6 +394,40 @@ assert_bypass_denied "redirect-operand ($n) FIX: a quoted ) inside backticks ins
     "cp /bin/true $HOOKS <<< \$(echo ${BT}echo ${SQ})${SQ}${BT} foo)" "$HOOKS"
 
 echo ""
+echo -e "${YELLOW}--- (11) double-quoted backtick spans must track btick inside Q (review of 014fc0729) ---${NC}"
+# =========================================================================
+# Ignoring backticks while top == "Q" let an inner double quote inside
+# "`echo "<("`" pop "Q", exposing `<(` / `>(` to push "P" and swallow the
+# trailing destination (and a later `)` -- from a subshell or a second
+# double-quoted backtick word -- popped "P" back to sp == 0).
+
+n=$((n + 1))
+for verb in "cp /bin/true" "tee" "mkdir -p" "sed -i s/old/new/"; do
+    for op in "<(" ">("; do
+        assert_bypass_denied "redirect-operand ($n) FIX: $verb double-quoted backtick ${op} paired form -> deny, destination named" \
+            "$verb <<< ${DQ}${BT}echo ${DQ}${op}${DQ}${BT}${DQ} $HOOKS > /tmp/v3-${DQ}${BT}echo ${DQ})${DQ}${BT}${DQ}" "$HOOKS"
+        n=$((n + 1))
+        assert_bypass_denied "redirect-operand ($n) FIX: ($verb) double-quoted backtick ${op} subshell form -> deny, destination named" \
+            "($verb <<< ${DQ}${BT}echo ${DQ}${op}${DQ}${BT}${DQ} $HOOKS)" "$HOOKS"
+        n=$((n + 1))
+    done
+done
+assert_bypass_denied "redirect-operand ($n) FIX: cp > and 2> double-quoted backtick paired form -> deny, destination named" \
+    "cp /bin/true > /tmp/v3-${DQ}${BT}echo ${DQ}<(${DQ}${BT}${DQ} $HOOKS 2> /tmp/v3-${DQ}${BT}echo ${DQ})${DQ}${BT}${DQ}" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: (cp >) double-quoted backtick subshell form -> deny, destination named" \
+    "(cp /bin/true > ${DQ}${BT}echo ${DQ}<(${DQ}${BT}${DQ} $HOOKS)" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: (cp 2>) double-quoted backtick subshell form -> deny, destination named" \
+    "(cp /bin/true 2> ${DQ}${BT}echo ${DQ}<(${DQ}${BT}${DQ} $HOOKS)" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: (cp <<< \$(echo double-quoted backtick)) subshell form -> deny, destination named" \
+    "(cp /bin/true <<< \$(echo ${DQ}${BT}echo ${DQ}<(${DQ}${BT}${DQ}) $HOOKS)" "$HOOKS"
+n=$((n + 1))
+assert_bypass_denied "redirect-operand ($n) FIX: cp with trailing double-quoted backtick containing nested spaces -> deny, destination named" \
+    "cp /bin/true $HOOKS <<< ${DQ}${BT}echo ${DQ}a b${DQ}${BT}${DQ}" "$HOOKS"
+
+echo ""
 
 # =========================================================================
 

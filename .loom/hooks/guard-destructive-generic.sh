@@ -12001,7 +12001,7 @@ function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode
             continue
         }
         top = (sp > 0) ? stk[sp] : ""
-        if (c == "`" && (top != "Q" || btick)) { btick = 1 - btick; continue }
+        if (c == "`") { btick = 1 - btick; continue }
         if (btick) continue
         nx = C[i + 1]
         if (top == "Q") {
