@@ -5218,6 +5218,39 @@ function dq_inner(s, a, b, nbl, bstart, bend,   out, x, k, e) {
     }
     return out substr(s, x, b - x)
 }
+# dq_unbs(t) -- the text a backtick body is parsed as when the backticks sit
+# inside double quotes: a backslash before $ ` " \ or a newline is removed
+# (backslash-newline vanishes entirely).
+function dq_unbs(t,   m, A, k, out, e) {
+    m = split(t, A, "")
+    out = ""
+    for (k = 1; k <= m; k++) {
+        if (A[k] == "\\" && k < m) {
+            e = A[k + 1]
+            if (e == "\n") { k++; continue }
+            if (e == "$" || e == "`" || e == "\"" || e == "\\") { out = out e; k++; continue }
+        }
+        out = out A[k]
+    }
+    return out
+}
+# dq_emit_assign(t) -- append a leading assignment word to the span stream, IN
+# SOURCE ORDER with the spans. Only a plain single-line, quote-balanced RHS is
+# copied verbatim; anything else (a substitution, heredoc, backslash, odd
+# quotes) is replaced by a quote-free poison RHS so the scan still poisons the
+# name but its quote parity can never be corrupted for later spans.
+function dq_emit_assign(t,   nm, q1, q2, tmp) {
+    nm = t
+    sub(/=.*/, "", nm)
+    tmp = t
+    q1 = gsub(/\047/, "", tmp)
+    tmp = t
+    q2 = gsub(/"/, "", tmp)
+    if (index(t, "$(") > 0 || index(t, "`") > 0 || index(t, "<<") > 0 ||
+        index(t, "\n") > 0 || index(t, "\\") > 0 || q1 % 2 || q2 % 2)
+        t = nm "=$__loom_ambig__"
+    _DQSPANS = _DQSPANS "\n" t
+}
 function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, dc, hdn, hdd, hdsh, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -5246,7 +5279,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             # End of a line: the heredoc blocks opened on it start HERE, one
             # body per opener, in delimiter order.
             if (st[sp] == "u") {
-                if (apend) { _DQPRE = _DQPRE "\n" substr(s, aw, i - aw); apend = 0 }
+                if (apend) { dq_emit_assign(substr(s, aw, i - aw)); apend = 0 }
                 segstart = 1
                 lead = 1
             }
@@ -5293,17 +5326,30 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             continue
         }
         if (ctx == "q") {
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
             if (c == SQ) sp--
             i++
             continue
         }
         if (ctx == "b") {
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
             if (c == BT) {
-                if (dc > 0) _DQSPANS = _DQSPANS "\n" substr(s, opn[sp] + 1, i - opn[sp] - 1)
+                if (dc > 0) {
+                    body = dq_unbs(dq_inner(s, opn[sp] + 1, i, nbl, bstart, bend))
+                    if (dq_span_scanworthy(body)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
+                }
                 sp--
                 i++
+                continue
+            }
+            if (c == "<" && C[i + 1] == "<") {
+                delim = heredoc_delim_at(lines[ln], i - loff[ln] + 1)
+                if (delim != "") {
+                    hdn++
+                    hdd[hdn] = delim
+                    hdsh[hdn] = 0
+                }
+                i += 2
                 continue
             }
             if (c == "$" && C[i + 1] == "(") { sp++; st[sp] = "c"; dep[sp] = 0; opn[sp] = i; i += 2; continue }
@@ -5311,7 +5357,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             continue
         }
         if (ctx == "d") {
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
             if (c == DQ) { sp--; dc--; i++; continue }
             if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; i++; continue }
             if (c == "$" && C[i + 1] == "(") {
@@ -5325,7 +5371,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             continue
         }
         # ctx is u, c or a: shell code.
-        if (c == "\\") { i += 2; continue }
+        if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
         # A comment starts at a "#" that begins a word (the mask_comment()
         # rule) and ends the line -- in code only, so the apostrophes of a
         # "# dont" note cannot flip the quote state for what follows.
@@ -5366,7 +5412,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             if (ctx == "a") { sp--; i += (C[i + 1] == ")") ? 2 : 1; continue }
             if (dc > 0) {
                 body = dq_inner(s, opn[sp] + 2, i, nbl, bstart, bend)
-                if (dq_span_scanworthy(body)) _DQSPANS = _DQSPANS "\n" body
+                if (dq_span_scanworthy(body)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
             }
             sp--
             i++
@@ -5378,10 +5424,10 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             # prelude the span scan is fed -- the same words the primary scan
             # hands its own record_assign(). Without them a span writing to
             # "$D/f" could not resolve D and would fail closed on a
-            # legitimate write. One word per line, in _DQPRE.
+            # legitimate write. One word per line, in the span stream (source order).
             if (c == ";" || c == "|" || c == "&" || c == "(" || c == " " || c == "\t" ||
                 (c == "{" && (C[i + 1] == " " || C[i + 1] == "\t" || C[i + 1] == "\n"))) {
-                if (apend) { _DQPRE = _DQPRE "\n" substr(s, aw, i - aw); apend = 0 }
+                if (apend) { dq_emit_assign(substr(s, aw, i - aw)); apend = 0 }
                 if (c != " " && c != "\t") { segstart = 1; lead = 1 }
                 i++
                 continue
@@ -5409,7 +5455,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
         }
         i++
     }
-    if (apend) _DQPRE = _DQPRE "\n" substr(s, aw, n - aw + 1)
+    if (apend) dq_emit_assign(substr(s, aw, n - aw + 1))
     return _DQSPANS
 }
 '
@@ -5444,7 +5490,7 @@ dq_subst_span_text() {
     esac
     _DQ_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { _DQPRE = ""; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_dq_t != "") printf "%s%s", _DQPRE, _dq_t }')
+        END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }')
 }
 
 

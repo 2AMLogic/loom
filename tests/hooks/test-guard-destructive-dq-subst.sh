@@ -233,7 +233,39 @@ dq_allow_wt 'dq-subst (d) control: the unquoted form resolves the same assignmen
 assert_deny_in_worktree 'dq-subst (d): a variable with NO same-command assignment still fails closed' \
     'X="$(cat > "$LOOM_16823_UNSET/f.txt")"' "$DQ_WT"
 assert_deny_in_worktree 'dq-subst (d) control: the unquoted form fails closed on it too' \
-    'X=$(cat > "$LOOM_16823_UNSET/f.txt")"' "$DQ_WT"
+    'X=$(cat > "$LOOM_16823_UNSET/f.txt")' "$DQ_WT"
+
+# --- Judge findings on PR #16828 (fail-open edge cases of the walker).
+# 1a: a TRAILING assignment must not resolve an earlier span's variable.
+assert_deny_in_worktree 'dq-subst (e): trailing assignment, double-quoted span -> deny' \
+    'echo "$(cat > "$LOOM_16823_UNSET/evil.sh")"; LOOM_16823_UNSET=/tmp/safe' "$DQ_WT"
+assert_deny_in_worktree 'dq-subst (e): trailing assignment, cp idiom -> deny' \
+    'echo "$(cp /tmp/src.txt "$LOOM_16823_UNSET/evil.sh")"; LOOM_16823_UNSET=/tmp/safe' "$DQ_WT"
+# 1b: a leading assignment with a heredoc / nested-quote RHS must not corrupt quote parity.
+dq_deny_names 'dq-subst (e): assignment with an apostrophe heredoc RHS, then a double-quoted write -> deny' \
+    'X=$(cat <<EOF
+it'"'"'s $(date)
+EOF
+); echo "$(cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
+dq_deny_names 'dq-subst (e): assignment with a nested-quote RHS, then a double-quoted write -> deny' \
+    'X="$(echo '"'"'"'"'"')"; echo "$(cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
+# 2: backslash-newline before a heredoc must not desynchronize line lookup.
+dq_deny_names 'dq-subst (e): a line continuation before an apostrophe heredoc, then a double-quoted write -> deny' \
+    'git commit \
+  -m "$(cat <<EOF
+it'"'"'s $(date)
+EOF
+)"; echo "$(cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
+# 3: double-quoted backtick spans.
+dq_deny_names 'dq-subst (e): backtick span with escaped inner quotes inside double quotes -> deny' \
+    'echo "`cat > \"@MAIN@/evil.sh\"`"' "$DQ_MAIN/evil.sh"
+dq_deny_names 'dq-subst (e): backtick cp with escaped inner quotes inside double quotes -> deny' \
+    'echo "`cp /tmp/src.txt \"@MAIN@/evil.sh\"`"' "$DQ_MAIN/evil.sh"
+dq_deny_names 'dq-subst (e): apostrophe heredoc inside a backtick span, then a double-quoted write -> deny' \
+    'echo "`cat <<EOF
+it'"'"'s $(date)
+EOF
+`"; echo "$(cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
 
 echo ""
 echo -e "${YELLOW}--- Double-quoted substitution: no-false-deny floor (#16823) ---${NC}"
