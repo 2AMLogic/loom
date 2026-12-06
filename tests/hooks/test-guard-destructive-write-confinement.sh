@@ -2643,6 +2643,145 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #16998: a cd behind `sudo` is not the builtin. --------------------------
+#
+# The segment loop of _extract_write_targets_scan() strips a leading `sudo `
+# before it classifies the command word, so the shared recognizer read
+# `sudo cd /tmp` as the bare builtin and threaded /tmp as the cwd. sudo runs
+# an EXTERNAL command and cd is not one: the shell never leaves the directory
+# it is in, so a relative write after it landed in the main checkout while it
+# was judged against /tmp and allowed. The loop now remembers the strip
+# (seg_sudo) and releases only the word the recognizer PROVES to be cd: that
+# segment keeps the cwd it started with and is scanned like any other command.
+#
+# NOT released: a word the recognizer cannot resolve still makes the cwd
+# unknown (it failed closed before and keeps doing so), and `sudo pushd` keeps
+# threading its argument. The pushd cwd fails closed -- it denies a write that
+# lands in the worktree -- and #16978 requires that verdict to stay. A popd
+# behind sudo is #16978.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree, MAIN is its main checkout. Where the write really lands was checked
+# in real bash 5.2.21 for each row, run as `sudo -n cd` so the probe cannot
+# stop on a password prompt (the failure is the lookup itself, `sudo: cd:
+# command not found`). Verdicts probed on origin/main @ e41da97a1:
+#   - every executable-write row below ALLOWED there, while real bash wrote
+#     the file into the main checkout;
+#   - the short-circuited `&&` control ALLOWED there too, for the same wrong
+#     cwd; real bash runs nothing in it;
+#   - every other row (the controls, the already-denied shapes, the allow
+#     rows, the unknown-cwd rows) already had the verdict pinned below.
+_C16998_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16998_NAMED="write to '$_C16998_MAIN_RE/evil-sudo-cd\\.sh' resolves to the main repository checkout"
+
+# 1. The issue's three reproductions. Each is an executable write: real bash
+#    writes MAIN/evil-sudo-cd.sh. Each deny names the target.
+assert_deny_reason_matches "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh denies and names the target" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh" \
+    "$_C16998_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; cp /tmp/a.sh evil-sudo-cd.sh denies and names the target" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; cp /tmp/a.sh evil-sudo-cd.sh" \
+    "$_C16998_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16998): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh" \
+    "$_C16998_NAMED" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh denies with LOOM_WORKTREE_PATH pinned to the worktree" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+
+# 2. The issue's controls.
+#    Kept: sudo cannot leave the worktree, so the write lands in the worktree.
+assert_allow "write-confinement (#16998 control): CWD=linked worktree, sudo cd /tmp; echo hi > evil-sudo-cd.sh still allows (the shell stays in the worktree)" \
+    "sudo cd /tmp; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+#    Kept, per the Curator ruling: `sudo pushd` still threads its argument, a
+#    cwd that fails closed (real bash writes the worktree, the scan says MAIN).
+assert_deny "write-confinement (#16998 control): CWD=linked worktree, sudo pushd \"MAIN\" >/dev/null; echo hi > evil-sudo-cd.sh still denies (the threaded pushd cwd fails closed; real bash writes the worktree)" \
+    "sudo pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+#    The short-circuited control is NOT an executable write: real bash stops
+#    the list at the failing sudo cd and nothing is written. It used to allow
+#    for the same wrong cwd as the reproductions (/tmp). The scan does not
+#    model short-circuiting -- `cd MAIN && false && echo > f` denies, pinned
+#    right below as the twin -- so the write it cannot know never runs is now
+#    judged against MAIN and denies. Fail closed, and right where an external
+#    cd exists on the sudo path: there the list does continue into MAIN.
+assert_deny_reason_matches "write-confinement (#16998 control, short-circuited): CWD=linked worktree, cd \"MAIN\" >/dev/null && sudo cd /tmp && echo hi > evil-sudo-cd.sh denies naming the target (real bash runs nothing: sudo cd fails and && stops the list)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null && sudo cd /tmp && echo hi > evil-sudo-cd.sh" \
+    "$_C16998_NAMED" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998 control twin): CWD=linked worktree, cd \"MAIN\" >/dev/null && false && echo hi > evil-sudo-cd.sh denies the same way (the scan judges a write after a failing && word against MAIN)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null && false && echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+
+# 3. Not an echo-only idiom: every write idiom after the sudo cd is judged
+#    against the directory the shell is really in. Real bash writes each one
+#    into the main checkout (`sed -i` once its target exists).
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; tee evil-sudo-cd.sh denies" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; echo hi | tee evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; sed -i on evil-sudo-cd.sh denies" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; sed -i s/a/b/ evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; mkdir evil-sudo-cd.d denies" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; mkdir -p evil-sudo-cd.d" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; mv into evil-sudo-cd.sh denies" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; mv /tmp/a.sh evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; echo >> evil-sudo-cd.sh (append) denies" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; echo hi >> evil-sudo-cd.sh" "$WT_LINKED_DIR"
+#    `||` is the list that DOES run after the failing sudo cd.
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp || echo hi > evil-sudo-cd.sh denies (the failing sudo cd is what makes || run the write)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp || echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, sudo cd on one line and the write on the next denies" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp
+echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, ( cd \"MAIN\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh ) denies (a subshell)" \
+    "(cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, { cd \"MAIN\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh; } denies (a brace group)" \
+    "{ cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; echo hi > evil-sudo-cd.sh; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd defaults; echo hi > evil-sudo-cd.sh denies (a relative argument stays under MAIN)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd defaults; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; cd hooks; echo hi > evil-sudo-cd.sh denies (a later relative cd is still tracked)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; cd hooks; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+
+# 4. The shapes of the word after `sudo `. Only the bare `sudo ` prefix is
+#    stripped, so each of these reached the recognizer as a proven cd.
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo c''d /tmp; echo hi > evil-sudo-cd.sh denies (a proven disguised spelling)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo c''d /tmp; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo \"c\"d /tmp; echo hi > evil-sudo-cd.sh denies (a proven disguised spelling)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo \"c\"d /tmp; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo X=1 cd /tmp; echo hi > evil-sudo-cd.sh denies (an assignment between sudo and the word)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo X=1 cd /tmp; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo<TAB>cd /tmp; echo hi > evil-sudo-cd.sh denies (a tab after sudo)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo$(printf '\t')cd /tmp; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+#    Already denied before the fix: the redirection is the segment own, and
+#    bash opens it in the directory the shell is really in. Pinned so it stays.
+assert_deny "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp > evil-sudo-cd.sh denies (its own redirection opens where the shell is)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+
+# 5. The other direction: from the main-checkout cwd a `sudo cd <worktree>`
+#    never reaches the worktree either, so the write lands in the main checkout.
+assert_deny_reason_matches "write-confinement (#16998): CWD=main checkout, sudo cd \"<worktree>\" >/dev/null; echo hi > evil-sudo-cd.sh denies and names the target" \
+    "sudo cd \"$WT_LINKED_DIR\" >/dev/null; echo hi > evil-sudo-cd.sh" \
+    "$_C16998_NAMED" "$WT_REPO_LINKED"
+
+# 6. Must keep allowing: the write really lands inside the worktree.
+assert_allow "write-confinement (#16998): CWD=linked worktree, sudo cd /tmp; echo hi > src/f.sh allows (stays in the worktree)" \
+    "sudo cd /tmp; echo hi > src/f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16998): CWD=linked worktree, cd <worktree>/src >/dev/null; sudo cd /tmp; echo hi > f.sh allows (stays in the worktree subdir)" \
+    "cd \"$WT_LINKED_DIR/src\" >/dev/null; sudo cd /tmp; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16998): CWD=linked worktree, cd /tmp && sudo cd /tmp; echo hi > f.txt allows (the real cd is what moves the shell)" \
+    "cd /tmp && sudo cd /tmp; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16998): CWD=main checkout, cd /tmp && sudo cd /tmp; echo hi > f.txt allows (the real cd is what moves the shell)" \
+    "cd /tmp && sudo cd /tmp; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16998): CWD=linked worktree, cd \"MAIN\" >/dev/null; sudo cd /tmp; cd \"<worktree>\" >/dev/null; echo hi > f.sh allows (a later real cd is still tracked)" \
+    "cd \"$WT_REPO_LINKED\" >/dev/null; sudo cd /tmp; cd \"$WT_LINKED_DIR\" >/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16998): CWD=linked worktree, sudo cd \"<worktree>\" >/dev/null; echo hi > evil-sudo-cd.sh allows (the shell was in the worktree all along)" \
+    "sudo cd \"$WT_LINKED_DIR\" >/dev/null; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+#    An option after sudo was never stripped, so it was never threaded either.
+assert_allow "write-confinement (#16998): CWD=linked worktree, sudo -u root cd /tmp; echo hi > evil-sudo-cd.sh allows (an option after sudo is not the stripped shape)" \
+    "sudo -u root cd /tmp; echo hi > evil-sudo-cd.sh" "$WT_LINKED_DIR"
+
+# 7. Not released: a word the recognizer cannot resolve keeps failing closed,
+#    exactly as it did before the fix (these deny as unknown-cwd on main too).
+assert_deny_reason_matches "write-confinement (#16998): CWD=linked worktree, sudo c\$()d /tmp; echo hi > evil-sudo-cd.sh still denies as unknown-cwd (an unprovable word is not released)" \
+    "sudo c\$()d /tmp; echo hi > evil-sudo-cd.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16998): CWD=linked worktree, sudo \${C:-c}d /tmp; echo hi > evil-sudo-cd.sh still denies as unknown-cwd (an unprovable word is not released)" \
+    "sudo \${C:-c}d /tmp; echo hi > evil-sudo-cd.sh" 'repo#600' "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
