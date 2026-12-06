@@ -445,6 +445,9 @@ unknowns = [
 ]
 notes = "Comments carry leases, verdicts and trusted workflow records — not just prose. Loom's Judge publishes verdicts as comments by design."
 [[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/guide_docs_pr.rs"
+[[operation.callers]]
 kind = "script"
 path = "defaults/scripts/post-verdict.sh"
 [[operation.callers]]

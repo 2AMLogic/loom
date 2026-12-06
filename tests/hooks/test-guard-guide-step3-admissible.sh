@@ -19,6 +19,12 @@
 # non-empty and on-target (an extraction regression that yielded empty
 # commands would otherwise pass vacuously).
 #
+# #15851: Step 5 is now the same shape — one command, pasted verbatim — so it
+# gets the same drift test further down: exactly one bash block, which is the
+# `loom-daemon guide create-docs-pr` call and nothing else, admissible under
+# both surfaces, and free of the shapes (`rm -f`, `mktemp` + `trap`,
+# `reset --hard`) the Codex exec policy refused in that issue's incident.
+#
 # Usage: ./tests/hooks/test-guard-guide-step3-admissible.sh
 
 set -euo pipefail
@@ -127,6 +133,89 @@ for GUIDE_MD in "${GUIDE_SOURCES[@]}"; do
         "$ALL_BLOCKS" "$TEST_REPO"
     assert_dispatcher_allow "dispatcher allows the concatenated Step 3 blocks of ${GUIDE_MD##*defaults/}" \
         "$ALL_BLOCKS" "$TEST_REPO"
+
+    rm -rf "$BLOCK_DIR"
+done
+
+# ---------------------------------------------------------------------------
+# Step 5 (#15851): the whole step is one command, and that command must be
+# admissible too — the same drift test, for the block a runtime pastes when
+# it opens the docs PR. Step 5's inline function used to carry five
+# `git reset --hard` calls; the Codex exec policy had already denied that
+# tick's own `rm -f`, and a denied Step 5 would leave the docs-guide lock
+# held and no PR opened. So the block must also be free of the shapes that
+# policy refuses, and must be the verb call and nothing else.
+# ---------------------------------------------------------------------------
+echo ""
+echo -e "${YELLOW}--- Step 5: the one-line block is admissible and is the verb call ---${NC}"
+
+# Every ```bash fenced block of the Step 5 section, into numbered files.
+extract_step5_blocks() {
+    local file="$1" outdir="$2"
+    awk -v dir="$outdir" '
+        /^### Step 5: Create Bundled Docs PR$/ {in5=1; next}
+        in5 && /^### / {in5=0}
+        in5 && /^```bash[[:space:]]*$/ {n++; inblock=1; next}
+        in5 && /^```[[:space:]]*$/ {inblock=0; next}
+        inblock { print > (dir "/block" n ".txt") }
+    ' "$file"
+    local f count=0
+    for f in "$outdir"/block*.txt; do
+        [[ -f "$f" ]] && count=$((count + 1))
+    done
+    echo "$count"
+}
+
+VERB_LINE='loom-daemon guide create-docs-pr --docs-worktree "$DOCS_WT"'
+
+for GUIDE_MD in "${GUIDE_SOURCES[@]}"; do
+    if [[ ! -f "$GUIDE_MD" ]]; then
+        echo "SKIP: $GUIDE_MD not present in this layout" >&2
+        continue
+    fi
+
+    BLOCK_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-step5-blocks)
+    COUNT="$(extract_step5_blocks "$GUIDE_MD" "$BLOCK_DIR")"
+
+    TOTAL=$((TOTAL + 1))
+    if [[ "$COUNT" -eq 1 && -s "$BLOCK_DIR/block1.txt" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: ${GUIDE_MD##*defaults/} Step 5 has exactly one bash block, extraction non-empty"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: Step 5 must be ONE bash block, found $COUNT in ${GUIDE_MD##*defaults/} — nothing else for a runtime to reproduce (#15851)"
+    fi
+
+    # Comments aside, the block IS the verb call: no staging, commit or
+    # `gh pr create` left in the prompt to hand-write around.
+    TOTAL=$((TOTAL + 1))
+    if [[ "$(grep -v '^[[:space:]]*#' "$BLOCK_DIR/block1.txt" | grep -v '^[[:space:]]*$')" == "$VERB_LINE" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: ${GUIDE_MD##*defaults/} Step 5's code is the verb call and nothing else"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: ${GUIDE_MD##*defaults/} Step 5's code is not just '$VERB_LINE'"
+    fi
+
+    # The shapes the Codex exec policy refused in the #15851 incident must
+    # not be anywhere in the section an agent reads for this step — prose
+    # included, since prose is what the tick re-implemented from.
+    TOTAL=$((TOTAL + 1))
+    STEP5_SECTION="$(awk '/^### Step 5: Create Bundled Docs PR$/{f=1} /^### /{if(f && !/^### Step 5: Create Bundled Docs PR$/){f=0}} f' "$GUIDE_MD")"
+    if grep -Eq 'rm -f|mktemp|trap |reset --hard' <<<"$STEP5_SECTION"; then
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: ${GUIDE_MD##*defaults/} Step 5 names a shape the Codex exec policy refuses (rm -f, mktemp/trap, reset --hard)"
+        grep -En 'rm -f|mktemp|trap |reset --hard' <<<"$STEP5_SECTION" | sed 's/^/      /'
+    else
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: ${GUIDE_MD##*defaults/} Step 5 names nothing the Codex exec policy refuses"
+    fi
+
+    CMD="$(cat "$BLOCK_DIR/block1.txt")"
+    assert_allow "generic guard allows the verbatim Step 5 block of ${GUIDE_MD##*defaults/} (default rmScope)" \
+        "$CMD" "$TEST_REPO"
+    assert_dispatcher_allow "dispatcher allows the verbatim Step 5 block of ${GUIDE_MD##*defaults/}" \
+        "$CMD" "$TEST_REPO"
 
     rm -rf "$BLOCK_DIR"
 done

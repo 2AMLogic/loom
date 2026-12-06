@@ -159,6 +159,9 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                 || !report.linked.is_empty()
                 || !report.preserved_repo_owned.is_empty()
                 || !report.preserved_unmanaged.is_empty()
+                || !report.migrated_repo_owned.is_empty()
+                || !report.migration_conflicts.is_empty()
+                || !report.migration_kept.is_empty()
             {
                 println!();
                 if !report.added.is_empty() {
@@ -223,6 +226,41 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                     println!(
                         "     path per line) to declare that intent; delete the rest by hand."
                     );
+                }
+                if !report.migrated_repo_owned.is_empty() {
+                    println!(
+                        "\nRepo-owned files moved to .loom-project/ ({}):",
+                        report.migrated_repo_owned.len()
+                    );
+                    for file in &report.migrated_repo_owned {
+                        println!("  > {file}");
+                    }
+                    println!(
+                        "\n  Loom reads .loom-project/ first, so nothing else needs to change."
+                    );
+                    println!("  Commit the new location; .loom/hooks and .loom/roles are Loom's.");
+                }
+                if !report.migration_conflicts.is_empty() {
+                    println!(
+                        "\nRepo-owned files NOT moved, a different file is already there ({}):",
+                        report.migration_conflicts.len()
+                    );
+                    for file in &report.migration_conflicts {
+                        println!("  ! {file}");
+                    }
+                    println!("\n  Both copies were kept. .loom-project/ wins at resolution time;");
+                    println!("     delete the .loom/ copy once you have confirmed which is right.");
+                }
+                if !report.migration_kept.is_empty() {
+                    println!(
+                        "\nRepo-owned files left in place, something is wired to that path ({}):",
+                        report.migration_kept.len()
+                    );
+                    for file in &report.migration_kept {
+                        println!("  = {file}");
+                    }
+                    println!("\n  They still work where they are. To move one to .loom-project/:");
+                    println!("     move it, update whatever names its old path, and drop its pin.");
                 }
                 if !report.verification_failures.is_empty() {
                     eprintln!(

@@ -398,12 +398,17 @@ fn a_spawned_judge_step_span_carries_the_gates_reading() {
             statuses: 0,
             pending_rows: 1,
             cache_hit: false,
+            ..crate::pr_planning::CiGateFacts::default()
         },
     };
     let request = StepSpawnRequest::new(9_104, StepRole::Judge);
     let (outcome, signals) = capture(|| {
-        let launch =
-            SweepRegistry::resolve_step_launch(&reg.config, StepRole::Judge, &request.kind())?;
+        let launch = SweepRegistry::resolve_step_launch(
+            &reg.config,
+            StepRole::Judge,
+            &request.kind(),
+            None,
+        )?;
         let mut prepared = reg.claim_and_launch_step(&request, launch, Some(Box::new(reading)))?;
         let (token_name, runtime, death) = poll_and_classify_spawned_child(
             &mut prepared.child,
@@ -902,6 +907,7 @@ fn a_second_review_refuses_an_excluded_runtime() {
         model_fallback: None,
         profile_model: None,
         selection: None,
+        escalation: None,
     };
     let mut req = StepSpawnRequest::new(7, StepRole::Judge);
     assert!(super::excluded_runtime_refusal(&req, &launch(Some("claude"))).is_none());
@@ -3525,4 +3531,277 @@ fn a_step_end_becomes_its_termination_evidence() {
     assert_eq!(Termination::from(StepEnd::Exited(None)), Termination::StatusUnavailable);
     assert_eq!(Termination::from(StepEnd::TimedOut), Termination::TimedOut);
     assert_eq!(Termination::from(StepEnd::Cancelled), Termination::Cancelled);
+}
+
+// ---- #16802: a Builder draw escalated to Codex ------------------------------
+
+mod glm_escalation {
+    use super::*;
+    use crate::observability::ops::capture::capture;
+    use crate::step_dispatch::glm_escalation::{self, Escalation, Inputs};
+    use crate::step_dispatch::outcome_ledger::{OutcomeClass, StepOutcome, PROVIDER_EXHAUSTED};
+    use crate::sweep_registry::step_ledger::StepRun;
+    use crate::sweep_registry::test_support::{lease_order_dispatch_registry, seed_token_pool};
+
+    const ESCALATED_ITEM: u32 = 16_802;
+    const OTHER_ITEM: u32 = 16_803;
+
+    /// A non-hermetic Builder registry on a host with a healthy Claude pool
+    /// and no Codex seat. Its fake `gh` logs every call.
+    fn registry(ws: &Path) -> (SweepRegistry, PathBuf) {
+        let (reg, gh_log, ..) = lease_order_dispatch_registry(ws, &[]);
+        let commands = ws.join(".claude").join("commands").join("loom");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("builder.md"), "# builder").unwrap();
+        seed_token_pool(ws, "agent-1");
+        // An ordinary Builder draw walks this list onto Claude, so the launch
+        // names its runtime on its span.
+        write_config(ws, r#"{"runtimes":{"rolePreference":{"builder":["claude"]}}}"#);
+        (reg, gh_log)
+    }
+
+    /// A Builder step that ran on the GLM route and failed, recorded the way
+    /// `settle` records it: a slow failure, so the fast-fail ladder stays out.
+    fn glm_failure(reg: &mut SweepRegistry, item: u32, outcome: StepOutcome) {
+        struct NoForge;
+        impl crate::step_dispatch::reeval_ladder::BodyForge for NoForge {
+            fn body(&mut self, _: u64) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn set_body(&mut self, _: u64, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let run = StepRun {
+            item,
+            step: StepRole::Builder,
+            sweep_id: format!("step-builder-{item}-1"),
+            outcome,
+            ran_for: Duration::from_secs(900),
+            failure_class: None,
+            attempt: Some(super::ended::AttemptEvidence {
+                runtime: Some(glm_escalation::GLM_ROUTE.to_string()),
+                ..Default::default()
+            }),
+            inputs: Some(Inputs {
+                body: Some("body-a".to_string()),
+                pr_head: None,
+            }),
+        };
+        reg.record_step_outcome(&run, &mut NoForge);
+    }
+
+    fn spawn(
+        registry: &Arc<std::sync::Mutex<SweepRegistry>>,
+        item: u32,
+    ) -> (Result<DispatchOutcome>, Vec<crate::telemetry::trace::SpanRecord>) {
+        let (result, signals) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                registry,
+                &StepSpawnRequest::new(item, StepRole::Builder),
+            )
+        });
+        (result, signals.spans)
+    }
+
+    /// Whether the forge log shows the two reads of `item`'s inputs.
+    fn inputs_read(calls: &str, item: u32) -> bool {
+        calls.contains(&format!("api repos/rjwalters/loom/issues/{item}"))
+            && calls.contains(&format!(
+                "api repos/rjwalters/loom/pulls?state=open&head=rjwalters:feature/issue-{item}&per_page=1"
+            ))
+    }
+
+    /// An ordinary Builder draw on this host: launched, on Claude, not escalated.
+    fn assert_ordinary_draw(spans: &[crate::telemetry::trace::SpanRecord]) {
+        let span = step_span(spans);
+        assert_eq!(span.attributes["loom.dispatch.admission_result"], "spawned");
+        assert_eq!(span.attributes["loom.runtime"], "claude");
+        assert!(!span.attributes.contains_key("loom.role_draw.escalated"));
+    }
+
+    fn step_span(
+        spans: &[crate::telemetry::trace::SpanRecord],
+    ) -> &crate::telemetry::trace::SpanRecord {
+        spans
+            .iter()
+            .find(|s| s.name.as_str() == "loom.dispatch.step")
+            .expect("the attempt's span")
+    }
+
+    /// Two failed GLM Builder attempts on an issue, then no Codex headroom:
+    /// the issue's next Builder draw is refused before any claim and waits,
+    /// while Claude is healthy and listed for the role. Its span says the
+    /// draw was escalated, from OpenCode, on two failures. A second issue
+    /// follows its ordinary draw onto Claude, and the forge is asked for the
+    /// inputs of the escalated issue alone.
+    #[test]
+    #[serial]
+    fn an_issue_with_two_glm_failures_waits_for_codex_and_never_takes_claude() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Failed, "unclassified"),
+        );
+        assert!(reg.builder_escalation_pending(ESCALATED_ITEM));
+        assert!(!reg.builder_escalation_pending(OTHER_ITEM));
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+
+        let (result, spans) = spawn(&registry, ESCALATED_ITEM);
+        let refusal = result.unwrap_err().downcast::<StepRefusal>().unwrap();
+        assert_eq!(refusal.reason, glm_escalation::WAIT_REASON, "{refusal}");
+        assert_eq!(
+            refusal.escalation.as_deref(),
+            Some(&Escalation {
+                from: "opencode".to_string(),
+                failures: 2,
+            })
+        );
+        let span = step_span(&spans);
+        assert_eq!(span.attributes["loom.dispatch.admission_result"], "refused");
+        assert_eq!(span.attributes["loom.dispatch.reason"], glm_escalation::WAIT_REASON);
+        assert!(!span.attributes.contains_key("loom.runtime"), "no runtime served it");
+        assert_eq!(span.attributes["loom.role_draw.escalated"], "true");
+        assert_eq!(span.attributes["loom.role_draw.escalated_from"], "opencode");
+        assert_eq!(span.attributes["loom.role_draw.escalated_failures"], "2");
+        // The refusal came before any claim: no lock, no spawn.
+        let reg = registry.lock().unwrap();
+        assert!(!reg
+            .config
+            .locks_dir()
+            .join(format!("issue-{ESCALATED_ITEM}"))
+            .exists());
+        assert!(!dir.path().join("spawn-invocations.log").exists(), "never Claude");
+        // The streak stands: the next draw is still escalated.
+        assert!(reg.builder_escalation_pending(ESCALATED_ITEM));
+        drop(reg);
+
+        // The forge was asked for the escalated issue's inputs, once.
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        let issue_reads = calls
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("api repos/rjwalters/loom/issues/{ESCALATED_ITEM}"))
+            })
+            .count();
+        assert_eq!(issue_reads, 1, "{calls}");
+        assert!(inputs_read(&calls, ESCALATED_ITEM), "{calls}");
+
+        // A second issue follows its ordinary draw: it launches, on Claude.
+        let (result, spans) = spawn(&registry, OTHER_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        assert_child_wrote(&dir.path().join("spawn-invocations.log"), "spawned");
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(!inputs_read(&calls, OTHER_ITEM), "no streak: no inputs read\n{calls}");
+
+        let mut reg = registry.lock().unwrap();
+        cancel_all(&mut reg);
+    }
+
+    /// One GLM failure is not enough: the issue's next Builder draw follows
+    /// its ordinary route.
+    #[test]
+    #[serial]
+    fn one_glm_failure_leaves_the_draw_ordinary() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        glm_failure(
+            &mut reg,
+            OTHER_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+        let (result, spans) = spawn(&registry, OTHER_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        let mut reg = registry.lock().unwrap();
+        cancel_all(&mut reg);
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(!inputs_read(&calls, OTHER_ITEM), "{calls}");
+    }
+
+    /// A changed issue body unpins the draw at the decision: the forge says
+    /// the body moved since the failures, the streak is reset, and the draw
+    /// follows its ordinary route onto Claude.
+    #[test]
+    #[serial]
+    fn a_moved_issue_body_unpins_the_draw() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        // The streak was recorded against the digest of another body: the
+        // fixture's `gh` answers the issue read with a blank line, which is
+        // the body the failures saw.
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+        // Now the body reads differently.
+        let fake_gh = registry.lock().unwrap().config.gh_bin.clone().unwrap();
+        let original = std::fs::read_to_string(&fake_gh).unwrap();
+        let with_body = original.replace(
+            "if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then",
+            "if [[ \"$1\" == \"api\" && \"$2\" == repos/* && \"$2\" != *pulls* ]]; then printf '{\"body\":\"edited\"}\\n'; exit 0; fi\n             if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then",
+        );
+        std::fs::write(&fake_gh, with_body).unwrap();
+        let (result, spans) = spawn(&registry, ESCALATED_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        let mut reg = registry.lock().unwrap();
+        assert!(!reg.builder_escalation_pending(ESCALATED_ITEM), "the streak was reset");
+        cancel_all(&mut reg);
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(inputs_read(&calls, ESCALATED_ITEM), "{calls}");
+    }
+
+    /// The escalation a launch was pinned by rides to its `loom.sweep` close:
+    /// stored at the spawn, spent at the end.
+    #[test]
+    #[serial]
+    fn a_steps_escalation_rides_to_its_close_and_is_spent_there() {
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        let escalation = Escalation {
+            from: "opencode".to_string(),
+            failures: 2,
+        };
+        let request = StepSpawnRequest::new(9_168, StepRole::Builder);
+        let launch = StepLaunch {
+            admission: crate::runtime_preference::DispatchAdmission::none(),
+            model: None,
+            effort: None,
+            model_configured: None,
+            model_fallback: None,
+            profile_model: None,
+            selection: None,
+            escalation: Some(escalation.clone()),
+        };
+        let sweep_id = "step-builder-9168-1".to_string();
+        let prepared = reg
+            .spawn_prepared_step(&request, &sweep_id, launch, false)
+            .unwrap();
+        assert!(reg.step_escalations.is_empty(), "nothing stored before the spawn is recorded");
+        let outcome = reg
+            .finish_step_spawn(prepared, "agent-1".to_string(), "codex".to_string(), None)
+            .unwrap();
+        assert_eq!(outcome.sweep_id, sweep_id);
+        assert_eq!(reg.step_escalations.get(&sweep_id), Some(&escalation));
+        // An ordinary step stores nothing.
+        reg.end_step(&sweep_id, 9_168, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)));
+        assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
+    }
 }

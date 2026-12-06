@@ -192,6 +192,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`checkout.freshness`](#checkoutfreshness) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_freshness.rs` |
 | [`checkout.external_change`](#checkoutexternal_change) | log, OTLP only | `fleet_sync/checkout_ff/external_change.rs` |
 | [`checkout.fast_forward`](#checkoutfast_forward) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_fast_forward.rs` |
+| [`checkout.branch_parked`](#checkoutbranch_parked) | log, OTLP only | `fleet_sync/checkout_ff/self_heal.rs` → `observability/otlp/mapping/checkout_branch_parked.rs` |
 | [`roster.change`](#rosterchange) | log, OTLP only | `fleet_sync/roster_clone.rs` |
 | [`daemon.run_state_request`](#daemonrun_state_request--who-asked-the-daemon-to-pause-drain-stop-or-restart) | log, OTLP only | `ipc.rs` (`handle_client` run-state verbs), `observability/run_state_request.rs` |
 | [`completion.narrated`](#completionnarrated--a-public-feed-completion-the-narration-sink-built) | log, OTLP only | *none: no longer emitted since #13946; the kind stays defined* |
@@ -973,6 +974,21 @@ same key and the same rules, so step duration and load can be read by size:
   `loom.role_draw.attempt >= 2` over all `loom.role_attempt` spans, grouped by
   `loom.role` and `loom.role_draw.pick`. The same query on `loom.dispatch.step`
   stays flat at attempt 1 until #14235.
+- **GLM-to-Codex escalation** (#16802). After two Builder attempts on an issue
+  ran on the GLM route (OpenCode) and failed, the issue's next Builder draw is
+  pinned to Codex. That attempt's `loom.dispatch.step` span — refused or
+  launched — and, when it launched, its `loom.sweep` close carry
+  `loom.role_draw.escalated` (`true`), `loom.role_draw.escalated_from` (the
+  GLM route, `opencode`) and `loom.role_draw.escalated_failures` (the
+  consecutive failures behind the pin). An ordinary draw carries none of the
+  three, never `false`, so a filter on `loom.role_draw.escalated` selects
+  escalated runs; on the close they sit beside `loom.result` and
+  `loom.failure_class`, so escalated runs score by outcome with no join. A
+  pinned draw no Codex seat could serve is refused before any claim with
+  `loom.dispatch.reason=codex_unavailable`: the step waits for headroom (the
+  ledger's fixed refusal cooldown, never the doubling admission streak) and
+  never falls back to Claude. The launch's preference marker ends
+  `source=escalation escalated_from=opencode failures=2`.
 - **The model that launched** (#16148), so outcomes split by model with no
   join against `loom.runtime.usage`: a `loom.role_attempt` carries `loom.model`
   (copied off its own `loom.runtime.run` child at the close; see
@@ -2436,6 +2452,8 @@ chain has no worklist tier, never a 0):
 | `loom.discovery.live_reads.landed` | Closes-graph queries the landed pre-filter sent this tick (#12317). The mirror lists open items only, so "has a merged PR closed this candidate?" stays a live forge read (`purpose = discovery`; GitHub only). It and `.markers` are the only discovery reads left while `tier = mirror`; the way to zero is for the mirror to serve merged PRs that close #N (count) |
 | `loom.discovery.live_reads.markers` | Trusted-comment reads for the hold markers of `loom:blocked` PRs this tick (#12317). Comments are outside the mirror's scope by design, so these stay live (`purpose = discovery`; count) |
 | `loom.discovery.live_reads.ci` | Judge heads the snapshot had no check summary for, so the gather read CI at the head itself (`pr_planning`, cached 60 s per head). `0` while the worklist summarises every head; always `0` on the direct backend, which reads CI as before (count) |
+| `loom.dispatch.judge_inputs.set` | Drawn Judge steps that carried an input fingerprint to the captain this tick (#16722, #16781), summed over repos (count) |
+| `loom.dispatch.judge_inputs.skip.<reason>` | Drawn Judge steps that carried none, by the first missing input (#16781; every key present, `0` included): `backend_direct` (no CI source at all), `no_checks` (no worklist summary, and no CI read of the head made whole in this gather pass), `checks_undecided` (CI `none`, empty or stuck at the head), `no_row`, `no_head`, `no_listing` (no cached comment listing for the row's `updated_at`), `count_mismatch` (the listing's total differs from the row's comment count), `untrusted_listing` (a trusted comment could not be read whole), `incomplete`, `second_review` (#16709: time-only by design). On the direct backend the CI input is the Judge CI hold's own read at the head (`d`-prefixed, never equal to a worklist value), so these add no forge read (count) |
 | `loom.discovery.stale_repos` | Repos whose newest watermark evidence is older than `forge.mirror.maxStalenessSecs`. They are served anyway (worklist only; count) |
 | `loom.discovery.oldest_watermark_age_secs` | Age of the stalest repo's newest watermark evidence (worklist only; seconds) |
 
@@ -4020,6 +4038,39 @@ evidence. Git invoked by a person *through Loom's own tagged environment* (a
 shell inheriting `GIT_REFLOG_ACTION=loom:ff`) is indistinguishable from the
 pass. **Zero rows on a host whose repositories did not advance is expected**,
 so the kind is exempt from the export-silence watch (`kind_silence.rs`).
+
+
+### `checkout.branch_parked`
+
+A clean primary checkout left on a non-default branch with unpushed commits (not
+a pull request's head) was parked by `checkout_ff` self-heal (operator ruling on
+#16000, 2026-12-02): the local branch stays intact at its tip, a
+`refs/loom/rescue/<ts>` ref is written, and the checkout returns to the default
+branch. Emitted as a `WARN` OTLP log record (held in memory across the startup
+pass until the exporter starts, capped at 64 records, as for
+`checkout.fast_forward`).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `change_id` | string | 16-hex SHA-256 of `(root, ref, from_sha, to_sha, at)` |
+| `repo` | string? | `owner/repo` from `origin`, when it parses |
+| `visibility` | `"private"` / `"public"` | defaults to `"private"` |
+| `root` | string | registered primary checkout path |
+| `host` | string | host id whose checkout was parked |
+| `branch` | string | short name of the non-default branch that was kept |
+| `ref` | string | full ref of the parked branch (`refs/heads/<branch>`) |
+| `default_branch` | string | default branch the checkout returned to |
+| `rescue_ref` | string | rescue ref at `from_sha` (`refs/loom/rescue/<ts>`) |
+| `unpushed_commits` | uint64 | commits on the parked branch not on `origin/<default_branch>` |
+| `from_sha` | string | full commit SHA of the parked branch tip |
+| `to_sha` | string | full commit SHA after switching back to `default_branch` |
+| `at` | RFC3339 | when the self-heal parked the branch |
+| `loom` | object | the observing build's provenance (required) |
+
+Attributes: `loom.checkout.change_id`, `.kind` (always `park-branch`), `.ref`,
+`.from_sha`, `.to_sha`, and the build as `.version`, `.revision`,
+`.tree_state`, `.provenance_complete`. Exempt from the export-silence watch
+(`kind_silence.rs`).
 
 
 ### `roster.change`
