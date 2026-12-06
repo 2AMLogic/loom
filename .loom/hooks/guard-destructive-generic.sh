@@ -4202,21 +4202,26 @@ function _interp_scan_segments(text,   n, segs, i, seg, m, toks, j, base, seen_s
     if (seen_structured) return "structured"
     return ""
 }
-# Walk `line` from 1 up to `hdpos - 1` tracking shell quote and substitution
-# nesting into `st[0..sp]` and normalized per-frame text into `fbuf[0..sp]`.
-# Closed `$(...)` / `$((...))` / backtick spans collapse to placeholders, and
-# segment/word delimiters inside closed quotes normalize to `_`, so the caller
-# sees only the active command and its enclosing frames. Returns `sp`, or -1
-# when a `#` comment begins before `hdpos`.
-function _heredoc_walk_prefix(line, hdpos, st, fbuf,   n, C, k, c, ctx, sp, dep, SQ, DQ, BT) {
+# Walk `line` from 1 up to `hdpos - 1` (or the full line when `for_eol` is
+# truthy) starting from caller-supplied nesting stack `st[0..sp]`,
+# `dep[0..sp]`, `fbuf[0..sp]`. Tracks single quotes ("s"), ANSI-C quotes ("q"),
+# double quotes ("d"), parameter expansions ("p"), backticks ("b"), command
+# substitutions ("c"), arithmetic expansions ("a"), and top-level code ("u").
+# Closed substitutions/expansions collapse to placeholders, and segment/word
+# delimiters inside closed quotes normalize to `_`, so the caller sees only
+# the active command and its enclosing frames. When `for_eol` is 0, returns
+# -1 if a `#` comment or an unescaped backslash immediately before `hdpos`
+# prevents `hdpos` from starting a live operator. When `for_eol` is truthy,
+# stops at `#` comments without invalidating the stack, handles trailing
+# backslash line continuations, and applies the newline transition to the top
+# frame so the stack can be carried across physical lines (#16891).
+function _heredoc_walk_from(line, hdpos, sp, st, dep, fbuf, for_eol,   n, C, k, c, ctx, line_cont, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
     n = split(line, C, "")
-    if (hdpos > n + 1) hdpos = n + 1
-    sp = 0
-    st[0] = "u"
-    fbuf[0] = ""
+    if (for_eol || hdpos > n + 1) hdpos = n + 1
+    line_cont = 0
     k = 1
     while (k < hdpos) {
         c = C[k]
@@ -4252,18 +4257,26 @@ function _heredoc_walk_prefix(line, hdpos, st, fbuf,   n, C, k, c, ctx, sp, dep,
                 k += 2
                 continue
             }
+            if (c == "\\") {
+                if (for_eol && k == n) { line_cont = 1; break }
+                if (!for_eol && k + 1 == hdpos) return -1
+            }
             if (c == BT) {
                 fbuf[sp - 1] = fbuf[sp - 1] BT "_" BT
                 sp--
                 k++
                 continue
             }
+            if (c == "$" && k + 1 < hdpos && C[k + 1] == "$") {
+                fbuf[sp] = fbuf[sp] "$$"
+                k += 2
+                continue
+            }
             if (c == "$" && k + 1 < hdpos && C[k + 1] == "(") {
                 sp++
-                st[sp] = "c"
                 dep[sp] = 0
                 fbuf[sp] = ""
-                k += 2
+                if (k + 2 < hdpos && C[k + 2] == "(") { st[sp] = "a"; k += 3 } else { st[sp] = "c"; k += 2 }
                 continue
             }
             fbuf[sp] = fbuf[sp] c
@@ -4276,6 +4289,10 @@ function _heredoc_walk_prefix(line, hdpos, st, fbuf,   n, C, k, c, ctx, sp, dep,
                 k += 2
                 continue
             }
+            if (c == "\\" && for_eol && k == n) {
+                line_cont = 1
+                break
+            }
             if (c == DQ) {
                 fbuf[sp - 1] = fbuf[sp - 1] fbuf[sp] c
                 sp--
@@ -4285,8 +4302,73 @@ function _heredoc_walk_prefix(line, hdpos, st, fbuf,   n, C, k, c, ctx, sp, dep,
             if (c == BT) {
                 sp++
                 st[sp] = "b"
+                dep[sp] = 0
                 fbuf[sp] = ""
                 k++
+                continue
+            }
+            if (c == "$" && k + 1 < hdpos && C[k + 1] == "$") {
+                fbuf[sp] = fbuf[sp] "$$"
+                k += 2
+                continue
+            }
+            if (c == "$" && k + 1 < hdpos && C[k + 1] == "{") {
+                sp++
+                st[sp] = "p"
+                dep[sp] = 0
+                fbuf[sp] = "${"
+                k += 2
+                continue
+            }
+            if (c == "$" && k + 1 < hdpos && C[k + 1] == "(") {
+                sp++
+                dep[sp] = 0
+                fbuf[sp] = ""
+                if (k + 2 < hdpos && C[k + 2] == "(") { st[sp] = "a"; k += 3 } else { st[sp] = "c"; k += 2 }
+                continue
+            }
+            fbuf[sp] = fbuf[sp] ((c ~ /[ \t;&|]/) ? "_" : c)
+            k++
+            continue
+        }
+        if (ctx == "p") {
+            if (c == "\\" && k + 1 < hdpos) {
+                fbuf[sp] = fbuf[sp] ((C[k + 1] ~ /[ \t;&|]/) ? "\\_" : (c C[k + 1]))
+                k += 2
+                continue
+            }
+            if (c == "\\" && for_eol && k == n) {
+                line_cont = 1
+                break
+            }
+            if (c == "}") {
+                fbuf[sp - 1] = fbuf[sp - 1] "${_}"
+                sp--
+                k++
+                continue
+            }
+            if (c == SQ) { sp++; st[sp] = "s"; dep[sp] = 0; fbuf[sp] = c; k++; continue }
+            if (c == DQ) { sp++; st[sp] = "d"; dep[sp] = 0; fbuf[sp] = c; k++; continue }
+            if (c == BT) { sp++; st[sp] = "b"; dep[sp] = 0; fbuf[sp] = ""; k++; continue }
+            if (c == "$" && k + 1 < hdpos && C[k + 1] == "$") {
+                fbuf[sp] = fbuf[sp] "$$"
+                k += 2
+                continue
+            }
+            if (c == "$" && k + 1 < hdpos && C[k + 1] == SQ) {
+                sp++
+                st[sp] = "q"
+                dep[sp] = 0
+                fbuf[sp] = c C[k + 1]
+                k += 2
+                continue
+            }
+            if (c == "$" && k + 1 < hdpos && C[k + 1] == "{") {
+                sp++
+                st[sp] = "p"
+                dep[sp] = 0
+                fbuf[sp] = "${"
+                k += 2
                 continue
             }
             if (c == "$" && k + 1 < hdpos && C[k + 1] == "(") {
@@ -4305,16 +4387,35 @@ function _heredoc_walk_prefix(line, hdpos, st, fbuf,   n, C, k, c, ctx, sp, dep,
             k += 2
             continue
         }
-        if (c == "#" && (k == 1 || C[k - 1] == " " || C[k - 1] == "\t")) {
+        if (c == "\\") {
+            if (for_eol && k == n) { line_cont = 1; break }
+            if (!for_eol && k + 1 == hdpos) return -1
+        }
+        if (ctx != "a" && c == "#" && (k == 1 || C[k - 1] ~ /[ \t;&|()]/)) {
+            if (for_eol) break
             return -1
         }
-        if (c == SQ) { sp++; st[sp] = "s"; fbuf[sp] = c; k++; continue }
-        if (c == DQ) { sp++; st[sp] = "d"; fbuf[sp] = c; k++; continue }
-        if (c == BT) { sp++; st[sp] = "b"; fbuf[sp] = ""; k++; continue }
-        if (c == "$" && k + 1 < hdpos && C[k + 1] == SQ && (k == 1 || C[k - 1] != "$")) {
+        if (c == SQ) { sp++; st[sp] = "s"; dep[sp] = 0; fbuf[sp] = c; k++; continue }
+        if (c == DQ) { sp++; st[sp] = "d"; dep[sp] = 0; fbuf[sp] = c; k++; continue }
+        if (c == BT) { sp++; st[sp] = "b"; dep[sp] = 0; fbuf[sp] = ""; k++; continue }
+        if (c == "$" && k + 1 < hdpos && C[k + 1] == "$") {
+            fbuf[sp] = fbuf[sp] "$$"
+            k += 2
+            continue
+        }
+        if (c == "$" && k + 1 < hdpos && C[k + 1] == SQ) {
             sp++
             st[sp] = "q"
+            dep[sp] = 0
             fbuf[sp] = c C[k + 1]
+            k += 2
+            continue
+        }
+        if (c == "$" && k + 1 < hdpos && C[k + 1] == "{") {
+            sp++
+            st[sp] = "p"
+            dep[sp] = 0
+            fbuf[sp] = "${"
             k += 2
             continue
         }
@@ -4342,40 +4443,26 @@ function _heredoc_walk_prefix(line, hdpos, st, fbuf,   n, C, k, c, ctx, sp, dep,
         fbuf[sp] = fbuf[sp] c
         k++
     }
-    return sp
-}
-# Quote state left open at the end of physical `line` when it starts in
-# `carry` ("" unquoted, "s" inside single quotes, "d" inside double quotes). Lets a heredoc
-# opener on a continuation line of a multi-line quoted argument be located
-# with the quote state the shell actually has there (#16891). Only plain
-# top-level quotes, backslashes and `#` comments are tracked.
-function _heredoc_line_quote_carry(line, carry,   n, k, c, st, SQ, DQ) {
-    SQ = sprintf("%c", 39)
-    DQ = sprintf("%c", 34)
-    st = carry
-    n = length(line)
-    for (k = 1; k <= n; k++) {
-        c = substr(line, k, 1)
-        if (st == "s") {
-            if (c == SQ) st = ""
-        } else if (st == "d") {
-            if (c == "\\") k++
-            else if (c == DQ) st = ""
-        } else if (c == "\\") {
-            k++
-        } else if (c == SQ) {
-            st = "s"
-        } else if (c == DQ) {
-            st = "d"
-        } else if (c == "#" && (k == 1 || substr(line, k - 1, 1) ~ /[ \t;&|(]/)) {
-            break
+    if (for_eol && !line_cont) {
+        if (st[sp] == "s" || st[sp] == "q" || st[sp] == "d") {
+            fbuf[sp] = fbuf[sp] "_"
+        } else if (st[sp] == "u" || st[sp] == "c" || st[sp] == "b") {
+            fbuf[sp] = ""
         }
     }
-    return st
+    return sp
+}
+# Single-line convenience wrapper over _heredoc_walk_from() starting from
+# top-level unquoted code.
+function _heredoc_walk_prefix(line, hdpos, st, fbuf,   dep) {
+    st[0] = "u"
+    dep[0] = 0
+    fbuf[0] = ""
+    return _heredoc_walk_from(line, hdpos, 0, st, dep, fbuf, 0)
 }
 # True when byte offset `hdpos` on `line` sits in an active shell-code context
 # (top-level code, an open command substitution, or a backtick span) rather
-# than inside quotes, an arithmetic expansion, or a `#` comment.
+# than inside quotes, a parameter/arithmetic expansion, or a `#` comment.
 function _heredoc_op_in_code(line, hdpos,   st, fbuf, sp) {
     if (hdpos == "" || hdpos < 1) return 1
     delete st
@@ -4384,20 +4471,9 @@ function _heredoc_op_in_code(line, hdpos,   st, fbuf, sp) {
     return (sp >= 0 && (st[sp] == "u" || st[sp] == "c" || st[sp] == "b"))
 }
 # Classify the interpreter (if any) feeding the heredoc opened at byte offset
-# `hdpos` on `line` (#16891). Walking quotes and substitutions up to the actual
-# `<<` operator associates the decision with that operator:
-#   * a substitution that already CLOSED before `hdpos` (including one carrying
-#     a quoted `<<` or a `<<<` here-string) is collapsed to a placeholder, so
-#     the outer command owns the heredoc;
-#   * a substitution still OPEN at `hdpos` (such as `result=$(bash <<...` or
-#     `result="$(bash <<...`) exposes its inner command to the segment scan,
-#     while enclosing frames stay checked so `eval "$(cat <<...` still reads as
-#     a shell opener.
-function interpreter_opener_kind(line, hdpos,   sp, st, fbuf, DQ, BT, kind, best, f, outer, tail, ph) {
-    if (hdpos == "" || hdpos < 1) return _interp_scan_segments(line)
-    delete st
-    delete fbuf
-    sp = _heredoc_walk_prefix(line, hdpos, st, fbuf)
+# `hdpos` on `line`, using the already-walked nesting stack `st[0..sp]` /
+# `fbuf[0..sp]` at `hdpos` (#16891).
+function _interp_kind_from_stack(line, hdpos, sp, st, fbuf,   DQ, BT, kind, best, f, outer, tail, ph) {
     if (sp < 0) return ""
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
@@ -4414,6 +4490,10 @@ function interpreter_opener_kind(line, hdpos,   sp, st, fbuf, DQ, BT, kind, best
             ph = fbuf[f] ph DQ
             continue
         }
+        if (st[f] == "p") {
+            ph = "${_}"
+            continue
+        }
         if (st[f] == "u" || st[f] == "c" || st[f] == "b") {
             outer = fbuf[f] ph
             kind = _interp_scan_segments(outer)
@@ -4423,6 +4503,23 @@ function interpreter_opener_kind(line, hdpos,   sp, st, fbuf, DQ, BT, kind, best
         }
     }
     return best
+}
+# Classify the interpreter (if any) feeding the heredoc opened at byte offset
+# `hdpos` on `line` (#16891). Walking quotes and substitutions up to the actual
+# `<<` operator associates the decision with that operator:
+#   * a substitution that already CLOSED before `hdpos` (including one carrying
+#     a quoted `<<` or a `<<<` here-string) is collapsed to a placeholder, so
+#     the outer command owns the heredoc;
+#   * a substitution still OPEN at `hdpos` (such as `result=$(bash <<...` or
+#     `result="$(bash <<...`) exposes its inner command to the segment scan,
+#     while enclosing frames stay checked so `eval "$(cat <<...` still reads as
+#     a shell opener.
+function interpreter_opener_kind(line, hdpos,   sp, st, fbuf) {
+    if (hdpos == "" || hdpos < 1) return _interp_scan_segments(line)
+    delete st
+    delete fbuf
+    sp = _heredoc_walk_prefix(line, hdpos, st, fbuf)
+    return _interp_kind_from_stack(line, hdpos, sp, st, fbuf)
 }
 # Boolean wrapper over interpreter_opener_kind(), carrying the shell_only
 # narrowing of this copy (#6353): an OPTIONAL second argument. When truthy, only
@@ -4643,28 +4740,32 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines, nl, i, j, line, wline, wpos, carry, lcarry, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, kind, is_interp, ninner, innerlines) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines, nl, i, j, m, line, csp, cst, cdep, cfbuf, sp, st, dep, fbuf, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, kind, is_interp, ninner, innerlines) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
-    carry = ""
+    csp = 0
+    cst[0] = "u"
+    cdep[0] = 0
+    cfbuf[0] = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
-        # A line that starts inside a multi-line quoted argument is walked
-        # with a synthetic opening quote so the walker sees the true state.
-        lcarry = carry
-        carry = _heredoc_line_quote_carry(line, carry)
-        wline = line
-        wpos = 0
-        if (lcarry == "s") { wline = "'"'"'" line; wpos = 1 }
-        else if (lcarry == "d") { wline = "\"" line; wpos = 1 }
         off = 1
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
             p = off + p - 1
             off = p + 2
-            if (!_heredoc_op_in_code(wline, p + wpos)) continue
+            delete st
+            delete dep
+            delete fbuf
+            for (m = 0; m <= csp; m++) {
+                st[m] = cst[m]
+                dep[m] = cdep[m]
+                fbuf[m] = cfbuf[m]
+            }
+            sp = _heredoc_walk_from(line, p, csp, st, dep, fbuf, 0)
+            if (sp < 0 || (st[sp] != "u" && st[sp] != "c" && st[sp] != "b")) continue
             delim = heredoc_delim_at(line, p)
             delim_quoted = HEREDOC_DELIM_QUOTED
             if (delim == "") continue
@@ -4675,7 +4776,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines,
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            kind = interpreter_opener_kind(wline, p + wpos)
+            kind = _interp_kind_from_stack(line, p, sp, st, fbuf)
             is_interp = shell_only ? (kind == "shell" || kind == "unresolvable") : (kind != "")
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
             # sentinel; forward-ported for Loom #16442). Scoped to the
@@ -4773,6 +4874,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines,
             i = closeat            # resume scanning after the delimiter line
             break
         }
+        csp = _heredoc_walk_from(line, length(line) + 1, csp, cst, cdep, cfbuf, 1)
     }
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]

@@ -298,6 +298,55 @@ $capture_body
 INNER
 SCRIPT
 )" "write to '.*/capture-marker'" "$WT8035_DIR"
+for prior_line in \
+    "x=\$'a\\'b'" \
+    'x="$(printf '\''"'\'')"' \
+    'x="$(printf "'"'"'")"' \
+    'x="${y:-"'"'"'"}"' \
+    'x=`printf "'"'"'"`'; do
+    LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+        "prior line keeps bash heredoc confinement intact ($prior_line)" \
+        "$prior_line
+bash -s \\' <<'INNER'
+$capture_body
+INNER" "write to '.*/capture-marker'" "$WT8035_DIR"
+    assert_allow_in_worktree \
+        "prior line keeps cat heredoc data inert ($prior_line)" \
+        "$prior_line
+cat <<'DOC'
+don't overwrite
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+done
+assert_allow_in_worktree \
+    "multiline double-quoted capture wrapping cat heredoc with quote stays inert" \
+    "result=\"\$(
+cat <<'DOC'
+say \"hello
+Documentation > $WT8035_REPO/manual.txt
+DOC
+)\"" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "multiline double-quoted capture wrapping bash heredoc still denies" \
+    "result=\"\$(
+bash -s \\' <<'INNER'
+$capture_body
+INNER
+)\"" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree \
+    "separate bash command on prior line does not make later cat heredoc a shell opener" \
+    "bash -c 'echo hi'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+assert_allow_in_worktree \
+    "multiline arithmetic shift before cat heredoc keeps its data boundary" \
+    "x=\$((
+1 << 2
+))
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
 
 rm -rf "$WT8035_REPO"
 
