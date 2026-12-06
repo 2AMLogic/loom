@@ -1368,9 +1368,25 @@ something was left open runs the same scanner a second time over the **outer
 view** of the command — every closed heredoc body blanked, which is what the
 scan saw before #5351. The rescan is purely additive (it can turn an allow
 into a deny, never the reverse) and a body that leaks nothing costs no second
-scan. It covers lexer state only: a heredoc *nested* inside an interpreter-fed
-body is not scanned as a heredoc (#16851), and an inner script's own `cd`
-still reaches the cwd the scan resolves the later text against (#16850).
+scan. It covers lexer state only: an inner script's own `cd` still reaches the
+cwd the scan resolves the later text against (#16850).
+
+**A heredoc nested in a shell-fed heredoc is scanned as a heredoc (issue
+#16851).** The body of `bash <<'OUTER' … OUTER` is itself a shell script, and a
+`bash <<'EOF' … EOF` opened inside it is a heredoc *for that inner shell*. The
+masker used to resume after the outer delimiter, so the nested block was never
+a block to it: no probe followed the inner delimiter, and an unterminated
+quote in the inner body hid the write after it — the write the first inner
+shell really runs, since only the script fed to the second shell fails to
+parse. The outer view above cannot see that write either, because it blanks
+the whole outer body with it. A visible interpreter-fed body is therefore
+walked for closed nested blocks; each one with text after it inside the body
+gets a **nested state probe**, and a leak it measures runs the same scanner
+over the **nested view**: the outer body still visible, every heredoc body
+inside it blanked, which is the inner shell's own reading of its script. Each
+view runs only on the leak its own probe measured, and both are purely
+additive. Two levels are covered: a heredoc opened inside a *nested* body
+(three deep) is still not scanned as a block.
 
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
