@@ -498,6 +498,24 @@ assert_deny "write-confinement: CWD=linked worktree, cd \$MAIN && relative main 
     "cd $WT_REPO_LINKED && echo x > defaults/hooks/f.sh" "$WT_LINKED_DIR"
 assert_deny "write-confinement: CWD=linked worktree, sed -i on abs main-checkout path denies (#4210)" \
     "sed -i 's/a/b/' $WT_REPO_LINKED/defaults/hooks/f.sh" "$WT_LINKED_DIR"
+# Scalar assignment prefixes (#17021). The guard receives these as tool input.
+for prefix in X=a X+=a; do
+    for op in tee 'cp source' 'mkdir -p' "sed -i 's/a/b/'"; do
+        assert_deny_reason_matches "#17021: $op names its main-checkout target after $prefix" \
+            "$prefix $op \"$WT_REPO_LINKED/target\"" "$WT_REPO_LINKED/target" "$WT_LINKED_DIR"
+    done
+done
+assert_deny_reason_matches "#17021: cd after an append still tracks the main checkout" \
+    "X+=a cd \"$WT_REPO_LINKED\" && tee target" "$WT_REPO_LINKED/target" "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: appending invalidates a previously known path" \
+    "X=/tmp; X+=suffix; tee \"\$X/file\"" '[$]X/file' "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: an append alone cannot establish a path" \
+    "X+=/tmp; tee \"\$X/file\"" '[$]X/file' "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: quoted append preserves the next command word" \
+    "X+='two words' tee \"$WT_REPO_LINKED/target\"" "$WT_REPO_LINKED/target" "$WT_LINKED_DIR"
+assert_allow "#17021: quoted append prefix before a worktree write" \
+    "X+='two words' tee \"$WT_LINKED_DIR/src/f.sh\"" "$WT_LINKED_DIR"
+
 # Sibling-allow checks from the same worktree CWD: writing inside the worktree
 # and to /tmp must still be permitted (no over-blocking from the new main root).
 assert_allow "write-confinement: CWD=linked worktree, write inside the worktree allows (#4210)" \

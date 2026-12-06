@@ -41,6 +41,16 @@ assert_ask "forceScope default(all): git reset --hard still asks" \
 assert_ask "forceScope default(all): force-with-lease still asks" \
     "git push --force-with-lease origin feature/x" "$FORCE_ALL_REPO"
 
+# A scalar append leaves the command and its Git target visible (#17021).
+FORCE_APPEND_REPO=$(make_wt_repo_linked)
+FORCE_APPEND_WT="$FORCE_APPEND_REPO/.loom/worktrees/issue-1"
+for prefix in X=a X+=a; do
+    for op in 'reset --hard HEAD' 'push --force origin HEAD'; do
+        assert_ask_reason_matches "#17021: $op names its checkout after $prefix" \
+            "$prefix git -C \"$FORCE_APPEND_REPO\" $op" "$FORCE_APPEND_REPO" "$FORCE_APPEND_WT"
+    done
+done
+
 # ---- protected mode: default-branch repo (checked-out branch is main/master). ----
 FORCE_PROT_DEFAULT=$(make_sql_repo '{"guards":{"forceScope":"protected"}}')
 # reset --hard while on the default branch → protected → ask.
@@ -385,6 +395,9 @@ git -C \"\${DOCS_WT}\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
 assert_allow "force-op:detached + \$VAR resolution (#6152): cd \"\$DOCS_WT\" && git reset --hard origin/main allows (cd-prefix form, hook cwd=main root)" \
     "DOCS_WT=\"$FORCE_DETACHED_WT\"
 cd \"\$DOCS_WT\" && git reset --hard origin/main" "$FORCE_DETACHED_WT_REPO"
+
+assert_ask "#17021: appending a pwd capture invalidates the known checkout" \
+    "W=\"$FORCE_DETACHED_WT\"; W+=\$(pwd); git -C \"\$W\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
 
 # Control: an UNRESOLVABLE variable (no matching same-command assignment at
 # all) must NOT be guessed -- stays exactly the pre-#6152 literal-unexpanded-
@@ -945,7 +958,7 @@ assert_ask_reason_matches "#6077: cd back into the main (protected) root and res
 rm -rf "$FORCE_6077_REPO"
 
 # Clean up force-scope temp repos.
-for _force_dir in "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
+for _force_dir in "$FORCE_APPEND_REPO" "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
     "$FORCE_PROT_DETACHED" "$FORCE_OFF_REPO" "$FORCE_BAD_REPO" "$FORCE_BOGUS_REPO"; do
     [[ -n "$_force_dir" && "$_force_dir" != "/" && -d "$_force_dir/.loom" ]] && rm -rf "$_force_dir"
 done

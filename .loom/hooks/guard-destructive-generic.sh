@@ -3069,6 +3069,14 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     # a single substitution pass runs.
     return prefix vv rest
 }
+# An append depends on the prior shell value. Invalidate even a known
+# binding before either scanner can treat the suffix as a literal or cwd.
+function record_append(word,   eqpos) {
+    eqpos = index(word, "=")
+    if (substr(word, eqpos - 1, 1) != "+") return 0
+    varmap[substr(word, 1, eqpos - 2)] = AMBIG
+    return 1
+}
 function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
     eqpos = index(word, "=")
     if (eqpos < 2) return
@@ -3088,9 +3096,9 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
     }
     varmap[vname] = vval
 }
-# match_assignword() -- quote-aware measurement of ONE leading `NAME=value`
-# assignment word at the front of `seg`, used by the two same-command
-# assignment-scanning loops that feed record_assign() into varmap
+# match_assignword() -- quote-aware measurement of ONE leading scalar
+# assignment word (`NAME=value` or `NAME+=value`) at the front of `seg`.
+# Both same-command assignment scans use it to populate varmap
 # (extract_write_targets()'"'"'s write-target scan and parse_force_ops()'"'"'s
 # `-C <path>`/`cd <dir>` cwd-capture, #6152) in place of a plain
 # `/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/` regex.
@@ -3114,7 +3122,7 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # terminator the original regex'"'"'s `([ \t]+|$)` used, just quote-aware.
 # Returns the byte length of the assignment word PLUS any trailing
 # whitespace run (mirroring what `RLENGTH` gave callers before), or 0 if
-# `seg` does not start with a bare `NAME=` assignment at all.
+# `seg` does not start with a recognized assignment.
 #
 # An UNQUOTED value (the overwhelming common case, and the entire
 # not-in-scope-for-this-fix `NAME=$(mktemp -d)` UNQUOTED shape #6949 owns)
@@ -3126,9 +3134,10 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
 function match_assignword(seg,   n, i, c, mode) {
-    if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
-    n = length(seg)
+    if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*\+?=/)) return 0
     i = RSTART + RLENGTH
+    if (substr(seg, i - 2, 3) == "+=(") return 0   # compound array append
+    n = length(seg)
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     while (i <= n) {
         c = substr(seg, i, 1)
@@ -6154,6 +6163,7 @@ parse_force_ops() {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
+                if (record_append(assignword)) continue
                 # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
                 # NAME="`pwd`" -- trust curcwd instead of letting
                 # record_assign() store the un-evaluable substitution text
@@ -12116,6 +12126,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
+                if (record_append(assignword)) continue
                 record_assign(assignword)
             }
             # A segment that was NOTHING but assignments writes nothing.
