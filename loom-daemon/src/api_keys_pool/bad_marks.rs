@@ -44,6 +44,20 @@
 //! supervisor alive across the exec: [`super::ingest`] classifies the launch's
 //! own retained log after the fact and calls in here. See that module for the
 //! design decision and its live call sites.
+//!
+//! # Releases (#16597)
+//!
+//! An automatic mark is evidence with a timestamp ([`BadMark::observed_at`]),
+//! and evidence is ordered against every later fact about its scope. A
+//! [`Release`] — a provider's success on the key, or an operator's `unblock` —
+//! is that later fact: [`release_for_class`] drops the automatic marks a
+//! success proves over and records the release, [`MarkWrite::Superseded`]
+//! refuses automatic evidence that was seen before one, and
+//! [`failure_covers`]/[`recovery_covers`] are the two scope rules (a failure
+//! on the account holds every class; a success on a class proves the account
+//! and that class, never another class). An operator's mark carries no
+//! timestamp and is never weighed. [`super::fleet`] is where releases travel
+//! between hosts.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,6 +70,10 @@ use super::registry::{restrict_dir, write_secret};
 /// Per-provider file holding every recorded mark (expired ones included; the
 /// selection ladder filters on [`active_mark`] at read time).
 pub const BAD_MARKS_FILE: &str = ".bad_accounts.json";
+
+/// Per-provider file holding the latest [`Release`] of each scope this host
+/// has let go (#16597), one entry per `(account, class)`.
+pub const RELEASES_FILE: &str = ".released_accounts.json";
 
 /// Longest accepted model class. Generous — provider model ids are long — but
 /// bounded, so a pasted error body can never become a class.
@@ -82,6 +100,19 @@ pub struct BadMark {
     /// to the pre-#8424 file format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_class: Option<String>,
+    /// When the provider's failing answer was **seen**, Unix seconds. Set by
+    /// the automatic writers only — the launch-log ingest, the in-run watcher
+    /// and the egress proxy; `None` is an operator's `mark-bad` (and every
+    /// mark written before the field existed).
+    ///
+    /// Two things follow (#16597). Only a mark with an instant is cleared by a
+    /// later success on its scope: an operator's hold stands until its
+    /// horizon or an explicit [`unmark`]. And the instant, never `marked_at`,
+    /// orders the mark against those successes — a success seen after it
+    /// proves it over, one seen before it proves nothing, however much later
+    /// either is delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<u64>,
 }
 
 impl BadMark {
@@ -114,6 +145,65 @@ impl BadMark {
             .as_deref()
             .map_or_else(String::new, |class| format!(" [model-class:{class}]"))
     }
+
+    /// `true` when a success on `scope`, seen at `released_at`, proves this
+    /// mark over (#16597): the same account, an automatic mark (an operator's
+    /// hold is never proved over), seen before the success, and on a scope
+    /// the success speaks for ([`recovery_covers`]).
+    #[must_use]
+    pub fn released_by(&self, name: &str, scope: Option<&str>, released_at: u64) -> bool {
+        self.name == name
+            && self.observed_at.is_some_and(|seen| seen < released_at)
+            && recovery_covers(scope, self.model_class.as_deref())
+    }
+
+    /// `true` when an automatic writer recorded this mark (it carries the
+    /// instant it was seen), as opposed to an operator's `mark-bad`.
+    #[must_use]
+    pub fn is_automatic(&self) -> bool {
+        self.observed_at.is_some()
+    }
+}
+
+/// Whether a **failure** seen on `scope` holds the allowance a caller asks
+/// about (`asked`): [`BadMark::blocks_class`]'s rule for evidence that is not
+/// a local mark. An account-wide failure holds every class; a class-scoped
+/// one holds only its own class, but still answers the account-wide question
+/// ("is this account held at all"). Both scopes are normalized model classes.
+#[must_use]
+pub fn failure_covers(scope: Option<&str>, asked: Option<&str>) -> bool {
+    scope.is_none() || asked.is_none() || scope == asked
+}
+
+/// Whether a **success** seen on `scope` proves a mark on `marked` over
+/// (#16597). A success on one class proves that class's allowance is back
+/// and — an account-wide allowance is every class's — the account's own.
+/// A success with no known class proves only the account-wide scope: it ran
+/// on *some* class, and cannot vouch for a named one.
+#[must_use]
+pub fn recovery_covers(scope: Option<&str>, marked: Option<&str>) -> bool {
+    (scope.is_some() && marked.is_none()) || scope == marked
+}
+
+/// One scope of one account this host has let go (#16597): the instant it
+/// last learned the key is usable again, from a provider's success on that
+/// scope ([`release_for_class`]) or from an operator's `unblock`.
+///
+/// A release is what keeps a released key released. It is the local half of
+/// the evidence a later failure is weighed against: automatic evidence seen
+/// *before* it is refused ([`MarkWrite::Superseded`]), so a delayed re-read of
+/// a stale launch log cannot resurrect the mark, and a fleet observation seen
+/// before it does not hold the account.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    pub name: String,
+    /// The class the release speaks for. `None` is the account as a whole —
+    /// for a success, one with no known class; for `unblock`, every mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_class: Option<String>,
+    /// When this host learned the scope is usable again, Unix seconds.
+    pub released_at: u64,
 }
 
 /// Normalize a model id into the class a mark is scoped to, or `None` when
@@ -206,6 +296,10 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
     provider_dir(root, provider).join(".bad_accounts.lock")
 }
 
+fn releases_path(root: &Path, provider: &str) -> PathBuf {
+    provider_dir(root, provider).join(RELEASES_FILE)
+}
+
 /// Every recorded mark for `provider`, expired or not. Callers that need only
 /// the currently-active one should use [`active_mark`].
 ///
@@ -254,6 +348,62 @@ fn write_marks(root: &Path, provider: &str, marks: &[BadMark]) -> Result<(), Str
     write_secret(&path, &body)
 }
 
+/// Every release recorded for `provider`, whether current or not. No file
+/// means none.
+///
+/// Unlike [`read_marks`], a file that exists but cannot be read or parsed is
+/// something a caller that only *reads* degrades on — to "nothing released",
+/// never an error that withholds or frees an account. A release never holds
+/// an account; it only lets one go, so unknown releases cannot free anything
+/// and every reader falls back to holding. A caller that would rewrite the
+/// file must propagate the error instead, so a torn file is never replaced by
+/// a shorter one.
+///
+/// The message names the path and the shape of the failure only.
+pub fn read_releases(root: &Path, provider: &str) -> Result<Vec<Release>, String> {
+    let path = releases_path(root, provider);
+    let body = match std::fs::read_to_string(&path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
+    };
+    serde_json::from_str(&body).map_err(|e| {
+        format!(
+            "{} is not a valid releases file ({:?} error at line {}, column {}); the releases \
+             for provider {provider:?} are unknown. Repair the JSON, or delete the file to \
+             forget every release for this provider",
+            path.display(),
+            e.classify(),
+            e.line(),
+            e.column()
+        )
+    })
+}
+
+fn write_releases(root: &Path, provider: &str, releases: &[Release]) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(releases).map_err(|e| e.to_string())?;
+    write_secret(&releases_path(root, provider), &body)
+}
+
+/// Keep `release` as its scope's release, unless the scope already carries a
+/// newer one.
+fn record_release(releases: &mut Vec<Release>, release: Release) {
+    match releases
+        .iter_mut()
+        .find(|r| r.name == release.name && r.model_class == release.model_class)
+    {
+        Some(existing) => existing.released_at = existing.released_at.max(release.released_at),
+        None => {
+            releases.push(release);
+            releases.sort_by(|a, b| {
+                a.name
+                    .cmp(&b.name)
+                    .then_with(|| a.model_class.cmp(&b.model_class))
+            });
+        }
+    }
+}
+
 /// Record (or replace) an account-wide bad mark for `name`.
 ///
 /// `cooldown_secs = None` marks the account until an explicit [`unmark`];
@@ -289,8 +439,10 @@ pub fn mark_bad_for_class(
     model_class: Option<&str>,
 ) -> Result<BadMark, String> {
     let horizon = Horizon::Cooldown(cooldown_secs);
-    match write_mark(root, provider, name, reason, horizon, model_class, false)? {
+    match write_mark(root, provider, name, reason, horizon, model_class, Writer::Operator)? {
         MarkWrite::Written(mark) | MarkWrite::AlreadyCovered(mark) => Ok(mark),
+        // Only an automatic signal can be superseded by a release.
+        MarkWrite::Superseded(_) => unreachable!("an operator's mark is never superseded"),
     }
 }
 
@@ -302,6 +454,28 @@ pub enum MarkWrite {
     /// An already-active mark blocks the same `(account, class)` scope at
     /// least as long as the requested mark would; nothing was written.
     AlreadyCovered(BadMark),
+    /// The signal was seen before this host released its scope — a provider's
+    /// later success, or an operator's `unblock` ([`release_for_class`]) — so
+    /// writing it would bring back a mark the host has let go. Nothing was
+    /// written (#16597). A delayed re-read of old evidence keeps its place:
+    /// the release it predates is the newer fact.
+    Superseded(Release),
+}
+
+/// Who a [`write_mark`] is for, which decides how it is weighed.
+#[derive(Clone, Copy)]
+enum Writer {
+    /// An operator's explicit `mark-bad`: plain replace semantics.
+    Operator,
+    /// An automatic signal, with the instant the provider's answer was seen
+    /// ([`BadMark::observed_at`] is the field it fills).
+    Automatic { observed_at: u64 },
+}
+
+impl Writer {
+    fn never_shortens(self) -> bool {
+        matches!(self, Self::Automatic { .. })
+    }
 }
 
 /// [`mark_bad_for_class`] for **automatic** signals (the egress proxy and the
@@ -318,6 +492,11 @@ pub enum MarkWrite {
 /// downgrades it. The check runs under the same lock as
 /// the write, so two concurrent launches cannot race past it.
 ///
+/// `observed_at` is when the provider gave this answer. It is what the mark
+/// is ordered by against the scope's releases ([`MarkWrite::Superseded`]) and
+/// what the fleet orders it by (#16597), so a caller re-reading old evidence
+/// passes the instant that evidence was first seen, not now.
+///
 /// An operator's explicit `mark` keeps [`mark_bad_for_class`]'s plain
 /// replace semantics — shortening a horizon on purpose is their call.
 pub fn escalate_bad_for_class(
@@ -327,9 +506,18 @@ pub fn escalate_bad_for_class(
     reason: &str,
     cooldown_secs: Option<u64>,
     model_class: Option<&str>,
+    observed_at: u64,
 ) -> Result<MarkWrite, String> {
     let horizon = Horizon::Cooldown(cooldown_secs);
-    write_mark(root, provider, name, reason, horizon, model_class, true)
+    write_mark(
+        root,
+        provider,
+        name,
+        reason,
+        horizon,
+        model_class,
+        Writer::Automatic { observed_at },
+    )
 }
 
 /// [`escalate_bad_for_class`] with an **absolute** reset instant (#11286).
@@ -341,6 +529,9 @@ pub fn escalate_bad_for_class(
 /// then the exit-time pass) asks for the same deadline instead of pushing it
 /// out by however long the run took to exit. A deadline at or before `now`
 /// is refused: replaying lapsed evidence must not create a fresh hold.
+///
+/// `observed_at` is as on [`escalate_bad_for_class`]: the instant the
+/// evidence was first seen.
 pub fn escalate_bad_until_for_class(
     root: &Path,
     provider: &str,
@@ -348,9 +539,18 @@ pub fn escalate_bad_until_for_class(
     reason: &str,
     resets_at: u64,
     model_class: Option<&str>,
+    observed_at: u64,
 ) -> Result<MarkWrite, String> {
     let horizon = Horizon::Until(resets_at);
-    write_mark(root, provider, name, reason, horizon, model_class, true)
+    write_mark(
+        root,
+        provider,
+        name,
+        reason,
+        horizon,
+        model_class,
+        Writer::Automatic { observed_at },
+    )
 }
 
 /// How long a [`write_mark`] holds the seat.
@@ -387,7 +587,7 @@ fn write_mark(
     reason: &str,
     horizon: Horizon,
     model_class: Option<&str>,
-    never_shorten: bool,
+    writer: Writer,
 ) -> Result<MarkWrite, String> {
     validate_provider(provider)?;
     validate_account(name)?;
@@ -433,7 +633,31 @@ fn write_mark(
     // `?`: refuse to rewrite an unusable file from an empty read, which would
     // permanently drop every other account's mark.
     let mut marks = read_marks(root, provider)?;
-    if never_shorten {
+    // #16597: an automatic signal is evidence with a timestamp, and evidence
+    // seen before this host released its scope has been overtaken. Judged
+    // here, under the write's own lock, so the release and this write cannot
+    // pass each other. An operator's mark is not evidence and is never
+    // weighed: it is their call, whatever the host has since seen.
+    let observed_at = match writer {
+        Writer::Operator => None,
+        Writer::Automatic { observed_at } => {
+            // A releases file that cannot be read lets nothing go, like every
+            // reader of it: unknown releases never supersede evidence.
+            let superseded = read_releases(root, provider)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|release| {
+                    release.name == name
+                        && release.released_at > observed_at
+                        && recovery_covers(release.model_class.as_deref(), model_class.as_deref())
+                });
+            if let Some(release) = superseded {
+                return Ok(MarkWrite::Superseded(release));
+            }
+            Some(observed_at)
+        }
+    };
+    if writer.never_shortens() {
         let covering = marks
             .iter()
             .filter(|m| {
@@ -465,6 +689,7 @@ fn write_mark(
         marked_at: now,
         resets_at: wanted,
         model_class,
+        observed_at,
     };
     marks.push(mark.clone());
     marks.sort_by(|a, b| {
@@ -516,17 +741,58 @@ pub fn unmark_for_class(
     let _lock = MkdirLock::acquire(&lock_path(root, provider))
         .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
     let mut marks = read_marks(root, provider)?;
-    let before = marks.len();
+    // #16597: the unblock is this host's own word that the scope is usable,
+    // and it must keep standing once the command returns. Every scope it
+    // clears is recorded as released at `now`, so a later automatic signal
+    // that was *seen before* this — the exit-time pass over a stale launch
+    // log — cannot quietly bring the mark back, and a fleet observation from
+    // before it does not hold the account here. Without a class, the release
+    // also covers the account as a whole, which is what an unqualified
+    // `unblock` means.
+    let cleared: Vec<BadMark> = marks
+        .iter()
+        .filter(|m| {
+            m.name == name
+                && model_class
+                    .as_deref()
+                    .is_none_or(|c| m.model_class.as_deref() == Some(c))
+        })
+        .cloned()
+        .collect();
+    if cleared.is_empty() {
+        return Err(no_such_mark(provider, name, model_class.as_deref()));
+    }
+    let released_at = epoch_now();
+    let mut releases = read_releases(root, provider)?;
+    for mark in &cleared {
+        record_release(
+            &mut releases,
+            Release {
+                name: name.to_string(),
+                model_class: mark.model_class.clone(),
+                released_at,
+            },
+        );
+    }
+    if model_class.is_none() {
+        record_release(
+            &mut releases,
+            Release {
+                name: name.to_string(),
+                model_class: None,
+                released_at,
+            },
+        );
+    }
     marks.retain(|m| {
         m.name != name
             || model_class
                 .as_deref()
                 .is_some_and(|c| m.model_class.as_deref() != Some(c))
     });
-    if marks.len() == before {
-        return Err(no_such_mark(provider, name, model_class.as_deref()));
-    }
-    write_marks(root, provider, &marks)
+    write_marks(root, provider, &marks)?;
+    write_releases(root, provider, &releases)?;
+    Ok(())
 }
 
 fn no_such_mark(provider: &str, name: &str, model_class: Option<&str>) -> String {
@@ -538,21 +804,136 @@ fn no_such_mark(provider: &str, name: &str, model_class: Option<&str>) -> String
     }
 }
 
-/// [`unmark`] for `registry::remove`: drop `name`'s marks if there are any, and
-/// treat "nothing recorded" as success.
+/// [`unmark`] for `registry::remove`: drop `name`'s marks and releases if it
+/// has any, and treat "nothing recorded" as success.
 pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), String> {
-    if !marks_path(root, provider).exists() {
+    let marks_there = marks_path(root, provider).exists();
+    let releases_there = releases_path(root, provider).exists();
+    if !marks_there && !releases_there {
         return Ok(());
     }
     let _lock = MkdirLock::acquire(&lock_path(root, provider))
         .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
-    let mut marks = read_marks(root, provider)?;
-    let before = marks.len();
-    marks.retain(|m| m.name != name);
-    if marks.len() == before {
-        return Ok(());
+    if marks_there {
+        let mut marks = read_marks(root, provider)?;
+        let before = marks.len();
+        marks.retain(|m| m.name != name);
+        if marks.len() != before {
+            write_marks(root, provider, &marks)?;
+        }
     }
-    write_marks(root, provider, &marks)
+    if releases_there {
+        // An account registered later under the same name starts clean: a
+        // release only ever lets a key go, but it is still the old key's.
+        let mut releases = read_releases(root, provider)?;
+        let before = releases.len();
+        releases.retain(|r| r.name != name);
+        if releases.len() != before {
+            write_releases(root, provider, &releases)?;
+        }
+    }
+    Ok(())
+}
+
+/// What [`release_for_class`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    /// These automatic marks were dropped, and the release recorded.
+    Cleared(Vec<BadMark>),
+    /// An automatic mark the release speaks for is still active, but it was
+    /// seen at or after `released_at`: this release does not prove it over,
+    /// and nothing was written. Evidence that contradicts itself within one
+    /// second keeps its hold, as it does on the fleet's exchange.
+    Outlived,
+    /// No active automatic mark on the account speaks for this release's
+    /// scope: nothing was written.
+    Unmarked,
+}
+
+/// Let go of `name`'s automatic marks that a success seen at `released_at`
+/// proves over (#16597), and record the release.
+///
+/// This is the local half of a recovery. `model_class` is the class the
+/// success ran on (`None`: no known class, which speaks only for the account
+/// as a whole). Every **automatic** mark of the account that
+/// [`recovery_covers`] says the success speaks for, and that was seen
+/// strictly before it, is dropped ([`BadMark::released_by`]); the scope's
+/// [`Release`] is recorded so a delayed re-read of the older evidence is
+/// refused afterwards. An operator's mark is never touched, and a mark seen
+/// at or after the success stays: a request the provider admitted *before*
+/// it refused a later one proves nothing.
+///
+/// The caller decides what the fleet hears; this only decides what this host
+/// holds. It reads first and takes the lock only when something is there to
+/// release, so a caller that asks after every successful request pays one
+/// small read in the ordinary case.
+///
+/// # Errors
+/// A marks or releases file that exists but cannot be read, or a write that
+/// fails. Then nothing was released: a host that cannot record a release
+/// keeps the mark, which only ever holds a key longer.
+pub fn release_for_class(
+    root: &Path,
+    provider: &str,
+    name: &str,
+    model_class: Option<&str>,
+    released_at: u64,
+) -> Result<ReleaseOutcome, String> {
+    validate_provider(provider)?;
+    validate_account(name)?;
+    let scope = match model_class {
+        None => None,
+        Some(raw) => Some(
+            normalize_model_class(raw)
+                .ok_or_else(|| format!("{raw:?} is not a usable model class"))?,
+        ),
+    };
+    if !provider_dir(root, provider).exists() {
+        return Ok(ReleaseOutcome::Unmarked);
+    }
+    // The speaking marks: the automatic ones the success's scope covers.
+    let speaking = |mark: &BadMark| {
+        mark.name == name
+            && mark.observed_at.is_some()
+            && recovery_covers(scope.as_deref(), mark.model_class.as_deref())
+    };
+    if !read_marks(root, provider)?.iter().any(&speaking) {
+        return Ok(ReleaseOutcome::Unmarked);
+    }
+    let _lock = MkdirLock::acquire(&lock_path(root, provider))
+        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
+    let now = epoch_now();
+    let mut marks = read_marks(root, provider)?;
+    let mut released = Vec::new();
+    let mut outlived = false;
+    for mark in marks.iter().filter(|m| speaking(m) && m.is_active_at(now)) {
+        if mark.observed_at.is_some_and(|seen| seen < released_at) {
+            released.push(mark.clone());
+        } else {
+            outlived = true;
+        }
+    }
+    let outcome = match (released.is_empty(), outlived) {
+        (false, _) => ReleaseOutcome::Cleared(released),
+        (true, true) => ReleaseOutcome::Outlived,
+        (true, false) => ReleaseOutcome::Unmarked,
+    };
+    let ReleaseOutcome::Cleared(released) = outcome else {
+        return Ok(outcome);
+    };
+    marks.retain(|m| !released.contains(m));
+    let mut releases = read_releases(root, provider)?;
+    record_release(
+        &mut releases,
+        Release {
+            name: name.to_string(),
+            model_class: scope,
+            released_at,
+        },
+    );
+    write_marks(root, provider, &marks)?;
+    write_releases(root, provider, &releases)?;
+    Ok(ReleaseOutcome::Cleared(released))
 }
 
 /// The active (not-yet-reset) mark for `name`, if any, at `now` — the

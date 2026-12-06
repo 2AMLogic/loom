@@ -801,6 +801,8 @@ fn account_line(account: &ApiKeyAccount) -> String {
             None => "selectable",
             Some(registry::Ineligible::Disabled) => "disabled",
             Some(registry::Ineligible::Exhausted) => "exhausted",
+            // Never produced by `list`: the fleet is read only at selection.
+            Some(registry::Ineligible::FleetHeld) => "held by the fleet",
             Some(registry::Ineligible::AtCapacity) => "at concurrency cap",
             Some(registry::Ineligible::Malformed) => "unusable",
             Some(registry::Ineligible::Unverifiable) => "withheld",

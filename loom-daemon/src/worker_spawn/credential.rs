@@ -74,6 +74,9 @@ pub struct Resolved {
     pub provider: Option<String>,
     /// Account **name** — never key material. Safe to log.
     pub account: Option<String>,
+    /// The pool the account was selected from, when the pool decided: what
+    /// the egress proxy later marks, releases or publishes about (#16597).
+    site: Option<api_keys_pool::fleet::Site>,
     /// `(child variable, value)`. `OsString`, as in #8421's pass-through: a
     /// non-UTF-8 value in the launching environment must still reach the child.
     injected: Vec<(String, OsString)>,
@@ -111,8 +114,15 @@ impl Resolved {
             source: Source::Gateway,
             provider: None,
             account: None,
+            site: None,
             injected: vec![(target, value)],
         }
+    }
+
+    /// The pool this credential was selected from, when the pool decided.
+    #[must_use]
+    pub(super) fn site(&self) -> Option<&api_keys_pool::fleet::Site> {
+        self.site.as_ref()
     }
 
     /// The value resolved for one child variable.
@@ -172,6 +182,7 @@ pub fn resolve(root: &std::path::Path, selection: &Selection) -> Result<Resolved
         },
         provider: None,
         account: None,
+        site: None,
         injected,
     };
 
@@ -232,6 +243,7 @@ pub fn resolve(root: &std::path::Path, selection: &Selection) -> Result<Resolved
         source: Source::Pool,
         provider: Some(selected.provider),
         account: Some(selected.name),
+        site: Some(selected.site),
         injected,
     })
 }

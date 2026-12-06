@@ -872,6 +872,13 @@ fn a_record_with_no_traffic_has_empty_usage() {
     assert!(usage.headers.is_empty());
 }
 
+/// Where `tmp`'s per-repo `anthropic` pool lives, resolved the way the
+/// selection resolves it for a launch: the pool root, the workspace whose
+/// config caps it, and no fleet link (a per-repo pool's marks never travel).
+fn site(tmp: &std::path::Path) -> crate::api_keys_pool::fleet::Site {
+    crate::api_keys_pool::fleet::Site::resolve(tmp, "anthropic").unwrap()
+}
+
 /// A workspace with one pool-registered account, wired the way
 /// `mod::prepare` wires a pool-selected `Record` via `with_pool_account`.
 fn pool_attributed_record(tmp: &std::path::Path, upstream: &str, account: &str) -> Record {
@@ -891,7 +898,7 @@ fn pool_attributed_record(tmp: &std::path::Path, upstream: &str, account: &str) 
         HeaderStyle::AuthorizationBearer,
         "sk-fake-real-credential",
     )
-    .with_pool_account(tmp.to_path_buf(), account, None)
+    .with_pool_account(site(tmp), account, None)
 }
 
 fn active_mark(tmp: &std::path::Path, account: &str) -> Option<crate::api_keys_pool::BadMark> {
@@ -967,7 +974,7 @@ async fn proxy_mark_scopes_for(body: &'static str) -> (crate::api_keys_pool::Bad
         HeaderStyle::AuthorizationBearer,
         "sk-fake-real-credential",
     )
-    .with_pool_account(tmp.path().to_path_buf(), "acct-1", Some("glm-5.3-flash".to_string()));
+    .with_pool_account(site(tmp.path()), "acct-1", Some("glm-5.3-flash".to_string()));
     registry.insert(&placeholder, record);
     let bound = server::Bound::bind(std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
     let addr = bound.addr();
@@ -1126,7 +1133,7 @@ fn the_usage_marker_is_keyed_by_launch_id_and_written_to_the_launch_log() {
     assert_eq!(
         log,
         "# LOOM_EGRESS_USAGE launch=launch-429 provider=anthropic account=acct-log \
-         request_bytes=20 response_bytes=16 bad_marked=false retry-after=3\n",
+         request_bytes=20 response_bytes=16 bad_marked=false bad_marked_at=0 retry-after=3\n",
         "byte counts accumulate; headers reflect the latest response"
     );
     assert!(log.starts_with(registry::USAGE_MARKER_PREFIX));

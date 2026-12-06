@@ -26,9 +26,11 @@
 //! and none of them is ever set from anything the container sent.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::api_keys_pool::fleet::Site;
 
 /// How a provider expects the real credential to be presented upstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Deserialize)]
@@ -279,7 +281,10 @@ pub struct Record {
     /// Claude path (#8697): the proxy bad-marks nothing in either case,
     /// mirroring `ingest::LaunchRecord::is_pool_selected`'s guard.
     pool_account: Option<String>,
-    workspace_root: Option<Arc<PathBuf>>,
+    /// The pool that account was selected from, with its workspace and fleet
+    /// link (#16597): what a mark, a release or a publication about this
+    /// launch's key speaks for, resolved by the selection itself.
+    site: Option<Site>,
     /// Model class a mark is scoped to (#8424 item 3), normalized the same
     /// way `ingest::ingest_launch_log` does — so a proxy-side mark and a later
     /// exit-code-driven mark land on the very same `(account, class)` pair and
@@ -293,6 +298,20 @@ pub struct Record {
     /// ever escalates (60s rate-limited → 6h exhausted), never re-marks at
     /// the same or a weaker level (#8699 AC2).
     bad_marked: Arc<AtomicU64>,
+    /// When this launch's proxy last raised that level (#16597): the instant
+    /// the provider refused a request, `0` until it does. It rides the usage
+    /// marker into the launch log, so the exit-time ingest can order its own
+    /// evidence by when the refusal really happened.
+    bad_marked_at: Arc<AtomicU64>,
+    /// Set when this launch bad-marked, and cleared once a later successful
+    /// request has been weighed against it (#16597). A 2xx that arrives with
+    /// it set is checked for recovery at once; the launch's other successes
+    /// are checked no more often than [`RECOVERY_CHECK_GAP`].
+    marked_since_success: Arc<AtomicBool>,
+    /// When this launch last looked for a recovery. The selection that chose
+    /// the account stands in for the first look — it just proved the account
+    /// unheld — so the first is no earlier than a gap after the launch began.
+    recovery_checked: Arc<Mutex<Instant>>,
     /// Shared with every clone of this record so a per-request tally lands in
     /// the one instance the launch owns.
     usage: Arc<Mutex<Usage>>,
@@ -360,9 +379,12 @@ impl Record {
             credential: credential.into(),
             open: true,
             pool_account: None,
-            workspace_root: None,
+            site: None,
             model_class: None,
             bad_marked: Arc::new(AtomicU64::new(0)),
+            bad_marked_at: Arc::new(AtomicU64::new(0)),
+            marked_since_success: Arc::new(AtomicBool::new(false)),
+            recovery_checked: Arc::new(Mutex::new(Instant::now())),
             usage: Arc::new(Mutex::new(Usage::default())),
             account: None,
             generation: 0,
@@ -386,17 +408,20 @@ impl Record {
     }
 
     /// Attach the pool attribution the proxy needs to bad-mark this launch's
-    /// account (#8699). Builder method, kept separate from [`Self::new`] so
-    /// every existing caller — and every non-pool launch — is unaffected.
+    /// account (#8699), to release it when the provider accepts a request
+    /// again (#16597), and to tell the fleet either: the account, the class a
+    /// mark is scoped to, and the [`Site`] it was selected from. Builder
+    /// method, kept separate from [`Self::new`] so every existing caller — and
+    /// every non-pool launch — is unaffected.
     #[must_use]
     pub fn with_pool_account(
         mut self,
-        workspace_root: PathBuf,
+        site: Site,
         account: impl Into<String>,
         model_class: Option<String>,
     ) -> Self {
         self.pool_account = Some(account.into());
-        self.workspace_root = Some(Arc::new(workspace_root));
+        self.site = Some(site);
         self.model_class = model_class;
         self
     }
@@ -414,10 +439,11 @@ impl Record {
         self.pool_account.as_deref()
     }
 
-    /// The workspace root whose pool [`Self::pool_account`] belongs to.
+    /// The pool [`Self::pool_account`] was selected from, when the credential
+    /// was pool-selected.
     #[must_use]
-    pub fn workspace_root(&self) -> Option<&std::path::Path> {
-        self.workspace_root.as_deref().map(PathBuf::as_path)
+    pub fn site(&self) -> Option<&Site> {
+        self.site.as_ref()
     }
 
     /// The model class a mark should be scoped to, when the launch named one.
@@ -436,6 +462,50 @@ impl Record {
     pub fn begin_bad_mark(&self, cooldown_secs: Option<u64>) -> bool {
         let level = cooldown_secs.unwrap_or(u64::MAX).max(1);
         self.bad_marked.fetch_max(level, Ordering::SeqCst) < level
+    }
+
+    /// Note that this launch bad-marked at `observed_at` — the instant the
+    /// provider refused a request (#16597). Called once per successful
+    /// [`Self::begin_bad_mark`], so the instant kept is the latest
+    /// escalation's.
+    pub(super) fn note_bad_mark(&self, observed_at: u64) {
+        self.bad_marked_at.store(observed_at, Ordering::SeqCst);
+        self.marked_since_success.store(true, Ordering::SeqCst);
+    }
+
+    /// When this launch's proxy last bad-marked (#16597); `0` if it never did.
+    #[must_use]
+    pub fn bad_marked_at(&self) -> u64 {
+        self.bad_marked_at.load(Ordering::SeqCst)
+    }
+
+    /// Whether this launch's next successful request should be weighed
+    /// against the pool's automatic marks (#16597).
+    ///
+    /// True when the launch bad-marked since its last such weighing — the
+    /// harness's retry of the very refusal it marked is the commonest
+    /// recovery — and otherwise no more than once per [`RECOVERY_CHECK_GAP`],
+    /// when another launch on this host may have marked or released the same
+    /// key in the meantime.
+    pub(super) fn recovery_due(&self) -> bool {
+        if self.marked_since_success.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        let mut checked = self
+            .recovery_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if checked.elapsed() < RECOVERY_CHECK_GAP {
+            return false;
+        }
+        *checked = Instant::now();
+        true
+    }
+
+    /// Arm [`Self::recovery_due`] again: a weighing found the launch's mark
+    /// still newer than the success, so the next success must be weighed too.
+    pub(super) fn await_recovery(&self) {
+        self.marked_since_success.store(true, Ordering::SeqCst);
     }
 
     /// Add one request/response pair's byte counts to this launch's running
@@ -463,7 +533,8 @@ impl Record {
     /// the launch ends (#8699 AC1's durable surface), keyed by `launch_id`:
     ///
     /// `# LOOM_EGRESS_USAGE launch=<id> provider=<p> account=<name|none>
-    /// request_bytes=<n> response_bytes=<n> bad_marked=<bool> [<header>=<value>]...`
+    /// request_bytes=<n> response_bytes=<n> bad_marked=<bool> bad_marked_at=<unix|0>
+    /// [<header>=<value>]...`
     ///
     /// Built only from fields that are non-secret by construction — never the
     /// credential, never the placeholder (which is the registry's map key and
@@ -475,7 +546,7 @@ impl Record {
         let usage = self.usage();
         let mut line = format!(
             "{USAGE_MARKER_PREFIX}launch={} provider={} account={} request_bytes={} \
-             response_bytes={} bad_marked={}",
+             response_bytes={} bad_marked={} bad_marked_at={}",
             marker_value(&self.launch_id),
             marker_value(&self.provider),
             self.pool_account
@@ -484,6 +555,7 @@ impl Record {
             usage.request_bytes,
             usage.response_bytes,
             self.bad_marked.load(Ordering::SeqCst) > 0,
+            self.bad_marked_at()
         );
         for (name, value) in &usage.headers {
             line.push_str(&format!(" {}={}", marker_value(name), marker_value(value)));
@@ -491,6 +563,13 @@ impl Record {
         line
     }
 }
+
+/// How long a launch that bad-marked nothing waits between two looks for a
+/// recovery of its account (#16597). A look is one small read; the gap only
+/// bounds how long a launch may go without noticing that another launch on
+/// this host marked, or released, the key it is running on. The launch's own
+/// refusal is always weighed at once ([`Record::recovery_due`]).
+pub(super) const RECOVERY_CHECK_GAP: Duration = Duration::from_secs(60);
 
 /// Prefix of the per-launch usage line [`Record::usage_marker`] renders.
 /// `api_keys_pool::classify` drops lines carrying it before classifying a

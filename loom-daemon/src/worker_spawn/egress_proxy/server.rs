@@ -48,15 +48,31 @@
 //! account immediately, here, rather than waiting for the child to exit and a
 //! log to be read: [`Record::begin_bad_mark`] guards a launch from being
 //! marked twice at the same strength by a racing pair of 429s, and both
-//! writers go through [`crate::api_keys_pool::escalate_bad_for_class`], which
+//! writers go through the never-shorten half of
+//! [`crate::api_keys_pool::bad_marks`] (`escalate_bad_for_class` and
+//! `escalate_bad_until_for_class`), which
 //! skips a mark an active one already covers and never shortens a horizon —
 //! so the exit-code-driven path neither duplicates the proxy's mark nor
 //! downgrades a stronger one.
+//!
+//! # Recovery, and the fleet (#16597)
+//!
+//! The same attribution makes a 2xx the opposite evidence: the provider
+//! admitted a request on the key, at the instant its answer arrived
+//! (`forward`'s `answered_at`) — not when the stream ended, so a request
+//! taken *before* a later refusal proves nothing about it.
+//! `recover_at_proxy` drops the automatic marks that admission proves over
+//! ([`crate::api_keys_pool::fleet::recovered`]) and, for the fleet's shared
+//! pool, `bad_mark_at_proxy` publishes a mark once it is written: the next
+//! host reads it before it launches. A per-repo pool's marks never leave the
+//! host, an operator's hold is never released, and a failed publication
+//! leaves the mark in force here.
 
 use super::observe;
 use super::registry::{Record, Refusal, Registry, CREDENTIAL_HEADERS};
 use super::rotation::{self, ControlRefusal, RotateRequest};
 use crate::api_keys_pool::classify::{self, Classification};
+use crate::api_keys_pool::fleet::{self, Delivery};
 use crate::http1_frame::{self, FrameError, Head, MissingLength};
 use std::net::SocketAddr;
 use tokio::io::AsyncWriteExt;
@@ -391,6 +407,12 @@ async fn forward(
         }
     };
     let status = response.status();
+    // When the provider answered this request (#16597): the instant a refusal
+    // is evidence from, and a 2xx is recovery evidence from. The answer, not
+    // the end of the stream, is the evidence — so a request the provider took
+    // before it refused a later one is ordered before that refusal, and
+    // cannot clear its mark.
+    let answered_at = crate::api_keys_pool::bad_marks::epoch_now();
     // Evidence for a later rotation request (#8818): what the upstream said
     // about THIS credential generation, observed here, never reported by the
     // container.
@@ -458,7 +480,7 @@ async fn forward(
             observe::publish(context, &record.provider, &record.launch_id, observation);
         }
         if let Some(classification) = classification {
-            bad_mark_at_proxy(record.clone(), classification, reset_text).await;
+            bad_mark_at_proxy(record.clone(), classification, reset_text, answered_at).await;
         }
         return replied;
     }
@@ -514,6 +536,12 @@ async fn forward(
     if let (Some(context), Some(tap)) = (record.observe(), tap) {
         let observation = tap.finish(status.as_u16(), None);
         observe::publish(context, &record.provider, &record.launch_id, &observation);
+    }
+    // Reply first, release second (#16597): the client already has its whole
+    // response, and a launch on a pool account weighs this success against
+    // the pool's automatic marks only now.
+    if record.pool_account().is_some() && record.recovery_due() {
+        recover_at_proxy(record.clone(), answered_at).await;
     }
     streamed
 }
@@ -629,21 +657,33 @@ fn reset_evidence(
 /// [`Record::begin_bad_mark`] — for every request on the same launch that is
 /// not strictly stronger than one already marked.
 ///
+/// `observed_at` is when the provider gave this answer. It is what the mark
+/// is ordered by: against a release of its scope, should this host have let
+/// the key go since the evidence — and, for a fleet-shared pool (#16597),
+/// what the captain orders it by once this host holds it. The publication
+/// waits for the acknowledgement here, on the blocking thread: a launcher
+/// process may `exec` or exit right after the reply, and a handed-off call
+/// would not outlive it.
+///
 /// The horizon is [`crate::api_keys_pool::reset::resolve_cooldown`]'s
 /// (#11286): a reset the provider named in `reset_text`, else the account's
 /// configured plan window, else the classification's default.
 ///
 /// Runs the actual pool write on a blocking thread:
-/// [`crate::api_keys_pool::escalate_bad_for_class`] takes a filesystem
+/// [`crate::api_keys_pool::bad_marks::escalate_bad_until_for_class`] takes a filesystem
 /// `mkdir` lock that can retry for seconds under
 /// contention, which must never stall this listener's async reactor (it runs
 /// on a two-worker-thread runtime, see [`super::run_with_proxy`]).
-async fn bad_mark_at_proxy(record: Record, classification: Classification, reset_text: String) {
-    use crate::api_keys_pool::reset;
-    let (Some(root), Some(account)) = (
-        record.workspace_root().map(std::path::Path::to_path_buf),
-        record.pool_account().map(str::to_string),
-    ) else {
+async fn bad_mark_at_proxy(
+    record: Record,
+    classification: Classification,
+    reset_text: String,
+    observed_at: u64,
+) {
+    use crate::api_keys_pool::{reset, MarkWrite};
+    let (Some(site), Some(account)) =
+        (record.site().cloned(), record.pool_account().map(str::to_string))
+    else {
         return;
     };
     if !classification.marks_bad() {
@@ -655,50 +695,67 @@ async fn bad_mark_at_proxy(record: Record, classification: Classification, reset
     // class — mark it account-wide (`None`). Same decision as the log ingest.
     let model_class = classify::mark_scope_class(classification, &reset_text, record.model_class())
         .map(str::to_string);
+    let (marked_provider, marked_account) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        let provider_root = crate::api_keys_pool::paths::resolve_provider_root(&root, &provider)
-            .map_err(|e| e.to_string())?;
         // The window is read from the host's limits file merged with the
         // launch's workspace config (#14932). Resolved here on the blocking
         // thread, since reading every config tier can shell out to git.
-        let configured = crate::api_keys_pool::limits::ConfiguredLimits::from_workspace(&root);
-        let window = reset::configured_window(&provider_root, &provider, &account, &configured);
-        let now = crate::api_keys_pool::bad_marks::epoch_now();
+        let configured =
+            crate::api_keys_pool::limits::ConfiguredLimits::from_workspace(&site.workspace);
+        let window =
+            reset::configured_window(&site.root, &marked_provider, &marked_account, &configured);
         let Some((cooldown, source)) =
-            reset::resolve_cooldown(classification, &reset_text, now, window)
+            reset::resolve_cooldown(classification, &reset_text, observed_at, window)
         else {
-            return Ok(None);
+            return Ok::<Option<MarkWrite>, String>(None);
         };
         if !record.begin_bad_mark(Some(cooldown)) {
             return Ok(None);
         }
-        crate::api_keys_pool::escalate_bad_for_class(
-            &provider_root,
-            &provider,
-            &account,
+        record.note_bad_mark(observed_at);
+        // The deadline is measured from the answer, as the log ingest's is.
+        let written = crate::api_keys_pool::bad_marks::escalate_bad_until_for_class(
+            &site.root,
+            &marked_provider,
+            &marked_account,
             &format!(
                 "{} (classified at the egress proxy; {})",
                 classification.label(),
                 source.label()
             ),
-            Some(cooldown),
+            observed_at.saturating_add(cooldown),
             model_class.as_deref(),
-        )
-        .map(|write| Some((provider, account, write)))
+            observed_at,
+        )?;
+        // #16597: the fleet learns of the mark once this host holds it — and
+        // only of one actually written: a mark an active one already covered
+        // was published when that mark was.
+        if let MarkWrite::Written(mark) = &written {
+            fleet::publish_mark(&site, &marked_provider, mark, classification, Delivery::Awaited);
+        }
+        Ok(Some(written))
     })
     .await;
     match outcome {
         Ok(Ok(None)) => {}
-        Ok(Ok(Some((provider, account, crate::api_keys_pool::MarkWrite::Written(_))))) => {
+        Ok(Ok(Some(MarkWrite::Written(_)))) => {
             log::warn!(
                 "egress-proxy: bad-marked {provider}/{account} as {} launch={launch_id}",
                 classification.label()
             );
         }
-        Ok(Ok(Some((provider, account, crate::api_keys_pool::MarkWrite::AlreadyCovered(_))))) => {
+        Ok(Ok(Some(MarkWrite::AlreadyCovered(_)))) => {
             log::info!(
                 "egress-proxy: {provider}/{account} already bad-marked at least as long as {} \
                  — not re-marked launch={launch_id}",
+                classification.label()
+            );
+        }
+        Ok(Ok(Some(MarkWrite::Superseded(release)))) => {
+            log::info!(
+                "egress-proxy: {provider}/{account} was released at {} after this {} answer \
+                 ({observed_at}) — not re-marked launch={launch_id}",
+                release.released_at,
                 classification.label()
             );
         }
@@ -706,6 +763,52 @@ async fn bad_mark_at_proxy(record: Record, classification: Classification, reset
             log::warn!("egress-proxy: could not bad-mark for launch={launch_id}: {error}");
         }
         Err(error) => log::warn!("egress-proxy: bad-mark task failed launch={launch_id}: {error}"),
+    }
+}
+
+/// The provider accepted a request on this launch's pool account (#16597):
+/// let this host's matching automatic marks go, and tell the fleet.
+///
+/// Evidence is the admission itself — a 2xx is the provider saying the key is
+/// good — stamped [`forward`]'s `answered_at`, before the body streamed. What
+/// it releases is [`crate::api_keys_pool::fleet::recovered`]'s: the automatic
+/// marks of this account, on this class or account-wide, that were seen
+/// strictly before it. An operator's hold is never touched, and neither is a
+/// mark seen at or after it: a request the provider took before it refused a
+/// later one proves nothing about that refusal, and stays armed for the next
+/// success. A launch whose proxy marked nothing is looked at no more than once
+/// per [`super::registry::RECOVERY_CHECK_GAP`] ([`Record::recovery_due`]).
+async fn recover_at_proxy(record: Record, observed_at: u64) {
+    use crate::api_keys_pool::ReleaseOutcome;
+    let (Some(site), Some(account)) =
+        (record.site().cloned(), record.pool_account().map(str::to_string))
+    else {
+        return;
+    };
+    let provider = record.provider.clone();
+    let launch_id = record.launch_id.clone();
+    let model_class = record.model_class().map(str::to_string);
+    let (marked, key) = (provider.clone(), account.clone());
+    let outcome = tokio::task::spawn_blocking(move || {
+        fleet::recovered(&site, &marked, &key, model_class.as_deref(), observed_at)
+    })
+    .await;
+    match outcome {
+        // Nothing left to release on this account, or another writer got
+        // there first: the next success needs no early look.
+        Ok(Ok(ReleaseOutcome::Cleared(_) | ReleaseOutcome::Unmarked)) => {}
+        // The mark is newer than this success. It stays armed, so the next
+        // one is weighed at once rather than after the gap.
+        Ok(Ok(ReleaseOutcome::Outlived)) => record.await_recovery(),
+        Ok(Err(error)) => {
+            log::warn!(
+                "egress-proxy: could not release {provider}/{account} launch={launch_id}: \
+                 {error}"
+            );
+        }
+        Err(error) => {
+            log::warn!("egress-proxy: release task failed launch={launch_id}: {error}");
+        }
     }
 }
 
