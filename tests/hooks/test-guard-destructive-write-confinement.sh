@@ -2489,6 +2489,220 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
 
 # -------------------------------------------------------------------------
+# A heredoc / herestring token with a GLUED trailing redirection operator
+# (#16901).
+#
+# bash ends the word after `<<` / `<<-` / `<<<` at its first unquoted operator
+# character, so in `cp src <main>/f <<<x> /dev/null` the token `<<<x>` is the
+# herestring operator, the word `x`, and a bare `>` whose operand is the NEXT
+# word. The heredoc / herestring exclusion in the cp/mv scan skipped that
+# whole token and -- it is not the bare operator -- consumed nothing after it,
+# so `/dev/null` stayed an operand, became the LAST one, and was judged as the
+# destination in place of <main>/f. From a managed worktree the copy was
+# ALLOWED while the spaced form (`<<< x > /dev/null`) denied.
+#
+# The exclusion now reads the operator glued to the end of the token -- or of
+# the delimiter / herestring word a bare `<<` / `<<<` consumes (`<< EOF>
+# /dev/null` is the same escape) -- and skips its ONE operand word, exactly as
+# it skips the delimiter of a bare `<<`. An OUTPUT operator's operand is
+# printed as a write target, because it is a real
+# write and the `>` scan reads an operator at a token start only (#16829):
+# `cp /tmp/a /tmp/b <<<x> <main>/f` denied before only because <main>/f sat in
+# the destination slot, and that deny must not depend on which fix lands
+# first.
+#
+# The tee / sed -i / mkdir scans are unchanged and are the controls below:
+# they emit every operand, so the redirect operand was already judged there.
+#
+# Every confinement case runs with cwd = the linked worktree and names the
+# MAIN checkout by absolute path. The operator spellings are written raw on
+# purpose: this file is read by bash, never scanned by the guard.
+
+_16901_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_16901_LOG="/tmp/loom-test-$$-16901.log"
+_16901_OUT="/tmp/loom-test-$$-16901.out"
+
+# --- the confinement escape: false ALLOW, now denied with the REAL
+# destination named (not the redirect operand) ---
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): mv into the main checkout with a herestring carrying a glued '>' denies naming the real destination" \
+    "mv /tmp/a $_16901_MAIN/p.sh <<<x> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a heredoc carrying a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<EOF> /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): mv into the main checkout with a heredoc carrying a glued '>' denies naming the real destination" \
+    "mv /tmp/a $_16901_MAIN/p.sh <<EOF> /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- other operator spellings glued to the heredoc / herestring token ---
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '>> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x>> $_16901_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a heredoc carrying a glued '>> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<EOF>> $_16901_LOG
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a '<<-' heredoc carrying a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<-EOF> /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a quoted herestring word and a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<'x'> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a quoted heredoc delimiter and a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<'EOF'> /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '&> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x&> $_16901_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '&>> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x&>> $_16901_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying an ATTACHED '>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# The stdin-side operators write nothing, but the word after them is their
+# operand all the same and used to take the destination slot.
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '<' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x< /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '<>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x<> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a heredoc carrying a glued '<' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<EOF< /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# The same operator glued to the DELIMITER word that a bare `<<` / `<<<`
+# consumes: that word is skipped too, and its end was not read either.
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a spaced-delimiter heredoc whose delimiter word carries a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh << EOF> /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a spaced quoted heredoc delimiter carrying a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh << 'EOF'> /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a spaced '<<-' heredoc delimiter carrying a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<- EOF> /dev/null
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a spaced herestring word carrying a glued '>' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<< x> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a spaced herestring word carrying a glued '<' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<< x< /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- the same escape through the ordinary cp/mv shapes ---
+assert_deny_reason_matches "write-confinement (#16901): cd <main root> && cp to a relative main-checkout path with a herestring carrying a glued '>' denies naming the real destination" \
+    "cd $WT_REPO_LINKED && cp /tmp/a defaults/hooks/p.sh <<<x> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): several sources copied into a main-checkout DIRECTORY with a herestring carrying a glued '>' deny naming that directory" \
+    "cp /tmp/a /tmp/b $_16901_MAIN/ <<<x> /dev/null" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16901): sudo cp into the main checkout with a herestring carrying a glued '>' denies" \
+    "sudo cp /tmp/a $_16901_MAIN/p.sh <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp with a QUOTED main-checkout destination and a herestring carrying a glued '>' denies naming the real destination" \
+    "cp /tmp/a \"$_16901_MAIN/p.sh\" <<<x> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '>' before ';' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> /dev/null; echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '>' before '&&' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> /dev/null && echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '>' and '2>&1' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> /dev/null 2>&1" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- the operand of the glued OUTPUT operator is a write target, so moving
+# it out of the destination slot must not lose the deny it used to give ---
+assert_deny_reason_matches "write-confinement (#16901): cp to /tmp whose glued '>' targets the main checkout denies naming that target" \
+    "cp /tmp/a /tmp/b <<<x> $_16901_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): mv within /tmp whose glued '>' targets the main checkout denies naming that target" \
+    "mv /tmp/a /tmp/b <<<x> $_16901_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a redirect operand QUOTED and containing a space denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> \"/tmp/loom-test-$$-16901 x\"" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a worktree-relative redirect operand denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> src/out.log" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- CHAINED glued operators: a word that itself ends in an operator is the
+# operand of this redirect AND opens the next, so the LAST redirect operand
+# must not take the destination slot either ---
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with chained glued '>' operators denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> $_16901_OUT> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a glued '>' chained into a glued '<' denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<<x> $_16901_OUT< /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): cp to /tmp whose chained glued '>' targets the main checkout denies naming that target" \
+    "cp /tmp/a /tmp/b <<<x> $_16901_MAIN/p.sh> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- a `>` that is DATA at the end of a heredoc token is not an operator:
+# the word after it is an ordinary cp/mv operand (here: the destination) ---
+assert_allow "write-confinement (#16901): an escaped '>' in a heredoc delimiter is data -- the word after it is the destination, /tmp -> allow" \
+    "cp /tmp/a /tmp/loom-test-$$-16901-b <<EOF\> /tmp/loom-test-$$-16901-c
+body
+EOF>" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): an escaped '>' in a heredoc delimiter is data -- the word after it is the destination when that names the main checkout" \
+    "cp /tmp/a /tmp/loom-test-$$-16901-b <<EOF\> $_16901_MAIN/p.sh
+body
+EOF>" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): a quoted '>' in a herestring word is data -- the word after it is the destination, /tmp -> allow" \
+    "cp /tmp/a /tmp/b <<<'x>' /tmp/loom-test-$$-16901-c" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): a quoted '>' in a herestring word is data -- the word after it is the destination when that names the main checkout" \
+    "cp /tmp/a /tmp/b <<<'x>' $_16901_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901): an escaped backslash before the glued '>' leaves it the operator (backslash parity) and denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<EOF\\\\> /dev/null
+body
+EOF\\" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- no new false positive: a harmless destination keeps allowing with the
+# very operators that used to hide it ---
+assert_allow "write-confinement (#16901): cp to /tmp with a herestring carrying a glued '>' allows" \
+    "cp /tmp/a /tmp/b <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): mv within /tmp with a herestring carrying a glued '>' allows" \
+    "mv /tmp/a /tmp/b <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to /tmp with a heredoc carrying a glued '>' allows" \
+    "cp /tmp/a /tmp/b <<EOF> /dev/null
+body
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to /tmp with a spaced-delimiter heredoc whose delimiter word carries a glued '>' allows" \
+    "cp /tmp/a /tmp/b << EOF> /dev/null
+body
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to a worktree file with a herestring carrying a glued '>' allows" \
+    "cp /tmp/a $WT_LINKED_DIR/src/b <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp whose SOURCE is in the main checkout with a herestring carrying a glued '>' allows (only the destination is a write)" \
+    "cp $_16901_MAIN/p.sh /tmp/b <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to /tmp with a herestring carrying a glued '>> <log>' allows" \
+    "cp /tmp/a /tmp/b <<<x>> $_16901_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to /tmp with a herestring carrying a glued '&> <log>' allows" \
+    "cp /tmp/a /tmp/b <<<x&> $_16901_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to /tmp with a herestring carrying a glued '<' allows" \
+    "cp /tmp/a /tmp/b <<<x< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to /tmp whose glued '>' targets /tmp with a space in the name allows" \
+    "cp /tmp/a /tmp/b <<<x> \"/tmp/loom-test-$$-16901 x\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16901): cp to /tmp with chained glued '>' operators allows" \
+    "cp /tmp/a /tmp/b <<<x> $_16901_OUT> /dev/null" "$WT_LINKED_DIR"
+
+# --- controls: the neighbors of this fix keep their verdict ---
+assert_deny "write-confinement (#16901 control, #5232): cp into the main checkout with a SPACED herestring still denies" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<< x" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901 control): cp into the main checkout with a spaced heredoc still denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh << EOF
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901 control): cp into the main checkout with an attached-delimiter heredoc still denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh <<EOF
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16901 control): cp into the main checkout with a spaced quoted heredoc delimiter still denies naming the real destination" \
+    "cp /tmp/a $_16901_MAIN/p.sh << 'EOF'
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16901 control): tee into the main checkout with a herestring carrying a glued '>' still denies" \
+    "echo x | tee $WT_REPO_LINKED/README.md <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16901 control): sed -i on a main-checkout file with a herestring carrying a glued '>' still denies" \
+    "sed -i 's/a/b/' $WT_REPO_LINKED/README.md <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16901 control): mkdir -p into the main checkout with a herestring carrying a glued '>' still denies" \
+    "mkdir -p $_16901_MAIN/newdir <<<x> /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16901 control): cp into the main checkout with no heredoc still denies" \
+    "cp /tmp/a $_16901_MAIN/p.sh" "$WT_LINKED_DIR"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16901): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with a herestring carrying a glued '>' allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16901_MAIN/p.sh <<<x> /dev/null" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced

@@ -11898,6 +11898,71 @@ _extract_write_targets_scan() {
     # when it lands in the main checkout). Fail-closed by construction: this
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
+# tail_redir_op(mt) -- the BARE redirection operator GLUED to the END of the
+# token whose quote-masked twin is `mt`, or "" when the token does not end in
+# one (#16901). bash ends a word at its first unquoted, unescaped operator
+# byte, so a token that still ENDS in such bytes is a word followed by an
+# operator that has no operand of its own inside the token: `<<<x>` is the
+# herestring word `x` plus a bare `>`, and `out.log<` is the word `out.log`
+# plus a bare `<`. In every one of those spellings the operator takes the NEXT
+# whitespace-bounded word as its operand.
+#
+# `mt` is mtoks[] (mask_gt(), #4245): a `<` / `>` that is quoted, or sits in
+# an arith/test span, arrives masked (SOH), which is neither word nor operator
+# here -- the run of operator bytes simply stops in front of it. An UNQUOTED
+# backslash-escaped `\>` is deliberately NOT masked there, so the escape is
+# decided here by the parity of the backslashes in front of the byte, the rule
+# qsplit() and mask_ws() apply: `EOF\>` is a delimiter ending in a literal
+# `>`, `EOF\\>` is the delimiter `EOF\` plus the operator, and `EOF\>>` is the
+# delimiter `EOF>` plus the operator. The rightmost escaped byte of the run is
+# still word data; only what follows it is the operator.
+#
+# The word starts after the heredoc / herestring operator for a `<<` / `<<-` /
+# `<<<` token (byte 4 for `<<<` and `<<-`, byte 3 for `<<`) and at byte 1 for
+# every other token, so a run that IS the whole token is the bare operator
+# itself (`>`, `>>`, `<<`, `<<<`) and reports "" -- the bare forms keep their
+# own handling.
+#
+# `<<-` is the one operator whose last byte no other operator uses: it counts
+# only as `<<` + `-` behind a word byte (`cp a b <<EOF<<- /tmp/d`), never as
+# a `<` whose operand is the attached word `-` (`<<<x<-`), and never when its
+# first `<` is backslash-escaped.
+#
+# Only the operators bash can spell there are returned: `>` `>>` `&>` `&>>`
+# on the output side, `<` `<>` `<<` `<<-` `<<<` on the stdin side. Anything
+# else (`>>>`, `><`) is nothing bash runs and reports "", so the caller keeps
+# its pre-existing reading of the token.
+function tail_redir_op(mt,   n, e, p, q, wstart, opstart, op) {
+    n = length(mt)
+    if (n < 2) return ""
+    if (substr(mt, 1, 3) == "<<<") wstart = 4
+    else if (substr(mt, 1, 2) == "<<") wstart = (substr(mt, 3, 1) == "-") ? 4 : 3
+    else wstart = 1
+    if (substr(mt, n, 1) == "-") {
+        if (n - 2 <= wstart || substr(mt, n - 2, 2) != "<<") return ""
+        if (index("<>&", substr(mt, n - 3, 1)) > 0) return ""
+        return hd_bs_escaped(mt, n - 2) ? "" : "<<-"
+    }
+    e = n
+    if (index("<>&", substr(mt, e, 1)) == 0) return ""
+    p = e
+    while (p >= wstart && index("<>&", substr(mt, p, 1)) > 0) p--
+    opstart = p + 1
+    for (q = e; q >= opstart; q--) {
+        if (hd_bs_escaped(mt, q)) { opstart = q + 1; break }
+    }
+    if (opstart <= wstart) return ""
+    op = substr(mt, opstart)
+    if (op == ">" || op == ">>" || op == "&>" || op == "&>>" || op == "<" || op == "<>" || op == "<<" || op == "<<<") return op
+    return ""
+}
+# hd_bs_escaped(s, p) -- 1 when byte p of s is preceded by an ODD number of
+# backslashes (backslash-escaped literal data), else 0.
+function hd_bs_escaped(s, p,   k) {
+    k = 0
+    while (p - k > 1 && substr(s, p - k - 1, 1) == "\\") k++
+    return k % 2
+}
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
 # the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
@@ -12536,6 +12601,94 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 nf = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
+                    # HEREDOC / HERESTRING EXCLUSION -- same as the `tee` branch
+                    # above (#5232): without it a trailing `<<EOF` (or
+                    # `<<< word`) after the real cp/mv operands was misread as
+                    # the LAST non-flag token (the field this branch treats as
+                    # the destination), so it would win over the real
+                    # destination entirely. A BARE operator token (`<<`, `<<-`,
+                    # `<<<`) consumes the ONE following word: the heredoc
+                    # delimiter, or the herestring content.
+                    #
+                    # GLUED TRAILING OPERATOR (#16901) -- bash ends a word at
+                    # its first unquoted operator byte, so an operator glued
+                    # to the END of one of those words is a BARE operator whose
+                    # operand is the NEXT word. In `cp src <main>/f <<<x>
+                    # /dev/null` it sits on the herestring token itself (the
+                    # word `x`, then `>`); in `cp src <main>/f << EOF>
+                    # /dev/null` on the delimiter word the bare `<<` consumes.
+                    # The test used to skip the token -- and, for a bare
+                    # operator, the one word after it -- without reading that
+                    # end, so `/dev/null` stayed an operand, became the LAST
+                    # one, and was judged as the destination in place of
+                    # <main>/f: from a managed worktree the copy over a guard
+                    # hook in the main checkout ALLOWED (#4178) while the
+                    # spaced twin denied. The same held for `>>`, for `&>` /
+                    # `&>>`, for the `<<-` heredoc, and for the stdin-side
+                    # `<` / `<>`.
+                    #
+                    # tail_redir_op() reads the operator glued to a word, and
+                    # its ONE operand word is skipped exactly as the delimiter
+                    # of a bare `<<` is. The operand of an OUTPUT operator IS
+                    # still printed as a write target here: it is a real write,
+                    # and emit_redirs() reads an operator at a token START only
+                    # (#16829 covers that side). `cp /tmp/a /tmp/b <<<x>
+                    # <main>/f` denied until now only because <main>/f stood in
+                    # the destination slot, and that deny must not depend on
+                    # which of the two fixes lands first.
+                    #
+                    # A word that ITSELF ends in a glued operator is the operand
+                    # of this redirect AND opens the next (`<<<x> a.log>
+                    # /dev/null`), so consuming continues until a word that
+                    # opens nothing: the LAST redirect operand must not take
+                    # the destination slot either. Only the head of such a
+                    # word -- the word without the operator it opens -- is the
+                    # target of the redirect it closes.
+                    #
+                    # FIRST in the loop, ahead of every operand test: a heredoc
+                    # / herestring token is a redirection operator in every
+                    # spelling, and the operand of its glued operator is no
+                    # more a flag, a stdin file or a numbered-fd target than
+                    # the delimiter of a bare `<<` is. stdin_redir /
+                    # numfd_redir are keyed on mtoks[] patterns that need a
+                    # digit or a lone `<` / `>` in front, the flag test needs a
+                    # leading `-`, and the #16830 tests a leading `>`: none can
+                    # match a token that starts with `<<`, so reading the
+                    # exclusion here changes nothing for the tokens they do
+                    # match.
+                    #
+                    # A word ending in `>&` or `>|` never arrives whole: qsplit()
+                    # cuts the segment at the `&` / the `|`, so `cp src <main>/f
+                    # <<<x>&2` reaches here as `<<<x>` with nothing after it,
+                    # the operator consumes nothing, and only the real operands
+                    # are counted.
+                    if (toks[j] ~ /^<<-?/) {
+                        # hd_gop names the operator whose operand the NEXT word
+                        # is -- "" for the delimiter / herestring word of a
+                        # bare operator, which is never a target -- and hd_run
+                        # is 1 while a word is still to be consumed. A token
+                        # with an attached delimiter and no glued operator
+                        # consumes nothing.
+                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") {
+                            hd_gop = ""
+                            hd_run = 1
+                        } else {
+                            hd_gop = tail_redir_op(mtoks[j])
+                            hd_run = (hd_gop != "")
+                        }
+                        while (hd_run && j + 1 <= m && toks[j+1] != "") {
+                            hd_nop = tail_redir_op(mtoks[j+1])
+                            hd_word = toks[j+1]
+                            if (hd_nop != "") hd_word = substr(hd_word, 1, length(hd_word) - length(hd_nop))
+                            if (substr(hd_gop, 1, 1) == ">" || substr(hd_gop, 1, 1) == "&") {
+                                if (mtoks[j+1] !~ /^&/ && hd_word != "") print curcwd SEP resolve_var_q(hd_word)
+                            }
+                            j++
+                            hd_gop = hd_nop
+                            hd_run = (hd_nop != "")
+                        }
+                        continue
+                    }
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     if (toks[j] ~ /^-/) continue
@@ -12594,16 +12747,6 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         continue
                     }
                     if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
-                    # Same heredoc/herestring exclusion as the `tee` branch
-                    # above (#5232) -- without it a trailing `<<EOF` (or
-                    # `<<< word`) after the real cp/mv operands was misread as
-                    # the LAST non-flag token (the field this branch treats as
-                    # the destination), so it would win over the real
-                    # destination entirely.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
                     nf++
                     nfargs[nf] = toks[j]
                 }
