@@ -1353,6 +1353,41 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**Lexer state does not leak out of a shell-fed heredoc (issue #16832).**
+`bash <<'EOF' … EOF` keeps its body *visible* to the write scan (#5351): the
+body is live code for the inner shell, and a write inside it must still be
+judged. The scan reads that body with the same whole-buffer quote walkers it
+reads the outer command with, so one unterminated quote in the body — a single
+stray apostrophe — left them in "quoted" mode to the end of the command, and
+the write **after** the heredoc, which the outer shell really runs (only the
+inner script fails to parse), was silently allowed. An unterminated `"`, `$((`
+or `[[` leaked the same way. `extract_write_targets()` now puts one inert
+**state probe** after the delimiter of every interpreter-fed heredoc that has
+text after it, reads what the walkers made of that line, and only when
+something was left open runs the same scanner a second time over the **outer
+view** of the command — every closed heredoc body blanked, which is what the
+scan saw before #5351. The rescan is purely additive (it can turn an allow
+into a deny, never the reverse) and a body that leaks nothing costs no second
+scan. It covers lexer state only: an inner script's own `cd` still reaches the
+cwd the scan resolves the later text against (#16850).
+
+**A heredoc nested in a shell-fed heredoc is scanned as a heredoc (issue
+#16851).** The body of `bash <<'OUTER' … OUTER` is itself a shell script, and a
+`bash <<'EOF' … EOF` opened inside it is a heredoc *for that inner shell*. The
+masker used to resume after the outer delimiter, so the nested block was never
+a block to it: no probe followed the inner delimiter, and an unterminated
+quote in the inner body hid the write after it — the write the first inner
+shell really runs, since only the script fed to the second shell fails to
+parse. The outer view above cannot see that write either, because it blanks
+the whole outer body with it. A visible interpreter-fed body is therefore
+walked for closed nested blocks; each one with text after it inside the body
+gets a **nested state probe**, and a leak it measures runs the same scanner
+over the **nested view**: the outer body still visible, every heredoc body
+inside it blanked, which is the inner shell's own reading of its script. Each
+view runs only on the leak its own probe measured, and both are purely
+additive. Two levels are covered: a heredoc opened inside a *nested* body
+(three deep) is still not scanned as a block.
+
 **A double-quoted command substitution is not quoted data (issue #16823).**
 `"$( cmd )"` runs `cmd` exactly as `$( cmd )` does — the double quotes only
 join the captured output into one word — but the write-target scan read it

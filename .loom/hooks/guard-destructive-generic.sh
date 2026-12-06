@@ -3893,6 +3893,26 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #      plain `cat > /path/to/file <<EOF ... EOF` shape, where prose containing
 #      a literal `>` (e.g. "rotting >=3d, clean") was mis-tokenized as a
 #      second, bogus redirect target.
+#      LEAK PLUGGED (#16832): leaving a shell-interpreter body visible had a
+#      cost of its own. The scan reads that body with the same whole-buffer
+#      quote walkers it reads the outer command with, so an unterminated
+#      quote in the body (`echo don't`) quoted every later `>` out of the
+#      scan -- and the write AFTER the heredoc, which the outer shell really
+#      runs, was silently ALLOWed. A state probe now measures that leak and
+#      triggers an outer-view rescan; see the HEREDOC STATE PROBE block above
+#      mask_heredoc_bodies_selective() and extract_write_targets().
+#      LEAK PLUGGED ONE LEVEL DOWN (#16851): the body of a shell-fed heredoc is
+#      itself a shell script, and a heredoc opened INSIDE it was never
+#      recognized as a block -- the masker resumed after the OUTER delimiter
+#      (`i = closeat`) -- so no probe followed the inner one, and the same
+#      leak in the inner body hid the write after it, which the FIRST inner
+#      shell runs. The outer-view rescan cannot see that write either (it
+#      blanks the whole outer body). The masker now walks a visible
+#      interpreter-fed body for closed nested blocks, probes after them, and
+#      a measured leak there asks for a NESTED-VIEW rescan: the inner shell's
+#      own view, in which every heredoc body in its script is blanked. Two
+#      levels are covered; a heredoc nested inside a nested body (depth 2 and
+#      deeper) is still not scanned as a block.
 #
 #   2. Crafted false opener whose delimiter later appears. Opener detection
 #      (heredoc_delim_at()) runs on a single physical line, before qsplit()
@@ -4341,6 +4361,114 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 
     return 0
 }
+# --- HEREDOC STATE PROBE (#16832) ------------------------------------------
+# mask_heredoc_bodies_selective() leaves the body of an interpreter-fed
+# heredoc (`bash <<"EOF" ... EOF`) VISIBLE to the write-confinement scan: that
+# body is live code for the INNER shell and its own writes must still be
+# judged. The scan then reads the body with the same whole-buffer quote
+# walkers it uses for the OUTER command (mask_ws()/mask_gt()), so lexer state
+# opened INSIDE the body flows straight on into the text AFTER the heredoc.
+# One unterminated quote there (one stray apostrophe) leaves those
+# walkers in "quoted" mode to the end of the buffer, and a write after the
+# heredoc -- which the outer shell really does run, because only the inner
+# script fails to parse -- is quoted data to the scan: a silent ALLOW where
+# #4178 requires a DENY. An unterminated `"`, `$((` or `[[` leaks the same
+# way through the mode / arithmetic / test depth those walkers carry.
+# A probe measures that leak with the walkers THEMSELVES, never with a second
+# hand-written model of them that could drift. When an interpreter-fed closed
+# block has non-blank text after its delimiter line, the masker inserts ONE
+# probe line right after that delimiter. The scan compares what the walkers
+# made of that line with the one rendering they produce from a clean state,
+# and asks extract_write_targets() for an outer-view rescan (every heredoc
+# body blanked, i.e. what this scan saw before #5351) when it differs. The
+# first scan is untouched by all of this, so the rescan can only ever ADD a
+# write target, and a command whose body leaks nothing pays one string
+# comparison -- no extra pass.
+#
+# _hd_state_probe() is a bare word, a space, two `>`, then a double-quoted
+# space. Read from a clean state neither `>` is masked and the quoted space is
+# masked by mask_ws(). Every state the walkers can be left in changes that
+# rendering:
+#   single- or double-quoted, or arithmetic/test depth open -> the `>` are masked by mask_gt()
+#   an unterminated backtick (quotes tracked for `>` only, whitespace not) -> the space is NOT masked
+# The scan never tokenizes the probe line (it is skipped as a segment), so it
+# can become neither a command word nor a write target, and the line is
+# balanced in every one of those states, so it leaves the walkers exactly as
+# it found them.
+function _hd_state_probe() { return "__loom_heredoc_state_probe__ >>\" \"" }
+# The NESTED spelling of the same probe (#16851): a bare word again, so the
+# scan can tell which heredoc delimiter a probe follows and ask for the
+# matching view. It differs from _hd_state_probe() only in that word, and is
+# read and judged exactly like it.
+function _hd_state_probe_n() { return "__loom_heredoc_state_probe_nested__ >>\" \"" }
+# True when the walkers reached the probe line `p` with nothing left open:
+# gline is mask_gt(mask_ws(p)) and must equal the clean rendering, which is
+# the probe through its opening quote, then STX (the masked space) and the
+# closing quote.
+function _hd_probe_clean(gline, p) {
+    return gline == substr(p, 1, length(p) - 2) sprintf("%c", 2) "\""
+}
+# True when at least one non-blank line follows the delimiter line `closeat`
+# in lines[1..nl] -- the outer command goes on after the heredoc, which is the
+# only case where lexer state can leak somewhere that hides a write.
+function _hd_trailing_text(lines, closeat, nl,   j, t) {
+    for (j = closeat + 1; j <= nl; j++) {
+        t = lines[j]
+        if (t ~ /[^ \t]/) return 1
+    }
+    return 0
+}
+# _hd_nested_blocks(lines, from, to, blank) -- walk lines[from..to], the body
+# of a VISIBLE interpreter-fed heredoc, for CLOSED heredoc blocks opened
+# inside it (#16851). That body is a shell script, and the `<<` openers in it
+# are heredocs for the shell that reads it; the top-level loop in
+# mask_heredoc_bodies_selective() cannot see them, because it resumes after
+# the OUTER delimiter. The same two passes as mask_heredoc_bodies(), on the
+# own line range of the body: a block counts only when its delimiter line
+# lies inside that range too (lines from+1..to), so an opener the inner shell
+# would read to the end of its script is left alone.
+#   blank = 1  mask the body lines of each block, in place -- the NESTED VIEW
+#              the rescan reads: how the inner shell itself sees its script,
+#              with every heredoc body in it inert text.
+#   blank = 0  mask nothing, so no write inside a nested body can be hidden
+#              from the first scan; record one probe after the delimiter of
+#              each block that has non-blank text after it inside the body,
+#              since lexer state opened in that body is what hides that text.
+# One level only: a heredoc opened inside a NESTED body is not walked.
+function _hd_nested_blocks(lines, from, to, blank,   k, line, off, p, delim, c, j, trimmed, body, MASKC) {
+    MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
+    for (k = from; k <= to; k++) {
+        line = lines[k]
+        off = 1
+        while (1) {
+            p = index(substr(line, off), "<<")
+            if (p == 0) break
+            p = off + p - 1
+            off = p + 2
+            delim = heredoc_delim_at(line, p)
+            if (delim == "") continue
+            c = 0
+            for (j = k + 1; j <= to; j++) {
+                trimmed = lines[j]
+                sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { c = j; break }
+            }
+            if (c == 0) continue
+            if (blank) {
+                for (j = k + 1; j < c; j++) {
+                    body = lines[j]
+                    gsub(/./, MASKC, body)
+                    lines[j] = body
+                }
+            } else if (_hd_trailing_text(lines, c, to)) {
+                _HD_NESTED_PROBE_AFTER[c] = 1
+                _HD_NESTED_PROBES++
+            }
+            k = c               # resume after the delimiter line
+            break
+        }
+    }
+}
 # Same closed-block detection as mask_heredoc_bodies(), but SKIPS masking
 # (leaves the body visible) for any block whose opener is interpreter-fed
 # per is_interpreter_opener() -- see KNOWN LIMITATIONS #1 above -- OR whose
@@ -4421,8 +4549,49 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
+#
+# STATE PROBE (#16832, shell_only-only): an interpreter-fed body is left
+# visible by falling through every masking branch above, and the scan then
+# reads it with its own whole-buffer quote walkers -- so lexer state opened in
+# the body leaks into the text AFTER the heredoc and can quote a real write
+# out of the confinement check. When such a block has non-blank text after
+# its delimiter line, ONE probe line is inserted right after that delimiter
+# (see the HEREDOC STATE PROBE block above the function), and the scan asks
+# for an outer-view rescan when the walkers reached it with something left
+# open. Nothing is masked here, so no write inside the body can be hidden:
+# the first scan is byte-for-byte the pre-#16832 scan plus that one inert
+# line. Scoped to shell_only for the same reason #7247 is: only the
+# write-confinement scan turns a hard DENY into an ALLOW on this leak, and
+# the gh-api-rawfield check and the COMMAND_ASK_SCAN heredoc pass keep their
+# buffers byte-for-byte unchanged.
+#
+# NESTED BLOCKS (#16851, shell_only-only): a visible interpreter-fed body is a
+# shell script, and the top-level loop resumes after ITS delimiter, so a
+# heredoc opened inside the body was never a block to this masker. No probe
+# followed the nested delimiter, and the same leak in the nested body hid the
+# write after it -- which the FIRST inner shell runs, and which the outer-view
+# rescan blanks along with the whole body. The body is therefore walked for
+# closed nested blocks (_hd_nested_blocks(), above):
+#   first scan      nothing is masked; one NESTED probe (its own spelling, so
+#                   the scan can tell the two apart) follows the delimiter of
+#                   every nested block with text after it inside the body;
+#   nested_view=1   the rescan view: the nested bodies are masked instead,
+#                   and no probe at all is placed (nothing is left to ask
+#                   for), so the scan reads the command as the inner shell
+#                   sees its script. Again purely additive: the first scan is
+#                   unchanged but for inert probe lines, and the nested view
+#                   only ever ADDS write targets.
+function mask_heredoc_bodies_selective(s, shell_only, orig, nested_view,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
+    # Per-call ledger of state-probe insertions (#16832): line index ->
+    # probe follows it. Reset only for the one caller that inserts probes;
+    # _HD_PROBES stays 0 for every other caller, which never enters the
+    # insertion branch below and pays nothing for the ledger. The NESTED
+    # ledger (#16851) is its twin, and the nested view places none.
+    if (shell_only) {
+        split("", _HD_PROBE_AFTER); _HD_PROBES = 0
+        split("", _HD_NESTED_PROBE_AFTER); _HD_NESTED_PROBES = 0
+    }
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
@@ -4520,13 +4689,40 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
+            } else if (shell_only && is_interpreter_opener(line, shell_only)) {
+                # INTERPRETER-FED BODY (#16832, #16851 -- see the header
+                # paragraphs on this function). Every branch above requires
+                # !is_interpreter_opener(), so an interpreter-fed body with no
+                # structured write marker lands here fully visible: it is live
+                # code for the inner shell, and nothing here may mask it.
+                if (nested_view) {
+                    # The rescan view: heredocs opened inside the body are
+                    # inert to the inner shell, so their bodies are masked,
+                    # and no probe is placed.
+                    _hd_nested_blocks(lines, i + 1, closeat - 1, 1)
+                } else {
+                    # The first scan: one probe after each nested block that
+                    # has text after it inside the body (#16851), and one
+                    # after the delimiter of THIS block when the outer
+                    # command goes on past it (#16832). Both are emitted by
+                    # the output loop below and read by the scan END block.
+                    _hd_nested_blocks(lines, i + 1, closeat - 1, 0)
+                    if (_hd_trailing_text(lines, closeat, nl)) {
+                        _HD_PROBE_AFTER[closeat] = 1
+                        _HD_PROBES++
+                    }
+                }
             }
             i = closeat            # resume scanning after the delimiter line
             break
         }
     }
     out = lines[1]
-    for (i = 2; i <= nl; i++) out = out "\n" lines[i]
+    for (i = 2; i <= nl; i++) {
+        out = out "\n" lines[i]
+        if (_HD_PROBES && (i in _HD_PROBE_AFTER)) out = out "\n" _hd_state_probe()
+        if (_HD_NESTED_PROBES && (i in _HD_NESTED_PROBE_AFTER)) out = out "\n" _hd_state_probe_n()
+    }
     return out
 }
 # QUOTED-delimiter sibling (#8156) of the condition-2b read check #7970/PR
@@ -5045,6 +5241,24 @@ heredoc_subst_span_text() {
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { printf "%s", heredoc_unquoted_subst_spans(buf) }')
 }
+
+# _HD_LEAK_MARK -- the ONE reserved line the write-target scan prints when a
+# heredoc state probe (#16832) measured lexer state leaking out of an
+# interpreter-fed heredoc body (see the HEREDOC STATE PROBE block above
+# mask_heredoc_bodies_selective() for the mechanism). It is handed to the scan
+# as `hd_leak_mark`, so the awk program and this shell agree on the spelling by
+# construction, and it never reaches the caller: extract_write_targets() strips
+# it and answers it with the outer-view scan. A target line always carries the
+# unit-separator `cwd SEP target` shape, so no real target can equal it.
+_HD_LEAK_MARK='__loom_heredoc_state_leak__'
+
+# _HD_LEAK_MARK_NESTED -- the same reserved line for a leak measured by a
+# NESTED probe (#16851): lexer state opened in a heredoc body nested inside an
+# interpreter-fed body. It asks for the nested-view scan, which sees the write
+# the first inner shell runs after the nested heredoc, where the outer view
+# sees only the blanked outer body. Same contract as _HD_LEAK_MARK, handed to
+# the scan as `hd_leak_mark_nested`.
+_HD_LEAK_MARK_NESTED='__loom_heredoc_state_leak_nested__'
 
 # =============================================================================
 # DOUBLE-QUOTED COMMAND SUBSTITUTION -> LIVE WRITE IDIOMS AS EXECUTABLE TEXT
@@ -11849,8 +12063,7 @@ rm_scope_literal_same_command_resolve() {
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
 # UNQUOTED-HEREDOC-BODY SUBSTITUTION SPANS ARE SCANNED AS A SECOND PASS (#8035)
 #
-# extract_write_targets() is the public entry point and is now THREE scans of
-# the same scanner over three texts: the command itself; the inner text of
+# extract_write_targets() scans the command itself and the inner text of
 # every live `$( … )`/backtick span found in an UNQUOTED-delimiter heredoc
 # body (heredoc_unquoted_subst_spans(), see its full header beside
 # _hd_collect_subst_spans() above for why bash executes that text, why a quoted
@@ -11858,9 +12071,31 @@ rm_scope_literal_same_command_resolve() {
 # append); and, as of #16823, the inner text of every live substitution that
 # hides behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED
 # COMMAND SUBSTITUTION" block comment above). The passes never share awk
-# process state, so the later ones can only ever ADD write targets to the
-# caller's list; every pre-#8035 verdict reachable without such a span is
-# byte-for-byte unchanged.
+# process state, so these substitution scans can only add write targets.
+#
+# OUTER-VIEW RESCAN (#16832): the first scan reads the body of an
+# interpreter-fed heredoc (`bash <<'EOF' ... EOF`) as live code, and its
+# whole-buffer quote walkers carry whatever that body opened -- an unterminated
+# quote, arithmetic or test depth, a backtick -- on into the text AFTER the
+# heredoc, where it quotes a real write out of the scan. A state probe
+# (HEREDOC STATE PROBE, above mask_heredoc_bodies_selective()) is read by the
+# scan straight out of the walkers' own output and reports that leak on one
+# reserved line (_HD_LEAK_MARK). Only then does this function run the same
+# scanner again over the OUTER view -- every closed heredoc body
+# blanked, i.e. what this scan saw before #5351 -- which again can only ever
+# ADD write targets. A command whose heredoc body leaks nothing (every
+# balanced `bash <<'EOF'` script) runs exactly the scans it ran before, plus
+# one output capture to read the reserved line.
+#
+# A NESTED LEAK GETS ITS OWN VIEW (#16851). A heredoc opened INSIDE an
+# interpreter-fed body is a heredoc for the inner shell, and the write after
+# it is that shell's to run. A nested probe (same mechanism, its own reserved
+# line, _HD_LEAK_MARK_NESTED) measures the leak out of the nested body, and
+# this function then runs the same scanner over the NESTED view: the outer
+# body still visible, every heredoc body inside it blanked. The outer view
+# cannot serve here -- it blanks the whole outer body, the write included --
+# so the two views are asked for separately, each only on the leak its own
+# probe measured, and each again can only ever ADD write targets.
 #
 # HOT PATH: each extra awk fork is gated inside its wrapper behind pure-bash
 # substring tests for the constructs it handles — a `<<` AND a `$(`/backtick
@@ -11874,10 +12109,63 @@ extract_write_targets() {
     # caller an empty list with a clean status (silent allow for every
     # worktree-write-confinement deny site).
     local _wt_rc=0
-    _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
+    local _leak=0 _nest_leak=0
+    # No heredoc anywhere in the command: nothing can leak out of a heredoc
+    # body, so the first scan keeps streaming straight to the caller exactly as
+    # before #16832 -- no capture, no extra fork.
+    if [[ "$1" != *"<<"* ]]; then
+        _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
+    else
+        # A heredoc is in play, so the first scan may end with a reserved line a
+        # heredoc state probe makes it print (#16832, _HD_LEAK_MARK; #16851,
+        # _HD_LEAK_MARK_NESTED). Its output is captured here to read those lines;
+        # every target line is re-emitted verbatim, so the caller sees the same
+        # bytes as before.
+        local _pass1 _line
+        _pass1=$(_extract_write_targets_scan "$1" "$2") || _wt_rc=$?
+        while IFS= read -r _line; do
+            if [[ "$_line" == "$_HD_LEAK_MARK" ]]; then
+                _leak=1
+            elif [[ "$_line" == "$_HD_LEAK_MARK_NESTED" ]]; then
+                _nest_leak=1
+            elif [[ -n "$_line" ]]; then
+                printf '%s\n' "$_line"
+            fi
+        done <<< "$_pass1"
+    fi
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
+    fi
+    # NESTED-VIEW RESCAN (#16851). A NESTED probe found the same leak, opened
+    # in a heredoc body that sits INSIDE an interpreter-fed body: the text
+    # after the nested heredoc, inside the outer body, is code the FIRST inner
+    # shell runs, and it was quoted data to the first scan. The scanner runs
+    # over the command as that inner shell reads its script -- the outer body
+    # visible, every heredoc body in it blanked -- so that text is judged
+    # against a clean lexer state. Additive for the same reason the outer view
+    # below is, and like it, only ever on the leak its own probe measured. It
+    # runs first of the two, so the targets reach the caller in the order the
+    # command writes them: the ones inside the outer body, then the ones after
+    # its delimiter.
+    if [[ "$_nest_leak" == 1 ]]; then
+        _extract_write_targets_scan "$1" "$2" nested || _wt_rc=$?
+    fi
+    # OUTER-VIEW RESCAN (#16832). A probe found that mask_ws()/mask_gt() were
+    # left with an open quote, arithmetic/test depth or backtick by the body
+    # of an interpreter-fed heredoc (`bash <<'EOF' ... EOF`): everything after
+    # the heredoc was quoted data to the first scan, so a real write there --
+    # the outer shell runs it; only the inner script failed to parse -- was
+    # silently ALLOWed. The same scanner is run a second time over the command
+    # as the outer shell reads it, every closed heredoc body blanked (the
+    # pre-#5351 view of this very scan). Two independent awk processes never
+    # share lexer state, so this can only ever ADD write targets to the ones
+    # the first scan already printed: a write INSIDE the body is still judged
+    # by the first scan, a write AFTER the heredoc is now judged by the second.
+    # It runs only on a measured leak -- a clean `bash <<'EOF'` command pays
+    # nothing but the capture above.
+    if [[ "$_leak" == 1 ]]; then
+        _extract_write_targets_scan "$1" "$2" outer || _wt_rc=$?
     fi
     # A third text over the same scanner (#16823): the live substitutions that
     # hide behind a double quote, which the first scan cannot see through.
@@ -11889,7 +12177,17 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    # $3 (optional): `outer` selects the outer view of the command and
+    # `nested` the nested view -- see the OUTER VIEW and NESTED VIEW notes in
+    # the awk END block. The extra -v assignments are always passed, so the
+    # program has one spelling and every path through it still propagates
+    # awk's own exit status (#16331). Each view flag is always a plain 0 or
+    # 1, a -v value of the one shape every awk takes: the one-true-awk is
+    # stricter about -v values than gawk (#16172).
+    local _wt_outer=0 _wt_nested=0
+    [[ "${3:-}" == "outer" ]] && _wt_outer=1
+    [[ "${3:-}" == "nested" ]] && _wt_nested=1
+    printf '%s' "$1" | _run_awk_prog -v wt_outer_view="$_wt_outer" -v wt_nested_view="$_wt_nested" -v hd_leak_mark="$_HD_LEAK_MARK" -v hd_leak_mark_nested="$_HD_LEAK_MARK_NESTED" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12001,7 +12299,36 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # still scans and still denies -- shell_only=1 only removes
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
-        buf = mask_heredoc_bodies_selective(buf, 1)
+        #
+        # OUTER VIEW (#16832): with wt_outer_view set, this same scan reads the
+        # command the way the OUTER shell does -- every closed heredoc body
+        # blanked by the plain mask_heredoc_bodies() primitive, which is
+        # exactly what this scan did before #5351. extract_write_targets()
+        # runs it as a SECOND, independent scan when a state probe (see the
+        # HEREDOC STATE PROBE block above mask_heredoc_bodies_selective())
+        # measured lexer state leaking out of an interpreter-fed body: an
+        # unterminated quote in `bash <<"EOF" ... EOF` left mask_ws()/mask_gt()
+        # in quoted mode past the delimiter, so the write AFTER the heredoc --
+        # which the outer shell really runs -- was invisible to the first scan.
+        # The two scans never share awk process state, so the second can only
+        # ever ADD write targets to the first: a write INSIDE the body is
+        # still judged by the first scan exactly as before, and a write after
+        # the heredoc is judged by the second against the outer lexer state.
+        # This is the same "second pass, never an append" shape #8035 uses
+        # for heredoc_unquoted_subst_spans(): appending the two texts would
+        # share the quote state of qsplit() and reopen the very leak.
+        #
+        # NESTED VIEW (#16851): with wt_nested_view set, the same scan instead
+        # reads the command as the FIRST inner shell does -- the body of an
+        # interpreter-fed heredoc is its script, and every heredoc opened in
+        # that script has an inert body. extract_write_targets() runs it when
+        # a NESTED probe measured lexer state leaking out of such a nested
+        # body: the write after the nested heredoc is run by the inner shell,
+        # and the outer view above cannot see it, because that view blanks the
+        # whole outer body with it. Additive for the same reason.
+        if (wt_outer_view) buf = mask_heredoc_bodies(buf)
+        else if (wt_nested_view) buf = mask_heredoc_bodies_selective(buf, 1, "", 1)
+        else buf = mask_heredoc_bodies_selective(buf, 1)
         $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -12034,12 +12361,43 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
+        # HEREDOC STATE PROBE (#16832): mask_heredoc_bodies_selective() put one
+        # probe line after the delimiter of every interpreter-fed heredoc that
+        # has text after it (_HD_PROBES counts them; 0 for every command
+        # without one, which then skips the comparison below for every
+        # segment). The loop below reads each probe straight out of the output
+        # of the maskers themselves -- gsegs[i] is what mask_gt(mask_ws()) made
+        # of that line -- so the question "did anything stay open across this
+        # heredoc?" is answered by the very walkers whose state would do the
+        # leaking, never by a model of them. The NESTED probe (#16851) is read
+        # the same way, on its own spelling: it follows a heredoc opened
+        # inside an interpreter-fed body (_HD_NESTED_PROBES counts them), and
+        # the two are kept apart because they ask for different views.
+        hd_leak = 0
+        hd_probe = (_HD_PROBES ? _hd_state_probe() : "")
+        hd_nest_leak = 0
+        hd_probe_n = (_HD_NESTED_PROBES ? _hd_state_probe_n() : "")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
+
+            # The probe line is consumed here and never tokenized: it cannot
+            # become a command word (an unknown one would poison the cwd for
+            # every later segment) nor a write target. A rendering other than
+            # the clean one means the walkers carried an open quote, depth or
+            # backtick across the heredoc; remember it for the END tail below
+            # and let the first scan continue exactly as it would have.
+            if (hd_probe != "" && seg == hd_probe) {
+                if (!_hd_probe_clean(gsegs[i], hd_probe)) hd_leak = 1
+                continue
+            }
+            if (hd_probe_n != "" && seg == hd_probe_n) {
+                if (!_hd_probe_clean(gsegs[i], hd_probe_n)) hd_nest_leak = 1
+                continue
+            }
 
             # repo#600: the PREVIOUS segment ran a command word this scan
             # cannot resolve (see pend_unknown below), so the cwd for this
@@ -12668,6 +13026,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # confirmed.
             emit_redirs(curcwd)
         }
+        # A probe saw lexer state leak out of an interpreter-fed heredoc body
+        # (#16832). Say so on the one reserved line; extract_write_targets()
+        # strips it and answers it with the outer-view scan. Every target the
+        # first scan found has already been printed above. A NESTED probe says
+        # so on its own reserved line (#16851), for the nested-view scan; both
+        # can be printed by one run, and then both views are owed.
+        if (hd_leak) print hd_leak_mark
+        if (hd_nest_leak) print hd_leak_mark_nested
     }'
 }
 
