@@ -84,6 +84,8 @@ pub fn check(daemon: &Path, resync_script: &Path, label: &str, report: &mut Repo
     let script = resync_script
         .canonicalize()
         .with_context(|| format!("locating {}", resync_script.display()))?;
+    let daemon = anchored(daemon)?;
+    let daemon = daemon.as_path();
     let consumer = Consumer::new()?;
     let before = lookups(daemon, &consumer)?;
     let sync = resync(&script, &consumer)?;
@@ -192,6 +194,17 @@ impl Consumer {
         )
         .context("this process's PATH cannot be joined")
     }
+}
+
+/// `daemon` as a path that still names the same file from inside the
+/// consumer. One with a directory part (`./target/debug/loom-daemon`) is
+/// relative to the caller and would not resolve there; a bare name is left
+/// for the `PATH` lookup it asks for.
+fn anchored(daemon: &Path) -> Result<PathBuf> {
+    if daemon.is_absolute() || daemon.components().count() <= 1 {
+        return Ok(daemon.to_path_buf());
+    }
+    std::path::absolute(daemon).with_context(|| format!("locating {}", daemon.display()))
 }
 
 /// What the floor daemon answered for the custom role at one layout. Each
@@ -550,6 +563,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let daemon = role_lookup_daemon(dir.path(), "0.20.93", RoleReads::Both, false);
         let report = probe(&daemon, Path::new("../defaults/scripts/resync-installed.sh"));
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+    }
+
+    /// The daemon runs from inside the consumer too, so a daemon path with a
+    /// directory part relative to the caller must be anchored the same way.
+    #[test]
+    fn a_daemon_path_relative_to_the_caller_is_anchored_before_it_runs() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let daemon = role_lookup_daemon(dir.path(), "0.20.93", RoleReads::Both, false);
+        let relative = daemon.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap();
+        assert!(relative.is_relative() && relative.components().count() > 1);
+        let report = probe(relative, Path::new(REAL_RESYNC));
         assert!(report.violations.is_empty(), "{:?}", report.violations);
     }
 
