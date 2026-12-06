@@ -11545,9 +11545,8 @@ function cp_mv_tdir_rest(tok, n, i, in_s, in_d,    k, SQ, DQ, r, s, d, c) {
 #       SEPARATE (`-t DIR`, `-rt DIR`, `--target-directory DIR`): the caller
 #       then takes the next word as the directory.
 #   0   another option. CP_TDIR_NEXT is 1 when THAT option takes the next word
-#       as its own argument (a bare `-S`: the backup-suffix option is the only
-#       other short option of cp/mv that takes one, so the word after it is a
-#       suffix, never an operand). CP_TDIR_OFF is 1 when it switches the
+#       as its own argument (a separate backup suffix, `-S` / `--suffix`).
+#       CP_TDIR_OFF is 1 when it switches the
 #       destination back to the last operand (`-T`, `--no-target-directory`).
 #   2   not an option: an operand.
 #   3   `--`: every later word is an operand.
@@ -11621,12 +11620,62 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
         if (q == "T") CP_TDIR_OFF = 1
     }
     if (in_s || in_d) return -1
-    if (!is_long) return 0
+    if (!is_long) return (pos < 2 ? 2 : 0)  # a lone hyphen or empty word is an operand
     if (name == "") return 3
     # SEPARATE long form (CP_TDIR is still "")
     if (index("target-directory", name) == 1) return 1
     if (index("no-target-directory", name) == 1) { CP_TDIR_OFF = 1; return 0 }
+    # Both tools accept --su through --suffix. --s is ambiguous.
+    if (length(name) >= 2 && index("suffix", name) == 1) CP_TDIR_NEXT = 1
     return 0
+}
+# argv contains only argument words; the shell redirections are already gone.
+function emit_cp_mv_targets(cmd, argv, argc, posix,    j, opt, end_opts, dir, dir_off, unknown, first, nf, operands, last_posix, last_gnu) {
+    for (j = 1; j <= argc; j++) {
+        if (!end_opts) {
+            opt = cp_mv_tdir_opt(argv[j])
+            if (opt == 3) { end_opts = 1; continue }
+            if (opt == -1) { unknown = 1; continue }
+            if (opt == 1) {
+                dir = CP_TDIR
+                if (dir == "" && j < argc) dir = argv[++j]
+                continue
+            }
+            if (opt == 0) {
+                if (CP_TDIR_NEXT) j++
+                if (CP_TDIR_OFF) dir_off = 1
+                continue
+            }
+        }
+        if (!first) {
+            first = j
+            # POSIXLY_CORRECT stops option parsing here. Unless a directory
+            # was already specified, the final argument word is its destination.
+            if (dir == "" && j < argc) last_posix = argv[argc]
+        }
+        if (posix && !end_opts) {
+            # An expansion can supply zero words. Only a literal operand
+            # proves that every subsequent argument is a pathname.
+            cmdword_static(argv[j])
+            if (!CMDW_UNKNOWN) end_opts = 1
+        }
+        operands[++nf] = argv[j]
+    }
+    if (dir != "") print curcwd SEP resolve_var_q(dir)
+    if (cmd == "mv" && first && (dir != "" || (posix && nf >= 2))) {
+        # Moving removes each source. In POSIX order every word from the
+        # first operand onward is a pathname, even a GNU option or its value.
+        for (j = first; j <= argc; j++) print curcwd SEP resolve_var_q(argv[j])
+        return
+    }
+    if (unknown) {
+        for (j = 1; j <= nf; j++) print curcwd SEP resolve_var_q(operands[j])
+    } else if (nf >= 2 && (dir == "" || dir_off)) {
+        last_gnu = operands[nf]
+        print curcwd SEP resolve_var_q(last_gnu)
+    }
+    if (last_posix != "" && last_posix != last_gnu && last_posix != dir)
+        print curcwd SEP resolve_var_q(last_posix)
 }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -11789,10 +11838,12 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            cp_mv_posix = 0
             while ((_alen = match_assignword(seg)) > 0) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
+                if (assignword ~ /^POSIXLY_CORRECT=/) cp_mv_posix = 1
                 record_assign(assignword)
             }
             # A segment that was NOTHING but assignments writes nothing.
@@ -12210,25 +12261,9 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
                     for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
-                # TARGET-DIRECTORY scan (#16837, cp_mv_tdir_opt() above). The
-                # destination is the argument of `-t` / `--target-directory`
-                # when either is present and the LAST operand otherwise; with
-                # `-t` every operand is a source, so the last one is NOT also
-                # judged (that was a false deny: `cp -t /tmp/d <main>/src`).
-                # Each word is classified by its shell-correct spelling, so a
-                # quoted flag is an option here too, and `--` makes every later
-                # word an operand (`cp -- -t <main>/d src` copies INTO src).
-                # An option whose spelling needs runtime state may expand to
-                # `-t`: no operand is then provably only a source, so every
-                # one of them is judged (fail closed).
-                nf = 0
-                delete nfargs
-                tdir = ""            # the directory `-t` names, once seen
-                tdir_off = 0         # `-T` / `--no-target-directory` seen too
-                tdir_unknown = 0     # an option that may expand to `-t`
-                end_opts = 0         # `--` seen
-                tdir_pending = 0     # a separate `-t` is waiting for its directory
-                sarg_pending = 0     # a bare `-S` is waiting for its suffix
+                # Remove redirections before consuming option arguments (#16830).
+                delete cp_mv_args
+                cp_mv_argc = 0
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
@@ -12297,37 +12332,9 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
-                    # An option that takes the NEXT word as its own argument
-                    # (`-t DIR`, a bare `-S SUFFIX`) owns the first later word
-                    # that is not a redirection: bash strips redirections before
-                    # cp parses its options, so `cp -t >/dev/null DIR src`
-                    # really targets DIR. Taking that word HERE, past every
-                    # exclusion above, keeps the directory slot from being
-                    # filled by a redirect operator or its target.
-                    if (tdir_pending) { tdir = toks[j]; tdir_pending = 0; continue }
-                    if (sarg_pending) { sarg_pending = 0; continue }
-                    if (!end_opts) {
-                        topt = cp_mv_tdir_opt(toks[j])
-                        if (topt == 3) { end_opts = 1; continue }
-                        if (topt == -1) { tdir_unknown = 1; continue }
-                        # ATTACHED form: the directory is already in CP_TDIR.
-                        # SEPARATE form: it is the next word (tdir_pending).
-                        if (topt == 1) { tdir = CP_TDIR; if (tdir == "") tdir_pending = 1; continue }
-                        if (topt == 0) {
-                            if (CP_TDIR_NEXT) sarg_pending = 1
-                            if (CP_TDIR_OFF) tdir_off = 1
-                            continue
-                        }
-                    }
-                    nf++
-                    nfargs[nf] = toks[j]
+                    cp_mv_args[++cp_mv_argc] = toks[j]
                 }
-                if (tdir != "") print curcwd SEP resolve_var_q(tdir)
-                if (tdir_unknown) {
-                    for (j = 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
-                } else if (nf >= 2 && (tdir == "" || tdir_off)) {
-                    print curcwd SEP resolve_var_q(nfargs[nf])
-                }
+                emit_cp_mv_targets(toks[1], cp_mv_args, cp_mv_argc, cp_mv_posix)
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but

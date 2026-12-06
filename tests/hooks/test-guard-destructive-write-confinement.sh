@@ -554,8 +554,29 @@ assert_allow "write-confinement (#16837): cp -t /tmp/dir <main>/src allows (the 
     "cp -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16837): cp -t <worktree>/src (relative) allows" \
     "cp -t src /tmp/src.txt" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16837): mv -t /tmp/dir <main>/src allows (a source, never a destination)" \
+assert_deny "write-confinement (#16837): moving a protected source removes it" \
     "mv -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+
+assert_deny "write-confinement (#16837): mv checks the middle source in a multi-source move" \
+    "mv -t $TD_OUT one $TD_MAIN/two three" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): mv allows multiple worktree sources" \
+    "mv -t $TD_OUT one two three" "$WT_LINKED_DIR"
+
+# GNU can permute options after an operand. POSIX option parsing stops there.
+assert_deny "write-confinement (#16837): check the POSIX destination when option ordering is unknown" \
+    "cp one -t $TD_OUT $TD_MAIN/two" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): also check the GNU destination when option ordering is unknown" \
+    "cp one -t $TD_MAIN two" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): explicit POSIX order keeps a protected middle operand read-only" \
+    "POSIXLY_CORRECT=1 cp one -t $TD_MAIN two" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): explicit POSIX order checks a move source in the same position" \
+    "POSIXLY_CORRECT=1 mv one -t $TD_MAIN two" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): a lone hyphen starts the POSIX operand list" \
+    "cp - -t $TD_OUT $TD_MAIN/two" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): the POSIX destination can be a trailing GNU option argument" \
+    "cp one two -S $TD_MAIN/backup" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): both possible destinations are inside the worktree" \
+    "cp one -t two three" "$WT_LINKED_DIR"
 
 # --- a source AFTER the destination keeps its current verdict -----------------
 assert_deny "write-confinement (#16837): no -t: cp src <main>/dir still denies (unchanged baseline)" \
@@ -588,6 +609,20 @@ assert_deny "write-confinement (#16837): cp -S .bak src <main>/dir denies (separ
     "cp -S .bak /tmp/src.txt $TD_MAIN" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16837): cp -S.tmp src <worktree>/dst allows" \
     "cp -S.tmp /tmp/src.txt dst.txt" "$WT_LINKED_DIR"
+
+# A separate suffix belongs to the option even when it starts with a dash.
+for cmd in cp mv; do
+    for suffix_opt in -S --su --suffix; do
+        assert_deny "write-confinement (#16837): $cmd $suffix_opt consumes a flag-shaped suffix before a protected destination" \
+            "$cmd $suffix_opt -t one $TD_MAIN/two" "$WT_LINKED_DIR"
+        assert_deny "write-confinement (#16837): $cmd $suffix_opt consumes a double-hyphen suffix before the target option" \
+            "$cmd $suffix_opt -- -t $TD_MAIN one" "$WT_LINKED_DIR"
+        assert_allow "write-confinement (#16837): $cmd $suffix_opt consumes the suffix before the target option" \
+            "$cmd $suffix_opt -- -t $TD_OUT one" "$WT_LINKED_DIR"
+    done
+    assert_deny "write-confinement (#16837): $cmd attached suffix leaves the next option visible" \
+        "$cmd --suffix=.bak -t $TD_MAIN one" "$WT_LINKED_DIR"
+done
 
 # --- long-option abbreviations getopt_long accepts: any unambiguous prefix of
 # `--target-directory` (cp and mv have no other `--t…` long option).
