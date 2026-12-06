@@ -2593,6 +2593,19 @@ assert_allow "write-confinement (#16883): primary checkout, mv -t /tmp dir <(id)
     "mv -t /tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16883): primary checkout, cp <(id) -t /tmp dir (option after source) allows" \
     "cp <(id) -t /tmp/loom-test-$$-d" "$WT_REPO_LINKED"
+# --- `-t DIR` with a trailing substitution: the directory is still judged (#16883 review) ---
+assert_deny_reason_matches "write-confinement (#16883): cp a -t <main dir> <(id) denies naming the directory" \
+    "cp /tmp/a -t $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): mv a -t <main dir> <(id) denies naming the directory" \
+    "mv /tmp/a -t $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp a --target-directory <main dir> <(id) denies naming the directory" \
+    "cp /tmp/a --target-directory $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp -t <main dir> <(id) denies naming the directory" \
+    "cp -t $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp a -t /tmp dir <(id) allows" \
+    "cp /tmp/a -t /tmp/loom-test-$$-d <(id)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): mv a -t /tmp dir <(id) allows" \
+    "mv /tmp/a -t /tmp/loom-test-$$-d <(id)" "$WT_LINKED_DIR"
 # A process substitution is never a write destination, and the real destination
 # must still be judged when the cluster is `-S<suffix ending in t>` (not `-t`).
 assert_deny "write-confinement (#16883): mv -St <suffix> still judges the main-checkout destination" \

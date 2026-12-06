@@ -12547,10 +12547,15 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
+                has_tdir = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    # A target-directory option (#16883 review): `-t DIR`, a
+                    # short cluster reaching `t` before any `S` (which takes
+                    # the next word as its suffix), or `--target-directory`.
+                    if (toks[j] ~ /^-[^-St]*t/ || toks[j] ~ /^--t/) has_tdir = 1
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
@@ -12625,7 +12630,18 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 # the real destination is the `-t` directory) there is no
                 # destination to judge, so emit nothing. It still COUNTS as an
                 # operand above, which is what closes `cp <(id) <main>/f`.
-                if (nf >= 2 && nfargs[nf] !~ /^<\(/) print curcwd SEP resolve_var_q(nfargs[nf])
+                #
+                # With a target-directory option the destination is that
+                # directory, and a trailing substitution is one more SOURCE
+                # (`cp a -t <main>/d <(date)`, which writes `a` into `d`): keep
+                # judging the last NON-substitution operand, the path the
+                # operand loop selected before substitutions counted (#16883
+                # review). Without the option the trailing substitution is the
+                # destination pipe and nothing is judged.
+                if (nf >= 2) {
+                    for (k = nf; k >= 1 && nfargs[k] ~ /^<\(/; k--) if (!has_tdir) { k = 0; break }
+                    if (k >= 1) print curcwd SEP resolve_var_q(nfargs[k])
+                }
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
