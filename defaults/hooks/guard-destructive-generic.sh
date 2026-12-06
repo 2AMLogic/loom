@@ -12103,13 +12103,16 @@ function cp_mv_target_dir(args, argc,   i, opt) {
     for (i = 1; i <= argc; i++) {
         opt = args[i]
         if (opt == "--target-directory") return args[i + 1]
-        if (sub(/^--target-directory=/, "", opt)) return opt
         if (opt ~ /^--(archive|force|interactive|no-clobber|recursive|verbose)$/) continue
-        if (opt !~ /^-[^-]/) break
-        sub(/^-[abdfHilLnPpRrsTuvxZ]*/, "", opt)
-        if (opt == "") continue
-        if (sub(/^t/, "", opt)) return (opt == "" ? args[i + 1] : opt)
-        break
+        if (!sub(/^--target-directory=/, "", opt)) {
+            if (opt !~ /^-[^-]/) break
+            sub(/^-[abdfHilLnPpRrsTuvxZ]*/, "", opt)
+            if (opt == "") continue
+            if (!sub(/^t/, "", opt)) break
+            if (opt == "") return args[i + 1]
+        }
+        # An attached tilde was mid-word in the shell. Keep it relative.
+        return (opt ~ /^~/ ? "./" opt : opt)
     }
     return ""
 }

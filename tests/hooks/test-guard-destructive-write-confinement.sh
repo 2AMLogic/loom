@@ -2610,6 +2610,8 @@ assert_allow "write-confinement (#16918): a clustered target option with a quote
     'cp -vt"src dir/" -- $(printf source.txt)' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16918): a separate long-option directory after a copy flag" \
     'cp --recursive --target-directory src/ -- $(printf source.txt)' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a tilde attached to the option names a relative directory" \
+    'cp --target-directory=~/archive -- source.txt' '/~/archive' "$WT_REPO_LINKED"
 assert_deny_reason_matches "write-confinement (#16918): -t after -- is a source filename" \
     'cp -- -t src/ $(printf name)' 'unexpanded shell variable' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16918): -t as a backup suffix is option data" \
