@@ -2700,6 +2700,70 @@ assert_deny "write-confinement (#13814 control): plain > MAIN path still denies"
 assert_allow "write-confinement (#13814 control): read-only <(cmd) allows" \
     "cat <(printf x)" "$WT_REPO"
 
+# --- `{varname}>` is an fd-prefixed output redirect (#16836) ----------------
+# bash accepts `{varname}>word` in place of a digit fd: it allocates a file
+# descriptor above 9, binds it to `varname` and opens `word` for writing
+# exactly as `>` does (bash 5.2.21: `echo hi {o}> f` creates `f`), so from a
+# worktree it is a write into the main checkout. emit_redirs() anchored its
+# three operator tests on `^[0-9]*>>?`, so the token `{o}>` matched nothing and
+# no target was emitted -- while emit_rm() already listed the `{name}` form.
+# The deny cases run from the LINKED-WORKTREE cwd, the canonical builder setup.
+BRACE_FD_MAIN="$WT_REPO_LINKED/defaults/hooks/g"
+assert_deny "write-confinement (#16836): '{o}> MAIN/f' (bare operator, spaced) denies" \
+    "cat x {o}> $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): '{o}>MAIN/f' (attached target) denies" \
+    "cat x {o}>$BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): '{o}>> MAIN/f' (append) denies" \
+    "cat x {o}>> $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): the issue's repro 'cat /dev/null {o}> MAIN/f' denies" \
+    "cat /dev/null {o}> $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): 'echo x {o}> MAIN/f' denies" \
+    "echo x {o}> $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): a name with digits and an underscore denies" \
+    "echo x {out_1}> $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): an underscore-leading name denies" \
+    "echo x {_o}> $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): cd MAIN && '{o}>' relative write denies" \
+    "cd $WT_REPO_LINKED && echo x {o}> defaults/hooks/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): '{o}>(tee MAIN/f)' keeps its nested tee operands judged" \
+    "echo x {o}>(tee $BRACE_FD_MAIN)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16836): '{o}>' beside an ordinary redirect into MAIN still denies" \
+    "cat x {o}> /tmp/loom-test-$$-o > $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+
+# --- must keep allowing: no false positives from the widened anchor ---
+assert_allow "write-confinement (#16836): '{o}> /tmp/x' allows" \
+    "{o}> /tmp/loom-test-$$-x" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16836): 'cat x {o}> /tmp/x' allows" \
+    "cat x {o}> /tmp/loom-test-$$-x" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16836): '{o}>/tmp/x' (attached) allows" \
+    "cat x {o}>/tmp/loom-test-$$-x" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16836): '{o}>> /tmp/x' allows" \
+    "cat x {o}>> /tmp/loom-test-$$-x" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16836): '{o}>' into the worktree itself allows" \
+    "cat x {o}> $WT_LINKED_DIR/src/f.sh" "$WT_LINKED_DIR"
+# The dup-to-fd exclusion (`>&1`) must hold for the `{name}` form too. Run
+# from the MAIN checkout cwd so a phantom relative target would deny.
+assert_allow "write-confinement (#16836): '{o}>&1' dup-to-fd is not a write target" \
+    "cat x {o}>&1" "$WT_REPO_LINKED"
+# --- a word that merely STARTS WITH `{` is not an operator: a brace expansion
+# such as `{a,b}` carries no `>` and must leave the NEXT token an ordinary
+# operand (a misread bare operator would take it as its write target).
+assert_allow "write-confinement (#16836): brace-expansion word '{a,b}' before a main-checkout READ operand allows" \
+    "cat {a,b} $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16836): brace-expansion word '{a,b}' before a /tmp write allows" \
+    "echo {a,b} > /tmp/loom-test-$$-x" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16836): brace-expansion word with a range '{a..c}' is an ordinary operand" \
+    "cat {a..c} $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16836): a bare '{o}' word with no operator is an ordinary operand" \
+    "cat {o} $BRACE_FD_MAIN" "$WT_LINKED_DIR"
+# --- quote awareness is unchanged: a `>` that is only quoted DATA never makes
+# the `{name}` prefix an operator, from the main-checkout cwd (where a phantom
+# relative target would deny).
+assert_allow "write-confinement (#16836): quoted '{o}>' is data, not an operator" \
+    "echo '{o}>' /tmp/loom-test-$$-x" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16836): '{o}>' with a quoted operator is data, not an operator" \
+    "echo {o}'>' /tmp/loom-test-$$-x" "$WT_REPO_LINKED"
+
 # --- #16766: awk program argv size ratchet, temp-file cleanup, and fail-closed
 # propagation when _extract_write_targets_scan loads its program via `-f`.
 #
