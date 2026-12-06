@@ -2167,13 +2167,73 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # lists the redirections allowed after a subshell close, and without `&>>?`
 # there the `)` leaked in as a phantom operand and falsely denied an ephemeral
 # target under a cd'd directory.
+#
+# ANSI-C QUOTING: \' INSIDE A $'…' SPAN DOES NOT END IT (#16844). bash reads
+# `$'…'` as its third quoting form: like '…' it is literal text, but a
+# backslash inside it DOES escape the next byte, `\'` included. qsplit() gave
+# the form no special treatment: the `\'` was taken as the closer, and the
+# string's final `'` re-opened a span in the top-level loop that ran to the
+# NEXT `'` anywhere later in the command -- the opening quote of the next
+# statement's own single-quoted argument. Every separator in between was
+# copied as inert quoted data, so the statement boundary was deleted and the
+# next statement's command word never reached toks[1]. Measured fail-OPEN at
+# every tier that reads these segments:
+#   echo $'a\'b'; psql -c 'DROP TABLE t'              catastrophic DENY -> ALLOW
+#   echo $'a\'b'; rm -rf '/etc'                       catastrophic DENY -> ALLOW
+#   echo $'a\'b'; git push --force 'origin main'      force-op ASK -> ALLOW
+#   echo $'a\'b'; cp '/etc/hostname' "<main>/pwned.txt"
+#                                                     worktree-write DENY -> ALLOW
+# while `echo 'ab'; …` and `echo $'ab'; …` (no escaped quote) denied/asked.
+# (The last one needs mask_ws() to tokenize the rest of the line correctly
+# too, so it only denies once #16834 has landed as well -- see LOCKSTEP.)
+#
+# The rule: a `'` opened directly after an unescaped `$` starts an ANSI-C
+# span, and the closer scan asks that span the same even/odd backslash-parity
+# question it already asks a double-quoted span (#8166) -- an odd run behind a
+# candidate quote means escaped data, so the scan keeps going. The `$` itself
+# must have even parity behind it: `\$'a\'b'` is an ESCAPED dollar followed by
+# an ORDINARY single-quoted string (backslash is literal there, `\'` really
+# does close it), and `\\$'a\'b'` is an escaped literal backslash followed by a
+# real ANSI-C opener. An ordinary '…' span is untouched: no parity there, for
+# the reason the #8166 comment gives.
+#
+# UNTERMINATED INPUT KEEPS TODAY'S VERDICT. Extending a span can "steal" the
+# quote that the pre-fix model would have used to OPEN a later span, and that
+# later span is then the one left unterminated:
+#   echo $'a\'b; psql -c 'DROP TABLE t'
+# has no closing quote to bash (it runs nothing), and the pre-fix model
+# happened to leave the `;` live and DENY it. A naive fix parses the ANSI-C
+# span as ending at the psql quote, makes the `;` inert, and flips that DENY
+# to ALLOW. So the ANSI-C model is used only when it terminates EVERY span in
+# the input: whenever the walk takes its unterminated-quote fallback and an
+# ANSI-C span's closer moved, qsplit() re-runs the walk with the model switched
+# off and returns the PRE-FIX output byte for byte. Verdicts can therefore
+# change only on inputs where the shell would really have run the second
+# statement.
+#
+# LOCKSTEP: mask_ws() (#4934/#8025) and mask_gt() (#6472) run their own
+# quote-state scans over the same text and do not share this one; their ANSI-C
+# handling is #16834, not this function's.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
+# qsplit() -- public entry. Runs the walk with the ANSI-C quote model ON
+# (#16844, header comment above). If the walk had to take its unterminated-
+# quote fallback AND an ANSI-C span closed where the pre-fix model would not
+# have closed it, the walk is re-run with the model OFF: an unterminated input
+# then returns the PRE-FIX output byte for byte.
+function qsplit(s, join_lines_only, multiline_ops,   out) {
+    out = qsplit_walk(s, join_lines_only, multiline_ops, 1)
+    if (qsplit_unterminated && qsplit_ansic_moved)
+        out = qsplit_walk(s, join_lines_only, multiline_ops, 0)
+    return out
+}
+function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, ansic) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
     qsplit_nops = 0
+    qsplit_unterminated = 0
+    qsplit_ansic_moved = 0
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
     # the whole left operand at EVERY concatenation, so building `out` one
@@ -2195,10 +2255,20 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             ci = 0
             scanfrom = i + 1
             while (1) {
+                # ANSI-C (#16844): the span opening at scanfrom - 1 is
+                # dollar-quoted when the byte before its quote is an UNESCAPED
+                # dollar (even backslash parity behind it). Recomputed per
+                # pass: a span chained on by the idiom below reopens plainly.
+                ansic = 0
+                if (ansic_aware && qc == SQ && scanfrom >= 3 && C[scanfrom - 2] == "$") {
+                    bs = 0
+                    for (bk = scanfrom - 3; bk >= 1 && C[bk] == "\\"; bk--) bs++
+                    if (bs % 2 == 0) ansic = 1
+                }
                 ci = 0
                 for (j = scanfrom; j <= n; j++) {
                     if (C[j] != qc) continue
-                    if (qc == DQ) {
+                    if (qc == DQ || ansic) {
                         # ESCAPED CLOSING QUOTE (#8166 -- see the header
                         # comment above for the measured fail-OPEN this
                         # closes and for why the direction is not free).
@@ -2217,19 +2287,24 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
                         # has_live_subst() (#7498) applies -- because any
                         # non-backslash byte resets parity to even.
                         #
-                        # DQ only: inside SINGLE quotes a backslash has no
-                        # escaping power in real bash, so a `'"'"'` really does
-                        # close the span and applying parity there would
-                        # over-extend it (making live text inert -- the
-                        # fail-open direction, for no correctness gain).
+                        # DQ, and ANSI-C (#16844): inside SINGLE quotes a
+                        # backslash has no escaping power in real bash, so a
+                        # bare quote really does close an ORDINARY span and
+                        # applying parity there would over-extend it (making
+                        # live text inert -- the fail-open direction, for no
+                        # correctness gain). Inside a dollar-quoted span it
+                        # does have that power.
                         bs = 0
                         bk = j - 1
                         while (bk > i && C[bk] == "\\") { bs++; bk-- }
-                        if (bs % 2 == 1) continue
+                        if (bs % 2 == 1) {
+                            if (ansic) qsplit_ansic_moved = 1   # the model mattered: qsplit() may drop it
+                            continue
+                        }
                     }
                     ci = j; break
                 }
-                if (ci == 0) break
+                if (ci == 0) { qsplit_unterminated = 1; break }
                 # Single-quote embedded-apostrophe idiom (#6968): closing
                 # quote, backslash-escaped literal apostrophe, reopening
                 # quote (the standard way to embed a literal apostrophe in
@@ -3125,28 +3200,84 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
-function match_assignword(seg,   n, i, c, mode) {
+#
+# ANSI-C QUOTING (#16844): bash'"'"'s third quoting form. Inside a dollar-
+# quoted value a backslash escapes the next byte, a single quote included, so
+# a backslash-quote is not the closer. Mode 1 is right for an ORDINARY
+# '"'"'…'"'"' value -- a backslash is literal there -- and stays parity-free,
+# for the reason qsplit()'"'"'s #8166 comment gives. A quote opened directly
+# after an UNESCAPED `$` starts a dollar-quoted value instead and enters
+# mode 3, where a backslash consumes the byte after it.
+#
+# Measured before this (#16844): with X set to a dollar-quoted a, backslash-
+# quote, b (`X=$'"'"'a\'"'"'b'"'"'`), `cat > "<main>/f"` and
+# `git -C "<main>" reset --hard HEAD` had the value closed at the escaped
+# quote, the value'"'"'s final quote re-opening mode 1, and the WHOLE segment
+# taken for the assignment. Both callers then hit their "a segment that was
+# nothing but assignments" rule and never reached the command: a
+# worktree-write-confinement DENY and a force-op ASK each became a silent
+# ALLOW, while an ordinary '"'"'ab'"'"' value and a dollar-quoted one with no
+# escaped quote were judged correctly. The dollar must itself be unescaped:
+# `\$'"'"'…'"'"'` is a literal dollar followed by an ORDINARY single-quoted
+# value, which mode 1 already reads correctly, and `\\$'"'"'…'"'"'` (escaped
+# literal backslash, then a real ANSI-C opener) is dollar-quoted.
+#
+# UNTERMINATED VALUE KEEPS THE PRE-FIX LENGTH. A dollar-quoted value that
+# never closes is unterminated to bash too (it runs nothing), but the pre-fix
+# walk happened to end it at the escaped quote and hand the rest of the
+# segment to the command scan -- `X=$'"'"'a\'"'"'b git -C "<main>" reset --hard
+# HEAD` ASKED. Consuming the segment as one assignment would turn that into
+# an ALLOW, so the walk is repeated with the ANSI-C model switched off and
+# returns the pre-fix length. A quote left open AFTER a closed value is not
+# detected here; the remainder then simply reaches the caller'"'"'s command
+# scan, which can only add a decision, never remove one.
+function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
-    i = RSTART + RLENGTH
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-    while (i <= n) {
-        c = substr(seg, i, 1)
-        if (mode == 0) {
-            if (c == SQ) { mode = 1; i++; continue }
-            if (c == DQ) { mode = 2; i++; continue }
-            if (c == " " || c == "\t") break
+    valeq = RSTART + RLENGTH   # first byte of the value
+    # Two passes, ANSI-C model on then (only if needed) off; see above.
+    for (ansic = 1; ansic >= 0; ansic--) {
+        i = valeq
+        mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C $'"'"'…'"'"'
+        while (i <= n) {
+            c = substr(seg, i, 1)
+            if (mode == 0) {
+                if (c == SQ) { mode = 1; i++; continue }
+                if (c == DQ) { mode = 2; i++; continue }
+                # ANSI-C (#16844): a dollar directly followed by a single
+                # quote opens a dollar-quoted value -- but only when the
+                # dollar itself is UNESCAPED (even backslash parity behind
+                # it). An escaped dollar is a plain byte and the quote after
+                # it opens an ORDINARY single-quoted value, which mode 1
+                # reads correctly.
+                if (ansic && c == "$" && i < n && substr(seg, i + 1, 1) == SQ) {
+                    bs = 0
+                    for (bk = i - 1; bk >= 1 && substr(seg, bk, 1) == "\\"; bk--) bs++
+                    if (bs % 2 == 0) { mode = 3; i += 2; continue }
+                }
+                if (c == " " || c == "\t") break
+                i++
+                continue
+            }
+            if (mode == 1) {
+                if (c == SQ) mode = 0
+                i++
+                continue
+            }
+            if (mode == 3) {
+                # Inside $'"'"'…'"'"' a backslash escapes the next byte, the quote included.
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) mode = 0
+                i++
+                continue
+            }
+            # mode == 2 (double-quoted)
+            if (c == DQ) mode = 0
             i++
-            continue
         }
-        if (mode == 1) {
-            if (c == SQ) mode = 0
-            i++
-            continue
-        }
-        # mode == 2 (double-quoted)
-        if (c == DQ) mode = 0
-        i++
+        # Still in mode 3 at the end of `seg`: the dollar-quoted value never
+        # closed -- repeat with the model off. Anything else is final.
+        if (mode != 3 || !ansic) break
     }
     while (i <= n && (substr(seg, i, 1) == " " || substr(seg, i, 1) == "\t")) i++
     return i - 1

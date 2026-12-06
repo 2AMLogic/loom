@@ -942,6 +942,135 @@ assert_ask_reason_matches "#6077: cd back into the main (protected) root and res
     "targets protected branch" \
     "$FORCE_6077_REPO/.loom/worktrees/issue-3950"
 
+# =========================================================================
+echo -e "${YELLOW}--- ANSI-C \$'…' in a leading NAME=value word: match_assignword() (#16844) ---${NC}"
+# =========================================================================
+#
+# match_assignword() measures ONE leading `NAME=value` word for the two
+# assignment-scanning loops that feed record_assign() (this scan and
+# extract_write_targets()). It walked the value with a three-state quote model
+# (unquoted / single / double) and no backslash handling inside single quotes
+# -- correct for '…', where a backslash is literal, but not for bash's THIRD
+# quoting form. In `$'a\'b'` the `\'` is an escaped quote, not the closer. The
+# old walk closed the value there, let the string's final `'` re-open a
+# single-quoted run, and consumed the WHOLE segment as the assignment value.
+# This scan then saw "a segment that was nothing but assignments" and never
+# reached the command:
+#
+#     X=$'a\'b' git -C "<main checkout>" reset --hard HEAD~1    ASK -> ALLOW
+#
+# while `X='ab' git -C …` and `X=$'ab' git -C …` (no escaped quote) asked.
+# parse_force_ops() tokenizes the remainder with a plain whitespace split, so
+# this consumer observes the fix on its own -- no other quote scan sits
+# between the two.
+#
+# Spelled with named variables for the same reason the parity ladders in
+# tests/hooks/test-guard-destructive-cp-mv-continuation.sh are: the exact
+# number of backslashes in front of the quote is the whole point.
+FS_DOL='$'    # one literal dollar sign; ${FS_DOL}${FS_SQC} is an ANSI-C opening $'
+FS_SQC="'"    # one literal single-quote character
+FS_BS1='\'    # ONE literal backslash  -> escapes the quote after it
+FS_BS2='\\'   # TWO literal backslashes -> an escaped literal backslash
+FS_WT="$FORCE_6077_REPO/.loom/worktrees/issue-3950"
+
+# --- SAFETY (a): the reported shape, reset arm. The assignment ends at the
+# real closer (the quote after `b`), so the git command is the segment's
+# command and its force op is judged exactly as the bare one is -> ASK.
+# Allowed before #16844.
+assert_ask_reason_matches "force-op ANSI-C (a) SAFETY: \\' inside a \$'…' assignment value does not end it; reset --hard on the primary checkout still asks" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+
+# --- SAFETY (b): the push --force arm of the same scan --------------------
+assert_ask "force-op ANSI-C (b) SAFETY: \\' inside a \$'…' assignment value; push --force on the primary checkout still asks" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} git -C \"$FORCE_6077_REPO\" push --force origin main" \
+    "$FS_WT"
+
+# --- (c) UNCHANGED-VERDICT PIN: two assignment words, both carrying the
+# shape, ahead of the command. The scan loops over leading words and each
+# must end on its own. This ASKED before #16844 as well, by luck: the phantom
+# span opened by the first value's final quote happened to close on the second
+# value's opening quote, realigning the old walk just in time. Asserting it
+# is what proves the fix leaves a correctly-judged input alone.
+assert_ask_reason_matches "force-op ANSI-C (c) PIN: TWO \$'…\\'…' assignment words ahead of the force op still ask" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} Y=${FS_DOL}${FS_SQC}it${FS_BS1}${FS_SQC}s${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+
+# --- CONTROL (d)/(e): no escaped quote anywhere. Both asked before #16844
+# and must keep asking -- the rows that prove (a)-(c) are about the escaped
+# quote and nothing else. (e) is the issue's own control row: an ANSI-C value
+# with no `\'` in it was already measured correctly.
+assert_ask_reason_matches "force-op ANSI-C (d) CONTROL: an ordinary '…' assignment value -> ask (unchanged baseline)" \
+    "X=${FS_SQC}ab${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+assert_ask_reason_matches "force-op ANSI-C (e) CONTROL: an ANSI-C value with NO escaped quote -> ask (unchanged baseline)" \
+    "X=${FS_DOL}${FS_SQC}ab${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+
+# --- PARITY (f): TWO backslashes then the quote. The first escapes the
+# second (a literal backslash), so the quote has EVEN parity behind it and
+# really IS the closer: bash reads the value as `\a'b` and then runs the git
+# command -> ask. It asked before #16844 too (the old model also closed
+# there); asserting it is what proves the scan discriminates on parity rather
+# than skipping every quote that happens to follow a backslash.
+assert_ask_reason_matches "force-op ANSI-C (f) PARITY: \\\\' (escaped backslash, then the REAL closer) ends the value -> ask" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS2}${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+
+# --- PARITY (g): THREE backslashes -- escaped literal backslash, then an
+# escaped literal quote. Odd parity again, so the value does NOT end there
+# and runs on to the quote after `b`; the git command after it is live ->
+# ask. Completes the 1/2/3 ladder. Allowed before #16844.
+assert_ask_reason_matches "force-op ANSI-C (g) PARITY: \\\\\\' inside the value is still escaped data -> ask" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS2}${FS_BS1}${FS_SQC}b${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+
+# --- PARITY (h): an ESCAPED dollar. `\$'` is a literal `$` followed by an
+# ORDINARY single-quoted string, in which `\'` really does close the value
+# and the string's final `'` opens one that never closes. bash reports
+# "unexpected EOF" and runs NOTHING, so ALLOW is the correct verdict and not a
+# suppressed ask -- and it is the verdict this input had before #16844. The
+# ANSI-C opener must therefore require an UNESCAPED dollar; without that
+# check this row would newly ask.
+assert_allow "force-op ANSI-C (h) PARITY: \\\$' is an escaped dollar + an ordinary '…' -- unrunnable by bash, verdict unchanged -> allow" \
+    "X=${FS_BS1}${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "$FS_WT"
+
+# --- PARITY (i): the ladder partner of (h) -- an escaped literal backslash
+# and then a REAL ANSI-C opener. The value is `\a'b`, it ends at the quote
+# after `b`, and the git command after it is live -> ask. Allowed before
+# #16844: the old model closed at the `\'` and swallowed the command.
+assert_ask_reason_matches "force-op ANSI-C (i) PARITY: \\\\$' (escaped backslash, then a REAL ANSI-C opener) ends the value -> ask" \
+    "X=${FS_BS2}${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+
+# --- SAFETY (j): the same assignment shape ahead of a force op that
+# legitimately targets the Builder's OWN worktree must not ask. The fix
+# changes where the assignment word ends, not which force ops are allowed --
+# guards against it manufacturing a phantom primary-checkout target.
+assert_allow "force-op ANSI-C (j) SAFETY: \$'…\\'…' assignment ahead of an in-worktree reset --hard -> allow" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} git reset --hard origin/feature/issue-3950" \
+    "$FS_WT"
+
+# --- (k) UNCHANGED-VERDICT PIN, genuinely unterminated: nothing ever closes
+# the ANSI-C value, so bash runs NOTHING. It ASKED before #16844 -- the old
+# walk closed the value at the `\'`, leaving `X=$'a\'b` as the assignment and
+# the git command as the segment's command. Consuming the whole segment as
+# one unterminated assignment instead would turn that ASK into an ALLOW, so
+# match_assignword() repeats its walk with the ANSI-C model switched off and
+# returns the pre-fix length: same verdict.
+assert_ask_reason_matches "force-op ANSI-C (k) PIN: unterminated \$'…\\' value -- unrunnable by bash, verdict unchanged -> ask" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1" \
+    "targets protected branch" \
+    "$FS_WT"
+
 rm -rf "$FORCE_6077_REPO"
 
 # Clean up force-scope temp repos.
