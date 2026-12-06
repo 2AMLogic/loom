@@ -1281,6 +1281,20 @@ fn run_preflight(
                 crate::tokens_pool::opencode_seat::CONTAINMENT,
             )
             .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+            // The seat's filtered environment drops the trace context, so the
+            // in-seat dispatcher opens no span of its own. Bind the host
+            // attempt to this launch here, before the handoff, so step close
+            // still pins the session lookup to it (#16652).
+            if let Some(span) = attempt {
+                crate::observability::lifecycle::role_session::write_binding(
+                    &mut log,
+                    span.context(),
+                    None,
+                )
+                .map_err(|e| {
+                    LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
+                })?;
+            }
             log.flush().map_err(|e| {
                 LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
             })?;

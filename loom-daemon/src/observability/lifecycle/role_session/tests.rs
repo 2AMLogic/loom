@@ -124,7 +124,7 @@ fn claude_requires_confirmed_transcript_file_and_classifies_host_or_seat() {
 
     // Assigned UUID with no transcript file on disk (preflight refusal) -> None.
     assert_eq!(
-        locate_claude_session_store(CLAUDE_UUID, Some(&host_dir), Some(&seat_root)),
+        locate_claude_session_store(CLAUDE_UUID, Some(&host_dir), Some(&seat_root), None),
         None
     );
 
@@ -135,7 +135,8 @@ fn claude_requires_confirmed_transcript_file_and_classifies_host_or_seat() {
     std::fs::write(seat_dir.join(".session-managed.json"), b"{}").unwrap();
     std::fs::write(seat_proj.join(format!("{CLAUDE_UUID}.jsonl")), b"{}\n").unwrap();
     assert_eq!(
-        locate_claude_session_store(CLAUDE_UUID, Some(&host_dir), Some(&seat_root)).as_deref(),
+        locate_claude_session_store(CLAUDE_UUID, Some(&host_dir), Some(&seat_root), None)
+            .as_deref(),
         Some("claude-seat:seat-alpha")
     );
 
@@ -143,8 +144,30 @@ fn claude_requires_confirmed_transcript_file_and_classifies_host_or_seat() {
     let host_proj = host_dir.join("projects").join("-repo");
     std::fs::create_dir_all(&host_proj).unwrap();
     std::fs::write(host_proj.join(format!("{CLAUDE_UUID}.jsonl")), b"{}\n").unwrap();
+    // The same UUID in both stores: only the launch's own account decides.
     assert_eq!(
-        locate_claude_session_store(CLAUDE_UUID, Some(&host_dir), Some(&seat_root)).as_deref(),
+        locate_claude_session_store(CLAUDE_UUID, Some(&host_dir), Some(&seat_root), None),
+        None,
+        "a launch that cannot tell duplicate stores apart leaves the pair unset"
+    );
+    assert_eq!(
+        locate_claude_session_store(
+            CLAUDE_UUID,
+            Some(&host_dir),
+            Some(&seat_root),
+            Some("seat-alpha")
+        )
+        .as_deref(),
+        Some("claude-seat:seat-alpha")
+    );
+    assert_eq!(
+        locate_claude_session_store(
+            CLAUDE_UUID,
+            Some(&host_dir),
+            Some(&seat_root),
+            Some("agent-7")
+        )
+        .as_deref(),
         Some("claude-projects")
     );
 }
@@ -308,19 +331,50 @@ fn opencode_locates_matching_db_and_classifies_store_without_paths() {
 
     let candidates = [managed_db, seat_db, xdg_db];
     assert_eq!(
-        locate_opencode_session_store(OPENCODE_ID, &candidates, Some(&seat_root)).as_deref(),
+        locate_opencode_session_store(OPENCODE_ID, &candidates, Some(&seat_root), None).as_deref(),
         Some("opencode-db:1.18.31")
     );
+    // The same row in the versioned store and the seat store: the launch's
+    // seat pins the lookup, and an unpinned launch leaves the pair unset.
+    Connection::open(&candidates[1])
+        .unwrap()
+        .execute("INSERT INTO session (id) VALUES (?1)", [OPENCODE_ID])
+        .unwrap();
     assert_eq!(
-        locate_opencode_session_store("ses_seat_only", &candidates, Some(&seat_root)).as_deref(),
+        locate_opencode_session_store(OPENCODE_ID, &candidates, Some(&seat_root), None),
+        None
+    );
+    assert_eq!(
+        locate_opencode_session_store(
+            OPENCODE_ID,
+            &candidates,
+            Some(&seat_root),
+            Some("seat-beta")
+        )
+        .as_deref(),
         Some("opencode-seat:seat-beta")
     );
     assert_eq!(
-        locate_opencode_session_store("ses_xdg_only", &candidates, Some(&seat_root)).as_deref(),
+        locate_opencode_session_store(
+            OPENCODE_ID,
+            &candidates,
+            Some(&seat_root),
+            Some("seat-gone")
+        ),
+        None
+    );
+    assert_eq!(
+        locate_opencode_session_store("ses_seat_only", &candidates, Some(&seat_root), None)
+            .as_deref(),
+        Some("opencode-seat:seat-beta")
+    );
+    assert_eq!(
+        locate_opencode_session_store("ses_xdg_only", &candidates, Some(&seat_root), None)
+            .as_deref(),
         Some("opencode-db")
     );
     assert_eq!(
-        locate_opencode_session_store("ses_missing", &candidates, Some(&seat_root)),
+        locate_opencode_session_store("ses_missing", &candidates, Some(&seat_root), None),
         None
     );
 }
@@ -899,4 +953,13 @@ fn dispatch_session_reader_ignores_invalid_bytes_outside_this_dispatch() {
         crate::step_dispatch::outcome_ledger::read_dispatch_region(&path, "current").as_deref(),
         Some("session event\n")
     );
+}
+
+#[test]
+fn opencode_launch_seat_is_read_from_the_launcher_marker() {
+    let log = "spawn-worker: opencode seat=seat-beta (from LOOM_ACCOUNT_PROVIDER)\n\
+               # LOOM_SEAT seat=seat-beta container=c containment=x\n";
+    assert_eq!(parse_loom_seat(log).as_deref(), Some("seat-beta"));
+    assert_eq!(parse_loom_seat("# LOOM_SEAT seat=../x\n"), None);
+    assert_eq!(parse_loom_seat("no marker\n"), None);
 }

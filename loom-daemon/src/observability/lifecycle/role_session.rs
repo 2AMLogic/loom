@@ -322,40 +322,66 @@ fn resolve_claude(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSession
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
     let seat_root = crate::tokens_pool::claude_seat::seat_root();
-    let store = locate_claude_session_store(id, host_dir.as_deref(), seat_root.as_deref())?;
+    let account = evidence.log_region.and_then(parse_loom_account);
+    let store = locate_claude_session_store(
+        id,
+        host_dir.as_deref(),
+        seat_root.as_deref(),
+        account.as_deref(),
+    )?;
     RuntimeSession::new(id, store)
 }
 
 /// Confirm `session_id` has a `<session_id>.jsonl` transcript file on disk and
 /// return its path-free store label (`claude-projects` or
 /// `claude-seat:<name>`). Returns `None` if no matching transcript exists.
+///
+/// When the same session file exists in more than one store, `launch_account`
+/// (the launch's own `# LOOM_ACCOUNT name=` marker) selects between them: a
+/// seat account names its seat store, any other account the host store. A
+/// launch that cannot distinguish the copies leaves the pair unset.
 #[must_use]
 pub fn locate_claude_session_store(
     session_id: &str,
     host_dir: Option<&Path>,
     seat_root: Option<&Path>,
+    launch_account: Option<&str>,
 ) -> Option<String> {
     if !crate::roll_pause::resume::valid_session_id(session_id) {
         return None;
     }
+    let mut found: Vec<String> = Vec::new();
     if host_dir.is_some_and(|dir| claude_project_transcript_exists(dir, session_id)) {
-        return Some("claude-projects".to_owned());
+        found.push("claude-projects".to_owned());
     }
-    let root = seat_root?;
-    let mut names: Vec<String> = std::fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| crate::tokens_pool::claude_seat::is_seat(root, n))
-        .collect();
-    names.sort();
-    for name in names {
-        let home = crate::tokens_pool::claude_seat::home_dir(root, &name);
-        if claude_project_transcript_exists(&home, session_id) && is_account_name(&name) {
-            return Some(format!("claude-seat:{name}"));
+    if let Some(root) = seat_root {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| crate::tokens_pool::claude_seat::is_seat(root, n))
+            .collect();
+        names.sort();
+        for name in names {
+            let home = crate::tokens_pool::claude_seat::home_dir(root, &name);
+            if claude_project_transcript_exists(&home, session_id) && is_account_name(&name) {
+                found.push(format!("claude-seat:{name}"));
+            }
         }
     }
-    None
+    if found.len() <= 1 {
+        return found.pop();
+    }
+    let account = launch_account.filter(|n| is_account_name(n))?;
+    let selected = match seat_root {
+        Some(root) if crate::tokens_pool::claude_seat::is_seat(root, account) => {
+            format!("claude-seat:{account}")
+        }
+        _ => "claude-projects".to_owned(),
+    };
+    found.contains(&selected).then_some(selected)
 }
 
 fn claude_project_transcript_exists(config_dir: &Path, session_id: &str) -> bool {
@@ -463,7 +489,9 @@ fn resolve_opencode(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSessi
     let id = &ids[0];
     let seat_root = crate::tokens_pool::opencode_seat::seat_root();
     let candidates = opencode_session_db_candidates(seat_root.as_deref());
-    let store = locate_opencode_session_store(id, &candidates, seat_root.as_deref())?;
+    let seat = parse_loom_seat(region);
+    let store =
+        locate_opencode_session_store(id, &candidates, seat_root.as_deref(), seat.as_deref())?;
     RuntimeSession::new(id, store)
 }
 
@@ -488,18 +516,50 @@ fn opencode_session_db_candidates(seat_root: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// Parse the seat name from the line-anchored `# LOOM_SEAT seat=<name>` marker
+/// the launcher writes when a launch is routed into a registered OpenCode seat.
+#[must_use]
+pub fn parse_loom_seat(log_region: &str) -> Option<String> {
+    log_region.lines().rev().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("# LOOM_SEAT ")?;
+        rest.split_whitespace().find_map(|tok| {
+            let name = tok.strip_prefix("seat=")?;
+            is_account_name(name).then(|| name.to_owned())
+        })
+    })
+}
+
 /// Find which OpenCode SQLite DB holds `session_id` (via an indexed
 /// primary-key lookup) and return its path-free store label.
+///
+/// A launch routed into seat `launch_seat` only owns a row in that seat's
+/// database. Without a seat, the lookup answers only when exactly one store
+/// holds the row; a launch that cannot tell duplicate stores apart gets `None`.
 #[must_use]
 pub fn locate_opencode_session_store(
     session_id: &str,
     candidates: &[PathBuf],
     seat_root: Option<&Path>,
+    launch_seat: Option<&str>,
 ) -> Option<String> {
-    candidates.iter().find_map(|db| {
-        let store = classify_opencode_db_path(db, seat_root)?;
-        opencode_db_has_session(db, session_id).then_some(store)
-    })
+    let mut found: Vec<String> = Vec::new();
+    for db in candidates {
+        let Some(store) = classify_opencode_db_path(db, seat_root) else {
+            continue;
+        };
+        if opencode_db_has_session(db, session_id) && !found.contains(&store) {
+            found.push(store);
+        }
+    }
+    if let Some(seat) = launch_seat {
+        let want = format!("opencode-seat:{seat}");
+        return found.contains(&want).then_some(want);
+    }
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
 }
 
 fn opencode_db_has_session(db_path: &Path, session_id: &str) -> bool {

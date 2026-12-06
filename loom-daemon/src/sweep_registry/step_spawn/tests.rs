@@ -3811,7 +3811,14 @@ mod glm_escalation {
         assert_eq!(outcome.sweep_id, sweep_id);
         assert_eq!(reg.step_escalations.get(&sweep_id), Some(&escalation));
         // An ordinary step stores nothing.
-        reg.end_step(&sweep_id, 9_168, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(
+            &sweep_id,
+            9_168,
+            StepRole::Builder,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+            None,
+        );
         assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
     }
 }

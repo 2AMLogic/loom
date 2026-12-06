@@ -1104,7 +1104,7 @@ mod champion {
         )
         .unwrap();
         let span = open_sweep_span(dir.path(), &id, pid);
-        reg.end_step(&id, item, role, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(&id, item, role, Utc::now(), StepEnd::Exited(Some(0)), None);
         drop(span);
         let journal = Journal::for_context(&TraceStore::new(dir.path()).path(dir.path(), &id));
         drained(&journal)
