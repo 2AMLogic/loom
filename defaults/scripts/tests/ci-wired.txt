@@ -300,6 +300,7 @@ tests/hooks/test-guard-destructive-category-opt-ins.sh
 tests/hooks/test-guard-destructive-core.sh
 tests/hooks/test-guard-destructive-cp-mv-continuation.sh
 tests/hooks/test-guard-destructive-decision-log.sh
+tests/hooks/test-guard-destructive-dq-subst.sh
 tests/hooks/test-guard-destructive-force-scope.sh
 tests/hooks/test-guard-destructive-heredoc-state-leak.sh
 tests/hooks/test-guard-destructive-heredoc-subst.sh
@@ -358,6 +359,7 @@ tests/install/test-gitattributes-in-install-worktree.sh
 tests/install/test-git-repo-detection.sh
 tests/install/test-hooks-preserve.sh
 tests/install/test-initial-commit-credential-exclusion.sh
+tests/install/test-linked-install.sh
 tests/install/test-lint-ignore-configs.sh
 tests/install/test-manifest-freshness-after-hook-wiring.sh
 tests/install/test-no-old-owner-slug.sh

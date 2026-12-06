@@ -132,8 +132,13 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         labels: a.labels.clone(),
     };
     match create(&RealGh, &req, &since) {
-        Ok(c) if a.json => println!("{}", serde_json::json!({"number": c.number, "url": c.url})),
-        Ok(c) => println!("{}", c.url),
+        Ok(c) => {
+            if a.json {
+                println!("{}", serde_json::json!({"number": c.number, "url": c.url}));
+            } else {
+                println!("{}", c.url);
+            }
+        }
         Err(e) => fail(&e, a.json),
     }
     Ok(())
@@ -1209,6 +1214,8 @@ pub(crate) enum ForgeAction {
     /// prints `{"error","message","may_exist"}` on stdout.
     #[command(name = "create-issue")]
     CreateIssue(CreateIssueCli),
+    /// Journal a confirmed Builder PR create on the enclosing role attempt.
+    JournalPrOpened { number: u64 },
 
     /// `forge parent body|link` (#10012 §4) — the logic behind
     /// `create-issue.sh --parent N`: the `loom:parent` marker, the parent's
@@ -1279,6 +1286,11 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             force,
         } => return super::forge_identity_cmd::token(&repo, &access, force),
         ForgeAction::MergeQueue { action } => crate::forge_merge_queue::handle(&action.0),
+        ForgeAction::JournalPrOpened { number } => {
+            use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
+            record_ambient(&ForgeOutput::PrOpened(number));
+            return Ok(());
+        }
         ForgeAction::CreateIssue(a) => return handle_create_issue(a),
         ForgeAction::Parent { action } => return super::forge_parent_cmd::handle(action),
         ForgeAction::PrStack(args) => return crate::forge_pr_stack::cli_entrypoint(&args),
