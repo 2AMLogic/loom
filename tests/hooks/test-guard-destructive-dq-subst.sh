@@ -670,6 +670,39 @@ dq_allow_main 'ps-subst floor: diff <(sort a) <(sort b) -> allow' \
     'diff <(sort a) <(sort b)'
 dq_allow_main 'ps-subst floor: comm <(sed s/a/b/ x) y -> allow' \
     'comm <(sed s/a/b/ x) y'
+
+# --- backtick spans: quote-aware, closing backtick found first (Judge #16932) --
+dq_deny_wt 'bt-subst (i1): a quoted <( inside backticks does not hide a later "$(cat > <main>)" -> deny' \
+    'echo `echo '"'"'<('"'"'`; echo "$(cat > "@MAIN@/evil.sh")"'
+dq_deny_wt 'bt-subst (i2): a quoted >( inside backticks does not hide a later "$(cat > <main>)" -> deny' \
+    'echo `echo '"'"'>('"'"'`; echo "$(cat > "@MAIN@/evil.sh")"'
+dq_deny_wt 'bt-subst (i3): sed -i with | delimiters inside backticks -> deny' \
+    'echo `sed -i '"'"'s|a|b|'"'"' "@MAIN@/a.txt"`'
+dq_deny_wt 'bt-subst (i4): sed -i with an & backreference inside backticks -> deny' \
+    'echo `sed -i '"'"'s/a/&_b/'"'"' "@MAIN@/a.txt"`'
+dq_deny_wt 'bt-subst (i5): sed -i with a ;-separated script inside backticks -> deny' \
+    'echo `sed -i '"'"'s/a/b/;s/c/d/'"'"' "@MAIN@/a.txt"`'
+dq_deny_wt 'bt-subst (i6): cp with a ; inside a double-quoted source inside backticks -> deny' \
+    'echo `cp "/tmp/a;b" "@MAIN@/evil.sh"`'
+dq_deny_wt 'bt-subst (i7): cp &> /dev/null ... inside backticks (&> is a redirection) -> deny' \
+    'echo `cp &> /dev/null /tmp/src.txt "@MAIN@/evil.sh"`'
+
+# --- a command after a heredoc body is its own command (Judge #16932) ----------
+dq_allow_main 'uq-subst floor: cd <wt> && echo $(cat <<EOF ... EOF then tee notes.txt), main cwd -> allow' \
+    'cd "@WT@" && echo $(cat <<'"'"'EOF'"'"'
+hi
+EOF
+tee notes.txt)'
+dq_allow_main 'uq-subst floor: cd /tmp/x && echo $(cat <<EOF ... EOF then cp ... notes.txt), main cwd -> allow' \
+    'cd /tmp/loom-16827-x && echo $(cat <<'"'"'EOF'"'"'
+hi
+EOF
+cp /tmp/src.txt notes.txt)'
+dq_deny_wt 'uq-subst (i8): echo $(tee <main>/evil.sh <<EOF ... EOF) -> deny (opener line kept)' \
+    'echo $(tee "@MAIN@/evil.sh" <<'"'"'EOF'"'"'
+hi
+EOF
+)'
 dq_allow_main 'ps-subst floor: echo $(cat <(echo a) <(echo b)) -> allow' \
     'echo $(cat <(echo a) <(echo b))'
 dq_allow_main 'ps-subst floor: a loop fed by a process substitution -> allow' \

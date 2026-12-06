@@ -5339,7 +5339,16 @@ function dq_emit_assign(t,   nm, q1, q2, tmp) {
         t = nm "=$__loom_ambig__"
     _DQSPANS = _DQSPANS "\n" t
 }
-function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, cut, dc, hdn, hdd, hdsh, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
+# bt_close(C, n, i) -- index of the unescaped backtick closing the one at i
+# (a backslash escapes the next byte), or 0 when there is none.
+function bt_close(C, n, i,   j) {
+    for (j = i + 1; j <= n; j++) {
+        if (C[j] == "\\") { j++; continue }
+        if (C[j] == "`") return j
+    }
+    return 0
+}
+function dq_subst_spans(s, depth,   bdq, bcl, n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, cut, dc, hdn, hdd, hdsh, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
@@ -5370,11 +5379,14 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                 if (apend) { dq_emit_assign(substr(s, aw, i - aw)); apend = 0 }
                 segstart = 1
                 lead = 1
-            } else if (hdn == 0 && cut[sp] == 0 && \
+            } else if (cut[sp] == 0 && \
                        (st[sp] == "b" || ((st[sp] == "c" || st[sp] == "p") && dep[sp] == 0))) {
                 # The first top-level newline of an unquoted span ends its
-                # first command (dq_span_text()). A line that opened a heredoc
-                # does not: the body is not code, and the command goes on after it.
+                # first command (dq_span_text()) -- also the newline that ends
+                # a heredoc opener line: what follows the heredoc body is a
+                # SEPARATE command, which the primary scan already judges
+                # with the outer cd threaded in. The opener line itself stays
+                # in the span, ahead of the cut.
                 cut[sp] = i
             }
             cur = ln
@@ -5438,8 +5450,25 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                 i++
                 continue
             }
-            if ((c == "<" || c == ">") && C[i + 1] == "(") { sp++; st[sp] = "p"; dep[sp] = 0; opn[sp] = i; cut[sp] = 0; i += 2; continue }
-            if (c == "<" && C[i + 1] == "<") {
+            # Backtick lexing finds the closing backtick FIRST (bcl[sp]); the
+            # body is then ordinary shell, so a quoted `<(` / `;` / `&` in it
+            # is literal. A single quote hides everything up to its mate
+            # (bounded by the closing backtick); a double quote hides all but
+            # `$(` (bdq[sp]).
+            if (c == SQ && !bdq[sp]) {
+                j = i + 1
+                while (j < bcl[sp] && C[j] != SQ) j++
+                if (bcl[sp] > 0 && j < bcl[sp]) {
+                    for (k = i + 1; k < j; k++) if (C[k] == "\n") ln++
+                    i = j + 1
+                    continue
+                }
+                i++
+                continue
+            }
+            if (c == DQ) { bdq[sp] = !bdq[sp]; i++; continue }
+            if (!bdq[sp] && (c == "<" || c == ">") && C[i + 1] == "(") { sp++; st[sp] = "p"; dep[sp] = 0; opn[sp] = i; cut[sp] = 0; i += 2; continue }
+            if (!bdq[sp] && c == "<" && C[i + 1] == "<") {
                 delim = heredoc_delim_at(lines[ln], i - loff[ln] + 1)
                 if (delim != "") {
                     hdn++
@@ -5451,14 +5480,15 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             }
             if (c == "$" && C[i + 1] == "(") { sp++; st[sp] = "c"; dep[sp] = 0; opn[sp] = i; cut[sp] = 0; i += 2; continue }
             # `;` / `&` / `|` end the first command of a backtick span too.
-            if (cut[sp] == 0 && (c == ";" || c == "|" || c == "&")) cut[sp] = i
+            # `&>` is the combined output redirection, not a separator.
+            if (!bdq[sp] && cut[sp] == 0 && (c == ";" || c == "|" || (c == "&" && C[i + 1] != ">"))) cut[sp] = i
             i++
             continue
         }
         if (ctx == "d") {
             if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
             if (c == DQ) { sp--; dc--; i++; continue }
-            if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; cut[sp] = 0; i++; continue }
+            if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; cut[sp] = 0; bdq[sp] = 0; bcl[sp] = bt_close(C, n, i); i++; continue }
             if (c == "$" && C[i + 1] == "(") {
                 sp++
                 dep[sp] = 0
@@ -5481,7 +5511,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
         }
         if (c == SQ) { sp++; st[sp] = "s"; i++; continue }
         if (c == DQ) { sp++; st[sp] = "d"; dc++; i++; continue }
-        if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; cut[sp] = 0; i++; continue }
+        if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; cut[sp] = 0; bdq[sp] = 0; bcl[sp] = bt_close(C, n, i); i++; continue }
         if (c == "$" && C[i + 1] == "(") {
             sp++
             dep[sp] = 0
