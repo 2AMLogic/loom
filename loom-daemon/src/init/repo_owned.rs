@@ -620,8 +620,9 @@ impl OwnershipBoundary {
 /// `defaults/scripts/resync-installed.sh` (exact match, no globbing) so the
 /// two readers can never disagree about what a line means. A `.loom/` prefix
 /// is tolerated and stripped, since that is the form operators see in
-/// installer output.
-fn parse_resync_ignore(path: &Path) -> HashSet<String> {
+/// installer output. `pub(super)`: linked install mode refuses a consumer
+/// that still carries a pin (`init::linked::consumer`, #16399).
+pub(super) fn parse_resync_ignore(path: &Path) -> HashSet<String> {
     let Ok(contents) = fs::read_to_string(path) else {
         return HashSet::new();
     };
