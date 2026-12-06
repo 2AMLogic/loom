@@ -241,6 +241,59 @@ pub fn journal_missing(
     spans::append_new(&journal, markers)
 }
 
+/// Say that no close pass ever read `journal`'s runs (#15911). Recovery calls
+/// it right after it closes a journal whose daemon exited first, so every
+/// `loom.runtime.run` span in it — the ones recovery just closed and any that
+/// had closed before the loss — gets one `loom.runtime.usage_missing` marker
+/// for `reason`: a child of the run itself over the run's own interval,
+/// carrying the execution's id and the run's role and runtime. A run a usage
+/// span already covers is left alone. Nothing is read here: the reader that
+/// would have measured these runs went down with its daemon, and the marker
+/// says so instead of leaving the run with no word at all.
+pub(crate) fn journal_unread_runs(
+    journal: &Journal,
+    reason: missing::UsageMissing,
+) -> anyhow::Result<Vec<SpanRecord>> {
+    let completed = journal.completed()?;
+    let runs = completed
+        .iter()
+        .filter(|span| span.name == SpanName::RuntimeRun)
+        .cloned()
+        .collect::<Vec<_>>();
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let execution = completed
+        .iter()
+        .find(|span| span.parent_span_id.is_none())
+        .and_then(|root| root.attributes.get("loom.sweep_id"));
+    let covered = runs_with_usage(journal, &completed, &runs)?;
+    let markers = runs
+        .iter()
+        .filter(|run| !covered.contains(run.context.span_id.as_str()))
+        .map(|run| {
+            let mut common = TraceAttributes::new();
+            for (key, value) in [
+                ("loom.sweep_id", run.attributes.get("loom.sweep_id").or(execution)),
+                ("loom.role", run.attributes.get("loom.role")),
+                ("loom.runtime", run.attributes.get("loom.runtime")),
+            ] {
+                if let Some(value) = value {
+                    common.insert(key.to_owned(), value.clone());
+                }
+            }
+            missing::span(
+                &run.context,
+                (run.started_at, run.ended_at),
+                reason,
+                spans::UsageScope::Execution,
+                &common,
+            )
+        })
+        .collect();
+    spans::append_new(journal, markers)
+}
+
 /// Direct usage is evidence for its run. Attempt totals can cover a run
 /// only when the same association used to assign billing names exactly one.
 fn runs_with_usage(

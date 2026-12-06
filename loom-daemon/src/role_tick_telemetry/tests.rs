@@ -2143,6 +2143,72 @@ fn an_opencode_tick_keys_its_close_on_its_own_output() {
     assert_ne!(spans[0].attributes["loom.runtime"], "opencode");
 }
 
+/// #15911: a tick whose child was killed or failed closes on the same success
+/// condition as a successful one. The close pass runs for every spawned
+/// result, so a session the store holds yields its measured
+/// `loom.runtime.usage` span, and one whose legible stream named no session
+/// yields a `loom.runtime.usage_missing` span naming why — never neither.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_killed_tick_records_its_usage_or_why_it_is_missing() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let db = stage_opencode_session(dir.path(), "ses_killed", "zai-org/GLM-5.3", &root);
+    let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+    let (_tick_journal, _env) = stage_tick_env(dir.path(), &root, "judge", "");
+    let store = TraceStore::new(&root);
+    let header = "==== loom-daemon role_runner: judge ====\n";
+    let stream = format!(
+        "{}opencode\n{}\n",
+        crate::launch_record::RUNTIME_RESOLVED_MARKER,
+        r#"{"type":"server_connected","version":"2.0.10"}"#,
+    );
+    let close = |exec: &str, child_output: &str| {
+        let saved = store.load_or_create(&root, exec).unwrap();
+        emit_for_tick_correlated(
+            &root,
+            "judge",
+            started,
+            &RoleTickOutcome::Failure("`spawn-worker.sh` exited with signal: 15".into()),
+            Some(launched(&format!("{header}{child_output}"))),
+            Some(RoleTrace {
+                context: saved.context.clone(),
+                execution: exec.to_string(),
+                started_at: started,
+                failure: None,
+                judge: None,
+            }),
+            None,
+        );
+        Journal::for_context(&store.path(&root, exec))
+            .completed()
+            .unwrap()
+    };
+
+    // Killed after the session recorded tokens: the measurement survives.
+    let spans = close(
+        "role-judge-killed-measured",
+        &format!("{stream}{}", r#"{"type":"message","sessionID":"ses_killed"}"#),
+    );
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsage);
+    assert_eq!(spans[0].attributes["loom.tokens.input"], "116868");
+
+    // Killed after a legible stream that named no session: the miss is named.
+    let spans = close("role-judge-killed-sessionless", &stream);
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_model_session");
+}
+
 /// #15911: a reader's own reason is never replaced; the unnamed cases are
 /// `no_usage_tokens` (read, no token row) and `no_attributable_usage`
 /// (nothing read), with `no_step_log` naming an unreadable step log first.

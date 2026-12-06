@@ -73,7 +73,12 @@
 //!   (`no_attributable_usage`), which before this journaled neither. With no
 //!   resolvable trace there is nowhere to hang a span, so the daemon warns,
 //!   naming the run. A step's outcome record carries its trace context too,
-//!   so it joins the step's trace as a role tick's does.
+//!   so it joins the step's trace as a role tick's does. Two writers that are
+//!   not a tick's own close keep the same contract: a session a tick launches
+//!   beside its own invocation (the ratification lane's key reviews,
+//!   [`emit_for_follow_up_session`]) gets this close on its own trace, and a
+//!   run that recovery closes because its daemon exited first is marked
+//!   `run_interrupted` there (`lifecycle::roll_interruption`).
 //!
 //! # Attribution is time-and-role scoped, and says so
 //!
@@ -472,7 +477,46 @@ pub fn emit_for_tick_correlated(
     trace: Option<crate::observability::lifecycle::RoleTrace>,
     unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
 ) {
-    emit_tick(root, role, started_at, outcome, resolved, trace, unlaunched, None);
+    emit_tick(
+        root,
+        role,
+        started_at,
+        outcome,
+        resolved,
+        trace,
+        unlaunched,
+        None,
+        PickInputs::Take,
+    );
+}
+
+/// The close of a session a tick ran beside its own invocation (#15911): the
+/// ratification lane's key reviews, which reuse the tick's runner on the
+/// tick's own thread. Everything [`emit_for_tick_correlated`] writes for a
+/// tick — the durable `role_tick.outcome` record and the usage or
+/// `usage_missing` span on the session's own trace — but no `pick.decision`:
+/// that is read off the gate listings, lane plan and pick journal staged on
+/// the thread, which are the tick's own and still wait for its close.
+pub fn emit_for_follow_up_session(
+    root: &Path,
+    role: &str,
+    started_at: DateTime<Utc>,
+    outcome: &RoleTickOutcome,
+    resolved: Option<ResolvedLaunch>,
+    trace: Option<crate::observability::lifecycle::RoleTrace>,
+    unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
+) {
+    emit_tick(
+        root,
+        role,
+        started_at,
+        outcome,
+        resolved,
+        trace,
+        unlaunched,
+        None,
+        PickInputs::Leave,
+    );
 }
 
 /// The step-specific inputs of [`emit_for_step`], bundled so the emit stays
@@ -513,7 +557,28 @@ pub fn emit_for_step(
     resolved: Option<ResolvedLaunch>,
     step: StepTelemetry<'_>,
 ) {
-    emit_tick(root, role, started_at, outcome, resolved, None, None, Some(step));
+    emit_tick(
+        root,
+        role,
+        started_at,
+        outcome,
+        resolved,
+        None,
+        None,
+        Some(step),
+        PickInputs::Take,
+    );
+}
+
+/// Whether a close takes the `pick.decision` inputs staged on its thread.
+#[derive(Clone, Copy)]
+enum PickInputs {
+    /// They are this invocation's: its gate listings, lane plan and pick
+    /// journal.
+    Take,
+    /// They belong to the tick this session ran inside, whose own close is
+    /// still to come.
+    Leave,
 }
 
 /// The `loom.failure_class` of a failed tick (#12028), `None` for any other
@@ -559,6 +624,7 @@ fn emit_tick(
     trace: Option<crate::observability::lifecycle::RoleTrace>,
     unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
     step: Option<StepTelemetry<'_>>,
+    pick: PickInputs,
 ) {
     // #12028: the one class both records of a failed tick carry.
     let failure_class = failure_class_of(
@@ -570,14 +636,16 @@ fn emit_tick(
         step.is_some(),
     );
     // #10212: the gate listing this tick read, as a ranked `pick.decision`.
-    crate::observability::pick_decision::emit_role_tick(
-        root,
-        role,
-        started_at,
-        outcome,
-        trace.as_ref(),
-        failure_class.clone(),
-    );
+    if matches!(pick, PickInputs::Take) {
+        crate::observability::pick_decision::emit_role_tick(
+            root,
+            role,
+            started_at,
+            outcome,
+            trace.as_ref(),
+            failure_class.clone(),
+        );
+    }
     let (result, detail) = classify(outcome);
     let (model, effort) = match &resolved {
         Some(resolved) => (Some(resolved.model.clone()), Some(resolved.effort.clone())),
