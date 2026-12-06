@@ -2282,6 +2282,391 @@ assert_deny "write-confinement (#5369): cd <main root> && tee relative target wi
     "cd $WT_REPO/defaults && tee hooks/f.sh < /tmp/in" "$WT_REPO"
 
 # -------------------------------------------------------------------------
+# A stdin / heredoc / herestring operator GLUED to a word hides the cp/mv
+# destination (#16876).
+#
+# The stdin exclusion above (#5369) and the heredoc exclusion of #5232 read
+# their operators at the START of a token only. bash ends a word at its first
+# unquoted `<`, so in `cp src <main>/f< /dev/null` the token `<main>/f<` is
+# the destination plus a bare operator, and the operator's own operand
+# (`/dev/null`) is what the cp/mv branch judged as the LAST operand: from a
+# managed worktree the copy into the main checkout was ALLOWED, while the same
+# command with a space before `<` denied. `<<`, `<<-` and `<<<` glued to the
+# destination did the same.
+#
+# The shared stdin exclusion now splits such a token at the operator, so a
+# glued operator reaches the four idiom scans exactly as the spaced one does:
+# the word before it stays an operand, and the operator's own word never
+# becomes one. For tee / sed -i / mkdir, which judge every operand, that only
+# cleans the judged text: `f<` was already denied, as the text `f<`.
+#
+# Every case runs with cwd = the linked worktree unless stated otherwise, and
+# names the MAIN checkout by absolute path. The `>` / `>>` twin of this blind
+# spot is #16847, `<>` is #16821, and an operator glued to the COMMAND word
+# (`cp< /dev/null src <main>/f`) is the command-word class of #16848: none of
+# the three is covered here.
+
+_16876_MAIN="$WT_REPO_LINKED/defaults/hooks"
+
+# --- the confinement escape: false ALLOW, now denied with the REAL
+# destination named (not the operator's operand) ---
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): mv into the main checkout with '< /dev/null' glued to the destination denies naming the real destination" \
+    "mv /tmp/a $_16876_MAIN/p.sh< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to a destination ending in a digit denies naming that file" \
+    "cp /tmp/a $_16876_MAIN/p.sh0< /dev/null" "defaults/hooks/p\\.sh0'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '<' glued to a double-quoted destination denies naming the real destination" \
+    "cp /tmp/a \"$_16876_MAIN/p.sh\"< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '<' glued to a partially quoted destination denies naming the real destination" \
+    "cp /tmp/a \"$_16876_MAIN\"/p.sh< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with an attached '</dev/null' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh</dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+
+# --- the heredoc / herestring spellings of the same operator ---
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '<<<' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh<<< hi" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with a quoted herestring word glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh<<< \"a b\"" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '<< EOF' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh<< EOF
+body
+EOF" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '<<- EOF' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh<<- EOF
+body
+EOF" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with an attached '<<EOF' glued to the destination denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh<<EOF
+body
+EOF" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+
+# --- the same escape through the ordinary cp/mv shapes ---
+assert_deny_reason_matches "write-confinement (#16876): cd <main root> && cp to a relative main-checkout path with '< /dev/null' glued to the destination denies naming the real destination" \
+    "cd $WT_REPO_LINKED && cp /tmp/a defaults/hooks/p.sh< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): several sources copied into a main-checkout DIRECTORY with '< /dev/null' glued to it deny naming that directory" \
+    "cp /tmp/a /tmp/b $_16876_MAIN/< /dev/null" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16876): sudo cp into the main checkout with '< /dev/null' glued to the destination denies" \
+    "sudo cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16876): cp -r of a directory tree into the main checkout with '< /dev/null' glued to the destination denies" \
+    "cp -r /tmp/loom-test-$$-src $_16876_MAIN/< /dev/null" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): '< /dev/null' glued to an option placed AFTER the destination still denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh -v< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination and '2>&1' denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh< /dev/null 2>&1" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination and tab separators denies naming the real destination" \
+    $'cp /tmp/a\t'"$_16876_MAIN"$'/p.sh<\t/dev/null' "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination before ';' denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh< /dev/null; echo done" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination before '&&' denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh< /dev/null && echo done" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination before a pipe denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh< /dev/null | cat" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '<<< hi' glued to the destination before a background '&' denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh<<< hi &" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+# A second, SPACED stdin redirect after the glued one is still excluded too.
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination and a second '< /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh< /dev/null < /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+# The issue also reproduced it with cwd = the main checkout itself, where the
+# spaced form denies the same way.
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued to the destination denies naming the real destination from the main checkout cwd too" \
+    "cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "defaults/hooks/p\\.sh'" "$WT_REPO_LINKED"
+
+# --- narrows, never widens: exactly the operator's own word is dropped ---
+# An operand AFTER the consumed word is still the destination.
+assert_deny_reason_matches "write-confinement (#16876): a main-checkout operand AFTER the word a glued '<' consumes is still scanned as the destination" \
+    "cp /tmp/a /tmp/c< /dev/null $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+# A herestring takes ONE word: an operand after it is still scanned.
+assert_deny_reason_matches "write-confinement (#16876): a main-checkout operand AFTER a glued '<<< word' is still scanned as the destination" \
+    "cp /tmp/a /tmp/c<<< word $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+# Only the stdin operand is dropped: the glued word is a cp SOURCE here, and
+# the real destination still denies.
+assert_deny_reason_matches "write-confinement (#16876): a glued '<' on a cp SOURCE leaves the main-checkout destination judged" \
+    "cp /tmp/a< /dev/null $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+
+# --- controls: the neighbors of this fix keep denying exactly as before ---
+assert_deny_reason_matches "write-confinement (#16876 control, #5369): cp into the main checkout with a spaced '< /dev/null' still denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh < /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876 control, #5369): cp into the main checkout with an attached '</dev/null' still denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh </dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876 control, #5232): cp into the main checkout with a spaced '<<< hi' still denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh <<< hi" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876 control, #5232): cp into the main checkout with a spaced '<< EOF' still denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh << EOF
+body
+EOF" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876 control, #5369): cp into the main checkout with an fd-prefixed '0< /dev/null' still denies naming the real destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh 0< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16876 control): cp into the main checkout with no redirect still denies" \
+    "cp /tmp/a $_16876_MAIN/p.sh" "$WT_LINKED_DIR"
+
+# --- no new false positive: a harmless destination keeps allowing with the
+# very operators that used to hide it ---
+assert_allow "write-confinement (#16876): cp to /tmp with '< /dev/null' glued to the destination allows" \
+    "cp /tmp/a /tmp/b< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): mv within /tmp with '< /dev/null' glued to the destination allows" \
+    "mv /tmp/a /tmp/b< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to /tmp with an attached '</dev/null' glued to the destination allows" \
+    "cp /tmp/a /tmp/b</dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to /tmp with '<<< hi' glued to the destination allows" \
+    "cp /tmp/a /tmp/b<<< hi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to /tmp with '<< EOF' glued to the destination allows" \
+    "cp /tmp/a /tmp/b<< EOF
+body
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to /tmp with '<<- EOF' glued to the destination allows" \
+    "cp /tmp/a /tmp/b<<- EOF
+body
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp whose SOURCE is in the main checkout with '< /dev/null' glued after it allows (only the destination is a write)" \
+    "cp $_16876_MAIN/p.sh /tmp/b< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to a worktree-relative destination with '< /dev/null' glued to it allows" \
+    "cp /tmp/a out.txt< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to a worktree file with '< /dev/null' glued to it allows" \
+    "cp /tmp/a $WT_LINKED_DIR/src/out< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to a quoted /tmp destination containing a space with '< /dev/null' glued to it allows" \
+    "cp /tmp/a \"/tmp/b c\"< /dev/null" "$WT_LINKED_DIR"
+
+# --- no new escape vector: a QUOTED or ESCAPED literal `<` is data, not
+# the operator, so it stays part of the operand and the operand is judged
+# as before. That an escaped or quoted `<` at the end of a harmless
+# operand keeps ALLOWING is measured rather than asserted, as the issue
+# asks: the LOOM_GUARD_OVERRIDE differential sweep shows no pre-existing
+# row moving, and a row like `cp /tmp/a b\<` allows under either reading
+# of the escape, so it could not tell a regression from the fix.
+assert_deny_reason_matches "write-confinement (#16876): a main-checkout destination whose name ends in an escaped '<' is still a cp target, named with that byte" \
+    "cp /tmp/a $WT_REPO_LINKED/defaults/hooks/p.sh\\<" 'defaults/hooks/p\.sh<' "$WT_LINKED_DIR"
+
+# --- tee / sed -i / mkdir: every operand is judged, so these already denied
+# on the glued text; they now name the real target ---
+assert_deny_reason_matches "write-confinement (#16876): tee into the main checkout with '< /dev/null' glued to the target denies naming the real target" \
+    "echo x | tee $WT_REPO_LINKED/defaults/hooks/p.sh< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): sed -i on a main-checkout file with '< /dev/null' glued to it denies naming the real target" \
+    "sed -i 's/a/b/' $WT_REPO_LINKED/defaults/hooks/p.sh< /dev/null" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): mkdir into the main checkout with '< /dev/null' glued to the target denies naming the real target" \
+    "mkdir -p $WT_REPO_LINKED/defaults/newdir< /dev/null" "defaults/newdir'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): tee into the main checkout with '<< EOF' glued to the target denies naming the real target" \
+    "echo x | tee $WT_REPO_LINKED/README.md<< EOF
+body
+EOF" "README\\.md'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): tee to /tmp with '< /dev/null' glued to the target allows" \
+    "echo x | tee /tmp/f< /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): tee to /tmp with '<<< hi' glued to the target allows" \
+    "echo x | tee /tmp/f<<< hi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): tee to /tmp with '<< EOF' glued to the target allows" \
+    "echo x | tee /tmp/f<< EOF
+body
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): sed -i on a /tmp file with '<<< hi' glued to it allows" \
+    "sed -i s/a/b/ /tmp/f<<< hi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): mkdir of a /tmp directory with '< /dev/null' glued to it allows" \
+    "mkdir -p /tmp/d< /dev/null" "$WT_LINKED_DIR"
+# With cwd = the main checkout every relative operand is a write, so the
+# herestring word (or a heredoc delimiter) misread as an extra tee operand was
+# a false DENY of a command that only writes /tmp.
+assert_allow "write-confinement (#16876): a herestring word glued to an out-of-tree tee target is not misread as a second write target from the main checkout cwd" \
+    "echo x | tee /tmp/f<<< hi" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): a heredoc delimiter glued to an out-of-tree tee target is not misread as a second write target from the main checkout cwd" \
+    "echo x | tee /tmp/f<< EOF
+body
+EOF" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): the file a glued '<' reads is not misread as a second tee target from the main checkout cwd" \
+    "echo x | tee /tmp/f< in" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16876): a real tee operand AFTER a glued herestring word is still scanned" \
+    "echo x | tee /tmp/f<<< word $WT_REPO_LINKED/defaults/hooks/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+
+# --- split output redirections stay out of the file operand list while still
+# reaching emit_redirs() for confinement checks ---
+# Out-of-tree target + glued stdin + out-of-tree output redirect from the main
+# checkout cwd: the split `>/dev/null` / `>>/dev/null` / `> /dev/null` must
+# NOT be resolved as a relative `<main>/>/dev/null` file operand.
+assert_allow "write-confinement (#16876): tee out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "tee /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): tee out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "tee /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): tee out-of-tree target with glued '</dev/null> /dev/null' allows from main checkout cwd" \
+    "tee /tmp/report</dev/null> /dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): sed -i out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "sed -i 's/a/b/' /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): sed -i out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "sed -i 's/a/b/' /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mkdir out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "mkdir -p /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mkdir out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "mkdir -p /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): cp out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "cp /tmp/a /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): cp out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "cp /tmp/a /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mv out-of-tree target with glued '</dev/null>/dev/null' allows from main checkout cwd" \
+    "mv /tmp/a /tmp/report</dev/null>/dev/null" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16876): mv out-of-tree target with glued '</dev/null>>/dev/null' allows from main checkout cwd" \
+    "mv /tmp/a /tmp/report</dev/null>>/dev/null" "$WT_REPO_LINKED"
+
+# Companion assertions: a real protected output target after a glued stdin
+# redirection MUST still receive confinement checks (naming the real target,
+# not a bogus `>/...` relative path).
+assert_deny_reason_matches "write-confinement (#16876): tee with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "tee /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): tee with glued '</dev/null>><main>/p.sh' denies naming the real output target" \
+    "tee /tmp/report</dev/null>>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): tee with glued '</dev/null> <main>/p.sh' denies naming the real output target" \
+    "tee /tmp/report</dev/null> $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): sed -i with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "sed -i 's/a/b/' /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): mkdir with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "mkdir -p /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "cp /tmp/a /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): cp with glued '</dev/null> <main>/p.sh' denies naming the real output target" \
+    "cp /tmp/a /tmp/report</dev/null> $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): mv with glued '</dev/null><main>/p.sh' denies naming the real output target" \
+    "mv /tmp/a /tmp/report</dev/null>$_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): a real tee operand AFTER glued '</dev/null>/dev/null' is still scanned" \
+    "tee /tmp/report</dev/null>/dev/null $_16876_MAIN/p.sh" "defaults/hooks/p\\.sh'" "$WT_LINKED_DIR"
+
+# --- linear character-walk scaling on a long quoted argument containing '<' ---
+# One-true-awk makes each substr(s, i, 1) scan O(length(s)), turning a per-byte
+# substr loop in glued_stdin_lex() quadratic on a long quoted token holding a
+# literal '<'. Meter simulated one-true-awk substr byte-walks across 2 KB vs
+# 8 KB quoted arguments (4x size): linear scaling stays <= 6.5x (not ~16x).
+_16876_OT_DIR=$(mktemp -d)
+_16876_OT_ENV="$_16876_OT_DIR/otawk-meter.bash"
+cat >"$_16876_OT_ENV" <<'EOF'
+_otawk_rewrite() {
+    command awk '
+    function rw(src,   out, n, i, c, q, dep, a1, a2, c1, c2, j, ch, C, DQ, BS) {
+        DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
+        n = split(src, C, ""); out = ""; i = 1; q = ""
+        while (i <= n) {
+            c = C[i]
+            if (q == DQ) {
+                out = out c
+                if (c == BS && i < n) { i++; out = out C[i] }
+                else if (c == DQ) q = ""
+                i++; continue
+            }
+            if (c == "#") {
+                while (i <= n && C[i] != "\n") { out = out C[i]; i++ }
+                continue
+            }
+            if (c == DQ) { q = DQ; out = out c; i++; continue }
+            if (c == "s" && substr(src, i, 7) == "substr(" && (i == 1 || C[i - 1] !~ /[A-Za-z0-9_]/)) {
+                j = i + 7; dep = 1; c1 = 0; c2 = 0; q = ""
+                while (j <= n && dep > 0) {
+                    ch = C[j]
+                    if (q == DQ) {
+                        if (ch == BS && j < n) j++
+                        else if (ch == DQ) q = ""
+                    } else {
+                        if (ch == DQ) q = DQ
+                        else if (ch == "(") dep++
+                        else if (ch == ")") { dep--; if (dep == 0) break }
+                        else if (ch == "," && dep == 1) {
+                            if (c1 == 0) c1 = j; else if (c2 == 0) c2 = j
+                        }
+                    }
+                    j++
+                }
+                if (dep == 0 && c1 > 0) {
+                    a1 = rw(substr(src, i + 7, c1 - (i + 7)))
+                    if (c2 == 0) {
+                        a2 = rw(substr(src, c1 + 1, j - c1 - 1))
+                        out = out "_otawk2(" a1 "," a2 ")"
+                    } else {
+                        a2 = rw(substr(src, c1 + 1, c2 - c1 - 1))
+                        out = out "_otawk3(" a1 "," a2 "," rw(substr(src, c2 + 1, j - c2 - 1)) ")"
+                    }
+                    i = j + 1; q = ""; continue
+                }
+            }
+            out = out c; i++
+        }
+        return out
+    }
+    BEGIN { src = "" }
+    { src = src (NR > 1 ? "\n" : "") $0 }
+    END {
+        hdr = "function _otawk2(s,p){_OTAWK_W+=length(s);return substr(s,p)}\n"
+        hdr = hdr "function _otawk3(s,p,l){_OTAWK_W+=length(s);return substr(s,p,l)}\n"
+        trl = "\nEND{if(ENVIRON[\"OTAWK_LOG\"]!=\"\")printf \"%d\\n\",_OTAWK_W+0 >> ENVIRON[\"OTAWK_LOG\"]}\n"
+        printf "%s", hdr rw(src) trl
+    }'
+}
+awk() {
+    local _ot_args=() _ot_done=0 _ot_skip=0 _ot_file=0 _ot_arg _ot_rw _ot_tmp=""
+    for _ot_arg in "$@"; do
+        if [[ $_ot_skip -eq 1 ]]; then
+            _ot_args+=("$_ot_arg"); _ot_skip=0; continue
+        fi
+        if [[ $_ot_file -eq 1 ]]; then
+            _ot_tmp=$(mktemp "${OTAWK_TMPDIR}/rw.XXXXXX")
+            _otawk_rewrite <"$_ot_arg" >"$_ot_tmp"
+            _ot_args+=("$_ot_tmp"); _ot_file=0; _ot_done=1; continue
+        fi
+        if [[ $_ot_done -eq 0 ]]; then
+            case "$_ot_arg" in
+                -F|-v) _ot_args+=("$_ot_arg"); _ot_skip=1; continue ;;
+                -f) _ot_args+=("-f"); _ot_file=1; continue ;;
+                -F*|-v*|--*) _ot_args+=("$_ot_arg"); continue ;;
+                *)
+                    _ot_rw=$(printf '%s' "$_ot_arg" | _otawk_rewrite)
+                    _ot_args+=("$_ot_rw"); _ot_done=1; continue ;;
+            esac
+        fi
+        _ot_args+=("$_ot_arg")
+    done
+    command awk ${_ot_args[@]+"${_ot_args[@]}"}
+}
+EOF
+_16876_otawk_work() {
+    local cmd="$1" log="$_16876_OT_DIR/$2"
+    make_input "$cmd" "$WT_LINKED_DIR" \
+        | env "BASH_ENV=$_16876_OT_ENV" "OTAWK_LOG=$log" "OTAWK_TMPDIR=$_16876_OT_DIR" "$GUARD" >/dev/null 2>&1 || true
+    awk '{s+=$1} END{print s+0}' "$log" 2>/dev/null || echo 0
+}
+_16876_p2=$(printf '%*s' 2048 '' | tr ' ' a)
+_16876_p8=$(printf '%*s' 8192 '' | tr ' ' a)
+_16876_w2=$(_16876_otawk_work "tee /tmp/report '${_16876_p2}<${_16876_p2}'" "w2.log")
+_16876_w8=$(_16876_otawk_work "tee /tmp/report '${_16876_p8}<${_16876_p8}'" "w8.log")
+TOTAL=$((TOTAL + 1))
+if [[ "$_16876_w2" -gt 0 && "$_16876_w8" -gt 0 ]] \
+   && (( _16876_w8 * 10 <= _16876_w2 * 65 )); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16876): glued_stdin_lex scales linearly on a long quoted '<' argument (2KB=${_16876_w2}, 8KB=${_16876_w8})"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16876): glued_stdin_lex must scale linearly on a long quoted '<' argument (2KB=${_16876_w2}, 8KB=${_16876_w8})"
+fi
+rm -rf "$_16876_OT_DIR"
+unset _16876_OT_DIR _16876_OT_ENV _16876_p2 _16876_p8 _16876_w2 _16876_w8
+unset -f _16876_otawk_work
+
+# --- parameter-expansion patterns keep their `<` / `>` (review of #16927) ---
+# `${v#<p>}` is a prefix pattern, not a redirection: it must not be split.
+assert_allow "write-confinement (#16876): printf with a \${v#<p>} prefix-removal pattern allows" \
+    "value='<p>hello'; printf '%s\\n' \${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): printf with a \${v%>x} suffix-removal pattern allows" \
+    "value='a>x'; printf '%s\\n' \${value%>x}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): printf with a \${v:-<d>} default allows" \
+    "printf '%s\\n' \${value:-<d>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): cp to /tmp with a \${v#<p>} pattern in the destination allows" \
+    "cp /tmp/a /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): mv to /tmp with a \${v#<p>} pattern in the destination allows" \
+    "mv /tmp/a /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): tee to /tmp with a \${v#<p>} pattern allows" \
+    "echo x | tee /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): sed -i on /tmp with a \${v#<p>} pattern allows" \
+    "sed -i s/a/b/ /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): mkdir in /tmp with a \${v#<p>} pattern allows" \
+    "mkdir /tmp/\${value#<p>}" "$WT_LINKED_DIR"
+# The expansion is skipped, not the rest of the word: a real operator after it still splits.
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued after a \${v} expansion still denies naming the destination" \
+    "cp /tmp/a $_16876_MAIN/p.sh\${x}< /dev/null" "defaults/hooks/p\\.sh" "$WT_LINKED_DIR"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16876): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with '< /dev/null' glued to the destination allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Numbered-fd output redirect is NOT a write-target operand (#6326).
 #
 # extract_write_targets()'s tee / sed -i / cp-mv operand scans treated a
