@@ -3144,7 +3144,7 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, pushd /tmp >/dev/
 # 6. The bare builtin keeps restoring the saved cwd, whatever redirections
 #    ride on it. bash runs each of these as a plain popd.
 for _c16955_tail in ">/dev/null" "> /dev/null" "2>&1" ">/dev/null 2>&1" "2>& 1" "2>/dev/null" "&>/dev/null" "< /dev/null" "</dev/null" ">&/dev/null" ">& /dev/null" "<> /dev/null" "3<> /dev/null" "<>/dev/null" "3<>/dev/null" \
-    '1>&/dev/null' '01>& /dev/null' '2>&"1"' '0<&0' '2>&-' '3>&2-'; do
+    '1>&/dev/null' '01>& /dev/null' '2>&"1"' '0<&0' '2>&-' '3>&2-' '3>&"2"-'; do
     assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd $_c16955_tail; echo x > f.txt allows (redirect-only tail is the bare builtin)" \
         "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo x > f.txt" "$WT_LINKED_DIR"
 done
@@ -3152,7 +3152,7 @@ assert_deny "write-confinement (#16955): CWD=main checkout, pushd /tmp >/dev/nul
     "pushd $_C16955_OUT >/dev/null; popd 2>&1; echo x > f.txt" "$WT_REPO_LINKED"
 # Only stdout supports the filename form of >&. Invalid or unproven
 # duplication operands must not establish a directory change.
-for _c16955_tail in '0>&/dev/null' '2>& /dev/null' '3>&/dev/null' '<&/dev/null' '2>&1-2' '2<&1--' '2>&--' '2>&"1-"'; do
+for _c16955_tail in '0>&/dev/null' '2>& /dev/null' '3>&/dev/null' '<&/dev/null' '2>&1-2' '2<&1--' '2>&--' '2>&"1-"' '2>&""-'; do
     assert_deny_reason_matches "write-confinement (#16955): popd $_c16955_tail leaves cwd unknown" \
         "pushd src >/dev/null; popd $_c16955_tail; echo hi > local.txt" 'repo#600' "$WT_LINKED_DIR"
 done

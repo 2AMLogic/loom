@@ -11958,12 +11958,8 @@ function popd_dup_ok(op, raw,   value) {
     if (raw ~ /^-/) return raw == "-"
     value = cmdword_static(raw)
     if (CMDW_UNKNOWN || value == "") return 0
-    if (value ~ /^[0-9]+$/ || value == "-") return 1
-    if (raw ~ /-$/) {
-        value = cmdword_static(substr(raw, 1, length(raw) - 1))
-        return !CMDW_UNKNOWN && value ~ /^[0-9]+$/
-    }
-    return op ~ /^(0*1)?>&$/
+    if (raw ~ /-$/) return value ~ /^[0-9]+-$/
+    return value ~ /^([0-9]+|-)$/ || op ~ /^(0*1)?>&$/
 }
 # Classify popd after consuming its shell redirections (#16955). Read one
 # operator and operand at a time, so an adjacent redirect starts a new token
