@@ -260,7 +260,13 @@ fn a_crash_with_no_terminal_record_is_recovered_as_lost_not_as_success() {
     let dir = traced_root();
     let spans = crashed_without_a_terminal_record(dir.path());
     assert!(!spans.is_empty(), "recovery must export what the crash left behind");
-    for span in &spans {
+    // #15911: beside the spans recovery closed, the trace carries the usage
+    // record recovery writes for the run it closed — not a span anyone closed.
+    let (markers, closed): (Vec<_>, Vec<_>) = spans
+        .iter()
+        .partition(|span| span.name == SpanName::RuntimeUsageMissing);
+    assert_eq!(closed.len(), 4, "root, phase, attempt and run: {closed:?}");
+    for span in &closed {
         assert_eq!(result_of(span), "process_lost", "{span:?}");
         assert_eq!(span.attributes["loom.recovered"], "true");
         assert_eq!(span.attributes["loom.timing_source"], "recovery_observed");
@@ -268,6 +274,16 @@ fn a_crash_with_no_terminal_record_is_recovered_as_lost_not_as_success() {
         // process survived to observe either one.
         assert_eq!(span.status, SpanStatus::Unset);
     }
+    // The run's usage was never read — no close pass survived the crash — and
+    // the trace says so on the run itself, where a usage span would hang.
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    let run = closed
+        .iter()
+        .find(|span| span.name == SpanName::RuntimeRun)
+        .unwrap();
+    assert_eq!(markers[0].context.trace_id, run.context.trace_id);
+    assert_eq!(markers[0].parent_span_id.as_ref(), Some(&run.context.span_id));
+    assert_eq!(markers[0].attributes["loom.usage.missing_reason"], "run_interrupted");
 }
 
 #[cfg(unix)]

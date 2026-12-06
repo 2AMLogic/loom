@@ -36,6 +36,7 @@ use super::{attributes, identity_gone, role_failure, Span};
 use crate::auto_update::pause_manifest::{
     self, Disposition, ItemStatus, LoadOutcome, ManifestItem,
 };
+use crate::observability::runtime_usage::missing::UsageMissing;
 use crate::telemetry::trace::{
     journal::{ActiveSpan, Journal},
     TraceAttributes,
@@ -269,7 +270,9 @@ pub fn matching<'a>(records: &'a [RollRecord], active: &[ActiveSpan]) -> Option<
 
 /// Close a journal whose owners and supervisors are all gone. A worker exit
 /// precedes authoritative reaping/verification, so the live supervisor still
-/// owns that gap even when every worker PID is gone.
+/// owns that gap even when every worker PID is gone. The runs it closes never
+/// reached a close pass, so each gets its `usage_missing` marker here
+/// (#15911).
 pub(super) fn recover(journal: &Journal, records: &mut Records) {
     let abandoned = |span: &ActiveSpan| {
         identity_gone(span.owner_pid, span.owner_observed_at)
@@ -295,6 +298,15 @@ pub(super) fn recover(journal: &Journal, records: &mut Records) {
         roll.apply(&mut close);
     }
     let _ = journal.finish_abandoned(abandoned, close);
+    // #15911: the daemon that owned these spans exited before any close pass
+    // could read its runs' usage, so recovery — the only writer left — says
+    // so on each run's own trace.
+    if let Err(error) = crate::observability::runtime_usage::journal_unread_runs(
+        journal,
+        UsageMissing::RunInterrupted,
+    ) {
+        log::warn!("observability: a recovered run's usage_missing span not journalled: {error}");
+    }
 }
 
 #[cfg(test)]

@@ -893,6 +893,14 @@ pub trait RoleInvocationRunner {
     fn last_output(&self) -> Option<String> {
         None
     }
+
+    /// The workspace this runner invokes in, where a session's close-of-tick
+    /// telemetry is journalled. `None` for a runner with no workspace: the
+    /// ratification lane (#15911) then has nowhere to close a session's
+    /// record. Defaulted so a test double is unaffected.
+    fn workspace_root(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// The concrete [`RoleInvocationRunner`]: shells out to

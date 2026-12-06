@@ -3,7 +3,7 @@
 //! unplanned death still closes as `process_lost`.
 
 use super::*;
-use crate::telemetry::trace::{SpanName, SpanStatus, TraceContext};
+use crate::telemetry::trace::{SpanName, SpanRecord, SpanStatus, TraceContext};
 use std::process::Command;
 
 /// A pid that is provably gone: a child that has exited and been reaped.
@@ -155,6 +155,129 @@ fn without_a_matching_manifest_entry_an_orphan_is_still_process_lost() {
         assert_eq!(spans[0].attributes[role_failure::FAILURE_CLASS], "supervisor-lost", "{label}");
         assert!(!spans[0].attributes.contains_key(DISPOSITION), "{label}");
     }
+}
+
+/// #15911: recovery is the only writer that closes a run a roll or a lost
+/// daemon left open, and it never ran the run's close pass. A journal holding
+/// a role tick's root and its `loom.runtime.run` child, both owned by a pid
+/// that is gone, closes as `interrupted_by_roll` (matching manifest) or
+/// `process_lost` (none) — and either way the run's trace then carries one
+/// `loom.runtime.usage_missing` span naming `run_interrupted`, a child of the
+/// run itself.
+#[cfg(unix)]
+#[test]
+fn a_run_recovery_closes_leaves_a_usage_missing_span_on_its_trace() {
+    for rolled in [true, false] {
+        let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let pid = dead_pid();
+        let opened = Utc::now() - chrono::Duration::minutes(5);
+        let journal = Journal::for_context(&work.path().join("execution.json"));
+        let root = TraceContext::root(true);
+        let mut scope = TraceAttributes::new();
+        scope.insert("loom.sweep_id".into(), "role-judge-1".into());
+        scope.insert("loom.role".into(), "judge".into());
+        journal
+            .start(root.clone(), None, SpanName::RoleAttempt, opened, scope.clone())
+            .unwrap();
+        let run = root.child_at(SpanName::RuntimeRun.as_str(), opened);
+        scope.insert("loom.runtime".into(), "opencode".into());
+        journal
+            .start(run.clone(), Some(&root), SpanName::RuntimeRun, opened, scope)
+            .unwrap();
+        for context in [&root, &run] {
+            journal.set_owner(context, pid).unwrap();
+            journal.set_supervisor(context, pid).unwrap();
+        }
+        if rolled {
+            write_manifest(
+                state.path(),
+                pause_manifest::MANIFEST_FILE,
+                opened + chrono::Duration::minutes(1),
+                vec![item("role-judge-1", pid, "resume", "paused", None)],
+            );
+        }
+        recover(&journal, &mut Records::at(Some(state.path().to_path_buf())));
+
+        let spans = closed(&journal);
+        let run_span = spans
+            .iter()
+            .find(|span| span.name == SpanName::RuntimeRun)
+            .unwrap();
+        assert_eq!(
+            run_span.attributes["loom.result"],
+            if rolled { RESULT } else { "process_lost" }
+        );
+        let missing: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == SpanName::RuntimeUsageMissing)
+            .collect();
+        assert_eq!(missing.len(), 1, "rolled={rolled}: {spans:?}");
+        assert_eq!(missing[0].attributes["loom.usage.missing_reason"], "run_interrupted");
+        assert_eq!(missing[0].context.trace_id, root.trace_id);
+        assert_eq!(missing[0].parent_span_id.as_ref(), Some(&run.span_id));
+        assert_eq!(missing[0].attributes["loom.sweep_id"], "role-judge-1");
+        assert_eq!(missing[0].attributes["loom.runtime"], "opencode");
+    }
+}
+
+/// #15911: the marker names only runs nothing else speaks for. A run the
+/// execution already measured keeps its `loom.runtime.usage` span and gets no
+/// second word; a run closed before the daemon was lost, whose close pass
+/// never followed, is marked like the one recovery closed itself.
+#[cfg(unix)]
+#[test]
+fn recovery_marks_each_run_no_usage_span_covers() {
+    let work = tempfile::tempdir().unwrap();
+    let pid = dead_pid();
+    let opened = Utc::now() - chrono::Duration::minutes(10);
+    let journal = Journal::for_context(&work.path().join("execution.json"));
+    let root = TraceContext::root(true);
+    let scope = TraceAttributes::new();
+    journal
+        .start(root.clone(), None, SpanName::RoleAttempt, opened, scope.clone())
+        .unwrap();
+    let start_run = |at, with_usage: bool| {
+        let run = root.child_at(SpanName::RuntimeRun.as_str(), at);
+        let active = journal
+            .start(run.clone(), Some(&root), SpanName::RuntimeRun, at, scope.clone())
+            .unwrap();
+        journal.set_owner(&run, pid).unwrap();
+        journal.set_supervisor(&run, pid).unwrap();
+        if with_usage {
+            let ended = at + chrono::Duration::minutes(1);
+            journal
+                .finish(&active, ended, SpanStatus::Ok, scope.clone())
+                .unwrap();
+            let usage = SpanRecord {
+                context: run.child_at(SpanName::RuntimeUsage.as_str(), at),
+                parent_span_id: Some(run.span_id.clone()),
+                name: SpanName::RuntimeUsage,
+                started_at: at,
+                ended_at: ended,
+                status: SpanStatus::Ok,
+                attributes: TraceAttributes::new(),
+                events: Vec::new(),
+                links: Vec::new(),
+            };
+            journal.append_completed(usage).unwrap();
+        }
+        run
+    };
+    let measured = start_run(opened, true);
+    let unclosed = start_run(opened + chrono::Duration::minutes(2), false);
+    journal.set_owner(&root, pid).unwrap();
+    journal.set_supervisor(&root, pid).unwrap();
+
+    recover(&journal, &mut Records::at(None));
+
+    let spans = closed(&journal);
+    let missing: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == SpanName::RuntimeUsageMissing)
+        .collect();
+    assert_eq!(missing.len(), 1, "{spans:?}");
+    assert_eq!(missing[0].parent_span_id.as_ref(), Some(&unclosed.span_id));
+    assert_ne!(missing[0].parent_span_id.as_ref(), Some(&measured.span_id));
 }
 
 /// H5 archives the manifest it finished; recovery that runs after still
