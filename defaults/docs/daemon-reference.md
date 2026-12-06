@@ -2365,9 +2365,11 @@ the link's own blob, which never equals the copy's. A target outside
 naming the path. The four paths with no counterpart to
 byte-compare are proved in `waiver.rs::prove` instead, each failing closed
 (a removal or rename of one holds): `.claude/settings.json` is proved to be
-exactly the installer's hook wiring recomputed from the base and compared as
-JSON (`settings_wiring`, #16142); `.github/labels.yml` to be the base with only
-its managed labels block replaced by the tag's own block
+exactly the installer's hook wiring recomputed from the base — with the wiring
+this daemon carries or, for a release that changed the launcher, the one the
+tag declares in its `hook_wiring.rs`, read as data and never run — and compared
+as JSON (`settings_wiring`, #16142, #16951); `.github/labels.yml` to be the base
+with only its managed labels block replaced by the tag's own block
 (`labels_block`, #16325); `.gitignore` to be the base plus added lines only,
 each a member of the daemon's `EPHEMERAL_PATTERNS` (`gitignore_additions`,
 #16325); and `.loom/install-metadata.json`, which has no counterpart, is
