@@ -7,11 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-05T23:59:08Z (snapshot; compare against live labels)_
+_Generated: 2026-12-06T03:34:12Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
+- **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills *(held: champion merge-risk hold)*
 - **#16543**: fix: follow OWNER/REPO#N issue links in the verdict stale-read gate *(held: champion merge-risk hold)*
 - **#16617**: fix(merge-queue): bind merge authorization to the daemon's writer App *(held: champion merge-risk hold)*
 - **#16683**: feat: record forge outputs on closing loom.role_attempt spans *(held: champion critical-file hold)*
@@ -21,6 +22,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16813**: fix(guard): pass the rm scan's builtin list to awk by environment *(held: champion merge-risk hold)*
 - **#16816**: feat: add opt-in linked install mode with host version channels *(held: champion merge-risk hold)*
 - **#16818**: fix(hooks): read a dangling .loom/hooks target with readlink -n *(held: champion merge-risk hold)*
+- **#16824**: fix(guard): treat <> read-write redirection as a write target *(held: champion merge-risk hold)*
+- **#16828**: fix(guard): scan write idioms inside double-quoted substitutions *(held: champion merge-risk hold)*
+- **#16831**: fix(guard): read &> / &>> redirect targets as writes in worktree confinement *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -72,7 +76,7 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#13957**: Shrink always-read core of judge.md (173 KB) into on-demand sub-skills — open PR #13997 (approved)
+- **#13957**: Shrink always-read core of judge.md (173 KB) into on-demand sub-skills — open PR #13997 (held)
 - **#14560**: Work-finder completion gaps leave the Fleet queue stale — open PR #14612 (held)
 
 ## In Progress
@@ -110,6 +114,18 @@ Issues currently being built (`loom:building`).
 - **#16811**: guard-destructive: extract_rm_targets fails with `awk: newline in string` on macOS awk and denies as masker-failed
 - **#16817**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 - **#16821**: guard-destructive-generic.sh: <> read-write redirection into the main checkout is not seen as a write (worktree confinement)
+- **#16823**: guard-destructive-generic.sh: a write idiom inside a double-quoted command substitution (echo "$(cat > <main>/f)") is not seen as a write (worktree confinement)
+- **#16825**: guard-destructive-generic.sh: an apostrophe in a live unquoted heredoc-body line hides every later write in the command (worktree confinement)
+- **#16826**: guard-destructive-generic.sh: &> and &>> combined redirection into the main checkout is not seen as a write (worktree confinement)
+- **#16829**: guard-destructive-generic.sh: a > or >> glued to the preceding word (cat src>MAIN/f) is not seen as a write (worktree confinement)
+- **#16830**: guard-destructive-generic.sh: a trailing bare > / >> redirect hides the cp/mv destination (cp src MAIN/f > /dev/null allows) (worktree confinement)
+- **#16832**: guard-destructive-generic.sh: an unterminated quote in an interpreter-fed heredoc body hides the write after the heredoc (worktree confinement)
+- **#16833**: guard-destructive-generic.sh: a ')' that is not the substitution's closing paren hides a real write on a later heredoc-body line (worktree confinement)
+- **#16834**: guard-destructive-generic.sh: ANSI-C $'…' quoting leaves the write scan inside a quote (worktree confinement)
+- **#16835**: guard-destructive-generic.sh: a >| clobber redirect into the main checkout is not seen as a write (echo x >| MAIN/f allows) (worktree confinement)
+- **#16836**: guard-destructive-generic.sh: a {varname}> redirect into the main checkout is not seen as a write (cat x {o}> MAIN/f allows) (worktree confinement)
+- **#16837**: guard-destructive-generic.sh: cp/mv -t DIR puts the destination in an option argument the cp/mv scan never judges (cp -t MAIN/hooks src allows) (worktree confinement)
+- **#16838**: guard-destructive-generic.sh: a redirection operand that is one shell word but several whitespace tokens hides the cp/mv destination (cp src MAIN/f > /tmp/lo\ g.txt allows) (worktree confinement)
 
 ## PRs Awaiting Review
 
@@ -124,7 +140,7 @@ PRs waiting on Judge (`loom:review-requested`).
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills — closes #13957
+- **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills — closes #13957 *(held: champion merge-risk hold)*
 - **#16543**: fix: follow OWNER/REPO#N issue links in the verdict stale-read gate — closes #16539 *(held: champion merge-risk hold)*
 - **#16617**: fix(merge-queue): bind merge authorization to the daemon's writer App — closes #16590 *(held: champion merge-risk hold)*
 - **#16683**: feat: record forge outputs on closing loom.role_attempt spans — closes #16653 *(held: champion critical-file hold)*
@@ -134,6 +150,9 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#16813**: fix(guard): pass the rm scan's builtin list to awk by environment — closes #16811 *(held: champion merge-risk hold)*
 - **#16816**: feat: add opt-in linked install mode with host version channels — closes #16399 *(held: champion merge-risk hold)*
 - **#16818**: fix(hooks): read a dangling .loom/hooks target with readlink -n *(held: champion merge-risk hold)*
+- **#16824**: fix(guard): treat <> read-write redirection as a write target — closes #16821 *(held: champion merge-risk hold)*
+- **#16828**: fix(guard): scan write idioms inside double-quoted substitutions — closes #16823 *(held: champion merge-risk hold)*
+- **#16831**: fix(guard): read &> / &>> redirect targets as writes in worktree confinement — closes #16826 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -257,6 +276,18 @@ Issues carrying `loom:curated`.
 - **#16811**: guard-destructive: extract_rm_targets fails with `awk: newline in string` on macOS awk and denies as masker-failed *(curated)*
 - **#16817**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1) *(curated)*
 - **#16821**: guard-destructive-generic.sh: <> read-write redirection into the main checkout is not seen as a write (worktree confinement) *(curated)*
+- **#16823**: guard-destructive-generic.sh: a write idiom inside a double-quoted command substitution (echo "$(cat > <main>/f)") is not seen as a write (worktree confinement) *(curated)*
+- **#16825**: guard-destructive-generic.sh: an apostrophe in a live unquoted heredoc-body line hides every later write in the command (worktree confinement) *(curated)*
+- **#16826**: guard-destructive-generic.sh: &> and &>> combined redirection into the main checkout is not seen as a write (worktree confinement) *(curated)*
+- **#16829**: guard-destructive-generic.sh: a > or >> glued to the preceding word (cat src>MAIN/f) is not seen as a write (worktree confinement) *(curated)*
+- **#16830**: guard-destructive-generic.sh: a trailing bare > / >> redirect hides the cp/mv destination (cp src MAIN/f > /dev/null allows) (worktree confinement) *(curated)*
+- **#16832**: guard-destructive-generic.sh: an unterminated quote in an interpreter-fed heredoc body hides the write after the heredoc (worktree confinement) *(curated)*
+- **#16833**: guard-destructive-generic.sh: a ')' that is not the substitution's closing paren hides a real write on a later heredoc-body line (worktree confinement) *(curated)*
+- **#16834**: guard-destructive-generic.sh: ANSI-C $'…' quoting leaves the write scan inside a quote (worktree confinement) *(curated)*
+- **#16835**: guard-destructive-generic.sh: a >| clobber redirect into the main checkout is not seen as a write (echo x >| MAIN/f allows) (worktree confinement) *(curated)*
+- **#16836**: guard-destructive-generic.sh: a {varname}> redirect into the main checkout is not seen as a write (cat x {o}> MAIN/f allows) (worktree confinement) *(curated)*
+- **#16837**: guard-destructive-generic.sh: cp/mv -t DIR puts the destination in an option argument the cp/mv scan never judges (cp -t MAIN/hooks src allows) (worktree confinement) *(curated)*
+- **#16838**: guard-destructive-generic.sh: a redirection operand that is one shell word but several whitespace tokens hides the cp/mv destination (cp src MAIN/f > /tmp/lo\ g.txt allows) (worktree confinement) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -281,15 +312,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 9 |
+| Operator merge-risk holds | 13 |
 | Very important | 2 |
 | Important | 28 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 31 |
-| Held, no other bucket | 49 |
+| In Progress (`loom:building`) | 43 |
+| Held, no other bucket | 50 |
 | PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 10 |
-| Curated | 118 |
+| Approved PRs awaiting merge | 13 |
+| Curated | 130 |
 | Architect / Hermit proposals | 6 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
