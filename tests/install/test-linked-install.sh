@@ -59,6 +59,29 @@ assert_ne() {
   fi
 }
 
+# summary — the one exit path, for a run that reached the end and for
+# fixture_fail.
+summary() {
+  echo ""
+  echo "=========================================="
+  echo -e "Results: ${PASS} passed, ${FAIL} failed, ${TOTAL} total"
+  echo "=========================================="
+  if [[ $FAIL -gt 0 ]]; then
+    exit 1
+  fi
+  exit 0
+}
+
+# fixture_fail <what could not be built> — end the run as a failure. Every
+# assertion after an unbuilt fixture measures nothing, so the error must not
+# be left on stderr for a green summary to follow (#16900).
+fixture_fail() {
+  echo -e "${RED}FAIL${NC}: fixture: $1"
+  FAIL=$((FAIL + 1))
+  TOTAL=$((TOTAL + 1))
+  summary
+}
+
 # host_readonly / host_writable — the version trees are immutable once
 # written; the `loom/` directory above them stays writable, since a channel
 # pointer is created beside them.
@@ -130,13 +153,17 @@ fingerprint() {
 
 # make_consumer <dir> <channel> — a linked consumer, as `loom-daemon init
 # --link` leaves one: the eight links, the linked-mode marker and the files
-# it needs to run. Committed.
+# it needs to run. Committed. <dir> must not exist yet: a case that rebuilds
+# a consumer another case changed gets that case's fixture, not a fresh one,
+# and `ln -s` onto its links aims at the host tree. Any step that fails ends
+# the run (#16900).
 make_consumer() {
   local c="$1" channel="$2" pair first=1
-  mkdir -p "$c/.loom" "$c/.claude/commands" "$c/.agents/skills"
-  git -C "$c" init -q
+  [[ ! -e "$c" ]] || fixture_fail "make_consumer $c: it exists already; a case needs a consumer of its own"
+  mkdir -p "$c/.loom" "$c/.claude/commands" "$c/.agents/skills" || fixture_fail "make_consumer $c: mkdir"
+  git -C "$c" init -q || fixture_fail "make_consumer $c: git init"
   for pair in "${LINKS[@]}"; do
-    ln -s "$HOST/$channel/${pair#*:}" "$c/${pair%%:*}"
+    ln -s "$HOST/$channel/${pair#*:}" "$c/${pair%%:*}" || fixture_fail "make_consumer $c: ln -s ${pair%%:*}"
   done
   {
     printf '{\n  "mode": "linked",\n  "link_root": "%s",\n  "channel": "%s",\n' "$LINK_ROOT" "$channel"
@@ -153,11 +180,11 @@ make_consumer() {
       printf '    {"path": "%s", "target": "%s"}' "${pair%%:*}" "$HOST/$channel/${pair#*:}"
     done
     printf '\n  ]\n}\n'
-  } > "$c/.loom/install-metadata.json"
-  printf '{\n  "terminals": []\n}\n' > "$c/.loom/config.json"
+  } > "$c/.loom/install-metadata.json" || fixture_fail "make_consumer $c: the linked marker"
+  printf '{\n  "terminals": []\n}\n' > "$c/.loom/config.json" || fixture_fail "make_consumer $c: config.json"
   # The Loom-managed .gitignore block (runtime state), so a manifest or a
   # guard log is not mistaken for a diff.
-  cat > "$c/.gitignore" <<'EOF'
+  cat > "$c/.gitignore" <<'EOF' || fixture_fail "make_consumer $c: .gitignore"
 # >>> loom-managed (do not edit) >>>
 .loom/loom-source-path
 .loom/manifest.json
@@ -172,10 +199,10 @@ make_consumer() {
 .loom/account-health.json
 # <<< loom-managed <<<
 EOF
-  printf '# consumer\n' > "$c/README.md"
+  printf '# consumer\n' > "$c/README.md" || fixture_fail "make_consumer $c: README.md"
   # The installer ends by generating the manifest; `verify` needs it.
   (cd "$c" && "$c/.loom/scripts/verify-install.sh" generate --quiet) >/dev/null 2>&1 || true
-  (cd "$c" && git add -A && git commit -q -m "Link Loom")
+  (cd "$c" && git add -A && git commit -q -m "Link Loom") || fixture_fail "make_consumer $c: the commit"
 }
 
 # guard_input <tool> <json of tool_input> <cwd>
@@ -418,20 +445,26 @@ echo ""
 echo "=== 6. uninstall removes only the symlinks; the host tree is untouched ==="
 host_readonly
 HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")"
-C5="$WORK/c5"
-make_consumer "$C5" stable
-OUT="$("$UNINSTALL_SH" --yes --local "$C5" 2>&1)"; RC=$?
+# A consumer of its own: c5 is section 4's, drifted on purpose.
+C7="$WORK/c7"
+make_consumer "$C7" stable
+present=yes
+for pair in "${LINKS[@]}"; do
+  [[ -L "$C7/${pair%%:*}" && "$(readlink "$C7/${pair%%:*}")" == "$HOST/stable/${pair#*:}" ]] || present=no
+done
+assert_eq "uninstall: all eight links are in place beforehand" "yes" "$present"
+OUT="$("$UNINSTALL_SH" --yes --local "$C7" 2>&1)"; RC=$?
 assert_eq "uninstall: exit 0" "0" "$RC"
 gone=yes
 for pair in "${LINKS[@]}"; do
-  [[ -L "$C5/${pair%%:*}" || -e "$C5/${pair%%:*}" ]] && gone=no
+  [[ -L "$C7/${pair%%:*}" || -e "$C7/${pair%%:*}" ]] && gone=no
 done
 assert_eq "uninstall: all eight managed symlinks are unlinked" "yes" "$gone"
 assert_eq "uninstall: the host tree is byte-identical" "$HOST_SNAPSHOT" "$(fingerprint "$LINK_ROOT")"
-assert_eq "uninstall: the marker is removed" "no" "$([[ -f "$C5/.loom/install-metadata.json" ]] && echo yes || echo no)"
-assert_eq "uninstall: the consumer's own file is kept" "yes" "$([[ -f "$C5/README.md" ]] && echo yes || echo no)"
+assert_eq "uninstall: the marker is removed" "no" "$([[ -f "$C7/.loom/install-metadata.json" ]] && echo yes || echo no)"
+assert_eq "uninstall: the consumer's own file is kept" "yes" "$([[ -f "$C7/README.md" ]] && echo yes || echo no)"
 assert_eq "uninstall: the consumer stays on the commit it had, minus the staged removals" "0" \
-  "$(git -C "$C5" status --porcelain | grep -vc '^D  ' || true)"
+  "$(git -C "$C7" status --porcelain | grep -vc '^D  ' || true)"
 
 echo ""
 echo "=== 7. install.sh --host and --link hand over to loom-daemon ==="
@@ -463,15 +496,4 @@ assert_eq "--link without a repository is a usage error" "" "$(fake --link)"
 assert_eq "--help documents both halves" "2" \
   "$("$INSTALL_SH" --help 2>/dev/null | grep -c -- '--host \[\|--link\[=CHANNEL\]')"
 
-# ============================================================================
-# Summary
-# ============================================================================
-echo ""
-echo "=========================================="
-echo -e "Results: ${PASS} passed, ${FAIL} failed, ${TOTAL} total"
-echo "=========================================="
-
-if [[ $FAIL -gt 0 ]]; then
-  exit 1
-fi
-exit 0
+summary
