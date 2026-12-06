@@ -539,6 +539,11 @@ pub struct PostState {
 ///   the forge does not show is `failed`; no line at all is the Builder's
 ///   marker `noop` ([`PostState::noop_marker`], #15818), else `failed`
 ///   ([`UNCLASSIFIED`]).
+/// - Outside this table: the PR a Builder step's claim release opened from
+///   its pushed branch replaces the classification altogether
+///   (`step_end::run_of`, #17036): [`PR_RECOVERED`] is a `verdict` the forge
+///   need not be asked to confirm, and a recovery the adopt path refused
+///   names the branch, [`PUSHED_NO_PR`], where the line said nothing.
 #[must_use]
 pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutcome {
     let failed_unclassified = StepOutcome::new(OutcomeClass::Failed, UNCLASSIFIED);
@@ -590,6 +595,19 @@ pub const NO_CHANGES_NEEDED: &str = "no_changes_needed";
 /// The reason of a refusal that, by its role's contract, wrote nothing:
 /// Champion's `not-eligible` (folded to `not_eligible`).
 pub const NO_WRITE_REFUSAL: &str = "not_eligible";
+
+/// The verdict reason of a Builder step whose pushed branch the daemon put
+/// in a PR at the step's end (#17036): the session left its work on
+/// `feature/issue-N` and exited without opening the PR. Daemon-synthesized
+/// from the claim release's recovery, not an outcome-line token.
+pub const PR_RECOVERED: &str = "pr_recovered";
+
+/// The failure reason of a Builder step that pushed its branch, opened no
+/// PR, and got none from the daemon's recovery (#17036): the adopt path
+/// refused, so the work stays on `feature/issue-N`. It replaces
+/// [`UNCLASSIFIED`], which says nothing: the step's end looked at the branch
+/// and knows what it holds. Daemon-synthesized, not an outcome-line token.
+pub const PUSHED_NO_PR: &str = "pushed_no_pr";
 
 /// Whether `line` is a refusal that wrote nothing ([`NO_WRITE_REFUSAL`]).
 fn is_no_write_refusal(line: &StepOutcome) -> bool {

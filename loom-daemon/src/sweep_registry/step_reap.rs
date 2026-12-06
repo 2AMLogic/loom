@@ -96,6 +96,11 @@ impl SweepRegistry {
             self.end_step(sweep_id, item, role, started_at, end);
             return true;
         }
+        // #17036: while the step still holds its claim, a Builder that pushed
+        // its branch and exited cleanly with no PR gets one from it, so the
+        // release below reads the item as "PR open" and keeps `loom:building`
+        // as it would for a PR the session opened itself.
+        self.recover_builder_pr(sweep_id, item, role, end);
         if !self.config.skip_label_flip {
             match self.restore_step_claim(item, role, sweep_id, started_at) {
                 Ok(release) => log::info!(

@@ -48,7 +48,7 @@ use super::session_ledger;
 use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_ledger::StepRun;
-use crate::sweep_registry::step_spawn::ended::{self, EndedStep};
+use crate::sweep_registry::step_spawn::ended::{self, EndedStep, PrRecovery};
 use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest};
 use crate::sweep_registry::SweepRegistry;
 
@@ -132,6 +132,11 @@ fn seat_dirty_line(text: &str) -> Option<outcome_ledger::StepOutcome> {
 /// whatever the forge post-state: the launch died on the provider, so the
 /// pair arms no cooldown and the run is not counted for the repeat cap.
 ///
+/// #17036: the PR a Builder step's claim release opened from its pushed
+/// branch (`step.attempt.pr_recovery`) is the step's verdict outright, and a
+/// recovery that was refused turns an outcome that said only `unclassified`
+/// into one that names the branch.
+///
 /// No cancel carve-out is needed here, unlike the two `step_failure`s: the
 /// flag is set only by the exit-time provider feedback, which the cancel
 /// path (`reaper::finish_cancel`, the only producer of `StepEnd::Cancelled`)
@@ -202,6 +207,28 @@ pub fn run_of(
             }
             _ => outcome,
         }
+    };
+    // #17036: the PR a Builder step's claim release opened from its pushed
+    // branch is the step's result, whatever was written or read: the PR
+    // exists, so a post-state read that failed (`probe_failed`) must not
+    // misreport it. A recovery the adopt path refused only names the branch
+    // where the outcome said nothing (`unclassified`); a cause already on
+    // record is the more specific story and stays.
+    let outcome = match step.attempt.pr_recovery {
+        Some(PrRecovery::Opened(_)) => outcome_ledger::StepOutcome::new(
+            outcome_ledger::OutcomeClass::Verdict,
+            outcome_ledger::PR_RECOVERED,
+        ),
+        Some(PrRecovery::Refused)
+            if outcome.class == outcome_ledger::OutcomeClass::Failed
+                && outcome.reason == outcome_ledger::UNCLASSIFIED =>
+        {
+            outcome_ledger::StepOutcome::new(
+                outcome_ledger::OutcomeClass::Failed,
+                outcome_ledger::PUSHED_NO_PR,
+            )
+        }
+        _ => outcome,
     };
     // #16273: a death at the scope's memory ceiling is the item's own,
     // deterministic failure whatever the exit otherwise read as (`failed` /
@@ -606,6 +633,87 @@ mod tests {
             (alone.class, alone.reason.as_str()),
             (OutcomeClass::Failed, outcome_ledger::PROBE_FAILED)
         );
+    }
+
+    /// #17036: the PR a Builder step's claim release opened from its pushed
+    /// branch is the ledger's verdict — whatever the session wrote, and
+    /// whether or not the forge could be read — and a recovery the adopt
+    /// path refused names the branch where the outcome said nothing.
+    #[test]
+    fn a_recovered_pr_is_the_ledgers_verdict_and_a_refused_recovery_names_the_branch() {
+        let step = |pr_recovery, provider_refusal| EndedStep {
+            sweep_id: "step-builder-809-1796560228".into(),
+            item: 809,
+            role: StepRole::Builder,
+            log_path: "/nonexistent".into(),
+            ran_for: std::time::Duration::from_secs(733),
+            timed_out: false,
+            provider_refusal,
+            launch_rejection: None,
+            sandbox_unavailable: false,
+            attempt: ended::AttemptEvidence {
+                pr_recovery,
+                ..ended::AttemptEvidence::default()
+            },
+        };
+        let class_of = |run: &StepRun| (run.outcome.class, run.outcome.reason.clone());
+        let cfg = outcome_ledger::LedgerConfig::default();
+        let held = Some(post_state(StepRole::Builder, &labels(&["loom:building"]), false));
+        assert!(held.is_some_and(|post| post.claim_held));
+        let noop = outcome_ledger::StepOutcome::new(OutcomeClass::Noop, "already_fixed");
+
+        // No line, the forge unreadable, the claim still held, a `noop` the
+        // session claimed: each alone reads a failure. The PR exists.
+        for (line, post) in [(None, None), (None, held), (Some(&noop), held)] {
+            let run = run_of(&step(Some(PrRecovery::Opened(811)), None), line, post);
+            assert_eq!(
+                class_of(&run),
+                (OutcomeClass::Verdict, outcome_ledger::PR_RECOVERED.to_string()),
+                "{line:?} {post:?}"
+            );
+            assert_eq!(
+                outcome_ledger::effect_of(StepRole::Builder, &run.outcome, run.ran_for, &cfg),
+                outcome_ledger::Effect::Advance,
+                "the next step comes from the labels: no cooldown, no ladder"
+            );
+        }
+        // A provider refusal on record does not unmake the PR.
+        let run = run_of(
+            &step(Some(PrRecovery::Opened(811)), Some(ended::ProviderRefusal::Exhausted)),
+            None,
+            None,
+        );
+        assert_eq!(run.outcome.reason, outcome_ledger::PR_RECOVERED);
+
+        // The adopt path refused: `unclassified` was all this end could say.
+        let run = run_of(&step(Some(PrRecovery::Refused), None), None, held);
+        assert_eq!(
+            class_of(&run),
+            (OutcomeClass::Failed, outcome_ledger::PUSHED_NO_PR.to_string())
+        );
+        assert_eq!(
+            outcome_ledger::effect_of(StepRole::Builder, &run.outcome, run.ran_for, &cfg),
+            outcome_ledger::Effect::Failed
+        );
+
+        // A cause already on record is the more specific story and stays.
+        let crash = outcome_ledger::StepOutcome::new(OutcomeClass::Failed, "crash");
+        for (line, post, refusal, expected) in [
+            (None, None, None, outcome_ledger::PROBE_FAILED),
+            (Some(&crash), held, None, "crash"),
+            (
+                None,
+                None,
+                Some(ended::ProviderRefusal::Exhausted),
+                outcome_ledger::PROVIDER_EXHAUSTED,
+            ),
+        ] {
+            let run = run_of(&step(Some(PrRecovery::Refused), refusal), line, post);
+            assert_eq!(run.outcome.reason, expected, "{line:?} {post:?}");
+        }
+        // No pushed branch, no line: the classification is what it was.
+        let run = run_of(&step(None, None), None, held);
+        assert_eq!(class_of(&run).1, outcome_ledger::UNCLASSIFIED);
     }
 
     #[test]
@@ -1268,6 +1376,7 @@ mod tests {
                 launch_rejected,
                 memory_ceiling: None,
                 runtime: None,
+                pr_recovery: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);
