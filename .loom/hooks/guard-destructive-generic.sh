@@ -3207,9 +3207,19 @@ function match_assignword(seg,   n, i, c, mode, depth, bt) {
 # a quoted operand is one word. An unquoted space the shell keeps inside the
 # word (after a backslash, or inside `$(...)`) ends the measurement there,
 # where that tokenizer splits too -- never a narrower read than before.
-function lead_outredir_len(seg,   ms, n, rest) {
+#
+# mask_ws() only sees THIS segment, entered in unquoted mode, so it cannot tell
+# a `>` that opens a continuation line of a quoted span (data) from a real
+# operator. A caller holding the whole-buffer `>`-masked text for the same
+# bytes (mask_gt(), which threads quote state across segments) passes it as
+# `gseg`, aligned with `seg`: the operator is then confirmed there, and a `>`
+# masked as quoted data is no operator (#16934 review). Without `gseg` (the
+# force-op scan, which does not build that text and has not been measured to
+# flip) the segment-local reading stands.
+function lead_outredir_len(seg, gseg,   ms, n, rest) {
     LEAD_REDIR_TARGET = ""
     if (seg !~ /^([0-9]*|&)>>?/) return 0
+    if (gseg != "" && gseg !~ /^([0-9]*|&)>>?/) return 0
     ms = mask_ws(seg)
     if (!match(ms, /^([0-9]*|&)>>?/)) return 0
     if (substr(ms, RSTART + RLENGTH, 1) == "(") return 0
@@ -12050,10 +12060,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # leads, the length of an OUTPUT redirection standing in front of the command
 # word (lead_outredir_len(), shared), for the assignment-scanning loop below
 # (#16887).
-function next_lead_word_len(seg,   l) {
+function next_lead_word_len(seg, gseg,   l) {
     LEAD_IS_REDIR = 0
     l = match_assignword(seg)
-    if (l == 0 && (l = lead_outredir_len(seg)) > 0) LEAD_IS_REDIR = 1
+    if (l == 0 && (l = lead_outredir_len(seg, gseg)) > 0) LEAD_IS_REDIR = 1
     return l
 }
     BEGIN {
@@ -12220,7 +12230,7 @@ function next_lead_word_len(seg,   l) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = next_lead_word_len(seg)) > 0) {
+            while ((_alen = next_lead_word_len(seg, substr(gsegs[i], origlen - length(seg) + 1))) > 0) {
                 if (LEAD_IS_REDIR) {
                     if (LEAD_REDIR_TARGET != "") print curcwd SEP resolve_var_q(LEAD_REDIR_TARGET)
                     seg = substr(seg, _alen + 1)

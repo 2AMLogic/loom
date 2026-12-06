@@ -2987,6 +2987,33 @@ assert_allow "write-confinement (#16887 leading redirect): > <in-tree file> cat 
 assert_allow "write-confinement (#16887 leading redirect): >/dev/null ls allows" \
     ">/dev/null ls" "$WT_LINKED_DIR"
 
+# A `>` that OPENS a continuation line of a quoted span is data, not a
+# redirect: the segment is re-entered in unquoted mode, so only the
+# whole-buffer mask knows it is quoted (#16934 review). Each of these is one
+# command whose quoted argument spans two lines; bash creates nothing.
+_NL16887=$'\n'
+assert_allow "write-confinement (#16887 quoted continuation): echo \"line1<NL>> MAIN/f\" allows" \
+    "echo \"line1${_NL16887}> $_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): echo \"line1<NL>>MAIN/f\" allows" \
+    "echo \"line1${_NL16887}>$_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): echo 'line1<NL>>MAIN/f' allows" \
+    "echo 'line1${_NL16887}>$_P16887'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): X=\"a<NL>>MAIN/f\" cat allows" \
+    "X=\"a${_NL16887}>$_P16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): >> on the continuation line allows" \
+    "echo \"a${_NL16887}>>$_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): 2> on the continuation line allows" \
+    "echo \"a${_NL16887}2>$_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): printf with > on the continuation line allows" \
+    "printf \"a${_NL16887}> $_P16887\"" "$WT_LINKED_DIR"
+# Controls: the mechanism's bounds stay as measured.
+assert_allow "write-confinement (#16887 quoted continuation control): one-line quoted > allows" \
+    "echo \"line1 > $_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation control): non-leading > in a continuation allows" \
+    "echo \"a${_NL16887}cat > $_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 quoted continuation control): a REAL leading redirect after the quote closes denies" \
+    "echo \"a\"${_NL16887}> $_P16887 cat < /dev/null" "$WT_LINKED_DIR"
+
 # --- #16766: awk program argv size ratchet, temp-file cleanup, and fail-closed
 # propagation when _extract_write_targets_scan loads its program via `-f`.
 #
