@@ -11951,6 +11951,35 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# cmd_word_index(k) -- index in toks[] / mtoks[] of the command word of the
+# tokenised segment, searching from token k (#16942). bash lets assignments and
+# redirections stand in front of the command word of a simple command, and the
+# pushd / popd arms of the scan below read that word off toks[1] and its
+# argument off toks[2]. Behind a redirection (`> /dev/null pushd DIR`) the
+# operator was the word they tested: the pushd was never recorded, `> /dev/null
+# popd` never restored the saved cwd, and a later RELATIVE write was judged
+# against a directory the shell had already left -- while it landed in the main
+# checkout (#4178). This steps over each prefix word, consuming what it
+# consumes in bash:
+#   * an assignment word (`NAME=value`, `NAME+=value`);
+#   * a BARE redirection operator (`>`, `2>`, `>>`, `<`, `<>`, `<<`, `<<-`,
+#     `<<<`, `&>`, `&>>`), which takes the NEXT word as its operand;
+#   * the attached form (`>/dev/null`, `2>>log`, `</dev/null`, `<<EOF`,
+#     `<<<word`, `<>f`), which carries its operand in the same word.
+# `>(` and `<(` are NOT operators: a process substitution is a word, whose
+# inner write emit_redirs() above already reads. Only the token PATTERN is
+# read, from mtoks[] (mask_gt() output), so a quoted `>` / `<` is masked there
+# and never matches: data cannot move the command word. Returns m + 1 when
+# nothing but prefix words remains; no arm tests that index, and the segment
+# then scans exactly as it did before.
+function cmd_word_index(k) {
+    while (k <= m) {
+        if (mtoks[k] ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)$/) { k += 2; continue }
+        if (mtoks[k] ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)[^ \t(]/ || toks[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { k++; continue }
+        break
+    }
+    return k
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
@@ -12160,8 +12189,27 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
+            # `>&2` and `>|f` reach this scan as TWO segments: qsplit() cuts at
+            # the `&` and at the `|`, so the operator is a segment of its own
+            # and its operand is the first word of the next one. When the
+            # previous segment is that lone operator and the cut was one of
+            # those two bytes, the first word here is the operand, never the
+            # command (#16942). A cut after a longer segment (`echo hi 2>&1
+            # pushd DIR`, where pushd is an argument of echo) glues nothing.
+            # The operator table is trusted only while it still has one entry
+            # per segment boundary; otherwise nothing is glued, as before.
+            glued = (qsplit_nops == n - 1 && i > 1 && qsplit_op[i - 1] ~ /^[&|]$/ && segs[i - 1] ~ /^[ \t]*[0-9]*>>?[ \t]*$/)
+
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
-            if (!testseg[i] && toks[1] == "popd") {
+            # The word is read at cwi, not at toks[1]: it may stand behind a
+            # redirection or an assignment (cmd_word_index() above, #16942).
+            cwi = cmd_word_index(glued ? 2 : 1)
+            if (!testseg[i] && toks[cwi] == "popd") {
+                # A popd found past token 1 has redirections in front of it.
+                # Those are write targets like any other, opened in the cwd
+                # the command starts in: they were judged by the ordinary scan
+                # before the popd was recognised here, so they still are.
+                if (cwi > 1) emit_redirs(curcwd)
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
@@ -12170,12 +12218,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
             # token after it (cdtok, computed above). pushd keeps its own
-            # literal-word arm. An unprovable command word sets pend_unknown,
-            # which turns curcwd into the UNKNOWN sentinel for LATER segments
-            # (this segment own redirections open in the old cwd).
-            if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
+            # literal-word arm, read at cwi like popd (#16942). An unprovable
+            # command word sets pend_unknown, which turns curcwd into the
+            # UNKNOWN sentinel for LATER segments (this segment own
+            # redirections open in the old cwd).
+            if (cdk == "cd" || (!testseg[i] && toks[cwi] == "pushd" && cwi < m && toks[cwi + 1] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                if (toks[cwi] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[cwi + 1] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
