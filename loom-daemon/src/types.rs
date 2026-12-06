@@ -47,9 +47,6 @@ pub enum Request {
         id: TerminalId,
         data: String,
     },
-    CheckSessionHealth {
-        id: TerminalId,
-    },
     // ========================================================================
     // Sweep Registry Requests (Issue #3452 — Phase A of #3449)
     // ========================================================================
@@ -551,9 +548,6 @@ pub enum Response {
     InputSent {
         input_id: i64,
         before_commit: Option<String>,
-    },
-    SessionHealth {
-        has_session: bool,
     },
     Success,
     // ========================================================================
