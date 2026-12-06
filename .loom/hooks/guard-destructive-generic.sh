@@ -2167,8 +2167,50 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # lists the redirections allowed after a subshell close, and without `&>>?`
 # there the `)` leaked in as a phantom operand and falsely denied an ephemeral
 # target under a cd'd directory.
+#
+# `>&` / `>>&` IS A REDIRECTION TOO (#16846) -- the other order of the same
+# combined redirect, and the one that was still split on. bash reads
+# `cmd >&f` and `cmd 1>&f` as a redirect of stdout (plus stderr) to the FILE
+# `f`; zsh writes every `N>&f` and the append form `>>&f` as well. An `&` that
+# immediately follows an UNESCAPED, unquoted `>` is part of that operator,
+# never the background `&`, so it is not split on -- the same decision, and
+# the same fail-open direction, as `&>` above, and again the correct parse.
+# Until now `cat src >& MAIN/f` arrived as TWO segments -- `cat src >` and
+# ` MAIN/f` -- so the operand sat in a segment of its own with no operator in
+# front of it, and the worktree-write-confinement scan emitted no target for
+# it: from a managed worktree that write ALLOWED while `cat src > MAIN/f`
+# denied. A dup-to-fd is the same operator (`2>&1`, `>&2`): its operand is
+# judged downstream, in emit_redirs().
+#
+# THE BACKSLASH RUN IN FRONT OF THE `>` DECIDES (#16846). `a\>&b` is the word
+# `a>` followed by a REAL background `&` -- `b` is its own command -- so that
+# `&` still splits: only an odd run makes the `>` a literal. The test is not
+# decorative: a draft of this change that split on NO `&` after a `>` let
+# `cd /usr && echo hi a\>& sudo rm -rf /opt/x` through (measured: ALLOW on
+# that draft, DENY on the pre-fix guard and here), because the rm then sat
+# inside the echo segment, where the rm-scope scan, keyed on the segment
+# command word, never saw it. `a\\>&b` (an even run) is the word `a\` and a
+# real redirect to `b`.
+#
+# MEASURED, pre-fix guard against this one over the 29 tests/hooks/test-guard-*.sh
+# suites (#8217 differential): no pre-existing assertion changed verdict. The
+# only flips are the 50 new #16846 rows in the write-confinement suite -- 45
+# allow -> deny, and 5 deny -> allow, each of those five a phantom (`tee /tmp/f
+# >&2` from the main checkout was denied for a write to `<main />`, the lone
+# `>` the cut left in the tee segment). Three consumers had to learn the
+# un-split token, all in extract_write_targets(): emit_redirs(), and the
+# numbered-fd and cp/mv operand exclusions, which until now saw a lone `>`.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
+# qsplit_gt_escaped(C, p) -- is the `>` at C[p] backslash-escaped, i.e. is the
+# run of backslashes immediately before it ODD? qsplit() consults it at the
+# `&` of a `>&`-shaped pair (#16846, see the header above). Walks the run
+# only: every other byte answers 0 at once.
+function qsplit_gt_escaped(C, p,   bs) {
+    bs = 0
+    while (p > 1 && C[p - 1] == "\\") { bs++; p-- }
+    return bs % 2
+}
 function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2309,6 +2351,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
                 if (ch == "&") {
                     if (C[k + 1] == "&") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
                     if (C[k + 1] == ">") { k++; continue }   # &> / &>> redirection (#16203, see header)
+                    if (C[k - 1] == ">" && !qsplit_gt_escaped(C, k - 1)) { k++; continue }   # >& / >& redirection (#16846, see header)
                     ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; k++; run = k; continue
                 }
                 if (ch == "|") {
@@ -2401,6 +2444,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
         if (c == "&") {
             if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
             if (i < n && C[i + 1] == ">") { i++; continue }   # &> / &>> redirection (#16203, see header)
+            if (C[i - 1] == ">" && !qsplit_gt_escaped(C, i - 1)) { i++; continue }   # >& / >& redirection (#16846, see header)
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
         }
         if (c == "|") {
@@ -11441,10 +11485,121 @@ _extract_write_targets_scan() {
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
+#
+# `>&` / `>>&` (#16846): the legacy combined redirect, with or without an fd
+# prefix (`2>&`, `{o}>&`). qsplit() no longer cuts the segment at its `&`, so
+# the operator reaches this scan as ONE token -- bare (`>&`, `2>&`), or
+# attached to its operand (`>&file`, `2>&1`) -- and none of the three
+# `^[0-9]*>>?` arms below matches it: the attached one refuses an operand that
+# begins with `&`, which is right for a file-descriptor operand and wrong for
+# a filename. The operand names a FILE unless it names a file DESCRIPTOR: a
+# word that is all digits after quote removal, or exactly `-`, is a dup or a
+# close (`2>&1`, `>&2`, `>& 2`, `>&"1"`) and writes nothing. Anything else is
+# opened for writing exactly as `>word` is -- bash does so for `>&word` and
+# `1>&word`, zsh for every fd and for `>>&word` -- so it is printed as a write
+# target and resolved like every other. A `$` operand therefore takes the
+# ordinary paths: one assigned in the same command resolves (`T=<main>/f; cat
+# src >&$T` denies naming the file), an unresolvable one fails closed
+# (#4921), the verdict `>$T` already gets (and `&>$T` takes with #16826). An
+# operand that is a process substitution is a WORD, not a file (#13814):
+# `>(tee F ...)` writes its own operands, any other `>(...)` writes no file.
+# Each new arm can only ADD a target -- those tokens matched nothing before
+# -- so no pre-existing verdict flips from deny to allow through them.
+# gtamp_names_file(word) -- does this operand of `>&` / `>>&` name a file?
+function gtamp_names_file(word,   w) {
+    if (word ~ /^>/) return 0                    # >(process substitution), or no word bash accepts
+    w = strip_cd_quoting(word)
+    if (w == "" || w == "-" || w ~ /^[0-9]+$/) return 0   # dup to fd / close: no file
+    return 1
+}
+# emit_tee_operands(cwd, j) -- the write targets of a `>(tee F ...)` process
+# substitution whose operator token is j: every operand up to the closing
+# parenthesis (#13814).
+function emit_tee_operands(cwd, j,   k, op, closed) {
+    for (k = j + 1; k <= m; k++) {
+        if (toks[k] == "") continue
+        op = toks[k]
+        closed = (op ~ /\)$/)
+        sub(/\)+$/, "", op)
+        if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
+        if (closed) break
+    }
+}
+# emit_gtamp_operand(cwd, teeat, word) -- judge ONE operand of `>&` / `>>&`
+# (#16846): `word` is the raw operand token, `teeat` the index of that token
+# (only read when the word is a `>(tee` substitution the token-START arms
+# never reach, i.e. glued to the operator itself).
+function emit_gtamp_operand(cwd, teeat, word) {
+    if (word == ">(tee") { emit_tee_operands(cwd, teeat); return }
+    if (gtamp_names_file(word)) print cwd SEP resolve_var_q(word)
+}
+# emit_glued_gtamp(cwd, j) -- `>&` / `>>&` GLUED to the word before it, inside
+# token j (`src>&MAIN/f`, `src>& MAIN/f`, `src>>&MAIN/f`), #16846. bash splits
+# `WORD>&target` at the operator just as it splits `WORD>target`, but the
+# whitespace split keeps it in ONE token, where no token-START arm sees it.
+# ADDITIVE: toks[] / mtoks[] are never rewritten, so the tee / sed -i / cp-mv
+# / mkdir operand loops keep the tokens they had -- really splitting a glued
+# token would hand cp/mv a new LAST operand and displace the destination.
+# Reads mtoks[j], so a `>` that is quoted data, or sits in `(( ))` / `[[ ]]`,
+# is a masked byte and can never match. Tracked in ONE forward walk
+# (per-character access is by ARRAY, never substr() -- the one-true-awk makes
+# each substr() walk the string, the O(n^2) hazard #16488/#16267 removed):
+#   * a backslash-escaped `>` (`a\>&b`): literal data, and qsplit() still
+#     splits at that `&`, so the shape does not normally arrive as one token;
+#   * inside an open `${` (`${x:->&2}`): ONE word to bash, data here. Only
+#     `${` opens the span and only `}` closes it -- a `{` with no `$` in front
+#     is a brace group or expansion, where bash DOES redirect.
+# A `>` not followed by `&`, and a run of three or more `>`, are not this
+# operator and are skipped; a later `>&` in the same token is another
+# redirection (`src>file>&x` writes both). A token ending in the operator
+# takes its operand from the next token, like the bare form.
+function emit_glued_gtamp(cwd, j,   mt, t, n, C, q, r, e, esc, op) {
+    mt = mtoks[j]; t = toks[j]
+    n = split(mt, C, "")    # C[q] is character q of mt; positions index t too
+    e = 0; esc = 0
+    for (q = 1; q <= n; q++) {
+        if (esc) { esc = 0; continue }
+        if (C[q] == "\\") { esc = 1; continue }
+        if (C[q] == "$" && q < n && C[q + 1] == "{") { e++; q++; continue }
+        if (C[q] == "}" && e > 0) { e--; continue }
+        if (e > 0 || C[q] != ">") continue
+        r = 1
+        while (q + r <= n && C[q + r] == ">") r++
+        if (r > 2 || C[q + r] != "&") { q += r - 1; continue }
+        q += r + 1               # q = first byte of the operand
+        if (q > n) {
+            # The operator ends the token: its operand is the next token
+            # (a `>(tee` one is judged by the token-START arm when the loop
+            # reaches it).
+            if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/ && \
+                gtamp_names_file(toks[j+1])) print cwd SEP resolve_var_q(toks[j+1])
+            return
+        }
+        emit_gtamp_operand(cwd, j, substr(t, q))
+        return
+    }
+}
 function emit_redirs(cwd,   j, k, mt, op, closed) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
+        # `>&` / `>>&`, BARE operator token (`>&`, `2>&`, `{o}>&`): the next
+        # token is its operand (#16846, see the header above). An operand
+        # starting with `&` is the spaced dup spelling, excluded as ever; a
+        # separate `>(tee` word is left for the `>(tee` arm below, which
+        # already judges its operands.
+        if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&$/) {
+            if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/ && \
+                gtamp_names_file(toks[j+1])) print cwd SEP resolve_var_q(toks[j+1])
+            continue
+        }
+        # `>&` / `>>&`, ATTACHED to its operand (`>&file`, `2>&1`, `{o}>&file`).
+        if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&[^ \t&(]/) {
+            op = toks[j]
+            sub(/^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&/, "", op)
+            emit_gtamp_operand(cwd, j, op)
+            continue
+        }
         if (mt ~ /^[0-9]*>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
@@ -11457,14 +11612,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Output process substitution into tee (`>(tee F ...)`,
             # #13814): not a file named `(tee`, but its operands ARE
             # write targets, so emit them to keep nested writes judged.
-            for (k = j + 1; k <= m; k++) {
-                if (toks[k] == "") continue
-                op = toks[k]
-                closed = (op ~ /\)$/)
-                sub(/\)+$/, "", op)
-                if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
-                if (closed) break
-            }
+            emit_tee_operands(cwd, j)
             continue
         }
         if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
@@ -11474,6 +11622,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             sub(/^[0-9]*>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
+        # `>&` / `>>&` glued to the word before it (#16846). Runs after the
+        # token-START arms: a token that begins with one of THOSE operators
+        # has been judged by them, and the walk skips every `>` that is not
+        # this operator, so nothing is judged twice.
+        if (index(mt, ">&") > 0) emit_glued_gtamp(cwd, j)
     }
 }
     BEGIN {
@@ -11924,7 +12077,22 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             delete numfd_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
-                if (mtoks[j] ~ /^[0-9]+>>?$/) {
+                # `>&` / `>>&` (#16846): a redirection operator like the two
+                # above, never a tee / sed -i / cp / mv file argument --
+                # neither the operator token nor, in the bare form, the ONE
+                # word it takes (a dup target, or the file `>&word` writes).
+                # qsplit() used to cut the segment at its `&`, which left a
+                # bare `>` here for the idiom loops to emit as a phantom
+                # target (`tee /tmp/f >&2` from the main checkout denied a
+                # write to `<main>/>`).
+                if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&$/) {
+                    numfd_redir[j] = 1
+                    if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
+                        numfd_redir[j+1] = 1
+                    }
+                } else if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&[^ \t&(]/) {
+                    numfd_redir[j] = 1
+                } else if (mtoks[j] ~ /^[0-9]+>>?$/) {
                     numfd_redir[j] = 1
                     if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
                         numfd_redir[j+1] = 1
@@ -12096,8 +12264,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # too (numfd_redir / emit_redirs() leave it: a dup-to-fd
                     # operand is no write TARGET) -- it is no cp/mv operand
                     # either. A bare operator that ends its segment consumes
-                    # nothing: qsplit() cuts at the `&` of `>&2` and the `|` of
-                    # `>|`, so each reaches here as a lone `>`.
+                    # nothing: qsplit() cuts at the `|` of `>|`, so that one
+                    # reaches here as a lone `>` (the `&` of `>&2` is matched
+                    # by the two tests below since #16846, which un-split it).
                     #
                     # The bare test runs FIRST and the attached one refuses a
                     # second `>`, for the same reason emit_redirs() does: `>>?`
@@ -12114,6 +12283,19 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # Skipping only REMOVES tokens from the operand list, so the
                     # real destination is what gets judged, and the redirect
                     # target itself is still emitted by emit_redirs().
+                    #
+                    # `>&` / `>>&` (#16846) reaches this scan as one token now
+                    # that qsplit() no longer cuts at its `&`: the same two
+                    # forms, with an fd or `{varname}` prefix -- bare (`2>& 1`,
+                    # `>& log`: the operator, then its ONE operand, a dup
+                    # target or a file) and attached (`2>&1`, `>&2`,
+                    # `>&file`). Without these two tests the last one would
+                    # displace the destination again (`cp src <main>/f 2>&1`).
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&$/) {
+                        if (j + 1 <= m && toks[j+1] != "") j++
+                        continue
+                    }
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&[^ \t&(]/) continue
                     if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
                         if (j + 1 <= m && toks[j+1] != "") j++
                         continue

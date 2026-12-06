@@ -855,6 +855,39 @@ assert_allow '#16203: spaced `& >` is a background & then a redirect-only comman
     'cd /usr && echo hi & >/dev/null && rm -f local-note' "$REPO_ROOT"
 assert_allow "#16203: \`2>&1 &\` — the fd-dup & is not followed by >, the real background & still splits" \
     'cd /usr && echo hi 2>&1 & rm -f local-note' "$REPO_ROOT"
+# #16846: the other order, `>&`. qsplit() used to cut at its `&` as if it were
+# the background operator, which left a lone `>` at the end of the redirected
+# segment; the dup-cut rule at the top of the segment loop compensated by
+# keeping the cd link across exactly that cut. The operator is no longer split,
+# so the link now simply survives the segment, and every verdict is unchanged.
+assert_deny_reason_matches "#16846: plain command redirected with >& keeps the cd link to the next rm" \
+    'cd /usr && echo hi >&/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16846: dup-to-fd '>&2' keeps the cd link to the next rm" \
+    'cd /usr && echo hi >&2 && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16846: spaced dup-to-fd '>& 2' keeps the cd link to the next rm" \
+    'cd /usr && echo hi >& 2 && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16846: rm written before its own >& redirect already denies" \
+    'cd /usr && rm -f local-note >&/dev/null && echo done' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16846: rm written before its own '2>&1' already denies" \
+    'cd /usr && rm -f local-note 2>&1 && echo done' '/usr/local-note$' "$REPO_ROOT"
+# Only an UNESCAPED `>` makes the `&` part of the redirect. After `a\>` it is
+# the real background operator and the rm behind it is still its own command
+# (the link is kept by the same dup-cut rule, so this denies as before). Had
+# qsplit() swallowed that `&` too, the rm would have hidden inside the echo
+# segment and ALLOWED.
+assert_deny_reason_matches "#16846 (control): an escaped > then & is a background operator; the rm behind it is still seen" \
+    'cd /usr && echo hi a\>& rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+# A genuine background `&` AFTER the whole redirect runs the list in a child
+# shell: the following rm resolves in the session cwd and allows.
+assert_allow "#16846: a background & after a >& redirect still drops the cd link" \
+    'cd /usr && echo hi >&/dev/null & rm -f local-note' "$REPO_ROOT"
+assert_allow "#16846: a background & after a dup-to-fd '>&2' still drops the cd link" \
+    'cd /usr && echo hi >&2 & rm -f local-note' "$REPO_ROOT"
+# The redirect on a subshell close: `)` does not leak in as a phantom operand.
+assert_allow "#16846: '(cd /usr) >&2' keeps the subshell cd contained" \
+    '(cd /usr) >&2 && rm -f local-note' "$REPO_ROOT"
+assert_allow "#16846: '(cd /usr) 2>&1' keeps the subshell cd contained" \
+    '(cd /usr) 2>&1 && rm -f local-note' "$REPO_ROOT"
 # The redirect now reaches rm_command_text() attached to the subshell close, so
 # that "redirection after )" test must know it: otherwise `)` leaks in as a
 # phantom operand, resolves under the cd'd directory and falsely denies an
