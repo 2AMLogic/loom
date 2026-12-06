@@ -512,6 +512,104 @@ assert_deny "cp-mv-continuation (aw) PIN: a > inside a \`…\` span is still a l
     "echo ${BTC}cat /tmp/a > $WT_REPO/pwned-aw.txt${BTC}" "$WT_DIR"
 
 echo ""
+echo -e "${YELLOW}--- qsplit() ANSI-C quoting: \\' inside a \$'…' span does not end it (#16844) ---${NC}"
+# =========================================================================
+#
+# Fourth sibling of the (p)-(y) / (aa)-(ak) / (al)-(aw) blocks, and the one
+# for the shell's THIRD quoting form. bash reads `$'…'` as ANSI-C quoting:
+# inside it a backslash escapes the next byte, `\'` included, so
+#
+#     echo $'a\'b'; psql -c 'DROP TABLE t'
+#
+# is ONE word (`a'b`), then a live `;`, then a real psql statement. qsplit()
+# modelled only single-/double-quote state, so the `\'` was taken as the
+# closer; the string's final `'` then re-opened a span that ran to the NEXT
+# `'` in the command -- the opening quote of `'DROP TABLE t'` -- and the `;`
+# between them was copied as quoted data. No statement boundary was emitted,
+# the psql never reached toks[1], and a catastrophic DENY became a silent
+# ALLOW. Same fail-OPEN outcome as (p)-(t) and (aa)-(ad): a deleted
+# statement boundary hides the next statement's command word.
+#
+# qsplit() is SHARED. The same lost boundary feeds extract_rm_targets(),
+# parse_force_ops(), sql_ddl_exec_match() and the rest, so this block pins the
+# fix at consumers OTHER than the cp / mv / sed -i / mkdir branches: the
+# catastrophic tier and the force-op tier. Whether a restored boundary then
+# lets those four branches see their command word also depends on mask_ws(),
+# which has its own ANSI-C fix in #16834; the write-confinement rows sit on
+# top of that one, in test-guard-destructive-write-confinement.sh.
+#
+# DIRECTION (why these cases are not optional): same as (aa)-(ak). Extending
+# a span to its real closer makes MORE text inert -- the fail-OPEN direction
+# in general. It is the correct parse, but every flip it is allowed to make
+# and every verdict it must NOT touch is pinned below.
+#
+# NOT modelled, on purpose: `$"…"` locale quoting, and ANSI-C inside a
+# backtick span (the masks there track a separate quote state).
+DOL='$'    # one literal dollar sign; ${DOL}${SQC} spells an ANSI-C opening $'
+
+# --- SAFETY (ax): the reported shape at the catastrophic tier. The `\'` is
+# escaped DATA and the span's real closer is the quote after `b`, so the `;`
+# after it is a LIVE separator and the psql statement is its own -> must
+# DENY. Allowed before #16844.
+assert_deny "cp-mv-continuation (ax) SAFETY: \\' inside a \$'…' span does not end it; ;-joined DROP TABLE still denies" \
+    "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
+
+# --- SAFETY (ay): same via mysql / DROP DATABASE, and via the protected-
+# system-path rm -- both hard denies that were equally silent before.
+assert_deny "cp-mv-continuation (ay) SAFETY: \\' inside a \$'…' span; ;-joined DROP DATABASE still denies" \
+    "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; mysql -e ${SQC}DROP DATABASE d${SQC}" "$TEST_REPO"
+assert_deny "cp-mv-continuation (az) SAFETY: \\' inside a \$'…' span; ;-joined rm on a protected system path still denies" \
+    "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; rm -rf ${SQC}/etc${SQC}" "$TEST_REPO"
+
+# --- SAFETY (ba): the force-op tier. parse_force_ops() reads the same
+# segments; with the boundary lost the push was never a command word at all.
+assert_ask "cp-mv-continuation (ba) SAFETY: \\' inside a \$'…' span; ;-joined force push still asks" \
+    "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; git push --force ${SQC}origin main${SQC}" "$TEST_REPO"
+
+# --- CONTROL (bb)/(bc): the identical statement with NO escaped quote. Both
+# denied/asked before #16844 and must keep doing so -- the rows that prove
+# (ax)-(ba) are about the escaped quote and nothing else. (bc) is the issue's
+# own control row: an ANSI-C span with no `\'` in it was already right.
+assert_deny "cp-mv-continuation (bb) CONTROL: no ANSI-C quoting at all -> deny (unchanged baseline)" \
+    "echo ab; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
+assert_deny "cp-mv-continuation (bc) CONTROL: an ANSI-C span with NO escaped quote -> deny (unchanged baseline)" \
+    "echo ${DOL}${SQC}ab${SQC}; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
+
+# --- (bd) FALSE POSITIVE REMOVED: here the `;` and the catastrophic phrase
+# really ARE data inside ONE ANSI-C span (every inner quote is escaped), so
+# real bash runs a single echo and nothing else -> allow. Before #16844 the
+# span ended at the first `\'`, the `;` went live and the phrase was denied.
+# Asserting it is what proves the fix did not turn every ANSI-C span into
+# live text.
+assert_allow "cp-mv-continuation (bd) SAFETY: a ; and a catastrophic phrase that are DATA inside one \$'…' span -> allow" \
+    "echo ${DOL}${SQC}a${BS1}${SQC}b; psql -c ${BS1}${SQC}DROP TABLE t${BS1}${SQC}${SQC}" "$TEST_REPO"
+
+# --- (bg)/(bh) FALSE POSITIVE REMOVED (#16885): a recognised ANSI-C span is
+# inert to bash, so a `$(...)` or backtick inside it is literal data and must
+# not make the `;` separators inside the span live. Both spellings.
+assert_allow "cp-mv-continuation (bg) SAFETY: literal ; and \$(…) inside one \$'…' span (escaped quote) stay inert -> allow" \
+    "printf ${SQC}%s${BS1}n${SQC} ${DOL}${SQC}Docs; psql -c DROP TABLE t; don${BS1}${SQC}t expand ${DOL}(example)${SQC}" "$TEST_REPO"
+assert_allow "cp-mv-continuation (bh) SAFETY: literal ; and backtick text inside one \$'…' span (escaped quote) stay inert -> allow" \
+    "printf ${SQC}%s${BS1}n${SQC} ${DOL}${SQC}Docs; psql -c DROP TABLE t; don${BS1}${SQC}t expand \`example\`${SQC}" "$TEST_REPO"
+
+# --- (be) UNCHANGED-VERDICT PIN, genuinely unterminated: no `'` ever closes
+# the ANSI-C span (bash reports "unexpected EOF" and runs NOTHING). The
+# closer scan must not borrow a later quote to end the span and then go on to
+# treat the `;` as inert: the whole input falls back to the pre-fix
+# separator-active parse, so this keeps the DENY it had before #16844.
+assert_deny "cp-mv-continuation (be) PIN: unterminated \$'…\\' -- unrunnable by bash, verdict unchanged -> deny" \
+    "echo ${DOL}${SQC}a${BS1}${SQC}b; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
+
+# --- (bf) UNCHANGED-VERDICT PIN, the other unterminated shape: the ANSI-C
+# span closes and the `;` is live, but a LATER quote is left open (the psql
+# argument is never closed). bash runs nothing here either. Before #16844 the
+# lost boundary made this an ALLOW; the unterminated fallback keeps exactly
+# that verdict rather than a new one -- the same discipline (ak) and (at)
+# pin for #8166 and #8211.
+assert_allow "cp-mv-continuation (bf) PIN: a later unterminated quote -- unrunnable by bash, verdict unchanged -> allow" \
+    "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; psql -c ${SQC}DROP TABLE t" "$TEST_REPO"
+
+echo ""
 
 # =========================================================================
 
