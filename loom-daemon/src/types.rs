@@ -47,9 +47,6 @@ pub enum Request {
         id: TerminalId,
         data: String,
     },
-    CheckSessionHealth {
-        id: TerminalId,
-    },
     // ========================================================================
     // Sweep Registry Requests (Issue #3452 — Phase A of #3449)
     // ========================================================================
@@ -551,9 +548,6 @@ pub enum Response {
     InputSent {
         input_id: i64,
         before_commit: Option<String>,
-    },
-    SessionHealth {
-        has_session: bool,
     },
     Success,
     // ========================================================================
@@ -1918,8 +1912,6 @@ pub use dispatch_plan::{
     DispatchPlanContext, PlanGate, PlanKey, PlanShard, PlanSlots, PlanState, PlanStep, RowPlan,
     PLAN_SCOPE,
 };
-mod fleet_plan;
-pub use fleet_plan::{FleetPlan, FleetPlanItem, FleetPlanObservation, HostPlan, HostPlanRow};
 pub(crate) mod work_finder_tick;
 pub use work_finder_tick::{CapView, CapacityWait, WorkFinderTickSummary};
 
