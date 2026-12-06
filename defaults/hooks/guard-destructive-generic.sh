@@ -12026,6 +12026,22 @@ function pushd_word_class(tok,   u, r) {
     r = resolve_var(u)
     return (r != u) ? strip_cd_quoting(r) : u
 }
+# pushd_quoted_literal(tok) -- 1 when the RAW word is ONE fully quoted span
+# whose content the shell cannot expand or split: a single-quoted span, or a
+# double-quoted one with no `$`, backtick or backslash. `pushd "build
+# artifacts"` enters one literal directory name whatever characters it holds,
+# so it is as provable as a plain word (#17013 review).
+function pushd_quoted_literal(tok,   q, n, body, sq, dq) {
+    sq = sprintf("%c", 39); dq = sprintf("%c", 34)
+    n = length(tok)
+    if (n < 3) return 0
+    q = substr(tok, 1, 1)
+    if ((q != sq && q != dq) || substr(tok, n, 1) != q) return 0
+    body = substr(tok, 2, n - 2)
+    if (index(body, q) > 0 || index(body, "\n") > 0) return 0
+    if (q == dq && (index(body, "$") > 0 || index(body, "`") > 0 || index(body, "\\") > 0)) return 0
+    return 1
+}
 # pushd_apply() -- fold the list pushd_parse() gathered into the cwd / stack
 # model. Returns 1 when bash changes directory to PD_WORD (the ordinary
 # `pushd DIR`: the saved cwd is pushed here, the caller resolves PD_WORD
@@ -12069,7 +12085,8 @@ function pushd_apply(   pdw, pdplain) {
         return 0
     }
     pdplain = (pdw != "" && pdw != "-" && \
-               (index(pdw, "/") > 0 || pdw ~ /^[-+A-Za-z0-9._~@,%:=]+$/))
+               (index(pdw, "/") > 0 || pdw ~ /^[-+A-Za-z0-9._~@,%:=]+$/ || \
+                pushd_quoted_literal(PD_WORD)))
     # `-n` never changes directory, whatever the word is.
     if (PD_NOCD) {
         if (pdplain && !PD_EXTRA) return 2
@@ -12492,7 +12509,16 @@ function pushd_apply(   pdw, pdplain) {
                 # puts it on the stack, right under the top entry, and never
                 # changes directory -- so the resolved directory becomes the
                 # next entry a `popd` restores, and the cwd is given back.
-                if (ispd && pd_kind == 2) { pd_depth++; pd_stack[pd_depth] = curcwd; curcwd = pd_saved }
+                # A RELATIVE directory stays relative on the shell stack and is
+                # resolved against the cwd at POP time, not push time, so the entry
+                # this scan resolved now is not what a later popd restores unless
+                # the word is absolute: record the unknown cwd for it instead.
+                if (ispd && pd_kind == 2) {
+                    pd_depth++
+                    pdabs = (pushd_word_class(PD_WORD) ~ /^\//) || (PD_WORD ~ /^~/)
+                    pd_stack[pd_depth] = pdabs ? curcwd : UNK
+                    curcwd = pd_saved
+                }
                 continue
             }
 

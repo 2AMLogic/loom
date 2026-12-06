@@ -3150,6 +3150,25 @@ assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pop
     "pushd -n +1 >/dev/null; popd >/dev/null; echo hi > probe.txt" \
     'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
 
+# 5b. (review of #17040) A RELATIVE `pushd -n DIR` entry stays relative on the
+#     shell stack and is resolved against the cwd at POP time, so popping it
+#     after an intervening cd does not land where the push-time join says:
+#     the cwd is unknown, and a relative write fails closed.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -n src; cd /tmp; popd (relative entry resolved at pop time) denies as unknown-cwd" \
+    "pushd -n src >/dev/null; cd $_C17013_TMP; popd >/dev/null; echo hi > result.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -n src; popd then a relative write denies as unknown-cwd" \
+    "pushd -n src >/dev/null; popd >/dev/null; echo hi > result.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+# 5c. A quoted word is one literal directory name, spaces included.
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd \"build artifacts\" (double-quoted literal with a space) then a relative write allows" \
+    "pushd \"build artifacts\" && echo ok > result.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): CWD=linked worktree, pushd 'build artifacts' (single-quoted literal with a space) then a relative write allows" \
+    "pushd 'build artifacts' && echo ok > result.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd \"\$D x\" (expandable quoted word) still denies as unknown-cwd" \
+    "pushd \"\$D x\" && echo ok > result.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+
 # 6. A list this guard cannot read fails closed: an option it does not know
 #    (bash: usage error; another shell may cd), a second positional word
 #    (bash 5.2 rejects it; this guard does not rely on every shell doing
