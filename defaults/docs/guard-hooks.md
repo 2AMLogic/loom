@@ -1353,6 +1353,33 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**A double-quoted command substitution is not quoted data (issue #16823).**
+`"$( cmd )"` runs `cmd` exactly as `$( cmd )` does — the double quotes only
+join the captured output into one word — but the write-target scan read it
+with two blind spots: `mask_gt()` masks every `>` inside a double-quoted span
+(it is data *for the outer shell*), and the tee / sed -i / cp / mv / mkdir
+idioms key on the command word of a `;`/`&`/`|`-delimited segment, which
+`$(`…`)` is not. So `echo "$(cat > <main>/evil.sh)"` and
+`echo "$(cp /tmp/src.txt <main>/evil.sh)"` produced no write target at all
+from a worktree cwd, while the same bytes unquoted were denied: the double
+quotes alone turned the deny into an allow. `extract_write_targets()` now
+runs a third independent pass over the inner text of every live substitution
+that has a double-quoted ancestor (`dq_subst_spans()`), so the inner command
+is the command word of its own segment and is judged exactly as the bare form
+is — including through the outer command's same-command variable assignments,
+which the pass carries along, so `D=/tmp/out; X="$(cat > "$D/f")"` allows
+exactly as its unquoted spelling does. Three deliberate exclusions.
+Arithmetic (`"$(( x > 0 ))"`) is not a span, because its `>` is a comparison.
+A heredoc body is never read as code: a quoted-delimiter body fed to a shell
+(`bash <<'EOF'`) is walked as its own program, and every other body is left to
+the #8035 pass or is inert, so prose that merely quotes the idiom stays
+allowed. And the plain unquoted `$(cp …)` form is unchanged — its unquoted `>`
+was already seen, and its command-word idioms remain a known gap. The pass has
+the same two limits as #8035: it is purely additive, and it starts from the
+original cwd, so a *relative* target behind an outer `cd`
+(`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
+Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.
