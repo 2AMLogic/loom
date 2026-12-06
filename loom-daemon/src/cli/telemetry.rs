@@ -40,6 +40,8 @@ mod telemetry_join;
 mod telemetry_live;
 #[path = "telemetry_overhead.rs"]
 mod telemetry_overhead;
+#[path = "telemetry_query.rs"]
+mod telemetry_query;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum TelemetryCommand {
@@ -63,6 +65,12 @@ pub(crate) enum TelemetryCommand {
     /// merge-risk self-release confidence breakout, through the
     /// telemetry-reader. Fails closed on an unset or unreachable reader.
     TelemetryHoldTransitions(telemetry_hold_transitions::HoldTransitionsArgs),
+    /// Run one read-only SQL statement through the telemetry-reader (Issue
+    /// #16173): `--sql`/`--sql-file`, bound `--param NAME=VALUE`, and the
+    /// reader's credential from an owner-only headers file, never argv.
+    /// Prints the response body; fails closed on an unset reader or a
+    /// refused headers file.
+    TelemetryQuery(telemetry_query::QueryArgs),
     /// Report transport capabilities of this installed binary without reading configuration.
     TelemetryCapabilities {
         /// Fail when this artifact cannot export OTLP.
@@ -179,6 +187,7 @@ impl TelemetryCommand {
             TelemetryCommand::TelemetryExport(args) => args.run().await,
             TelemetryCommand::TelemetryJoin(args) => args.run().await,
             TelemetryCommand::TelemetryHoldTransitions(args) => args.run(),
+            TelemetryCommand::TelemetryQuery(args) => args.run(),
             // The OTLP exporter is compiled unconditionally (#10700), so
             // `otlp` is always `true` and `--require-otlp` always passes. The
             // flag stays so build/roll probes (`daemon-build.sh`,

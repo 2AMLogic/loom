@@ -156,6 +156,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.discovery.live_reads.landed",
     "loom.discovery.live_reads.markers",
     "loom.discovery.live_reads.ci",
+    // #16781: drawn Judge steps that carried inputs, and why the rest did
+    // not (`ops::dispatch_facts::judge_input_attributes`).
+    "loom.dispatch.judge_inputs.set",
+    "loom.dispatch.judge_inputs.skip.backend_direct",
+    "loom.dispatch.judge_inputs.skip.no_checks",
+    "loom.dispatch.judge_inputs.skip.checks_undecided",
+    "loom.dispatch.judge_inputs.skip.no_row",
+    "loom.dispatch.judge_inputs.skip.no_head",
+    "loom.dispatch.judge_inputs.skip.no_listing",
+    "loom.dispatch.judge_inputs.skip.count_mismatch",
+    "loom.dispatch.judge_inputs.skip.untrusted_listing",
+    "loom.dispatch.judge_inputs.skip.incomplete",
+    "loom.dispatch.judge_inputs.skip.second_review",
     "loom.discovery.stale_repos",
     "loom.discovery.oldest_watermark_age_secs",
     // #14738: one actual workspace-resync release tag lookup.
@@ -244,6 +257,13 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.step.model_configured",
     "loom.step.model_fallback_from",
     "loom.step.model_fallback_reason",
+    "loom.step.ci_head_sha",
+    "loom.step.ci_state",
+    "loom.step.ci_settled_red",
+    "loom.step.ci_check_runs",
+    "loom.step.ci_statuses",
+    "loom.step.ci_pending_rows",
+    "loom.step.ci_cache_hit",
     // #12957: the item's story points, on `loom.dispatch.step` and on the
     // step's `loom.sweep` close (the key `sweep.started` already exports).
     "loom.story_points",

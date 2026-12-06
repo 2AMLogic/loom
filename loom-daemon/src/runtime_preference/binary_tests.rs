@@ -92,6 +92,7 @@ fn marker(resolution: Resolution<ResolvedRuntime>) -> String {
         resolution,
         backstop: None,
         draw: None,
+        escalation: None,
     }
     .marker_line()
     .unwrap()

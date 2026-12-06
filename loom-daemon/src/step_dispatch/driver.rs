@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
@@ -23,6 +23,7 @@ use super::item_draw::{weigh, Exclusion, ItemWeights, PoolKnobs, WeighContext};
 use super::stage_entry::{default_cache_path, StageEntryProvider, DEFAULT_EVENTS_BUDGET};
 use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, StepWorkspace};
 use crate::forge_bucket_book::{self, BucketKey};
+use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest, StepSpawnTimings};
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::ops::{MetricName, MetricPoint};
@@ -95,7 +96,20 @@ pub fn shape_pool(
     };
     if listing.fixes_only {
         weighing.pool.retain(|c| {
-            c.item.lane == Lane::RedMain || !matches!(c.step, Step::Builder | Step::ChampionMerge)
+            if c.item.lane == Lane::RedMain
+                || !matches!(c.step, Step::Builder | Step::ChampionMerge)
+            {
+                return true;
+            }
+            *weighing.excluded.entry(Exclusion::RedMainOnly).or_default() += 1;
+            weighing
+                .excluded_items
+                .push(super::item_draw::ExcludedItem {
+                    item: c.item.clone(),
+                    exclusion: Exclusion::RedMainOnly,
+                    gate_until: None,
+                });
+            false
         });
     }
     held
@@ -155,6 +169,10 @@ pub struct StepDriver {
     requests: Option<crate::fleet_dispatch::request::Loop>,
     /// Reports stale-draw claim refusals to the mirror (#12318).
     recheck: crate::discovery::recheck::Shared,
+    /// The Champion merge ladder's last word on each PR it kept out of the
+    /// pool or let back in, by `(repo, PR)` (#16798): a line is logged when
+    /// that word changes, then the PR stays quiet.
+    champion_gates: HashMap<(String, u32), String>,
 }
 
 impl Default for StepDriver {
@@ -166,6 +184,7 @@ impl Default for StepDriver {
             starvation: Starvation::default(),
             requests: None,
             recheck: crate::discovery::recheck::Shared::default(),
+            champion_gates: HashMap::new(),
         }
     }
 }
@@ -388,6 +407,7 @@ pub(crate) fn probe_exhausted_roles(
     let probe = DispatchContext {
         intent: Intent::Probe,
         role_tick: true,
+        escalation: None,
     };
     // Private-account health is shared by this workspace's mutable roles.
     // Their draw tables, active attempts and operator pins are role-specific.
@@ -453,7 +473,123 @@ pub(crate) fn occupancy(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
     reg.occupied_issues().len()
 }
 
+/// Exclusions are known after shaping. For an off-head rung, the final
+/// queue row tells us whether Champion actually ran or which gate refused it.
+#[derive(Default)]
+struct ChampionGates {
+    messages: HashMap<u32, String>,
+    lifted_heads: HashMap<u32, String>,
+}
+
+impl ChampionGates {
+    fn from_weighing(
+        now: DateTime<Utc>,
+        gathered: &super::gather::Gathered,
+        cooldowns: &super::outcome_ledger::StepCooldowns,
+        weighing: &super::item_draw::Weighing,
+    ) -> Self {
+        use crate::work_finder::step_item::ItemState;
+
+        let head_of = |pr: u32| gathered.heads.get(&pr).map_or("unknown", String::as_str);
+        let mut messages = HashMap::new();
+        for e in &weighing.excluded_items {
+            let Some(pr) = e.item.pr else { continue };
+            // A classifier pass has no step or target, but still names the PR.
+            let champion = match e.item.step() {
+                Some(step) => StepRole::from(step) == StepRole::ChampionMerge,
+                None if e.item.state == ItemState::SharedPr => false,
+                None => {
+                    matches!(e.item.state, ItemState::Approved | ItemState::Held)
+                        || gathered.reevals.contains_key(&pr)
+                }
+            };
+            if !champion {
+                continue;
+            }
+            let reason = if e.exclusion == Exclusion::CoolingDown {
+                let cause = match cooldowns.cause(pr, StepRole::ChampionMerge) {
+                    Some(cause) => format!("{} cooldown", cause.as_str()),
+                    None => gathered
+                        .reevals
+                        .get(&pr)
+                        .filter(|r| {
+                            r.binds_at(gathered.heads.get(&pr).map(String::as_str))
+                                && Some(r.due_at(now)) == e.gate_until
+                        })
+                        .map_or_else(
+                            || "cooldown".into(),
+                            |r| format!("re-evaluation ladder rung {}", r.rung),
+                        ),
+                };
+                match e.gate_until {
+                    Some(until) => format!(
+                        "{cause} holds until {}",
+                        until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    ),
+                    None => cause,
+                }
+            } else {
+                e.exclusion.as_str().to_owned()
+            };
+            messages.insert(
+                pr,
+                format!("champion_merge not drawn at head {}: {reason} (#16798)", head_of(pr)),
+            );
+        }
+        let lifted_heads = gathered
+            .reevals
+            .iter()
+            .filter_map(|(&pr, rung)| {
+                let head = gathered.heads.get(&pr)?;
+                (!rung.binds_at(Some(head))).then(|| (pr, head.clone()))
+            })
+            .collect();
+        Self {
+            messages,
+            lifted_heads,
+        }
+    }
+
+    fn finish_draw(
+        &mut self,
+        pr: u32,
+        disposition: crate::types::QueueDisposition,
+        detail: Option<&str>,
+    ) {
+        let Some(head) = self.lifted_heads.remove(&pr) else {
+            return;
+        };
+        let message = if disposition == crate::types::QueueDisposition::Dispatched {
+            format!(
+                "champion_merge dispatched at head {head} after the previous rung lifted (#16798)"
+            )
+        } else {
+            let reason = detail.unwrap_or_else(|| disposition.as_str());
+            format!("champion_merge deferred at head {head}: {reason} (#16798)")
+        };
+        self.messages.insert(pr, message);
+    }
+}
+
 impl StepDriver {
+    /// Publish one message per PR when its final decision changes.
+    fn note_champion_gate(
+        &mut self,
+        repo: &str,
+        gates: ChampionGates,
+        mut emit: impl FnMut(u32, &str),
+    ) {
+        self.champion_gates
+            .retain(|(slug, pr), _| slug != repo || gates.messages.contains_key(pr));
+        for (pr, gate) in gates.messages {
+            let key = (repo.to_string(), pr);
+            if self.champion_gates.get(&key) != Some(&gate) {
+                emit(pr, &gate);
+                self.champion_gates.insert(key, gate);
+            }
+        }
+    }
+
     /// Report this tick's capacity to the work-request loop and, when it is
     /// due, ask the captain for items (#12817). The loop's own schedule
     /// decides whether a request goes out (capacity-driven, backed off on
@@ -508,6 +644,7 @@ impl StepDriver {
         let occupied: Vec<usize> = registries.iter().map(occupancy).collect();
         let held_capabilities = crate::capability::held_capabilities();
         let mut workspaces = Vec::new();
+        let mut champion_gates = HashMap::new();
         // Per workspace: (idx, failed listing, listing state, Builders held).
         let mut notes: Vec<(usize, Option<anyhow::Error>, Option<ListingState>, usize)> =
             Vec::new();
@@ -682,7 +819,7 @@ impl StepDriver {
                 let reg = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (reg.step_cooldowns(now), reg.draw_claims())
+                (reg.step_cooldowns_at_heads(now, &gathered.heads), reg.draw_claims())
             };
             // #13026: read each tick, so a change needs no roll.
             claims.merge_concurrency = crate::config_resolver::champion_merge_concurrency(root);
@@ -739,6 +876,13 @@ impl StepDriver {
             // items leave the pool.
             let in_flight = claims.items.len();
             let held = shape_pool(&mut weighing, &claims, listing);
+            champion_gates.insert(
+                idx,
+                (
+                    repo.clone(),
+                    ChampionGates::from_weighing(now, &gathered, &ctx.cooldowns, &weighing),
+                ),
+            );
             // #13029: the merge lane's per-PR waits, from what the shape just did.
             crate::observability::lane_wait::observe(&repo, &weighing, &claims);
             if held > 0 {
@@ -873,6 +1017,21 @@ impl StepDriver {
         }
         let draw_total = draw_started.elapsed();
         let mut report = result.report;
+        for row in &report.queue {
+            if row.step.map(StepRole::from) != Some(StepRole::ChampionMerge) {
+                continue;
+            }
+            if let (Some((_, gates)), Some(disposition)) =
+                (champion_gates.get_mut(&row.key.workspace_idx), row.disposition)
+            {
+                gates.finish_draw(row.key.number, disposition, row.detail.as_deref());
+            }
+        }
+        for (_, (repo, gates)) in champion_gates {
+            self.note_champion_gate(&repo, gates, |pr, gate| {
+                log::info!("work_finder: {repo}: #{pr} {gate}");
+            });
+        }
         report.gather = Some(gather);
         report.discovery = Some(snapshot.stats());
         report.phases = Some(TickPhases {

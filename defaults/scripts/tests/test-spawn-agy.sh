@@ -191,8 +191,9 @@ fi
 # A fake repo with the adapter chain installed at `.loom/scripts/` — the layout
 # of a real consumer install, the same fixture shape as
 # test-spawn-generic-launch.sh (#8700): spawn-generic-launch.sh resolves the
-# manifest root from its OWN location, so the installed copy and the manifests
-# must be one tree.
+# manifest root through lib/repo-root.sh (#16397: $LOOM_PROJECT_ROOT, else the
+# cwd's git root), and every launch below runs with its cwd here, so the
+# resolved root and the manifests are one tree.
 FAKE_ROOT="$TMPROOT/fakerepo"
 mkdir -p "$FAKE_ROOT/.loom/runtimes" "$FAKE_ROOT/.loom/scripts"
 git init -q "$FAKE_ROOT" >/dev/null 2>&1 || {
@@ -704,6 +705,10 @@ expect_profile development-worker worker "the development-worker alias, admitted
 expect_profile pr-fixer worker "the pr-fixer alias, admitted against Doctor's manifest"
 expect_profile sweep-lifecycle worker "a sweep-lifecycle launch, admitted against Builder's manifest"
 expect_profile Builder worker "a role name matched case-insensitively"
+mkdir -p "$FAKE_ROOT/.loom-project/roles"
+printf '{"runtimeRequirements":["loomControl"]}\n' > "$FAKE_ROOT/.loom-project/roles/curator.json"
+AGY_TEST_WORKSPACE="$FAKE_ROOT" expect_profile curator worker "the project role manifest takes precedence"
+rm "$FAKE_ROOT/.loom-project/roles/curator.json"
 expect_profile curator read-only "Curator (no runtimeRequirements)"
 expect_profile guide read-only "Guide (no runtimeRequirements)"
 expect_profile architect read-only "Architect (no runtimeRequirements)"

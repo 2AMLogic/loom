@@ -126,6 +126,8 @@ impl SweepRegistry {
                 refusal.claim.as_deref(),
                 refusal.assignment_id.as_deref(),
                 refusal.captain.as_deref(),
+                refusal.ci_gate.as_deref(),
+                refusal.escalation.as_deref(),
             );
             log::info!(
                 "sweep_registry: {} step on #{} not spawned — {refusal}",
@@ -143,7 +145,8 @@ impl SweepRegistry {
             }
             reg.config.clone()
         };
-        match blocking(|| captain_claim(&config.workspace_root, item, role)) {
+        let inputs = request.inputs.clone();
+        match blocking(|| captain_claim(&config.workspace_root, item, role, inputs.as_ref())) {
             Ok(Some(granted)) => {
                 let _ = grant.set(granted);
             }
@@ -158,12 +161,32 @@ impl SweepRegistry {
         let target = (role == StepRole::Builder)
             .then(|| locked(registry).open_pr_listing_target())
             .flatten();
-        if let Some(pr) = target.and_then(|t| blocking(|| landed_at_spawn(&t, item))) {
+        let landed = target
+            .as_ref()
+            .and_then(|t| blocking(|| landed_at_spawn(t, item)));
+        if let Some(pr) = landed {
             lap(&mut timings.resolve);
             locked(registry).hold_landed_builder(item);
             return Err(refuse(landed_refusal(item, pr)));
         }
-        let resolved = blocking(|| Self::resolve_step_launch(&config, role, &kind));
+        // #16802: an issue whose streak of failed GLM-route Builder attempts
+        // reached the threshold draws on Codex. The streak is read under the
+        // lock, the issue inputs that can reset it with the lock released.
+        let escalation =
+            if role == StepRole::Builder && locked(registry).builder_escalation_pending(item) {
+                let inputs = target
+                    .as_ref()
+                    .map_or_else(glm_escalation::Inputs::default, |t| {
+                        blocking(|| glm_escalation::inputs_at(&t.0, &t.1, &t.2, item))
+                    });
+                let escalation = locked(registry).resolve_builder_escalation(item, &inputs);
+                note_builder_escalation(item, escalation.as_ref());
+                escalation
+            } else {
+                None
+            };
+        let resolved =
+            blocking(|| Self::resolve_step_launch(&config, role, &kind, escalation.as_ref()));
         lap(&mut timings.resolve);
         let launch = match resolved {
             Ok(launch) => launch,
@@ -183,12 +206,16 @@ impl SweepRegistry {
         // A Judge step whose head's CI still runs is refused here (#15972):
         // after the launch admission (a busy seat makes no forge call), before
         // any lock, claim or session.
-        if role == StepRole::Judge {
+        let ci_gate = (role == StepRole::Judge).then(|| {
             let target = locked(registry).open_pr_listing_target();
-            if let Some(head) = target.and_then(|t| blocking(|| ci_pending_at_spawn(&t, item))) {
-                return Err(refuse(ci_pending_refusal(item, &head)));
-            }
+            Box::new(blocking(|| {
+                target.map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, item))
+            }))
+        });
+        if let Some(head) = ci_gate.as_ref().and_then(|reading| reading.pending_head()) {
+            return Err(refuse(ci_pending_refusal(item, head).with_ci_gate(ci_gate)));
         }
+        let refuse = |refusal: StepRefusal| refuse(refusal.with_ci_gate(ci_gate.clone()));
         let sweep_id = generate_sweep_id(&kind);
         // Every forge call below (lock, claim, pre-claim) is made for this
         // sweep: stamp its `invoke github` spans (#13171). `blocking` stays
@@ -254,6 +281,7 @@ impl SweepRegistry {
         };
         prepared.claim = claim;
         prepared.assignment = grant.get().cloned();
+        prepared.ci_gate = ci_gate;
         let (token_name, runtime, death) = blocking(|| {
             poll_and_classify_spawned_child(
                 &mut prepared.child,

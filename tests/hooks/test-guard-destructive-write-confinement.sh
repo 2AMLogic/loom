@@ -1270,20 +1270,24 @@ echo hi > README.md" "$WT_REPO"
 rm -rf "$LOOM_ISSUE7294_OUTSIDE"
 
 # -------------------------------------------------------------------------
-# ADR-0016 / #6253 (Epic #6172 Phase 2): formalized, citable ambiguity
-# contract for the same-command literal-assignment resolver
-# (record_assign()/resolve_var(), #4881, ~lines 1608-1686). This resolver is
-# the ONE sanctioned mechanism (ADR-0016 "Decision") for converting an
-# otherwise-unresolvable `$VAR`-rooted write target into a known one — no
-# shell AST/general parser, and (per the "Explicitly does NOT do" section)
-# NO control-flow-scoped inference (loops, conditionals, case statements,
-# function bodies) of any kind. The behavior pinned below already existed
-# before this section was added (verified directly against `record_assign`/
-# `resolve_var`'s own code) — this section makes it an EXPLICIT, named
-# contract per the ADR's "Ambiguity behavior" table, rather than leaving it
-# implicit. A future change that makes any of these DENY assertions start
-# failing is reintroducing exactly the ambiguity-resolution risk this ADR
-# argues against; it is not simply "more coverage."
+# ADR-0016 / #6253 (Epic #6172 Phase 2; amended 2026-12-02 by #15453):
+# formalized, citable ambiguity contract for the same-command
+# literal-assignment resolver (record_assign()/resolve_var(), #4881, ~lines
+# 1608-1686). This resolver is the ONE sanctioned mechanism (ADR-0016
+# "Decision") for converting an otherwise-unresolvable `$VAR`-rooted or
+# directory-bearing write target into a known one — no shell AST/general
+# parser, and NO control-flow-scoped inference for root/directory paths or
+# `do...done` body-boundary scanning (ADR-0016's 2026-12-02 amendment, #15453,
+# carves out only a whole-command all-bindings `/`-free leaf under an
+# already-literal non-protected `/tmp/<dir>` with no `ln` —
+# `wt_write_tmp_cwd_loop_var_safe()`, #12285, tested below). The behavior
+# pinned below already existed before this section was added (verified
+# directly against `record_assign`/`resolve_var`'s own code) — this section
+# makes it an EXPLICIT, named contract per the ADR's "Ambiguity behavior"
+# table, rather than leaving it implicit. A future change that makes any of
+# these DENY assertions start failing is reintroducing exactly the
+# ambiguity-resolution risk this ADR argues against; it is not simply "more
+# coverage."
 AMBIG_OUTSIDE=$(mktemp -d)
 
 # (a) CONFLICTING same-name assignment -> record_assign() poisons the name to
@@ -1324,22 +1328,24 @@ rm -rf "$AMBIG_OUTSIDE"
 
 # -------------------------------------------------------------------------
 # Permanent regression coverage for PR #5397's three Judge-confirmed
-# bypasses (#6253, ADR-0016 Phase 2 follow-on item 6). #5397 attempted a
-# narrow carve-out (`_wt_scan_forloop_binding()`) that inferred a `$VAR`'s
-# bound value set from an enclosing `for VAR in tok1 tok2; do` construct --
-# categorically different from the same-command LITERAL-ASSIGNMENT
-# resolution pinned above, because it tried to infer a value from
-# control-flow MEMBERSHIP rather than from an unconditional assignment.
-# Judge found three independently-confirmed bypasses in three review
-# rounds, each a distinct defect class in the same ad-hoc text-scanning
-# helper; the PR was closed "not viable" and never merged. `main` today
-# (and per this issue's own AC #2, re-verified at Phase 2 start) has NO
-# `_wt_scan_forloop_binding()` or lookalike -- these are standing DENY
-# assertions for all three repro shapes, so that if any future change
-# (in this guard, or in a lookalike added elsewhere) reintroduces ANY form
-# of control-flow-scoped binding inference, these tests catch the exact
-# bypass class Judge already found rather than requiring it to be
-# rediscovered from scratch.
+# bypasses (#6253, ADR-0016 Phase 2 follow-on item 6; amended 2026-12-02 by
+# #15453). #5397 attempted a narrow carve-out (`_wt_scan_forloop_binding()`)
+# that inferred a `$VAR`'s bound value set from an enclosing `for VAR in
+# tok1 tok2; do` construct -- categorically different from the same-command
+# LITERAL-ASSIGNMENT resolution pinned above, because it tried to infer a
+# value from control-flow MEMBERSHIP (`do...done` body scanning) rather than
+# from an unconditional assignment. Judge found three independently-confirmed
+# bypasses in three review rounds, each a distinct defect class in the same
+# ad-hoc text-scanning helper; the PR was closed "not viable" and never
+# merged. ADR-0016's 2026-12-02 amendment (#15453) keeps root/directory path
+# inference (`$p/exploit.txt` below), `do...done` body-boundary scanning, and
+# single-template loop regexes permanently barred while ratifying only the
+# whole-command all-bindings `/`-free leaf-under-literal-`/tmp` invariant
+# (`wt_write_tmp_cwd_loop_var_safe()`, #12285; its matching `#5397`-shape leaf
+# DENY controls sit right after the `#12285` block below). These remain
+# standing DENY assertions for all three repro shapes, so any future change
+# that reintroduces root/directory loop inference or body-boundary scanning
+# trips the exact bypass class Judge already found.
 #
 # (1) Position/reassignment-unawareness (PR #5397, first Judge review): the
 # original carve-out only checked that a `for VARNAME in ...; do` construct
@@ -2341,6 +2347,148 @@ assert_deny "write-confinement (#6326): a relative filename ending in a digit be
     "tee file9 > /tmp/loom-test-$$-out.log" "$WT_REPO"
 
 # -------------------------------------------------------------------------
+# A trailing OUTPUT redirect hides the cp/mv destination (#16830).
+#
+# The cp/mv scan takes the LAST non-flag token as the destination. The stdin
+# exclusion (#5369) and the numbered-fd exclusion above (#6326) keep their
+# operator and operand out of that list, but an output redirect with NO
+# leading fd digit -- `>`, `>>`, or the combined `&>` / `&>>` -- was never
+# excluded. A trailing `> /dev/null` therefore put `/dev/null` in the
+# destination slot and the real destination was never judged: from a managed
+# worktree, `cp src <main>/defaults/hooks/x.sh > /dev/null` ALLOWED a copy
+# over a guard hook in the main checkout (#4178), while the same cp without
+# the redirect denied.
+#
+# The cp/mv scan now skips an output-redirect operator in every spelling --
+# attached (`>/dev/null`), or bare and consuming its ONE operand -- which is
+# the rule the rm scan already applied. The tee / sed -i / mkdir scans are
+# unchanged: they emit every operand, so the redirect target was already
+# judged there as an extra target, and those idioms stay the controls below.
+#
+# Every case runs with cwd = the linked worktree and names the MAIN checkout
+# by absolute path. Whether the `&>` / `&>>` TARGET itself is judged belongs
+# to the `>` scan (#16826), not to this one: here only the cp/mv destination
+# is at issue.
+
+_16830_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_16830_LOG="/tmp/loom-test-$$-16830.log"
+
+# --- the confinement escape: false ALLOW, now denied with the REAL
+# destination named (not the redirect target) ---
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with an attached '>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '>> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '&> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh &> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '&>> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh &>> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with an attached '&><log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh &>$_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): mv into the main checkout with a trailing '> /dev/null' denies naming the real destination" \
+    "mv /tmp/a $_16830_MAIN/p.sh > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): mv into the main checkout with a trailing '>> <log>' denies naming the real destination" \
+    "mv /tmp/a $_16830_MAIN/p.sh >> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- other operator spellings that reach the scan as an output redirect ---
+# Dup-to-fd and clobber: qsplit() cuts the segment at the `&` of `>&2` and
+# the `|` of `>|`, so each reaches the cp/mv scan as a lone `>` -- which must
+# consume nothing and hide nothing.
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '>&2' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >&2" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '>| /dev/null' (clobber) denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >| /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# The `{varname}` fd form bash accepts in place of digits.
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '{o}> /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh {o}> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with an attached '{o}>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh {o}>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# Composed with the exclusions that already existed.
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '2>&1 >/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh 2>&1 >/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '> /dev/null 2>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null 2>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '> /dev/null < /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null < /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a single-quoted redirect operand still denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > '/dev/null'" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- the same escape through the ordinary cp/mv shapes ---
+assert_deny_reason_matches "write-confinement (#16830): cd <main root> && cp to a relative main-checkout path with a trailing '> /dev/null' denies naming the real destination" \
+    "cd $WT_REPO_LINKED && cp /tmp/a defaults/hooks/p.sh > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): several sources copied into a main-checkout DIRECTORY with a trailing '> /dev/null' deny naming that directory" \
+    "cp /tmp/a /tmp/b $_16830_MAIN/ > /dev/null" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830): sudo cp into the main checkout with a trailing '> /dev/null' denies" \
+    "sudo cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830): cp -r of a directory tree into the main checkout with a trailing '> /dev/null' denies" \
+    "cp -r /tmp/loom-test-$$-src $_16830_MAIN/ > /dev/null" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp with a QUOTED main-checkout destination and a trailing '> /dev/null' denies naming the real destination" \
+    "cp /tmp/a \"$_16830_MAIN/p.sh\" > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' and a heredoc denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null <<EOF
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' before ';' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null; echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' before '&&' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null && echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- no new false positive: only the DESTINATION is a write, and a harmless
+# destination keeps allowing with the very redirects that used to hide it ---
+assert_allow "write-confinement (#16830): cp to /tmp with a trailing '> /dev/null' allows" \
+    "cp /tmp/a /tmp/b > /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp to /tmp with an attached '>/dev/null' allows" \
+    "cp /tmp/a /tmp/b >/dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp to /tmp with a trailing '>> <log>' allows" \
+    "cp /tmp/a /tmp/b >> $_16830_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp to /tmp with a trailing '&> <log>' allows" \
+    "cp /tmp/a /tmp/b &> $_16830_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): mv within /tmp with a trailing '> /dev/null' allows" \
+    "mv /tmp/a /tmp/b > /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp whose SOURCE is in the main checkout with a trailing '> /dev/null' allows (only the destination is a write)" \
+    "cp $_16830_MAIN/p.sh /tmp/b > /dev/null" "$WT_LINKED_DIR"
+
+# --- controls: the neighbors of this fix keep denying exactly as before ---
+assert_deny "write-confinement (#16830 control, #6326): cp into the main checkout with a trailing '2>/dev/null' still denies" \
+    "cp /tmp/a $_16830_MAIN/p.sh 2>/dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control, #5369): cp into the main checkout with a trailing '< /dev/null' still denies" \
+    "cp /tmp/a $_16830_MAIN/p.sh < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): cp into the main checkout piped into 'cat > /dev/null' still denies (separate segment)" \
+    "cp /tmp/a $_16830_MAIN/p.sh | cat > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): sed -i on a main-checkout file with a trailing '> /dev/null' still denies" \
+    "sed -i 's/a/b/' $WT_REPO_LINKED/README.md > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): tee into the main checkout with a trailing '> /dev/null' still denies" \
+    "echo x | tee $WT_REPO_LINKED/README.md > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): cp into the main checkout with no redirect still denies" \
+    "cp /tmp/a $_16830_MAIN/p.sh" "$WT_LINKED_DIR"
+
+# --- narrows, never widens: the exclusion drops the redirect, nothing else ---
+# A redirect target of its own (a harmless worktree file) does not take over.
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '> out.log' still denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > out.log" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# Only ONE word is consumed: an operand AFTER the consumed one is still scanned.
+assert_deny "write-confinement (#16830): a main-checkout operand AFTER a bare '> /dev/null' is still scanned as the destination" \
+    "cp /tmp/a /tmp/c > /dev/null $_16830_MAIN/p.sh" "$WT_LINKED_DIR"
+# A QUOTED literal `>` is a filename, not the operator, and stays a cp target
+# (it is relative, so it resolves into the main-checkout cwd used here).
+assert_deny "write-confinement (#16830): single-quoted literal destination '>' is still a cp target" \
+    "cp /tmp/a '>'" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16830): double-quoted literal destination '>' is still a cp target" \
+    "cp /tmp/a \">\"" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16830): backslash-escaped literal destination '>' is still a cp target" \
+    "cp /tmp/a \\>" "$WT_REPO_LINKED"
+# `>(` is a process substitution -- a WORD (the cp destination pipe), never
+# the operator -- so it is not skipped and its verdict is unchanged.
+assert_allow "write-confinement (#16830 control): cp into a process substitution '>(cat)' still allows" \
+    "cp /tmp/a >(cat)" "$WT_LINKED_DIR"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with a trailing '> /dev/null' allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced
@@ -2496,6 +2644,15 @@ assert_deny "write-confinement (#12082 control): main-checkout target still deni
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
+# Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
+# 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
+# target ONLY when the directory is already a non-protected literal `/tmp/<dir>`,
+# EVERY whole-command binding of `var` (checked via `_mktemp_is_other_rebind()`,
+# with zero `do...done` body-boundary scanning) yields a `/`-free, non-leading-dot
+# basename matching `^[A-Za-z0-9_][A-Za-z0-9._-]*$` (embedded consecutive dots
+# such as `foo..bar` are valid in a bound basename, whereas the separate suffix
+# check rejects `/` and consecutive dots `..` anywhere), and the command contains
+# no `ln` word.
 assert_allow "write-confinement (#12285): for-loop var write under cd /tmp/probe -> allow" \
     'cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done' "$WT_REPO"
 assert_allow "write-confinement (#12285): \${name} form -> allow" \
@@ -2535,13 +2692,29 @@ assert_deny "write-confinement (#12285 control): second non-literal binding stay
     'cd /tmp/probe && for n in a b; do n=$(pwd); echo x > "$n.gds"; done' "$WT_REPO"
 assert_deny "write-confinement (#12285 control): loop value from \$(...) stays denied" \
     'cd /tmp/probe && for n in $(ls); do echo x > "$n.gds"; done' "$WT_REPO"
+# #15453 (ADR-0016 2026-12-02 amendment): PR #5397's three Judge-confirmed
+# bypass shapes transposed onto `cd /tmp/probe` leaf targets (`"$n.gds"`),
+# proving the whole-command all-bindings invariant rejects throwaway loops,
+# decoy body references, and `is_done=1` substring-`done` truncation without
+# relying on `do...done` boundary scanning.
+assert_deny "write-confinement (#15453 / PR #5397 repro 1 under cd /tmp/probe): throwaway literal loop + later non-literal reassignment denies" \
+    'cd /tmp/probe; for n in a b; do :; done; n=$(cat /tmp/loom-test-15453-nonexistent); echo x > "$n.gds"' "$WT_REPO"
+assert_deny "write-confinement (#15453 / PR #5397 repro 2 under cd /tmp/probe): decoy loop reference + later non-literal reassignment denies" \
+    'cd /tmp/probe; for n in a b; do echo "seen $n"; done; n=$(cat /tmp/loom-test-15453-nonexistent); echo x > "$n.gds"' "$WT_REPO"
+assert_deny "write-confinement (#15453 / PR #5397 repro 3 under cd /tmp/probe): is_done=1 decoy identifier + same-body traversal/non-literal reassignment denies" \
+    'cd /tmp/probe; for n in a b; do echo x > "$n.gds"; is_done=1; n=../$(cat /tmp/loom-test-15453-nonexistent); done' "$WT_REPO"
 
 # --- #12596: containment is a resolved path-component test, never a substring
-# of the path string; and an interpreter-fed heredoc body that opens a literal
-# path outside every repo is not a write into the checkout. Measured on main:
-# neither reported false deny reproduces, so these pin the current behaviour.
-# (An unexpanded `$HOME/...` target is a different, documented fail-closed
-# shape, #4921, and is deliberately not covered here.)
+# of the path string. (An unexpanded `$HOME/...` target is a different,
+# documented fail-closed shape, #4921, and is deliberately not covered here.)
+#
+# The interpreter-heredoc rows below changed with the repo#722 forward-port
+# (#16442): a python/perl/ruby/node body carrying a write-mode marker is no
+# longer masked out of the write-confinement scan, it is judged as a write to
+# the cwd -- the guard does not parse paths out of arbitrary source, so a
+# literal `/tmp/...` inside `open(...)` is not proof of where the script
+# writes. From the main checkout that denies; from a worktree or /tmp cwd it
+# allows. Full shape coverage: test-guard-destructive-peer-worktree.sh.
 _C12596_NAME=$(basename "$WT_REPO")
 _C12596_OUT=$(mktemp -d)
 _C12596_OUT="$_C12596_OUT/-home-user-GitHub-$_C12596_NAME/memory"
@@ -2550,11 +2723,16 @@ assert_allow "write-confinement (#12596): outside target whose dir name embeds t
     "echo x > $_C12596_OUT/note.md" "$WT_REPO"
 assert_allow "write-confinement (#12596): same, from inside the managed worktree" \
     "echo x > $_C12596_OUT/note.md" "$WT_DIR"
-assert_allow "write-confinement (#12596): python3 - <<'PY' open(literal /tmp path, 'w') allows" \
+assert_deny "write-confinement (#12596 -> #16442): python3 - <<'PY' open(literal /tmp path, 'w') from the main checkout now DENIES (repo#722 forward-port: a write-marker interpreter-heredoc is judged against the cwd, the guard does not parse paths out of python source; it allows from a worktree or /tmp cwd -- see test-guard-destructive-peer-worktree.sh)" \
     "python3 - <<'PY'
 with open('/tmp/loom-12596-scratch.txt', 'w') as f:
     f.write('x')
 PY" "$WT_REPO"
+assert_allow "write-confinement (#12596/#16442): the same literal-/tmp python heredoc ALLOWS from the managed worktree cwd (the #722 deny is a main-checkout confinement, not a python ban)" \
+    "python3 - <<'PY'
+with open('/tmp/loom-12596-scratch.txt', 'w') as f:
+    f.write('x')
+PY" "$WT_DIR"
 assert_deny "write-confinement (#12596 control): bash <<'EOF' redirect into the main checkout still denies" \
     "bash <<'EOF'
 echo x > $WT_REPO/defaults/hooks/f.sh
@@ -2663,6 +2841,206 @@ assert_deny "write-confinement (#13814 control): plain > MAIN path still denies"
     "echo x > $WT_REPO/blocked.txt" "$WT_REPO"
 assert_allow "write-confinement (#13814 control): read-only <(cmd) allows" \
     "cat <(printf x)" "$WT_REPO"
+
+# --- #16766: awk program argv size ratchet, temp-file cleanup, and fail-closed
+# propagation when _extract_write_targets_scan loads its program via `-f`.
+#
+# Linux caps a single argv string at MAX_ARG_STRLEN = 32 * PAGE_SIZE (131,072 B
+# on 4 KiB-page hosts). Concatenating all seven shared snippets plus the write-
+# target scanner inline crossed 133 KB and failed with E2BIG ("Argument list too
+# long"), turning every guarded redirect/heredoc/cp/mv/mkdir/sed/tee into
+# BLOCKED [masker-failed]. _run_awk_prog loads large programs via `awk -f` so
+# argv stays tiny regardless of future snippet growth (e.g. #16442 _CDWORD_AWK).
+#
+# Ratchet bound: 32,768 bytes (32 KiB = 1/4 of Linux's 128 KiB MAX_ARG_STRLEN).
+# Any regression that puts _extract_write_targets_scan (~133 KB) or a heredoc
+# masker (~51 KB) back into argv fails this check on BOTH Linux and macOS.
+_C16766_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-16766)
+_C16766_TMP="$_C16766_DIR/tmp"
+mkdir -p "$_C16766_TMP"
+_C16766_LOG="$_C16766_DIR/awk-argv.log"
+_C16766_ENV="$_C16766_DIR/measure-awk.bash"
+cat >"$_C16766_ENV" <<'EOF'
+awk() {
+    local _a _len _max=0 _has_f=0
+    for _a in "$@"; do
+        [[ "$_a" == "-f" ]] && _has_f=1
+        _len=$(LC_ALL=C printf '%s' "$_a" | wc -c | tr -d ' ')
+        if (( _len > _max )); then
+            _max=$_len
+        fi
+    done
+    printf '%s %s\n' "$_max" "$_has_f" >> "$LOOM_16766_LOG"
+    command awk "$@"
+}
+EOF
+_C16766_MAX_BOUND=32768
+
+# 1. Plain redirect + heredoc redirect: deny with worktree-isolation bypass
+#    (not masker-failed), every awk argv strictly <= 32 KiB, `-f` used, and
+#    no loom-guard-awk.* temp files leaked into TMPDIR.
+: > "$_C16766_LOG"
+_C16766_OUT=$(make_input "echo x > $WT_REPO/defaults/hooks/f.sh" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_TMP" "BASH_ENV=$_C16766_ENV" "LOOM_16766_LOG=$_C16766_LOG" "$GUARD" 2>&1) || true
+_C16766_OUT_HD=$(make_input "cat > $WT_REPO/defaults/hooks/f.sh <<'EOF'
+hello
+EOF" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_TMP" "BASH_ENV=$_C16766_ENV" "LOOM_16766_LOG=$_C16766_LOG" "$GUARD" 2>&1) || true
+
+_C16766_OBSERVED_MAX=0
+_C16766_SAW_F=0
+_C16766_CALLS=0
+while read -r _c_len _c_f; do
+    [[ -n "$_c_len" ]] || continue
+    _C16766_CALLS=$((_C16766_CALLS + 1))
+    if (( _c_len > _C16766_OBSERVED_MAX )); then
+        _C16766_OBSERVED_MAX=$_c_len
+    fi
+    [[ "$_c_f" == "1" ]] && _C16766_SAW_F=1
+done < "$_C16766_LOG"
+
+TOTAL=$((TOTAL + 1))
+if echo "$_C16766_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -q 'worktree-isolation bypass' && \
+   echo "$_C16766_OUT_HD" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_OUT_HD" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -q 'worktree-isolation bypass'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766): redirect and heredoc scans produce worktree-isolation deny (not masker-failed / E2BIG)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766): redirect/heredoc scans did not produce worktree-isolation deny"
+    echo "       Redirect: $_C16766_OUT"
+    echo "       Heredoc:  $_C16766_OUT_HD"
+fi
+
+TOTAL=$((TOTAL + 1))
+if (( _C16766_CALLS > 0 && _C16766_SAW_F == 1 && _C16766_OBSERVED_MAX <= _C16766_MAX_BOUND )); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766 ratchet): max awk argv=${_C16766_OBSERVED_MAX} B <= ${_C16766_MAX_BOUND} B across ${_C16766_CALLS} calls (with -f loading)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766 ratchet): expected calls>0, -f used, max argv <= ${_C16766_MAX_BOUND} B; got calls=${_C16766_CALLS}, saw_f=${_C16766_SAW_F}, max=${_C16766_OBSERVED_MAX} B"
+fi
+
+_C16766_LEAKED=$(find "$_C16766_TMP" -maxdepth 1 -name 'loom-guard-awk.*' 2>/dev/null)
+TOTAL=$((TOTAL + 1))
+if [[ -z "$_C16766_LEAKED" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766): no loom-guard-awk.* temp files leaked after normal runs"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766): leaked temp files after normal runs: $_C16766_LEAKED"
+fi
+
+# 2. Failing `-f` awk invocation: exit status propagates to extract_write_targets,
+#    hook fails closed with BLOCKED [masker-failed], and temp file is still removed.
+_C16766_FAIL_ENV="$_C16766_DIR/fail-f-awk.bash"
+cat >"$_C16766_FAIL_ENV" <<'EOF'
+awk() {
+    local _a
+    for _a in "$@"; do
+        [[ "$_a" == "-f" ]] && return 2
+    done
+    command awk "$@"
+}
+EOF
+_C16766_FAIL_OUT=$(make_input "echo x > $WT_REPO/defaults/hooks/f.sh" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_TMP" "BASH_ENV=$_C16766_FAIL_ENV" "$GUARD" 2>&1) || true
+TOTAL=$((TOTAL + 1))
+if echo "$_C16766_FAIL_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_FAIL_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -qE 'BLOCKED \[masker-failed\].*extract_write_targets'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766/#16331): failing -f awk emits BLOCKED [masker-failed] naming extract_write_targets"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766/#16331): expected BLOCKED [masker-failed] naming extract_write_targets; got: $_C16766_FAIL_OUT"
+fi
+
+_C16766_LEAKED_FAIL=$(find "$_C16766_TMP" -maxdepth 1 -name 'loom-guard-awk.*' 2>/dev/null)
+TOTAL=$((TOTAL + 1))
+if [[ -z "$_C16766_LEAKED_FAIL" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766): no loom-guard-awk.* temp files leaked after failing awk run"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766): leaked temp files after failing awk run: $_C16766_LEAKED_FAIL"
+fi
+
+# 3. Unwritable TMPDIR (mktemp fails): _run_awk_prog exits non-zero and hook
+#    still fails closed with BLOCKED [masker-failed] naming extract_write_targets.
+_C16766_BADTMP_OUT=$(make_input "echo x > $WT_REPO/defaults/hooks/f.sh" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_DIR/does-not-exist" "$GUARD" 2>&1) || true
+TOTAL=$((TOTAL + 1))
+if echo "$_C16766_BADTMP_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_BADTMP_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -qE 'BLOCKED \[masker-failed\].*extract_write_targets'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766/#16331): unwritable TMPDIR fails closed with BLOCKED [masker-failed] naming extract_write_targets"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766/#16331): expected BLOCKED [masker-failed] on unwritable TMPDIR; got: $_C16766_BADTMP_OUT"
+fi
+
+rm -rf "$_C16766_DIR"
+
+# --- #16826: `&>` / `&>>` (combined stdout+stderr) is an output redirection,
+# so its target is a write target.
+#
+# #16203 taught qsplit() that `&>` / `&>>` is a redirection rather than the
+# background `&`, but emit_redirs() -- the one place a `>`/`>>` operator's
+# target becomes a write target -- anchored all three of its operator patterns
+# on `^[0-9]*>>?`. A token starting with `&` never matched, no target was
+# emitted, and from a managed worktree cwd every `&>` / `&>>` write into the
+# main checkout ALLOWED while the plain `>` twin denied. bash opens the `&>`
+# target for writing exactly as `>` does.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree. Verdicts probed on origin/main @ a7a400415: every deny row below
+# ALLOWED there; every allow row already allowed.
+_C16826_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The issue's exact repro (cwd AND LOOM_WORKTREE_PATH = the worktree).
+assert_deny_in_worktree "write-confinement (#16826): CWD=linked worktree, echo hi &> \"MAIN/evil.sh\" denies" \
+    "echo hi &> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16826): CWD=linked worktree, echo hi &>> \"MAIN/evil.sh\" denies" \
+    "echo hi &>> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 2. Every token shape of the operator, each deny naming the target.
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, bare unquoted &> target denies and names the target" \
+    "echo hi &> $WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, bare unquoted &>> target denies and names the target" \
+    "echo hi &>> $WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, attached &>path denies with the WHOLE target (operator stripped)" \
+    "echo hi &>$WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, attached &>>path denies with the WHOLE target (operator stripped)" \
+    "echo hi &>>$WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=linked worktree, attached &>\"path\" (quoted) denies" \
+    "echo hi &>\"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 3. Not an echo-only idiom: any command word's `&>` target is a write.
+assert_deny "write-confinement (#16826): CWD=linked worktree, non-echo command word with &> denies" \
+    "make &> \"$WT_REPO_LINKED/build.log\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=linked worktree, &> after a cd still denies the absolute main-checkout target" \
+    "cd $WT_LINKED_DIR && echo hi &> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=linked worktree, &> whose target is a >(tee MAIN/x) process substitution denies (tee operand stays scanned)" \
+    "echo hi &> >(tee $WT_REPO_LINKED/evil.sh)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=main checkout, &> into the main checkout denies (same as the '>' twin)" \
+    "echo hi &> \"$WT_REPO_LINKED/evil.sh\"" "$WT_REPO_LINKED"
+
+# 4. Control: the plain `>` twins of the rows above already deny.
+assert_deny "write-confinement (#16826 control): CWD=linked worktree, plain '>' into the main checkout denies" \
+    "echo hi > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 5. Must keep allowing.
+assert_allow "write-confinement (#16826): CWD=linked worktree, &> to an out-of-tree /tmp target allows" \
+    "echo hi &> /tmp/loom-test-$$-16826-a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, &>> to an out-of-tree /tmp target allows" \
+    "echo hi &>> /tmp/loom-test-$$-16826-b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, attached &>/tmp target allows" \
+    "echo hi &>/tmp/loom-test-$$-16826-c.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, attached &>>\"/tmp\" (quoted) target allows" \
+    "echo hi &>>\"/tmp/loom-test-$$-16826-d.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, relative &> target inside the worktree allows" \
+    "echo hi &> src/f.sh" "$WT_LINKED_DIR"
+# Spaced dup-to-fd form. bash 5.2.21 rejects `cmd &> &1` outright (syntax
+# error near `&`), so nothing runs; the row pins that the dup-to-fd exclusion
+# the bare-operator branch already applies to `> &1` carries over and no `&1`
+# file target is manufactured.
+assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd form 'cmd &> &1' stays allowed (no file target)" \
+    "echo hi &> &1" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
+    "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

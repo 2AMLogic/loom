@@ -121,6 +121,9 @@ pub const REFUSE_REASONS: &[&str] = &[
     // for it cannot reach the status broker its target requires (#16588): a
     // placement miss, like an exhausted seat, not a fault of the item.
     crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON,
+    // A Builder draw escalated to Codex that no Codex seat could serve
+    // (#16802): a wait for headroom, not a fault of the item.
+    crate::step_dispatch::glm_escalation::WAIT_REASON,
 ];
 
 #[cfg(test)]

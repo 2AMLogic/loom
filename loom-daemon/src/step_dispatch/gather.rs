@@ -15,7 +15,7 @@
 //!   failure (#12074), so the Builder branch links as it does in the open-PR
 //!   guard. When the PRs cannot be read, a PR row links by its body alone;
 //! - **hold markers** on `loom:blocked` PRs: their trusted comments, cached
-//!   per `(repo, PR, updated_at)`, at most [`MAX_MARKER_READS`] per tick;
+//!   per `(repo, PR, updated_at, comment count)`, at most [`MAX_MARKER_READS`] per tick;
 //! - **landed** `loom:issue` items: the landed pre-filter's batched,
 //!   cached verdicts (`work_finder::landed_prefilter`);
 //! - **stage entry**: the provider (`super::stage_entry`), for stepped
@@ -43,6 +43,17 @@
 //!   state changed, is lifted in place: the label comes off and the record
 //!   is marked, so the PR gets one more look.
 //!
+//! - **a Judge step's inputs** (#16722, [`fill_judge_inputs`]): no read of
+//!   its own. From the head, the row, the snapshot's check summary and the
+//!   backstop's cached comment listing above, a drawn Judge step gets the
+//!   [`super::input_fingerprint::InputFingerprint`] its captain claim sends;
+//!   anything missing or stale sends none, and the captain decides by time.
+//!
+//! - **the Champion ladder's head scope** (#16798, [`ladder_due`]): no
+//!   read of its own. A PR's rung, parsed from the
+//!   body the listing carries, is compared with the head the open-PR listing
+//!   already gave; one written at another head does not hold the PR.
+//!
 //! A read that fails or runs out of budget leaves its fact at the value that
 //! passes the item (a held PR without its marker reads as `blocked`): never a
 //! step the forge did not vouch for.
@@ -59,6 +70,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use super::input_fingerprint::{JudgeInputSkip, JudgeInputStats};
 use super::item_draw::DrawInput;
 use super::stage_entry::{GhEventsReader, StageEntry, StageEntryProvider};
 use crate::discovery::{Target, TickSnapshot};
@@ -111,6 +123,8 @@ pub struct Gathered {
     pub inputs: Vec<DrawInput>,
     /// The Champion re-evaluation ladder's due times, from the bodies.
     pub ladder: Vec<(u32, StepRole, DateTime<Utc>)>,
+    /// Each PR's current head, as the open-PR listing gave it.
+    pub heads: HashMap<u32, String>,
     /// The same ladder records' rung and raw `next`, by item number (#12918).
     pub reevals: HashMap<u32, super::reeval_ladder::Reeval>,
     /// Creation times by number.
@@ -387,21 +401,47 @@ pub fn draw_inputs(
         .collect()
 }
 
+/// The one ladder record a row's body carries for its own step (#11900): a
+/// curated issue's for a promote step, a PR's for a merge step, the latest
+/// due among the applicable markers. When none applies, keep the latest
+/// off-head marker so the draw can explain the lift.
+#[must_use]
+fn row_ladder(
+    row: &RestIssue,
+    now: DateTime<Utc>,
+    head: Option<&str>,
+) -> Option<super::reeval_ladder::Reeval> {
+    let role = if row.is_pull_request {
+        StepRole::ChampionMerge
+    } else {
+        StepRole::ChampionPromote
+    };
+    super::reeval_ladder::parse(row.body.as_deref()?)
+        .into_iter()
+        .filter(|e| e.step == role)
+        .max_by_key(|e| (e.binds_at(head), e.due_at(now)))
+}
+
 /// The Champion re-evaluation ladder's due times in the rows' bodies: a
 /// curated issue's for a promote step, a PR's for a merge step (#11900).
 /// Read at `now`: a marker written under the pre-#12513 ladder is due `now`
-/// ([`super::reeval_ladder::Reeval::due_at`]).
+/// ([`super::reeval_ladder::Reeval::due_at`]). `heads` is each PR's current
+/// head: a PR's rung that was written against another head does not hold it
+/// and has no entry here (#16798).
 #[must_use]
-pub fn ladder_due(rows: &[RestIssue], now: DateTime<Utc>) -> Vec<(u32, StepRole, DateTime<Utc>)> {
+pub fn ladder_due(
+    rows: &[RestIssue],
+    now: DateTime<Utc>,
+    heads: &HashMap<u32, String>,
+) -> Vec<(u32, StepRole, DateTime<Utc>)> {
     rows.iter()
         .filter_map(|r| {
-            let role = if r.is_pull_request {
-                StepRole::ChampionMerge
-            } else {
-                StepRole::ChampionPromote
-            };
-            let due = super::reeval_ladder::due(r.body.as_deref()?, role, now)?;
-            Some((r.number, role, due))
+            let head = heads.get(&r.number).map(String::as_str);
+            let record = row_ladder(r, now, head)?;
+            if !record.binds_at(head) {
+                return None;
+            }
+            Some((r.number, record.step, record.due_at(now)))
         })
         .collect()
 }
@@ -414,19 +454,12 @@ pub fn ladder_due(rows: &[RestIssue], now: DateTime<Utc>) -> Vec<(u32, StepRole,
 pub fn ladder_state(
     rows: &[RestIssue],
     now: DateTime<Utc>,
+    heads: &HashMap<u32, String>,
 ) -> HashMap<u32, super::reeval_ladder::Reeval> {
     rows.iter()
         .filter_map(|r| {
-            let role = if r.is_pull_request {
-                StepRole::ChampionMerge
-            } else {
-                StepRole::ChampionPromote
-            };
-            let record = super::reeval_ladder::parse(r.body.as_deref()?)
-                .into_iter()
-                .filter(|e| e.step == role)
-                .max_by_key(|e| e.due_at(now))?;
-            Some((r.number, record))
+            row_ladder(r, now, heads.get(&r.number).map(String::as_str))
+                .map(|record| (r.number, record))
         })
         .collect()
 }
@@ -491,7 +524,7 @@ pub fn hold_judge_backstop(
     let mut reads = 0usize;
     let mut held = 0usize;
     for item in items.iter_mut() {
-        if item.step() != Some(Step::Judge) {
+        if item.step() != Some(Step::Judge) || item.second_review.is_some() {
             continue;
         }
         let Some(pr) = item.target() else { continue };
@@ -546,6 +579,179 @@ pub fn summary_verdicts(
             Some((sha.clone(), summary_pending(checks, now)))
         })
         .collect()
+}
+
+/// The input fingerprint of a Judge step (#16722,
+/// [`super::input_fingerprint`]) from what the draw already read, or the
+/// reason it could not be built ([`JudgeInputSkip`]): the PR's `head` from
+/// the open-PR listing, its issue-listing `row` (labels, comment count), the
+/// `checks` field at the head ([`summary_checks`] on the worklist,
+/// [`direct_checks`] on the direct backend), and the no-verdict backstop's
+/// cached comment `listing` for the row's `updated_at` (the trusted
+/// comments, and the listing's total count). The listing counts only when
+/// its total equals the row's own comment count: a listing read before a
+/// comment the row already counts (a 30 s read cache, a lagging gateway) is
+/// stale, and a stale input must never compare equal. No forge read. Pure.
+///
+/// # Errors
+/// The first input that is missing, stale or undecided.
+pub fn judge_fingerprint(
+    head: Option<&str>,
+    row: &RestIssue,
+    checks: Result<String, JudgeInputSkip>,
+    listing: Option<(&[serde_json::Value], u32)>,
+) -> Result<super::input_fingerprint::InputFingerprint, JudgeInputSkip> {
+    use super::input_fingerprint::{labels_field, trusted_from_comments};
+    let head = head
+        .filter(|h| !h.is_empty())
+        .ok_or(JudgeInputSkip::NoHead)?;
+    let checks = checks?;
+    let (comments, total) = listing.ok_or(JudgeInputSkip::NoListing)?;
+    if total != row.comments {
+        return Err(JudgeInputSkip::CountMismatch);
+    }
+    let fingerprint = super::input_fingerprint::InputFingerprint {
+        head: Some(head.to_string()),
+        base: None,
+        labels: Some(labels_field(row.labels.iter().map(String::as_str))),
+        checks: Some(checks),
+        trusted: Some(trusted_from_comments(comments).ok_or(JudgeInputSkip::UntrustedListing)?),
+    };
+    if fingerprint.is_complete_for(Step::Judge.as_str()) {
+        Ok(fingerprint)
+    } else {
+        Err(JudgeInputSkip::Incomplete)
+    }
+}
+
+/// The `checks` field from a worklist snapshot's check `summary` at the head
+/// ([`super::input_fingerprint::checks_field`]). A summary whose state is
+/// `none` (no deciding check rows at the head, e.g. every run ended
+/// `startup_failure`) or empty is [`JudgeInputSkip::ChecksUndecided`]: the
+/// Judge's answer there turns on the head's age (`judge.md` §"Pending is
+/// not always running"), which no input records, so equal inputs would hold
+/// it past the point where it re-triggers or parks. Pure.
+///
+/// # Errors
+/// [`JudgeInputSkip::ChecksUndecided`], as above.
+pub fn summary_checks(
+    summary: &crate::discovery::Checks,
+    now: DateTime<Utc>,
+) -> Result<String, JudgeInputSkip> {
+    let state = summary.state.trim();
+    if state.is_empty() || state.eq_ignore_ascii_case("none") {
+        return Err(JudgeInputSkip::ChecksUndecided);
+    }
+    Ok(super::input_fingerprint::checks_field(
+        &summary.state,
+        summary_pending(summary, now),
+        summary.started_at.as_deref(),
+    ))
+}
+
+/// The `checks` field on the direct backend (#16781) from the CI facts the
+/// draw's own Judge CI hold left in the per-head cache
+/// ([`crate::pr_planning::ci_gate_cached_facts`]) with their read instant.
+/// Only a read made in this gather pass (at or after `since`) and read
+/// whole counts: an earlier pass's answer, or one cut short, is
+/// [`JudgeInputSkip::NoChecks`], never a guess that could compare equal.
+/// Settled-and-whole facts with no rows, or stuck CI, are
+/// [`JudgeInputSkip::ChecksUndecided`]
+/// ([`super::input_fingerprint::checks_field_direct`]). Pure.
+///
+/// # Errors
+/// As above.
+pub fn direct_checks(
+    facts: Option<(crate::pr_planning::CiGateFacts, Instant)>,
+    since: Instant,
+) -> Result<String, JudgeInputSkip> {
+    let (facts, at) = facts.ok_or(JudgeInputSkip::NoChecks)?;
+    if at < since || !facts.complete {
+        return Err(JudgeInputSkip::NoChecks);
+    }
+    super::input_fingerprint::checks_field_direct(&facts).ok_or(JudgeInputSkip::ChecksUndecided)
+}
+
+/// The per-head CI facts on the direct backend, with their read instant.
+pub type CiFacts<'a> = &'a dyn Fn(&str) -> Option<(crate::pr_planning::CiGateFacts, Instant)>;
+
+/// Where [`fill_judge_inputs`] finds the `checks` field at a Judge head.
+pub struct JudgeChecks<'a> {
+    /// The snapshot's per-PR check summaries (`None` off the worklist).
+    pub summaries: Option<&'a std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+    /// The draw's own CI facts at a head ([`direct_checks`]), for a PR the
+    /// snapshot has no summary for; `None` when there is no such source.
+    pub ci_facts: Option<CiFacts<'a>>,
+    /// When this gather pass began: a CI read before it is an earlier
+    /// pass's.
+    pub since: Instant,
+    pub now: DateTime<Utc>,
+}
+
+/// Set [`Item::inputs`] on every drawn Judge step whose inputs the draw
+/// read whole ([`judge_fingerprint`]), and return how many it set and why
+/// the rest got none ([`JudgeInputStats`], #16781). `rows` are the
+/// issue-listing rows, `checks` where the CI input comes from (the worklist
+/// summary when the snapshot has one for the PR, else the draw's own CI
+/// read at the head), `listing` the cached comment listing for a row. Every
+/// other step keeps `None` and its captain hold stays time-only. So does a
+/// Judge step drawn as an independent second review (#16709,
+/// [`Item::second_review`]): at the head the first Judge approved, with
+/// nothing else moved, its inputs would equal the first review's, and an
+/// input-equal captain hold would suppress the very review the
+/// second-runtime proof waits for. Pure.
+pub fn fill_judge_inputs(
+    items: &mut [Item],
+    heads: &HashMap<u32, String>,
+    rows: &[RestIssue],
+    checks: &JudgeChecks<'_>,
+    mut listing: impl FnMut(&RestIssue) -> Option<(Vec<serde_json::Value>, u32)>,
+) -> JudgeInputStats {
+    let by_number: HashMap<u32, &RestIssue> = rows
+        .iter()
+        .filter(|r| r.is_pull_request)
+        .map(|r| (r.number, r))
+        .collect();
+    let mut stats = JudgeInputStats::default();
+    for item in items.iter_mut() {
+        if item.step() != Some(Step::Judge) {
+            continue;
+        }
+        let built = (|| {
+            if item.second_review.is_some() {
+                return Err(JudgeInputSkip::SecondReview);
+            }
+            let pr = item.target().ok_or(JudgeInputSkip::NoRow)?;
+            let row = by_number.get(&pr).ok_or(JudgeInputSkip::NoRow)?;
+            let head = heads.get(&pr).map(String::as_str);
+            let summary = checks
+                .summaries
+                .and_then(|s| s.get(&pr))
+                .and_then(|e| e.checks.as_ref());
+            let field = match (summary, checks.ci_facts) {
+                (Some(summary), _) => summary_checks(summary, checks.now),
+                (None, Some(facts)) => match head.filter(|h| !h.is_empty()) {
+                    Some(h) => direct_checks(facts(h), checks.since),
+                    None => Err(JudgeInputSkip::NoHead),
+                },
+                (None, None) if checks.summaries.is_some() => Err(JudgeInputSkip::NoChecks),
+                (None, None) => Err(JudgeInputSkip::BackendDirect),
+            };
+            let cached = listing(row);
+            judge_fingerprint(head, row, field, cached.as_ref().map(|(c, n)| (c.as_slice(), *n)))
+        })();
+        match built {
+            Ok(fp) => {
+                item.inputs = Some(fp);
+                stats.set += 1;
+            }
+            Err(reason) => {
+                item.inputs = None;
+                stats.note_skip(reason);
+            }
+        }
+    }
+    stats
 }
 
 /// #16709: a Judge step drawn as an independent second review
@@ -666,7 +872,7 @@ pub fn hold_author_gated(
 // The forge half
 // ---------------------------------------------------------------------------
 
-type MarkerCache = HashMap<(String, u32), (Option<String>, PullMarkers)>;
+type MarkerCache = HashMap<(String, u32), (Option<String>, u32, PullMarkers)>;
 
 fn marker_cache() -> &'static Mutex<MarkerCache> {
     static CACHE: OnceLock<Mutex<MarkerCache>> = OnceLock::new();
@@ -674,7 +880,7 @@ fn marker_cache() -> &'static Mutex<MarkerCache> {
 }
 
 /// The hold markers of the `loom:blocked` PRs among `rows`, from their
-/// trusted comments, cached per `updated_at`, and how many comment reads that
+/// trusted comments, cached per update time and comment count, and how many reads that
 /// took (`loom.discovery.live_reads.markers`, #12317).
 fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
@@ -696,8 +902,8 @@ fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, Pu
         // the comment read: several repos are gathered at once (#12256).
         let cached = cache()
             .get(&key)
-            .filter(|(at, _)| *at == row.updated_at)
-            .map(|(_, m)| m.clone());
+            .filter(|(at, count, _)| *at == row.updated_at && *count == row.comments)
+            .map(|(_, _, m)| m.clone());
         if let Some(markers) = cached {
             out.insert(row.number, markers);
             continue;
@@ -706,16 +912,23 @@ fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, Pu
             continue;
         }
         reads += 1;
+        // A review and its hold notice can share a timestamp. On a miss read
+        // the live thread, so an older TTL-cached listing cannot be memoized
+        // under the new comment count.
         let Some(trusted) = crate::comment_trust::records::fetch_trusted_comments(
             slug,
             &row.number.to_string(),
             root,
-            true,
+            false,
         ) else {
             continue;
         };
-        let markers = PullMarkers::from_trusted(&TrustedComments::filtered(&policy, trusted));
-        cache().insert(key, (row.updated_at.clone(), markers.clone()));
+        let markers = PullMarkers::from_trusted(
+            &TrustedComments::filtered(&policy, trusted),
+            slug,
+            row.number,
+        );
+        cache().insert(key, (row.updated_at.clone(), row.comments, markers.clone()));
         out.insert(row.number, markers);
     }
     (out, reads as u64)
@@ -784,7 +997,9 @@ fn gate_stamps(
     out
 }
 
-type BackstopCache = HashMap<(String, u32), (Option<String>, Vec<serde_json::Value>)>;
+/// A PR's trusted comments cached for its row's `updated_at`, with the
+/// listing's total comment count (every author), when it parsed (#16722).
+type BackstopCache = HashMap<(String, u32), (Option<String>, Vec<serde_json::Value>, Option<u32>)>;
 
 fn backstop_cache() -> &'static Mutex<BackstopCache> {
     static CACHE: OnceLock<Mutex<BackstopCache>> = OnceLock::new();
@@ -803,8 +1018,25 @@ pub(super) fn backstop_comments_cached(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&(slug.to_string(), pr))
-        .filter(|(at, _)| at == updated_at)
-        .map(|(_, comments)| comments.clone())
+        .filter(|(at, _, _)| at == updated_at)
+        .map(|(_, comments, _)| comments.clone())
+}
+
+/// [`backstop_comments_cached`] with the listing's total comment count, for
+/// the step's input fingerprint (#16722). `None` when nothing is cached for
+/// this `updated_at`, or the count is unknown. The lock is held for the
+/// lookup only.
+pub(super) fn backstop_listing_cached(
+    slug: &str,
+    pr: u32,
+    updated_at: &Option<String>,
+) -> Option<(Vec<serde_json::Value>, u32)> {
+    backstop_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(slug.to_string(), pr))
+        .filter(|(at, _, _)| at == updated_at)
+        .and_then(|(_, comments, total)| Some((comments.clone(), (*total)?)))
 }
 
 /// The trusted comments of PR `pr` of `slug`, read from the forge and cached
@@ -819,12 +1051,17 @@ pub(super) fn backstop_comments_read(
 ) -> Option<Vec<serde_json::Value>> {
     // #12310: the backstop comment reads are discovery.
     let _discovery = crate::gh_invocation::purpose::discovery();
-    let comments =
-        crate::comment_trust::records::fetch_trusted_comments(slug, &pr.to_string(), root, true)?;
+    // The same read `fetch_trusted_comments` makes, kept whole long enough
+    // to count every comment (#16722: the fingerprint's completeness check).
+    let listing =
+        crate::comment_trust::records::fetch_comment_listing(slug, &pr.to_string(), root, true)?;
+    let comments = crate::comment_trust::TrustPolicy::for_root(root).trusted_listing(&listing)?;
+    let total =
+        crate::comment_trust::parse_listing(&listing).and_then(|all| u32::try_from(all.len()).ok());
     backstop_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((slug.to_string(), pr), (updated_at.clone(), comments.clone()));
+        .insert((slug.to_string(), pr), (updated_at.clone(), comments.clone(), total));
     Some(comments)
 }
 
@@ -907,6 +1144,8 @@ pub struct Listed {
     pulls_complete: bool,
     stale_listing: bool,
     parked: Option<super::review_lane_park::Cause>,
+    /// Each PR's current head, from the open-PR listing.
+    heads: HashMap<u32, String>,
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]).
@@ -927,6 +1166,9 @@ pub fn list(
     let Some((gh_bin, root_dir, slug)) = target else {
         return Ok(None);
     };
+    // #16781: a CI read at a Judge head before this instant is an earlier
+    // pass's, never this draw's input.
+    let gather_start = Instant::now();
     // The tick's one snapshot is the only place the items come from (#12306).
     // #12310: the open-PR listing is discovery.
     let repo_snapshot = {
@@ -1174,6 +1416,27 @@ pub fn list(
     if at_head > 0 {
         log::debug!("work_finder: {slug}: {at_head} held PR(s) unchanged since their hold");
     }
+    // #16722: what each drawn Judge step's PR looks like, from the reads
+    // above (no read of its own), for the captain to compare. #16781: off
+    // the worklist the CI input is the Judge CI hold's own read at the head
+    // this pass (the per-head cache, never a new read).
+    let ci_facts = |sha: &str| crate::pr_planning::ci_gate_cached_facts(&root_dir, sha);
+    let judge_inputs = fill_judge_inputs(
+        &mut items,
+        &heads,
+        &rows,
+        &JudgeChecks {
+            summaries: summaries.as_ref(),
+            ci_facts: Some(&ci_facts),
+            since: gather_start,
+            now: Utc::now(),
+        },
+        |row| backstop_listing_cached(&slug, row.number, &row.updated_at),
+    );
+    snapshot.note_judge_inputs(&judge_inputs);
+    if judge_inputs.set > 0 {
+        log::debug!("work_finder: {slug}: {} Judge step(s) carry their inputs", judge_inputs.set);
+    }
     let promote: Vec<u32> = items
         .iter()
         .filter(|i| i.step() == Some(Step::ChampionPromote))
@@ -1209,6 +1472,7 @@ pub fn list(
         pulls_complete,
         stale_listing,
         parked,
+        heads,
     }))
 }
 
@@ -1230,6 +1494,7 @@ pub fn finish(
         pulls_complete,
         stale_listing,
         parked,
+        heads,
     } = listed;
     let mut events = GhEventsReader;
     let draw = draw_inputs(items, &rows, |row, label| {
@@ -1240,8 +1505,9 @@ pub fn finish(
     }
     Gathered {
         queue_mode,
-        ladder: ladder_due(&rows, now),
-        reevals: ladder_state(&rows, now),
+        ladder: ladder_due(&rows, now, &heads),
+        reevals: ladder_state(&rows, now, &heads),
+        heads,
         created_at: rows
             .iter()
             .filter_map(|r| r.created_at.clone().map(|c| (r.number, c)))

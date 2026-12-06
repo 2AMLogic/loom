@@ -153,7 +153,7 @@ fn fake_ci_gh(dir: &Path) -> (PathBuf, PathBuf) {
              printf 'HTTP/2 200 OK\\r\\n\\r\\n'\n\
              case \"$*\" in\n\
              *check-runs*) cat '{dir}/checks.json';;\n\
-             */status*) printf '%s\\n' '{{\"state\":\"pending\",\"statuses\":[]}}';;\n\
+             */status*) if [ -f '{dir}/status.json' ]; then cat '{dir}/status.json'; else printf '%s\\n' '{{\"state\":\"pending\",\"statuses\":[]}}'; fi;;\n\
              *pulls/*) if [ -f '{dir}/pr.json' ]; then cat '{dir}/pr.json'; else exit 1; fi;;\n\
              *rules/branches/*) if [ -f '{dir}/rules.json' ]; then cat '{dir}/rules.json'; else exit 1; fi;;\n\
              *) exit 1;;\n\
@@ -218,6 +218,61 @@ fn set_ci(dir: &Path, status: &str, hours_ago: i64) {
     .unwrap();
 }
 
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn set_checks(dir: &Path, checks: serde_json::Value) {
+    std::fs::write(dir.join("checks.json"), checks.to_string()).unwrap();
+}
+
+fn settled_red_checks() -> serde_json::Value {
+    let ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let job = "https://github.com/acme/widgets/actions/runs/46261570701/job/141612323651";
+    serde_json::json!({"total_count": 2, "check_runs": [
+        {"name": "m5a-fast", "status": "completed", "conclusion": "failure", "started_at": ago,
+         "html_url": job, "details_url": job},
+        {"name": "tools", "status": "in_progress", "started_at": ago}]})
+}
+
+fn ci_gate_attrs(spans: &[crate::telemetry::trace::SpanRecord]) -> Vec<(String, String)> {
+    let span = spans
+        .iter()
+        .find(|s| s.name.as_str() == "loom.dispatch.step")
+        .expect("one step span");
+    let mut attrs: Vec<(String, String)> = span
+        .clone()
+        .bounded()
+        .attributes
+        .iter()
+        .filter(|(k, _)| k.starts_with("loom.step.ci_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    attrs.sort();
+    attrs
+}
+
+fn ci_attrs(
+    cache_hit: bool,
+    settled_red: bool,
+    check_runs: usize,
+    statuses: usize,
+    pending_rows: usize,
+) -> Vec<(String, String)> {
+    let mut attrs: Vec<(String, String)> = [
+        ("loom.step.ci_cache_hit", cache_hit.to_string()),
+        ("loom.step.ci_check_runs", check_runs.to_string()),
+        ("loom.step.ci_head_sha", HEAD.to_string()),
+        ("loom.step.ci_pending_rows", pending_rows.to_string()),
+        ("loom.step.ci_settled_red", settled_red.to_string()),
+        ("loom.step.ci_state", "young".to_string()),
+        ("loom.step.ci_statuses", statuses.to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    attrs.sort();
+    attrs
+}
+
 /// #15972: a Judge step whose head's CI is still running is refused at spawn,
 /// before any claim or launch. The draw's per-tick hold reads only the first
 /// few Judge heads in item order and draws the rest unread, so this read is
@@ -246,6 +301,7 @@ fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
     assert!(reg.entries.is_empty());
     assert!(!record.exists(), "nothing launched");
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0, 1));
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("pulls/7"), "the head was read: {log}");
     assert!(log.contains("check-runs"), "CI was read under the head: {log}");
@@ -263,17 +319,172 @@ fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
     let (reg, record) = judge_spawn_registry(dir.path(), gh);
     set_ci(dir.path(), "in_progress", 1);
     let registry = Arc::new(Mutex::new(reg));
-    let refusal =
+    let (result, signals) = capture(|| {
         SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
-            .expect_err("a Judge step whose head's CI is running must not spawn")
-            .downcast::<StepRefusal>()
-            .unwrap();
+    });
+    let refusal = result
+        .expect_err("a Judge step whose head's CI is running must not spawn")
+        .downcast::<StepRefusal>()
+        .unwrap();
     assert_eq!(refusal.reason, CI_PENDING_REASON);
     assert!(registry.lock().unwrap().entries.is_empty());
     assert!(!record.exists(), "nothing launched");
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0, 1));
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("check-runs"), "CI was read under the head: {log}");
     assert!(!log.contains("comments"), "no claim ran: {log}");
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_locked_path() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_checks(dir.path(), settled_red_checks());
+    std::fs::create_dir_all(reg.config.locks_dir().join("pr-7")).unwrap();
+    let (result, signals) =
+        capture(|| reg.begin_step_spawn(&StepSpawnRequest::new(7, StepRole::Judge)));
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("the held PR lock refuses the step past the gate"),
+    };
+    assert_eq!(refusal.reason, "claimed", "{}", refusal.detail);
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_unlocked_path() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_checks(dir.path(), settled_red_checks());
+    std::fs::create_dir_all(reg.config.locks_dir().join("pr-7")).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let (result, signals) = capture(|| {
+        SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
+    });
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("the held PR lock refuses the step past the gate"),
+    };
+    assert_eq!(refusal.reason, "claimed", "{}", refusal.detail);
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+}
+
+#[test]
+#[serial]
+fn a_spawned_judge_step_span_carries_the_gates_reading() {
+    let dir = tempdir().unwrap();
+    let (mut reg, record) = fixture_registry(dir.path());
+    let reading = crate::pr_planning::CiGateReading {
+        head: Some(HEAD.to_string()),
+        facts: crate::pr_planning::CiGateFacts {
+            state: Some(crate::judge_backstop::CiState::Young),
+            settled_red: true,
+            check_runs: 2,
+            statuses: 0,
+            pending_rows: 1,
+            cache_hit: false,
+            ..crate::pr_planning::CiGateFacts::default()
+        },
+    };
+    let request = StepSpawnRequest::new(9_104, StepRole::Judge);
+    let (outcome, signals) = capture(|| {
+        let launch = SweepRegistry::resolve_step_launch(
+            &reg.config,
+            StepRole::Judge,
+            &request.kind(),
+            None,
+        )?;
+        let mut prepared = reg.claim_and_launch_step(&request, launch, Some(Box::new(reading)))?;
+        let (token_name, runtime, death) = poll_and_classify_spawned_child(
+            &mut prepared.child,
+            &prepared.log_path,
+            &prepared.header_anchor,
+        );
+        reg.finish_step_spawn(prepared, token_name, runtime, death)
+    });
+    let outcome = outcome.unwrap();
+    let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", outcome.sweep_id));
+    assert!(recorded.contains("arg: /loom:judge 9104"), "{recorded}");
+    assert_eq!(step_span_reason(&signals.spans), vec![("spawned".into(), "ok".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
+    cancel_all(&mut reg);
+}
+
+#[test]
+#[serial]
+fn a_judge_step_the_gate_never_asked_the_forge_about_reads_unread() {
+    let dir = tempdir().unwrap();
+    let (mut reg, _) = fixture_registry(dir.path());
+    let (_, signals) = capture(|| reg.spawn_step(&StepSpawnRequest::new(9_105, StepRole::Judge)));
+    cancel_all(&mut reg);
+    assert_eq!(
+        ci_gate_attrs(&signals.spans),
+        vec![
+            ("loom.step.ci_cache_hit".to_string(), "false".to_string()),
+            ("loom.step.ci_check_runs".to_string(), "0".to_string()),
+            ("loom.step.ci_pending_rows".to_string(), "0".to_string()),
+            ("loom.step.ci_settled_red".to_string(), "false".to_string()),
+            ("loom.step.ci_state".to_string(), "unread".to_string()),
+            ("loom.step.ci_statuses".to_string(), "0".to_string()),
+        ]
+    );
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_second_ask_within_the_cache_ttl_is_a_hit_with_the_original_reading() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, _) = judge_spawn_registry(dir.path(), gh);
+    let ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    set_checks(
+        dir.path(),
+        serde_json::json!({"total_count": 1, "check_runs": [
+            {"name": "ci", "status": "completed", "conclusion": "success", "started_at": ago}]}),
+    );
+    std::fs::write(
+        dir.path().join("status.json"),
+        serde_json::json!({"state": "pending", "statuses": [
+            {"state": "pending", "created_at": ago}, {"state": "success", "created_at": ago}]})
+        .to_string(),
+    )
+    .unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let ask = || {
+        capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                &registry,
+                &StepSpawnRequest::new(7, StepRole::Judge),
+            )
+        })
+        .1
+        .spans
+    };
+    assert_eq!(ci_gate_attrs(&ask()), ci_attrs(false, false, 1, 2, 1));
+    assert_eq!(
+        ci_gate_attrs(&ask()),
+        ci_attrs(true, false, 1, 2, 1),
+        "a cache hit carries the original state and counts"
+    );
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(log.matches("check-runs").count(), 1, "CI was read once: {log}");
+    assert_eq!(log.matches("/status").count(), 1, "the status was read once: {log}");
 }
 
 /// The gate holds only young running CI (#15972, the draw's rule): CI
@@ -290,14 +501,15 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
     let running = serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "in_progress",
         "started_at": ago(1)}]});
     let job = "https://github.com/acme/widgets/actions/runs/46261570701/job/141612323651";
-    for (why, checks, pr_page, held) in [
-        ("CI running at the head", running.clone(), true, true),
+    for (why, checks, pr_page, held, state) in [
+        ("CI running at the head", running.clone(), true, true, "young"),
         (
             "CI concluded",
             serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "completed",
                 "started_at": ago(1)}]}),
             true,
             false,
+            "settled",
         ),
         (
             "CI stuck past the cap",
@@ -305,8 +517,9 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
                 "started_at": ago(7)}]}),
             true,
             false,
+            "stuck",
         ),
-        ("an unreadable read", running, false, false),
+        ("an unreadable read", running, false, false, "unread"),
         (
             "a completed failure beside running CI",
             serde_json::json!({"total_count": 2, "check_runs": [
@@ -315,6 +528,7 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
                 {"name": "tools", "status": "in_progress", "started_at": ago(1)}]}),
             true,
             false,
+            "young",
         ),
     ] {
         let dir = tempdir().unwrap();
@@ -326,7 +540,9 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
         }
         let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
         let asked = ci_pending_at_spawn(&target, 7);
-        assert_eq!(asked.is_some(), held, "{why}: {}", asked.unwrap_or_default());
+        assert_eq!(asked.pending_head().is_some(), held, "{why}: {asked:?}");
+        assert_eq!(asked.head.is_some(), pr_page, "{why}: the head, once resolved, is kept");
+        assert_eq!(asked.facts.state_token(), state, "{why}");
         let log = std::fs::read_to_string(&calls).unwrap();
         assert_eq!(log.matches("pulls/7").count(), 1, "{why}: one head read: {log}");
         drop(reg);
@@ -369,17 +585,24 @@ fn a_judge_step_whose_required_context_never_registered_is_refused_then_drawn() 
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let (_, calls, reg, record) = setup(dir.path(), checks("CodeQL", 1), true);
     let registry = Arc::new(Mutex::new(reg));
-    let refusal =
+    let (result, signals) = capture(|| {
         SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
-            .expect_err("a head missing a required context must not spawn a Judge")
-            .downcast::<StepRefusal>()
-            .unwrap();
+    });
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("a head missing a required context must not spawn a Judge"),
+    };
     assert_eq!(refusal.reason, CI_PENDING_REASON);
     assert!(registry.lock().unwrap().entries.is_empty());
     assert!(!record.exists(), "nothing launched");
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("rules/branches/main"), "the base's rules were read: {log}");
     assert!(!log.contains("comments"), "no claim ran: {log}");
+    assert_eq!(
+        ci_gate_attrs(&signals.spans),
+        ci_attrs(false, false, 1, 0, 0),
+        "young with no pending row: a required context that never registered"
+    );
 
     for (why, checks_json, with_rules) in [
         ("the context registered", checks("sim", 1), true),
@@ -389,7 +612,10 @@ fn a_judge_step_whose_required_context_never_registered_is_refused_then_drawn() 
         let dir = tempdir().unwrap();
         let (gh, _, reg, _) = setup(dir.path(), checks_json, with_rules);
         let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
-        assert_eq!(ci_pending_at_spawn(&target, 7), None, "{why}: drawn");
+        let asked = ci_pending_at_spawn(&target, 7);
+        assert_eq!(asked.pending_head(), None, "{why}: drawn");
+        assert_eq!(asked.head.as_deref(), Some(HEAD), "{why}: the head is kept");
+        assert!(!asked.facts.cache_hit, "{why}: a fresh read");
         drop(reg);
     }
 }
@@ -681,6 +907,7 @@ fn a_second_review_refuses_an_excluded_runtime() {
         model_fallback: None,
         profile_model: None,
         selection: None,
+        escalation: None,
     };
     let mut req = StepSpawnRequest::new(7, StepRole::Judge);
     assert!(super::excluded_runtime_refusal(&req, &launch(Some("claude"))).is_none());
@@ -3304,4 +3531,277 @@ fn a_step_end_becomes_its_termination_evidence() {
     assert_eq!(Termination::from(StepEnd::Exited(None)), Termination::StatusUnavailable);
     assert_eq!(Termination::from(StepEnd::TimedOut), Termination::TimedOut);
     assert_eq!(Termination::from(StepEnd::Cancelled), Termination::Cancelled);
+}
+
+// ---- #16802: a Builder draw escalated to Codex ------------------------------
+
+mod glm_escalation {
+    use super::*;
+    use crate::observability::ops::capture::capture;
+    use crate::step_dispatch::glm_escalation::{self, Escalation, Inputs};
+    use crate::step_dispatch::outcome_ledger::{OutcomeClass, StepOutcome, PROVIDER_EXHAUSTED};
+    use crate::sweep_registry::step_ledger::StepRun;
+    use crate::sweep_registry::test_support::{lease_order_dispatch_registry, seed_token_pool};
+
+    const ESCALATED_ITEM: u32 = 16_802;
+    const OTHER_ITEM: u32 = 16_803;
+
+    /// A non-hermetic Builder registry on a host with a healthy Claude pool
+    /// and no Codex seat. Its fake `gh` logs every call.
+    fn registry(ws: &Path) -> (SweepRegistry, PathBuf) {
+        let (reg, gh_log, ..) = lease_order_dispatch_registry(ws, &[]);
+        let commands = ws.join(".claude").join("commands").join("loom");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("builder.md"), "# builder").unwrap();
+        seed_token_pool(ws, "agent-1");
+        // An ordinary Builder draw walks this list onto Claude, so the launch
+        // names its runtime on its span.
+        write_config(ws, r#"{"runtimes":{"rolePreference":{"builder":["claude"]}}}"#);
+        (reg, gh_log)
+    }
+
+    /// A Builder step that ran on the GLM route and failed, recorded the way
+    /// `settle` records it: a slow failure, so the fast-fail ladder stays out.
+    fn glm_failure(reg: &mut SweepRegistry, item: u32, outcome: StepOutcome) {
+        struct NoForge;
+        impl crate::step_dispatch::reeval_ladder::BodyForge for NoForge {
+            fn body(&mut self, _: u64) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn set_body(&mut self, _: u64, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let run = StepRun {
+            item,
+            step: StepRole::Builder,
+            sweep_id: format!("step-builder-{item}-1"),
+            outcome,
+            ran_for: Duration::from_secs(900),
+            failure_class: None,
+            attempt: Some(super::ended::AttemptEvidence {
+                runtime: Some(glm_escalation::GLM_ROUTE.to_string()),
+                ..Default::default()
+            }),
+            inputs: Some(Inputs {
+                body: Some("body-a".to_string()),
+                pr_head: None,
+            }),
+        };
+        reg.record_step_outcome(&run, &mut NoForge);
+    }
+
+    fn spawn(
+        registry: &Arc<std::sync::Mutex<SweepRegistry>>,
+        item: u32,
+    ) -> (Result<DispatchOutcome>, Vec<crate::telemetry::trace::SpanRecord>) {
+        let (result, signals) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                registry,
+                &StepSpawnRequest::new(item, StepRole::Builder),
+            )
+        });
+        (result, signals.spans)
+    }
+
+    /// Whether the forge log shows the two reads of `item`'s inputs.
+    fn inputs_read(calls: &str, item: u32) -> bool {
+        calls.contains(&format!("api repos/rjwalters/loom/issues/{item}"))
+            && calls.contains(&format!(
+                "api repos/rjwalters/loom/pulls?state=open&head=rjwalters:feature/issue-{item}&per_page=1"
+            ))
+    }
+
+    /// An ordinary Builder draw on this host: launched, on Claude, not escalated.
+    fn assert_ordinary_draw(spans: &[crate::telemetry::trace::SpanRecord]) {
+        let span = step_span(spans);
+        assert_eq!(span.attributes["loom.dispatch.admission_result"], "spawned");
+        assert_eq!(span.attributes["loom.runtime"], "claude");
+        assert!(!span.attributes.contains_key("loom.role_draw.escalated"));
+    }
+
+    fn step_span(
+        spans: &[crate::telemetry::trace::SpanRecord],
+    ) -> &crate::telemetry::trace::SpanRecord {
+        spans
+            .iter()
+            .find(|s| s.name.as_str() == "loom.dispatch.step")
+            .expect("the attempt's span")
+    }
+
+    /// Two failed GLM Builder attempts on an issue, then no Codex headroom:
+    /// the issue's next Builder draw is refused before any claim and waits,
+    /// while Claude is healthy and listed for the role. Its span says the
+    /// draw was escalated, from OpenCode, on two failures. A second issue
+    /// follows its ordinary draw onto Claude, and the forge is asked for the
+    /// inputs of the escalated issue alone.
+    #[test]
+    #[serial]
+    fn an_issue_with_two_glm_failures_waits_for_codex_and_never_takes_claude() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Failed, "unclassified"),
+        );
+        assert!(reg.builder_escalation_pending(ESCALATED_ITEM));
+        assert!(!reg.builder_escalation_pending(OTHER_ITEM));
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+
+        let (result, spans) = spawn(&registry, ESCALATED_ITEM);
+        let refusal = result.unwrap_err().downcast::<StepRefusal>().unwrap();
+        assert_eq!(refusal.reason, glm_escalation::WAIT_REASON, "{refusal}");
+        assert_eq!(
+            refusal.escalation.as_deref(),
+            Some(&Escalation {
+                from: "opencode".to_string(),
+                failures: 2,
+            })
+        );
+        let span = step_span(&spans);
+        assert_eq!(span.attributes["loom.dispatch.admission_result"], "refused");
+        assert_eq!(span.attributes["loom.dispatch.reason"], glm_escalation::WAIT_REASON);
+        assert!(!span.attributes.contains_key("loom.runtime"), "no runtime served it");
+        assert_eq!(span.attributes["loom.role_draw.escalated"], "true");
+        assert_eq!(span.attributes["loom.role_draw.escalated_from"], "opencode");
+        assert_eq!(span.attributes["loom.role_draw.escalated_failures"], "2");
+        // The refusal came before any claim: no lock, no spawn.
+        let reg = registry.lock().unwrap();
+        assert!(!reg
+            .config
+            .locks_dir()
+            .join(format!("issue-{ESCALATED_ITEM}"))
+            .exists());
+        assert!(!dir.path().join("spawn-invocations.log").exists(), "never Claude");
+        // The streak stands: the next draw is still escalated.
+        assert!(reg.builder_escalation_pending(ESCALATED_ITEM));
+        drop(reg);
+
+        // The forge was asked for the escalated issue's inputs, once.
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        let issue_reads = calls
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("api repos/rjwalters/loom/issues/{ESCALATED_ITEM}"))
+            })
+            .count();
+        assert_eq!(issue_reads, 1, "{calls}");
+        assert!(inputs_read(&calls, ESCALATED_ITEM), "{calls}");
+
+        // A second issue follows its ordinary draw: it launches, on Claude.
+        let (result, spans) = spawn(&registry, OTHER_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        assert_child_wrote(&dir.path().join("spawn-invocations.log"), "spawned");
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(!inputs_read(&calls, OTHER_ITEM), "no streak: no inputs read\n{calls}");
+
+        let mut reg = registry.lock().unwrap();
+        cancel_all(&mut reg);
+    }
+
+    /// One GLM failure is not enough: the issue's next Builder draw follows
+    /// its ordinary route.
+    #[test]
+    #[serial]
+    fn one_glm_failure_leaves_the_draw_ordinary() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        glm_failure(
+            &mut reg,
+            OTHER_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+        let (result, spans) = spawn(&registry, OTHER_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        let mut reg = registry.lock().unwrap();
+        cancel_all(&mut reg);
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(!inputs_read(&calls, OTHER_ITEM), "{calls}");
+    }
+
+    /// A changed issue body unpins the draw at the decision: the forge says
+    /// the body moved since the failures, the streak is reset, and the draw
+    /// follows its ordinary route onto Claude.
+    #[test]
+    #[serial]
+    fn a_moved_issue_body_unpins_the_draw() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        // The streak was recorded against the digest of another body: the
+        // fixture's `gh` answers the issue read with a blank line, which is
+        // the body the failures saw.
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+        // Now the body reads differently.
+        let fake_gh = registry.lock().unwrap().config.gh_bin.clone().unwrap();
+        let original = std::fs::read_to_string(&fake_gh).unwrap();
+        let with_body = original.replace(
+            "if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then",
+            "if [[ \"$1\" == \"api\" && \"$2\" == repos/* && \"$2\" != *pulls* ]]; then printf '{\"body\":\"edited\"}\\n'; exit 0; fi\n             if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then",
+        );
+        std::fs::write(&fake_gh, with_body).unwrap();
+        let (result, spans) = spawn(&registry, ESCALATED_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        let mut reg = registry.lock().unwrap();
+        assert!(!reg.builder_escalation_pending(ESCALATED_ITEM), "the streak was reset");
+        cancel_all(&mut reg);
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(inputs_read(&calls, ESCALATED_ITEM), "{calls}");
+    }
+
+    /// The escalation a launch was pinned by rides to its `loom.sweep` close:
+    /// stored at the spawn, spent at the end.
+    #[test]
+    #[serial]
+    fn a_steps_escalation_rides_to_its_close_and_is_spent_there() {
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        let escalation = Escalation {
+            from: "opencode".to_string(),
+            failures: 2,
+        };
+        let request = StepSpawnRequest::new(9_168, StepRole::Builder);
+        let launch = StepLaunch {
+            admission: crate::runtime_preference::DispatchAdmission::none(),
+            model: None,
+            effort: None,
+            model_configured: None,
+            model_fallback: None,
+            profile_model: None,
+            selection: None,
+            escalation: Some(escalation.clone()),
+        };
+        let sweep_id = "step-builder-9168-1".to_string();
+        let prepared = reg
+            .spawn_prepared_step(&request, &sweep_id, launch, false)
+            .unwrap();
+        assert!(reg.step_escalations.is_empty(), "nothing stored before the spawn is recorded");
+        let outcome = reg
+            .finish_step_spawn(prepared, "agent-1".to_string(), "codex".to_string(), None)
+            .unwrap();
+        assert_eq!(outcome.sweep_id, sweep_id);
+        assert_eq!(reg.step_escalations.get(&sweep_id), Some(&escalation));
+        // An ordinary step stores nothing.
+        reg.end_step(&sweep_id, 9_168, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)));
+        assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
+    }
 }

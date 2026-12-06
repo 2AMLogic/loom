@@ -1023,6 +1023,14 @@ fn capabilities_list_the_served_forge_verbs() {
 mod workflow;
 
 #[cfg(unix)]
+#[path = "loom_tools_slice/forge_output.rs"]
+mod forge_output;
+
+#[cfg(unix)]
+#[path = "support/traced_attempt.rs"]
+mod traced_attempt;
+
+#[cfg(unix)]
 #[path = "loom_tools_slice/fleet_route.rs"]
 mod fleet_route;
 

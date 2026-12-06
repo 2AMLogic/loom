@@ -68,11 +68,14 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// which the Judge prompt's independent second review reads (#16709). It was
 /// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
 /// from the commit before #16723 merged, so it lacks the verb.
+/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851).
+/// The published v0.20.91 daemon lacks the verb. The provisional floor is
+/// 0.20.92 (`VERSION` + 1). Recheck it if main bumps again before merge.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.84";
+pub const REQUIRES_DAEMON: &str = "0.20.92";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -104,6 +107,8 @@ pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[
     ".loom/scripts/claude-wrapper.sh",
     ".loom/scripts/sweep-lease-publish.sh",
     ".loom/scripts/sweep-lease-renew.sh",
+    ".loom/scripts/docs-guide-lock.sh",
+    ".loom/scripts/guide-docs-telemetry.sh",
 ];
 // compat:invoked-files:end
 
@@ -455,6 +460,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge verdict-lock",
     "forge doctor-handback",
     "forge journal-ci-refusal",
+    "forge journal-pr-opened",
     "forge parent link",
     "forge merge-queue mode",
     "forge merge-queue preflight",

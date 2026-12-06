@@ -119,33 +119,36 @@ fi
 # --- #16475: the scanner feeds awk the shell's newline-separated keyword and
 # builtin list. BSD awk (macOS) refuses a newline in a `-v` value, so that list
 # must not travel by `-v`: an awk with exactly that refusal has to see the deny.
-mkdir -p "$PC_REGISTRY_DIR/strict-awk"
-PC_REAL_AWK="$(command -v awk)"
-cat >"$PC_REGISTRY_DIR/strict-awk/awk" <<EOF
-#!/usr/bin/env bash
-want=0
-for arg in "\$@"; do
-    if [[ "\$want" -eq 1 || "\$arg" == -v*=* ]]; then
-        val="\${arg#*=}"
-        if [[ "\$val" == *\$'\n'* ]]; then
-            echo "awk: newline in string \${val}... at source line 1" >&2
-            exit 2
+# Sourced via BASH_ENV (never exec'd from /tmp) so this also runs cleanly on a
+# noexec temp mount.
+PC_STRICT_AWK="$PC_REGISTRY_DIR/strict-awk.bash"
+cat >"$PC_STRICT_AWK" <<'EOF'
+awk() {
+    local want=0 arg val
+    for arg in "$@"; do
+        if [[ "$want" -eq 1 || "$arg" == -v*=* ]]; then
+            val="${arg#*=}"
+            if [[ "$val" == *$'\n'* ]]; then
+                echo "awk: newline in string ${val}... at source line 1" >&2
+                return 2
+            fi
         fi
-    fi
-    want=0
-    [[ "\$arg" == -v ]] && want=1
-done
-exec "$PC_REAL_AWK" "\$@"
+        want=0
+        [[ "$arg" == -v ]] && want=1
+    done
+    command awk "$@"
+}
 EOF
-chmod +x "$PC_REGISTRY_DIR/strict-awk/awk"
 TOTAL=$((TOTAL + 1))
 PC_OUT=$(make_input "git commit -m x" "$PC_REPO" \
-    | env "$AGENT" "PATH=$PC_REGISTRY_DIR/strict-awk:$PATH" "$GUARD" 2>&1) || true
+    | env "$AGENT" "BASH_ENV=$PC_STRICT_AWK" "$GUARD" 2>&1) || true
 if echo "$PC_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
     PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS)"
 else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS): $PC_OUT"
 fi
+rm -f "$PC_STRICT_AWK"
+unset PC_STRICT_AWK
 
 # --- DENY (#15505): the mutation inside a LIVE command substitution ---
 # `$( ... )` and backticks run their body as a command, in a subshell that has
@@ -518,44 +521,117 @@ wait "$_pc_100k_pid" 2>/dev/null || true
 rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
 unset _pc_40k _pc_7 _pcm_pad _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
 
-# Source-shape pin for the quadratic behind that row (#16267). The one-true-awk
-# makes every substr() walk the string -- u8_char2byte from its start, then
-# u8_strlen over all of it (upstream d322b2b 2022-05-31, 56dbbc2 2023-10-28) --
-# so a substr-per-character walk over a 100 KB body is O(n^2) there: 1 s on
-# gawk and > 60 s on one-true-awk 20251225 / 20260426 / 20261106, in every
-# locale (0.04 s per 40 KB on 20200816, Apple awk's lineage, which predates the
-# change -- hence the green macOS leg). gawk cannot see that by timing (its
-# substr is O(1)), so what CI on gawk CAN see is the shape: each hot walker
-# below indexes an array from split(s, C, "") and holds no per-character
-# substr(x, i, 1). Comment lines are skipped so prose may name the idiom.
-# pcm_only_help is deliberately not listed: its short-flag loop walks a flag
-# bundle, not a command body, and still uses substr(arg, j, 1).
-_pcm_walk_pat='substr\([A-Za-z_0-9]+, *[a-z]( *\+ *1)?, *1\)'
-for _pc_fn in qsplit has_live_subst mask_ws mask_gt pcm_close pcm_bodies pcm_heredoc pcm_parens pcm_word pcm_trim; do
-    _pc_body=$(awk -v f="function $_pc_fn(" '
-        index($0, f) && !/^#/ { p = 1; indent = ($0 ~ /^ /) ? 4 : 0 }
-        p { print }
-        p && ((indent == 0 && /^}/) || (indent == 4 && /^    }/)) { exit }
-    ' "$GUARD")
-    TOTAL=$((TOTAL + 1))
-    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: awk walker $_pc_fn indexes a split() array, no per-character substr (#16267)"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: awk walker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
-    fi
-done
-# The three positional-argument maskers walk `rest` inline in an END block, so
-# they are checked by shell function rather than by awk function.
-for _pc_fn in mask_ask_positional_args mask_catastrophic_positional_args mask_stash_scan_positional_args; do
-    _pc_body=$(awk -v f="$_pc_fn() {" '$0 == f { p = 1 } p { print } p && /^}/ { exit }' "$GUARD")
-    TOTAL=$((TOTAL + 1))
-    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: masker $_pc_fn indexes a split() array, no per-character substr (#16267)"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: masker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
-    fi
-done
-unset _pc_fn _pc_body _pcm_walk_pat
+# Behavioural pin for the one-true-awk quadratic behind that row (#16267,
+# rewritten to drive the guard's verdict without extracting internal function
+# names per #16469). One-true-awk >= 20220531 makes every substr(s, ...) walk
+# length(s) bytes, turning a per-character substr(s, i, 1) loop into O(n^2) even
+# when gawk's O(1) substr finishes fast by wall clock. A BASH_ENV awk shim
+# meters simulated one-true-awk substr byte-walks across 2 KB vs 8 KB inputs
+# (4x size): subtracting the non-PCM control (`true`) isolates the primary-
+# checkout scanner's own substr work, which must scale linearly (<= 6.5x, not
+# ~16x quadratic) while still denying the primary-checkout commit.
+PC_OTAWK_ENV="$PC_REGISTRY_DIR/otawk-meter.bash"
+cat >"$PC_OTAWK_ENV" <<'EOF'
+awk() {
+    local _ot_args=() _ot_done=0 _ot_skip=0 _ot_arg _ot_rw
+    for _ot_arg in "$@"; do
+        if [[ $_ot_skip -eq 1 ]]; then
+            _ot_args+=("$_ot_arg"); _ot_skip=0; continue
+        fi
+        if [[ $_ot_done -eq 0 ]]; then
+            case "$_ot_arg" in
+                -F|-v) _ot_args+=("$_ot_arg"); _ot_skip=1; continue ;;
+                -f) command awk "$@"; return $? ;;
+                -F*|-v*|--*) _ot_args+=("$_ot_arg"); continue ;;
+                *)
+                    _ot_rw=$(printf '%s' "$_ot_arg" | command awk '
+                    function rw(src,   out, n, i, c, q, dep, a1, a2, c1, c2, j, ch, C, DQ, BS) {
+                        DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
+                        n = split(src, C, ""); out = ""; i = 1; q = ""
+                        while (i <= n) {
+                            c = C[i]
+                            if (q == DQ) {
+                                out = out c
+                                if (c == BS && i < n) { i++; out = out C[i] }
+                                else if (c == DQ) q = ""
+                                i++; continue
+                            }
+                            if (c == "#") {
+                                while (i <= n && C[i] != "\n") { out = out C[i]; i++ }
+                                continue
+                            }
+                            if (c == DQ) { q = DQ; out = out c; i++; continue }
+                            if (c == "s" && substr(src, i, 7) == "substr(" && (i == 1 || C[i - 1] !~ /[A-Za-z0-9_]/)) {
+                                j = i + 7; dep = 1; c1 = 0; c2 = 0; q = ""
+                                while (j <= n && dep > 0) {
+                                    ch = C[j]
+                                    if (q == DQ) {
+                                        if (ch == BS && j < n) j++
+                                        else if (ch == DQ) q = ""
+                                    } else {
+                                        if (ch == DQ) q = DQ
+                                        else if (ch == "(") dep++
+                                        else if (ch == ")") { dep--; if (dep == 0) break }
+                                        else if (ch == "," && dep == 1) {
+                                            if (c1 == 0) c1 = j; else if (c2 == 0) c2 = j
+                                        }
+                                    }
+                                    j++
+                                }
+                                if (dep == 0 && c1 > 0) {
+                                    a1 = rw(substr(src, i + 7, c1 - (i + 7)))
+                                    if (c2 == 0) {
+                                        a2 = rw(substr(src, c1 + 1, j - c1 - 1))
+                                        out = out "_otawk2(" a1 "," a2 ")"
+                                    } else {
+                                        a2 = rw(substr(src, c1 + 1, c2 - c1 - 1))
+                                        out = out "_otawk3(" a1 "," a2 "," rw(substr(src, c2 + 1, j - c2 - 1)) ")"
+                                    }
+                                    i = j + 1; q = ""; continue
+                                }
+                            }
+                            out = out c; i++
+                        }
+                        return out
+                    }
+                    BEGIN { src = "" }
+                    { src = src (NR > 1 ? "\n" : "") $0 }
+                    END {
+                        hdr = "function _otawk2(s,p){_OTAWK_W+=length(s);return substr(s,p)}\n"
+                        hdr = hdr "function _otawk3(s,p,l){_OTAWK_W+=length(s);return substr(s,p,l)}\n"
+                        trl = "\nEND{if(ENVIRON[\"OTAWK_LOG\"]!=\"\")printf \"%d\\n\",_OTAWK_W+0 >> ENVIRON[\"OTAWK_LOG\"]}\n"
+                        printf "%s", hdr rw(src) trl
+                    }')
+                    _ot_args+=("$_ot_rw"); _ot_done=1; continue ;;
+            esac
+        fi
+        _ot_args+=("$_ot_arg")
+    done
+    command awk ${_ot_args[@]+"${_ot_args[@]}"}
+}
+EOF
+_pc_otawk_work() {
+    local cmd="$1" log="$PC_REGISTRY_DIR/otawk.log" out_f="$PC_REGISTRY_DIR/otawk.out"
+    rm -f "$log" "$out_f"
+    make_input "$cmd" "$PC_REPO" \
+        | env "$AGENT" "BASH_ENV=$PC_OTAWK_ENV" "OTAWK_LOG=$log" "$GUARD" >"$out_f" 2>&1 || true
+    awk '{s+=$1} END{print s+0}' "$log" 2>/dev/null || echo 0
+}
+_pc_p2=$(printf '%*s' 2000 '' | tr ' ' a)
+_pc_p8=$(printf '%*s' 8000 '' | tr ' ' a)
+_pc_d2=$(( -$(_pc_otawk_work "echo \"\$(${_pc_p2})\"; true '${_pc_p2}'") + $(_pc_otawk_work "echo \"\$(${_pc_p2})\"; git commit -m '${_pc_p2}'") ))
+_pc_d8=$(( -$(_pc_otawk_work "echo \"\$(${_pc_p8})\"; true '${_pc_p8}'") + $(_pc_otawk_work "echo \"\$(${_pc_p8})\"; git commit -m '${_pc_p8}'") ))
+TOTAL=$((TOTAL + 1))
+if jq -e '.hookSpecificOutput.permissionDecision == "deny"' < "$PC_REGISTRY_DIR/otawk.out" >/dev/null 2>&1 \
+   && [[ "$_pc_d2" -gt 0 && "$_pc_d8" -gt 0 ]] \
+   && (( _pc_d8 * 10 <= _pc_d2 * 65 )); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: primary-checkout substr byte-walk scales linearly (2KB=${_pc_d2}, 8KB=${_pc_d8}; #16267)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: primary-checkout substr byte-walk must scale linearly (2KB=${_pc_d2}, 8KB=${_pc_d8}; #16267)"
+fi
+rm -f "$PC_OTAWK_ENV" "$PC_REGISTRY_DIR/otawk.log" "$PC_REGISTRY_DIR/otawk.out"
+unset PC_OTAWK_ENV _pc_p2 _pc_p8 _pc_d2 _pc_d8
+unset -f _pc_otawk_work
 
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
@@ -1497,7 +1573,20 @@ unset pc_out pc_code
 # untouched, and nothing reaches hook-errors.log (the hook logs errors there,
 # not to stderr). Where a shape could carry the sibling's root it does, so a
 # lenient parser would turn these allows into denies.
-pc_hookerr="$REPO_ROOT/.loom/logs/hook-errors.log"
+#
+# The log these cases watch is a PRIVATE one. The guard writes hook errors to
+# <consumer root>/.loom/logs, and without LOOM_PROJECT_ROOT that is this
+# repository's own .loom/logs — one file shared by every guard suite, which
+# run-ci-suites.sh runs concurrently. test-guard-destructive-rm-scope.sh sits
+# in the same shard and deliberately drives the guard from a cwd that does not
+# exist ("cwd does not exist: /opt/vendor"), so counting lines in the shared
+# file failed whenever one of its writes landed inside this window.
+# LOOM_PROJECT_ROOT only names the log directory (it decides no verdict), so
+# pointing it at a scratch root makes "nothing was logged" a statement about
+# these invocations alone.
+PC_LOGROOT="$PC_REGISTRY_DIR/logroot"
+mkdir -p "$PC_LOGROOT"
+pc_hookerr="$PC_LOGROOT/.loom/logs/hook-errors.log"
 pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
     local shape="$1"
     [[ -d "$LOOM_WORKSPACES_PATH" ]] && rmdir "$LOOM_WORKSPACES_PATH"
@@ -1517,10 +1606,10 @@ pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
 for _pc_shape in missing unreadable empty truncated not-json wrong-shape bare-array rootless; do
     pc_bad_registry "$_pc_shape"
     _pc_err_before="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
-    assert_allow_env "bad registry ($_pc_shape): the sibling is allowed, as on main" "$PC_WS" \
-        "git commit -q -m second" "$PC_SIBLING"
-    assert_deny_env "bad registry ($_pc_shape): the workspace's own primary is still denied" "$PC_WS" \
-        "git commit -m x" "$PC_REPO"
+    pc_verdict allow "bad registry ($_pc_shape): the sibling is allowed, as on main" \
+        "git commit -q -m second" "$PC_SIBLING" "$PC_WS" "LOOM_PROJECT_ROOT=$PC_LOGROOT"
+    pc_verdict deny "bad registry ($_pc_shape): the workspace's own primary is still denied" \
+        "git commit -m x" "$PC_REPO" "$PC_WS" "LOOM_PROJECT_ROOT=$PC_LOGROOT"
     _pc_err_after="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
     TOTAL=$((TOTAL + 1))
     if [[ "$_pc_err_before" -eq "$_pc_err_after" ]]; then

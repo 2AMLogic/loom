@@ -42,6 +42,17 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
+fn project_role_manifest_takes_precedence_during_admission() {
+    let root = fixture();
+    let dir = root.path().join(".loom-project/roles");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("curator.json"), r#"{"runtimeRequirements":["projectCapability"]}"#)
+        .unwrap();
+    let rejection = resolve_and_admit(root.path(), "curator", Some("claude")).unwrap_err();
+    assert_eq!(rejection.unmet_capabilities, ["projectCapability"]);
+}
+
+#[test]
 fn precedence_and_empty_values() {
     assert_eq!(
         choose_runtime(Some("codex"), Some("claude"), Some("claude"), None, None),
