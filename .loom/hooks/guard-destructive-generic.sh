@@ -3345,6 +3345,44 @@ BEGIN {
 # extract_write_targets() depends on (masked text is byte-for-byte
 # length-identical to the original) is untouched.
 #
+# ANSI-C QUOTING (#16834): `$'"'"'...'"'"'` is a single-quoted span in which a
+# backslash DOES escape the next byte, so `\'"'"'` inside it is data, not the
+# closer. Neither this pass nor mask_ws() gave `$'"'"'` any special treatment,
+# so in `echo $'"'"'a\'"'"'b'"'"'` the span closed at the escaped quote and the
+# string'"'"'s final `'"'"'` reopened one that ran to the end of the buffer.
+# Every later write idiom was then masked as quoted data: from a managed
+# worktree, `cat > "<main>/evil.sh"` on the NEXT line ALLOWed where the
+# `echo '"'"'ab'"'"'` control DENIED, and real bash 5.2.21 runs the write. An
+# unquoted `$` followed by `'"'"'` now enters a fourth state, mode 3: the
+# `esc` flag applies there, a `>` is masked as in mode 1, and only an
+# UNESCAPED `'"'"'` closes. `$$` is consumed as a pair first -- it is the PID
+# parameter, so the quote in `$$'"'"'a\'"'"'` is an ORDINARY one -- a
+# backslash has no power in there and the span closes at it; reading that
+# `$'"'"'` as ANSI-C masked a `cat >` that really runs, the one way this fix
+# could have opened a hole. Not modelled inside a backtick span (this scan
+# already treats a quote there as data, and that model has an open bypass of
+# its own, #16845) or inside double quotes (bash does not read `$'"'"'` as
+# ANSI-C there either). The opener test is the one pcm_bodies() below already
+# applies to the same bytes (`st == "A"`), with the `$$` rule added here.
+#
+# DIRECTION, STATED: the change only ever ENDS a phantom span earlier, so it
+# masks LESS and can only split tokens that should have been split -- #8025's
+# direction. Measured against real bash over 30 `$'"'"'` shapes (each verdict
+# paired with whether the shell really writes): 13 flips, 12 of them
+# allow -> deny on a write bash performs. The one deny -> allow flip is an
+# UNTERMINATED `$'"'"'a\'"'"'` prefix (`echo $'"'"'a\'"'"'`, then the same
+# write on the next line): bash rejects the whole command there (unexpected
+# EOF), exactly as for the unterminated ordinary quote below, so masking the
+# rest is the correct answer and the pre-fix DENY was spurious. The 22
+# tests/hooks/test-guard-destructive-*.sh suites carried 3454 assertions
+# before this change and none of them flipped.
+#
+# STILL OPEN (#16844): qsplit() and match_assignword() parse quotes their own
+# way and do not know `$'"'"'...'"'"'`, so a `;`-joined statement with a later
+# `'"'"'` pair on the SAME line (`echo $'"'"'a\'"'"'b'"'"'; sed -i 's/x/y/'
+# "<main>/f"`) and an assignment value (`X=$'"'"'a\'"'"'b'"'"' cat > "<main>/f"`)
+# are still ALLOWed.
+#
 # Deliberately does NOT extend escape-awareness to strip_literal_text() --
 # same simplification that scan accepts for its own quote tracking. (qsplit()
 # was in this sentence too until #8166, which gave its closing-quote scan the
@@ -3393,7 +3431,7 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
     # and mask_ws() build in runs.
     run = 1
     i = 1
-    mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C $'"'"'...'"'"' (#16834)
     adepth = 0   # `((...))` arithmetic-context nesting depth (unquoted only)
     tdepth = 0   # `[[...]]` test-context nesting depth (unquoted only)
     esc = 0      # previous byte was an unescaped backslash (mode 0/2 only, #6472)
@@ -3408,7 +3446,7 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
             # every ">" is already masked regardless of escaping, so that
             # half of the ternary is a no-op there, not a behavior change.
             esc = 0
-            if ((mode == 2 || bq == 2) && c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
+            if ((mode == 2 || mode == 3 || bq == 2) && c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
             i++
             continue
         }
@@ -3439,6 +3477,13 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
                 i++
                 continue
             }
+            # ANSI-C QUOTING (#16834 -- lockstep with mask_ws(); this
+            # function'"'"'s header carries the full rationale). `$$` is consumed
+            # as a pair BEFORE the `$'"'"'` test: it is the PID parameter, so the
+            # quote in `$$'"'"'a\'"'"'` is an ORDINARY one -- a backslash has no
+            # power in there and the span closes at it.
+            if (c == "$" && i < n && C[i + 1] == "$" && !btick) { i += 2; continue }
+            if (c == "$" && i < n && C[i + 1] == SQ && !btick) { mode = 3; i += 2; continue }
             if (c == SQ && !btick) { mode = 1; i++; continue }
             if (c == DQ && !btick) { mode = 2; i++; continue }
             if (c == "(" && i < n && C[i + 1] == "(") {
@@ -3489,6 +3534,15 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
                 }
                 mode = 0; i++; continue
             }
+            if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
+            i++
+            continue
+        }
+        if (mode == 3) {
+            # ANSI-C (#16834): only an UNESCAPED `'"'"'` ends the span -- a `\`
+            # here set `esc` at the top of the loop, so `\'"'"'` never reaches
+            # this test. A `>` inside the span is data, masked as in mode 1.
+            if (c == SQ) { mode = 0; i++; continue }
             if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
             i++
             continue
@@ -3550,6 +3604,18 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
 # Direction: this only ever ENDS a phantom span earlier, so it can only split
 # a token that should have been split — it never merges tokens, never hides a
 # command word, and so never widens a deny into an allow.
+#
+# ANSI-C QUOTING (#16834): `$'"'"'...'"'"'` enters mode 3 here exactly as in
+# mask_gt() -- same opener test, same `$$` pair rule, same escaped-quote
+# handling -- since mask_gt() runs on this function'"'"'s OUTPUT and the two
+# must agree at every byte (#4934). Before that, `echo $'"'"'a\'"'"'b'"'"'`
+# left this scan in a phantom single-quoted span that ran to the end of the
+# buffer, masking the whitespace that separated the NEXT line'"'"'s command
+# word from its arguments: every cp/mv/sed -i/mkdir/tee/`>` branch of
+# extract_write_targets() was skipped and a worktree-write-confinement DENY
+# became an ALLOW. nl_cont_flags() reads this function too and picks the fix
+# up from here. See mask_gt()'"'"'s header for the measured direction and for
+# the two scans that are still open (#16844).
 #
 # A QUOTE INSIDE AN UNQUOTED BACKTICK SUBSTITUTION IS NOT A QUOTE (#8211).
 # mask_ws() modelled three states (unquoted / single / double) and had no
@@ -3639,15 +3705,15 @@ function mask_ws(s,   n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C, run
     # awk (5.5 s for the whole hook on awk 20200807, pre-#16488).
     run = 1
     i = 1
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-    esc = 0    # previous byte was an unescaped backslash (mode 0/2 only, #8025)
+    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C $'"'"'...'"'"' (#16834)
+    esc = 0    # previous byte was an unescaped backslash (mode 0/2/3 only, #8025)
     btick = 0  # inside an unquoted `...` command substitution (#8211)
     while (i <= n) {
         c = C[i]
         if (mode != 0 && (c == " " || c == "\t")) {
             # Whitespace INSIDE a quoted span is masked (the #4934 contract
             # above). Nothing but the span'"'"'s closing quote changes the mode
-            # inside the span, and the `esc` flag is set only in mode 0/2 and
+            # inside the span, and the `esc` flag is set only in mode 0/2/3 and
             # consumed by exactly the byte after the backslash, so every byte
             # up to the end of this run of the same whitespace is masked the
             # same way and the flag is cleared here exactly as the old per-byte
@@ -3689,6 +3755,14 @@ function mask_ws(s,   n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C, run
             # literal data (#8211 -- see the header above for the measured
             # fail-OPEN and for why the direction is not free).
             if (c == "`") { btick = 1 - btick; i++; continue }
+            # ANSI-C QUOTING (#16834 -- byte-for-byte the mask_gt() branch, so
+            # the two passes keep reaching the same quote-state conclusion at
+            # every position). `$$` is consumed as a pair BEFORE the `$'"'"'`
+            # test: it is the PID parameter, so the quote in `$$'"'"'a\'"'"'` is
+            # an ORDINARY one -- a backslash has no power in there and the span
+            # closes at it.
+            if (c == "$" && i < n && C[i + 1] == "$" && !btick) { i += 2; continue }
+            if (c == "$" && i < n && C[i + 1] == SQ && !btick) { mode = 3; i += 2; continue }
             if (c == SQ && !btick) { mode = 1; i++; continue }
             if (c == DQ && !btick) { mode = 2; i++; continue }
             i++
@@ -3718,6 +3792,14 @@ function mask_ws(s,   n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C, run
                 }
                 mode = 0; i++; continue
             }
+            i++
+            continue
+        }
+        if (mode == 3) {
+            # ANSI-C (#16834): only an UNESCAPED `'"'"'` ends the span -- a `\`
+            # here set `esc` at the top of the loop, so `\'"'"'` never reaches
+            # this test. No #6968 idiom applies inside `$'"'"'...'"'"'`.
+            if (c == SQ) { mode = 0 }
             i++
             continue
         }
