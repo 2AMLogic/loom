@@ -141,7 +141,6 @@ pub const WORK_FINDER_EXTRA_SKIP_LABELS_ENV: &str = "LOOM_WORK_FINDER_EXTRA_SKIP
 pub mod affected_files;
 pub mod build_backoff;
 pub mod dispatch_plan;
-pub mod dispatch_plan_merge;
 pub mod halt_cause;
 mod labels;
 pub mod landed_prefilter;
