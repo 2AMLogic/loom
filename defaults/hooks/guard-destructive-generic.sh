@@ -11971,7 +11971,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # read, from mtoks[] (mask_gt() output), so a quoted `>` / `<` is masked there
 # and never matches: data cannot move the command word. Returns m + 1 when
 # nothing but prefix words remains; no arm tests that index, and the segment
-# then scans exactly as it did before.
+# then scans exactly as it did before. The scan below also reads that result
+# as "this segment holds no command word yet" (cmd_seen), which is what tells
+# a pushd in the NEXT segment of the same command from an argument of this one.
 function cmd_word_index(k) {
     while (k <= m) {
         if (mtoks[k] ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)$/) { k += 2; continue }
@@ -11984,6 +11986,7 @@ function cmd_word_index(k) {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        prev_ends_op = 0; cmd_seen = 0                # #16942 operator cut in two segments
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12069,6 +12072,13 @@ function cmd_word_index(k) {
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
+
+            # What the previous segment left for a simple command qsplit() cut
+            # inside `>&` / `<&` / `>|` (the `glued` test below, #16942): read
+            # it here and reset it, so none of the `continue`s further down
+            # carries it past the command it belongs to.
+            glue_prev = prev_ends_op; prev_ends_op = 0
+            glue_cmd = cmd_seen; cmd_seen = 0
 
             # repo#600: the PREVIOUS segment ran a command word this scan
             # cannot resolve (see pend_unknown below), so the cwd for this
@@ -12189,21 +12199,28 @@ function cmd_word_index(k) {
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
-            # `>&2` and `>|f` reach this scan as TWO segments: qsplit() cuts at
-            # the `&` and at the `|`, so the operator is a segment of its own
-            # and its operand is the first word of the next one. When the
-            # previous segment is that lone operator and the cut was one of
-            # those two bytes, the first word here is the operand, never the
-            # command (#16942). A cut after a longer segment (`echo hi 2>&1
-            # pushd DIR`, where pushd is an argument of echo) glues nothing.
-            # The operator table is trusted only while it still has one entry
-            # per segment boundary; otherwise nothing is glued, as before.
-            glued = (qsplit_nops == n - 1 && i > 1 && qsplit_op[i - 1] ~ /^[&|]$/ && segs[i - 1] ~ /^[ \t]*[0-9]*>>?[ \t]*$/)
+            # `>&2`, `>|f` and `<&0` reach this scan as TWO segments: qsplit()
+            # cuts at the `&` and at the `|`, so the operator head (`>`, `2>`,
+            # `<`) ends the previous segment and its operand is the first word
+            # of this one. prev_ends_op says the previous segment ended in such
+            # a head: on its own (`2>&1 pushd DIR`) or behind redirections of
+            # the same command (`> /dev/null 2>&1 pushd DIR`). The first word is
+            # then the operand, never the command (cmd_word_index() starts at
+            # 2), and a command word is looked for here only when the earlier
+            # segment had none (cmd_seen): in `echo hi 2>&1 pushd DIR` the word
+            # is an argument of echo. A cut after any other segment (a pipe, a
+            # background `&`) glues nothing. The operator table is trusted only
+            # while it still has one entry per segment boundary; otherwise
+            # nothing is glued, as before (#16942).
+            glued = (qsplit_nops == n - 1 && i > 1 && qsplit_op[i - 1] ~ /^[&|]$/ && glue_prev)
+            cwi = cmd_word_index(glued ? 2 : 1)
+            if (glued && glue_cmd) cwi = m + 1
+            cmd_seen = (glued && glue_cmd) || (cwi <= m)
+            prev_ends_op = (mtoks[m] ~ /^[0-9]*[<>]$/)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             # The word is read at cwi, not at toks[1]: it may stand behind a
             # redirection or an assignment (cmd_word_index() above, #16942).
-            cwi = cmd_word_index(glued ? 2 : 1)
             if (!testseg[i] && toks[cwi] == "popd") {
                 # A popd found past token 1 has redirections in front of it.
                 # Those are write targets like any other, opened in the cwd
