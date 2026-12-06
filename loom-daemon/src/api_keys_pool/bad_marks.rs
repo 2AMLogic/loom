@@ -160,7 +160,9 @@ pub fn epoch_now() -> u64 {
 
 /// A per-thread override of [`epoch_now`] for tests (#10955). Marks carry
 /// whole seconds, so a test that compares two writes is only deterministic
-/// when it decides which second each one lands in.
+/// when it decides which second each one lands in. The fleet-dispatch
+/// captain's wall clock reads the same pin (#16596), so a test can drive a
+/// pool and its captain through one controlled Unix time.
 #[cfg(test)]
 pub(crate) mod test_clock {
     use std::cell::Cell;
@@ -169,7 +171,7 @@ pub(crate) mod test_clock {
         static PINNED: Cell<Option<u64>> = const { Cell::new(None) };
     }
 
-    pub(super) fn pinned() -> Option<u64> {
+    pub(crate) fn pinned() -> Option<u64> {
         PINNED.with(Cell::get)
     }
 
