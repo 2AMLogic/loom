@@ -13368,7 +13368,7 @@ if worktree_isolation_guard_enabled && \
     # worktree and no valid session pin, no target of this loop could deny,
     # so nothing is left unjudged that would have mattered.
     if _target_list_over_limit "$WRITE_TARGETS" && { _wt_isolation_in_play || _wt_pin_valid; }; then
-        deny "BLOCKED: this Bash command has more than ${_TARGET_JUDGE_MAX} write targets (> / >> / tee / sed -i / cp / mv / mkdir), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible write into the main repository checkout ('${_WT_MAIN_ROOT}') or into another session's worktree -- so the command is denied rather than allowed unchecked (#16878). Split it into several Bash commands with at most ${_TARGET_JUDGE_MAX} write targets each; every target of each part is then judged. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-target-limit"  # scan-reads: COMMAND_ASK_SCAN
+        deny "BLOCKED: this Bash command has more than ${_TARGET_JUDGE_MAX} write targets (> / >> / &> / tee / sed -i / cp / mv / mkdir), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible write into the main repository checkout ('${_WT_MAIN_ROOT}') or into another session's worktree -- so the command is denied rather than allowed unchecked (#16878). Split it into several Bash commands with at most ${_TARGET_JUDGE_MAX} write targets each; every target of each part is then judged. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-target-limit"  # scan-reads: COMMAND_ASK_SCAN
     fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
