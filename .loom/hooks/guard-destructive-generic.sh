@@ -11898,6 +11898,37 @@ _extract_write_targets_scan() {
     # when it lands in the main checkout). Fail-closed by construction: this
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
+# cmd_word_index(k) -- index in toks[] / mtoks[] of the command word of the
+# tokenised segment, searching from token k (#16942). bash lets assignments and
+# redirections stand in front of the command word of a simple command, and the
+# pushd / popd arms of the scan below read that word off toks[1] and its
+# argument off the next token. Behind a redirection (`> /dev/null pushd DIR`)
+# the operator was the word they tested: the pushd was never recorded, `>
+# /dev/null popd` never restored the saved cwd, and a later RELATIVE write was
+# judged against a directory the shell had already left -- while it landed in
+# the main checkout (#4178). This steps over each prefix word, consuming what
+# it consumes in bash:
+#   * an assignment word (`NAME=value`, `NAME+=value`);
+#   * a BARE redirection operator (`>`, `2>`, `>>`, `<`, `<>`, `<<`, `<<-`,
+#     `<<<`, `&>`, `&>>`), which takes the NEXT word as its operand;
+#   * the attached form (`>/dev/null`, `2>>log`, `</dev/null`, `<<EOF`,
+#     `<<<word`, `<>f`), which carries its operand in the same word.
+# `>(` and `<(` are NOT operators: a process substitution is a word, whose
+# inner write emit_redirs() below already reads. Only the token PATTERN is
+# read, from mtoks[] (mask_gt() output), so a quoted `>` / `<` is masked there
+# and never matches: data cannot move the command word. Returns m + 1 when
+# nothing but prefix words remains; no arm tests that index, and the segment
+# then scans exactly as it did before. The scan below also reads that result
+# as "this segment holds no command word yet" (cmd_seen), which is what tells
+# a pushd in the NEXT segment of the same command from an argument of this one.
+function cmd_word_index(k) {
+    while (k <= m) {
+        if (mtoks[k] ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)$/) { k += 2; continue }
+        if (mtoks[k] ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)[^ \t(]/ || toks[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { k++; continue }
+        break
+    }
+    return k
+}
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
 # the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
@@ -11951,42 +11982,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
-# cmd_word_index(k) -- index in toks[] / mtoks[] of the command word of the
-# tokenised segment, searching from token k (#16942). bash lets assignments and
-# redirections stand in front of the command word of a simple command, and the
-# pushd / popd arms of the scan below read that word off toks[1] and its
-# argument off toks[2]. Behind a redirection (`> /dev/null pushd DIR`) the
-# operator was the word they tested: the pushd was never recorded, `> /dev/null
-# popd` never restored the saved cwd, and a later RELATIVE write was judged
-# against a directory the shell had already left -- while it landed in the main
-# checkout (#4178). This steps over each prefix word, consuming what it
-# consumes in bash:
-#   * an assignment word (`NAME=value`, `NAME+=value`);
-#   * a BARE redirection operator (`>`, `2>`, `>>`, `<`, `<>`, `<<`, `<<-`,
-#     `<<<`, `&>`, `&>>`), which takes the NEXT word as its operand;
-#   * the attached form (`>/dev/null`, `2>>log`, `</dev/null`, `<<EOF`,
-#     `<<<word`, `<>f`), which carries its operand in the same word.
-# `>(` and `<(` are NOT operators: a process substitution is a word, whose
-# inner write emit_redirs() above already reads. Only the token PATTERN is
-# read, from mtoks[] (mask_gt() output), so a quoted `>` / `<` is masked there
-# and never matches: data cannot move the command word. Returns m + 1 when
-# nothing but prefix words remains; no arm tests that index, and the segment
-# then scans exactly as it did before. The scan below also reads that result
-# as "this segment holds no command word yet" (cmd_seen), which is what tells
-# a pushd in the NEXT segment of the same command from an argument of this one.
-function cmd_word_index(k) {
-    while (k <= m) {
-        if (mtoks[k] ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)$/) { k += 2; continue }
-        if (mtoks[k] ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)[^ \t(]/ || toks[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { k++; continue }
-        break
-    }
-    return k
-}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
-        prev_ends_op = 0; cmd_seen = 0                # #16942 operator cut in two segments
+        cmd_seen = 0                                 # #16942 command word read in the cut command
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12073,11 +12073,21 @@ function cmd_word_index(k) {
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
 
-            # What the previous segment left for a simple command qsplit() cut
-            # inside `>&` / `<&` / `>|` (the `glued` test below, #16942): read
-            # it here and reset it, so none of the `continue`s further down
-            # carries it past the command it belongs to.
-            glue_prev = prev_ends_op; prev_ends_op = 0
+            # For the `glued` test below (#16942): did the previous segment end
+            # in an operator head (`>`, `2>`, `<`) that qsplit() cut from its
+            # operand at a one-byte `&` / `|`? It is read from the RAW masked
+            # segment (gsegs[], whole-buffer mask_gt() output), never from the
+            # tokens: the assignment loop further down may consume that head
+            # before this scan tokenises the segment. It is computed for the
+            # segment right after the cut only, and cmd_seen (whether the
+            # command word of the cut command has been read) is read here and
+            # reset, so none of the `continue`s further down carries it past
+            # the command it belongs to.
+            glue_prev = 0
+            if (i > 1 && qsplit_op[i - 1] ~ /^[&|]$/) {
+                gpn = split(gsegs[i - 1], gptoks, /[ \t]+/)
+                if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) glue_prev = 1
+            }
             glue_cmd = cmd_seen; cmd_seen = 0
 
             # repo#600: the PREVIOUS segment ran a command word this scan
@@ -12202,21 +12212,20 @@ function cmd_word_index(k) {
             # `>&2`, `>|f` and `<&0` reach this scan as TWO segments: qsplit()
             # cuts at the `&` and at the `|`, so the operator head (`>`, `2>`,
             # `<`) ends the previous segment and its operand is the first word
-            # of this one. prev_ends_op says the previous segment ended in such
-            # a head: on its own (`2>&1 pushd DIR`) or behind redirections of
-            # the same command (`> /dev/null 2>&1 pushd DIR`). The first word is
-            # then the operand, never the command (cmd_word_index() starts at
-            # 2), and a command word is looked for here only when the earlier
-            # segment had none (cmd_seen): in `echo hi 2>&1 pushd DIR` the word
-            # is an argument of echo. A cut after any other segment (a pipe, a
+            # of this one (glue_prev, computed at the top of the loop): on its
+            # own (`2>&1 pushd DIR`) or behind redirections of the same command
+            # (`> /dev/null 2>&1 pushd DIR`). The first word is then the
+            # operand, never the command (cmd_word_index() starts at 2), and a
+            # command word is looked for here only when the earlier segment had
+            # none (glue_cmd): in `echo hi 2>&1 pushd DIR` the word is an
+            # argument of echo. A cut after any other segment (a pipe, a
             # background `&`) glues nothing. The operator table is trusted only
             # while it still has one entry per segment boundary; otherwise
             # nothing is glued, as before (#16942).
-            glued = (qsplit_nops == n - 1 && i > 1 && qsplit_op[i - 1] ~ /^[&|]$/ && glue_prev)
+            glued = (qsplit_nops == n - 1 && glue_prev)
             cwi = cmd_word_index(glued ? 2 : 1)
             if (glued && glue_cmd) cwi = m + 1
             cmd_seen = (glued && glue_cmd) || (cwi <= m)
-            prev_ends_op = (mtoks[m] ~ /^[0-9]*[<>]$/)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             # The word is read at cwi, not at toks[1]: it may stand behind a
