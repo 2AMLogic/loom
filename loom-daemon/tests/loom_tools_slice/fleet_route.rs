@@ -15,23 +15,23 @@ use super::workflow::{Forge, CURATE, NOTIFY, PARK};
 
 /// One broker request the fake observed.
 #[derive(Clone, Debug)]
-struct Seen {
-    auth: String,
-    path: String,
-    body: serde_json::Value,
+pub(super) struct Seen {
+    pub(super) auth: String,
+    pub(super) path: String,
+    pub(super) body: serde_json::Value,
 }
 
-type Answer = Arc<dyn Fn(&str, &serde_json::Value) -> (u16, String) + Send + Sync>;
+pub(super) type Answer = Arc<dyn Fn(&str, &serde_json::Value) -> (u16, String) + Send + Sync>;
 
 /// The scripted broker: one thread, one request per connection, `Connection:
 /// close` on every answer (reqwest re-opens as needed).
-struct BrokerFake {
-    url: String,
+pub(super) struct BrokerFake {
+    pub(super) url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl BrokerFake {
-    fn start(answer: Answer) -> Self {
+    pub(super) fn start(answer: Answer) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind broker");
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -94,7 +94,7 @@ impl BrokerFake {
         Self { url, seen }
     }
 
-    fn calls(&self) -> Vec<Seen> {
+    pub(super) fn calls(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 }
