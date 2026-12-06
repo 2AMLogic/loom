@@ -41,16 +41,24 @@ pub(crate) const SPAN_MARKER: &str = "# LOOM_SESSION_TRACEPARENT ";
 
 const CODEX_STORE_MARKER: &str = "# LOOM_CODEX_SESSION_STORE ";
 
+pub(crate) enum StoreHint {
+    CodexStore(String),
+    ClaudeAccount(String),
+}
+
 pub(crate) fn write_binding(
     log: &mut impl std::io::Write,
     target: &TraceContext,
-    codex_store: Option<&str>,
+    hint: Option<StoreHint>,
 ) -> std::io::Result<()> {
     writeln!(log, "{SPAN_MARKER}{}", target.traceparent())?;
-    if let Some(store) = codex_store {
-        writeln!(log, "{CODEX_STORE_MARKER}{store}")?;
+    match hint {
+        Some(StoreHint::CodexStore(store)) => writeln!(log, "{CODEX_STORE_MARKER}{store}"),
+        Some(StoreHint::ClaudeAccount(account)) => {
+            writeln!(log, "{}{account}", crate::sweep_registry::crash_signals::ACCOUNT_LOG_MARKER)
+        }
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -225,12 +233,15 @@ pub fn resolve_with_run_attributes(
     let codex_account = evidence.codex_account.or(span_codex_account);
 
     match runtime.as_deref() {
-        Some("claude") => resolve_claude(evidence),
+        Some("claude") => {
+            let account = run_attrs.get(crate::observability::llm_account::KEY);
+            resolve_claude(evidence, account.map(String::as_str))
+        }
         Some("codex") => resolve_codex(evidence, codex_account),
         Some("opencode") => resolve_opencode(evidence),
         None => resolve_opencode(evidence)
             .or_else(|| resolve_codex(evidence, codex_account))
-            .or_else(|| resolve_claude(evidence)),
+            .or_else(|| resolve_claude(evidence, None)),
         Some(_) => None,
     }
 }
@@ -299,7 +310,10 @@ pub fn parse_loom_account(log_region: &str) -> Option<String> {
     })
 }
 
-fn resolve_claude(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSession> {
+fn resolve_claude(
+    evidence: &LaunchSessionEvidence<'_>,
+    span_account: Option<&str>,
+) -> Option<RuntimeSession> {
     let id = evidence
         .claude_session_id
         .map(str::trim)
@@ -322,12 +336,14 @@ fn resolve_claude(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSession
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
     let seat_root = crate::tokens_pool::claude_seat::seat_root();
-    let account = evidence.log_region.and_then(parse_loom_account);
+    // An adapter draw is in the bound log. The launcher logs its own draw
+    // before the binding and stamps the selected account on the run span.
+    let logged_account = evidence.log_region.and_then(parse_loom_account);
     let store = locate_claude_session_store(
         id,
         host_dir.as_deref(),
         seat_root.as_deref(),
-        account.as_deref(),
+        logged_account.as_deref().or(span_account),
     )?;
     RuntimeSession::new(id, store)
 }
@@ -336,10 +352,9 @@ fn resolve_claude(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSession
 /// return its path-free store label (`claude-projects` or
 /// `claude-seat:<name>`). Returns `None` if no matching transcript exists.
 ///
-/// When the same session file exists in more than one store, `launch_account`
-/// (the launch's own `# LOOM_ACCOUNT name=` marker) selects between them: a
-/// seat account names its seat store, any other account the host store. A
-/// launch that cannot distinguish the copies leaves the pair unset.
+/// A known launch account pins the search to its registered seat home or,
+/// for an unseated account, to the host. Without an account, exactly one
+/// store must contain the transcript.
 #[must_use]
 pub fn locate_claude_session_store(
     session_id: &str,
@@ -371,17 +386,23 @@ pub fn locate_claude_session_store(
             }
         }
     }
-    if found.len() <= 1 {
-        return found.pop();
-    }
-    let account = launch_account.filter(|n| is_account_name(n))?;
-    let selected = match seat_root {
-        Some(root) if crate::tokens_pool::claude_seat::is_seat(root, account) => {
-            format!("claude-seat:{account}")
+    if let Some(account) = launch_account {
+        if !is_account_name(account) {
+            return None;
         }
-        _ => "claude-projects".to_owned(),
-    };
-    found.contains(&selected).then_some(selected)
+        let selected = match seat_root {
+            Some(root) if crate::tokens_pool::claude_seat::is_seat(root, account) => {
+                format!("claude-seat:{account}")
+            }
+            _ => "claude-projects".to_owned(),
+        };
+        return found.contains(&selected).then_some(selected);
+    }
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
 }
 
 fn claude_project_transcript_exists(config_dir: &Path, session_id: &str) -> bool {

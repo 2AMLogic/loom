@@ -1273,28 +1273,10 @@ fn run_preflight(
                 });
             let mut log = attach_log(&mut command, options.log.as_deref())
                 .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
-            writeln!(
-                log,
-                "spawn-worker: opencode seat={name} (from LOOM_ACCOUNT_PROVIDER)\n\
-                 # LOOM_SEAT seat={name} container={} containment={}",
-                crate::tokens_pool::opencode_seat::container_name(&name),
-                crate::tokens_pool::opencode_seat::CONTAINMENT,
-            )
-            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
-            // The seat's filtered environment drops the trace context, so the
-            // in-seat dispatcher opens no span of its own. Bind the host
-            // attempt to this launch here, before the handoff, so step close
-            // still pins the session lookup to it (#16652).
-            if let Some(span) = attempt {
-                crate::observability::lifecycle::role_session::write_binding(
-                    &mut log,
-                    span.context(),
-                    None,
-                )
+            opencode_seat::write_launch_log(&mut log, &name, attempt.map(|span| span.context()))
                 .map_err(|e| {
                     LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
                 })?;
-            }
             log.flush().map_err(|e| {
                 LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
             })?;
@@ -1964,11 +1946,17 @@ fn run_preflight(
         }
     }
     if let Some(span) = runtime_span.as_ref().or(attempt) {
-        use crate::observability::lifecycle::role_session;
-        let store = (runtime == "codex")
-            .then(|| codex_launch_store(&command))
-            .flatten();
-        role_session::write_binding(&mut log, span.context(), store.as_deref())
+        use crate::observability::lifecycle::role_session::{write_binding, StoreHint};
+        let hint = match runtime.as_str() {
+            "codex" => codex_launch_store(&command).map(StoreHint::CodexStore),
+            // A childless attempt has no run span carrying the launcher's draw.
+            "claude" if runtime_span.is_none() => trace_identity
+                .get(crate::observability::llm_account::KEY)
+                .cloned()
+                .map(StoreHint::ClaudeAccount),
+            _ => None,
+        };
+        write_binding(&mut log, span.context(), hint)
             .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     }
     if is_native(&runtime) {

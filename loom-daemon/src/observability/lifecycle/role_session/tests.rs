@@ -174,6 +174,61 @@ fn claude_requires_confirmed_transcript_file_and_classifies_host_or_seat() {
 
 #[test]
 #[serial_test::serial]
+fn bound_claude_resume_uses_the_launcher_drawn_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("host");
+    let seats = dir.path().join("seats");
+    let _host = crate::env_test_support::EnvGuard::set("CLAUDE_CONFIG_DIR", &host);
+    let _seats = crate::env_test_support::EnvGuard::set("LOOM_CLAUDE_SEAT_ROOT", &seats);
+    let seat = seats.join("seat-alpha");
+    let seat_project = seat.join("home/projects/-repo");
+    let host_project = host.join("projects/-repo");
+    std::fs::create_dir_all(&seat_project).unwrap();
+    std::fs::create_dir_all(&host_project).unwrap();
+    std::fs::write(seat.join(".session-managed.json"), b"{}").unwrap();
+    let filename = format!("{CLAUDE_UUID}.jsonl");
+    std::fs::write(host_project.join(&filename), b"{}\n").unwrap();
+
+    let journal = Journal::from_path(dir.path().join("trace.jsonl"));
+    for (name, attrs, hint) in [
+        (
+            SpanName::RuntimeRun,
+            attributes(&[("loom.runtime", "claude"), ("llm.account", "seat-alpha")]),
+            None,
+        ),
+        (
+            SpanName::RoleAttempt,
+            TraceAttributes::new(),
+            Some(StoreHint::ClaudeAccount("seat-alpha".into())),
+        ),
+    ] {
+        let span = journal
+            .start(TraceContext::root(true), None, name, chrono::Utc::now(), attrs)
+            .unwrap();
+        // The launcher logs the draw before binding. The pinned adapter skips
+        // its draw and emits CLI_START. A childless attempt carries the pin
+        // in the binding itself because it has no run attributes.
+        let mut log = b"# LOOM_ACCOUNT name=seat-alpha\n".to_vec();
+        write_binding(&mut log, &span.record.context, hint).unwrap();
+        log.extend_from_slice(b"# LOOM_CLI_START runtime=claude\n");
+        let evidence = LaunchSessionEvidence {
+            runtime: Some("claude"),
+            log_region: Some(std::str::from_utf8(&log).unwrap()),
+            claude_session_id: Some(CLAUDE_UUID),
+            claude_resumed: true,
+            ..Default::default()
+        };
+        let session = || bind(&evidence, std::slice::from_ref(&span), None).map(|b| b.session);
+        assert_eq!(session(), None, "a transcript only on the host cannot confirm a seat launch");
+        let seat_file = seat_project.join(&filename);
+        std::fs::write(&seat_file, b"{}\n").unwrap();
+        assert_eq!(session(), RuntimeSession::new(CLAUDE_UUID, "claude-seat:seat-alpha"));
+        std::fs::remove_file(seat_file).unwrap();
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn claude_resumed_session_requires_cli_start_in_launch_output() {
     let tmp = tempfile::tempdir().unwrap();
     let host_proj = tmp.path().join("projects").join("-repo");
@@ -377,6 +432,72 @@ fn opencode_locates_matching_db_and_classifies_store_without_paths() {
         locate_opencode_session_store("ses_missing", &candidates, Some(&seat_root), None),
         None
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn seated_opencode_step_close_uses_only_the_database_named_in_the_launch_log() {
+    let dir = traced_root();
+    let seats = dir.path().join("seats");
+    let _home = crate::env_test_support::EnvGuard::set("HOME", dir.path());
+    let _seats = crate::env_test_support::EnvGuard::set("LOOM_OPENCODE_SEAT_ROOT", &seats)
+        .and_set("XDG_DATA_HOME", Some(dir.path().join("xdg").as_os_str()))
+        .and_set("LOOM_NATIVE_TOOLS_DIR", Some(dir.path().join("native").as_os_str()));
+    let _db = OpencodeDbEnv::unset();
+    let managed_db = dir
+        .path()
+        .join(".loom/opt/opencode-1.18.31/xdg/data/opencode/opencode.db");
+    seed_opencode_db(&managed_db, &[OPENCODE_ID, "ses_only_elsewhere"]);
+    seed_opencode_db(&seats.join("seat-beta/data/opencode/opencode.db"), &[OPENCODE_ID]);
+
+    for (id, expected_store) in [
+        (OPENCODE_ID, Some("opencode-seat:seat-beta")),
+        ("ses_only_elsewhere", None),
+    ] {
+        let store = TraceStore::new(dir.path());
+        let root = store.load_or_create(dir.path(), id).unwrap().context;
+        let attempt = Journal::for_context(&store.path(dir.path(), id))
+            .start(
+                root.child(),
+                Some(&root),
+                SpanName::RoleAttempt,
+                chrono::Utc::now(),
+                Default::default(),
+            )
+            .unwrap();
+
+        // The host writes the binding and route. Only the session event
+        // comes from the worker inside the seat, which has no tracing context.
+        let mut log = Vec::new();
+        crate::worker_spawn::opencode_seat::write_launch_log(
+            &mut log,
+            "seat-beta",
+            Some(&attempt.record.context),
+        )
+        .unwrap();
+        let event = format!("{{\"type\":\"step_finish\",\"sessionID\":\"{id}\"}}\n");
+        log.extend_from_slice(event.as_bytes());
+        let evidence = LaunchSessionEvidence {
+            runtime: Some("opencode"),
+            log_region: Some(std::str::from_utf8(&log).unwrap()),
+            ..Default::default()
+        };
+        finish_execution_observing_with_evidence(
+            dir.path(),
+            id,
+            "success",
+            Default::default(),
+            None,
+            Some(&evidence),
+        );
+        let spans = drained(dir.path(), id);
+        let span = spans
+            .iter()
+            .find(|s| s.context == attempt.record.context)
+            .unwrap();
+        assert_eq!(span.attributes.get(SESSION_STORE).map(String::as_str), expected_store);
+        assert_eq!(span.attributes.get(SESSION_ID).map(String::as_str), expected_store.map(|_| id));
+    }
 }
 
 #[test]
@@ -818,7 +939,8 @@ fn only_the_launch_named_in_the_log_receives_the_session() {
                 .unwrap();
         }
         let mut log = Vec::new();
-        write_binding(&mut log, &run, Some("codex-profile:alpha")).unwrap();
+        write_binding(&mut log, &run, Some(StoreHint::CodexStore("codex-profile:alpha".into())))
+            .unwrap();
         let log = format!("{}session id: {CODEX_UUID}\n", String::from_utf8(log).unwrap());
         let evidence = LaunchSessionEvidence {
             runtime: Some("codex"),
