@@ -251,7 +251,7 @@ pub struct AccountHealth {
     /// evidence can be superseded by this reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_released_at: Option<u64>,
-    /// Independent Codex restrictions behind the longest account-wide deadline.
+    /// Other live Codex restrictions, including newer observations with shorter plan deadlines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) overlapping_holds: Vec<TimedHold>,
 }
@@ -280,26 +280,36 @@ impl AccountHealth {
         self.signal_provenance = hold.provenance;
     }
 
-    /// Keep the longer hold visible to existing readers. Preserve other live
-    /// reasons so lifting plan exhaustion can reveal the next restriction.
+    /// Put the longest live restriction in the primary fields that selection reads.
+    /// Keep shorter Codex plan observations if a later release could uncover them.
     fn insert_timed_hold(&mut self, hold: TimedHold, prefer_new_on_tie: bool, now: u64) {
-        self.overlapping_holds
-            .retain(|h| h.until > now && h.reason != hold.reason);
-        if let Some(primary) = self
-            .primary_hold()
-            .filter(|h| h.reason != hold.reason && h.until > now)
-        {
-            if hold.until < primary.until || (hold.until == primary.until && !prefer_new_on_tie) {
-                if self.provider == AccountProvider::Codex {
-                    self.overlapping_holds.push(hold);
-                }
-                return;
-            }
-            if self.provider == AccountProvider::Codex {
-                self.overlapping_holds.push(primary);
-            }
+        let keep = |old: &TimedHold| {
+            old.until > now
+                && (old.reason != hold.reason
+                    || (hold.reason == HealthReason::PlanExhausted
+                        && !covers_plan_observation(
+                            hold.until,
+                            Some(hold.learned_at),
+                            old.until,
+                            Some(old.learned_at),
+                        )))
+        };
+        self.overlapping_holds.retain(keep);
+        if let Some(primary) = self.primary_hold().filter(keep) {
+            self.overlapping_holds.push(primary);
         }
-        self.set_primary_hold(hold);
+        if let Some(i) = self.longest_overlap().filter(|&i| {
+            let until = self.overlapping_holds[i].until;
+            until > hold.until || (until == hold.until && !prefer_new_on_tie)
+        }) {
+            let primary = std::mem::replace(&mut self.overlapping_holds[i], hold);
+            self.set_primary_hold(primary);
+        } else {
+            self.set_primary_hold(hold);
+        }
+        if self.provider != AccountProvider::Codex {
+            self.overlapping_holds.clear();
+        }
     }
 
     fn apply_timed_hold(
@@ -320,22 +330,31 @@ impl AccountHealth {
         {
             return false;
         }
-        let prior = self
-            .primary_hold()
-            .into_iter()
-            .chain(self.overlapping_holds.iter().cloned())
-            .find(|h| h.reason == reason && h.until > now)
-            .filter(|h| {
-                reason != HealthReason::PlanExhausted
-                    || self.quota_released_at.is_none_or(|at| h.learned_at >= at)
-            });
+        // Another workspace can persist the release before this row is reconciled.
+        // Promote its surviving restriction before choosing the new primary.
+        let cleared = self
+            .quota_released_at
+            .is_some_and(|at| self.release_plan_hold(at, provenance, now));
+        let primary = self.primary_hold();
+        let mut same_reason = primary
+            .iter()
+            .chain(&self.overlapping_holds)
+            .filter(|h| h.reason == reason && h.until > now);
+        let keep_plan_observations =
+            self.provider == AccountProvider::Codex && reason == HealthReason::PlanExhausted;
         let mut hold = TimedHold {
             reason,
             until,
             learned_at: learned,
             provenance: provenance.to_string(),
         };
-        if let Some(prior) = prior {
+        if keep_plan_observations {
+            if same_reason
+                .any(|h| covers_plan_observation(h.until, Some(h.learned_at), until, observed_at))
+            {
+                return cleared;
+            }
+        } else if let Some(prior) = same_reason.next() {
             hold.until = until.max(prior.until);
             // An undated legacy report may extend a deadline. Replaying it
             // supplies no new evidence about the hold's age.
@@ -345,7 +364,7 @@ impl AccountHealth {
                 observed_at.unwrap_or(0)
             });
             if (hold.until, hold.learned_at) == (prior.until, prior.learned_at) {
-                return false;
+                return cleared;
             }
         }
         let prefer_new = observed_at.is_some_and(|at| at > self.updated_at);
@@ -375,9 +394,11 @@ impl AccountHealth {
         if !self.plan_hold_predates(observed_at) {
             return false;
         }
-        self.overlapping_holds
-            .retain(|h| h.reason != HealthReason::PlanExhausted && h.until > now);
-        if self.reason == HealthReason::PlanExhausted {
+        self.overlapping_holds.retain(|h| {
+            h.until > now
+                && (h.reason != HealthReason::PlanExhausted || h.learned_at >= observed_at)
+        });
+        if self.reason == HealthReason::PlanExhausted && self.updated_at < observed_at {
             if let Some(i) = self.longest_overlap() {
                 let surviving = self.overlapping_holds.swap_remove(i);
                 self.set_primary_hold(surviving);
@@ -956,7 +977,7 @@ pub fn record_terminal_for_class_with_reset_at(
             | TerminalClassification::SessionMountStale
             | TerminalClassification::HooksUntrusted => unreachable!(),
         }
-        if entry.provider == AccountProvider::Codex {
+        if entry.provider == AccountProvider::Codex && !only_class {
             entry
                 .overlapping_holds
                 .retain(|h| h.reason != entry.reason && h.until > now);
@@ -1321,15 +1342,23 @@ fn timed_reason_of(wire: &str) -> Option<HealthReason> {
     }
 }
 
+// Only discard an observation when its replacement survives every release
+// that it would survive, and blocks at least as long.
+fn covers_plan_observation(
+    until: u64,
+    learned: Option<u64>,
+    other_until: u64,
+    other_learned: Option<u64>,
+) -> bool {
+    until >= other_until && learned >= other_learned
+}
+
 impl CodexAccountHold {
-    /// The one relay rule for two reports of the same account (#15091): the
-    /// later deadline wins wholesale (an earlier report never shortens a
-    /// later one); on an equal deadline the freshly learned report wins; and
-    /// reports of the same reason preserve its freshest observation. Evidence
-    /// of a different reason cannot refresh the winning hold.
+    /// Select the later deadline, using observation time to break a tie.
+    /// A plan deadline always travels with its own observation time.
     #[must_use]
     pub fn relayed(self, other: Self) -> Self {
-        let same_reason = self.reason == other.reason;
+        let merge_age = self.reason == other.reason && self.reason != "plan_exhausted";
         let learned_at = self.learned_at.max(other.learned_at);
         let mut winner =
             if (other.cooldown_until, other.learned_at) > (self.cooldown_until, self.learned_at) {
@@ -1337,10 +1366,37 @@ impl CodexAccountHold {
             } else {
                 self
             };
-        if same_reason {
+        if merge_age {
             winner.learned_at = learned_at;
         }
         winner
+    }
+
+    /// Keep distinct plan observations on the existing heartbeat list when
+    /// neither can replace the other. A release may arrive after both.
+    pub(crate) fn merge_into(self, holds: &mut Vec<Self>) {
+        let same_reason = |h: &Self| h.name == self.name && h.reason == self.reason;
+        if self.reason == "plan_exhausted" {
+            let covers = |a: &Self, b: &Self| {
+                covers_plan_observation(
+                    a.cooldown_until,
+                    a.learned_at,
+                    b.cooldown_until,
+                    b.learned_at,
+                )
+            };
+            if holds.iter().any(|h| same_reason(h) && covers(h, &self)) {
+                return;
+            }
+            holds.retain(|h| !same_reason(h) || !covers(&self, h));
+        } else if let Some(i) = holds.iter().position(same_reason) {
+            let old = holds.swap_remove(i);
+            holds.push(old.relayed(self));
+            return;
+        }
+        if holds.len() < MAX_FLEET_HOLDS {
+            holds.push(self);
+        }
     }
 
     /// Whether this hold is one the wire may carry and a merge may apply at
@@ -1419,15 +1475,15 @@ pub fn codex_health_roots(fallback: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The union of [`live_codex_holds`] over `roots` (#15091): per account and reason the
-/// later deadline wins, name-sorted; `None` when no root has a live hold.
+/// The name-sorted union of live holds across roots. Each plan deadline keeps its
+/// observation time so a release can distinguish it from a newer, shorter hold.
 #[must_use]
 pub fn live_codex_holds_across(roots: &[PathBuf], now: u64) -> Option<Vec<CodexAccountHold>> {
-    let releases = live_codex_releases_across(roots, now);
-    reported_codex_holds(roots, [], releases.as_deref().unwrap_or_default(), now)
+    let releases = known_codex_releases_across(roots, now);
+    reported_codex_holds(roots, [], &releases, now)
 }
 
-/// Remove superseded evidence before combining same-reason deadlines, even
+/// Remove superseded evidence from the report, even
 /// if a contended workspace has yet to clear its local health row.
 pub(crate) fn reported_codex_holds(
     roots: &[PathBuf],
@@ -1438,19 +1494,19 @@ pub(crate) fn reported_codex_holds(
     let local = roots
         .iter()
         .flat_map(|root| live_codex_holds(root, now).unwrap_or_default());
-    let mut merged: BTreeMap<_, CodexAccountHold> = BTreeMap::new();
+    let mut merged = Vec::new();
     for hold in local
         .chain(fleet)
         .filter(|h| !releases.iter().any(|r| r.supersedes(h)))
     {
-        let key = (hold.name.clone(), hold.reason.clone());
-        let next = match merged.remove(&key) {
-            Some(current) => current.relayed(hold),
-            None => hold,
-        };
-        merged.insert(key, next);
+        hold.merge_into(&mut merged);
     }
-    (!merged.is_empty()).then(|| merged.into_values().take(MAX_FLEET_HOLDS).collect())
+    merged.sort_by(|a, b| {
+        (&a.name, &a.reason)
+            .cmp(&(&b.name, &b.reason))
+            .then_with(|| b.cooldown_until.cmp(&a.cooldown_until))
+    });
+    (!merged.is_empty()).then_some(merged)
 }
 
 /// [`merge_codex_holds`] into every root of `roots`; returns the total applied.
@@ -1579,10 +1635,8 @@ pub fn merge_codex_holds(workspace: &Path, holds: &[CodexAccountHold], now: u64)
 /// reading records (#16472).
 pub const SESSION_WATCH_RELEASE_PROVENANCE: &str = "codex-session-watch";
 
-/// How long release evidence stays worth carrying, in seconds (#16472). A hold
-/// lasts at most [`MAX_EXHAUSTION_RESET_HORIZON_SECS`], but a peer learns of
-/// the release within a heartbeat, so a day bounds the wire and the captain's
-/// aggregate without ever outliving a delivery.
+/// How long a release is announced on the wire (#16472). Local ordering evidence
+/// remains usable for the full [`MAX_EXHAUSTION_RESET_HORIZON_SECS`].
 pub const RELEASE_EVIDENCE_TTL_SECS: u64 = 24 * 60 * 60;
 
 /// How far ahead of the receiver's clock a release's observation may sit
@@ -1613,11 +1667,17 @@ impl CodexQuotaRelease {
     /// older than [`RELEASE_EVIDENCE_TTL_SECS`].
     #[must_use]
     pub fn is_carriable(&self, now: u64) -> bool {
+        self.can_order_holds(now)
+            && now.saturating_sub(self.observed_at) <= RELEASE_EVIDENCE_TTL_SECS
+    }
+
+    /// An offline peer can replay a live hold long after a release stops riding heartbeats.
+    pub(crate) fn can_order_holds(&self, now: u64) -> bool {
         !self.name.is_empty()
             && self.name.len() <= MAX_FLEET_HOLD_NAME_LEN
             && self.observed_at > 0
             && self.observed_at <= now.saturating_add(RELEASE_SKEW_SECS)
-            && now.saturating_sub(self.observed_at) <= RELEASE_EVIDENCE_TTL_SECS
+            && now.saturating_sub(self.observed_at) <= MAX_EXHAUSTION_RESET_HORIZON_SECS
     }
 
     /// Whether this evidence post-dates `hold`, so the hold must not be
@@ -1655,6 +1715,17 @@ pub fn live_codex_releases(workspace: &Path, now: u64) -> Option<Vec<CodexQuotaR
 /// watch and heartbeat observations. Read the shared file once per report.
 #[must_use]
 pub fn live_codex_releases_across(roots: &[PathBuf], now: u64) -> Option<Vec<CodexQuotaRelease>> {
+    let live: Vec<_> = known_codex_releases_across(roots, now)
+        .into_iter()
+        .filter(|r| r.is_carriable(now))
+        .take(MAX_FLEET_HOLDS)
+        .collect();
+    (!live.is_empty()).then_some(live)
+}
+
+/// Durable ordering evidence is retained for the full exhaustion horizon.
+/// Only outgoing release announcements have the shorter heartbeat TTL.
+pub(crate) fn known_codex_releases_across(roots: &[PathBuf], now: u64) -> Vec<CodexQuotaRelease> {
     let mut newest = release_store::Observations::new();
     let mut stores = HashSet::new();
     for root in roots {
@@ -1676,13 +1747,11 @@ pub fn live_codex_releases_across(roots: &[PathBuf], now: u64) -> Option<Vec<Cod
             }
         }
     }
-    let live: Vec<_> = newest
+    newest
         .into_iter()
         .map(|(name, observed_at)| CodexQuotaRelease { name, observed_at })
-        .filter(|r| r.is_carriable(now))
-        .take(MAX_FLEET_HOLDS)
-        .collect();
-    (!live.is_empty()).then_some(live)
+        .filter(|r| r.can_order_holds(now))
+        .collect()
 }
 
 /// Record one batch of evidence per host and reconcile actual plan holds in

@@ -166,13 +166,9 @@ pub struct Server<I: Identity> {
     /// fleet aggregate. `None` on a server built without one: the answer
     /// still republishes what workers report.
     codex_health: Option<PathBuf>,
-    /// The fleet's Codex holds as workers reported them (#15091): account
-    /// name and reason → the latest-deadline hold. Merged with the captain's own at
-    /// publish; an earlier report never shortens a later one, and entries
-    /// decay by their own deadlines (pruned on ingest and publish).
-    fleet_codex_holds: Mutex<
-        std::collections::BTreeMap<(String, String), crate::tokens_pool::health::CodexAccountHold>,
-    >,
+    /// Live worker holds, including shorter plan deadlines observed after a
+    /// longer one. A delayed release may supersede only the older observation.
+    fleet_codex_holds: Mutex<Vec<CodexAccountHold>>,
     /// The fleet's plan-headroom observations as workers reported them
     /// (#16472): account name → the newest original observation time. Applied
     /// to the captain's own workspaces by maintenance, supersedes older plan holds in
@@ -231,7 +227,7 @@ impl<I: Identity> Server<I> {
             token_probe: None,
             last_probe_cycle: Mutex::new(None),
             codex_health: None,
-            fleet_codex_holds: Mutex::new(std::collections::BTreeMap::new()),
+            fleet_codex_holds: Mutex::new(Vec::new()),
             fleet_codex_releases: Mutex::new(std::collections::BTreeMap::new()),
             token_refresh: None,
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
@@ -260,20 +256,15 @@ impl<I: Identity> Server<I> {
         self
     }
 
-    /// Take a worker's reported Codex holds into the fleet aggregate
-    /// (#15091): the later deadline per account wins wholesale, an earlier
-    /// report never shortens a later one, and entries that have expired are
-    /// pruned. A worker that reports an account *without* a hold clears
-    /// nothing — absence is "not learned here", never "recovered".
+    /// Drop expired and superseded evidence, then add the worker's observations.
+    /// An omitted hold stays live until its deadline or a measured release.
     fn ingest_codex_holds(
-        holds: &mut std::collections::BTreeMap<(String, String), CodexAccountHold>,
+        holds: &mut Vec<CodexAccountHold>,
         reported: &[CodexAccountHold],
         releases: &[CodexQuotaRelease],
         now: u64,
     ) {
-        // Discard superseded deadlines before a newer, shorter hold can
-        // combine its observation time with the old deadline.
-        holds.retain(|_, hold| {
+        holds.retain(|hold| {
             hold.cooldown_until > now && !releases.iter().any(|r| r.supersedes(hold))
         });
         for hold in reported
@@ -283,14 +274,7 @@ impl<I: Identity> Server<I> {
             if !hold.is_carriable(now) || releases.iter().any(|r| r.supersedes(hold)) {
                 continue;
             }
-            // One entry per account and reason: a plan hold's release must
-            // not take a separate session restriction down with it (#16472).
-            let key = (hold.name.clone(), hold.reason.clone());
-            if let Some(current) = holds.remove(&key) {
-                holds.insert(key, current.relayed(hold.clone()));
-            } else if holds.len() < crate::tokens_pool::health::MAX_FLEET_HOLDS {
-                holds.insert(key, hold.clone());
-            }
+            hold.clone().merge_into(holds);
         }
     }
 
@@ -305,7 +289,7 @@ impl<I: Identity> Server<I> {
             .fleet_codex_releases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        known.retain(|_, release| release.is_carriable(now));
+        known.retain(|_, release| release.can_order_holds(now));
         for release in reported
             .iter()
             .take(crate::tokens_pool::health::MAX_FLEET_HOLDS)
@@ -354,17 +338,14 @@ impl<I: Identity> Server<I> {
     /// newest per account, name-sorted (#16472).
     fn known_codex_releases(&self, roots: &[PathBuf], now: u64) -> Vec<CodexQuotaRelease> {
         let mut merged = std::collections::BTreeMap::new();
-        for release in crate::tokens_pool::health::live_codex_releases_across(roots, now)
-            .into_iter()
-            .flatten()
-        {
+        for release in crate::tokens_pool::health::known_codex_releases_across(roots, now) {
             merged.insert(release.name.clone(), release);
         }
         let mut fleet = self
             .fleet_codex_releases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fleet.retain(|_, release| release.is_carriable(now));
+        fleet.retain(|_, release| release.can_order_holds(now));
         for (name, release) in fleet.iter() {
             let next = match merged.remove(name) {
                 Some(current) => current.relayed(release.clone()),
@@ -401,9 +382,14 @@ impl<I: Identity> Server<I> {
                 &releases,
                 now,
             );
-            (holds.values().cloned().collect::<Vec<_>>(), releases)
+            (holds.clone(), releases)
         };
         let holds = crate::tokens_pool::health::reported_codex_holds(&roots, fleet, &releases, now);
+        let releases: Vec<_> = releases
+            .into_iter()
+            .filter(|r| r.is_carriable(now))
+            .take(crate::tokens_pool::health::MAX_FLEET_HOLDS)
+            .collect();
         (holds, (!releases.is_empty()).then_some(releases))
     }
 

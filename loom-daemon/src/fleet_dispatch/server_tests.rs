@@ -1762,9 +1762,92 @@ fn a_shorter_hold_after_a_captain_release_expires_at_its_own_deadline() {
         AvailabilityOutcome,
     };
     let base = ahead(0);
+    let seat = codex_agent("seat");
+    let old = plan_hold("seat", at(base, 86_400), at(base, -300));
+    let shorter = plan_hold("seat", at(base, 60), at(base, -100));
+    for delayed_release in [false, true] {
+        let captain = tempfile::tempdir().unwrap();
+        let peer = tempfile::tempdir().unwrap();
+        let _registry = super::super::test_server::RegistryEnv::empty(captain.path());
+        let s = Arc::new(
+            Server::new(
+                identity("node-a"),
+                Arc::new(ManualClock::default()),
+                roster(),
+                Policy::default(),
+                "e".into(),
+            )
+            .with_codex_health(captain.path().to_owned()),
+        );
+        let deliver = |body: Value| {
+            let response: HeartbeatResponse = serde_json::from_value(beat(&s, A, &body)).unwrap();
+            apply_codex_releases(
+                peer.path(),
+                &response.codex_releases.unwrap_or_default(),
+                "fleet-heartbeat",
+                base,
+            );
+            let holds = response.codex_holds.unwrap_or_default();
+            merge_codex_holds(peer.path(), &holds, base);
+            serde_json::to_value(holds).unwrap()
+        };
+        deliver(hb_with(A, Some(json!([old])), None));
+        if delayed_release {
+            deliver(hb_with(A, Some(json!([shorter])), None));
+            assert_eq!(
+                account_health(peer.path(), &seat)
+                    .unwrap()
+                    .unwrap()
+                    .cooldown_until,
+                Some(at(base, 86_400))
+            );
+        }
+        record_availability_at(
+            captain.path(),
+            &seat,
+            AvailabilityOutcome::Available {
+                observed_at: at(base, -200),
+            },
+            "quota",
+            base,
+        )
+        .unwrap();
+        if !delayed_release {
+            assert_eq!(deliver(hb_body(A, json!([]), 1)), json!([]));
+            deliver(hb_with(A, Some(json!([shorter])), None));
+        }
+        assert_eq!(deliver(hb_body(A, json!([]), 1)), json!([shorter]));
+        let health = account_health(peer.path(), &seat).unwrap().unwrap();
+        assert_eq!(health.cooldown_until, Some(at(base, 60)));
+        assert!(!health.is_eligible_at(at(base, 59)));
+        assert!(health.is_eligible_at(at(base, 61)));
+    }
+}
+
+/// After the release drops off the wire, a returning worker may still replay
+/// a live hold. A newly started captain must filter it for a fresh peer.
+#[test]
+#[serial_test::serial]
+fn a_returning_workers_hold_cannot_outlive_the_captains_release_evidence() {
+    use crate::tokens_pool::health::{
+        account_health, apply_codex_releases, merge_codex_holds, CodexQuotaRelease,
+        RELEASE_EVIDENCE_TTL_SECS,
+    };
+    let now = ahead(0);
+    let observed_at = now - RELEASE_EVIDENCE_TTL_SECS - 1;
     let captain = tempfile::tempdir().unwrap();
     let peer = tempfile::tempdir().unwrap();
     let _registry = super::super::test_server::RegistryEnv::empty(captain.path());
+    let old = plan_hold("seat", now + 3600, observed_at - 60);
+    apply_codex_releases(
+        captain.path(),
+        &[CodexQuotaRelease {
+            name: "seat".into(),
+            observed_at,
+        }],
+        "watch",
+        observed_at,
+    );
     let s = Arc::new(
         Server::new(
             identity("node-a"),
@@ -1773,34 +1856,23 @@ fn a_shorter_hold_after_a_captain_release_expires_at_its_own_deadline() {
             Policy::default(),
             "e".into(),
         )
-        .with_codex_health(captain.path().to_path_buf()),
+        .with_codex_health(captain.path().to_owned()),
     );
-    let seat = codex_agent("seat");
-    let old = plan_hold("seat", at(base, 100_000), at(base, -200));
     beat(&s, A, &hb_with(A, Some(json!([old])), None));
-    record_availability_at(
-        captain.path(),
-        &seat,
-        AvailabilityOutcome::Available {
-            observed_at: at(base, -100),
-        },
-        "quota",
-        base,
-    )
-    .unwrap();
-    let cleared = beat(&s, B, &hb_body(B, json!([]), 1));
-    assert!(cleared.get("codex_holds").is_none());
-    let shorter = plan_hold("seat", at(base, 600), at(base, -50));
-    beat(&s, A, &hb_with(A, Some(json!([shorter.clone()])), None));
     let response: HeartbeatResponse =
         serde_json::from_value(beat(&s, B, &hb_body(B, json!([]), 1))).unwrap();
-    let holds = response.codex_holds.unwrap();
-    assert_eq!(serde_json::to_value(&holds).unwrap(), json!([shorter]));
-    apply_codex_releases(peer.path(), &response.codex_releases.unwrap(), "fleet-heartbeat", base);
-    assert_eq!(merge_codex_holds(peer.path(), &holds, base), 1);
-    let health = account_health(peer.path(), &seat).unwrap().unwrap();
-    assert!(!health.is_eligible_at(at(base, 599)));
-    assert!(health.is_eligible_at(at(base, 601)));
+    assert!(response.codex_releases.is_none());
+    let holds = response.codex_holds.unwrap_or_default();
+    assert_eq!(merge_codex_holds(peer.path(), &holds, now), 0);
+    assert!(account_health(peer.path(), &codex_agent("seat"))
+        .unwrap()
+        .is_none());
+    assert!(holds.is_empty());
+    let newer = plan_hold("seat", now + 60, observed_at + 1);
+    assert_eq!(
+        beat(&s, A, &hb_with(A, Some(json!([newer])), None))["codex_holds"],
+        json!([newer])
+    );
 }
 
 /// Local reconciliation retries without another heartbeat. Even while a

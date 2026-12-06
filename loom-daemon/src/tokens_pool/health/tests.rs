@@ -1721,7 +1721,7 @@ fn equal_deadline_reports_keep_the_freshest_evidence() {
 }
 
 /// The relay rule: later deadline wins, equal deadline keeps the freshest
-/// `learned_at`, and the winner always carries the freshest of both.
+/// `learned_at`, and the winning deadline keeps its own observation time.
 #[test]
 fn relayed_holds_keep_the_freshest_evidence_on_equal_deadlines() {
     let older = learned_hold("a", 1000, 100);
@@ -1730,7 +1730,7 @@ fn relayed_holds_keep_the_freshest_evidence_on_equal_deadlines() {
     assert_eq!(newer.clone().relayed(older.clone()).learned_at, Some(300));
     let longer = learned_hold("a", 2000, 100);
     let merged = newer.relayed(longer);
-    assert_eq!((merged.cooldown_until, merged.learned_at), (2000, Some(300)));
+    assert_eq!((merged.cooldown_until, merged.learned_at), (2000, Some(100)));
     // A different kind of failure cannot confirm plan exhaustion.
     let session = CodexAccountHold {
         reason: "session_limit".into(),
@@ -1763,6 +1763,70 @@ fn the_root_union_publishes_the_freshest_learned_at() {
     ] {
         let holds = live_codex_holds_across(&roots, 400).unwrap();
         assert_eq!((holds[0].cooldown_until, holds[0].learned_at), (1000, Some(300)));
+    }
+}
+
+/// A later release can distinguish several shorter readings behind the
+/// longest deadline. Exercise persistence, cross-root reporting and relay.
+#[test]
+fn delayed_releases_uncover_the_deadlines_the_newer_readings_actually_reported() {
+    let roots: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let paths: Vec<_> = roots.iter().map(|root| root.path().to_owned()).collect();
+    let peer = tempfile::tempdir().unwrap();
+    let seat = codex_id("seat");
+    for ((until, observed_at), root) in [(5000, 100), (2000, 200), (1000, 300)]
+        .into_iter()
+        .zip(&roots)
+    {
+        record_availability_at(
+            root.path(),
+            &seat,
+            AvailabilityOutcome::Exhausted { until, observed_at },
+            "ranking",
+            400,
+        )
+        .unwrap();
+    }
+    let holds = live_codex_holds_across(&paths, 400).unwrap();
+    assert_eq!(
+        holds,
+        [
+            learned_hold("seat", 5000, 100),
+            learned_hold("seat", 2000, 200),
+            learned_hold("seat", 1000, 300)
+        ]
+    );
+    merge_codex_holds(peer.path(), &holds, 400);
+    // Also feed all three readings through the ranking path of a single workspace.
+    for hold in &holds[1..] {
+        record_availability_at(
+            &paths[0],
+            &seat,
+            AvailabilityOutcome::Exhausted {
+                until: hold.cooldown_until,
+                observed_at: hold.learned_at.unwrap(),
+            },
+            "ranking",
+            400,
+        )
+        .unwrap();
+    }
+    for root in [paths[0].as_path(), peer.path()] {
+        record_terminal_for_class_at(
+            root,
+            &seat,
+            TerminalClassification::ModelCreditsExhausted,
+            Some("gpt"),
+            "dispatch",
+            400,
+        )
+        .unwrap();
+        for (released, until) in [(150, 2000), (250, 1000)] {
+            assert_eq!(apply_codex_releases(root, &[release("seat", released)], "watch", 401), 1);
+            let entry = account_health(root, &seat).unwrap().unwrap();
+            assert_eq!(entry.cooldown_until, Some(until));
+            assert!(entry.is_eligible_for_class_at(until, Some("other")));
+        }
     }
 }
 
@@ -2178,16 +2242,24 @@ fn a_pending_workspace_clear_cannot_extend_a_post_release_hold() {
     let stale = tempfile::tempdir().unwrap();
     let fresh = tempfile::tempdir().unwrap();
     local_exhaustion(stale.path(), "seat", 5000);
+    let session = CodexAccountHold {
+        reason: "session_limit".into(),
+        ..learned_hold("seat", 1200, 110)
+    };
+    assert_eq!(merge_codex_holds(stale.path(), std::slice::from_ref(&session), 111), 1);
     apply_codex_releases(fresh.path(), &[release("seat", 150)], "watch", 151);
     let short = learned_hold("seat", 600, 180);
     assert_eq!(merge_codex_holds(fresh.path(), std::slice::from_ref(&short), 200), 1);
     let roots = [stale.path().to_owned(), fresh.path().to_owned()];
     let report = live_codex_holds_across(&roots, 200).unwrap();
-    assert_eq!(report, [short]);
+    assert_eq!(report, [short, session.clone()]);
     assert_eq!(merge_codex_holds(stale.path(), &report, 201), 1);
-    assert!(held_entry(stale.path(), "seat")
-        .unwrap()
-        .is_eligible_at(601));
+    let entry = held_entry(stale.path(), "seat").unwrap();
+    assert_eq!(entry.reason, HealthReason::SessionLimit);
+    assert_eq!(entry.cooldown_until, Some(1200));
+    assert!(!entry.is_eligible_at(601));
+    assert!(entry.is_eligible_at(1200));
+    assert_eq!(live_codex_holds(stale.path(), 601).unwrap(), [session]);
 }
 
 #[test]
