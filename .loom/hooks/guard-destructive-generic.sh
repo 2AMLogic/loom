@@ -1958,7 +1958,9 @@ _HASLIVESUBST_AWK='
 # that cost is amortised over its >256 chars. Appends land in the small buffer
 # _ob (flushed at ~1 KiB), so a left-operand copy is bounded by the buffer,
 # not by everything built so far. Globals, not locals: the three callers never
-# nest, and each calls ob_reset() first.
+# nest, and each calls ob_reset() first. procsub_outer_view() (far below) is a
+# fourth caller of the same kind: ps_walk() recurses, but emits into the one
+# buffer in input order and never calls ob_reset() below the top.
 function ob_reset() { _oo = ""; _ob = ""; _obn = 0 }
 function ob_flush() { _oo = _oo _ob; _ob = ""; _obn = 0 }
 function ob_lit(t,   l) {
@@ -11227,6 +11229,262 @@ rm_scope_literal_same_command_resolve() {
 # =============================================================================
 
 # =============================================================================
+# PROCESS SUBSTITUTION -- THE OUTER VIEW (#16877)
+#
+# `<( … )` / `>( … )` is a shell unit with a body of its own: bash runs that
+# body asynchronously, and a `;` / `|` / `&` / newline INSIDE it separates
+# commands of the body, never commands of the outer command line. qsplit()
+# has no branch for the opener -- it walks `<(`, `>(` and `)` as ordinary
+# characters -- so it emits a statement boundary for every separator inside
+# the body and ONE simple command is cut in the middle of an operand.
+#
+# Measured fail-OPEN from a managed worktree (cwd = the worktree, MAIN = the
+# main checkout); both rows ALLOWED on main at 4c6c33f64 while real bash
+# wrote the file:
+#
+#   tee >(sed s/a/b/; cat) MAIN/oos/x    `tee >(sed s/a/b/` + ` cat) MAIN/oos/x`
+#                                        the tee scan judges `>(sed` and
+#                                        `s/a/b/`; MAIN/oos/x sits in a segment
+#                                        whose command word is `cat)`.
+#   cp /tmp/a <(echo b; :) MAIN/oos/     `cp /tmp/a <(echo b` + ` :) MAIN/oos/`
+#                                        the cp/mv scan takes `b` for its last
+#                                        operand; MAIN/oos/ never reaches it.
+#
+# #13814 is the OPPOSITE direction -- a `>(cmd)` misread as a WRITE, a false
+# positive -- and it carved `>(` out of emit_redirs() as a word, not an
+# operator; it gave the body no span. #4921 fails closed on a fragment that
+# starts with `$`; neither fragment here does.
+#
+# THE DEFAULT PATH STILL CUTS, ON PURPOSE. That cut is also what surfaces an
+# inner command to every toks[1]-keyed scanner once it follows an inner
+# separator: `echo <(echo x; cp /tmp/x "<main>/f"; echo done)` denies
+# worktree-write-confinement and `echo <(echo x; halt; echo y)` denies
+# "system lifecycle command: halt" on main today ONLY because of it. So
+# qsplit()'s output is left byte-for-byte unchanged and the missing view is
+# produced SEPARATELY: procsub_outer_view() (below) returns the OUTER view,
+# the same text with the body of every process substitution dropped and both
+# delimiters kept (`tee >() MAIN/oos/x`: one segment, the substitution one
+# inert token, the real operand back where bash reads it). extract_write_targets()
+# scans it in an independent pass that can only ADD write targets to the
+# caller's list -- the #8035 second-pass contract.
+#
+# WHICH `<(` / `>(` OPENS A SUBSTITUTION (bash 5.2.21, each row run): one
+# reached OUTSIDE single quotes with EVEN backslash parity, anywhere a word
+# can hold it -- after whitespace, glued to an argument (`a>(cmd)`), to an fd
+# digit (`2>(cmd)`) or to an assignment (`X=<(cmd)`) -- and inside `$( … )`,
+# backticks, `${x:-…}` and a "…" span that carries one of those. `"a<(b)"`
+# alone is literal text: no substitution is performed inside double quotes.
+# NOT an opener in an arithmetic context -- `$(( x <(y) ))` and
+# `(( x <(y) ))` are `x < (y)`, a comparison -- nor inside a `[[ … ]]` span:
+# the two contexts mask_gt() already tracks (#5515), by the same blind span
+# rule. (bash's lexer does open a substitution for a `<(…)` that begins a word
+# in a conditional -- `[[ <(a) == /dev/fd/* ]]` runs `a` -- but a conditional
+# takes no write operand, so nothing inside one can displace a write target.)
+#
+# WHERE THE BODY ENDS: at the matching `)`, counting parens and skipping a
+# backslash-escaped byte, a '…' or "…" span, and any nested `$( … )`,
+# `${ … }` or backtick span. NOT MODELLED, each degrading to the pre-#16877
+# verdict because the remainder is left exactly as the default path reads it:
+# a `case` pattern paren (`<(case $x in a) …;; esac)`) and a `)` inside a `#`
+# comment both end the body early. An UNTERMINATED body leaves the rest of the
+# text verbatim: never a new allow, and `bash -n` rejects the input anyway.
+#
+# WHAT A DROPPED BODY IS NOT: a resolved target. The collapsed `>()` / `<()`
+# word reaches the scanner as an ordinary token. The tee / sed -i / mkdir
+# scans judge `>()` like any other operand -- a relative path, allowed inside
+# the acting worktree -- and skip `<()` under the stdin-redirection exclusion
+# (#5369); the cp/mv scan skips `<()` the same way and counts `>()` as an
+# operand. That is what hands the real destination back to it: a substitution
+# in the SOURCE position leaves the destination the last operand (row 2 above;
+# an OUTPUT one there is a source too), and one AFTER the destination leaves
+# `>()` last, a write to nowhere. KNOWN COST, conservative: a `<()` after the
+# destination (`cp a <main>/d/ <(cmd)`) leaves the destination last and is
+# judged on it, although real cp refuses that command (its target is the
+# pipe: "Not a directory"). Whether a substitution-led cp/mv OPERAND should
+# fail closed the way a `$`-led one does is #16883, not this pass.
+#
+# DIRECTION: purely ADDITIVE. Nothing here changes what the first scan sees;
+# the extra pass has its own awk state and can only print more write targets.
+# It can turn an ALLOW into a DENY, never a DENY into an ALLOW.
+# =============================================================================
+_PROCSUB_AWK='
+# ps_skip(C, n, i, kind) -- index in C[] of the byte that CLOSES the shell
+# unit whose opening delimiter is C[i]: the "(" of a paren unit (kind P), the
+# "{" of a parameter expansion (kind B), the opening backtick of a substitution
+# span (kind K). 0 when the unit never closes. Emits nothing: it only finds
+# where a body ends. Walks the way bash delimits the unit -- a backslash makes
+# the next byte literal (so its parity is even by construction), a
+# single-quoted span is data through its closer, and inside double quotes only
+# a nested command substitution, parameter expansion or backtick span is live
+# again -- so a paren that is quoted data never closes the unit and a nested
+# unit is consumed whole. d is the nesting depth: past ps_depth_max it answers
+# 0 (never closed), so no awk can be walked into a stack overflow.
+function ps_skip(C, n, i, kind, d,    q, par, c, nx, e, SQ, DQ) {
+    if (d > ps_depth_max) return 0
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    q = ""
+    par = 0
+    i++
+    while (i <= n) {
+        c = C[i]
+        nx = (i < n) ? C[i + 1] : ""
+        if (q == SQ) {
+            if (c == SQ) q = ""
+            i++
+            continue
+        }
+        if (c == "\\") { i += 2; continue }
+        if (q == DQ && c == DQ) { q = ""; i++; continue }
+        if (q == "" && kind != "K" && (c == SQ || c == DQ)) { q = c; i++; continue }
+        if (c == "$" && nx == "(") { e = ps_skip(C, n, i + 1, "P", d + 1); if (!e) return 0; i = e + 1; continue }
+        if (c == "$" && nx == "{") { e = ps_skip(C, n, i + 1, "B", d + 1); if (!e) return 0; i = e + 1; continue }
+        if (kind == "K") {
+            # The first backtick not preceded by a backslash closes the span.
+            if (c == "`") return i
+            i++
+            continue
+        }
+        if (c == "`") { e = ps_skip(C, n, i, "K", d + 1); if (!e) return 0; i = e + 1; continue }
+        if (q != "") { i++; continue }
+        if (kind != "B" && c == "(") { par++; i++; continue }
+        if (kind == "P" && c == ")") { if (par > 0) par--; else return i; i++; continue }
+        if (kind == "B" && c == "{") { par++; i++; continue }
+        if (kind == "B" && c == "}") { if (par > 0) par--; else return i; i++; continue }
+        i++
+    }
+    return 0
+}
+# ps_walk(kind) -- emit the outer view of the shell unit of the given kind,
+# whose opening delimiter the caller has already consumed, reading from ps_i
+# in the global ps_C[]. On return ps_i sits ON the closing delimiter, which
+# the caller consumes, or past the end when the unit never closes. Every byte
+# joins the pending verbatim run except a substitution BODY: a `<(` / `>(`
+# opener loses exactly what sits between its two delimiters (ps_skip finds
+# the closer), so they stay one inert token.
+#
+# An opener whose body never closes sets ps_stop and returns; every level
+# then returns at once, and procsub_view() emits the rest of the text
+# verbatim. ps_d is the nesting depth, bounded like ps_skip, and a caller
+# counts its own call, so it is exact on every return path.
+#
+# Per kind, in the unquoted state:
+#   T  the whole command: it never closes; blind (( and [[ span depth counts.
+#   P  a command or process substitution: parens are counted. One that opens
+#      on a "(" is `$(( … ))`, an ARITHMETIC expansion -- `<(` and `>(` are a
+#      comparison and a paren there, so nothing opens a substitution and no
+#      span is tracked.
+#   B  a ${ … } expansion: braces are counted, parens are ordinary.
+#   K  a backtick span: quotes are data, parens and braces are ordinary.
+function ps_walk(kind,    q, ad, td, par, ar, c, nx, e, SQ, DQ) {
+    if (ps_d > ps_depth_max) { ps_stop = 1; return }
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    q = ""
+    ad = 0
+    td = 0
+    par = 0
+    if (kind == "P" && ps_i <= ps_n && ps_C[ps_i] == "(") { ar = 1; par = 1; ps_i++ }
+    else ar = 0
+    while (ps_i <= ps_n) {
+        c = ps_C[ps_i]
+        nx = (ps_i < ps_n) ? ps_C[ps_i + 1] : ""
+        if (q == SQ) {
+            if (c == SQ) q = ""
+            ps_i++
+            continue
+        }
+        if (c == "\\") { ps_i += 2; continue }
+        if (q == DQ && c == DQ) { q = ""; ps_i++; continue }
+        if (q == "" && kind != "K" && (c == SQ || c == DQ)) { q = c; ps_i++; continue }
+        if (kind == "K" && c == "`") return ps_i
+        # Live inside double quotes too: each of these is shell code again.
+        if (c == "$" && nx == "(") { ps_i += 2; ps_d++; ps_walk("P"); ps_d--; if (ps_stop || ps_i > ps_n) return; ps_i++; continue }
+        if (c == "$" && nx == "{") { ps_i += 2; ps_d++; ps_walk("B"); ps_d--; if (ps_stop || ps_i > ps_n) return; ps_i++; continue }
+        if (kind != "K" && c == "`") { ps_i++; ps_d++; ps_walk("K"); ps_d--; if (ps_stop || ps_i > ps_n) return; ps_i++; continue }
+        if (q != "") { ps_i++; continue }
+        if (ar) {
+            if (c == "(") { par++; ps_i++; continue }
+            if (c == ")") { if (par > 0) { par--; ps_i++ } else return ps_i; continue }
+            ps_i++
+            continue
+        }
+        # Arithmetic (( … )) and test [[ … ]] spans, blind, on the literal
+        # adjacent pair -- the rule mask_gt() tracks. Inside one, `<(` and
+        # `>(` do not open a substitution.
+        if (kind != "B" && c == "(" && nx == "(") { ad++; ps_i += 2; continue }
+        if (kind != "B" && c == ")" && nx == ")" && ad > 0) { ad--; ps_i += 2; continue }
+        if (c == "[" && nx == "[") { td++; ps_i += 2; continue }
+        if (c == "]" && nx == "]" && td > 0) { td--; ps_i += 2; continue }
+        if (ad == 0 && td == 0 && (c == "<" || c == ">") && nx == "(") {
+            e = ps_skip(ps_C, ps_n, ps_i + 1, "P", ps_d)
+            if (!e) { ps_stop = 1; return }
+            ob_run(ps_s, ps_C, ps_run, ps_i + 2)
+            ps_i = e
+            ps_run = e
+            continue
+        }
+        if (kind == "P" && c == "(") { par++; ps_i++; continue }
+        if (kind == "P" && c == ")") { if (par > 0) { par--; ps_i++ } else return ps_i; continue }
+        if (kind == "B" && c == "{") { par++; ps_i++; continue }
+        if (kind == "B" && c == "}") { if (par > 0) { par--; ps_i++ } else return ps_i; continue }
+        ps_i++
+    }
+}
+# procsub_view(s) -- s with the body of every process substitution dropped.
+# The ob_* buffer globals are the output buffer of this walker, exactly as
+# they are the output buffer of qsplit() and the two maskers.
+function procsub_view(s) {
+    ps_depth_max = 64
+    ps_stop = 0
+    ps_d = 0
+    ps_n = split(s, ps_C, "")
+    ps_s = s
+    ps_i = 1
+    ps_run = 1
+    ob_reset()
+    ps_walk("T")
+    ob_run(ps_s, ps_C, ps_run, ps_n + 1)
+    return ob_done()
+}
+'
+
+# procsub_outer_view <command-text>
+#
+# Set $_PS_OUTER_VIEW to the OUTER view of <command-text> -- the same text
+# with the body of every `<( … )` / `>( … )` dropped, both delimiters kept (see
+# "PROCESS SUBSTITUTION -- THE OUTER VIEW (#16877)" above) -- or leave it
+# EMPTY when nothing was dropped, so the caller skips its extra scan.
+#
+# Heredoc bodies are masked FIRST, exactly as the write-confinement scan masks
+# them (mask_heredoc_bodies_selective(s, 1)), so the walker judges the same
+# text that scan does: prose in a quoted-delimiter body -- an apostrophe, a
+# stray paren, a `[[` -- must not put it into a quote or span state that hides
+# a later substitution. A body fed to an interpreter stays visible there, as
+# it is live shell code.
+#
+# Global-not-stdout for the same hot-path reason as heredoc_subst_span_text().
+# HOT PATH: the awk fork is gated behind a pure-bash substring test for `<(`
+# or `>(`. A command whose every `<(` / `>(` is quoted, escaped, arithmetic or
+# unclosed yields a view equal to its input, and awk then prints nothing, so
+# the caller pays no second scan either.
+_PS_OUTER_VIEW=""
+procsub_outer_view() {
+    _PS_OUTER_VIEW=""
+    case "$1" in
+        *'<('*|*'>('*) ;;
+        *) return 0 ;;
+    esac
+    _PS_OUTER_VIEW=$(printf '%s' "$1" | _run_awk_prog -- "$_HASLIVESUBST_AWK""$_MASKHEREDOC_AWK""$_PROCSUB_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END {
+            buf = mask_heredoc_bodies_selective(buf, 1)
+            out = procsub_view(buf)
+            if (out != buf) printf "%s", out
+        }')
+}
+
+# =============================================================================
 # extract_write_targets() — Bash-tool write-idiom target extraction (#4178).
 #
 # Emits one "<cwd>\t<target>" line (TAB-separated, US separator 0x1f — mirrors
@@ -11411,6 +11669,12 @@ rm_scope_literal_same_command_resolve() {
 # — see that wrapper's own header. A command with no heredoc, or a plain prose
 # heredoc with no substitution anywhere in it (the overwhelmingly common Loom
 # shape), pays nothing at all.
+#
+# A THIRD TEXT, THE OUTER VIEW OVER PROCESS SUBSTITUTIONS (#16877), gets the
+# same scan: qsplit() cuts at a `;` inside a `<( … )` / `>( … )` body and
+# strands the operand after it, so procsub_outer_view() hands this scanner the
+# command with every such body dropped. Same additive contract, and gated the
+# same way -- see its own header above.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11422,6 +11686,13 @@ extract_write_targets() {
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
+    fi
+    # The outer view over process substitutions (#16877): a further text, only
+    # when a substitution body was actually dropped (see procsub_outer_view()).
+    # Same fail-closed contract as the two above.
+    procsub_outer_view "$1" || _wt_rc=$?
+    if [[ -n "$_PS_OUTER_VIEW" ]]; then
+        _extract_write_targets_scan "$_PS_OUTER_VIEW" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
