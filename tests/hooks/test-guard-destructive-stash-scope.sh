@@ -592,6 +592,27 @@ assert_ask_reason_matches "stash-scope (#5372): unbalanced leading single-quote 
 assert_ask_reason_matches "stash-scope (#5372): cd quoted main root then stash pop still asks (hook cwd=worktree)" \
     "cd '$CD_ST_REPO' && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
 
+# #16940: bash takes `cd` options (-L, -P, -e, -@, --) before the directory
+# operand. resolve_stash_cwd() read the word right after `cd` as the
+# directory, so `cd -P <worktree>` fabricated `<cwd>/-P`, which resolves to
+# no git checkout: the worktree ALLOW above turned into an ambiguous ASK, and
+# `cd -P <main root>` asked as unresolvable rather than for the MAIN checkout
+# it really targets. The operand is now found after the options; each verdict
+# matches its option-less twin above.
+assert_allow "stash-scope (#16940): cd -P <worktree> then stash pop allows (hook cwd=main root)" \
+    "cd -P $CD_ST_WT_DIR && git stash pop" "$CD_ST_REPO"
+assert_allow "stash-scope (#16940): cd -- <worktree> then stash drop allows (hook cwd=main root)" \
+    "cd -- $CD_ST_WT_DIR && git stash drop" "$CD_ST_REPO"
+assert_allow "stash-scope (#16940): cd -L -P -- <worktree> then stash clear allows (hook cwd=main root)" \
+    "cd -L -P -- $CD_ST_WT_DIR && git stash clear" "$CD_ST_REPO"
+assert_ask_reason_matches "stash-scope (#16940): cd -P <main root> then stash pop asks citing the main checkout (hook cwd=worktree)" \
+    "cd -P $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+assert_ask_reason_matches "stash-scope (#16940): cd -L -P -- <main root> then stash pop asks citing the main checkout (hook cwd=worktree)" \
+    "cd -L -P -- $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+# Fail closed: a cd whose operand the scan cannot place is an unknown cwd.
+assert_ask "stash-scope (#16940): cd -P \$OPTS <main root> then stash pop asks (hook cwd=worktree)" \
+    "cd -P \$OPTS $CD_ST_REPO && git stash pop" "$CD_ST_WT_DIR"
+
 rm -rf "$CD_ST_REPO"
 
 # Worktree-collision (#4821) consistency: the SAME cd-threaded
