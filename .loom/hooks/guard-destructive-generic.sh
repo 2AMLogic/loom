@@ -49,8 +49,8 @@
 #
 #     repo#600  7969331c85d80581c36a3beb960ed7ef73fe4459
 #               disguised-cd cwd tracking: the shared static recognizer
-#               _CDWORD_AWK (cmdword_static / cd_word_class / skip_assign_words
-#               / cd_seg_class, unknown_cwd() + _LOOM_UNKNOWN_CWD) wired into
+#               _CDWORD_AWK (cmdword_static / cd_word_class / cd_words /
+#               cd_seg_class, unknown_cwd() + _LOOM_UNKNOWN_CWD) wired into
 #               parse_force_ops, resolve_stash_cwd and
 #               _extract_write_targets_scan; consumers fail closed on the
 #               UNKNOWN cwd (tags worktree-write-confinement-unknown-cwd,
@@ -60,6 +60,8 @@
 #               this copy has no cd-chain proof to harden, and its
 #               subst_heads() prerequisite is absent. The tmpfs cargo-hint
 #               consumer upstream patched does not exist in this copy.
+#               Loom-side (#16912): upstream skip_assign_words() is replaced
+#               by cd_words(), which drops redirections from the word list.
 #
 #   Integration adaptations are listed at each port site; the load-bearing
 #   one is that the structured-heredoc branch applies only to the
@@ -2555,9 +2557,12 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # recognizer. Integration adaptations (everything else is verbatim):
 #   - per-character access is by split(s, C, "") arrays, never substr(s, i, 1)
 #     (#16267: a substr-per-character walk is O(n^2) on the one-true-awk, and
-#     skip_assign_words() walks a whole segment);
+#     the word finder walks a whole segment);
 #   - cmd_has_unproven_cwd_change() / wt_write_mktemp_cd_chain_ok() (repo#597)
-#     are not ported: this copy has no cd-chain proof for them to harden.
+#     are not ported: this copy has no cd-chain proof for them to harden;
+#   - the word finder is cd_words(), which replaced the upstream
+#     skip_assign_words() plus whitespace split (Loom #16912): it leaves every
+#     redirection out of the word list, so a cd behind or beside one is read.
 #
 # Every cwd tracker in this file (extract_write_targets, parse_force_ops,
 # resolve_stash_cwd) used to recognise a directory change only when the command
@@ -2579,6 +2584,11 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #       -- sets CMDW_UNKNOWN=1. Deleting the "harmless-looking" pieces instead
 #       is NOT sound: an unset `${C:-c}` and a bound `${C}` expand differently,
 #       and a pattern can glob to a file literally named cd.
+#
+#   cd_words(s, idx) -- the words of one simple command as bash delimits it:
+#       leading NAME=value words skipped, every redirection (operator and its
+#       one operand) left out wherever it sits (#16912). A redirection the
+#       scan cannot read sets CDW_BAD.
 #
 #   cd_word_class(toks, m, start) -- classifies the COMMAND POSITION of one
 #       segment, starting at toks[start] (leading NAME=value words skipped):
@@ -2700,72 +2710,184 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_IDX = j
     return "cd"
 }
-# skip_assign_words(s) -- byte offset of the first word of segment s that is
-# NOT a leading NAME=value assignment. A whitespace split cannot find it: in
-# X=$(basename $F) cmd or X=${A:-a b} cmd the space inside the expansion
-# does not end the assignment word, so naive tokens hand a stray close paren
-# or brace to the recognizer as if it were the command (a false unknown, or a
-# missed cd). This walks quotes, dollar-paren, dollar-brace and backticks the
-# way bash delimits a word. Returns length(s) + 1 when nothing follows the
-# assignments, including an unterminated construct (the rest of the segment is
-# then not a command).
-function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
+# cd_redir_op(s, C, n, i) -- length of the redirection operator that starts at
+# byte i of s, 0 when none does: an optional io number (digits glued to the
+# operator) or {varname} prefix, then one of
+# < > >> << <<- <<< <> <& >& >| &> &>>. CDW_OP carries the operator alone,
+# without the prefix. <( and >( open a process substitution, which is a word:
+# never a redirection (#16912).
+function cd_redir_op(s, C, n, i,   j, k, len) {
+    CDW_OP = ""
+    j = i
+    if (C[i] ~ /^[0-9]$/) {
+        k = i
+        while (k <= n && C[k] ~ /^[0-9]$/) k++
+        if (k <= n && (C[k] == "<" || C[k] == ">")) j = k
+    } else if (C[i] == "{" && i + 1 <= n && C[i + 1] ~ /^[A-Za-z_]$/) {
+        k = i + 2
+        while (k <= n && C[k] ~ /^[A-Za-z0-9_]$/) k++
+        if (k + 1 <= n && C[k] == "}" && (C[k + 1] == "<" || C[k + 1] == ">")) j = k + 1
+    }
+    if (j > n) return 0
+    if (C[j] == "&") {
+        # &> / &>>: bash has no io-number or {varname} form of these
+        if (j != i || C[j + 1] != ">") return 0
+        CDW_OP = (C[j + 2] == ">") ? "&>>" : "&>"
+        return length(CDW_OP)
+    }
+    if (C[j] != "<" && C[j] != ">") return 0
+    if (C[j + 1] == "(") return 0
+    len = 1
+    if (C[j] == "<") {
+        if (C[j + 1] == "<") { if (C[j + 2] == "<" || C[j + 2] == "-") len = 3; else len = 2 }
+        else if (C[j + 1] == "&" || C[j + 1] == ">") len = 2
+    } else {
+        if (C[j + 1] == ">") { if (C[j + 2] == "&") len = 3; else len = 2 }
+        else if (C[j + 1] == "&" || C[j + 1] == "|") len = 2
+    }
+    CDW_OP = substr(s, j, len)
+    return (j - i) + len
+}
+# cd_word_end(s, C, n, i) -- the byte AFTER the shell word that starts at byte
+# i of s (C = split(s, C, ""), n = length(s)); i itself when no word starts
+# there. A word ends at an unquoted blank and at an unquoted < or >, except
+# the <( or >( that opens a process substitution: bash appends its /dev/fd/N
+# path to the word it is glued to (echo x>(cat)). Quotes, backslash escapes,
+# $(...), ${...}, backquote spans and the (...) of a process substitution or
+# of a compound array assignment (X=(a b)) are walked as nested, so a blank or
+# operator inside them does not end the word. A bare ( or { is what separates
+# words for bash ((cd d), { cd d; }) and is NOT nested here.
+# Per-character access is by the C array, never substr(s, i, 1) (#16267).
+function cd_word_end(s, C, n, i,   j, c, lvl, st, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
+    lvl = 0
+    if ((C[i] == "<" || C[i] == ">") && !(i < n && C[i + 1] == "(")) return i
+    j = i
+    while (j <= n) {
+        c = C[j]
+        if (lvl > 0 && st[lvl] == SQ) {
+            if (c == SQ) lvl--
+            j++
+            continue
+        }
+        if (lvl == 0) {
+            if (c == " " || c == "\t") break
+            if (c == "<" || c == ">") {
+                if (j < n && C[j + 1] == "(") { lvl++; st[lvl] = ")"; j += 2; continue }
+                break
+            }
+        }
+        if (c == "\\") { j += 2; continue }
+        if (c == SQ) {
+            if (lvl == 0 || st[lvl] != DQ) { lvl++; st[lvl] = SQ }
+            j++
+            continue
+        }
+        if (c == DQ) {
+            if (lvl > 0 && st[lvl] == DQ) lvl--
+            else { lvl++; st[lvl] = DQ }
+            j++
+            continue
+        }
+        if (c == BQ) {
+            if (lvl > 0 && st[lvl] == BQ) lvl--
+            else { lvl++; st[lvl] = BQ }
+            j++
+            continue
+        }
+        if (c == "$") {
+            if (j < n && C[j + 1] == "(") { lvl++; st[lvl] = ")"; j += 2; continue }
+            if (j < n && C[j + 1] == "{") { lvl++; st[lvl] = "}"; j += 2; continue }
+            j++
+            continue
+        }
+        if (c == "(" && (lvl > 0 || (j > 1 && C[j - 1] == "="))) { lvl++; st[lvl] = ")"; j++; continue }
+        if (lvl > 0 && st[lvl] == c && (c == ")" || c == "}")) { lvl--; j++; continue }
+        j++
+    }
+    return j
+}
+# cd_words(s, idx) -- the words of one simple command as bash delimits it, in
+# CT[1..n] (quote-preserved; a blank masked by mask_ws() is restored). Returns
+# n. Everything that is not a word is left out:
+#   - the leading NAME=value words only: after the command word `x=y` is an
+#     ordinary argument;
+#   - every redirection, wherever it sits in the command: its operator and its
+#     ONE operand word. bash accepts one before the command word
+#     (> /dev/null cd d), between the command word and its argument
+#     (cd > /dev/null d), after the arguments, behind a leading assignment and
+#     glued to a word (cd>log d), so a word ends at an unquoted < or >.
+# A whitespace split cannot do this (Loom #16912, a Loom-side adaptation of the
+# repo#600 port): it handed the operator of a leading redirection to
+# cd_word_class() as the command word -- class "", "not a directory change" --
+# and the one after cd as the cd argument, so all three trackers kept a stale
+# cwd for a cd bash really ran, and a later relative write was judged against
+# the worktree while it landed in the main checkout. skip_assign_words() was
+# right about the assignments and wrong about everything after them.
+# A redirection the scan cannot read -- an operator standing where the operand
+# of the one before it must be -- sets CDW_BAD, and cd_seg_class() answers
+# "unknown" (fail closed).
+# NOT unknown: an operator that ended its segment only because qsplit() cut
+# the command inside it. qsplit() splits at the & of 2>&1 and at the | of >|
+# (#16846, #16835), so `2>&1 cd d` arrives as `2>` and `1 cd d`: two halves
+# of ONE simple command. When the cut operator is a bare < or > (the head of
+# >& / <& / >|) and qsplit_op says & or |, the words read so far are kept in
+# CDW_PEND_CT[] for the next segment (CDW_PEND_FROM is the index of the one
+# that ended in the operator): that segment opens with the operand, and its
+# remaining words belong to the same command. `echo a 2>&1 cd d` then stays
+# echo with arguments, and `cd 2>&1 d` keeps its argument. idx is the caller
+# index of s (0 when the caller has none).
+function cd_words(s, idx,   n, C, i, e, nw, r, pend, w) {
     n = split(s, C, "")
+    CDW_BAD = 0
+    pend = (idx > 1 && CDW_PEND_FROM == idx - 1 && \
+            (qsplit_op[idx - 1] == "&" || qsplit_op[idx - 1] == "|")) ? 1 : 0
+    CDW_PEND_FROM = -1
+    split("", CT)
+    nw = 0
+    if (pend) {
+        for (i = 1; i <= CDW_PEND_N; i++) CT[i] = CDW_PEND_CT[i]
+        nw = CDW_PEND_N
+    }
+    split("", CDW_PEND_CT)
+    CDW_PEND_N = 0
     i = 1
     while (1) {
         while (i <= n && (C[i] == " " || C[i] == "\t")) i++
-        if (i > n) return n + 1
-        if (substr(s, i) !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return i
-        lvl = 0
-        split("", qs)
-        split("", par)
-        split("", kind)
-        qs[0] = ""
-        while (i <= n) {
-            c = C[i]
-            nx = (i < n) ? C[i + 1] : ""
-            q = qs[lvl]
-            if (lvl == 0 && q == "" && (c == " " || c == "\t")) break
-            if (q == SQ) { if (c == SQ) qs[lvl] = ""; i++; continue }
-            if (c == "\\") { i += 2; continue }
-            if (c == BQ && lvl > 0 && kind[lvl] == "B") { lvl--; i++; continue }
-            if (q == DQ) {
-                if (c == DQ) { qs[lvl] = ""; i++; continue }
-            } else {
-                if (c == SQ) { qs[lvl] = SQ; i++; continue }
-                if (c == DQ) { qs[lvl] = DQ; i++; continue }
-                if (lvl > 0 && kind[lvl] == "P") {
-                    if (c == "(") { par[lvl]++; i++; continue }
-                    if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
-                }
-                if (lvl > 0 && kind[lvl] == "C") {
-                    if (c == "{") { par[lvl]++; i++; continue }
-                    if (c == "}") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
-                }
-            }
-            if (c == "$" && (nx == "(" || nx == "{")) {
-                lvl++
-                qs[lvl] = ""
-                par[lvl] = 0
-                kind[lvl] = (nx == "(") ? "P" : "C"
-                i += 2
-                continue
-            }
-            if (c == BQ) {
-                lvl++
-                qs[lvl] = ""
-                par[lvl] = 0
-                kind[lvl] = "B"
-                i++
-                continue
-            }
-            i++
+        if (i > n) break
+        if (pend) {
+            pend = 0
+            e = cd_word_end(s, C, n, i)
+            if (e > i) i = e
+            continue
         }
-        if (i > n) return n + 1
+        r = cd_redir_op(s, C, n, i)
+        if (r > 0) {
+            i += r
+            while (i <= n && (C[i] == " " || C[i] == "\t")) i++
+            if (i > n) {
+                if ((CDW_OP == "<" || CDW_OP == ">") && idx >= 1) {
+                    CDW_PEND_FROM = idx
+                    for (i = 1; i <= nw; i++) CDW_PEND_CT[i] = CT[i]
+                    CDW_PEND_N = nw
+                }
+                break
+            }
+            e = cd_word_end(s, C, n, i)
+            if (e <= i) { CDW_BAD = 1; break }
+            i = e
+            continue
+        }
+        e = cd_word_end(s, C, n, i)
+        if (e <= i) { CDW_BAD = 1; break }
+        w = substr(s, i, e - i)
+        i = e
+        if (nw == 0 && w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) continue
+        CT[++nw] = cmdw_unmask(w)
     }
+    return nw
 }
 # A complete preceding command can contain quoted arguments, escaped bytes,
 # and a simple $(command args). Match the whole segment so a partial escape,
@@ -2903,19 +3025,18 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
     }
     return buf
 }
-# cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
+# cd_seg_class(mseg, idx) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
-# caller has it, raw otherwise). Same result as cd_word_class(); the words
+# caller has it, raw otherwise). idx is the caller index of the segment, used
+# only to follow a redirection operand qsplit() cut into the next segment (0
+# when the caller has none). Same result as cd_word_class(); the words
 # from the command word on are left in the global CT[] (unmasked), so for "cd"
 # the argument is CT[CDW_IDX + 1].
-function cd_seg_class(mseg,   off, cm, j) {
-    split("", CT)
-    off = skip_assign_words(mseg)
-    if (off > length(mseg)) return ""
-    cm = split(substr(mseg, off), CT, /[ \t]+/)
-    if (cm < 1) return ""
-    for (j = 1; j <= cm; j++) CT[j] = cmdw_unmask(CT[j])
-    return cd_word_class(CT, cm, 1)
+function cd_seg_class(mseg, idx,   nw) {
+    nw = cd_words(mseg, idx + 0)
+    if (CDW_BAD) return "unknown"
+    if (nw < 1) return ""
+    return cd_word_class(CT, nw, 1)
 }
 function cmdw_unmask(s) {
     gsub(sprintf("%c", 2), " ", s)
@@ -6236,7 +6357,7 @@ parse_force_ops() {
             # a word this scan cannot resolve (c$()d, ${C:-c}d, a cd behind a
             # group or conditional) makes the cwd UNKNOWN, which the caller
             # turns into an ask instead of judging a stale cwd.
-            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(mask_ws(seg))
+            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(mask_ws(seg), i)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
@@ -6430,7 +6551,7 @@ resolve_stash_cwd() {
             # --git-dir is prefixed with the sentinel, which the caller
             # detects. wseg (whitespace in quotes masked) is passed so a
             # quoted cd argument with a space stays ONE word (#6552).
-            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(wseg)
+            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(wseg, i)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
@@ -12091,8 +12212,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # `!`/if/then/while/time/builtin/command and an unresolvable
             # command word come back "unknown". The naive `NAME=[^ \t]*` strip
             # below splits `X=$(basename $F) cmd` inside the substitution;
-            # skip_assign_words() does not.
-            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            # the word list cd_words() builds does not (#16912: it also leaves
+            # out every redirection, so a cd behind one is tracked).
+            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1), i)
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 

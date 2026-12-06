@@ -279,6 +279,33 @@ assert_ask "forceScope protected (#5372): unbalanced leading single-quote in cd 
 assert_ask "forceScope protected (#5372): cd quoted main root then reset --hard still asks (hook cwd=worktree)" \
     "cd '$FORCE_CD_REPO' && git reset --hard HEAD~1" "$FORCE_CD_WT"
 
+# #16912: parse_force_ops() reads the cd word through the recognizer the
+# write-confinement tracker uses (_CDWORD_AWK). It found that word with a
+# whitespace split, so the operator of a leading redirection stood in the
+# command position and the cd behind it was not tracked: a force op behind
+# `> /dev/null cd <main>` was judged against the hook cwd and ALLOWED, and one
+# behind `> /dev/null cd <worktree>` asked as if it ran in the main root.
+# Verdicts probed on origin/main @ b3902adb2: the `> /dev/null cd <main>` and
+# `2>/dev/null cd <main>` rows ALLOWED there and the allow rows asked;
+# `cd 2>&1 <main>` already asked, for an unresolved cwd.
+assert_ask "forceScope protected (#16912): cd into main root behind a leading redirection then reset --hard still asks (hook cwd=worktree)" \
+    "> /dev/null cd $FORCE_CD_REPO && git reset --hard HEAD~1" "$FORCE_CD_WT"
+assert_ask "forceScope protected (#16912): '2>/dev/null cd <main> && git reset --hard' still asks (hook cwd=worktree)" \
+    "2>/dev/null cd $FORCE_CD_REPO && git reset --hard HEAD~1" "$FORCE_CD_WT"
+# A reason row: an untracked cd would ask for an unresolved cwd instead.
+assert_ask_reason_matches "forceScope protected (#16912): 'cd > /dev/null <main> && git reset --hard' asks with the protected-branch reason (the cd is tracked)" \
+    "cd > /dev/null $FORCE_CD_REPO && git reset --hard HEAD~1" "protected branch" "$FORCE_CD_WT"
+assert_ask "forceScope protected (#16912): 'cd 2>&1 <main> && git reset --hard' still asks (hook cwd=worktree)" \
+    "cd 2>&1 $FORCE_CD_REPO && git reset --hard HEAD~1" "$FORCE_CD_WT"
+assert_ask "forceScope protected (#16912): refspec-less force-push behind '> /dev/null cd <main>' still asks (hook cwd=worktree)" \
+    "> /dev/null cd $FORCE_CD_REPO && git push --force" "$FORCE_CD_WT"
+assert_ask_reason_matches "forceScope protected (#16912): a cd behind 'time > /dev/null' is a cwd the guard cannot resolve statically -- asks (unknown-cwd)" \
+    "time > /dev/null cd $FORCE_CD_REPO && git reset --hard HEAD~1" "cannot resolve statically" "$FORCE_CD_WT"
+assert_allow "forceScope protected (#16912): cd into worktree behind a leading redirection then reset --hard own branch allows (hook cwd=main root)" \
+    "> /dev/null cd $FORCE_CD_WT && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#16912): 'cd > /dev/null <worktree> && reset --hard own branch' allows (hook cwd=main root)" \
+    "cd > /dev/null $FORCE_CD_WT && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+
 rm -rf "$FORCE_CD_REPO"
 
 # ---- force-op:detached (#5772): a known-safe reset RECOVERY target in a ----
