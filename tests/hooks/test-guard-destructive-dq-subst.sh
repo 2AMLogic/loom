@@ -394,8 +394,9 @@ DQ_SCAN_REGION="$(awk '/^function emit_redirs\(cwd/{f=1} f&&/^    \}'"'"'$/{exit
 DQ_SCAN_WORDS="$(printf '%s\n' "$DQ_SCAN_REGION" | grep -o -E 'toks\[1\] == "[A-Za-z_]+"' |
     sed -E 's/.*"([A-Za-z_]+)"/\1/' | sort -u)"
 # The words the scanner matches on toks[1] that are NOT write idioms: the
-# cd/pushd/popd cwd tracker.
-DQ_NON_IDIOM=' cd popd pushd '
+# cd/pushd/popd cwd tracker, and the `exec` whose descriptor closes that
+# tracker remembers (#16979) -- neither emits a target of its own.
+DQ_NON_IDIOM=' cd popd pushd exec '
 DQ_FILTER_LINE="$(grep -E '^    return t ~ /\(\^\|\[\^A-Za-z0-9_\]\)' "$GUARD" | head -1 || true)"
 DQ_FILTER_GROUP="$(printf '%s' "$DQ_FILTER_LINE" | sed -E 's/.*\(([a-z|]+)\).*/\1/')"
 
