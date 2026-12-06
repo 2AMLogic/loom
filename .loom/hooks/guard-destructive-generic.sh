@@ -2149,7 +2149,7 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # the cut takes the OUTER command with it: `cp a $(x; :) <dest>` leaves
 # `<dest>` in the next segment, where no write idiom looks at it. Measured
 # fail-OPEN. qsplit() does not repair this; extract_write_targets() recovers
-# the outer destination with a third pass over dollarparen_outer_view() (see
+# the outer destination with a fourth pass over dollarparen_outer_view() (see
 # its own header for the walker and what it leaves unmodelled).
 #
 # Shared as a single awk source string so the three parsers cannot drift.
@@ -11868,7 +11868,8 @@ rm_scope_literal_same_command_resolve() {
 # behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED COMMAND
 # SUBSTITUTION" block comment above); and, as of #16861, the OUTER VIEW of the
 # command (dollarparen_outer_view() just below, the command with every
-# statement separator inside a `$( … )` body replaced by a space). The passes
+# outermost `$( … )` body collapsed to `$(_)` whenever any `$( … )` body holds
+# a statement separator). The passes
 # never share awk process state, so the later ones can only ever ADD write
 # targets to the caller's list; every pre-#8035 verdict reachable without such
 # a span is byte-for-byte unchanged.
@@ -11938,36 +11939,41 @@ extract_write_targets() {
 # `cp /tmp/a $(true; echo) MAIN/oos/` leaves `$(true` as the last argument of
 # segment 1, which denies. `echo x; :` puts `x` in that slot instead.
 #
-# THE FIX. dollarparen_outer_view() returns the command with every statement
-# separator that sits inside a `$( … )` body replaced by a space: the command
-# as the OUTER shell words see it, the substitution opaque. In that view the
-# row above is `cp /tmp/a $(echo x  :) MAIN/oos/` -- one segment -- and the
-# cp/mv branch judges `MAIN/oos/`, the real destination, which the deny then
-# names. extract_write_targets() runs the SAME scanner over this view as a
-# third pass.
+# THE FIX. When any `$( … )` body contains a statement separator,
+# dollarparen_outer_view() returns the command with every outermost `$( … )`
+# body collapsed to `$(_)`: the command as the OUTER shell words see it, the
+# substitution opaque so its internal operands (such as a file read in
+# `src/$(cat a || cat MAIN/VERSION)`) are never judged as outer write targets.
+# In that view the row above is `cp /tmp/a $(_) MAIN/oos/` -- one segment --
+# and the cp/mv branch judges `MAIN/oos/`, the real destination, which the deny
+# then names. extract_write_targets() runs the SAME scanner over this view as a
+# fourth pass; the first pass still scans the inner commands unmasked.
 #
 # WHY ADDITIVE, NOT A SMARTER CUT (the shape of the #8035 pass): the first
 # pass is byte-for-byte unchanged, so (a) every inner command the cut exposes
 # still reaches every scanner exactly as before, and (b) a command with no
-# separator inside any `$( … )` body gets NO third pass -- the view equals the
-# input, this function returns empty and the caller skips the scan -- so every
-# such verdict is unchanged. Direction, stated: a third-pass target can only
-# turn an allow into a deny, never the reverse. It is appended after the two
-# earlier passes, so a command that denies today keeps its reason.
+# separator inside any `$( … )` body gets NO fourth pass -- this function
+# returns empty and the caller skips the scan -- so every such verdict is
+# unchanged. Direction, stated: a fourth-pass target can only turn an allow
+# into a deny, never the reverse. It is appended after the earlier passes, so
+# a command that denies today keeps its reason.
 #
 # WHAT THE WALKER MODELS. bash parses a `$( … )` body as a fresh command, even
 # inside double quotes, so state is kept PER NESTING LEVEL:
-#   `$(`          opens a level. It closes on the `)` that balances it,
-#                 counting every `(` / `)` in that level, so `$(( … ))`
-#                 arithmetic and `$( ( x; y ) )` balance too.
+#   `$(`          opens a level (at the outer level, emits `$(_` and suppresses
+#                 body bytes until the matching `)`). It closes on the `)` that
+#                 balances it, counting every `(` / `)` in that level, so
+#                 `$(( … ))` arithmetic and `$( ( x; y ) )` balance too.
 #   ' … '         inert at every level: no `$(` opens, no `)` closes.
 #   " … "         inert, except that `$(` stays live inside it.
 #   \x            outside single quotes the next byte is literal data: `\$(`
 #                 opens nothing and `\)` closes nothing.
 #   ` … `         a backtick INSIDE a level opens an opaque span to the next
 #                 backtick, so a `)` in it cannot close the level early.
-#   ; & | \n      inside any level becomes a space. `&>` / `&>>` is left
-#                 alone, exactly as qsplit() leaves it (#16203): a redirection.
+#   ; & | \n      inside any level marks the command as having a masked
+#                 separator without splitting the outer command. `&>` / `&>>`
+#                 is left alone, exactly as qsplit() leaves it (#16203): a
+#                 redirection.
 #   case … esac   a `case` in command position in the body: the `)` after
 #                 `in` and after each `;;` / `;&` ends a PATTERN, not the
 #                 body. Without this branch `$(case $x in a) echo n;; esac)`
@@ -11992,11 +11998,6 @@ extract_write_targets() {
 #     MAIN/x` is cut by qsplit() as before and an outer destination after it
 #     is still unjudged here.
 #   * A backtick at the OUTER level opens no level: #16842 owns that spelling.
-#
-# The OUTERMOST `$( … )` body is collapsed to a placeholder (`$(_)`) in this
-# view (review of #16895): its fragments are not operands of the outer command,
-# so a read inside it (`src/$(cat a || cat MAIN/VERSION)`) is never judged as an
-# outer write target. The inner commands are still judged by the first pass.
 # =============================================================================
 _SUBSTOUTER_AWK="$_HASLIVESUBST_AWK"'
 # dp_kw(C, i, n, kw) -- is kw the WHOLE word at C[i]? A word ends at
@@ -12845,11 +12846,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
+                end_opts = 0
+                has_tdir = 0
+                want_tdir = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
-                    if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
                     # attached to the command is a REDIRECTION OPERATOR (plus, in
@@ -12915,10 +12918,46 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
+                    # GNU `-t DIR` / `--target-directory=DIR` (#16895 review):
+                    # when `-t` or `--target-directory` names the destination
+                    # directory, every positional operand is a SOURCE (read),
+                    # never the destination -- otherwise `cp -t src/ $(...)`
+                    # judges the `$(_)` source placeholder from the outer view
+                    # as `nfargs[nf]` and falsely denies, while `cp -t MAIN/oos/
+                    # wt-file` judged `wt-file` instead of `MAIN/oos/`. `--`
+                    # ends option parsing so a later `-t` is a file operand.
+                    if (want_tdir) {
+                        print curcwd SEP resolve_var_q(toks[j])
+                        want_tdir = 0
+                        continue
+                    }
+                    if (!end_opts) {
+                        if (toks[j] == "--") { end_opts = 1; continue }
+                        if (toks[j] == "--target-directory" || toks[j] ~ /^-[^-St]*t$/) {
+                            has_tdir = 1
+                            want_tdir = 1
+                            continue
+                        }
+                        if (toks[j] ~ /^--target-directory=/) {
+                            has_tdir = 1
+                            tdir = toks[j]
+                            sub(/^--target-directory=/, "", tdir)
+                            if (tdir != "") print curcwd SEP resolve_var_q(tdir)
+                            continue
+                        }
+                        if (toks[j] ~ /^-[^-St]*t./) {
+                            has_tdir = 1
+                            tdir = toks[j]
+                            sub(/^-[^-St]*t/, "", tdir)
+                            if (tdir != "") print curcwd SEP resolve_var_q(tdir)
+                            continue
+                        }
+                        if (toks[j] ~ /^-/) continue
+                    }
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                if (!has_tdir && nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but

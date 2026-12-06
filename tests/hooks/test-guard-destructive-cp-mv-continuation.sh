@@ -14,7 +14,7 @@
 # The #16861 block at the end is a fourth member with the opposite fault: a
 # boundary qsplit() CREATES in the wrong place (a `;` inside an unquoted
 # `$( … )` body). Its fix lives in extract_write_targets(), not in qsplit()
-# -- a third pass over an outer view -- so that block pins both the deny the
+# -- a fourth pass over an outer view -- so that block pins both the deny the
 # pass adds and the allow it must leave alone.
 #
 # Ported from `2AMLogic/sky130-modexp` commit `fdced41` (PR #123, closes
@@ -543,16 +543,17 @@ echo -e "${YELLOW}--- qsplit() CUT INSIDE AN UNQUOTED \$( … ) BODY displaces t
 # whose FIRST inner command is one word: `$(true; echo)` leaves `$(true` in
 # the destination slot. With `echo x; :` that slot holds `x`.
 #
-# THE FIX IS A THIRD PASS, NOT A SMARTER CUT (the cut cannot be removed, see
-# above): extract_write_targets() runs the same scanner over an OUTER VIEW of
-# the command -- dollarparen_outer_view() in the guard, every separator inside
-# a `$( … )` body replaced by a space -- so the row above reaches the cp/mv
-# scan as the one command it is, and `MAIN/oos/` is judged and named. The
+# THE FIX IS AN OUTER-VIEW PASS, NOT A SMARTER CUT (the cut cannot be removed,
+# see above): extract_write_targets() runs the same scanner over an OUTER VIEW
+# of the command -- dollarparen_outer_view() in the guard, every outermost
+# `$( … )` body collapsed to `$(_)` when any body holds a separator -- so the
+# row above reaches the cp/mv scan as `cp /tmp/a $(_) MAIN/oos/` (one command,
+# internal operands opaque), and `MAIN/oos/` is judged and named. The
 # first pass is unchanged, so the inner commands the cut exposes still reach
 # the scanners: (cj)/(ck) pin that. (bq)/(br) are the same cut behind a
 # `case` construct in the body, bare or behind the head of a compound command.
 #
-# DIRECTION (why these cases are not optional): the third pass only ADDS
+# DIRECTION (why these cases are not optional): the fourth pass only ADDS
 # targets, so it can only turn an allow into a deny. The false DENY is
 # therefore the edge to pin: (cl)-(cq) allowed before #16861 and must keep
 # allowing. Each of (cl)-(co) would gain a phantom target if the walker
@@ -722,6 +723,53 @@ assert_allow "cp-mv-continuation (cv) tee twin of (cs) -> allow" \
     "echo x | tee src/$_16861_RD" "$WT16861_DIR"
 assert_allow "cp-mv-continuation (cw) sed -i twin of (cs) -> allow" \
     "sed -i s/a/b/ src/$_16861_RD" "$WT16861_DIR"
+
+# --- (cx)-(dn) GNU `-t` / `--target-directory`: the option names the
+# destination directory, so a `$( … )` source list (`$(_)` in the outer view)
+# is never judged as `nfargs[nf]` (second review of #16895), while a main-
+# checkout directory named by `-t` / `--target-directory` denies.
+_16861_SRC='$(cat files.local 2>/dev/null || cat files.default)'
+assert_allow "cp-mv-continuation (cx) cp -t src/ with \$( … ) source list -> allow" \
+    "cp -t src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cy) mv -t src/ with \$( … ) source list -> allow" \
+    "mv -t src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cz) cp --target-directory src/ with \$( … ) source list -> allow" \
+    "cp --target-directory src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (da) mv --target-directory src/ with \$( … ) source list -> allow" \
+    "mv --target-directory src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (db) cp -tsrc/ with literal source + \$( … ) source -> allow" \
+    "cp -tsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dc) mv -tsrc/ with literal source + \$( … ) source -> allow" \
+    "mv -tsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dd) cp --target-directory=src/ with literal source + \$( … ) source -> allow" \
+    "cp --target-directory=src/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (de) mv --target-directory=src/ with literal source + \$( … ) source -> allow" \
+    "mv --target-directory=src/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (df) cp -rt src/ and -rtsrc/ clustered short flags -> allow" \
+    "cp -rt src/ $_16861_SRC && cp -rtsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dg) mv -t src/ -- with \$( … ) source list -> allow" \
+    "mv -t src/ -- $_16861_SRC" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dh) SAFETY: cp -t MAIN/oos/ with \$( … ) source denies, naming MAIN/oos" \
+    "cp -t $WT16861_MAIN/oos/ $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (di) SAFETY: mv -t MAIN/oos/ with \$( … ) source denies, naming MAIN/oos" \
+    "mv -t $WT16861_MAIN/oos/ $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dj) SAFETY: cp -tMAIN/oos/ attached form denies, naming MAIN/oos" \
+    "cp -t$WT16861_MAIN/oos/ report.txt $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dk) SAFETY: cp --target-directory MAIN/oos/ denies, naming MAIN/oos" \
+    "cp --target-directory $WT16861_MAIN/oos/ $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dl) SAFETY: mv --target-directory=MAIN/oos/ attached form denies, naming MAIN/oos" \
+    "mv --target-directory=$WT16861_MAIN/oos/ report.txt $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dm) SAFETY: cp \$( … ) -t MAIN/oos/ (option after source) denies, naming MAIN/oos" \
+    'cp $(echo x; :) -t '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dn) SAFETY: '--' ends options so a later '-t' does not spoof target-directory -> deny" \
+    "cp /tmp/a -- -t /tmp/outside-16861/ $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+
+# --- (do)-(dp) assignment-position `X=$(a; b) cmd` (#16861 Builder note): the
+# outer view collapses `X=$(a; b) tee ...` into one segment, exposing `tee`.
+assert_deny_reason_matches "cp-mv-continuation (do) SAFETY: ';' inside an assignment \$( … ) before tee into MAIN/oos -> deny" \
+    'X=$(echo hi; :) tee "'"$WT16861_MAIN"'/oos/evil.sh"' "${WT16861_MAIN}/oos/evil.sh' resolves to the main repository checkout" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dp) SAFETY: ';' inside an assignment \$( … ) before in-worktree tee -> allow" \
+    'X=$(echo hi; :) tee src/ok.txt' "$WT16861_DIR"
 
 # --- (cr) the worktree-isolation opt-out still turns the new deny off.
 assert_allow_env "cp-mv-continuation (cr) PIN: LOOM_GUARD_WORKTREE_ISOLATION=0 still allows (ay)" \
