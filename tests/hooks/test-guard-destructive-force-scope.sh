@@ -406,6 +406,90 @@ assert_ask "force-op:detached + \$VAR resolution (#6152): DOCS_WT resolves but r
     "DOCS_WT=\"$FORCE_DETACHED_WT\"
 git -C \"\$DOCS_WT\" reset --hard some-other-branch" "$FORCE_DETACHED_WT_REPO"
 
+# ---- #16986: an array assignment prefix in front of a force op ----
+#
+# The same cut as the write-confinement rows for #16986: match_assignword()
+# read `X=(a b)` as the assignment `X=(a`, the remainder began with `b)`, and
+# the `git` command word after it was never a command word to
+# parse_force_ops(). skip_assign_words() read the cut the same way, so a cd
+# behind the array word moved no cwd tracker. The word is now measured to its
+# closing `)`. The old view is still scanned where the two disagree: it is
+# what sees a `git` behind an environment prefix inside a substitution nested
+# in the array word.
+#
+# Fixture = the issue's: a main checkout on its default branch with a linked
+# `.loom-managed` worktree, the guard running with cwd = the worktree. On
+# origin/main @ e42aa24a6 every row marked "was ALLOW" allowed and the
+# control rows already asked.
+FORCE_16986_REPO=$(make_wt_repo_linked)
+FORCE_16986_WT="$FORCE_16986_REPO/.loom/worktrees/issue-1"
+FORCE_16986_MAIN_RE=$(printf '%s' "$FORCE_16986_REPO" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# (1) The issue's two force-op reproductions under the default scope, and the
+# word's other spellings (all were ALLOW).
+assert_ask_reason_matches "force-op (#16986, was ALLOW): X=(a b) git -C \"MAIN\" reset --hard HEAD asks and names the checkout" \
+    "X=(a b) git -C \"$FORCE_16986_REPO\" reset --hard HEAD" \
+    "git -C \"$FORCE_16986_MAIN_RE\" reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask_reason_matches "force-op (#16986, was ALLOW): X=(a b) git -C \"MAIN\" push --force origin HEAD asks and names the checkout" \
+    "X=(a b) git -C \"$FORCE_16986_REPO\" push --force origin HEAD" \
+    "git -C \"$FORCE_16986_MAIN_RE\" push --force origin HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986, was ALLOW): a third element, X=(a b c) git -C \"MAIN\" reset --hard HEAD, asks" \
+    "X=(a b c) git -C \"$FORCE_16986_REPO\" reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986, was ALLOW): a quoted substitution element with a space, X=( \"\$(echo a b)\" ) git -C \"MAIN\" reset --hard HEAD, asks" \
+    "X=( \"\$(echo a b)\" ) git -C \"$FORCE_16986_REPO\" reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986, was ALLOW): the append form X+=(a b) git -C \"MAIN\" reset --hard HEAD asks" \
+    "X+=(a b) git -C \"$FORCE_16986_REPO\" reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986 control): X=(a b) cd \"MAIN\" && git reset --hard HEAD asks under the default scope, where every force op asks" \
+    "X=(a b) cd \"$FORCE_16986_REPO\" && git reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986, was ALLOW): the bare form X=(a b) git reset --hard HEAD asks from the main checkout" \
+    "X=(a b) git reset --hard HEAD" "$FORCE_16986_REPO"
+
+# (2) Controls: the bare form asks, so does the `git` behind a plain
+# assignment, and so does the `git` behind an environment prefix inside a
+# substitution nested in the array word, which only the old view sees.
+assert_ask "force-op (#16986 control): git -C \"MAIN\" reset --hard HEAD asks" \
+    "git -C \"$FORCE_16986_REPO\" reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986 control): X=a git -C \"MAIN\" reset --hard HEAD asks" \
+    "X=a git -C \"$FORCE_16986_REPO\" reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986 control): the space-free array form X=(a) git -C \"MAIN\" reset --hard HEAD asks (it was already one word)" \
+    "X=(a) git -C \"$FORCE_16986_REPO\" reset --hard HEAD" "$FORCE_16986_WT"
+assert_ask "force-op (#16986 control): X=(\$(FOO=1 git -C \"MAIN\" reset --hard HEAD)) true still asks" \
+    "X=(\$(FOO=1 git -C \"$FORCE_16986_REPO\" reset --hard HEAD)) true" "$FORCE_16986_WT"
+
+# (3) protected scope: the prefixed op is judged like the bare one, on the
+# branch its checkout has. The guard reads the config of the checkout it runs
+# in, so the fixture's worktree carries it.
+FORCE_16986_PROT=$(make_wt_repo_linked)
+FORCE_16986_PROT_WT="$FORCE_16986_PROT/.loom/worktrees/issue-1"
+mkdir -p "$FORCE_16986_PROT_WT/.loom"
+printf '%s' '{"guards":{"forceScope":"protected"}}' > "$FORCE_16986_PROT_WT/.loom/config.json"
+assert_ask_reason_matches "force-op (#16986, protected, was ALLOW): the prefixed reset --hard on the main checkout asks as a protected-branch force op" \
+    "X=(a b) git -C \"$FORCE_16986_PROT\" reset --hard HEAD" "targets protected branch" \
+    "$FORCE_16986_PROT_WT"
+assert_ask_reason_matches "force-op (#16986, protected, was ALLOW): the prefixed push --force on the main checkout asks as a protected-branch force op" \
+    "X=(a b) git -C \"$FORCE_16986_PROT\" push --force origin HEAD" "targets protected branch" \
+    "$FORCE_16986_PROT_WT"
+assert_ask_reason_matches "force-op (#16986, protected, was ALLOW): the prefixed reset --hard behind a cd into the main checkout asks as a protected-branch force op" \
+    "X=(a b) cd \"$FORCE_16986_PROT\" && git reset --hard HEAD" "targets protected branch" \
+    "$FORCE_16986_PROT_WT"
+# Control: the bare form takes the same path.
+assert_ask_reason_matches "force-op (#16986, protected control): git -C \"MAIN\" reset --hard HEAD asks as a protected-branch force op" \
+    "git -C \"$FORCE_16986_PROT\" reset --hard HEAD" "targets protected branch" \
+    "$FORCE_16986_PROT_WT"
+
+# (4) No new ask: a prefixed command that is not a force op, or a force op on
+# the worktree's own working branch.
+assert_allow "force-op (#16986): X=(a b) git status allows" \
+    "X=(a b) git status" "$FORCE_16986_WT"
+assert_allow "force-op (#16986, protected): the prefixed reset --hard on the worktree's own branch allows" \
+    "X=(a b) git reset --hard HEAD" "$FORCE_16986_PROT_WT"
+assert_allow "force-op (#16986, protected): the prefixed reset --hard through -C into the worktree allows" \
+    "X=(a b) git -C \"$FORCE_16986_PROT_WT\" reset --hard HEAD" "$FORCE_16986_PROT_WT"
+assert_allow "force-op (#16986, protected): the prefixed force-push of the worktree's own branch allows" \
+    "X=(a b) git push --force origin feature/issue-1" "$FORCE_16986_PROT_WT"
+
+rm -rf "$FORCE_16986_REPO" "$FORCE_16986_PROT"
+
 # ---- #6724: NAME=$(pwd) capture of a proven same-command `cd`, at the -C/cd ----
 # ---- cwd-capture points.                                                    ----
 #

@@ -2556,6 +2556,8 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #   - per-character access is by split(s, C, "") arrays, never substr(s, i, 1)
 #     (#16267: a substr-per-character walk is O(n^2) on the one-true-awk, and
 #     skip_assign_words() walks a whole segment);
+#   - skip_assign_words() reads the array form `X=(a b)` and takes a second
+#     argument that stops it after ONE word (#16986; see its own header);
 #   - cmd_has_unproven_cwd_change() / wt_write_mktemp_cd_chain_ok() (repo#597)
 #     are not ported: this copy has no cd-chain proof for them to harden.
 #
@@ -2700,16 +2702,27 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_IDX = j
     return "cd"
 }
-# skip_assign_words(s) -- byte offset of the first word of segment s that is
-# NOT a leading NAME=value assignment. A whitespace split cannot find it: in
-# X=$(basename $F) cmd or X=${A:-a b} cmd the space inside the expansion
-# does not end the assignment word, so naive tokens hand a stray close paren
-# or brace to the recognizer as if it were the command (a false unknown, or a
-# missed cd). This walks quotes, dollar-paren, dollar-brace and backticks the
-# way bash delimits a word. Returns length(s) + 1 when nothing follows the
-# assignments, including an unterminated construct (the rest of the segment is
-# then not a command).
-function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
+# skip_assign_words(s [, one_word]) -- byte offset of the first word of
+# segment s that is NOT a leading NAME=value assignment. A whitespace split
+# cannot find it: in X=$(basename $F) cmd or X=${A:-a b} cmd the space inside
+# the expansion does not end the assignment word, so naive tokens hand a
+# stray close paren or brace to the recognizer as if it were the command (a
+# false unknown, or a missed cd). This walks quotes, dollar-paren, dollar-
+# brace and backticks the way bash delimits a word. Returns length(s) + 1
+# when nothing follows the assignments, including an unterminated construct
+# (the rest of the segment is then not a command).
+#
+# The array form X=(a b) (#16986): a `(` directly after the `=` opens a
+# compound assignment whose spaces separate elements, not words, so the walk
+# runs to the matching `)` before it looks for the end of the word. Until it
+# did, `X=(a b) cd <dir>` left `b)` as the command word and no cwd tracker
+# saw the cd.
+#
+# With one_word set the walk stops after the FIRST assignment word instead,
+# at the unquoted space or tab that ends it (length(s) + 1 when the word runs
+# to the end): match_assignword() reads that as the word the assignment scans
+# consume, so it and the cwd trackers end a word in the same place.
+function skip_assign_words(s, one_word,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -2724,6 +2737,16 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
         split("", par)
         split("", kind)
         qs[0] = ""
+        # The compound assignment X=( ... ): its own parens are an open span,
+        # so a space inside them does not end the word and a `)` inside a
+        # nested span does not close it (#16986).
+        if (C[i + index(substr(s, i), "=")] == "(") {
+            lvl = 1
+            par[1] = 0
+            kind[1] = "P"
+            qs[1] = ""
+            i += index(substr(s, i), "=") + 1
+        }
         while (i <= n) {
             c = C[i]
             nx = (i < n) ? C[i + 1] : ""
@@ -2765,6 +2788,7 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
             i++
         }
         if (i > n) return n + 1
+        if (one_word) return i
     }
 }
 # A complete preceding command can contain quoted arguments, escaped bytes,
@@ -3088,7 +3112,74 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
     }
     varmap[vname] = vval
 }
-# match_assignword() -- quote-aware measurement of ONE leading `NAME=value`
+# match_assignword() -- measurement of ONE leading assignment word at the
+# front of `seg`, delimited the way bash reads it. Every word but the array
+# form takes the quote-only walk match_assignword_legacy() below; both feed
+# the two same-command assignment-scanning loops that feed record_assign()
+# into varmap (extract_write_targets()'"'"'s write-target scan and
+# parse_force_ops()'"'"'s `-C <path>`/`cd <dir>` cwd-capture, #6152).
+#
+# THE ARRAY FORM `X=(a b)` (#16986). A `(` directly after the `=` opens a
+# compound assignment, which bash accepts in front of a command: the word
+# runs to the matching `)`, and the spaces between the elements do not end
+# it. To the quote-only walk the `(` was an ordinary byte, so
+# `X=(a b) tee "<main>/f"` was measured as `X=(a`: the remainder began with
+# `b)`, which took toks[1] -- the slot every command-word test reads -- so
+# the write idiom behind it was never recognized (a #4178 worktree-
+# confinement bypass). The same cut hid a `git` command word from
+# parse_force_ops().
+#
+# The word is measured by skip_assign_words() (_CDWORD_AWK, which every
+# program holding this snippet loads ahead of it), the ONE recognizer the
+# cwd trackers already use, so a command word lands in the same place for
+# every scanner. Inside the compound that walk keeps a stack of open spans
+# -- `$( ... )`, `${ ... }` and a backtick pair -- so a `)` that belongs to
+# one of them never closes the compound. After the closing `)` the word goes
+# on to its first unquoted space or tab: bash reads `X=(a b)Y=c` as one word.
+#
+# Returns the byte length of the assignment word PLUS any trailing
+# whitespace run (what `RLENGTH` gave callers before), or 0 if `seg` does
+# not start with an assignment at all.
+#
+# THE QUOTE-ONLY WALK IS KEPT, as match_assignword_legacy() right below,
+# because its short cut was load-bearing. The bytes it left behind were
+# tokenized as the command of the segment, which is the only reason a
+# redirect INSIDE a substitution nested in the array word
+# (`X=($(cmd 2>"$ERR_FILE")) cmd`) was ever judged. Dropping that view would
+# turn those verdicts into allows, so wherever the two measurements disagree
+# the caller scans the quote-only view too, in a second additive pass
+# (_assignword_two_views(), used by extract_write_targets() and
+# parse_force_ops()). That pass needs the cut to stay: taught the array form
+# itself, the quote-only walk would agree with this one and the pass would
+# not run.
+function match_assignword(seg,   n, i) {
+    if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/)) return match_assignword_legacy(seg)
+    n = length(seg)
+    i = skip_assign_words(seg, 1)   # at the unquoted space or tab that ends the word, or one past the end
+    if (match(substr(seg, i), /^[ \t]+/)) i += RLENGTH
+    return i - 1
+}
+# assignword_len() -- what the assignment scans read for the leading
+# assignment word of `seg` (0 when there is none): match_assignword(), or the
+# quote-only walk while ma_legacy is set. The two can disagree only on an
+# array word; there the pass sets ma_swallowed so the caller knows to run the
+# quote-only view.
+function assignword_len(seg,   l_new, l_old) {
+    if (ma_legacy) return match_assignword_legacy(seg)
+    l_new = match_assignword(seg)
+    if (seg ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/) {
+        l_old = match_assignword_legacy(seg)
+        if (l_new != l_old) ma_swallowed = 1
+    }
+    return l_new
+}
+# match_assignword_legacy() -- the quote-only walk, unchanged since #6953.
+# match_assignword() hands it every word but the array form; the additive
+# pass reads the array form through it as well, because its short cut there
+# (`X=(a b)` ends at its first space) is what the guard produced before
+# #16986. Selected by ma_legacy and read through assignword_len().
+#
+# Quote-aware measurement of ONE leading `NAME=value`
 # assignment word at the front of `seg`, used by the two same-command
 # assignment-scanning loops that feed record_assign() into varmap
 # (extract_write_targets()'"'"'s write-target scan and parse_force_ops()'"'"'s
@@ -3125,7 +3216,7 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
-function match_assignword(seg,   n, i, c, mode) {
+function match_assignword_legacy(seg,   n, i, c, mode) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
     i = RSTART + RLENGTH
@@ -3256,6 +3347,60 @@ BEGIN {
     AMBIG = "$__LOOM_AMBIGUOUS_ASSIGNMENT__"
 }
 '
+
+# =============================================================================
+# THE TWO ASSIGNMENT VIEWS (#16986) — one scan, printed twice when needed.
+#
+# assignword_len() measures a leading assignment word the way bash delimits it
+# (match_assignword()) and sets ma_swallowed when the quote-only walk
+# (match_assignword_legacy()) would have cut that word short: an array
+# assignment `X=(a b)`. On the quote-only walk the bytes it left behind were
+# tokenized as the command of the segment, which is the only reason a redirect
+# INSIDE a substitution nested in the array word (`X=($(cmd 2>"$ERR_FILE"))
+# cmd`) was ever judged. Dropping that view would turn those verdicts into
+# allows, so both are kept.
+#
+# A scan that ends with the _ASSIGNWORD_LEGACY_VIEW line has swallowed such a
+# word. The line carries no US byte, so no `<cwd><US><target>` line a scan
+# prints can equal it.
+# =============================================================================
+_ASSIGNWORD_LEGACY_VIEW="loom-assignword-legacy-view"
+
+# _assignword_two_views() <scan> <text> <cwd> -- run `<scan> <text> <cwd>`
+# once and print its lines. The scan takes an optional third argument, 1 for
+# the quote-only assignment measurement, and ends with the
+# _ASSIGNWORD_LEGACY_VIEW line when its measurement swallowed a word that
+# walk cuts short. Only then is the quote-only view scanned too, and printed
+# FIRST: its lines are the ones the guard produced before #16986 -- a cd
+# behind the array word counts there too, the cwd recognizer being corrected
+# for both views -- so keeping them ahead preserves every earlier verdict
+# under the caller line cap. The lines of the new view follow, minus the ones
+# already printed. The extra pass only ever ADDS lines. A non-zero exit from
+# either scan is returned unchanged (#16331).
+#
+# Bash 3.2 (macOS): no associative arrays, hence the newline-delimited set.
+_assignword_two_views() {
+    local _scan="$1" _new _legacy _line _seen _rc=0
+    _new=$("$_scan" "$2" "$3") || _rc=$?
+    if [[ "$_new" != "$_ASSIGNWORD_LEGACY_VIEW" && "$_new" != *$'\n'"$_ASSIGNWORD_LEGACY_VIEW" ]]; then
+        [[ -n "$_new" ]] && printf '%s\n' "$_new"
+        return "$_rc"
+    fi
+    _new="${_new%"$_ASSIGNWORD_LEGACY_VIEW"}"
+    _new="${_new%$'\n'}"
+    _legacy=$("$_scan" "$2" "$3" 1) || _rc=$?
+    [[ -n "$_legacy" ]] && printf '%s\n' "$_legacy"
+    _seen=$'\n'
+    while IFS= read -r _line; do
+        [[ -n "$_line" ]] && _seen="$_seen$_line"$'\n'
+    done <<< "$_legacy"
+    while IFS= read -r _line; do
+        [[ -n "$_line" ]] || continue
+        [[ "$_seen" != *$'\n'"$_line"$'\n'* ]] || continue
+        printf '%s\n' "$_line"
+    done <<< "$_new"
+    return "$_rc"
+}
 
 # =============================================================================
 # QUOTE- AND ARITHMETIC/TEST-CONTEXT-AWARE REDIRECTION MASKING (#4245, #5515)
@@ -5809,8 +5954,19 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
 #     touch the UNRELATED force-push handling at all (`git -C "$VAR" push
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
+#
+# The scan itself is _parse_force_ops_scan(); this wrapper prints it on both
+# assignment views when they disagree (#16986, _assignword_two_views()).
 parse_force_ops() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
+    _assignword_two_views _parse_force_ops_scan "$1" "$2"
+}
+
+# _parse_force_ops_scan() <text> <cwd> [ma_legacy] -- the force-op scan of
+# <text>. ma_legacy=1 reads leading assignment words with the quote-only walk
+# (match_assignword_legacy()); otherwise with match_assignword(), and then
+# the output ends with the ma_flag line when the two disagree (#16986).
+_parse_force_ops_scan() {
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -v ma_legacy="${3:-0}" -v ma_flag="$_ASSIGNWORD_LEGACY_VIEW" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -6053,13 +6209,15 @@ parse_force_ops() {
     # #7532: try the narrow cat-specific carve-out FIRST (it only ever matches
     # the exact unquoted `NAME=$(cat <file>)`/`` NAME=`cat <file>` `` shape);
     # then the #9312 realpath carve-out, then the #9312 open-ended cd
-    # carve-out; fall back to the shared match_assignword() for every other
-    # assignment, completely unchanged from before any of these issues.
+    # carve-out; fall back to the shared assignment measurement for every
+    # other assignment. That is assignword_len() (#16986), not
+    # match_assignword() directly: the array-aware length here, and
+    # ma_swallowed when the quote-only walk disagrees.
     function next_assignword_len(seg,   l) {
         l = match_cat_assignword(seg)
         if (l == 0) l = match_realpath_assignword(seg)
         if (l == 0) l = match_cdpwd_open_assignword(seg)
-        if (l == 0) l = match_assignword(seg)
+        if (l == 0) l = assignword_len(seg)
         return l
     }
     BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd() }
@@ -6362,6 +6520,10 @@ parse_force_ops() {
                 }
             }
         }
+        # #16986: an assignment word was swallowed that the quote-only walk
+        # cuts short; _assignword_two_views() reads this last line and scans
+        # the quote-only view as an additive pass.
+        if (ma_swallowed && !ma_legacy) print ma_flag
     }'
 }
 
@@ -11867,6 +12029,11 @@ rm_scope_literal_same_command_resolve() {
 # for heredoc_subst_span_text(), a double quote AND a `$(`/backtick for
 # dq_subst_span_text(); see each wrapper's own header. A command with none of
 # them pays nothing at all.
+#
+# TWO ASSIGNMENT VIEWS (#16986): every text goes through
+# _assignword_two_views(), which prints a scan on the array-aware assignment
+# measurement and, only where that swallowed a word the quote-only walk
+# cuts short, the quote-only view ahead of it (see the helper's own header).
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11874,22 +12041,26 @@ extract_write_targets() {
     # caller an empty list with a clean status (silent allow for every
     # worktree-write-confinement deny site).
     local _wt_rc=0
-    _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
+    _assignword_two_views _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
-        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
+        _assignword_two_views _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
     # A third text over the same scanner (#16823): the live substitutions that
     # hide behind a double quote, which the first scan cannot see through.
     dq_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
-        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
+        _assignword_two_views _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
 
+# _extract_write_targets_scan() <text> <cwd> [ma_legacy] -- the write scan of
+# <text>. ma_legacy=1 reads leading assignment words with the quote-only walk
+# (match_assignword_legacy()); otherwise with match_assignword(), and then
+# the output ends with the ma_flag line when the two disagree (#16986).
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -v ma_legacy="${3:-0}" -v ma_flag="$_ASSIGNWORD_LEGACY_VIEW" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12105,14 +12276,18 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # consumed. Whatever remains is the real command for the segment,
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
-            # command in the same segment to be skipped.
+            # command in the same segment to be skipped. assignword_len()
+            # (#16986) measures an ARRAY assignment `X=(a b)` to its closing
+            # `)`; where the quote-only walk cuts it short instead,
+            # that view is scanned as an additive pass and may still find a
+            # redirect inside a substitution nested in the word.
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = match_assignword(seg)) > 0) {
+            while ((_alen = assignword_len(seg)) > 0) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
@@ -12668,6 +12843,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # confirmed.
             emit_redirs(curcwd)
         }
+        # #16986: an assignment word was swallowed that the quote-only walk
+        # cuts short; _assignword_two_views() reads this last line and scans
+        # the quote-only view as an additive pass.
+        if (ma_swallowed && !ma_legacy) print ma_flag
     }'
 }
 
