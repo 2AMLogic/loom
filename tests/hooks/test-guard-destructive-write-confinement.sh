@@ -2987,6 +2987,23 @@ assert_allow "write-confinement (#16887 leading redirect): > <in-tree file> cat 
 assert_allow "write-confinement (#16887 leading redirect): >/dev/null ls allows" \
     ">/dev/null ls" "$WT_LINKED_DIR"
 
+# A second assignment supplies an in-tree destination. Resolving it proves
+# the scanner reached the end of the first word, even on an allow verdict.
+for prefix in 'JSON="{\"k\":\"v\"}"' 'MSG="say \"hi\""' 'X=a>(cat)' 'X=>(cat)' \
+    'X=a>(printf "%s" ")")z' 'X=$((1+(2)+(3)>0))' 'X=[[a>b]]'; do
+    assert_allow "assignment boundary (#16887): resolve the word after $prefix" \
+        "$prefix DEST=\"$_W16887\"; printf x > \"\$DEST\"" "$WT_LINKED_DIR"
+done
+assert_allow "assignment boundary (#16887): a parameter default containing > is data" \
+    "X=\${A:-a>\"$_P16887\"} cat < /dev/null" "$WT_LINKED_DIR"
+
+# No destination is supplied. The unresolved-target verdict proves the
+# bracket bytes in an assignment did not mask its following redirect.
+assert_deny_reason_matches "assignment boundary (#16887): brackets cannot start a conditional inside a word" \
+    'X=[[text>"${UNSET_DEST:?}" printf x' "write target '.*UNSET_DEST.*' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "assignment boundary (#16887): a redirect after nested arithmetic is live" \
+    'X=$((((1)+2)+(3)))>"${UNSET_DEST:?}" printf x' "write target '.*UNSET_DEST.*' is an unexpanded shell variable" "$WT_LINKED_DIR"
+
 # A `>` that OPENS a continuation line of a quoted span is data, not a
 # redirect: the segment is re-entered in unquoted mode, so only the
 # whole-buffer mask knows it is quoted (#16934 review). Each of these is one

@@ -970,6 +970,14 @@ assert_allow "force-op (#16887 allow): a non-force git command behind X=a>/dev/n
 assert_allow "force-op (#16887 allow): git status behind X=\"a>b\" allows" \
     "X=\"a>b\" git -C \"$FORCE_16887_REPO\" status" "$FORCE_16887_REPO"
 
+# A dry run against a fixture feature branch is allowed only when the
+# force-scope scanner records the second assignment and resolves its -C.
+for prefix in 'JSON="{\"k\":\"v\"}"' 'X=a>(cat)' 'X=$((1+(2)+(3)>0))'; do
+    assert_allow "force-scope assignment boundary (#16887): resolve the word after $prefix" \
+        "$prefix DEST=\"$FORCE_PROT_FEATURE\"; git -C \"\$DEST\" push --dry-run --force origin HEAD" \
+        "$FORCE_PROT_DEFAULT"
+done
+
 rm -rf "$FORCE_16887_REPO"
 
 # Clean up force-scope temp repos.
