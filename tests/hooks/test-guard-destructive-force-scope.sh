@@ -1079,6 +1079,16 @@ assert_allow "force-op ANSI-C (l) PIN: closed \$'…\\'…' value then a later u
     "X=${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1 \"unfinished" \
     "$FS_WT"
 
+# Harmless printf fixtures expose the measured assignment boundary directly.
+assert_guard_parse "balanced quotes inside a substitution keep the command after the assignment" \
+    "X=\$'a\\'b' printf '%s\\n' \"\$(printf \"%s\" \"it's ok\")\"" '0 10'
+assert_guard_parse "balanced backticks restore the surrounding quote" \
+    "X=\$'a\\'b' printf '%s\\n' \"\`printf \"%s\" \"it's ok\"\`\"" '0 10'
+assert_guard_parse "a later unfinished argument after a balanced substitution keeps the legacy length" \
+    "X=\$'a\\'b' printf '%s\\n' \"\$(printf \"%s\" \"it's ok\")\" \"unfinished" '0 45'
+assert_guard_parse "unfinished plain quote attached to a dollar-quoted value keeps the legacy length" \
+    "X=\$'a\\'b'' printf hello" '0 11'
+
 rm -rf "$FORCE_6077_REPO"
 
 # Clean up force-scope temp repos.

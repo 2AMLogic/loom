@@ -93,6 +93,29 @@ PASS=0
 FAIL=0
 TOTAL=0
 
+# Exercise the two parser results that feed multiple guard decisions. The
+# fixture is passed as data to awk and never interpreted by the shell.
+assert_guard_parse() {
+    local description=$1 input=$2 expected=$3 actual
+    TOTAL=$((TOTAL + 1))
+    actual=$(
+        # Load the shipped awk fragments, including their Bash quoting.
+        # shellcheck disable=SC1090
+        source <(sed -n "/^_HASLIVESUBST_AWK=/,/^'$/p; /^_QSPLIT_AWK=/,/^'$/p; /^_VARRESOLVE_AWK=/,/^'$/p" "$GUARD")
+        # shellcheck disable=SC2154
+        awk "$_QSPLIT_AWK$_VARRESOLVE_AWK"'
+            { qsplit($0, 0, 0); print qsplit_nops, match_assignword($0) }
+        ' <<< "$input"
+    ) || actual="parser failed"
+    if [[ "$actual" == "$expected" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description (operators, assignment bytes: expected $expected, got $actual)"
+    fi
+}
+
 # Located-abort reporting (#14020). Every suite runs under `set -e`, so a
 # command that fails outside an assertion kills the suite mid-run: no
 # Total/Passed/Failed block and no FAIL line, just a bare non-zero exit that CI

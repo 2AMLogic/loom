@@ -2205,35 +2205,66 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # happened to leave the `;` live and DENY it. A naive fix parses the ANSI-C
 # span as ending at the psql quote, makes the `;` inert, and flips that DENY
 # to ALLOW. So the ANSI-C model is used only when it terminates EVERY span in
-# the input: whenever the walk takes its unterminated-quote fallback and an
-# ANSI-C span's closer moved, qsplit() re-runs the walk with the model switched
-# off and returns the PRE-FIX output byte for byte. Verdicts can therefore
-# change only on inputs where the shell would really have run the second
-# statement.
+# the input. A recognized span can change its closing quote or the treatment
+# of literal substitution text. On an unfinished quote, repeat the walk with
+# ANSI-C handling off to restore both the legacy output and its operator list.
 #
 # LOCKSTEP: mask_ws() (#4934/#8025) and mask_gt() (#6472) run their own
 # quote-state scans over the same text and do not share this one; their ANSI-C
 # handling is #16834, not this function's.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-# qsplit() -- public entry. Runs the walk with the ANSI-C quote model ON
-# (#16844, header comment above). If the walk had to take its unterminated-
-# quote fallback AND an ANSI-C span closed where the pre-fix model would not
-# have closed it, the walk is re-run with the model OFF: an unterminated input
-# then returns the PRE-FIX output byte for byte.
+# Each command substitution starts a fresh quoting context, even inside
+# double quotes. Keep the enclosing context until its substitution closes.
+function has_open_quote(seg, from,   C, n, i, c, ctx, stack, depth, SQ, DQ) {
+    if (from > length(seg)) return 0
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = split(seg, C, "")
+    depth = 0
+    for (i = from; i <= n; i++) {
+        c = C[i]
+        ctx = stack[depth]
+        if (ctx == SQ || ctx == "ansi") {
+            if (ctx == "ansi" && c == "\\") i++
+            else if (c == SQ) depth--
+            continue
+        }
+        if (c == "\\") { i++; continue }
+        if (ctx == "`") {
+            if (c == "`") depth--
+            continue
+        }
+        if (c == "`") { stack[++depth] = "`"; continue }
+        if (c == "$" && C[i + 1] == "(") { stack[++depth] = ")"; i++; continue }
+        if (ctx == DQ) {
+            if (c == DQ) depth--
+            continue
+        }
+        if (c == "$" && C[i + 1] == SQ) { stack[++depth] = "ansi"; i++ }
+        else if (c == SQ || c == DQ) stack[++depth] = c
+        else if (ctx == ")" && c == "(") stack[++depth] = ")"
+        else if (ctx == ")" && c == ")") depth--
+    }
+    # An unmatched parenthesis alone is outside this quote check.
+    while (depth && stack[depth] == ")") depth--
+    return depth != 0
+}
+# A flat span scan can see a stray quote in a balanced nested substitution.
+# Confirm it before reverting the ANSI-C spans in the rest of the command.
 function qsplit(s, join_lines_only, multiline_ops,   out) {
     out = qsplit_walk(s, join_lines_only, multiline_ops, 1)
-    if (qsplit_unterminated && qsplit_ansic_moved)
+    if (qsplit_unterminated && qsplit_saw_ansic && has_open_quote(s, 1))
         out = qsplit_walk(s, join_lines_only, multiline_ops, 0)
     return out
 }
-function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, ansic, ansic_all) {
+function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, ansic) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
     qsplit_nops = 0
     qsplit_unterminated = 0
-    qsplit_ansic_moved = 0
+    qsplit_saw_ansic = 0
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
     # the whole left operand at EVERY concatenation, so building `out` one
@@ -2254,19 +2285,14 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
             qc = c
             ci = 0
             scanfrom = i + 1
-            ansic_all = 1   # stays 1 only if EVERY chained pass was a dollar-quoted span (#16885)
+            # Only an unescaped dollar opens an ANSI-C span (#16844).
+            ansic = 0
+            if (ansic_aware && qc == SQ && C[i - 1] == "$") {
+                bs = 0
+                for (bk = i - 2; bk >= 1 && C[bk] == "\\"; bk--) bs++
+                if (bs % 2 == 0) { ansic = 1; qsplit_saw_ansic = 1 }
+            }
             while (1) {
-                # ANSI-C (#16844): the span opening at scanfrom - 1 is
-                # dollar-quoted when the byte before its quote is an UNESCAPED
-                # dollar (even backslash parity behind it). Recomputed per
-                # pass: a span chained on by the idiom below reopens plainly.
-                ansic = 0
-                if (ansic_aware && qc == SQ && scanfrom >= 3 && C[scanfrom - 2] == "$") {
-                    bs = 0
-                    for (bk = scanfrom - 3; bk >= 1 && C[bk] == "\\"; bk--) bs++
-                    if (bs % 2 == 0) ansic = 1
-                }
-                if (!ansic) ansic_all = 0
                 ci = 0
                 for (j = scanfrom; j <= n; j++) {
                     if (C[j] != qc) continue
@@ -2299,10 +2325,7 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
                         bs = 0
                         bk = j - 1
                         while (bk > i && C[bk] == "\\") { bs++; bk-- }
-                        if (bs % 2 == 1) {
-                            if (ansic) qsplit_ansic_moved = 1   # the model mattered: qsplit() may drop it
-                            continue
-                        }
+                        if (bs % 2 == 1) continue
                     }
                     ci = j; break
                 }
@@ -2320,7 +2343,9 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
                 # word and any `;`/`&`/`|`/`$(`/backtick embedded inside a
                 # later chained span is judged in the correct (still-quoted)
                 # context rather than treated as if the word already ended.
-                if (qc == SQ && ci + 3 <= n && C[ci + 1] == "\\" && C[ci + 2] == SQ && C[ci + 3] == SQ) {
+                # Finish an ANSI-C span here. Any plain suffix gets its
+                # own substitution check in the next outer iteration.
+                if (!ansic && qc == SQ && ci + 3 <= n && C[ci + 1] == "\\" && C[ci + 2] == SQ && C[ci + 3] == SQ) {
                     scanfrom = ci + 4
                     continue
                 }
@@ -2341,7 +2366,7 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
             inner = substr(s, i + 1, ci - i - 1)
             # A recognised ANSI-C span is inert to bash: `$(`, backticks and `;` inside
             # it are literal data (#16885), so it never needs the live-subst test.
-            if (join_lines_only || ansic_all || !has_live_subst(inner)) {
+            if (join_lines_only || ansic || !has_live_subst(inner)) {
                 # Joining lines preserves the entire span. During segmentation,
                 # only an inert span keeps its separators literal. Either way
                 # the span is one verbatim run.
@@ -3232,29 +3257,9 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # segment to the command scan -- `X=$'"'"'a\'"'"'b git -C "<main>" reset --hard
 # HEAD` ASKED. Consuming the segment as one assignment would turn that into
 # an ALLOW, so the walk is repeated with the ANSI-C model switched off and
-# returns the pre-fix length. A quote left open AFTER a closed value is not
-# detected here; the remainder then simply reaches the caller'"'"'s command
-# scan, which can only add a decision, never remove one.
-# ma_open_at_end(seg, from) -- 1 when a quote opened at or after `from` is
-# still open at the end of `seg` (plain, double or dollar-quoted), else 0.
-function ma_open_at_end(seg, from,   n, i, c, mode) {
-    n = length(seg); mode = 0; i = from
-    while (i <= n) {
-        c = substr(seg, i, 1)
-        if (mode == 0) {
-            if (c == "\\") { i += 2; continue }
-            if (c == SQ) mode = 1
-            else if (c == DQ) mode = 2
-            else if (c == "$" && substr(seg, i + 1, 1) == SQ) { mode = 3; i++ }
-        } else if (mode == 1) { if (c == SQ) mode = 0 }
-        else if (mode == 3) {
-            if (c == "\\") { i += 2; continue }
-            if (c == SQ) mode = 0
-        } else { if (c == "\\") { i += 2; continue } if (c == DQ) mode = 0 }
-        i++
-    }
-    return mode != 0
-}
+# returns the pre-fix length. This also applies if an ordinary quote remains
+# open in the same word or in a later argument.
+#
 function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq, used3) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
@@ -3300,14 +3305,9 @@ function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq, used3) {
             if (c == DQ) mode = 0
             i++
         }
-        # Still in mode 3 at the end of `seg`: the dollar-quoted value never
-        # closed -- repeat with the model off. Anything else is final.
-        if (mode == 3 && ansic) continue
-        # A closed dollar-quoted value followed by a LATER argument that leaves
-        # a quote open (#16885): bash reads an unfinished command and runs
-        # nothing, and the pre-fix walk consumed the whole segment. Keep that
-        # length by repeating with the model off.
-        if (ansic && used3 && i <= n && ma_open_at_end(seg, i)) continue
+        # At a word boundary only the suffix needs checking. If the scan
+        # ended inside a quote, include the assignment itself in the check.
+        if (ansic && used3 && has_open_quote(seg, mode ? valeq : i)) continue
         break
     }
     while (i <= n && (substr(seg, i, 1) == " " || substr(seg, i, 1) == "\t")) i++

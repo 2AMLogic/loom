@@ -592,6 +592,19 @@ assert_allow "cp-mv-continuation (bg) SAFETY: literal ; and \$(…) inside one \
 assert_allow "cp-mv-continuation (bh) SAFETY: literal ; and backtick text inside one \$'…' span (escaped quote) stay inert -> allow" \
     "printf ${SQC}%s${BS1}n${SQC} ${DOL}${SQC}Docs; psql -c DROP TABLE t; don${BS1}${SQC}t expand \`example\`${SQC}" "$TEST_REPO"
 
+# Observe the split itself with harmless text. A plain suffix must keep its
+# own classification even when the preceding ANSI-C span contains separators.
+for literal in '$(example)' '`example`'; do
+    assert_guard_parse "quoted suffix preserves literal $literal" \
+        "printf '%s\\n' \$'Docs; second; don\\'t expand $literal'\\''s'" '0 0'
+done
+assert_guard_parse "a substitution marker in the plain suffix only affects its own span" \
+    "printf '%s\\n' \$'one; two'\\''suffix; \$(example)'" '1 0'
+assert_guard_parse "balanced nested quotes after literal text keep its separators inert" \
+    "printf '%s\\n' \$'one; two; \$(example)' \"\$(printf \"%s\" \"it's ok\")\"" '0 0'
+assert_guard_parse "unfinished argument restores both legacy splits even without an escaped quote" \
+    "printf '%s\\n' \$'one; two; \$(example)' \"unfinished" '2 0'
+
 # --- (be) UNCHANGED-VERDICT PIN, genuinely unterminated: no `'` ever closes
 # the ANSI-C span (bash reports "unexpected EOF" and runs NOTHING). The
 # closer scan must not borrow a later quote to end the span and then go on to
