@@ -2676,6 +2676,47 @@ assert_deny_reason_matches "write-confinement (#16918): a literal operand betwee
 assert_deny_reason_matches "write-confinement (#16918): a trailing substitution with a path glued behind its closer is an unknown destination -> denies" \
     "cp /tmp/a /tmp/loom-test-$$-16918-b \$( echo x )/out" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
 
+# --- adjacent substitutions in one shell word stay one word until its final
+# closer (no mid-token split on `)$(` / `` `true`` `` / `)\`` / `` `$( ``) ---
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with adjacent '\$( true )\$( true )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( true )\$( true )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): mv into the main checkout with adjacent '\$( true )\$( true )' denies naming the real destination" \
+    "mv /tmp/a $_16918_MAIN/p.sh \$( true )\$( true )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with '\$(true)\$( true )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$(true)\$( true )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with adjacent backticks denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \`true\`\` true \`" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): mv into the main checkout with adjacent backticks denies naming the real destination" \
+    "mv /tmp/a $_16918_MAIN/p.sh \`true\`\` true \`" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with mixed '\$( true )\` true \`' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( true )\` true \`" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with mixed '\` true \`\$( true )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \` true \`\$( true )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): adjacent '\$( true )\$( true )' followed by '\$( )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( true )\$( true ) \$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): adjacent '\$( echo x )\$( true )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( echo x )\$( true )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): adjacent '\$( true )\$( )' denies naming the real destination (not a truncated prefix)" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( true )\$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): adjacent empty '\$( )\$( )' after a main-checkout destination denies naming it" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( )\$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): glued text between adjacent substitutions '\$( echo x )/\$( true )' denies as unknown destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( echo x )/\$( true )" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): glued text between adjacent substitutions after /tmp denies as unknown destination" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( echo x )/\$( true )" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): glued quotes between adjacent substitutions after /tmp denies as unknown destination" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( true )\"\"\$( true )" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): adjacent '\$( true )\$( true )' after /tmp denies (output is unknown)" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( true )\$( true )" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): mixed '\` true \`\$( true )' after /tmp denies (output is unknown)" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \` true \`\$( true )" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): adjacent empty '\$( )\$( )' after /tmp allows (no field can follow)" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( )\$( )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): adjacent empty backticks after /tmp allow (no field can follow)" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \`\`\`\`" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): adjacent '\$( true )\$( true )' among sources with a worktree destination allows" \
+    "cp /tmp/a \$( true )\$( true ) $_16918_WTD/" "$WT_LINKED_DIR"
+
 # --- the category toggle still switches the whole check off ---
 assert_allow_env "write-confinement (#16918): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with a trailing '\$( true )' allows" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16918_MAIN/p.sh \$( true )" "$WT_LINKED_DIR"

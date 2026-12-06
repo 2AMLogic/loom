@@ -11961,14 +11961,19 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # tokenizer: `$( true )` arrives as `$(`, `true`, `)`. The walker keeps the
 # `$(` / backtick state ACROSS tokens, so its caller can see the one shell
 # word real bash reads. State in and out:
-#   ts_dp  open `$(` levels.   ts_bt  1 while inside a backtick span.
+#   ts_dp    open `$(` levels.   ts_bt  1 while inside a backtick span.
+#   ts_dirty 1 once any non-substitution byte appears at top level in the
+#            current word (literal text, quote, escape between/behind closers).
 # Results for THIS token:
 #   ts_open   1 when it BEGINS a word: its first byte is an unquoted `$(` or
 #             backtick and neither was open. ts_kind is then "$" or "`".
-#   ts_shut   1 when the span open at the start of the token, or opened by
-#             it, closes in it.
-#   ts_clean  1 when ts_shut and the closing `)` / backtick is the LAST byte
-#             of the token: nothing is glued behind the substitution.
+#   ts_shut   1 when the word open at the start of the token, or opened by
+#             it, is balanced at the END of the token (`!ts_dp && !ts_bt &&
+#             ts_quote == ""`), so adjacent substitutions in one shell word
+#             (`$( a )$( b )`, `` `a`` b ` ``) stay one word until its final
+#             closer.
+#   ts_clean  1 when ts_shut and !ts_dirty: every byte of the word belonged to
+#             a command substitution (nothing glued between or behind closers).
 #
 # A nested command substitution has its own quoting context. Keep that
 # context across tokens and resume the enclosing quote at the matching close.
@@ -11984,43 +11989,55 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # A `$(` / backtick that does not START its token (`x$( ... )`) raises and
 # lowers ts_dp / ts_bt the same way but is never a word: text glued in front
 # of a substitution is outside this walker (#16882).
-function tok_subst_step(tok,   n, i, c, SQC, DQC, BTC, BSL) {
+function tok_subst_step(tok,   n, i, c, was_open, SQC, DQC, BTC, BSL) {
     SQC = sprintf("%c", 39); DQC = sprintf("%c", 34)
     BTC = sprintf("%c", 96); BSL = sprintf("%c", 92)
     n = length(tok)
+    was_open = (ts_dp || ts_bt || ts_quote != "")
     ts_open = 0; ts_shut = 0; ts_clean = 0
     i = 1
-    if (!ts_dp && !ts_bt && ts_quote == "") {
-        if (substr(tok, 1, 2) == "$(") { ts_open = 1; ts_kind = "$"; ts_dp = 1; i = 3 }
-        else if (substr(tok, 1, 1) == BTC) { ts_open = 1; ts_kind = "`"; ts_bt = 1; i = 2 }
+    if (!was_open) {
+        if (substr(tok, 1, 2) == "$(") { ts_open = 1; ts_kind = "$"; ts_dp = 1; ts_dirty = 0; i = 3 }
+        else if (substr(tok, 1, 1) == BTC) { ts_open = 1; ts_kind = "`"; ts_bt = 1; ts_dirty = 0; i = 2 }
     }
     while (i <= n) {
         c = substr(tok, i, 1)
         if (ts_bt) {
             if (c == BSL) { i += 2; continue }
-            if (c == BTC) { ts_bt = 0; if (!ts_dp) { ts_shut = 1; ts_clean = (i == n) } }
+            if (c == BTC) ts_bt = 0
             i++
             continue
         }
         if (ts_quote == SQC) { if (c == SQC) ts_quote = ""; i++; continue }
-        if (c == BSL) { i += 2; continue }
-        if (c == DQC) ts_quote = (ts_quote == DQC ? "" : DQC)
-        else if (c == BTC) ts_bt = 1
+        if (c == BSL) {
+            if (!ts_dp && ts_quote == "") ts_dirty = 1
+            i += 2
+            continue
+        }
+        if (c == DQC) {
+            if (!ts_dp && ts_quote == "") ts_dirty = 1
+            ts_quote = (ts_quote == DQC ? "" : DQC)
+        } else if (c == BTC) ts_bt = 1
         else if (c == "$" && substr(tok, i + 1, 1) == "(") {
             ts_parent_quote[++ts_dp] = ts_quote
             ts_quote = ""
             i++
         } else if (ts_quote == "") {
-            if (c == SQC) ts_quote = SQC
-            else if (ts_dp && c == "(") ts_parent_quote[++ts_dp] = ""
+            if (c == SQC) {
+                if (!ts_dp) ts_dirty = 1
+                ts_quote = SQC
+            } else if (ts_dp && c == "(") ts_parent_quote[++ts_dp] = ""
             else if (ts_dp && c == ")") {
                 ts_quote = ts_parent_quote[ts_dp]
                 delete ts_parent_quote[ts_dp]
                 ts_dp--
-                if (!ts_dp) { ts_shut = 1; ts_clean = (i == n) }
-            }
+            } else if (!ts_dp) ts_dirty = 1
         }
         i++
+    }
+    if ((was_open || ts_open) && !ts_dp && !ts_bt && ts_quote == "") {
+        ts_shut = 1
+        ts_clean = !ts_dirty
     }
 }
 # cp_mv_tail_subst() -- read the LAST cp/mv operand as the shell words it
@@ -12049,10 +12066,10 @@ function tok_subst_step(tok,   n, i, c, SQC, DQC, BTC, BSL) {
 # Substitution words directly before it, with no operand between, form one
 # RUN with it: `$( ) $( )` is two words that may each supply no field, and
 # the first that supplies one is the destination. For that run:
-#   TS_WHOLE  every word is exactly one substitution (nothing glued behind
-#             its closer), so all of them may supply no field and the last
-#             operand before the run (TS_LIDX, 0 when there is none) is a
-#             possible destination.
+#   TS_WHOLE  every word consists solely of command substitutions (nothing
+#             glued between or behind closers), so all of them may supply no
+#             field and the last operand before the run (TS_LIDX, 0 when there
+#             is none) is a possible destination.
 #   TS_EMPTY  every command body is empty (`$( )`, `` ``): no field can
 #             follow, so the operand before the run is the ONLY possible
 #             destination.
@@ -12083,18 +12100,19 @@ function tok_subst_step(tok,   n, i, c, SQC, DQC, BTC, BSL) {
 #   * an UNTERMINATED `$(` / backtick: no closer in this segment. bash
 #     rejects such a command unless a later segment holds the closer, and a
 #     body cut by an inner `;` or newline is #16861 / #16842.
-# subst_word_empty(kind, text) -- true when a substitution word has no
-# command in its body (`$( )`, `$()`, `` ` ``, `` ``): it supplies no field.
-function subst_word_empty(kind, text) {
-    if (kind == "$") return text ~ /^\$\([ \t]*\)$/
-    return text ~ /^`[ \t]*`$/
+# subst_word_empty(text) -- true when a substitution word has no command in
+# any of its bodies (`$( )`, `$()`, `` ` ``, `` ``, `$( )$( )`): it supplies
+# no field.
+function subst_word_empty(text) {
+    return text ~ /^(\$\([ \t]*\)|`[ \t]*`)+$/
 }
 # subst_word_text(kind, text) -- a substitution word as an unresolvable
 # target: a backtick word in its `$(...)` spelling, so the #4921 rule in the
 # shell layer fails closed on it as it does on `$(true)`.
 function subst_word_text(kind, text) {
     if (kind != "`") return text
-    return "$(" substr(text, 2, length(text) - 2) ")"
+    if (text ~ /^`[^`]*`$/) return "$(" substr(text, 2, length(text) - 2) ")"
+    return "$(" text ")"
 }
 # A target-directory option in the leading options fixes the destination.
 # Stop at --, an operand, or an unfamiliar option that might consume the
@@ -12122,7 +12140,7 @@ function cp_mv_tail_subst(   j, k, u, t, ws, wtext, wkind, nw, wf, wl, wt, wk, w
     live = 0
     for (j = 2; j <= m; j++) if (toks[j] ~ /[$(`]/) { live = 1; break }
     if (!live) return 0
-    ts_dp = 0; ts_bt = 0; ts_quote = ""; delete ts_parent_quote
+    ts_dp = 0; ts_bt = 0; ts_quote = ""; ts_dirty = 0; delete ts_parent_quote
     ws = 0; nw = 0
     for (j = 2; j <= m; j++) {
         tok_subst_step(toks[j])
@@ -12151,7 +12169,7 @@ function cp_mv_tail_subst(   j, k, u, t, ws, wtext, wkind, nw, wf, wl, wt, wk, w
     TS_WHOLE = 1; TS_EMPTY = 1
     for (u = t; u <= nw; u++) {
         if (!wc[u]) TS_WHOLE = 0
-        if (subst_word_empty(wk[u], wt[u])) continue
+        if (subst_word_empty(wt[u])) continue
         TS_EMPTY = 0
         if (TS_TEXT == "") TS_TEXT = subst_word_text(wk[u], wt[u])
     }
