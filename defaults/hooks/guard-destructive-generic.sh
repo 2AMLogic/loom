@@ -11436,11 +11436,16 @@ _extract_write_targets_scan() {
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
+#
+# The operator anchor takes both fd prefixes bash allows before `>`/`>>`: an
+# optional digit run (`2>`) and `{varname}` (#16836, the alternative emit_rm()
+# already lists). `{o}> f` opens `f` for writing exactly as `>` does, so its
+# target is a write; a word that merely starts with `{` (`{a,b}`) never matches.
 function emit_redirs(cwd,   j, k, mt, op, closed) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
-        if (mt ~ /^[0-9]*>>?$/) {
+        if (mt ~ /^([0-9]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
@@ -11448,7 +11453,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             }
             continue
         }
-        if (mt ~ /^[0-9]*>>?\(tee$/) {
+        if (mt ~ /^([0-9]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})>>?\(tee$/) {
             # Output process substitution into tee (`>(tee F ...)`,
             # #13814): not a file named `(tee`, but its operands ARE
             # write targets, so emit them to keep nested writes judged.
@@ -11462,11 +11467,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             }
             continue
         }
-        if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
-            # Attached form (`>file`, `2>file`, `>>file`). `>(` is
+        if (mt ~ /^([0-9]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})>>?[^ \t&(>]/) {
+            # Attached form (`>file`, `2>file`, `{o}>file`, `>>file`). `>(` is
             # process substitution, not an attached target (#13814).
             op = toks[j]
-            sub(/^[0-9]*>>?/, "", op)
+            sub(/^([0-9]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
