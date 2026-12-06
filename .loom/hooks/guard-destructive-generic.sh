@@ -6548,6 +6548,16 @@ primary_checkout_document_only() {
 # (`time cd <dir>`, `command cd <dir>`): behind a process launcher it is an
 # external command and changes nothing.
 #
+# The directory operand of a `cd` is placed by cd_argidx() (_CDWORD_AWK,
+# #16940): bash takes its options (-L, -P, -e, -@, --) before the operand and
+# does not permute them past it, so `cd -P <dir>` moves to <dir>. The word
+# right after `cd` used to be read as the directory, which had `cd -P
+# <primary> && git commit` judged against a fabricated <worktree>/-P -- no
+# primary checkout -- and allowed (#17056). Only an option the static
+# recognizer proves is stepped over (bare, quoted or backslash-escaped). An
+# option letter bash rejects is stepped over too, which can only deny a
+# command that `&&` then never runs.
+#
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
 # a subshell that has the parent's cwd, wherever they sit: bare, in double
@@ -6639,6 +6649,15 @@ primary_checkout_document_only() {
 #      `for f in a; do git commit` is seen because `do` is a keyword, the arm
 #      of a `case` and the body of a shell function are not; and the string
 #      operand of `env -S` is not split into the command it names.
+#   7. FAIL-OPEN, unchanged by #17056. A directory that depends on the
+#      shell's state is not resolved (beyond a bare `~` / `$HOME`, which
+#      expand_cd_arg() expands): `cd "$DIR"` keeps the quoted word as the
+#      path, and an operand cd_argidx() cannot place (`cd $OPTS dir`, which
+#      is `cd -P dir` or `cd dir`) is read from the word after `cd` as it
+#      always was. The tracked cwd is then a directory that does not exist,
+#      and a mutation after it is not judged against the real one. This
+#      tracker has no unknown-cwd state; the other cwd trackers fail closed
+#      on theirs.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -6652,7 +6671,7 @@ resolve_primary_mutations() {
     # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
         awk -v startcwd="$2" -v home="$HOME" \
-        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
+        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -7116,7 +7135,7 @@ resolve_primary_mutations() {
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci) {
+    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, ai) {
         sub(/^[ \t(){]+/, "", seg)
         if (seg == "") return cwd
         wseg = mask_ws(seg)
@@ -7131,8 +7150,14 @@ resolve_primary_mutations() {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
-            if (m >= 2 && toks[2] != "" && toks[2] != "-") {
-                cdarg = expand_cd_arg(toks[2], home)
+            # The directory operand is not toks[2]: bash takes the cd options
+            # first, so cd_argidx() places it (#16940, #17056). An operand it
+            # cannot place (cd $OPTS dir) is read from toks[2] as before, see
+            # limitation 7 in the header.
+            ai = cd_argidx(toks, m, 1)
+            if (CDW_ARG_UNK) ai = 2
+            if (ai > 0 && toks[ai] != "" && toks[ai] != "-") {
+                cdarg = expand_cd_arg(toks[ai], home)
                 cdclass = strip_cd_quoting(cdarg)
                 if (cdclass ~ /^\//) cwd = cdarg
                 else if (cwd != "") cwd = cwd "/" cdarg
@@ -15867,6 +15892,12 @@ primary_checkout_registry_protected() {
 # `git commit -m z` is denied again and the worktree-side forms stay allowed.
 # It used to be allowed: resolve_primary_mutations() judged a segment by its
 # first word and threaded one cwd through every line.
+# Also denied (#17056): the same mutation after a `cd` that carries options
+# (`cd -P <primary> && git commit -m x`, `cd -- <primary> && git commit -m x`,
+# `cd -L -P -- <primary> && git checkout -b x`). bash takes the options before
+# the directory; the tracker used to read the first option word as the
+# directory and judged the mutation against a fabricated <worktree>/-P. It
+# used to be allowed.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
