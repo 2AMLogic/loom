@@ -12058,6 +12058,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # (the main checkout) and was denied although it lands in /tmp/x.
             #   * A subshell `(` saves curcwd on a stack and its matching `)`
             #     restores it, because a cd inside a subshell never leaks out.
+            #     The pushd stack depth is saved and restored with it (#17038):
+            #     a subshell edits a COPY of the directory stack, so a pushd /
+            #     popd inside `( ... )` must not survive the closing paren --
+            #     otherwise a later popd restores a directory the shell was
+            #     never in outside the group.
             #     Restoring on an unmatched `)` can only RESTORE the pre-group
             #     cwd, so a miscount errs toward more denials, not fewer.
             #   * A brace group `{ ` runs in the current shell, so it is only
@@ -12065,13 +12070,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; pd_depth = sw_pd[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_pd[sw_depth] = pd_depth
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {

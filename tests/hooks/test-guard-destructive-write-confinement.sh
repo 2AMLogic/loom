@@ -2643,6 +2643,40 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #17038: a subshell edits a COPY of bash's directory stack, so a pushd /
+# popd inside `( ... )` must not survive the closing paren. The tracker saved
+# curcwd across a subshell group but not its own pushd stack, so the popd after
+# `)` restored the subshell's directory instead of the one before the outer
+# pushd, and a relative write was judged against /tmp while the real shell was
+# back in the main checkout. cwd is the main checkout throughout.
+WT17038_REPO=$(make_wt_repo_linked)
+OUT17038="/tmp/loom-test-$$-17038"
+assert_deny_reason_matches "write-confinement (#17038): pushd inside a subshell group does not survive its closing paren -- the later popd returns to the main checkout and the relative write denies naming the target" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( cd \"$OUT17038/x\"; pushd \"$OUT17038/x\" >/dev/null ); popd >/dev/null; echo hi > probe.txt" \
+    'probe\.txt' "$WT17038_REPO"
+assert_deny "write-confinement (#17038): pushd with no cd inside the subshell -- the later popd still returns to the main checkout" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( pushd \"$OUT17038/y\" >/dev/null ); popd >/dev/null; echo x > probe.txt" "$WT17038_REPO"
+assert_deny "write-confinement (#17038): a popd inside the subshell does not consume the outer pushd entry" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( popd >/dev/null ); popd >/dev/null; echo x > probe.txt" "$WT17038_REPO"
+assert_deny "write-confinement (#17038): nested subshell groups each restore their own pushd stack depth" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( pushd \"$OUT17038/y\" >/dev/null; ( pushd \"$OUT17038/x\" >/dev/null ); popd >/dev/null ); popd >/dev/null; echo x > probe.txt" "$WT17038_REPO"
+assert_deny "write-confinement (#17038): a multi-line subshell group restores the pushd stack depth at its closing paren" \
+    "pushd \"$OUT17038/x\" >/dev/null
+(
+  cd \"$OUT17038/x\"
+  pushd \"$OUT17038/x\" >/dev/null
+)
+popd >/dev/null
+echo x > probe.txt" "$WT17038_REPO"
+assert_allow "write-confinement (#17038): a pushd inside the subshell leaves the outer pushd in effect, so a relative write after the group lands outside the repo" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( pushd \"$OUT17038/y\" >/dev/null ); echo x > a.txt" "$WT17038_REPO"
+assert_allow "write-confinement (#17038): a popd inside the subshell does not move the outer shell, so the write stays outside the repo" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( popd >/dev/null ); echo x > a.txt" "$WT17038_REPO"
+assert_allow "write-confinement (#17038): a brace group is not a subshell -- its pushd persists and the popd after it stays outside the repo" \
+    "pushd \"$OUT17038/x\" >/dev/null; { pushd \"$OUT17038/y\" >/dev/null; }; popd >/dev/null; echo x > a.txt" "$WT17038_REPO"
+
+rm -rf "$WT17038_REPO"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
