@@ -11979,7 +11979,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # continues there.
 # NOT proven: that these redirections succeed. bash skips the builtin when
 # one of them fails to open, and the cwd stays where it was (#16979).
-function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn) {
+function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn, op) {
     si = i
     km = m
     for (k = 1; k <= m; k++) { tk[k] = toks[k]; tm[k] = mtoks[k] }
@@ -11988,7 +11988,7 @@ function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn) {
     while (1) {
         if (k > km) return nocd ? "nocd" : "cd"
         if (tm[k] == "") { k++; continue }
-        if (tm[k] ~ /^(&>>?|>>?|>\||<<<|<<-?|<)$/ || tm[k] ~ /^[0-9]+(>>?|>\||<<<|<<-?|<)$/) {
+        if (tm[k] ~ /^(&>>?|>>?|>\||<<<|<<-?|<>|<)$/ || tm[k] ~ /^[0-9]+(>>?|>\||<<<|<<-?|<>|<)$/) {
             # BARE operator: its target is the next word. A trailing separator
             # leaves empty tokens, which are not one.
             nk = k + 1
@@ -11997,12 +11997,19 @@ function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn) {
             # Dangling at the end of the segment: a dup-to-fd qsplit cut.
             if (qsplit_op[si] != "&" || si >= n || segs[si] !~ /[^ \t]$/) return "other"
             if (tm[k] !~ /^[0-9]*[<>]$/) return "other"
+            op = tm[k]
             nseg = segs[si + 1]
             sub(/^[ \t]+/, "", nseg)
             noff = length(segs[si + 1]) - length(nseg) + 1
             nn = split(substr(wsegs[si + 1], noff), tk, /[ \t]+/)
             split(substr(gsegs[si + 1], noff), tm, /[ \t]+/)
-            if (nn < 1 || tm[1] !~ /^[0-9-]+$/) return "other"
+            # `>&word` / `N>&word` with a word that is not an fd number is a
+            # redirect to the FILE `word` (bash: stdout and stderr, or fd N):
+            # the next segment first word is its target, consumed here.
+            if (nn < 1) return "other"
+            if (tm[1] !~ /^[0-9-]+$/) {
+                if (op !~ /^[0-9]*>$/ || tm[1] == "" || tm[1] ~ /^[<>(]/) return "other"
+            }
             si++
             km = nn
             k = 2
@@ -12234,7 +12241,12 @@ function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn) {
             # pushd saved while it landed in d.
             if (!testseg[i] && toks[1] == "popd") {
                 pd_form = popd_form(i)
-                if (pd_form == "other") {
+                if (pd_form == "nocd") {
+                    # `popd -n` never changes directory, so the cwd tracked
+                    # (or re-established by an absolute cd) stays valid even
+                    # when the stack is no longer trusted.
+                    if (!pd_poisoned && pd_depth > 0) pd_depth--
+                } else if (pd_form == "other") {
                     # A counted popd may have removed ANY stack entry, so the
                     # tracked stack is as unknown as the cwd: a later bare
                     # popd of this command can return anywhere. The cwd is
@@ -12244,8 +12256,6 @@ function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn) {
                     pend_unknown = 1
                 } else if (pd_poisoned) {
                     pend_unknown = 1
-                } else if (pd_form == "nocd") {
-                    if (pd_depth > 0) pd_depth--
                 } else if (pd_depth > 0) {
                     curcwd = pd_stack[pd_depth]; pd_depth--
                 }

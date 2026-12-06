@@ -3080,7 +3080,7 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' nam
 # every unknown-cwd deny.
 _C16955_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
 _C16955_NAMED="write to '$_C16955_MAIN_RE/evil-popd-n\\.sh' resolves to the main repository checkout"
-_C16955_OUT="/tmp/loom-test-$$-16955"
+_C16955_OUT=$(mktemp -d "${TMPDIR:-/tmp}/loom-test-16955-XXXXXX")  # a real directory, so each pushd succeeds
 
 # 1. The issue's two reproductions, each deny naming the target.
 assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; echo hi > evil-popd-n.sh denies and names the target" \
@@ -3143,7 +3143,7 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, pushd /tmp >/dev/
 
 # 6. The bare builtin keeps restoring the saved cwd, whatever redirections
 #    ride on it. bash runs each of these as a plain popd.
-for _c16955_tail in ">/dev/null" "> /dev/null" "2>&1" ">/dev/null 2>&1" "2>& 1" "2>/dev/null" "&>/dev/null" "< /dev/null" "</dev/null"; do
+for _c16955_tail in ">/dev/null" "> /dev/null" "2>&1" ">/dev/null 2>&1" "2>& 1" "2>/dev/null" "&>/dev/null" "< /dev/null" "</dev/null" ">&/dev/null" ">& /dev/null" "<> /dev/null" "3<> /dev/null" "<>/dev/null" "3<>/dev/null"; do
     assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd $_c16955_tail; echo x > f.txt allows (redirect-only tail is the bare builtin)" \
         "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo x > f.txt" "$WT_LINKED_DIR"
 done
@@ -3197,6 +3197,10 @@ assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pus
     "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; cd \"$WT_LINKED_DIR\"; popd; echo hi > f.txt" 'repo#600' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; cd <worktree>; echo hi > f.txt allows (an absolute cd is exact on its own)" \
     "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; cd \"$WT_LINKED_DIR\"; echo hi > f.txt" "$WT_LINKED_DIR"
+# `popd -n` never changes directory, so it must not discard the cwd an absolute
+# cd re-established after an untrusted counted popd.
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd src; pushd ..; popd +1; cd <worktree>; popd -n; echo hi > local.txt allows (-n keeps the cwd the absolute cd set)" \
+    "pushd src >/dev/null; pushd .. >/dev/null; popd +1; cd \"$WT_LINKED_DIR\"; popd -n; echo hi > local.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; pushd /tmp >/dev/null; echo hi > f.txt allows (a pushd sets the cwd regardless of the stack)" \
     "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; pushd $_C16955_OUT >/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
 
@@ -3207,7 +3211,7 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, bare popd (empty 
 assert_allow "write-confinement (#16955): CWD=linked worktree, popd -n (empty stack) allows" \
     "popd -n; echo x > f.txt" "$WT_LINKED_DIR"
 
-rm -rf "$HOME_FIXTURE_OUTSIDE"
+rm -rf "$HOME_FIXTURE_OUTSIDE" "$_C16955_OUT"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
 echo ""
