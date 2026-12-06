@@ -12608,6 +12608,37 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                # `mv` REMOVES EACH SOURCE (#17058). The destination above is
+                # the whole write for `cp`, which only reads its sources; a
+                # move also takes every source away, so each one is a write
+                # target in its own right. A main-checkout SOURCE was never
+                # looked at: from a managed worktree, `mv <main>/f /tmp/g`
+                # ALLOWED and the file was gone, while `mv -t /tmp <main>/f`
+                # denied only because this scan mistook the source for the
+                # destination. Same class as #4178: the guard denied writing
+                # the file but let a worker move it away.
+                #
+                # The destination is printed FIRST on purpose. A source is
+                # only ever an ADDITIONAL target: the shell layer cut the
+                # target list to 20 entries while #16878 was open, and a long
+                # source list must never push the destination -- the one write
+                # every `mv` has -- past such a cut.
+                #
+                # Each source takes the same curcwd-join + resolve_var_q()
+                # path as the destination, so every rule that judges one
+                # judges the other: the main-checkout and peer-worktree
+                # denies, same-command $VAR resolution (#4881), and the #4921
+                # fail-closed deny for an unresolvable one (a moved `$X` may
+                # name a main-checkout file exactly as a written `$X` may).
+                # A source that is only READ must stay unjudged, which is why
+                # this loop is `mv` alone and `cp` keeps the single destination.
+                #
+                # The SEPARATE argument of an option (`-S SUFFIX`) is an
+                # operand here too, as it always was for the destination slot;
+                # judged as a source it can only add a deny.
+                if (toks[1] == "mv") {
+                    for (j = 1; j < nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
+                }
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
