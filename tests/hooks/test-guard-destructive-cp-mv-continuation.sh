@@ -591,9 +591,11 @@ assert_deny "cp-mv-continuation (bi) SAFETY: a multi-line >( … ) body does not
     "$CMD_BI" "$WT_DIR"
 
 # --- SAFETY (bj)-(bl): the same displacement through the other toks[1]-keyed
-# idioms, so the fix is proven at the gate they all share.
-assert_deny "cp-mv-continuation (bj) SAFETY: mv source is <( … ; …), destination after it -> deny" \
-    "mv /tmp/a <(echo b; :) \"$WT_REPO/pwned-bj.txt\"" "$WT_DIR"
+# idioms, so the fix is proven at the gate they all share. The mv destination
+# is a directory, as in (bb): real mv moves BOTH the source and the pipe into
+# it (measured).
+assert_deny_reason_matches "cp-mv-continuation (bj) SAFETY: mv source is <( … ; …), directory after it is named -> deny" \
+    "mv /tmp/a <(echo b; :) \"$WT_REPO/pwned-bj-dir/\"" 'pwned-bj-dir' "$WT_DIR"
 
 assert_deny "cp-mv-continuation (bk) SAFETY: mkdir target after <( … ; …) -> deny" \
     "mkdir -p <(echo x; :) \"$WT_REPO/pwned-bk-dir\"" "$WT_DIR"
