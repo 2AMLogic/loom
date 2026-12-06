@@ -2765,16 +2765,18 @@ assert_allow "write-confinement (#16942 control, cwd=wt): '> /dev/null 2>&1 popd
     "pushd /tmp >/dev/null; > /dev/null 2>&1 popd; cp /tmp/a.sh rel.txt" "$WT_LINKED_DIR"
 
 # 7. The redirection that was stepped over is still judged, in the cwd the
-#    command starts in (pins: each already denied before the fix).
+#    command starts in (pins: each already denied before the fix). A target
+#    that follows the popd word is the popd segment own redirection (#16943,
+#    filed separately) and is not pinned here.
 assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target of the leading redirection itself denies naming it" \
     "> \"$WT_REPO_LINKED/lead.sh\" pushd /tmp >/dev/null" \
     "write to '$_C16942_MAIN_RE/lead\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target in front of popd denies naming it" \
     "pushd /tmp >/dev/null; > \"$WT_REPO_LINKED/lead-popd.sh\" popd" \
     "write to '$_C16942_MAIN_RE/lead-popd\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target both in front of and after popd denies naming it" \
-    "pushd /tmp >/dev/null; > /dev/null popd > \"$WT_REPO_LINKED/lead-popd2.sh\"" \
-    "write to '$_C16942_MAIN_RE/lead-popd2\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target ahead of a cut operator ('> \"P/f\" 2>&1 pushd /tmp') denies naming it" \
+    "> \"$WT_REPO_LINKED/lead-glued.sh\" 2>&1 pushd /tmp >/dev/null" \
+    "write to '$_C16942_MAIN_RE/lead-glued\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
 
 # 8. A pushd that is only an ARGUMENT of an earlier command changes nothing:
 #    `echo hi 2>&1 pushd "P"` runs echo. The relative cp after it lands in the
