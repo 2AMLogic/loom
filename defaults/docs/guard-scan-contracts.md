@@ -133,8 +133,8 @@ list.
 | `rm-protected-path` (×2) | `COMMAND_ASK_SCAN`, `COMMAND_RM_MKTEMP_SCAN` |
 | `rm-scope-unresolved-var` | `COMMAND_ASK_SCAN`, `COMMAND_RM_MKTEMP_SCAN` |
 | `rm-scope-outside-repo` | `COMMAND_ASK_SCAN`, `COMMAND_RM_MKTEMP_SCAN` |
-| `worktree-write-confinement-unresolved-var` (×3) | `COMMAND_ASK_SCAN`, `COMMAND_WT_MKTEMP_SCAN` |
-| `worktree-write-confinement` | `COMMAND_ASK_SCAN`, `COMMAND_WT_MKTEMP_SCAN` |
+| `worktree-write-confinement-unresolved-var` (×3) | `COMMAND_ASK_SCAN`, `COMMAND_NO_COMMENT`, `COMMAND_WT_MKTEMP_SCAN` |
+| `worktree-write-confinement` | `COMMAND_ASK_SCAN`, `COMMAND_NO_COMMENT`, `COMMAND_WT_MKTEMP_SCAN` |
 | `stash-scope:create-redirect` | `COMMAND_STASH_SCAN` |
 | `masker-failed` (#16331) | *none* — the recorded `_MASKER_FAILED` flag, never a masked copy. The fail-closed catch-all fired at the final ALLOW when any awk pass that produces the copies above exited non-zero; it exists precisely because such a pass leaves its copy empty, so a site reading the empty copy would silently allow. |
 
@@ -210,6 +210,20 @@ narrow on text that provably cannot execute, and it must fail **closed**
 (`index_mutation_unisolated()` treats an unterminated quote, an unbalanced
 `$(`, an unclosed heredoc and an over-deep recursion as executable, and falls
 back to the pre-#7923 regex pair if `awk` itself fails).
+
+### A read site may read a less-masked copy through a pass (#16961)
+
+The `worktree-write-confinement*` rows list `COMMAND_NO_COMMENT` next to
+`COMMAND_ASK_SCAN`. `extract_write_targets()` runs its scan once more over
+`COMMAND_NO_COMMENT` — with that same text as the `orig` its masker needs —
+when the command holds a `NAME=$(cat <<DELIM … DELIM)` capture whose variable
+is fed to `eval`, `sh -c`, or a pipe into a shell (`varcap_rescan_text()`).
+The heredoc bodies of that capture are code the eval runs, and this is the
+least-masked copy that still has shell comments removed, so a commented-out
+write is not read as code. The copy is `deny-safe`, so a deny may read it. The
+first scan is untouched — it reads `COMMAND_ASK_SCAN` alone and masks exactly
+what it masked before — and the pass only appends targets, so it can turn an
+allow into a deny and never the reverse.
 
 ## Running it
 

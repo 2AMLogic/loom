@@ -1380,6 +1380,39 @@ original cwd, so a *relative* target behind an outer `cd`
 (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
 
+**A heredoc body that a captured variable hands to `eval` is code (issue
+#16961).** `R=$(cat <<'EOF' … EOF); eval "$R"` builds a script from a heredoc
+and then runs it in the current shell. The ask tier already read that body as
+live (#8156 keeps it visible in `COMMAND_ASK_SCAN`), but the write-target scan
+re-masked its own input, so `cat > <main>/evil.sh` in the body allowed from a
+worktree cwd while the same body under `bash <<'EOF'` denied. The scan now
+runs once more over the comment-stripped original command whenever a
+`NAME=$(cat <<DELIM … DELIM)` capture is fed to `eval`, `sh -c`, `source`, or
+a pipe into a shell, and there the masker keeps every heredoc body of that
+capture visible: heredoc one and heredoc two or later, a quoted or an unquoted
+delimiter, and the double-quoted spelling `R="$(cat <<'EOF' … EOF)"`, whose
+redundant pair of quotes is dropped in the copy that is scanned. The pass
+reads the whole command, so the body is judged in context: the outer `cd` and
+the outer `NAME=value` words resolve its relative targets and variables,
+exactly as they do for a heredoc an interpreter is fed on the opener line.
+Prose that merely quotes the idiom is unaffected, because nothing re-parses
+it: the display-only read (`echo "$R"`), a capture that is never read, and
+`cat <<'EOF' > /tmp/x … EOF` all stay allowed. It is a separate pass on
+purpose. Read in place, a `cd` in the body would move the primary scan's
+tracked cwd onto the lines after the capture, and from a main-checkout cwd a
+write between the capture and the eval would then be allowed. The pass is
+purely additive: it can turn an allow into a deny, never the reverse. Four
+limits, stated in the source header beside `_VARCAP_AWK` rather than claimed
+away: the capture and its consumer are recognized by adjacency, so
+`R=$(echo hi; cat <<'EOF'`, `E=eval; $E "$R"` and the path-qualified
+`/bin/sh -c "$R"` are not recognized while a word that merely spells `eval`
+right before the reference fails closed; the
+capture ends at the first later line that begins with `)` or a backtick; a
+double-quoted substitution inside the body is not walked; and the ask tier
+now reads heredoc two or later of such a capture as live too, as it already
+read heredoc one. Regression coverage:
+`tests/hooks/test-guard-destructive-varcap-heredoc.sh`.
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.

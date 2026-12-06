@@ -4412,21 +4412,45 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # re-parses that text as shell code exactly as it does in the unquoted case,
 # so an ask-tier phrase reached a shell with no prompt.
 #
-# `orig` is passed by exactly ONE call site: the COMMAND_ASK_SCAN heredoc
-# pass (which already threads the true $COMMAND through for
-# mask_unquoted_cat_heredoc_bodies()'"'"'s own read check). The other two
-# callers -- the #5198 gh-api-rawfield-body-literal-at catastrophic check and
-# the extract_write_targets() write-confinement scan -- deliberately pass
-# NOTHING, so `orig` is "" there and their behavior is bit-for-bit unchanged;
-# this fix is scoped to the ask tier, where the reported fail-open lives.
+# `orig` is passed by the callers that hold an unmasked command: the
+# COMMAND_ASK_SCAN heredoc pass (which already threads the true $COMMAND for
+# mask_unquoted_cat_heredoc_bodies()'"'"'s own read check), the rm-scan re-mask,
+# and -- #16961 -- the varcap_rescan_text() pass below, with the same command
+# minus its shell comments. The #5198 gh-api-rawfield-body-literal-at
+# catastrophic check and the FIRST extract_write_targets() pass deliberately
+# pass NOTHING, so `orig` is ""
+# there and their behavior is bit-for-bit unchanged. The first write scan
+# stays orig-less on purpose, not by oversight: a body it left visible would
+# be read IN PLACE, and a `cd` in it would move that scan'"'"'s tracked cwd onto
+# every LATER line of the command, although nothing runs until the eval --
+# from a main-checkout cwd, `R=$(cat <<'"'"'EOF'"'"' ... cd /tmp ... EOF); echo x >
+# evil.sh; eval "$R"` would then allow the real write to the main checkout.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
+#
+# A RE-PARSED CAPTURE STAYS OPEN (#16961). The predicate above reads ONE opener
+# line, so it recognized only the FIRST heredoc of `R=$(cat <<'"'"'EOF'"'"' ... EOF
+# cat <<'"'"'INNER'"'"' ... INNER); eval "$R"` -- heredoc two has no `NAME=` on its
+# own line, although eval runs its body exactly the same. While `orig` is
+# non-empty, a heredoc whose opener is such a capture keeps the capture open
+# (`livecap`) until the first later line that begins with `)` or a backtick
+# -- the line that closes it -- and every heredoc body inside that span is
+# live, quoted or unquoted delimiter alike. The same predicate now also
+# guards the UNQUOTED-delimiter branch below, which used to blank every
+# prose line of such a capture: `eval "$R"` re-parses the unquoted body
+# too (#7970 closed that spelling for the ask tier; this is its sibling for
+# every scan that masks with an unmasked command). An `orig`-less caller never
+# sets livecap, so it is byte-for-byte unchanged.
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, livecap, live, capinfo) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    livecap = 0
     for (i = 1; i <= nl; i++) {
         line = lines[i]
+        # The line that closes a re-parsed capture (#16961, header above).
+        # Heredoc bodies are jumped over below, so this sees only code lines.
+        if (livecap && line ~ /^[ \t]*[)`]/) livecap = 0
         off = 1
         while (1) {
             p = index(substr(line, off), "<<")
@@ -4467,6 +4491,15 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
                 hasmarker = structured_body_has_write_marker(bodytext)
             }
+            # RE-PARSED CAPTURE (#8156, widened by #16961 -- see the header):
+            # live when this opener is a `NAME=$(cat <<...` capture whose
+            # variable is fed to a re-parsing consumer in `orig`, or when
+            # such a capture opened earlier and is still open.
+            live = 0
+            if (livecap || _heredoc_quoted_capture_reparsed(line, p, orig)) {
+                live = 1
+                livecap = 1
+            }
             if (hasmarker) {
                 first = 1
                 for (j = i + 1; j < closeat; j++) {
@@ -4479,22 +4512,23 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                         lines[j] = body
                     }
                 }
-            } else if (delim_quoted && !is_interpreter_opener(line, shell_only) &&
-                !_heredoc_quoted_capture_reparsed(line, p, orig)) {
+            } else if (delim_quoted && !is_interpreter_opener(line, shell_only) && !live) {
                 # A quoted delimiter means the WHOLE body is inert to the
                 # outer shell (no expansion of any kind) -- mask every line,
                 # exactly as before, UNLESS (#8156) this opener is a
                 # `NAME=$(cat <<'"'"'EOF'"'"'` capture whose variable is later fed to
                 # a re-parsing consumer in the true original command, in which
                 # case the body is masked NOT AT ALL (fail closed) -- see
-                # _heredoc_quoted_capture_reparsed() below.
+                # _heredoc_quoted_capture_reparsed() below. Or UNLESS (#16961)
+                # the opener sits inside a capture that is still open.
                 for (j = i + 1; j < closeat; j++) {
                     body = lines[j]
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
-            } else if (shell_only && !delim_quoted && !is_interpreter_opener(line, shell_only)) {
-                # UNQUOTED delimiter, non-interpreter sink (#7421): per-LINE
+            } else if (shell_only && !delim_quoted && !is_interpreter_opener(line, shell_only) && !live) {
+                # UNQUOTED delimiter, non-interpreter sink (#7421), and NOT a
+                # body that a later eval re-parses (#16961): per-LINE
                 # live-span tracking (_heredoc_mark_live_lines(), see its own
                 # header) replaces the old whole-body _heredoc_body_
                 # expansion_free() gate here -- that gate disqualified the
@@ -4572,22 +4606,45 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
 #       the true original and never an in-progress masked buffer).
 # Returning 0 for `orig == ""` keeps every caller that does not thread the
 # true original through (the #5198 catastrophic gh-api-rawfield check, the
-# extract_write_targets() write-confinement scan) bit-for-bit unchanged.
-function _heredoc_quoted_capture_reparsed(line, p, orig,   pre, before_cat, namere, name, SQ, DQ, BT) {
-    if (orig == "") return 0
+# first extract_write_targets() pass, whose re-mask deliberately stays
+# orig-less -- see varcap_rescan_text() for why) bit-for-bit unchanged.
+#
+# DELIMITER-AGNOSTIC (#16961). Conditions 1/2/2b never look at the delimiter,
+# so the predicate is now consulted for the UNQUOTED spelling of the same
+# capture too (`NAME=$(cat <<EOF ... EOF)`), in the one masking branch that
+# handles unquoted bodies, and beyond the opener line: mask_heredoc_bodies_
+# selective() keeps a re-parsed capture open until the line that closes it, so
+# heredoc two or later of the same capture is live code as well. The capture
+# may also carry a redundant pair of double quotes (`NAME="$(cat <<'"'"'EOF'"'"'`),
+# which conditions 2 tolerates; _heredoc_capture_name() reports where that
+# quote sits so varcap_rescan_text() can drop the pair in its own copy.
+function _heredoc_capture_name(line, p, info,   pre, before_cat, namere, tail, name, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
+    info["dq"] = 0
+    info["close"] = ""
     # (1) the consuming command word must be a bare `cat`.
     pre = substr(line, 1, p - 1)
-    if (pre !~ /(^|[^A-Za-z0-9_])cat[ \t]*$/) return 0
+    if (pre !~ /(^|[^A-Za-z0-9_])cat[ \t]*$/) return ""
     # (2) that `cat` must be captured by a bare `NAME=` assignment.
     before_cat = pre
     sub(/cat[ \t]*$/, "", before_cat)
     namere = "[A-Za-z_][A-Za-z0-9_]*=[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
-    if (!match(before_cat, namere)) return 0
-    name = substr(before_cat, RSTART, RLENGTH)
+    if (!match(before_cat, namere)) return ""
+    tail = substr(before_cat, RSTART, RLENGTH)
+    name = tail
     sub(/=.*/, "", name)
+    # What closes the capture (`)` for `$( `, a backtick otherwise), and the
+    # byte offset of the double quote in `line` when the capture has one.
+    info["close"] = (index(tail, "$(") > 0) ? ")" : BT
+    if (index(tail, DQ) > 0) info["dq"] = RSTART + index(tail, DQ) - 1
+    return name
+}
+function _heredoc_quoted_capture_reparsed(line, p, orig,   name, info) {
+    if (orig == "") return 0
+    name = _heredoc_capture_name(line, p, info)
+    if (name == "") return 0
     # (2b) ...and that variable must be fed to a re-parsing consumer.
     return _heredoc_var_reparsed(orig, name)
 }
@@ -5491,6 +5548,202 @@ dq_subst_span_text() {
     _DQ_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }')
+}
+
+
+# =============================================================================
+# A HEREDOC BODY A CAPTURED VARIABLE HANDS TO eval IS CODE (#16961)
+#
+# THE GAP THIS CLOSES. `R=$(cat <<'EOF' … EOF); eval "$R"` builds a script
+# from a heredoc and then runs it in the current shell. Every write idiom in
+# that body is a real write at the hook's cwd, yet no scan read it as code:
+#
+#   * the ask-tier masker keeps the body visible in COMMAND_ASK_SCAN -- it
+#     holds the true original, so _heredoc_quoted_capture_reparsed() answers
+#     "this capture is re-parsed" (#8156) -- but the FIRST write-target pass
+#     re-masks its input with no `orig`, so the same body was blanked again as
+#     inert prose before any write idiom was looked for;
+#   * the #16823 pass had nothing to hand on: the capture is not
+#     double-quoted, and where it is (`R="$(cat <<'EOF' … EOF)"`) its walker
+#     blanks every body that is not fed to a shell;
+#   * the #8035 pass skips a quoted delimiter, and an unquoted one only for
+#     what the shell expands at capture time.
+#
+# Measured from a `.loom-managed` worktree cwd on the pre-fix guard:
+# `R=$(cat <<'EOF'` / `cat > <main>/evil.sh` / `EOF` / `); eval "$R"` ALLOWED
+# -- with every write idiom (`tee`, `cp`, `sed -i`, `mkdir`, `cd <main> &&
+# echo x > evil.sh`), with `sh -c "$R"`, `echo "$R" | bash`, the backtick
+# capture, an unquoted delimiter and `R="$(cat <<'EOF' … EOF)"` -- while the
+# same body under `bash <<'EOF'` DENIED, and the display-only control
+# (`echo "$R"`) allowed, as #7355 intends.
+#
+# WHAT THIS DOES. The masker (_MASKHEREDOC_AWK) now answers "is this body code
+# a later eval runs?" for heredoc one AND for heredoc two or later of the same
+# capture, for either delimiter, whenever it is given an unmasked command as
+# `orig` (livecap in mask_heredoc_bodies_selective()). This wrapper hands the
+# ordinary scanner a text in which that is all it needs: the original command
+# with shell comments stripped (COMMAND_NO_COMMENT), so the body is read in
+# context -- the outer command's `cd` and `NAME=value` words resolve the
+# body's relative targets and variables exactly as they do for a heredoc an
+# interpreter is fed on the opener line. extract_write_targets() runs its
+# scan once more over that text, as a separate pass, and appends the targets.
+#
+# WHY A SEPARATE PASS AND NOT `orig` ON THE FIRST ONE. Un-masking the body in
+# the first pass would read it IN PLACE, and a `cd` in it would move that
+# scan's tracked cwd onto every LATER line of the command although nothing
+# runs until the eval. Measured on the pre-fix guard from a main-checkout cwd
+# with a managed worktree elsewhere: `R=$(cat <<'EOF' … cd /tmp … EOF); echo x
+# > evil.sh; eval "$R"` DENIES today, because the body is blanked; read in
+# place it would resolve `evil.sh` against /tmp and ALLOW a real write to the
+# main checkout. (The same mis-attribution is what lets `bash <<'EOF' … cd
+# /tmp … EOF` followed by `echo x > evil.sh` allow today: pre-existing, a
+# child-fed body, #16850 -- not changed here.) A separate pass can only
+# PRINT MORE targets, never fewer, so every line outside the body keeps the
+# verdict the first pass gives it.
+#
+# THE DOUBLE-QUOTED CAPTURE. `R="$(cat <<'EOF' … EOF)"; eval "$R"` is the
+# same command to bash -- double quotes around a command substitution in an
+# assignment change nothing -- but the first pass's quote tracking (mask_gt()/
+# mask_ws()) reads everything between those two quotes as quoted data, so the
+# body's `>` was data there. In the copy this pass scans, that pair is
+# removed: the quote on the `NAME="` opener line and the one directly behind
+# the closing `)`/backtick on the line that closes the capture. If the two do
+# not pair up like that, the copy is left untouched and the body stays
+# unread, as before.
+#
+# DIRECTION / LIMITS, stated rather than claimed away:
+#   * Purely ADDITIVE like #8035/#16823: the first pass sees exactly what it
+#     saw. The pass can turn an ALLOW into a DENY, never the reverse.
+#   * Capture and consumer are recognized by ADJACENCY, with the ask tier's
+#     own precision (_heredoc_capture_name() and _heredoc_var_reparsed()): a
+#     bare `cat` right after the `NAME=$(` of the same line, and eval /
+#     source / `.` / sh / bash / zsh / dash / ksh (with or without `-c`), or a
+#     pipe into one of those shells, spelled as its own word right before the
+#     reference. `R=$(echo hi; cat <<'EOF' … EOF)`, `E=eval; $E "$R"` and the
+#     path-qualified `/bin/sh -c "$R"` are not recognized. The reverse
+#     imprecision is accepted on purpose: a word that merely SPELLS a consumer
+#     (`echo eval "$R"`) is treated as one.
+#   * The capture ends at the first later line that begins with `)` or a
+#     backtick, or at the end of the command if there is none. A nested
+#     multi-line substitution inside it ends it early, so a heredoc after that
+#     point is read as data -- not-covered, never newly allowed.
+#   * A double-quoted substitution INSIDE the body (`echo "$(cat > <main>/x)"`)
+#     is not walked here; the #16823 walker walks a body only when it is fed
+#     to a shell.
+#   * Like every other pass, this one starts the body's own `cd` tracking at
+#     the hook cwd; the body is read in place, so its `cd` is right for the
+#     lines after the eval and early for lines between the capture and it.
+#     That moves targets only in THIS scan; the first pass judges those lines
+#     as before.
+# Regression coverage: tests/hooks/test-guard-destructive-varcap-heredoc.sh.
+# =============================================================================
+
+_VARCAP_AWK='
+function varcap_rescan_text(s,   lines, nl, i, j, k, line, trimmed, delim, closeat, p, off, livecap, pend, pendpos, pendch, ndrop, dline, dpos, name, has, out, info, DQ) {
+    has = 0
+    nl = split(s, lines, "\n")
+    if (nl == 0) return ""
+    livecap = 0
+    pend = 0
+    ndrop = 0
+    DQ = sprintf("%c", 34)
+    for (i = 1; i <= nl; i++) {
+        line = lines[i]
+        # The line that closes a re-parsed capture. A double quote directly
+        # behind the closing byte pairs with the one on the opener line.
+        if (livecap && line ~ /^[ \t]*[)`]/) {
+            match(line, /^[ \t]*/)
+            k = RLENGTH + 1
+            if (pend && substr(line, k, 2) == pendch DQ) {
+                ndrop++
+                dline[ndrop] = pend
+                dpos[ndrop] = pendpos
+                ndrop++
+                dline[ndrop] = i
+                dpos[ndrop] = k + 1
+            }
+            livecap = 0
+            pend = 0
+        }
+        off = 1
+        # Block detection is byte-identical to mask_heredoc_bodies_selective()
+        # (same heredoc_delim_at(), same close search, same `i = closeat`
+        # resume), so the two can never disagree about WHICH text is a body.
+        while (1) {
+            p = index(substr(line, off), "<<")
+            if (p == 0) break
+            p = off + p - 1
+            off = p + 2
+            delim = heredoc_delim_at(line, p)
+            if (delim == "") continue
+            closeat = 0
+            for (j = i + 1; j <= nl; j++) {
+                trimmed = lines[j]
+                sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { closeat = j; break }
+            }
+            if (closeat == 0) continue
+            if (!livecap) {
+                name = _heredoc_capture_name(line, p, info)
+                if (name != "" && _heredoc_var_reparsed(s, name)) {
+                    livecap = 1
+                    pend = 0
+                    if (info["dq"] > 0) {
+                        pend = i
+                        pendpos = info["dq"]
+                        pendch = info["close"]
+                    }
+                }
+            }
+            if (livecap && closeat > i + 1) has = 1
+            i = closeat
+            break
+        }
+    }
+    if (!has) return ""
+    for (k = 1; k <= ndrop; k++)
+        lines[dline[k]] = substr(lines[dline[k]], 1, dpos[k] - 1) substr(lines[dline[k]], dpos[k] + 1)
+    out = lines[1]
+    for (i = 2; i <= nl; i++) out = out "\n" lines[i]
+    return out
+}
+'
+
+# varcap_rescan_text <command>   (the caller passes COMMAND_NO_COMMENT)
+#
+# Set $_VARCAP_TEXT to the command it was given, with the double quotes of a
+# re-parsed capture removed, when such a capture holds at least one non-empty
+# heredoc body; set it EMPTY when there is none. Returns a GLOBAL for the same
+# reason heredoc_subst_span_text() does: no command-substitution subshell on
+# the hot path just to learn that there is nothing to rescan.
+#
+# HOT PATH: the awk fork is gated behind pure-bash `case` substring tests
+# for the three things the shape needs at minimum -- a `<<`, a word that can
+# spell a re-parsing consumer (every one of eval/source/. /sh/bash/zsh/dash/ksh
+# contains `sh`, `eval`, `source` or `. `), and a `NAME=` whose value opens
+# with a quote, `$` or a backtick. They are necessary conditions only; the awk
+# function makes the real decision. Substring tests on purpose: a regex for
+# the assignment shape backtracks quadratically over a long unbroken word
+# (measured: 440 ms on a 20 KB run), and a 100 KB command is a shape this
+# guard is measured on.
+_VARCAP_TEXT=""
+varcap_rescan_text() {
+    _VARCAP_TEXT=""
+    case "$1" in
+        *'<<'*) ;;
+        *) return 0 ;;
+    esac
+    case "$1" in
+        *sh*|*eval*|*source*|*'. '*) ;;
+        *) return 0 ;;
+    esac
+    case "$1" in
+        *'=$'*|*'="'*|*'=`'*|*"='"*) ;;
+        *) return 0 ;;
+    esac
+    _VARCAP_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_VARCAP_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", varcap_rescan_text(buf) }')
 }
 
 
@@ -11867,6 +12120,16 @@ rm_scope_literal_same_command_resolve() {
 # for heredoc_subst_span_text(), a double quote AND a `$(`/backtick for
 # dq_subst_span_text(); see each wrapper's own header. A command with none of
 # them pays nothing at all.
+#
+# A CAPTURED VARIABLE THAT eval RE-PARSES (#16961). When the command holds a
+# `NAME=$(cat <<DELIM … DELIM)` capture whose variable is fed to eval / `sh -c`
+# / a pipe into a shell, the first scan runs once more over $3 --
+# COMMAND_NO_COMMENT, the same text minus shell comments -- with that text as
+# the `orig` its masker needs. The bodies of that capture are code the eval
+# runs, and the first scan cannot read them in place without mis-attributing
+# a `cd` in them to the lines around the capture (varcap_rescan_text(), full
+# header beside _VARCAP_AWK). So the first scan keeps its orig-less masker
+# call and sees exactly what it saw.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11885,11 +12148,26 @@ extract_write_targets() {
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
+    # A fourth text (#16961): the comment-stripped original ($3) when a
+    # captured variable is fed to eval, scanned with the `orig` that keeps the
+    # capture's heredoc bodies visible. The direct scan only -- the two span
+    # passes above found their spans in the first text already, and a line
+    # outside the bodies must keep the verdict that text gives it.
+    varcap_rescan_text "${3:-}" || _wt_rc=$?
+    if [[ -n "$_VARCAP_TEXT" ]]; then
+        _extract_write_targets_scan "$_VARCAP_TEXT" "$2" "${3:-}" || _wt_rc=$?
+    fi
     return "$_wt_rc"
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    # $3 (optional) is the comment-stripped original command, read in END as
+    # origcmd -- the `orig` of mask_heredoc_bodies_selective() (#8156/#16961).
+    # Only the varcap_rescan_text() pass passes it; every scan of the first
+    # text leaves it empty, so the masker there stays orig-less (#16961). It
+    # travels as an environment variable, not `-v`: awk processes backslash
+    # escapes in `-v` assignments, and a command is arbitrary text.
+    printf '%s' "$1" | ORIG_COMMAND_FOR_READ_CHECK="$3" _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -11956,6 +12234,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
+        origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"]   # unmasked command, or "" (#16961)
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12001,7 +12280,16 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # still scans and still denies -- shell_only=1 only removes
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
-        buf = mask_heredoc_bodies_selective(buf, 1)
+        #
+        # origcmd (#16961) is empty for every scan of the first text, which
+        # therefore masks exactly what it always masked, and is the unmasked
+        # command only for the varcap_rescan_text() pass -- there it lets the
+        # masker keep the heredoc bodies of a re-parsed `NAME=$(cat <<... )`
+        # capture visible, quoted or unquoted delimiter, heredoc one or later.
+        # Why the first text does not get it: a body read in place lends its
+        # `cd` to the lines after the capture (the header of
+        # varcap_rescan_text()).
+        buf = mask_heredoc_bodies_selective(buf, 1, origcmd)
         $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -13773,7 +14061,12 @@ if worktree_isolation_guard_enabled && \
     }
 
     # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
+    # $3 is COMMAND_NO_COMMENT: the varcap_rescan_text() pass (#16961) reads a
+    # capture body eval re-parses from it, never from COMMAND_ASK_SCAN (the
+    # #6068 rule -- an in-progress masked buffer must not hide a live read),
+    # and with shell comments stripped the way the first text has them, so a
+    # commented-out write outside the bodies is not read as code.
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" "$COMMAND_NO_COMMENT") || _mask_failed extract_write_targets "$?"
     WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
@@ -13829,7 +14122,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
@@ -13953,7 +14246,7 @@ if worktree_isolation_guard_enabled && \
                         if wt_write_tmp_cwd_loop_var_safe "$_wtarget" "$_wcwd" "$COMMAND_WT_MKTEMP_SCAN"; then
                             continue
                         fi
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is an unexpanded shell variable from the path root down, so this guard cannot tell where the write lands — it may resolve to an absolute path inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#4921). Need this variable resolved instead? Declare it literally in the SAME command, before the write: VAR=/literal/path; <write> -- the guard's same-command resolver (record_assign()/resolve_var(), #4881) substitutes it before this check runs, so the write is judged on the real resolved path. A false or self-serving declaration gains nothing: the resolved path is still checked against this same containment rule, so it can never grant an allow beyond what writing that literal path outright would already grant (#6172). Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is an unexpanded shell variable from the path root down, so this guard cannot tell where the write lands — it may resolve to an absolute path inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#4921). Need this variable resolved instead? Declare it literally in the SAME command, before the write: VAR=/literal/path; <write> -- the guard's same-command resolver (record_assign()/resolve_var(), #4881) substitutes it before this check runs, so the write is judged on the real resolved path. A false or self-serving declaration gains nothing: the resolved path is still checked against this same containment rule, so it can never grant an allow beyond what writing that literal path outright would already grant (#6172). Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
@@ -14022,11 +14315,11 @@ if worktree_isolation_guard_enabled && \
                         # value picks a top-level directory, the main
                         # checkout's own included. Same verdict as (1).
                         if _wt_isolation_in_play; then
-                            deny "BLOCKED: Bash-tool write target '${_wtarget}' has an unexpanded shell variable as its first real path component, so this guard cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#4921). Need this variable resolved instead? Declare it literally in the SAME command, before the write: VAR=/literal/path; <write> -- the guard's same-command resolver (record_assign()/resolve_var(), #4881) substitutes it before this check runs, so the write is judged on the real resolved path. A false or self-serving declaration gains nothing: the resolved path is still checked against this same containment rule, so it can never grant an allow beyond what writing that literal path outright would already grant (#6172). Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                            deny "BLOCKED: Bash-tool write target '${_wtarget}' has an unexpanded shell variable as its first real path component, so this guard cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unresolvable write targets fail closed (#4921). Need this variable resolved instead? Declare it literally in the SAME command, before the write: VAR=/literal/path; <write> -- the guard's same-command resolver (record_assign()/resolve_var(), #4881) substitutes it before this check runs, so the write is judged on the real resolved path. A false or self-serving declaration gains nothing: the resolved path is still checked against this same containment rule, so it can never grant an allow beyond what writing that literal path outright would already grant (#6172). Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT,COMMAND_WT_MKTEMP_SCAN
                         fi
                     elif _wt_in_protected_area "$_wknown"; then
                         if _wt_isolation_in_play; then
-                            deny "BLOCKED: Bash-tool write target '${_wtarget}' contains an unexpanded shell variable in a directory component, and its known prefix ('${_wknown}') is inside this repository's worktree/checkout area — this guard cannot tell whether the expanded path stays in your worktree or lands in the main repository checkout ('${_WT_MAIN_ROOT}'). Unresolvable write targets fail closed (#4921). Need this variable resolved instead? Declare it literally in the SAME command, before the write: VAR=/literal/path; <write> -- the guard's same-command resolver (record_assign()/resolve_var(), #4881) substitutes it before this check runs, so the write is judged on the real resolved path. A false or self-serving declaration gains nothing: the resolved path is still checked against this same containment rule, so it can never grant an allow beyond what writing that literal path outright would already grant (#6172). Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                            deny "BLOCKED: Bash-tool write target '${_wtarget}' contains an unexpanded shell variable in a directory component, and its known prefix ('${_wknown}') is inside this repository's worktree/checkout area — this guard cannot tell whether the expanded path stays in your worktree or lands in the main repository checkout ('${_WT_MAIN_ROOT}'). Unresolvable write targets fail closed (#4921). Need this variable resolved instead? Declare it literally in the SAME command, before the write: VAR=/literal/path; <write> -- the guard's same-command resolver (record_assign()/resolve_var(), #4881) substitutes it before this check runs, so the write is judged on the real resolved path. A false or self-serving declaration gains nothing: the resolved path is still checked against this same containment rule, so it can never grant an allow beyond what writing that literal path outright would already grant (#6172). Otherwise, write to an explicit literal path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT,COMMAND_WT_MKTEMP_SCAN
                         fi
                     fi
                     continue
@@ -14113,7 +14406,7 @@ if worktree_isolation_guard_enabled && \
                 done
             fi
             if [[ -n "$_wpeer" ]]; then
-                deny "BLOCKED: Bash-tool write to '${_wabs}' lands in '${_wpeer}', a worktree that is NOT this session's assigned worktree ('${_WT_ENV_WT}', from the inherited LOOM_WORKTREE_PATH). Writing into a sibling worktree can silently clobber another session's work (#694). Hand work off through git (commit/push, the other session fetches), a forge comment, or a /tmp scratch file instead. This is an accidental-interference guard, not authentication of who you are. ${_WT_OPTOUT_HINT} (opting out also drops main-checkout protection.)" "worktree-write-confinement-peer"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                deny "BLOCKED: Bash-tool write to '${_wabs}' lands in '${_wpeer}', a worktree that is NOT this session's assigned worktree ('${_WT_ENV_WT}', from the inherited LOOM_WORKTREE_PATH). Writing into a sibling worktree can silently clobber another session's work (#694). Hand work off through git (commit/push, the other session fetches), a forge comment, or a /tmp scratch file instead. This is an accidental-interference guard, not authentication of who you are. ${_WT_OPTOUT_HINT} (opting out also drops main-checkout protection.)" "worktree-write-confinement-peer"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT,COMMAND_WT_MKTEMP_SCAN
             fi
         fi
 
@@ -14193,9 +14486,9 @@ if worktree_isolation_guard_enabled && \
         # worktree exists" gate stays consistent with the containment test.
         if _wt_isolation_in_play; then
             if [[ "$_wopaque" -eq 1 ]]; then
-                deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT,COMMAND_WT_MKTEMP_SCAN
             fi
-            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT,COMMAND_WT_MKTEMP_SCAN
         fi
     done <<< "$WRITE_TARGETS"
 fi
