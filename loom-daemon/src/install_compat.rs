@@ -463,6 +463,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge verdict-lock",
     "forge doctor-handback",
     "forge journal-ci-refusal",
+    "forge journal-pr-opened",
     "forge parent link",
     "forge merge-queue mode",
     "forge merge-queue preflight",

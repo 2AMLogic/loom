@@ -676,6 +676,10 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
     // #12027: journal the markers the comment opens with (a no-op outside a
     // journaled role run; best-effort, never the exit code or output).
     crate::observability::pick_journal::record_marker(number, args.is_pr, &body);
+    // #16653: record the commented item number (never body text) on the attempt span.
+    crate::telemetry::trace::journal::forge_output::record_ambient(
+        &crate::telemetry::trace::journal::forge_output::ForgeOutput::Comment(number),
+    );
     // The response is the new comment's JSON; `html_url` is the friendliest
     // one-line confirmation. A shape change must never fail the POST, so a
     // parse miss just echoes the raw response.

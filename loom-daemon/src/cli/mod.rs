@@ -124,6 +124,7 @@ mod labels_migrate_holds;
 mod labels_undeclared;
 mod lease_cli;
 pub(crate) mod lease_co_occupancy;
+pub(crate) mod linked_install;
 pub use lease_cli::{handle_lease_command, LeaseCli};
 pub(crate) mod lease_ensure;
 pub(crate) mod lease_release;
