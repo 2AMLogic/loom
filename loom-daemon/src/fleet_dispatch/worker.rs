@@ -829,6 +829,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                     free_slots: *free_slots,
                     roles_ok: roles_ok.clone(),
                     codex_holds: None,
+                    codex_releases: None,
                 };
                 s.last_heartbeat = Some(now);
                 Some((url.clone(), request))
@@ -843,9 +844,14 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
     if let Some((url, mut request)) = heartbeat {
         // Read registered workspaces outside the worker state mutex.
         let roots = crate::tokens_pool::health::codex_health_roots(&probe_root);
-        request.codex_holds = crate::tokens_pool::health::live_codex_holds_across(
+        let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+        request.codex_releases =
+            crate::tokens_pool::health::live_codex_releases_across(&roots, now);
+        request.codex_holds = crate::tokens_pool::health::reported_codex_holds(
             &roots,
-            u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+            [],
+            request.codex_releases.as_deref().unwrap_or_default(),
+            now,
         );
         let facts = CallFacts {
             endpoint: proto::HEARTBEAT_PATH,
@@ -857,7 +863,10 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
             request,
             facts,
             move |resp| {
-                if resp.token_probe.is_none() && resp.codex_holds.is_none() {
+                if resp.token_probe.is_none()
+                    && resp.codex_holds.is_none()
+                    && resp.codex_releases.is_none()
+                {
                     return;
                 }
                 // Workspace lock acquisition and file syncs can take seconds.
@@ -873,12 +882,23 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         let dir = crate::tokens_pool::paths::resolve_tokens_dir(&probe_root);
                         crate::tokens_pool::fleet_probe::apply_snapshot(&dir, snapshot, Utc::now());
                     }
-                    if let Some(holds) = &resp.codex_holds {
-                        crate::tokens_pool::health::merge_codex_holds_across(
-                            &crate::tokens_pool::health::codex_health_roots(&probe_root),
-                            holds,
-                            u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+                    if resp.codex_holds.is_some() || resp.codex_releases.is_some() {
+                        let roots = crate::tokens_pool::health::codex_health_roots(&probe_root);
+                        let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+                        let releases = resp.codex_releases.as_deref().unwrap_or_default();
+                        // The merge reads accepted release evidence under the
+                        // workspace lock, including evidence from earlier replies.
+                        crate::tokens_pool::health::apply_codex_releases_across(
+                            &roots,
+                            releases,
+                            crate::tokens_pool::health::FLEET_HOLD_PROVENANCE,
+                            now,
                         );
+                        if let Some(holds) = &resp.codex_holds {
+                            crate::tokens_pool::health::merge_codex_holds_across(
+                                &roots, holds, now,
+                            );
+                        }
                     }
                 });
             },

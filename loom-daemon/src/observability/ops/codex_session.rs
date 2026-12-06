@@ -85,13 +85,14 @@ use crate::script_helpers::now_epoch_secs;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::tokens_pool::codex_check::{self, RateLimitWindow, UsageSnapshot};
 use crate::tokens_pool::codex_probe::{self, ProbeOutcome, ProcessProbeTransport, SeatReading};
+use crate::tokens_pool::health::{self, CodexQuotaRelease};
 use crate::tokens_pool::private_workspace::containment;
 use crate::tokens_pool::session_seats::{self, Seat};
 use crate::tokens_pool::session_state::{
@@ -566,29 +567,55 @@ pub fn signal_points(signals: &[SeatSignals]) -> Vec<MetricPoint> {
     points
 }
 
+/// What one probe pass did: the readings by account and where the next pass
+/// starts, so a budget that ran out is spent on different seats next time.
+#[derive(Debug, Default)]
+struct ProbePass {
+    readings: HashMap<String, SeatReading>,
+    /// Index into the seat list of the first running seat the budget skipped,
+    /// else where this pass began.
+    next_start: usize,
+}
+
 /// Probe each running seat once, `PROBE_PARALLEL` at a time and within
 /// [`PROBE_BUDGET`], keyed by account. Nothing is probed while docker is
 /// unqueryable, and a seat whose probe gave no reading is simply absent.
+///
+/// The order is the seat list rotated to begin at `start`. A pass that spends
+/// its budget before reaching every seat reports where it stopped
+/// ([`ProbePass::next_start`]), so a seat the budget skips is first in line on
+/// the next pass instead of starving behind the same seats every time (#16472).
 fn probe_readings(
     seats: &[Seat],
     snapshot: &Snapshot,
     probe: &(dyn Fn(&str) -> Option<SeatReading> + Sync),
     budget: Duration,
-) -> HashMap<String, SeatReading> {
-    let running: Vec<&Seat> = seats
-        .iter()
-        .filter(|seat| snapshot.state_of(&seat.container) == Some(SessionState::Running))
+    start: usize,
+) -> ProbePass {
+    let start = if seats.is_empty() {
+        0
+    } else {
+        start % seats.len()
+    };
+    let running: Vec<usize> = (0..seats.len())
+        .map(|offset| (start + offset) % seats.len())
+        .filter(|&index| snapshot.state_of(&seats[index].container) == Some(SessionState::Running))
         .collect();
     let started = Instant::now();
     let mut readings = HashMap::new();
+    let mut attempted = 0;
     for batch in running.chunks(PROBE_PARALLEL) {
         if started.elapsed() >= budget {
             break;
         }
+        attempted += batch.len();
         std::thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .iter()
-                .map(|seat| (*seat, scope.spawn(|| probe(&seat.container))))
+                .map(|&index| {
+                    let seat = &seats[index];
+                    (seat, scope.spawn(|| probe(&seat.container)))
+                })
                 .collect();
             for (seat, handle) in handles {
                 if let Some(reading) = handle.join().ok().flatten() {
@@ -597,7 +624,69 @@ fn probe_readings(
             }
         });
     }
-    readings
+    ProbePass {
+        readings,
+        next_start: running.get(attempted).copied().unwrap_or(start),
+    }
+}
+
+/// Where the next watch pass begins probing (see [`probe_readings`]).
+static PROBE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// The plan-headroom observations a pass's live readings establish (#16472),
+/// one per account, name-sorted. A reading counts only when it **measured**
+/// quota with no window at its ceiling: a timeout, a signed-out seat, an
+/// unreadable reply or a still-constrained window yields nothing, so the hold
+/// stays. Pure.
+#[must_use]
+pub fn headroom_releases(
+    readings: &HashMap<String, SeatReading>,
+    now: DateTime<Utc>,
+) -> Vec<CodexQuotaRelease> {
+    let mut releases: Vec<CodexQuotaRelease> = readings
+        .iter()
+        .filter_map(|(account, reading)| {
+            let ProbeOutcome::Measured(snapshot) = &reading.outcome else {
+                return None;
+            };
+            Some(CodexQuotaRelease {
+                name: account.clone(),
+                observed_at: codex_check::headroom_observed_at(snapshot, now)?,
+            })
+        })
+        .collect();
+    releases.sort_by(|a, b| a.name.cmp(&b.name));
+    releases
+}
+
+/// Lift the plan-exhaustion holds the pass's live readings contradict, in
+/// every registered workspace (#16472). One reading per account per host
+/// serves every workspace: the seat is probed once however many roots list
+/// it, and a root with nothing to release is not rewritten. Returns the
+/// number of holds cleared.
+fn release_held_accounts(
+    root: &Path,
+    readings: &HashMap<String, SeatReading>,
+    now: DateTime<Utc>,
+) -> usize {
+    let releases = headroom_releases(readings, now);
+    if releases.is_empty() {
+        return 0;
+    }
+    let roots = health::codex_health_roots(root);
+    let cleared = health::apply_codex_releases_across(
+        &roots,
+        &releases,
+        health::SESSION_WATCH_RELEASE_PROVENANCE,
+        u64::try_from(now.timestamp()).unwrap_or(0),
+    );
+    if cleared > 0 {
+        log::info!(
+            "session: a live seat reading released {cleared} plan-exhaustion hold(s) across {}              workspace(s)",
+            roots.len()
+        );
+    }
+    cleared
 }
 
 /// What one pass leaves for the collector to export.
@@ -780,12 +869,18 @@ fn watch_pass(root: &Path) {
     }
     // The signals (#15292) do not need docker, so they publish through an
     // outage; only the in-container probes do.
-    let readings = probe_readings(
+    let probed = probe_readings(
         &seats,
         &snapshot,
         &|container| codex_probe::probe_seat(&ProcessProbeTransport, container, Utc::now()),
         PROBE_BUDGET,
+        PROBE_CURSOR.load(Ordering::Relaxed),
     );
+    PROBE_CURSOR.store(probed.next_start, Ordering::Relaxed);
+    let readings = probed.readings;
+    // The live reading is the one measurement of a held seat's quota: a held
+    // account runs no step, so its rollout snapshot cannot change (#16472).
+    release_held_accounts(root, &readings, Utc::now());
     let signals = seat_signals(&seats, &readings, &Readers::real(), Utc::now());
     *LAST
         .lock()
@@ -1606,7 +1701,7 @@ mod tests {
             (container == "c-up")
                 .then(|| parse_probe_replies(r#"{"id":2,"result":{"account":{}}}"#, clock()))
         };
-        let readings = probe_readings(&seats, &snap, &probe, Duration::from_secs(60));
+        let readings = probe_readings(&seats, &snap, &probe, Duration::from_secs(60), 0).readings;
         let mut called = calls.into_inner().unwrap();
         called.sort();
         assert_eq!(called, ["c-flaky", "c-up"]);
@@ -1617,8 +1712,9 @@ mod tests {
             &gone,
             &|_: &str| panic!("docker is down"),
             Duration::from_secs(60),
+            0,
         );
-        assert!(none.is_empty(), "a docker outage probes nothing");
+        assert!(none.readings.is_empty(), "a docker outage probes nothing");
     }
 
     #[test]
@@ -1642,7 +1738,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
             None
         };
-        probe_readings(&seats, &available(&refs), &probe, Duration::from_millis(10));
+        probe_readings(&seats, &available(&refs), &probe, Duration::from_millis(10), 0);
         assert_eq!(calls.load(Ordering::SeqCst), PROBE_PARALLEL, "the second batch never started");
     }
 
@@ -1674,5 +1770,161 @@ mod tests {
         }
         *last.lock().unwrap() = None;
         assert!(fresh_points(&last).is_empty());
+    }
+
+    // -------------------------------------------------------------
+    // #16472: a live seat reading releases a stale plan-exhaustion hold.
+    // -------------------------------------------------------------
+
+    fn rate_limits(five_hour: f64, weekly: f64) -> String {
+        format!(
+            r#"{{"rateLimits":{{"primary":{{"usedPercent":{five_hour},"windowDurationMins":300,"resetsAt":{}}},"secondary":{{"usedPercent":{weekly},"windowDurationMins":10080,"resetsAt":{}}}}}}}"#,
+            NOW_SECS + 1_000,
+            NOW_SECS + 5_000
+        )
+    }
+
+    fn live(five_hour: f64, weekly: f64) -> SeatReading {
+        reading(r#"{"account":{"type":"chatgpt"}}"#, &rate_limits(five_hour, weekly))
+    }
+
+    fn epoch() -> u64 {
+        u64::try_from(NOW_SECS).unwrap()
+    }
+
+    /// A workspace whose health holds `agent-1` for plan exhaustion, learned
+    /// 100 s before the reading (a stale rollout snapshot).
+    fn held_workspace() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        health::record_terminal_for_class_with_reset_at(
+            root.path(),
+            &crate::tokens_pool::account_registry::AccountId {
+                provider: crate::tokens_pool::AccountProvider::Codex,
+                name: "agent-1".to_string(),
+            },
+            health::TerminalClassification::TokenExhausted,
+            None,
+            Some(epoch() + 400_000),
+            "adapter_v1",
+            epoch() - 100,
+        )
+        .unwrap();
+        root
+    }
+
+    fn eligible(root: &Path) -> bool {
+        health::account_health(
+            root,
+            &crate::tokens_pool::account_registry::AccountId {
+                provider: crate::tokens_pool::AccountProvider::Codex,
+                name: "agent-1".to_string(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .is_eligible_at(epoch())
+    }
+
+    #[test]
+    fn only_a_measured_unconstrained_reading_is_headroom() {
+        let readings = |reading: SeatReading| HashMap::from([("agent-1".to_string(), reading)]);
+        assert_eq!(
+            headroom_releases(&readings(live(0.0, 0.0)), clock()),
+            [CodexQuotaRelease {
+                name: "agent-1".into(),
+                observed_at: epoch(),
+            }]
+        );
+        // A still-constrained window, either of the two, is not headroom.
+        assert!(headroom_releases(&readings(live(0.0, 100.0)), clock()).is_empty());
+        assert!(headroom_releases(&readings(live(100.0, 0.0)), clock()).is_empty());
+        // Neither is a failed, timed-out or signed-out measurement.
+        let failed = SeatReading::from_outcome(ProbeOutcome::Failed("probe_timed_out"));
+        assert!(headroom_releases(&readings(failed), clock()).is_empty());
+        let out = reading(r#"{"account":null}"#, &rate_limits(0.0, 0.0));
+        assert!(headroom_releases(&readings(out), clock()).is_empty());
+    }
+
+    /// One seat held in two local workspaces: one reading, one provider read,
+    /// and both become eligible before the stored cooldown; the failure
+    /// modes preserve the hold (#16472 AC1/AC3).
+    #[test]
+    fn one_live_reading_releases_the_seat_in_every_workspace() {
+        let seats = vec![Seat {
+            account: "agent-1".into(),
+            container: "c-1".into(),
+            profiles: vec![],
+        }];
+        let snap = available(&[("c-1", SessionState::Running)]);
+        let one = held_workspace();
+        let two = held_workspace();
+        let roots = vec![one.path().to_path_buf(), two.path().to_path_buf()];
+        assert!(!eligible(one.path()) && !eligible(two.path()));
+
+        let run = |reading: Option<SeatReading>| {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let probe = |_: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                reading.clone()
+            };
+            let pass = probe_readings(&seats, &snap, &probe, Duration::from_secs(60), 0);
+            health::apply_codex_releases_across(
+                &roots,
+                &headroom_releases(&pass.readings, clock()),
+                health::SESSION_WATCH_RELEASE_PROVENANCE,
+                epoch(),
+            );
+            calls.load(Ordering::SeqCst)
+        };
+        // Timeout (no reading), a failed read and a still-exhausted quota.
+        for preserved in [
+            None,
+            Some(SeatReading::from_outcome(ProbeOutcome::Failed("probe_timed_out"))),
+            Some(live(0.0, 100.0)),
+        ] {
+            assert_eq!(run(preserved), 1);
+            assert!(!eligible(one.path()) && !eligible(two.path()), "the hold is preserved");
+        }
+        assert_eq!(run(Some(live(0.0, 0.0))), 1, "workspace count adds no provider reads");
+        assert!(eligible(one.path()) && eligible(two.path()));
+    }
+
+    /// A pass that spends its budget remembers where it stopped, so the seat
+    /// it skipped is the first probed next time (#16472).
+    #[test]
+    fn a_budget_limited_pass_gives_the_skipped_seats_the_next_turn() {
+        let seats: Vec<Seat> = (0..PROBE_PARALLEL + 2)
+            .map(|i| Seat {
+                account: format!("a{i}"),
+                container: format!("c{i}"),
+                profiles: vec![],
+            })
+            .collect();
+        let states: Vec<(String, SessionState)> = seats
+            .iter()
+            .map(|s| (s.container.clone(), SessionState::Running))
+            .collect();
+        let refs: Vec<(&str, SessionState)> =
+            states.iter().map(|(c, s)| (c.as_str(), *s)).collect();
+        let snap = available(&refs);
+        let first_batch = Mutex::new(Vec::new());
+        let probe = |container: &str| {
+            first_batch.lock().unwrap().push(container.to_string());
+            std::thread::sleep(Duration::from_millis(30));
+            None
+        };
+        let tight = Duration::from_millis(10);
+        let pass = probe_readings(&seats, &snap, &probe, tight, 0);
+        assert_eq!(pass.next_start, PROBE_PARALLEL, "the first skipped seat is next");
+        first_batch.lock().unwrap().clear();
+        probe_readings(&seats, &snap, &probe, tight, pass.next_start);
+        let mut probed = first_batch.into_inner().unwrap();
+        assert!(probed.contains(&format!("c{PROBE_PARALLEL}")), "it goes first now: {probed:?}");
+        probed.sort();
+        probed.dedup();
+        assert_eq!(probed.len(), PROBE_PARALLEL);
+        // A pass that reaches every seat starts where it began.
+        let all = probe_readings(&seats, &snap, &|_: &str| None, Duration::from_secs(60), 1);
+        assert_eq!(all.next_start, 1);
     }
 }
