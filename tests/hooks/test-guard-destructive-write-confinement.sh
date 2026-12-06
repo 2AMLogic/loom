@@ -3042,6 +3042,129 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16964: a `pushd` / `popd` word on a QUOTED CONTINUATION line is data,
+# not the builtin, and must not run the write-confinement cwd tracker.
+#
+# qsplit() ends a segment at a newline inside a quoted word and
+# nl_cont_flags() marks the segment after it in contseg[]. The `cd`
+# classifier already refuses those segments (cdk is "" there); the `popd`
+# arm and the `pushd` test consulted testseg[] only. So a data line that is
+# exactly the word `popd` popped the tracked cwd:
+#
+#   cwd = the linked worktree, bash really in MAIN (`pushd "MAIN"` ran; the
+#   popd line is printf data):
+#     pushd "MAIN" >/dev/null; printf "a<NL>popd<NL>b" >/dev/null; echo x > f.txt
+#   ALLOWED, and bash 5.2.21 writes MAIN/f.txt. Its mirror from the main
+#   checkout (`pushd /tmp >/dev/null; printf "a<NL>popd<NL>b" >/dev/null;
+#   echo x > f.txt`) DENIED a write that lands in /tmp.
+#
+# Every line break inside the printf words below is a REAL newline within
+# ONE quoted word. Verdicts probed on origin/main @ 6063cb6e2: the rows in
+# sections 1 and 2 had the opposite verdict there; every control already
+# had the verdict pinned below. A REAL `popd` line -- its newline outside
+# any quote is a command separator -- stays tracked.
+_C16964_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The issue's first reproduction: the guard cwd is the linked worktree,
+#    bash is in MAIN. The relative write denies and names the target.
+assert_deny_reason_matches "write-confinement (#16964): CWD=linked worktree, a popd word on a quoted continuation line is data: echo > f.txt after pushd \"MAIN\" denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+popd
+b\" >/dev/null; echo x > f.txt" \
+    "write to '$_C16964_MAIN_RE/f\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16964): CWD=linked worktree, same data line with cp: denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+popd
+b\" >/dev/null; cp /tmp/a.sh rel.txt" \
+    "write to '$_C16964_MAIN_RE/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16964): CWD=linked worktree and LOOM_WORKTREE_PATH pinned to it: the reproduction denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+popd
+b\" >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+# Word shapes of the same data line.
+assert_deny "write-confinement (#16964): CWD=linked worktree, the quoted word is the printf format with no redirect: denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+popd
+b\"; echo x > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16964): CWD=linked worktree, the quoted word is a printf '%s' argument: denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf '%s' \"a
+popd
+b\" >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16964): CWD=linked worktree, the quoted word is single-quoted: denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf '%s' 'a
+popd
+b' >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+# The data popd also popped the pushd STACK: a later real pushd / popd
+# pair then restored the worktree cwd while bash is back in MAIN.
+assert_deny "write-confinement (#16964): CWD=linked worktree, the data popd no longer pops the pushd stack: a real pushd / popd pair ends in MAIN and denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+popd
+b\" >/dev/null; pushd /tmp >/dev/null; popd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+
+# 2. The issue's second reproduction: the guard cwd is the main checkout,
+#    bash is in /tmp (pushd /tmp ran; the popd line is printf data). The
+#    relative write lands outside the repo and allows, like its control.
+assert_allow "write-confinement (#16964): CWD=main checkout, a popd word on a quoted continuation line is data: echo > f.txt after pushd /tmp allows" \
+    "pushd /tmp >/dev/null; printf \"a
+popd
+b\" >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16964): CWD=main checkout, same data line with cp: allows" \
+    "pushd /tmp >/dev/null; printf \"a
+popd
+b\" >/dev/null; cp /tmp/a.sh rel.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16964): CWD=main checkout, the quoted word is single-quoted: allows" \
+    "pushd /tmp >/dev/null; printf '%s' 'a
+popd
+b' >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16964): CWD=main checkout, the data popd no longer pops the pushd stack: a real pushd / popd pair ends in /tmp and allows" \
+    "pushd /tmp >/dev/null; printf \"a
+popd
+b\" >/dev/null; pushd $WT_LINKED_DIR >/dev/null; popd >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
+
+# 3. Controls. The issue's own two first.
+assert_deny "write-confinement (#16964 control): CWD=linked worktree, pushd \"MAIN\" then echo > f.txt with no data popd denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16964 control): CWD=main checkout, pushd /tmp then echo > f.txt with no data popd allows" \
+    "pushd /tmp >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16964 control): CWD=linked worktree, same data line but the target is absolute inside the worktree: allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+popd
+b\" >/dev/null; echo x > $WT_LINKED_DIR/f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16964 control): CWD=linked worktree, another word on the quoted continuation line leaves the cwd in MAIN: denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+zzz
+b\" >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16964 control): CWD=linked worktree, the closing quote on the data line makes popd\" one token: denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf '%s' \"a
+popd\" >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16964 control): CWD=main checkout, a pushd DIR word on a quoted continuation line is data too: denies" \
+    "printf \"a
+pushd /tmp
+b\" >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16964 control): CWD=linked worktree, a popd line inside a heredoc body is masked, the cwd stays in MAIN: denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; cat <<EOF
+popd
+EOF
+echo x > f.txt" "$WT_LINKED_DIR"
+# A REAL popd line (its newline outside any quote) is still tracked, so the
+# fix did not switch the arm off.
+assert_allow "write-confinement (#16964 control): CWD=linked worktree, a REAL popd line (unquoted newline) after pushd \"MAIN\" restores the worktree cwd: allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf a
+popd
+b >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16964 control): CWD=linked worktree, a REAL popd after the data popd restores the worktree cwd: allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; printf \"a
+popd
+b\" >/dev/null; popd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16964 control): CWD=main checkout, a REAL popd line over an empty stack changes nothing: denies" \
+    "printf \"a
+popd
+b\" >/dev/null; popd >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16964 control): CWD=main checkout, a REAL pushd DIR line (unquoted newline) is still tracked: allows" \
+    "printf a
+pushd /tmp
+echo x > f.txt" "$WT_REPO_LINKED"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
