@@ -54,7 +54,7 @@ pub fn is_agent_comm(comm: &str) -> bool {
         || comm.starts_with("codex")
         || comm.starts_with("opencode")
         || comm.starts_with("kimi")
-        || comm == "pi"
+        || matches!(comm, "pi" | "aider" | "gemini" | "agy")
 }
 
 fn since(now: SystemTime, t: SystemTime) -> Option<u64> {
@@ -295,6 +295,9 @@ mod tests {
             "opencode",
             "kimi",
             "pi",
+            "aider",
+            "gemini",
+            "agy",
         ] {
             assert!(is_agent_comm(comm), "{comm} is an agent");
         }

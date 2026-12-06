@@ -194,16 +194,23 @@ loom_agent_scope_wrap() {
     local _probe_unit="loom-agent-probe-$$-${RANDOM}${RANDOM}.scope"
     local _scope_props=(--slice="$_slice")
 
+    # systemd 258 expands environment references in scope argv by default.
+    # Ask the local runner's option parser so older runners keep their scope.
+    local _scope_cmd=(systemd-run --user --scope --quiet)
+    if systemd-run --expand-environment=no --version >/dev/null 2>&1; then
+        _scope_cmd+=(--expand-environment=no)
+    fi
+
     # Probe with a trivial `true` first: a real scope create + teardown, so a
     # host that rejects the properties above (the "cpu" or "memory" controller
     # not delegated to the user manager) is detected here rather than by
     # replacing this process with a failing `systemd-run` at the real exec.
-    if systemd-run --user --scope --quiet --unit="$_probe_unit" "${_scope_props[@]}" "${_props[@]}" -- true >/dev/null 2>&1; then
-        LOOM_AGENT_SCOPE_WRAP=(systemd-run --user --scope --quiet --unit="$_unit" "${_scope_props[@]}" "${_props[@]}" --)
+    if "${_scope_cmd[@]}" --unit="$_probe_unit" "${_scope_props[@]}" "${_props[@]}" -- true >/dev/null 2>&1; then
+        LOOM_AGENT_SCOPE_WRAP=("${_scope_cmd[@]}" --unit="$_unit" "${_scope_props[@]}" "${_props[@]}" --)
         LOOM_AGENT_SCOPE_OUTCOME="enforced"
         LOOM_AGENT_SCOPE_UNIT_NAME="$_unit"
-    elif systemd-run --user --scope --quiet "${_props[@]}" -- true >/dev/null 2>&1; then
-        LOOM_AGENT_SCOPE_WRAP=(systemd-run --user --scope --quiet "${_props[@]}" --)
+    elif "${_scope_cmd[@]}" "${_props[@]}" -- true >/dev/null 2>&1; then
+        LOOM_AGENT_SCOPE_WRAP=("${_scope_cmd[@]}" "${_props[@]}" --)
         LOOM_AGENT_SCOPE_OUTCOME="unnamed"
     else
         LOOM_AGENT_SCOPE_OUTCOME="probe-failed"

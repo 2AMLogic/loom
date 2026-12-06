@@ -33,16 +33,33 @@ DAEMON_LOG="$T/daemon.log"
 # Stub systemd-run: records its argv, then either fails on request (a host
 # that rejects the probe / the slice) or execs its command like the real
 # `--scope` does — in place, same pid, same process group.
-cat >"$T/bin/systemd-run" <<STUB
+export SYSTEMD_RUN_LOG
+cat >"$T/bin/systemd-run" <<'STUB'
 #!/usr/bin/env bash
-echo "\$*" >>"$SYSTEMD_RUN_LOG"
-if [[ "\${STUB_REJECT_SLICE:-}" == "1" ]]; then
-    for a in "\$@"; do [[ "\$a" == --slice=* ]] && exit 1; done
+if [[ "$*" == "--expand-environment=no --version" ]]; then
+    [[ "${STUB_OLD_SYSTEMD:-0}" == 0 ]]
+    exit $?
 fi
-if [[ "\${STUB_FAIL_PROBES:-}" == "1" && "\${!#}" == "true" ]]; then exit 1; fi
-while [[ \$# -gt 0 && "\$1" != "--" ]]; do shift; done
+echo "$*" >>"$SYSTEMD_RUN_LOG"
+expand=1
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    case "$1" in
+        --expand-environment=no)
+            [[ "${STUB_OLD_SYSTEMD:-0}" == 0 ]] || exit 1
+            expand=0 ;;
+        --slice=*) [[ "${STUB_REJECT_SLICE:-0}" == 0 ]] || exit 1 ;;
+    esac
+    shift
+done
 shift
-exec "\$@"
+if [[ "${STUB_FAIL_PROBES:-}" == 1 && "$1" == true ]]; then exit 1; fi
+# Model v258's default for the one variable used by the literal-argv case.
+args=("$@")
+if [[ "${STUB_OLD_SYSTEMD:-0}" == 0 && "$expand" == 1 ]]; then
+    ref='${SCOPE_EXAMPLE}'
+    args=("${args[@]//"$ref"/${SCOPE_EXAMPLE:-}}")
+fi
+exec "${args[@]}"
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/systemctl"
 # Stub daemon: answers ram-scope-limit per STUB_MEM_RC / STUB_MEM_OUT and
@@ -61,7 +78,11 @@ fi
 exit 0
 STUB
 # Fake tier-3 CLI: proves it ran, and whether the unit name leaked to it.
-printf '#!/usr/bin/env bash\necho "fake-cli ran scope-unit=${LOOM_AGENT_SCOPE_UNIT:-unset}"\n' >"$T/bin/fake-cli"
+cat >"$T/bin/fake-cli" <<'MOCK'
+#!/usr/bin/env bash
+echo "fake-cli ran scope-unit=${LOOM_AGENT_SCOPE_UNIT:-unset}"
+printf 'arg=<%s>\n' "$@"
+MOCK
 # Fake codex (test-spawn-codex-sandbox-noop.sh's): final message on stdout,
 # exit \$MOCK_RC.
 cat >"$T/bin/codex" <<'MOCK'
@@ -85,7 +106,7 @@ generic_headless() {
     env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
         LOOM_GENERIC_CLI_BIN=fake-cli LOOM_GENERIC_PROMPT_FLAG=--message LOOM_SWEEP_NICE=0 \
         LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
-        "$SCRIPTS_DIR/spawn-generic.sh" -p hi 2>&1
+        "$SCRIPTS_DIR/spawn-generic.sh" -p "${GENERIC_PROMPT:-hi}" 2>&1
 }
 generic_interactive() {
     reset_logs
@@ -114,6 +135,20 @@ else bad "outcome log: $OUT"; fi
 if grep -q -- "ram-scope-limit --workspace $WS --probe" "$DAEMON_LOG"; then
     ok "MemoryMax comes from loom-daemon ram-scope-limit, asked for this workspace"
 else bad "ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
+
+# A prompt containing an environment reference must reach the CLI literally.
+# Exercise both scope shapes and a runner too old to accept the opt-out.
+for reject_slice in 0 1; do
+    for old_systemd in 0 1; do
+        prompt='Explain the literal ${SCOPE_EXAMPLE}.'
+        OUT="$(GENERIC_PROMPT="$prompt" generic_headless SCOPE_EXAMPLE=expanded LOOM_SYSTEMD_FORCE=1 \
+            STUB_REJECT_SLICE="$reject_slice" STUB_OLD_SYSTEMD="$old_systemd")"
+        FINAL="$(last_call)"
+        if [[ "$FINAL" == *"-- fake-cli --message $prompt" && "$OUT" == *"arg=<$prompt>"* ]]; then
+            ok "literal prompt delivered in scope (reject_slice=$reject_slice old_systemd=$old_systemd)"
+        else bad "literal prompt (reject_slice=$reject_slice old_systemd=$old_systemd): $FINAL / $OUT"; fi
+    done
+done
 
 OUT="$(generic_interactive STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1)"
 FINAL="$(last_call)"

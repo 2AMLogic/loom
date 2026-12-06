@@ -35,6 +35,8 @@ use super::nonempty_env;
 /// The slice every agent scope lives under, as `spawn-claude.sh` names it.
 const AGENTS_SLICE: &str = crate::ram_peaks::AGENTS_SLICE;
 
+const LITERAL_ARGV: &str = "--expand-environment=no";
+
 const NO_MANAGER: &str = "spawn-worker: no scope — no reachable systemd --user manager on this host; the harness is not memory-contained (issue #16272)";
 
 /// The wrap decided for one launch.
@@ -142,7 +144,7 @@ fn scope_on_host(root: &Path) -> Scope {
     // (`MemoryMax=4096M (auto: …)` / `no MemoryMax (…)`); it is reused
     // verbatim rather than paraphrased, so the spawn log says the same thing
     // `loom-daemon ram-scope-limit` would.
-    let (props, memory) = match decision.limit_mb {
+    let (mut scope_args, memory) = match decision.limit_mb {
         // Refused on the throwaway scope (memory controller not delegated?):
         // unlimited, exactly as before #11094, and said out loud.
         Some(_) if decision.probe_rejected => (
@@ -156,10 +158,20 @@ fn scope_on_host(root: &Path) -> Scope {
         Some(mb) => (props(Some(mb)), decision.description.clone()),
         None => (props(None), decision.description),
     };
+    // v258 expands environment references in scope argv by default. Check the
+    // runner's parser without creating a scope; pre-v254 runners lack the flag.
+    let option_probe = [
+        "systemd-run".into(),
+        LITERAL_ARGV.into(),
+        "--version".into(),
+    ];
+    if probe(&option_probe).is_ok() {
+        scope_args.push(LITERAL_ARGV.into());
+    }
     let pid = std::process::id();
     let unit = unit_name(std::env::var_os("LOOM_AGENT_SCOPE_UNIT").as_deref(), pid, &suffix());
     let probe_unit = probe_unit_name(pid, &suffix());
-    probe_scope(&props, &memory, &unit, &probe_unit, probe)
+    probe_scope(&scope_args, &memory, &unit, &probe_unit, probe)
 }
 
 /// Probe what systemd accepts on this host and build the final wrap.
@@ -269,10 +281,7 @@ fn systemd_run(head: &[&str], props: &[String], command: Option<&str>) -> Vec<Os
     argv
 }
 
-/// Run a throwaway scope (`… -- true`): a real scope create + teardown, so a
-/// host that rejects the properties is detected here rather than by a failing
-/// `systemd-run` in place of the harness. `Err` carries the first line of its
-/// stderr — or why it could not run — for the spawn log.
+/// Run a systemd-run capability probe. Preserve its first stderr line on failure.
 fn probe(argv: &[OsString]) -> Result<(), String> {
     let output = Command::new(&argv[0])
         .args(&argv[1..])

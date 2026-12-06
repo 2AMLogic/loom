@@ -96,6 +96,8 @@ impl Harness {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.name().into());
         let mut command = agent_scope::command_for(scope_prefix, &bin);
+        // The daemon assigned this unit to this launch. A nested worker needs its own.
+        command.env_remove("LOOM_AGENT_SCOPE_UNIT");
         let cwd = std::env::current_dir().map_err(|e| LaunchError::config(e.to_string()))?;
         command.env("PWD", &cwd);
         // #15455: this pid owns the session for as long as the launch lasts —
