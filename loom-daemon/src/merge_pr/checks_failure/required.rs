@@ -36,12 +36,14 @@
 //!
 //! A context's evidence is every check run AND every commit status bearing its
 //! name (a required context may be either). Check runs of one name: any run
-//! not yet `completed` makes the context pending (a re-run in flight supersedes
-//! the run it replaces); otherwise the latest run by `started_at` decides, with
-//! `success`/`neutral`/`skipped` green — the conclusions GitHub's branch
-//! protection accepts — and every other conclusion red (an unrecognised one is
-//! not evidence of success). Statuses: `success` green, `pending` pending,
-//! anything else red. Across sources the worst state wins.
+//! not yet settled per [`crate::merge_pr::check_runs_rollup::is_settled`]
+//! (#13758 / #15371: `status == "completed"`, or a string `conclusion` plus a
+//! non-null `completed_at`) makes the context pending (a re-run in flight
+//! supersedes the run it replaces); otherwise the latest run by `started_at`
+//! decides, with `success`/`neutral`/`skipped` green — the conclusions GitHub's
+//! branch protection accepts — and every other conclusion red (an unrecognised
+//! one is not evidence of success). Statuses: `success` green, `pending`
+//! pending, anything else red. Across sources the worst state wins.
 
 use std::collections::BTreeSet;
 
@@ -59,7 +61,7 @@ pub const HOLD: &str = "LOOM-REQUIRED-CHECKS-HOLD";
 pub const UNREADABLE: &str = "LOOM-REQUIRED-CHECKS-UNREADABLE";
 
 /// Check-run conclusions branch protection accepts for a required check.
-const GREEN_CONCLUSIONS: &[&str] = &["success", "neutral", "skipped"];
+pub(crate) const GREEN_CONCLUSIONS: &[&str] = &["success", "neutral", "skipped"];
 
 /// One required context's state on the head being merged.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,6 +80,10 @@ pub enum State {
 pub struct Status {
     pub context: String,
     pub state: String,
+    /// When the status was reported; `None` when the payload omitted it. The
+    /// `--release-hold` stale-check guard (#16144) compares it against the
+    /// base tip's commit time for a required context only a status proves.
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `(context, detail)` pairs, sorted by context.
@@ -105,7 +111,7 @@ fn from_check_runs(runs: &[&CheckRun]) -> Option<State> {
     if runs.is_empty() {
         return None;
     }
-    if let Some(r) = runs.iter().find(|r| r.status != "completed") {
+    if let Some(r) = runs.iter().find(|r| !r.settled) {
         return Some(State::Pending(r.status.clone()));
     }
     let latest = runs.iter().max_by_key(|r| r.started_at)?;
@@ -209,6 +215,34 @@ Unknown is not success: nothing was merged; re-attempt once they report.",
     )
 }
 
+/// Stderr diagnostics for required check-run rows that settled via a string
+/// `conclusion` and `completed_at` while GitHub left `status` at something
+/// other than `"completed"` (#15371).
+#[must_use]
+pub fn status_disagreements(
+    pr: &str,
+    sha: &str,
+    required: &[String],
+    runs: &[CheckRun],
+) -> Vec<String> {
+    let required: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    runs.iter()
+        .filter(|r| required.contains(r.name.as_str()) && r.settled && r.status != "completed")
+        .map(|r| {
+            let status = if r.status.is_empty() {
+                "<missing>"
+            } else {
+                r.status.as_str()
+            };
+            let conclusion = r.conclusion.as_deref().unwrap_or("<none>");
+            format!(
+                "required-checks: PR #{pr} head {sha}: required check `{}` reported status `{status}` with conclusion `{conclusion}` and completed_at set; treating as settled (#15371).",
+                r.name
+            )
+        })
+        .collect()
+}
+
 /// The audit comment a real merge posts for an `--allow-red-required` override.
 #[must_use]
 pub fn bypass_comment(pr: &str, sha: &str, bypassed: &Named) -> String {
@@ -236,35 +270,49 @@ pub fn parse_statuses(combined: &Value) -> Result<Vec<Status>, String> {
     arr.iter()
         .map(|s| {
             let f = |k: &str| s.get(k).and_then(Value::as_str).map(String::from);
+            let created_at = match s.get("created_at").and_then(Value::as_str) {
+                Some(t) if !t.is_empty() => Some(
+                    chrono::DateTime::parse_from_rfc3339(t)
+                        .map_err(|e| format!("bad created_at {t:?}: {e}"))?
+                        .with_timezone(&chrono::Utc),
+                ),
+                _ => None,
+            };
             Ok(Status {
                 context: f("context").ok_or("a status has no string `context`")?,
                 state: f("state").ok_or("a status has no string `state`")?,
+                created_at,
             })
         })
         .collect()
 }
 
-/// `[{name, status, conclusion, started_at}]` rows (the `--from-stdin` shape)
-/// as [`CheckRun`]s.
+/// `[{name, status, conclusion, started_at, completed_at?}]` rows (the
+/// `--from-stdin` shape) as [`CheckRun`]s, evaluating settlement via
+/// [`crate::merge_pr::check_runs_rollup::is_settled`] (#15371).
 pub fn parse_check_runs(rows: &Value) -> Result<Vec<CheckRun>, String> {
     rows.as_array()
         .ok_or("`check_runs` is not an array")?
         .iter()
         .map(|v| {
             let s = |k: &str| v.get(k).and_then(Value::as_str);
-            let started_at = match s("started_at") {
-                Some(t) if !t.is_empty() => Some(
-                    chrono::DateTime::parse_from_rfc3339(t)
-                        .map_err(|e| format!("bad started_at {t:?}: {e}"))?
-                        .with_timezone(&chrono::Utc),
-                ),
-                _ => None,
+            let time = |k: &str| -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+                match s(k) {
+                    Some(t) if !t.is_empty() => Ok(Some(
+                        chrono::DateTime::parse_from_rfc3339(t)
+                            .map_err(|e| format!("bad {k} {t:?}: {e}"))?
+                            .with_timezone(&chrono::Utc),
+                    )),
+                    _ => Ok(None),
+                }
             };
             Ok(CheckRun {
                 name: s("name").ok_or("a check run has no string `name`")?.into(),
                 status: s("status").unwrap_or_default().into(),
+                settled: crate::merge_pr::check_runs_rollup::is_settled(v),
                 conclusion: s("conclusion").map(String::from),
-                started_at,
+                started_at: time("started_at")?,
+                completed_at: time("completed_at")?,
             })
         })
         .collect()
@@ -277,17 +325,24 @@ pub type Inputs = (Vec<String>, Vec<CheckRun>, Vec<Status>);
 /// protection, the same lookup the freshness guard uses), the head's check
 /// runs (paginated, short reads refused) and its combined commit status.
 pub fn live_inputs(nwo: &str, base_ref: &str, sha: &str) -> Result<Inputs, String> {
+    live_inputs_with(&crate::gh_invocation::gh_bin(), nwo, base_ref, sha)
+}
+
+/// [`live_inputs`], parameterized on the `gh` binary so a caller's tests can
+/// inject a stub without a process-global `LOOM_GH_BIN` (which races across
+/// parallel test threads). The `--release-hold` stale-check guard
+/// ([`crate::merge_pr::hold_release`]) reads through here (#16144).
+pub fn live_inputs_with(gh: &str, nwo: &str, base_ref: &str, sha: &str) -> Result<Inputs, String> {
     let (required, notices) =
-        crate::merge_pr::stale_checks::fetch::required_contexts(nwo, base_ref)?;
+        crate::merge_pr::stale_checks::fetch::required_contexts_with(gh, nwo, base_ref)?;
     for n in notices {
         eprintln!("{n}");
     }
     if required.is_empty() {
         return Ok((required, Vec::new(), Vec::new()));
     }
-    let gh = crate::gh_invocation::gh_bin();
-    let runs = crate::merge_pr::stale_checks::fetch::fetch_check_runs(&gh, nwo, sha)?;
-    let raw = gh_get(&format!("repos/{nwo}/commits/{sha}/status?per_page=100"))?;
+    let runs = crate::merge_pr::stale_checks::fetch::fetch_check_runs(gh, nwo, sha)?;
+    let raw = gh_get(gh, &format!("repos/{nwo}/commits/{sha}/status?per_page=100"))?;
     let combined: Value =
         serde_json::from_str(&raw).map_err(|e| format!("unparseable combined status: {e}"))?;
     Ok((required, runs, parse_statuses(&combined)?))
@@ -296,14 +351,14 @@ pub fn live_inputs(nwo: &str, base_ref: &str, sha: &str) -> Result<Inputs, Strin
 /// `gh api <path>` (REST, read-only) through the counted `gh` facade. It
 /// lived in the deleted `ci_result` gate (#10444, #12063 slice 1) and keeps its
 /// ledger caller name so the operation inventory does not move.
-fn gh_get(path: &str) -> Result<String, String> {
+fn gh_get(gh: &str, path: &str) -> Result<String, String> {
     let out = crate::gh_invocation::GhInvocation::new(
         crate::gh_invocation::Operation::new("merge_guard.ci_result"),
         crate::gh_invocation::AccessIntent::Read,
         crate::gh_invocation::GhTarget::None,
         std::time::Duration::from_secs(60),
     )
-    .program(crate::gh_invocation::gh_bin())
+    .program(gh)
     .arg("api")
     .arg(path)
     .run();

@@ -97,7 +97,7 @@ impl SweepRegistry {
             return true;
         }
         if !self.config.skip_label_flip {
-            match self.restore_step_claim(item, role, sweep_id) {
+            match self.restore_step_claim(item, role, sweep_id, started_at) {
                 Ok(release) => log::info!(
                     "sweep_registry: {role} step {sweep_id} on #{item} ended — claim release: \
                      {release:?} (#11898)"

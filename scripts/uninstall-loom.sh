@@ -130,6 +130,23 @@ LOOM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/install/provision-daemon.sh
 source "$LOOM_ROOT/scripts/install/provision-daemon.sh"
 
+# Issue #15764: Step 6's `.claude/settings.json` hook filter recognizes Loom's
+# machine-level launcher command by the SAME marker the writer uses to
+# recognize its own wrappers (`_PHOOK_WRAPPER_MARKER`), so writer and stripper
+# cannot drift apart. Self-contained (functions and variables only), so
+# sourcing it here has no side effects.
+# shellcheck source=scripts/install/provision-hooks.sh
+source "$LOOM_ROOT/scripts/install/provision-hooks.sh"
+
+# Issue #16391: sourced unconditionally. It used to be sourced only inside the
+# manifest-based Step 2 branch, but the linked-install helpers it provides --
+# _has_symlink_ancestor_under, _parse_installed_files, _parse_installed_links
+# and the LOOM_MANAGED_LINK_DIRS table -- are needed by the --clean sweep, the
+# legacy heuristic fallback and Step 7 as much as by the manifest path. The file
+# defines functions and one table; sourcing it has no other side effect.
+# shellcheck source=scripts/install/manifest.sh
+source "$LOOM_ROOT/scripts/install/manifest.sh"
+
 # ANSI color codes
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -202,6 +219,49 @@ _is_repo_owned() {
 _is_shipped_by_defaults() {
   # $1 = repo-relative path under .loom/, e.g. ".loom/hooks/guard-destructive.sh"
   [[ -f "$LOOM_ROOT/defaults/${1#.loom/}" ]]
+}
+
+# ── Managed directory symlinks (linked install mode, issue #16391) ──────────
+#
+# A linked consumer holds some Loom-managed directories as directory symlinks
+# into a shared host install. `[[ -f "$TARGET_PATH/.loom/scripts/x.sh" ]]` is
+# TRUE through such a link, so every `[[ -f ]]`-gated `rm -f` below would
+# delete x.sh INSIDE the host install -- for every consumer on the host. The
+# rules, applied at every file-queueing and deletion site:
+#
+#   * a path with a symlinked ancestor under the repo root is never queued,
+#     removed or walked (_has_symlink_ancestor_under);
+#   * a file path that is itself a symlink is never handed to a file loop's
+#     `rm -f` (only managed DIRECTORY symlinks are unlinked, via REMOVE_LINKS);
+#   * a managed directory symlink (live OR dangling) is collected in
+#     REMOVE_LINKS -- from `.installed_links` in install-metadata.json and by
+#     looking at the managed directories on disk -- and unlinked in Step 5
+#     with `rm -f` on the link path itself, never `rm -rf`, never a trailing
+#     "/", never anything it points at.
+#
+# A repo that declared the directory its own in .loom/resync-ignore keeps its
+# link (same file, same exact-match semantics as _is_repo_owned above).
+
+# Queue a repo-relative managed DIRECTORY SYMLINK for removal, unless already
+# queued or declared repo-owned (then remembered as preserved, once).
+_queue_remove_link() {
+  local rel="$1" queued
+  [[ -n "$rel" ]] || return 0
+  for queued in ${REMOVE_LINKS[@]+"${REMOVE_LINKS[@]}"}; do
+    if [[ "$queued" == "$rel" ]]; then
+      return 0
+    fi
+  done
+  if _is_repo_owned "$rel"; then
+    for queued in ${PRESERVED_LINKS[@]+"${PRESERVED_LINKS[@]}"}; do
+      if [[ "$queued" == "$rel" ]]; then
+        return 0
+      fi
+    done
+    PRESERVED_LINKS+=("$rel")
+    return 0
+  fi
+  REMOVE_LINKS+=("$rel")
 }
 
 # Cleanup function called on error
@@ -301,7 +361,7 @@ success "Loom installation detected"
 is_loom_source_repo() {
   local path="$1"
   [[ -f "$path/.loom-source" ]] && return 0
-  [[ -d "$path/loom-daemon" && -d "$path/loom-api" && -d "$path/defaults" ]] && return 0
+  [[ -d "$path/loom-daemon" && -d "$path/defaults" ]] && return 0
   return 1
 }
 
@@ -339,6 +399,9 @@ REMOVE_FILES=()        # Files to definitely remove
 REMOVE_DIRS=()         # Directories to remove if empty after file removal
 UNKNOWN_FILES=()       # Files in Loom directories that don't match known patterns
 SMART_REMOVE_FILES=()  # Files needing smart removal (CLAUDE.md, AGENTS.md, .gitignore)
+REMOVE_LINKS=()        # Managed directory symlinks to unlink (linked install, #16391)
+PRESERVED_LINKS=()     # ... pinned in .loom/resync-ignore, so left in place
+LINKED_SKIPPED=()      # installed_files entries reached through a symlinked directory
 
 # Check if install-metadata.json has an installed_files manifest
 # If so, use it as the authoritative source instead of walking defaults/
@@ -355,11 +418,14 @@ fi
 
 if [[ "$USE_MANIFEST" == "true" ]]; then
   # ── Manifest-based removal (new path) ──────────────────────────────────
-  # Parse installed_files array from JSON using lightweight shell tools.
-  # Handles both single-line and multi-line JSON array formats.
-  # Extract the array content, split on commas, strip quotes.
-  MANIFEST_CONTENT=$(cat "$METADATA_FILE" | tr '\n' ' ')
-  INSTALLED_LIST=$(echo "$MANIFEST_CONTENT" | grep -o '"installed_files"[[:space:]]*:[[:space:]]*\[.*\]' | sed 's/.*\[//;s/\]//' | tr ',' '\n')
+  # Parse the installed_files array into exact repo-relative paths on a
+  # NUL-delimited stream (jq, python3 or a structural awk parser -- the same
+  # reader verify-install.sh uses, #16787; a path is read whole whatever
+  # brackets, quotes or newlines it contains). Issue #16391: the helper reads
+  # the array up to its OWN closing bracket, so a sibling "installed_links"
+  # array can never be mistaken for the file list -- the old `grep -o '\[.*\]'`
+  # was greedy to the LAST "]" and swallowed the link objects whenever both
+  # fields were present.
 
   # Issue #3492: compute the current Loom ownership boundary once. Every
   # manifest entry below is intersected against it; paths the previous
@@ -367,15 +433,11 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
   # ships are preserved with a warning rather than rm -f'd. Defends
   # against pre-#3450 manifests that captured consumer-authored
   # .claude/skills/**, .claude/commands/<non-loom>/**, etc.
-  # shellcheck source=scripts/install/manifest.sh
-  source "$LOOM_ROOT/scripts/install/manifest.sh"
   LOOM_OWNERSHIP_SET="$(_emit_loom_ownership_set)"
   PRESERVED_NOT_OWNED=()
   PRESERVED_DECLARED=()
 
-  while IFS= read -r file_path; do
-    # Trim whitespace and quotes
-    file_path=$(echo "$file_path" | sed 's/^[[:space:]]*"//;s/"[[:space:]]*$//')
+  while IFS= read -r -d '' file_path; do
     [[ -z "$file_path" ]] && continue
 
     # CLAUDE.md and AGENTS.md get smart removal (step 6), not direct removal
@@ -445,10 +507,30 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
       continue
     fi
 
-    if [[ -f "$TARGET_PATH/$file_path" ]]; then
+    # Linked install (#16391): an entry reached through a symlinked managed
+    # directory is not this repo's file -- `[[ -f ]]` below is TRUE through the
+    # link, and `rm -f` in Step 5 would delete it inside the shared host
+    # install. The link itself is unlinked instead (REMOVE_LINKS). A path that
+    # is itself a symlink is likewise never rm -f'd by a file loop.
+    if _has_symlink_ancestor_under "$TARGET_PATH" "$file_path"; then
+      LINKED_SKIPPED+=("$file_path")
+      continue
+    fi
+
+    if [[ ! -L "$TARGET_PATH/$file_path" && -f "$TARGET_PATH/$file_path" ]]; then
       REMOVE_FILES+=("$file_path")
     fi
-  done <<< "$INSTALLED_LIST"
+  done < <(_parse_installed_files "$METADATA_FILE")
+
+  if (( ${#LINKED_SKIPPED[@]} > 0 )); then
+    info "${#LINKED_SKIPPED[@]} installed_files entries sit behind a symlinked Loom directory (linked install); the link is unlinked instead and its target is left untouched"
+  fi
+
+  # Linked install (#16391): every managed directory symlink the previous
+  # install recorded is unlinked in Step 5 -- live or dangling.
+  while IFS= read -r -d '' link_path && IFS= read -r -d '' _; do
+    _queue_remove_link "$link_path"
+  done < <(_parse_installed_links "$METADATA_FILE")
 
   # Issue #3492: surface preserved paths so operators can audit their tree
   # for other pre-#3450 contamination. Single warning per file, no silent
@@ -543,6 +625,13 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
     LOOM_OWNED_DIRS=(".loom/roles" ".loom/scripts" ".loom/docs" ".loom/hooks")
     PRESERVED_REPO_OWNED=()
     for loom_dir in "${LOOM_OWNED_DIRS[@]}"; do
+      # Linked install (#16391): a symlinked managed directory is never walked
+      # -- the files behind the link belong to the shared host install, and
+      # --clean's "including unknown files" contract stops at the repo root.
+      # The link itself is unlinked instead (REMOVE_LINKS).
+      if [[ -L "$TARGET_PATH/$loom_dir" ]]; then
+        continue
+      fi
       [[ -d "$TARGET_PATH/$loom_dir" ]] || continue
       while IFS= read -r -d '' file; do
         rel_file="${file#$TARGET_PATH/}"
@@ -643,7 +732,10 @@ else
         continue
       fi
 
-      if [[ -f "$TARGET_PATH/$target_file" ]]; then
+      # Linked install (#16391): never queue a path reached through a
+      # symlinked directory, nor a path that is itself a symlink.
+      if [[ ! -L "$TARGET_PATH/$target_file" && -f "$TARGET_PATH/$target_file" ]] \
+          && ! _has_symlink_ancestor_under "$TARGET_PATH" "$target_file"; then
         REMOVE_FILES+=("$target_file")
       fi
     done < <(find -L "$DEFAULTS_PATH" -type f -print0 | sort -z)
@@ -653,12 +745,15 @@ else
   fi
 
   # 2. Add generated role .md files (correspond to .json files)
-  if [[ -d "$TARGET_PATH/.loom/roles" ]]; then
+  # Linked install (#16391): a symlinked .loom/roles is never globbed into --
+  # the trailing "/" would traverse the link and queue the host install's
+  # role files. The link itself is REMOVE_LINKS' business.
+  if [[ -d "$TARGET_PATH/.loom/roles" && ! -L "$TARGET_PATH/.loom/roles" ]]; then
     for json_file in "$TARGET_PATH/.loom/roles/"*.json; do
       [[ -f "$json_file" ]] || continue
       base_name=$(basename "$json_file" .json)
       md_file=".loom/roles/${base_name}.md"
-      if [[ -f "$TARGET_PATH/$md_file" ]]; then
+      if [[ -f "$TARGET_PATH/$md_file" && ! -L "$TARGET_PATH/$md_file" ]]; then
         # Add if not already in the list
         if ! grep -q "^${md_file}$" 2>/dev/null <<<"$(printf '%s\n' ${REMOVE_FILES[@]+"${REMOVE_FILES[@]}"})"; then
           REMOVE_FILES+=("$md_file")
@@ -731,6 +826,11 @@ else
   )
 
   for loom_dir in "${LOOM_DIRS[@]}"; do
+    # Linked install (#16391): a symlinked directory is never walked for
+    # unknown files; the link itself is REMOVE_LINKS' business.
+    if [[ -L "$TARGET_PATH/$loom_dir" ]]; then
+      continue
+    fi
     if [[ ! -d "$TARGET_PATH/$loom_dir" ]]; then
       continue
     fi
@@ -775,7 +875,8 @@ else
   # binary, which is shared across every repo Loom is installed into and outlives
   # any single repo's uninstall. Removing it here would break `loom` for every
   # other consumer repo on the machine.
-  if [[ -f "$TARGET_PATH/.loom/bin/loom" ]] && [[ -x "$TARGET_PATH/.loom/bin/loom" ]]; then
+  if [[ ! -L "$TARGET_PATH/.loom/bin/loom" && -f "$TARGET_PATH/.loom/bin/loom" && -x "$TARGET_PATH/.loom/bin/loom" ]] \
+      && ! _has_symlink_ancestor_under "$TARGET_PATH" ".loom/bin/loom"; then
     REMOVE_FILES+=(".loom/bin/loom")
   fi
 
@@ -805,6 +906,22 @@ else
   if [[ -f "$TARGET_PATH/loom" ]] && [[ -x "$TARGET_PATH/loom" ]]; then
     REMOVE_FILES+=("loom")
   fi
+fi
+
+# Linked install (#16391): discover managed directory symlinks on disk, in BOTH
+# the manifest and the legacy path, in addition to the ones install-metadata.json
+# recorded. A dangling link is invisible to every `[[ -d ]]` / `[[ -f ]]` test
+# above and would otherwise be left behind for good. A path declared repo-owned
+# in .loom/resync-ignore keeps its link and is named below.
+for _link_dir in "${LOOM_MANAGED_LINK_DIRS[@]}"; do
+  if [[ -L "$TARGET_PATH/$_link_dir" ]]; then
+    _queue_remove_link "$_link_dir"
+  fi
+done
+if (( ${#PRESERVED_LINKS[@]} > 0 )); then
+  for f in "${PRESERVED_LINKS[@]}"; do
+    warning "preserving ${f} symlink (declared repo-owned in .loom/resync-ignore)"
+  done
 fi
 
 # 4. Add runtime directories (progress, logs). NOTE (#5973): ".loom/worktrees"
@@ -864,11 +981,14 @@ REMOVE_DIRS=(
 
 # Report what was found
 info "Files to remove: ${#REMOVE_FILES[@]}"
+if (( ${#REMOVE_LINKS[@]} > 0 )); then
+  info "Managed directory symlinks to unlink: ${#REMOVE_LINKS[@]} (link targets are left untouched)"
+fi
 info "Smart-remove files: ${#SMART_REMOVE_FILES[@]} (CLAUDE.md, AGENTS.md, .gitignore)"
 info "Unknown files found: ${#UNKNOWN_FILES[@]}"
 echo ""
 
-if [[ ${#REMOVE_FILES[@]} -eq 0 ]] && [[ ${#SMART_REMOVE_FILES[@]} -eq 0 ]]; then
+if [[ ${#REMOVE_FILES[@]} -eq 0 ]] && [[ ${#SMART_REMOVE_FILES[@]} -eq 0 ]] && [[ ${#REMOVE_LINKS[@]} -eq 0 ]]; then
   warning "No Loom files found to remove"
   info "The .loom directory exists but contains no recognized Loom files"
   echo ""
@@ -910,6 +1030,14 @@ if [[ ${#SMART_REMOVE_FILES[@]} -gt 0 ]]; then
         echo "  - .github/labels.yml (remove Loom label block only, or entire file if Loom-generated)"
         ;;
     esac
+  done
+  echo ""
+fi
+
+if [[ ${#REMOVE_LINKS[@]} -gt 0 ]]; then
+  info "The following Loom-managed directory symlinks will be unlinked (what they point at is left untouched):"
+  for f in "${REMOVE_LINKS[@]}"; do
+    echo "  - $f"
   done
   echo ""
 fi
@@ -987,7 +1115,7 @@ fi
 
 # Final confirmation in interactive mode
 if [[ "$NON_INTERACTIVE" != "true" ]]; then
-  TOTAL_REMOVALS=$(( ${#REMOVE_FILES[@]} + ${#REMOVE_UNKNOWN_FILES[@]} + ${#SMART_REMOVE_FILES[@]} ))
+  TOTAL_REMOVALS=$(( ${#REMOVE_FILES[@]} + ${#REMOVE_UNKNOWN_FILES[@]} + ${#SMART_REMOVE_FILES[@]} + ${#REMOVE_LINKS[@]} ))
   echo ""
   if [[ "$LOCAL_MODE" == "true" ]]; then
     warning "This will modify $TOTAL_REMOVALS files in the working directory."
@@ -1013,7 +1141,7 @@ echo ""
 if [[ "$DRY_RUN" == "true" ]]; then
   header "DRY RUN — no files were removed"
   echo ""
-  TOTAL_WOULD_REMOVE=$(( ${#REMOVE_FILES[@]} + ${#SMART_REMOVE_FILES[@]} ))
+  TOTAL_WOULD_REMOVE=$(( ${#REMOVE_FILES[@]} + ${#SMART_REMOVE_FILES[@]} + ${#REMOVE_LINKS[@]} ))
   if [[ "$LOCAL_MODE" == "true" ]]; then
     info "Would modify $TOTAL_WOULD_REMOVE file(s)/dir(s) in the working directory (see the plan above)."
   else
@@ -1146,9 +1274,28 @@ cd "$WORKTREE_ABS"
 REMOVED_COUNT=0
 REMOVED_LIST=()
 
+# Linked install (#16391): unlink managed directory symlinks FIRST, and only
+# ever the link itself -- `rm -f` on a symlink path with no trailing "/"
+# removes the name, never what it points at. A path that is not a symlink at
+# this moment (already gone, or replaced by a real directory) is skipped: a
+# real directory is never removed from this list.
+for link in ${REMOVE_LINKS[@]+"${REMOVE_LINKS[@]}"}; do
+  if [[ -L "$WORKTREE_ABS/$link" ]]; then
+    rm -f "$WORKTREE_ABS/$link"
+    REMOVED_LIST+=("$link")
+    REMOVED_COUNT=$((REMOVED_COUNT + 1))
+  fi
+done
+
 # Remove known Loom files
 for file in ${REMOVE_FILES[@]+"${REMOVE_FILES[@]}"}; do
-  if [[ -f "$WORKTREE_ABS/$file" ]]; then
+  # Linked install (#16391): never delete through a symlinked directory, and
+  # never a symlink (that is REMOVE_LINKS' business, above).
+  if _has_symlink_ancestor_under "$WORKTREE_ABS" "$file"; then
+    warning "skipping $file (reached through a symlinked directory -- its target is left untouched)"
+    continue
+  fi
+  if [[ ! -L "$WORKTREE_ABS/$file" && -f "$WORKTREE_ABS/$file" ]]; then
     rm -f "$WORKTREE_ABS/$file"
     REMOVED_LIST+=("$file")
     REMOVED_COUNT=$((REMOVED_COUNT + 1))
@@ -1157,7 +1304,11 @@ done
 
 # Remove user-approved unknown files
 for file in ${REMOVE_UNKNOWN_FILES[@]+"${REMOVE_UNKNOWN_FILES[@]}"}; do
-  if [[ -f "$WORKTREE_ABS/$file" ]]; then
+  if _has_symlink_ancestor_under "$WORKTREE_ABS" "$file"; then
+    warning "skipping $file (reached through a symlinked directory -- its target is left untouched)"
+    continue
+  fi
+  if [[ ! -L "$WORKTREE_ABS/$file" && -f "$WORKTREE_ABS/$file" ]]; then
     rm -f "$WORKTREE_ABS/$file"
     REMOVED_LIST+=("$file")
     REMOVED_COUNT=$((REMOVED_COUNT + 1))
@@ -1166,7 +1317,13 @@ done
 
 # Remove runtime directories
 for dir in "${RUNTIME_DIRS[@]}"; do
-  if [[ -d "$WORKTREE_ABS/$dir" ]]; then
+  # Linked install (#16391): a symlinked runtime directory is unlinked, never
+  # descended into, and nothing behind a symlinked ancestor is ever rm -rf'd.
+  if [[ -L "$WORKTREE_ABS/$dir" ]]; then
+    rm -f "$WORKTREE_ABS/$dir"
+    REMOVED_LIST+=("$dir")
+    REMOVED_COUNT=$((REMOVED_COUNT + 1))
+  elif [[ -d "$WORKTREE_ABS/$dir" ]] && ! _has_symlink_ancestor_under "$WORKTREE_ABS" "$dir"; then
     rm -rf "${WORKTREE_ABS:?refusing to remove a runtime dir with an empty WORKTREE_ABS}/${dir:?refusing to remove a runtime dir with an empty dir name}"
     REMOVED_LIST+=("$dir/")
     REMOVED_COUNT=$((REMOVED_COUNT + 1))
@@ -1651,15 +1808,26 @@ if [[ -f "$WORKTREE_ABS/.claude/settings.json" ]]; then
   info "Removing Loom hooks and permissions from .claude/settings.json..."
 
   if command -v jq &> /dev/null && [[ -f "$LOOM_DEFAULTS_SETTINGS" ]]; then
-    # Use jq to selectively remove Loom hooks (command starts with .loom/hooks/)
-    # and Loom permissions (exact matches from defaults)
+    # Use jq to selectively remove Loom hooks (the commands a Loom writer
+    # emits for a project-level entry) and Loom permissions (exact matches
+    # from defaults)
 
     # Build jq filter to remove Loom hooks
-    # Step 1: Remove hooks whose command starts with the new Loom prefix
-    #         (${CLAUDE_PROJECT_DIR}/.loom/hooks/) OR the legacy bare-relative
-    #         prefix (.loom/hooks/) from pre-3265 installs. Both must be
-    #         stripped so uninstall is clean regardless of when Loom was first
-    #         installed.
+    # Step 1: Remove hooks whose command is one of the shapes a Loom writer
+    #         emits, so uninstall is clean regardless of when Loom was first
+    #         installed:
+    #           - the ${CLAUDE_PROJECT_DIR}/.loom/hooks/ prefix, unquoted
+    #             (pre-#6544) or quoted (#6544);
+    #           - the legacy bare-relative prefix (.loom/hooks/) from pre-3265
+    #             installs;
+    #           - a launcher command (a `bash -c '...'` one-liner whose
+    #             .loom/hooks/ path sits mid-body, behind no prefix) -- the
+    #             two forms are recognized by the markers described at the jq
+    #             call below.
+    #         `.command` is read as "" when absent: a non-command hook entry
+    #         (`type: prompt` / `http` / `agent`) is not Loom's and is kept.
+    #         An unguarded read raises under `set -e` and aborts the whole
+    #         uninstall (#15777).
     # Step 2: Clean up empty matcher entries and hook types
     # Step 3: Remove Loom-specific permissions
     LOOM_PERMS=$(jq -r '.permissions.allow // [] | .[]' "$LOOM_DEFAULTS_SETTINGS" 2>/dev/null)
@@ -1703,19 +1871,44 @@ if [[ -f "$WORKTREE_ABS/.claude/settings.json" ]]; then
     # --arg so bash does NOT expand the variable -- the shell's
     # $CLAUDE_PROJECT_DIR is unset/empty in this context, and we need the
     # literal string preserved so jq's startswith check matches the
-    # template-installed entries verbatim.
+    # template-installed entries verbatim. $quoted_hook_prefix is that same
+    # value behind the double quote #6544 added.
+    #
+    # A launcher command carries no .loom/hooks/ PREFIX, so the prefix tests
+    # cannot see it -- and a bare `contains(".loom/hooks/")` would take
+    # hand-written entries that merely name a Loom hook with it. It is
+    # recognized the way its writer recognizes its own wrappers instead: by a
+    # marker that occurs only in a Loom-authored command.
+    #   - the machine-level wrapper (`_phook_cmd`): starts with the writer's
+    #     own _PHOOK_WRAPPER_MARKER, and names both a per-repo
+    #     `.loom/hooks/<name>` copy and its `/defaults/hooks/<name>` target;
+    #   - the project-level launcher (the shape `.claude/settings.json`
+    #     carries, #7761): starts with `bash -c '` and carries the rung that
+    #     exec's `.loom/hooks/hook-wiring.sh`, Loom's launcher script.
+    # A hand-written `bash -c` launcher that resolves the project root the
+    # same way but runs the repo's own hook has neither marker and survives.
+    # Both markers are pinned against writer drift by
+    # tests/install/test-uninstall-clean-preserves-unmanaged-hooks.sh, which
+    # generates its launcher fixtures from the writers themselves.
     jq --arg hook_prefix '${CLAUDE_PROJECT_DIR}/.loom/hooks/' \
-       --arg legacy_hook_prefix '.loom/hooks/' "
-      # Remove Loom hooks (commands starting with either the new prefix or
-      # the legacy bare-relative prefix from pre-3265 installs)
+       --arg quoted_hook_prefix '"${CLAUDE_PROJECT_DIR}/.loom/hooks/' \
+       --arg legacy_hook_prefix '.loom/hooks/' \
+       --arg wrapper_marker "${_PHOOK_WRAPPER_MARKER:-}" \
+       --arg launcher_marker 'L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" ' "
+      # Remove Loom hooks: every command shape a Loom writer emits
+      def loom_hook: (.command // \"\") as \$c | (\$c | startswith(\$hook_prefix))
+                      or (\$c | startswith(\$quoted_hook_prefix))
+                      or (\$c | startswith(\$legacy_hook_prefix))
+                      or ((\$c | startswith(\"bash -c '\"))
+                          and (((\$wrapper_marker | length) > 0
+                                and (\$c | startswith(\"bash -c '\" + \$wrapper_marker))
+                                and (\$c | contains(\"/.loom/hooks/\"))
+                                and (\$c | contains(\"/defaults/hooks/\")))
+                               or (\$c | contains(\$launcher_marker))));
       (if .hooks then
         .hooks |= with_entries(
           .value |= map(
-            .hooks |= map(select(
-              (.command | startswith(\$hook_prefix))
-              or (.command | startswith(\$legacy_hook_prefix))
-              | not
-            ))
+            .hooks |= map(select(loom_hook | not))
           )
           | .value |= map(select(.hooks | length > 0))
         )
@@ -1775,6 +1968,18 @@ echo ""
 
 for dir in "${REMOVE_DIRS[@]}"; do
   dir_path="$WORKTREE_ABS/$dir"
+  # Linked install (#16391): `find` resolves intermediate symlinks in its
+  # starting path, so a REMOVE_DIRS entry behind a symlinked ancestor would be
+  # walked -- and, if empty, rm -rf'd -- inside the shared host install. And a
+  # directory symlink is never this loop's to remove: the managed ones were
+  # unlinked in Step 5, and any other (e.g. a sibling tool's) is content to
+  # preserve, exactly as the `-type l` arm below already treats it.
+  if _has_symlink_ancestor_under "$WORKTREE_ABS" "$dir"; then
+    continue
+  fi
+  if [[ -L "$dir_path" ]]; then
+    continue
+  fi
   if [[ -d "$dir_path" ]]; then
     # Check if directory holds foreign content (files or symlinks), ignoring
     # empty subdirectories and .DS_Store.
@@ -1835,6 +2040,7 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
     ${REMOVE_FILES[@]+"${REMOVE_FILES[@]}"}
     ${REMOVE_UNKNOWN_FILES[@]+"${REMOVE_UNKNOWN_FILES[@]}"}
     ${SMART_REMOVE_FILES[@]+"${SMART_REMOVE_FILES[@]}"}
+    ${REMOVE_LINKS[@]+"${REMOVE_LINKS[@]}"}
     ".loom/CLAUDE.md"
     ".loom/AGENTS.md"
   )

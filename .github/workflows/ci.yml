@@ -61,7 +61,8 @@ concurrency:
 # On 2026-09-26 it held 14.7 GB, and PR caches were evicting each other within
 # minutes, so a PR's own saves bought nothing but churn. main-only saves make
 # the cache one deterministic mechanism: every PR restores main's entry for
-# that job.
+# that job. rust-cache-prune.yml (#16319) deletes the superseded generation
+# each Cargo.lock change leaves behind, after every CI run on main.
 # Test and dev builds keep line numbers in backtraces but drop the rest of
 # the DWARF debug info (#9065). Measured on 4 cores, `nextest --no-run`
 # (PR #9070): rebuild + relink of every test binary 55s -> 37s, cold build
@@ -92,7 +93,8 @@ env:
 jobs:
   # Detect Changes: one job for every change decision a run makes.
   #   - (PR) cancel superseded queued/in_progress runs of this PR (#6683);
-  #   - (PR) path groups for the filtered jobs (`backend`, `mcp`, `scripts`);
+  #   - (PR) path groups for the filtered jobs (`backend`, `rust`, `mcp`,
+  #     `quickstarts`, `scripts`);
   #     the diff-API read retries once, and if GitHub's diff API stays
   #     unavailable the outputs fail OPEN to 'true' (full matrix, ::warning::)
   #     instead of red-ing the run into an unverified tree (#13969);
@@ -131,7 +133,6 @@ jobs:
       PR_PATH_FILTERS: |
         backend:
           - 'loom-daemon/**'
-          - 'loom-api/**'
           # `defaults/` is Rust-tested surface, not inert config: code and
           # tests `include_str!` or read it from disk across many subtrees.
           # The observability artifacts' SQL is executed verbatim against a
@@ -144,14 +145,63 @@ jobs:
           # glob covers the class so the next `include_str!` cannot reopen
           # the gap.
           - 'defaults/**'
+          # Test-only `include_str!` targets outside the two trees above
+          # (#16340); the comment over each entry names its include site. All
+          # of them join `backend`, none is left out as an accepted gap: each
+          # is a compile-time input of a `loom-daemon` test target, which the
+          # `scripts` group's jobs do not build, and the gap's failure mode is
+          # a red main (#7808, #14301).
+          # loom-daemon/tests/issue_effort_artifacts.rs
           - '.github/labels.yml'
+          # loom-daemon/tests/common/hub_image.rs, pulled into every
+          # Docker-backed integration test (`mod common;` / `mod hub_image;`)
+          - '.github/ci-images.txt'
+          # loom-daemon/src/runtime_preference/excluded_role_tests.rs
+          - '.loom/config.json'
+          # loom-daemon/src/init/credential_class_tests.rs, for both installers
+          - 'install.sh'
+          - 'scripts/install-loom.sh'
+          # loom-daemon/src/init/hook_wiring.rs, #[cfg(test)]
+          - 'scripts/install/provision-hooks.sh'
+          # loom-daemon/src/install_compat_harness/tests.rs
+          - 'scripts/check-daemon-subcommand-versions.sh'
           - 'Cargo.toml'
           - 'Cargo.lock'
           - 'rust-toolchain.toml'
           - '.config/nextest.toml'
+          # An input to every cargo invocation in this workflow (`rustflags`
+          # for all targets, the aarch64-apple-darwin runner, `[env]`) and
+          # `include_str!`-ed by loom-daemon/tests/agent_gh_front.rs. In no
+          # group before #16340: a config-only PR ran no Rust job on the PR.
+          - '.cargo/config.toml'
           - '.github/workflows/ci.yml'
           # Native workflow_identity_tests also read the release guards.
           - '.github/workflows/release.yml'
+        # `rust` (#16316): the compile-only Rust jobs -- `backend-lint-and-check`
+        # (fmt, clippy --all-targets, doctests) and `macos-check`
+        # (`otlp-collector` joined `backend-tests` and `release-build` in #16315)
+        # -- gate on this, not on `backend`, so a
+        # `defaults/**`-only PR skips them. `defaults/**` is deliberately
+        # absent: none of the three reads it at runtime (fmt reads only .rs;
+        # every fenced doc block that names defaults/ is `sh` or `text`, which
+        # rustdoc never runs; otlp_collector reads only
+        # loom-daemon/tests/fixtures/otlp_transport), and at compile time it
+        # reaches them only through the lib's own `include_str!`s and build.rs's
+        # payload pack, which `backend-tests` compiles identically. `backend`
+        # keeps `defaults/**`, so a deletion that breaks an embed still turns
+        # `backend-tests` red and with it `CI Result`. backend's other entries
+        # (labels.yml, release.yml, nextest.toml) matter only to the test jobs,
+        # which keep gating on `backend`. The two entries no group carried are
+        # compile inputs rule 3 of ci-principles.md requires here:
+        # `.cargo/config.toml` (rustflags, the darwin runner) and `rustfmt.toml`.
+        rust:
+          - 'loom-daemon/**'
+          - 'Cargo.toml'
+          - 'Cargo.lock'
+          - 'rust-toolchain.toml'
+          - '.cargo/config.toml'
+          - 'rustfmt.toml'
+          - '.github/workflows/ci.yml'
         mcp:
           - 'mcp-loom/**'
           - '.github/workflows/ci.yml'
@@ -160,10 +210,13 @@ jobs:
         # `quickstarts/` at all, so a PR confined to that tree went green
         # with its 8 vitest files unrun -- and the template had drifted
         # unnoticed five times (#5925, #5926, #5927, #13834, #13850).
-        # `desktop` and `api` stay out: neither has test files and `api`
-        # does not typecheck today (#13850).
+        # `desktop` is in for its `tsc --noEmit` check only (it has no test
+        # files, so no `npm test`); PR #15273 changed its package.json with
+        # nothing verifying that half (#15276). `api` stays out: it has no
+        # test files and does not typecheck today (#13850).
         quickstarts:
           - 'quickstarts/webapp/**'
+          - 'quickstarts/desktop/**'
           - '.github/workflows/ci.yml'
         scripts:
           - 'scripts/**'
@@ -194,6 +247,7 @@ jobs:
       # unavailable — resolves to 'true' and runs the full matrix instead of
       # verifying nothing.
       backend: ${{ steps.filter.outputs.backend || steps.filter-retry.outputs.backend || 'true' }}
+      rust: ${{ steps.filter.outputs.rust || steps.filter-retry.outputs.rust || 'true' }}
       mcp: ${{ steps.filter.outputs.mcp || steps.filter-retry.outputs.mcp || 'true' }}
       quickstarts: ${{ steps.filter.outputs.quickstarts || steps.filter-retry.outputs.quickstarts || 'true' }}
       scripts: ${{ steps.filter.outputs.scripts || steps.filter-retry.outputs.scripts || 'true' }}
@@ -277,7 +331,7 @@ jobs:
       - name: Warn on diff-API fail-open
         if: steps.filter.outcome == 'failure' && steps.filter-retry.outcome == 'failure'
         run: |
-          echo "::warning::GitHub's PR-diff API was unavailable on both filter attempts (transient server-side outage); Detect Changes falls OPEN — backend/mcp/quickstarts/scripts resolve to 'true' and every path-filtered job runs. No verdict was silently weakened: the full matrix verifies the tree."
+          echo "::warning::GitHub's PR-diff API was unavailable on both filter attempts (transient server-side outage); Detect Changes falls OPEN — backend/rust/mcp/quickstarts/scripts resolve to 'true' and every path-filtered job runs. No verdict was silently weakened: the full matrix verifies the tree."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -384,13 +438,34 @@ jobs:
           path: target/release/loom-daemon
           if-no-files-found: error
           retention-days: 1
+      # The `--ignored` OTLP collector test against the binary just built
+      # (#12396's PR-CI check, rehomed here by #16315). Push and merge_group
+      # only: on a PR this job runs for a docker change alone, and the test
+      # runs in dev profile inside `backend-tests` instead. `--release` still
+      # compiles the test crate and the two dev-dependencies in release; the
+      # daemon and its dependencies are fresh from the build above.
+      # `LOOM_OTLP_TEST_BINARY` points the test at the exact binary uploaded
+      # for the image smokes, as release.yml does. After the upload on purpose:
+      # `worker-base-image` runs on `if: always()`, so a failure here must not
+      # starve it of the artifact (ci-principles.md rule 8). Its own timeout:
+      # this test's release compile once stalled past a job-wide 30-minute
+      # budget (#15226).
+      - name: OTLP collector test, release profile (#16315)
+        if: ${{ github.event_name == 'push' || github.event_name == 'merge_group' }}
+        timeout-minutes: 15
+        env:
+          LOOM_OTLP_TEST_BINARY: ${{ github.workspace }}/target/release/loom-daemon
+        run: scripts/run-otlp-collector-test.sh --release
 
-  # #12396: two failures PR CI used to miss because only release.yml ran them.
-  # Both feed `CI Result` through its `needs:`; no new required check name.
+  # #12396: a failure PR CI used to miss because only release.yml ran it. It
+  # feeds `CI Result` through its `needs:`; no new required check name. #12396's
+  # other check, the `--ignored` OTLP collector test, has no job of its own
+  # since #16315: it runs inside `backend-tests` (dev profile) and
+  # `release-build` (release profile), both already in `needs:`.
   macos-check:
     name: macOS Compile Check
     needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
     # release.yml builds aarch64-apple-darwin; nothing else in CI compiles for
     # macOS (`shell-syntax` has no Rust toolchain), so a Linux-only dependency
     # feature (#12129's tokio `taskdump`) sat red there for hours. Same package,
@@ -408,25 +483,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --package loom-daemon --features otlp --target aarch64-apple-darwin
 
-  otlp-collector:
-    name: OTLP Collector Test (release step)
-    needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
-    # release.yml's "Decode released binary telemetry" step, via the same script
-    # (`--release --features otlp`, `--ignored`), so the release cannot hit a
-    # test failure PR CI never saw (#12123 vs v0.19.1168).
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: scripts/run-otlp-collector-test.sh --release
-
   node-packages:
     name: Node Packages (MCP server, dashboard)
     needs: changes
@@ -436,10 +492,11 @@ jobs:
     # which is also why the quickstart gates below are steps of this job
     # rather than a job of their own (#13851): grouping Node gates by
     # component is ci-principles.md rule 8, and a new job would need a new
-    # `CI Result` `needs:` entry for three steps.
+    # `CI Result` `needs:` entry for a handful of steps.
     #
     # Each half keeps its OWN gate, so a quickstart-only PR does not rebuild
-    # `mcp-loom` and an MCP-only PR does not install the webapp.
+    # `mcp-loom` and an MCP-only PR does not install the quickstart templates.
+    # The `quickstarts` output covers both `webapp` and `desktop`.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -448,9 +505,12 @@ jobs:
         with:
           node-version: "24"
       # --- MCP Server Build ---
+      # `npm ci` for the same lockfile reason as the quickstart steps below
+      # (#16224): `npm install` would silently rewrite a stale lockfile
+      # instead of failing on it.
       - name: Build unified MCP server
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.mcp == 'true') }}
-        run: cd mcp-loom && npm install && npm run build
+        run: cd mcp-loom && npm ci && npm run build
       - name: Run MCP server test suite
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.mcp == 'true') }}
         run: cd mcp-loom && npm test
@@ -471,11 +531,20 @@ jobs:
       - name: Typecheck quickstart webapp
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.quickstarts == 'true') }}
         run: cd quickstarts/webapp && npx tsc --noEmit
+      # --- quickstarts/desktop (#15276) ---
+      # Typecheck only: desktop has no test files, and `vitest run` exits 1
+      # on "no test files". `npm ci` for the same lockfile reason as webapp.
+      - name: Install quickstart desktop dependencies
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.quickstarts == 'true') }}
+        run: cd quickstarts/desktop && npm ci
+      - name: Typecheck quickstart desktop
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.quickstarts == 'true') }}
+        run: cd quickstarts/desktop && npx tsc --noEmit
 
   backend-lint-and-check:
     name: Rust Linting & Build Check
     needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -490,9 +559,9 @@ jobs:
       - run: cargo fmt --all -- --check
       # --all-targets (#11967) so test code, benches and examples are linted
       # too; it covers every target `cargo check --workspace --all-targets`
-      # did (the workspace is exactly these two crates), so that step is gone.
+      # did (the workspace is exactly this crate), so that step is gone.
       # Keep the allow-list in exact sync with .cargo/config.toml (#3837).
-      - run: cargo clippy --package loom-daemon --package loom-api --all-targets -- -D warnings -A clippy::cast_precision_loss -A clippy::cast_possible_truncation -A clippy::cast_sign_loss -A clippy::too_many_lines -A clippy::panic -A clippy::unwrap_used -A clippy::nonminimal_bool -A clippy::redundant_closure -A clippy::redundant_closure_for_method_calls -A clippy::format_push_string -A clippy::uninlined_format_args
+      - run: cargo clippy --package loom-daemon --all-targets -- -D warnings -A clippy::cast_precision_loss -A clippy::cast_possible_truncation -A clippy::cast_sign_loss -A clippy::too_many_lines -A clippy::panic -A clippy::unwrap_used -A clippy::nonminimal_bool -A clippy::redundant_closure -A clippy::redundant_closure_for_method_calls -A clippy::format_push_string -A clippy::uninlined_format_args
       # Folded in from the former Rust Doctests job (#9065): nextest does not
       # run doctests, so libtest still owns them (#4385). `!cancelled()` so a
       # clippy failure above does not hide a doctest failure.
@@ -504,23 +573,49 @@ jobs:
     name: Rust Unit Tests (${{ matrix.partition }}/${{ strategy.job-total }})
     needs: changes
     if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
-    # Partitioned five ways (#9065, widened from three by #12012). Running the
-    # suite one-process-each is CPU-bound on a 4-vCPU runner: 222s of the job's
-    # 402s was test execution alone, on the critical path of every backend PR.
-    # `--partition count:k/N` is deterministic, so every test runs in exactly
-    # one leg: the legs' "N tests run" lines sum to the unpartitioned total. Each leg compiles
-    # for itself rather than sharing a nextest archive: 73 debug test binaries
-    # are several GB to hand between jobs, and a local build is the dumber of
-    # the two mechanisms (ci-principles.md rule 1).
+    # Partitioned three ways (#9065; widened to five by #12012 for PR wall
+    # time, narrowed back by #16314 for runner-minutes). Running the suite
+    # one-process-each is CPU-bound on a 4-vCPU runner, and each leg compiles
+    # the whole workspace for itself: 304-508s of a 519-820s leg across seven
+    # green `main` push runs on 2026-12-01, i.e. 32-38 of the matrix's 53-61
+    # runner-minutes per run. Compiling costs a leg about twice its test
+    # execution (163-299s at five legs), so the fourth and fifth legs bought
+    # about 2.5 minutes of PR wall time for about 14 runner-minutes per run.
+    # A shared build was measured the same day (scratch run 46704173222) and
+    # rejected: the `cargo nextest archive` of the 180 test binaries is
+    # 2,041,703,111 bytes compressed and 11.69 GB extracted, costing about 35s
+    # to archive, 16s to upload, 24-50s per leg to download and 38-58s per
+    # `--archive-file` invocation to extract, so it wins no wall time over
+    # three legs. It is not a drop-in either: tests bake
+    # `env!("CARGO_BIN_EXE_loom-daemon")` at compile time
+    # (loom-daemon/tests/common/mod.rs), so each of three legs measured
+    # failed 105-152 tests, 87% of them `NotFound` on that binary, and none
+    # wrote target/nextest/ci/junit.xml. A local build stays the dumber of the
+    # two mechanisms (ci-principles.md rule 1).
+    # `--partition count:k/N` is deterministic -- within each binary, the
+    # tests sorted by name go round-robin to the N legs -- so every test runs
+    # in exactly one leg: the legs' "N tests run" lines sum to the
+    # unpartitioned total. The split is by count, not duration: the heaviest
+    # third carries about 1.3x the summed test time of the lightest.
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4, 5]
+        partition: [1, 2, 3]
         # The denominator is `strategy.job-total`, never a literal: editing
         # this list alone cannot silently drop a slice (a gap such as [1, 3]
         # yields an out-of-range k/N, which fails loudly).
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # #15086: the fallback-docker CLI test must not be able to pass without
+      # executing its body. With this set, its host-docker skip guard becomes
+      # a hard failure, so a runner image change that adds
+      # /usr/local/bin/docker (which precedes the fixture's ~/.docker/bin in
+      # the resolver's fallback order) turns that test red instead of
+      # silently passing. ubuntu-latest never has /opt/homebrew/bin, and its
+      # /usr/bin/docker sits after the fixture in the order, so a healthy
+      # runner is unaffected.
+      LOOM_TEST_REQUIRE_FALLBACK_DOCKER: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -562,24 +657,53 @@ jobs:
         id: discover
         timeout-minutes: 3
         run: cargo nextest list --workspace --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
-      # Evidence for the next stall, captured before the runner tears down. Job
-      # log only; no artifact. `loom-live-gh-guard-*` is the per-process dir
+      - name: Run tests (process-per-test, partition ${{ matrix.partition }}/${{ strategy.job-total }})
+        id: run-tests
+        # Includes merge_group_ci::workflow_identity_tests: native regression
+        # coverage for this repo's cache/release identity guards (#14158).
+        # Healthy discovery plus execution was 163-299s per leg at five legs
+        # (seven `main` push runs, 2026-12-01) and projects to roughly
+        # 320-440s at three (#16314); the cap below is unchanged.
+        timeout-minutes: 10
+        run: cargo nextest run --workspace --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
+      # Evidence for the next stall, captured before the runner tears down.
+      # Runs AFTER the run step (#15094): a step's `if:` is evaluated when
+      # the runner reaches it in file order, so a condition reading the run
+      # step's outcome must live below the run step. Fires on failure of
+      # EITHER gate -- the explicit discovery step (`steps.discover`) or the
+      # run step (`steps.run-tests`): occurrence 4 (#15094) stalled inside
+      # `nextest run`'s own internal `--list` pass, the run step was capped
+      # at 10 minutes, and this diagnostic was skipped. An ordinary test
+      # failure also fires it, where these captures are harmless noise. In
+      # that occurrence's log the hung pair outlived the timed-out step (the
+      # runner's `Terminate orphan process` lines printed during job cleanup,
+      # after later steps), so a sample taken here can still see them -- one
+      # log's evidence, not a guarantee.
+      # Job log only; no artifact. `loom-live-gh-guard-*` is the per-process dir
       # `live_gh_guard::install` creates pre-`main`: present with a `gh` stub
       # means install got past `write_stub` — the dir CONTENTS (not just the
       # listing) settle whether the stub was written (#14229, #14691). The
-      # per-pid /proc capture names WHICH fd a hung child is blocked on:
-      # occurrence 3 (#14691) caught the lib binary in anon_pipe_write but
-      # could not say which pipe fd it was blocked on. The fdinfo capture
-      # answers that; it does NOT carry the pipe's buffer fill level --
+      # per-pid /proc capture names WHICH fd a hung child is blocked on.
+      # Occurrences 3 and 5 (#14691, #15378) both caught the lib binary in
+      # anon_pipe_write with stdout AND stderr piped to nextest, so wchan plus
+      # fdinfo (which names every pipe fd and its inode) still could not say
+      # which descriptor the write was stuck on. `/proc/<pid>/syscall`
+      # answers that directly: arg0 of the blocked write-class syscall IS the
+      # fd, decoded below against /proc/<pid>/fd so stdout vs stderr stops
+      # being a guess. It does NOT carry the pipe's buffer fill level --
       # /proc/<pid>/fdinfo/<n> for a pipe reports only pos/flags/mnt_id/ino,
       # and occupancy needs an ioctl(FIONREAD) on the read end -- so no
-      # fill-level number will appear in this log (#14708). Guard dir
-      # resolves via
+      # fill-level number will appear in this log (#14708). The per-THREAD
+      # capture below is the other half of #15378's open question: /proc/<pid>
+      # reads see the MAIN thread only, while nextest's pipe-draining threads
+      # are not the main thread (occurrence 5's nextest main thread sat in
+      # futex_do_wait), so each /proc/<pid>/task/<tid> gets comm/wchan/
+      # syscall/stack too. Guard dir resolves via
       # `${TMPDIR:-/tmp}` because `live_gh_guard` uses `std::env::temp_dir()`,
       # which honors TMPDIR. Every command is failure-tolerant: this step is
       # continue-on-error evidence gathering, never a verdict.
       - name: Diagnose discovery stall
-        if: failure() && steps.discover.outcome == 'failure'
+        if: failure() && (steps.discover.outcome == 'failure' || steps.run-tests.outcome == 'failure')
         continue-on-error: true
         run: |
           echo "::group::cargo-nextest / loom_daemon-* process state"
@@ -595,6 +719,36 @@ jobs:
             cat /proc/${pid}/stack 2>/dev/null \
               || sudo -n cat /proc/${pid}/stack 2>/dev/null \
               || echo "(unreadable)"
+            # #15378: the descriptor argument of a blocked write. Raw line
+            # first (it is `NR arg0 arg1 ... sp pc`, or `running`); then, for
+            # write-class NRs (write=1, writev=20 on x86_64), arg0 decoded as
+            # the fd with its /proc/<pid>/fd target so the blocked stream is
+            # named, not inferred. Neither read touches the pipe itself, so
+            # the sample cannot consume the very evidence it samples.
+            syscall_line="$(cat /proc/${pid}/syscall 2>/dev/null \
+              || sudo -n cat /proc/${pid}/syscall 2>/dev/null \
+              || true)"
+            if [ -n "$syscall_line" ]; then
+              echo "/proc/${pid}/syscall: ${syscall_line}"
+              set -- ${syscall_line}
+              syscall_nr="${1:-}"
+              syscall_fd_hex="${2:-}"
+              case ":${syscall_nr}:${syscall_fd_hex}:" in
+                ":1:0x"*|":20:0x"*)
+                  syscall_fd="$((syscall_fd_hex))"
+                  syscall_target="$(readlink /proc/${pid}/fd/${syscall_fd} 2>/dev/null || true)"
+                  if [ "${syscall_fd}" = "1" ]; then
+                    echo "blocked write-class syscall on fd 1 (stdout) -> ${syscall_target:-unknown}"
+                  elif [ "${syscall_fd}" = "2" ]; then
+                    echo "blocked write-class syscall on fd 2 (stderr) -> ${syscall_target:-unknown}"
+                  else
+                    echo "blocked write-class syscall on fd ${syscall_fd} -> ${syscall_target:-unknown}"
+                  fi
+                  ;;
+              esac
+            else
+              echo "/proc/${pid}/syscall: (unreadable)"
+            fi
             echo "/proc/${pid}/fd:"
             ls -l /proc/${pid}/fd 2>/dev/null || echo "(unreadable)"
             echo "fdinfo for pipe fds of ${pid}:"
@@ -611,6 +765,27 @@ jobs:
               esac
             done
             [ "$found_pipe_fd" -eq 1 ] || echo "(no pipe fds)"
+            # #15378: the reader side. Everything above reads the MAIN thread
+            # only (/proc/<pid> is /proc/<pid>/task/<pid>); nextest's
+            # pipe-draining threads are other tasks, so capture comm, wchan,
+            # syscall and stack for each one. A thread can exit between the
+            # listing and the read, so every read stays failure-tolerant.
+            echo "threads of ${pid} (main thread ${pid} covered above):"
+            tids="$(ls /proc/${pid}/task 2>/dev/null || true)"
+            if [ -z "$tids" ]; then
+              echo "(no readable task directory)"
+            fi
+            for tid in $tids; do
+              if [ "$tid" = "$pid" ]; then continue; fi
+              echo "--- tid ${pid}/${tid} ($(cat /proc/${pid}/task/${tid}/comm 2>/dev/null || true)):"
+              echo "wchan: $(cat /proc/${pid}/task/${tid}/wchan 2>/dev/null || true)"
+              echo "syscall: $(cat /proc/${pid}/task/${tid}/syscall 2>/dev/null \
+                || sudo -n cat /proc/${pid}/task/${tid}/syscall 2>/dev/null \
+                || echo '(unreadable)')"
+              cat /proc/${pid}/task/${tid}/stack 2>/dev/null \
+                || sudo -n cat /proc/${pid}/task/${tid}/stack 2>/dev/null \
+                || echo "(unreadable)"
+            done
           done
           echo "::endgroup::"
           echo "::group::df -h \${TMPDIR:-/tmp}"
@@ -625,12 +800,25 @@ jobs:
             ls -la "$guard_dir" 2>/dev/null || true
           done
           echo "::endgroup::"
-      - name: Run tests (process-per-test, partition ${{ matrix.partition }}/${{ strategy.job-total }})
-        # Includes merge_group_ci::workflow_identity_tests: native regression
-        # coverage for this repo's cache/release identity guards (#14158).
-        # Healthy discovery plus execution is about 80s per leg (#11121).
+      # The `--ignored` OTLP collector test in dev profile (#16315). Until
+      # #16315 it was a job of its own (#12396) that compiled the daemon and
+      # this test in release on every backend PR, 411-433 runner-s per run,
+      # almost all of it that compile. "Compile tests (no run)" above already
+      # built both in dev with the same features, so this step only runs the
+      # test. One leg, not five: it needs Docker and the pinned collector
+      # image, not a per-partition run. `!cancelled()` so an unrelated unit
+      # failure in this leg cannot skip it, as the standalone job never did
+      # (ci-principles.md rule 8). merge_group is listed too: a step that runs
+      # on pull_request but is false on merge_group is a `PR_ONLY_STEP` finding
+      # in `loom-daemon merge-group-ci audit` (defaults/docs/merge-queue-ci.md),
+      # and `release-build` runs it in release profile there as well. Push is
+      # left to `release-build`, where the release artifacts already are.
+      # Placed after the stall diagnostic: that capture must not wait on a
+      # Docker pull.
+      - name: OTLP collector test, dev profile (#16315)
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && matrix.partition == 1 }}
         timeout-minutes: 10
-        run: cargo nextest run --workspace --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
+        run: scripts/run-otlp-collector-test.sh
       - name: Upload per-test timings (#9456)
         # The JUnit XML `.config/nextest.toml`'s `[profile.ci.junit]` writes is
         # the only surface that carries per-test durations out of a finished
@@ -1513,6 +1701,31 @@ jobs:
       - name: classify-error native delegation + parity (#11208)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: LOOM_DAEMON_SELF_BIN="$PWD/target/debug/loom-daemon" bash defaults/scripts/tests/test-classify-error.sh
+      # #15525: the merge-redirect rule of guard-loom-workflow.sh trusts the
+      # daemon's `command-analysis gh-pr-merge` exit 1 as "would not execute it".
+      # The shell-suite run of tests/hooks/test-guard-loom-workflow.sh (ci-wired.txt)
+      # has no daemon on PATH, so it only ever witnesses the shell-masked fallback;
+      # the native Rust corpus covers a subset of rows. This step runs the WHOLE
+      # suite with the built daemon pinned, so a spelling the lexer misses (and the
+      # fallback catches) fails CI instead of passing on every host that has a
+      # daemon. The suite is mode-aware: it passes in both modes, with each
+      # disputed row pinned to its mode's exact verdict.
+      - name: guard-loom-workflow full suite, native merge-redirect (#15525)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        env:
+          LOOM_DAEMON_SELF_BIN: ${{ github.workspace }}/target/debug/loom-daemon
+          # The suite exits 2 rather than silently falling back when the pinned
+          # binary does not answer.
+          LOOM_REQUIRE_NATIVE_DAEMON: "1"
+        run: |
+          # Confirm the binary answers before the suite runs: exit 0 for a live
+          # merge, exit 1 for a command that is not one. Anything else is "no
+          # answer", which would make the suite measure the fallback instead.
+          rc=0; "$LOOM_DAEMON_SELF_BIN" command-analysis gh-pr-merge --command 'gh pr merge 1' || rc=$?
+          [ "$rc" -eq 0 ] || { echo "daemon did not answer 'gh pr merge 1' with exit 0 (got $rc)"; exit 1; }
+          rc=0; "$LOOM_DAEMON_SELF_BIN" command-analysis gh-pr-merge --command 'ls' || rc=$?
+          [ "$rc" -eq 1 ] || { echo "daemon did not answer 'ls' with exit 1 (got $rc)"; exit 1; }
+          bash tests/hooks/test-guard-loom-workflow.sh
       - name: detect-dependency-cycle (#5671)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-detect-dependency-cycle.sh
@@ -1533,6 +1746,12 @@ jobs:
       - name: check-main-clean build trees (#11149)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-check-main-clean-build-trees.sh
+      # #14941: the Builder lease on a Gitea checkout runs the publish/renew
+      # scripts against THIS build's `forge comment` / `trusted-comments` and a
+      # loopback Gitea fixture; it needs this job's shared build.
+      - name: sweep-lease on Gitea (#14941)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-sweep-lease-gitea.sh
       # #9517: fleet-send.sh is a thin SILENT stub over `loom-daemon
       # fleet-send` (its whole interface is a best-effort exit 0, so it
       # bypasses lib/script-helper.sh's loud missing-daemon path). The suite
@@ -1591,6 +1810,21 @@ jobs:
       - name: skip-labels (#8255)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-skip-labels.sh
+      # Moved out of shell-suite-tests by #15851: Guide's Step 5 is the verb
+      # `loom-daemon guide create-docs-pr`, so what these three suites pin —
+      # the docs-PR body with its WORK_PLAN receipt line, the post-stage hook,
+      # the cross-host recheck — is produced by the binary this job downloads.
+      # All three pin it via loom_test_require_daemon_bin and FAIL rather
+      # than skip without one.
+      - name: guide create-docs-pr renders the WORK_PLAN receipt line (#14204, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-work-plan-receipt.sh
+      - name: guide create-docs-pr post-stage hook, fail-closed (#13892, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-post-stage-hook.sh
+      - name: guide docs-PR race, Step 1 line + real Step 5 verb (#6327, #7354, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-docs-pr-race.sh
       # Moved out of shell-suite-tests by #8195 slice 2: worktree.sh's three
       # WIP-shelving verbs (`snapshot`, `stash-push`, `stash-pop`) are now thin
       # stubs over `loom-daemon worktree-wip`, so these two suites' 67
@@ -1907,6 +2141,9 @@ jobs:
       - name: merge-risk hold writer -> release decision (#14833)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-champion-pr-merge-hold-release.sh
+      - name: Calibrate Champion's pre-merge self-release comments
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-champion-merge-risk-self-release.sh "$PWD/target/debug/loom-daemon"
       # #9657 (#9548 slice): this suite pins the working-tree binary for the
       # real `forge trusted-comments` filter, so it needs this job's shared
       # build.
@@ -1931,20 +2168,13 @@ jobs:
       - name: merge-pr partial-increment labels (#3667, #8191)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-merge-pr-partial-increment.sh
-      # Moved out of shell-suite-tests by #8191's closed-issue slice: the
-      # #6199 `loom:building` strip for an issue the merge itself closes now
-      # delegates to `loom-daemon merge-pr closed-building`, so this suite's
-      # require-daemon-bin harness needs the binary this job downloads.
-      - name: merge-pr closed-issue loom:building cleanup (#6199, #8191)
+      # #15714: the post-merge follow-up merge-pr.sh runs when no daemon
+      # observes the merge IS `loom-daemon merge-pr post-merge-bookkeeping`, fed by
+      # the `merge-pr-refs` / `merge-pr partial-conflict` guard, so this
+      # suite's require-daemon-bin harness needs the binary this job downloads.
+      - name: merge-pr post-merge follow-up without a daemon (#15714)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
-        run: bash defaults/scripts/tests/test-merge-pr-closed-issue-cleanup.sh
-      # Moved out of shell-suite-tests by #8191's post-merge-bookkeeping slice:
-      # the feature-branch close bookkeeping now delegates to
-      # `loom-daemon merge-pr post-merge-bookkeeping`, so this suite's
-      # require-daemon-bin harness needs the binary this job downloads.
-      - name: merge-pr feature-branch close bookkeeping (#8191)
-        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
-        run: bash defaults/scripts/tests/test-merge-pr-feature-branch-close.sh
+        run: bash defaults/scripts/tests/test-merge-pr-no-daemon-reconcile.sh
       # Moved out of shell-suite-tests by #8191's classify-response slice: the
       # head-SHA-mismatch classifier (#5579) this suite is ABOUT, and the
       # precedence keeping it out of the "Base branch was modified" retry arm,
@@ -1953,15 +2183,6 @@ jobs:
       - name: merge-pr head-SHA-mismatch classifier (#5579, #8191)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-merge-pr-head-mismatch.sh
-      # Moved out of shell-suite-tests by #8191's reconcile slice: the
-      # post-merge stacked-child reconcile decision (#4856) — parent-branch
-      # gate, children-rollup parse, safe/unsafe claim check — now delegates
-      # to `loom-daemon merge-pr reconcile-plan` / `merge-pr reconcile-child`,
-      # so this suite's require-daemon-bin harness needs the binary this job
-      # downloads.
-      - name: merge-pr post-merge stacked-child reconcile (#4856, #8191)
-        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
-        run: bash defaults/scripts/tests/test-merge-pr-auto-reconcile.sh
       # Moved out of shell-suite-tests by #8583: reconcile-stack.sh's rebase
       # planning/execution (fetch + PIN the remote default-branch tip, worktree
       # routing, parent-ref resolution and its ancestry check, the rebase
@@ -2142,6 +2363,15 @@ jobs:
       - name: spawn-claude credential egress proxy (#8697)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-claude-credential-proxy.sh
+      - name: Claude seat selection and supervised dispatch (#14371)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-claude-session-exec.sh
+      # #14370: the OpenCode seat route and supervised dispatch — the real
+      # routing, transport and in-container dispatcher against a fake Docker and
+      # a fake OpenCode CLI, so it needs the binary this job downloads.
+      - name: OpenCode seat route and supervised dispatch (#14370)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-worker-opencode-seat.sh
       # #10413: ambient ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN must not
       # shadow the pool token spawn-claude.sh selects — drives a real
       # `loom-daemon tokens select`, so it needs the binary this job
@@ -2149,6 +2379,13 @@ jobs:
       - name: spawn-claude ambient credential scrub (#10413)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-claude-ambient-scrub.sh
+      # #15975: the launcher draws an unpinned Claude launch's seat and hands
+      # it to spawn-claude.sh as a pinned credential — the adapter must then
+      # never select a second time. Drives the real adapter with a real
+      # `loom-daemon` behind a shim, so it needs the binary this job downloads.
+      - name: spawn-claude pinned seat is the only draw (#15975)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-claude-pinned-seat.sh
       # #9979: spawn-codex.sh drops Codex's sandbox in a session container only
       # after `loom-daemon session-exec posture` has verified the container's
       # label AND HostConfig, so this suite needs the binary this job downloads.
@@ -2171,6 +2408,14 @@ jobs:
       - name: tier-3 manifest launch shape (#8671)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-generic-launch.sh
+      # #15109: spawn-agy.sh gives each launch an isolated HOME and reclaims
+      # abandoned ones at the next launch. The chain it execs into resolves the
+      # launch shape via `loom-daemon runtime-launch-env`, so this suite needs
+      # the binary this job downloads. It pins it via
+      # loom_test_require_daemon_bin and FAILS rather than skips without one.
+      - name: agy adapter per-launch HOME lifecycle (#15109)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-agy.sh
       - name: Syntax-check the Codex adapter and its test
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: |
@@ -2473,8 +2718,11 @@ jobs:
       # --- end binary staging seam ------------------------------------------
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # No step-level `timeout-minutes` here (#16783): a 10-minute cap failed
+      # this step twice (#16640, #16783) while apt was still downloading from
+      # the mirror, turning `CI Result` red on PRs unrelated to the image. The
+      # job's 30-minute limit bounds setup, build and upload together.
       - name: Build the loom-worker base image
-        timeout-minutes: 10
         run: |
           set -euo pipefail
           docker buildx build -f docker/worker/Dockerfile \
@@ -2551,7 +2799,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GHCR (buildcache writer)
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -2659,6 +2907,8 @@ jobs:
             -t loom-worker-session:ci-smoke .
       - name: Run the smoke test
         run: ./docker/session/test-image.sh loom-worker-session:ci-smoke
+      - name: Check the Claude seat filesystem after a real CLI dispatch
+        run: python3 docker/session/test-claude-seat.py loom-worker-session:ci-smoke
 
   native-image-smoke:
     name: loom-worker-native Image Smoke Test
@@ -2733,7 +2983,6 @@ jobs:
       - backend-lint-and-check
       - backend-tests
       - macos-check
-      - otlp-collector
       - lint
       - shell-syntax
       - native-suites

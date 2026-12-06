@@ -71,6 +71,20 @@ pub(super) fn apply_role_observability(
 
 // #10640: why a launched tick failed, for its `loom.role_attempt` span.
 mod failure_class;
+
+/// The failure a launched role child that exited with `code` reports, read
+/// by the real classifier against its tick region (#10640) — so the
+/// ratification lane's tests drive what production produces rather than
+/// injecting a class by hand (#15315).
+#[cfg(all(test, unix))]
+pub(super) fn exited_failure_for_test(
+    code: i32,
+    full_log: &str,
+    tick_anchor: &str,
+) -> crate::observability::lifecycle::RoleFailure {
+    use std::os::unix::process::ExitStatusExt;
+    failure_class::exited(std::process::ExitStatus::from_raw(code << 8), full_log, tick_anchor)
+}
 // #11453: each launched tick's failure class (or success) is also counted
 // against its (workspace, role, tap) launch-failure hold.
 mod hold_feed;
@@ -136,13 +150,15 @@ pub(super) fn run_role_with_timeout(
         _ if contained_admission => Err(anyhow::anyhow!(
             "containment admission has no prepared private selection; refusing launch"
         )),
-        _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare(
+        _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare_for_role(
             workspace_root,
             admission.map_or("claude", |a| a.runtime.as_str()),
             Some(model),
             crate::tokens_pool::private_workspace::JobKind::Role,
             None,
             &format!("role-{role}-{}", uuid::Uuid::new_v4()),
+            Some(role),
+            crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(role),
         ),
     };
     let selection = match prepared {
@@ -512,18 +528,38 @@ pub(super) fn run_role_with_timeout(
                 return RoleTickOutcome::Success;
             }
             Ok(Some(status)) => {
-                crate::observability::lifecycle::role_child_exited(if status.code().is_some() {
-                    "failure"
-                } else {
-                    "signal"
-                });
+                crate::observability::lifecycle::role_child_exited_with_log(
+                    if status.code().is_some() {
+                        "failure"
+                    } else {
+                        "signal"
+                    },
+                    Some(&log_path),
+                );
                 // Issues #6757/#8123: prefer a purpose-built failure sentinel
                 // (naming the real cause and the role's own log path) over an
                 // arbitrary tail-window fragment of stderr, when one is
                 // present — see `describe_role_failure`.
                 let full_log = read_role_log(&log_path);
                 let detail = describe_role_failure(&full_log, &log_path, &tick_anchor);
-                hold.failure(failure_class::exited(status, &full_log, &tick_anchor));
+                // #16273: a SIGKILL-shaped death reads its scope's memory
+                // facts (the cgroup, else the last sample) before it is
+                // classified, so a kill at the scope's MemoryMax is
+                // `memory-ceiling`, never `killed-by-signal` / `exit-137`.
+                let scope_memory = failure_class::sigkill_shaped(status)
+                    .then(|| {
+                        session
+                            .as_ref()
+                            .and_then(|s| s.scope_unit.as_deref())
+                            .and_then(crate::ram_peaks::scope_memory_at_end)
+                    })
+                    .flatten();
+                hold.failure(failure_class::exited_with_memory(
+                    status,
+                    &full_log,
+                    &tick_anchor,
+                    scope_memory.as_ref(),
+                ));
                 // Issue #8443: same terminal-record feedback on a non-zero
                 // exit — this is the path a `TOKEN_EXHAUSTED` death actually
                 // takes.

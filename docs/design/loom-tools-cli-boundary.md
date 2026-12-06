@@ -777,7 +777,7 @@ The remaining merge-queue verbs (#14520) are listed in §16.
 | `fleet-config` | reaches the workspace registry (§3.6) |
 | Top-level reads `labels`, `pr-queue`, `premise-check`, `duplicate-scan`, `check-points-marker`, `label-duplicates`, `forge-probe`, `forge-inventory`, `affected-files`, `check-stale-blocked` | moved in #14429 — see §13.7 |
 | Config inspection `skip-labels`, `roles`, `guards`, `install-compat`, `hooks-home` (`config get` shipped in #12939) | moved in #14429 — see §13.7 |
-| Worktree operations | #14397 and its child issues. |
+| Worktree operations | Shared worktree commands are listed in §13.10 (#14474). |
 | Checkout-local claims | Available through `loom-tools claim` (#14487, §13.8). |
 | Issue lease commands (`lease ensure\|co-occupancy\|release\|renewer`) | Served in `loom-tools` by #14488 (§15). |
 | Role-keyed PR leases | Available through `loom-tools lease pr` (#14489, §13.6). |
@@ -798,7 +798,9 @@ specific reads is not cheap: `ForgeType::Gitea` appears in 23 library files
 No wrapper or locator changed. `loom_tools_serves` in
 `lib/locate-daemon-bin.sh` still lists the four slice commands; making the
 `forge-helpers.sh` stubs tools-first is part of the switch-over (#14398),
-which can now read the served list from `capabilities --json`.
+which can now read the served list from `capabilities --json`. The one addition
+to the locator since is the worktree wrapper's daemon-first backstop (§13.11);
+the tools-first list is unchanged.
 
 ### 13.6 Role-keyed PR leases (#14489)
 
@@ -904,11 +906,181 @@ the explicit repository before projecting points. `notify-cleared-blockers`
 checks the scan's repository and sends each eligible label edit and comment
 to the discovered dependent. These GitHub handlers decline Gitea with exit 3.
 
-Fleet diagnostics and previews require a usable fleet reader. Fleet mutations
-remain pending on #14465. The scoped broker grants the fleet role issue creation
-and commit-status posting. Its label policy also excludes the curation and
-unpark transitions. Until a scoped operation is available, the tools entry
-point refuses these writes before contacting GitHub.
+**Fleet routing (the operator's `scoped` ruling of 2026-11-23, 2am#8390 /
+2am#8397).** In fleet mode the writes do not run on an ambient `gh`
+credential — the fleet writer Apps hold no label or conversation scope.
+`curation-complete` routes its label projection to the broker's
+`POST /v1/complete_curation` (`{repo, number, points, idempotency_key}`;
+points are resolved locally from trusted sources first, so an invalid
+estimate is refused before the broker is contacted), and
+`notify-cleared-blockers` sends `POST /v1/notify_cleared_blocker`
+(`{repo, number, closed, idempotency_key}`) once per (dependent, cited
+closed blocker) — a resweep sends the cited numbers the evidence shows
+resolved. The reads and discovery stay on the fleet reader. There is no
+write-scope probe on this route: it would consult the reader for a
+credential that never carries the write. The broker verifies the caller
+(`fleet-roles` profile), the repository (`curation-policy.json`) and the
+target server-side before its first mutation, performs the eligible issue's
+`loom:blocked` → `loom:curated` transition itself (label edit first; a
+failed edit posts no comment), and deduplicates the marker comment by
+loom's own `<!-- loom:blocker-cleared:#N -->` marker — so a comment posted
+locally and one posted through the broker suppress each other, under any
+idempotency key. Loom's idempotency keys are stable per projection: one
+hash per `(repo, issue, points)` and per `(repo, dependent, closed)`, so a
+retry replays (or finishes a partial cleanup) instead of double-posting.
+
+Fail closed, no fallback: a missing caller key, an unreachable broker, or
+a refusal fails `curation-complete` and is reported per dependent by
+`notify-cleared-blockers` (whose best-effort exit-0 contract is unchanged);
+nothing ever retries as a local `gh` write. Provisioning uses the names the
+merge-queue status poster already uses (#12679): `GITHUB_WRITE_BROKER_URL`
+(default `https://bot-issues.2amlogic.com`) and the `fleet-roles` key by
+`FLEET_ROLES_GITHUB_WRITE_KEY` or its 0600 key file
+(`FLEET_ROLES_GITHUB_WRITE_KEY_FILE`, default
+`~/.config/2am/github-write-fleet-roles.key`); the key travels only in the
+`Authorization` header. The key resolves before any forge read, so its
+absence is the actionable error.
+
+Documented divergences from the local writer, all forced by the scoped op
+contract: the broker's comment carries the shared opening line and Unparked
+wording but not loom's per-reason bullets; the broker's transition gate
+(`loom:blocked` and none of `loom:operator`/`loom:frozen`/`external`) is
+looser than loom's `unpark_eligible`, so a fleet notification may unpark an
+issue a local run would leave held; and one comment lands per closed
+blocker rather than one comment carrying several markers. Everything else —
+`loom-tools`-only mode resolution, the four read-only hold verbs, the
+dry-run preview — is unchanged.
+
+### 13.10 Phase 3c worktree operations (#14474)
+
+Both binaries mount the same Clap commands and dispatch to the same Rust
+handlers. These are the worktree entries in both capability reports.
+
+| Call site | Migrated commands |
+| --- | --- |
+| Create and enter in `worktree.sh` | `worktree-check`, `worktree-lock` (`acquire`, `release`, `check-issue`), `worktree-cleanup`, `worktree-base`, `worktree-existing`, `worktree-sparse` |
+| Local branch reuse and remote branch checks in `worktree.sh` and `lib/worktree-forge-pr-check.sh` | `worktree-branch-reuse`, `worktree-open-pr`, `worktree-closed-pr-branch` |
+| Add recovery, post-create setup and removal in `worktree.sh` | `worktree-branch-conflict`, `worktree-submodules`, `worktree-link`, `worktree-remove` |
+
+The open, merged and closed PR probes use the configured captured read in a
+tools invocation. They resolve mode when a probe actually needs forge data.
+The daemon keeps its existing executable selection. Both paths supply the
+same branch decision logic, including its handling of unavailable answers.
+
+`worktree-closed-pr-branch` is the one probe whose exit code the shell reads
+as a decision, so its contract is the same in both binaries (#15650):
+
+| Exit | Meaning | `lib/worktree-forge-pr-check.sh` |
+| --- | --- | --- |
+| 0 | Proceed: reuse `origin/<branch>`. Every inability to decide is also 0, including a forge that could not be asked. | Reuses the branch. |
+| 1 | Refuse: the tip is the head of a PR closed without merging. The refusal document went to fd 3. | Exits 1; no worktree is created. |
+| 2 | Could not run: the mode or its fleet route did not resolve. The complaint is on stderr and nothing went to fd 3. | Reuses the branch, as on a forge outage. |
+
+A mode error is 2 and not 1 because the shell refuses on 1 alone. As an
+untyped command error it reached `main` as 1, so an unset `LOOM_MODE` under a
+tools wrapper read as a branch refusal, with no refusal document on the
+channel the script reports from — the probe never decided anything.
+`worktree-open-pr` is unchanged (#15650 leaves it out of scope).
+
+| Other §3.1 worktree command | Caller and disposition |
+| --- | --- |
+| `worktree-reset` | The standalone `lib/worktree-race-rescue.sh` adapter remains on the daemon. `worktree-existing` calls the Rust reset guard in-process. |
+| `worktree-upstream` | Branch reuse and existing-worktree handling already call the Rust helper in-process. The standalone command remains for compatibility and differential tests. |
+| `worktree-stale-ref` | Existing-worktree handling uses the Rust reference resolver in-process. The standalone command remains for compatibility and differential tests. |
+| `worktree-wip` | The independent `worktree.sh snapshot`, `stash-push` and `stash-pop` verbs remain on the daemon. |
+| `worktree-state` | Uncommitted-work stop hook and operator reports remain on the daemon. |
+| `stack-parent` | Builder PR conflict stacking remains on the daemon. |
+| `reconcile-stack` | `reconcile-stack.sh` after parent merge remains on the daemon. |
+| `orphan-replace` | The orphan-stack Doctor workflow remains on the daemon. |
+| `push-lease` | `rebase-stacked-children.sh` and `reconcile-stack.sh` keep using the daemon to pin their push. |
+| `branch-update` | Stack scripts and role prompts keep using the daemon to select the branch update strategy. |
+
+The optional per-worktree Cargo target provisioning remains a separate
+helper. Claim and lease migration is #14475. Installed-wrapper selection and
+end-to-end switching are #14476.
+
+### 13.11 The installed worktree wrapper (#14476)
+
+`worktree.sh` is the normal entry point and stays a delegate: it keeps its
+verbs, flags, messages, `--json` documents and exit codes, and runs the
+commands of §13.10 and §15 on whichever binary resolves.
+
+**Resolution — daemon first, `loom-tools` as the backstop.** The create path's
+one `_WT_DAEMON_BIN` and the `remove` / `--check` delegate in
+`lib/script-helper.sh` resolve the daemon exactly as before
+(`loom_resolve_self_daemon_bin`, then `loom_locate_daemon_bin`), and take a
+`loom-tools` only when that comes back empty (`loom_tools_backstops`,
+`loom_tools_backstop_bin` in `lib/locate-daemon-bin.sh`: `LOOM_TOOLS_BIN`,
+`PATH`, the machine install, a repo build, probed with `--help`). This is
+`loom_select_lease_bin`'s rule (#14488): a host with a `loom-daemon` resolves
+what it always did, and preferring the tools binary is the switch-over
+(#14398). An explicit pin (`LOOM_DAEMON_SELF_BIN`, `LOOM_DAEMON_BIN`) still
+wins. Before the backstop an empty resolution meant "skip" at each call site:
+`worktree.sh <N>` reported success with its claim probe, crash cleanup, branch
+reuse and lease silently skipped, and `remove` refused with exit 2.
+
+| Call site | Command on the resolved binary |
+| --- | --- |
+| Create and reuse | `worktree-check`, `worktree-cleanup`, `worktree-lock` (`acquire`, `release`, `check-issue`), `worktree-base`, `worktree-existing`, `worktree-sparse`, `worktree-branch-reuse`, `worktree-open-pr`, `worktree-closed-pr-branch`, `worktree-branch-conflict`, `worktree-submodules`, `worktree-link` |
+| Claim and lease | `forge check-claim <N> --force-claim` (fresh branch only), `lease ensure`, `lease co-occupancy` |
+| Verbs | `worktree-remove` (`remove` / `--remove`), `worktree-check` (`--check`) |
+
+Still on the daemon, unchanged: `worktree-wip` (`snapshot`, `stash-push`,
+`stash-pop`) refuses with exit 2 without one; `cargo-target-dir provision` is
+a separate, best-effort helper that is skipped; the standalone
+`lib/worktree-race-rescue.sh` adapter is not reached by `worktree.sh`.
+
+**Mode.** A command that can reach the forge resolves `mode` first (§7.3), so
+a tools-only host sets it — `session` for a checkout worked on its own
+credential — in `.loom-local/local.json` or `LOOM_MODE`. With `mode` unset a
+forge-shaped origin is refused by the fresh-branch probe
+(`forge-check-unavailable`), never created unguarded; a local-only origin has
+no forge read to make and creates as before. A refusal is not a "clear":
+
+| `forge check-claim` exits | Meaning | `worktree.sh` | The Builder's pre-claim guard |
+| --- | --- | --- | --- |
+| `0` | blocked; the reason token on stdout | refuses the create | hard-abort |
+| `1` | verified clear | creates | claim |
+| `5` | no verdict — an unreadable leg, or a mode the gate cannot resolve | continues, as on a forge outage | stop |
+
+The third row is the distinction #14476 closes: a mode refusal used to leave
+the tools binary through its generic error exit, which is `1`, the code the
+wrapper reads as clear. `ForgeReadCli::no_verdict_exit` sends it out as the
+verb's own `EX_PROBE_FAILED` for `check-claim`, `check-open-pr` and
+`check-branch`, the three verbs whose exit codes are data. The wrapper's
+fresh-branch probe (`worktree-open-pr`) is a separate guard with its own
+policy: `not_found` and `no_forge_remote` create, a cross-repository PR is
+refused, and `unavailable` is refused rather than guessed.
+
+**Enter.** `worktree.sh --json N` prints one JSON object; `worktreePath` is
+absolute and may contain spaces, so it is read quoted
+(`cd "$(… | jq -r .worktreePath)"`). The branch is `feature/issue-N` (or the
+custom name), `.loom-managed` names the issue, and git registers the path once.
+Re-running against an existing worktree returns the same path and registers
+nothing more. An interrupted create leaves the add lock owned by a dead pid;
+the next run recovers it and leaves exactly one managed checkout. A live
+competing lock refuses the create and keeps its owner's lock and token.
+
+**Remove.** `worktree.sh remove N [--keep-branch] [--force] [--dry-run]
+[--json]` keeps the removal policy: only a sentinel-bearing worktree is
+removed, uncommitted work is refused (and listed) unless `--force`, and an
+absent worktree is the exit-0 no-op. The "has this branch landed?" read that
+precedes deleting the local branch needs the forge only for a branch with
+commits of its own (a never-pushed branch off the base resolves locally). With
+`mode` unset that read stops after the worktree is removed: the local branch is
+kept and the verb exits 1 naming the mode. With `mode` set and the forge
+unreachable the read is unanswered and the branch is kept conservatively.
+
+**Evidence.** `defaults/scripts/tests/test-loom-tools-worktree.sh` (run by
+`loom-daemon/tests/loom_tools_worktree.rs` against the built binary) installs
+the binary and the shipped scripts in an isolated checkout whose path contains
+a space and shows that every daemon lookup — the create path's, the cargo
+target helper's, a pin, `PATH`, a repo build — resolves nothing. The two
+nested fallbacks that reach for a bare `loom-daemon` (`lib/branch-landed.sh`,
+`lib/worktree-forge-pr-check.sh`) run only when no resolved binary answered,
+so a tools-only host sends them to `gh`. The same test re-runs
+`test-worktree-remove.sh`, `test-worktree-json-purity.sh` and
+`test-worktree-issue-lock.sh` unchanged against the tools binary.
 
 ## 14. Phase 3b: park records and operator decisions (#14464)
 
@@ -1073,7 +1245,7 @@ merge helpers stay #14463; wrapper cutover stays #14398.
 ### 16.1 Mechanism
 
 Admission is `ForgeAction::is_served` (`cli/forge_read.rs`): the `MergeQueue` arm
-is an exhaustive `match` over `MergeQueueAction` that names every verb, so a
+is an exhaustive `match` over `MergeQueueCmd` that names every verb, so a
 twelfth verb does not compile until its author classifies it. The handler call
 is unchanged: `handle_forge_command` -> `forge_merge_queue_cmd::run` ->
 `forge_merge_queue::handle`. Both binaries therefore share arguments, output
@@ -1099,6 +1271,7 @@ verb, and `loom-tools` reaches the same call because it runs the same
 | `step` | direct mode: none (prints `DIRECT`). Otherwise it runs `reconcile` first, so its check is reconcile's; `handoff` runs only on a first line of `LOOM-MERGE-QUEUE-CONTINUE`, which a denied reconcile never prints | as `reconcile`, then `handoff` | as `reconcile`, exit 3, no handoff |
 | `group-check` | inside the handler, after the clients are built (no forge call) and before the required contexts are read or any status is posted | posts `loom/merge-authorization` on the merge group commit | `UNDETERMINED`, exit 3, nothing posted |
 | `authorize-check` | none, because it never posts: it evaluates the check body for the PR head from forge facts, and any unknown fact, outage or forge error is a failure (exit 1). Posting the check is the caller's job (the `merge_group` workflow, or `group-check`) | none | n/a (a read) |
+| `forecast` (#16047) | none: two GraphQL reads of the queue, then `git merge-tree` in the local checkout | none | n/a (a read); an entry it cannot answer is `unknown` or `stale`, exit 3 |
 
 Evaluating a status (`authorize-check`, the evaluation half of `group-check`) is
 therefore separate from posting one (`group-check`'s post, `handoff`'s
@@ -1107,7 +1280,7 @@ head status), and only the posting paths are vetted.
 ### 16.3 Mode gate, classified by effect
 
 `loom-tools` resolves its `mode` (§10.3) only for a verb that can reach the
-forge. `MergeQueueAction::reaches_forge(&resolved_merge_mode)` mirrors the
+forge. `MergeQueueCmd::reaches_forge(&resolved_merge_mode)` mirrors the
 handler's own short circuits, so the forge-free answers work with `mode` unset:
 
 - an invalid `champion.mergeMode` is answered (exit 2) before anything else;
@@ -1116,8 +1289,9 @@ handler's own short circuits, so the forge-free answers work with `mode` unset:
 - `enqueue`, `dequeue`, `handoff` and `revoke` are gated in every mode, because
   `write_target` probes the target's credential before the handler's own
   direct-mode refusal (exit 4 for the first three, `DIRECT` for `revoke`);
-- `mode`, `preflight`, `status`, `group-check` and `authorize-check` are gated
-  (the last two are mode-independent).
+- `mode`, `preflight`, `status`, `forecast`, `group-check` and
+  `authorize-check` are gated (the forecast and the last two are
+  mode-independent).
 
 ### 16.4 Gitea
 
@@ -1189,3 +1363,43 @@ uncached fleet-store read through the gateway from a separately launched
 reader on a session-only host (issue #14884's fourth criterion) needs the
 live fleet reader and gateway; it is tracked in 2AMLogic/2am#8152, whose
 receipt the issue accepts.
+
+## 18. Forge-output telemetry on `loom.role_attempt` spans (#16653)
+
+Every forge write performed through the shared `loom-tools` / `loom-daemon`
+dispatcher is recorded against the active enclosing `loom.role_attempt` span in
+the execution's trace journal (`LOOM_TRACE_CONTEXT_FILE`) and carried onto the
+completed span at close (`Journal::finish` / `Journal::finish_abandoned`). No
+`Loom-*` trailer or marker is written to the forge; consumers join on item
+number against GitHub's own state.
+
+### 18.1 Attributes
+
+All six keys are allowlisted in `telemetry::trace::span::bounded_attributes`
+(256-byte cap per value, enforced at fold time) and in the gateway collector's
+span `keep_keys` (`defaults/observability/collector/config.yaml`,
+contract-tested). Every key is absent when empty/zero.
+
+| Attribute | Format | Sources |
+| --- | --- | --- |
+| `loom.output.issues_created` | Comma-separated issue numbers (deduplicated) | `forge create-issue`, `forge issue create` |
+| `loom.output.prs_opened` | Comma-separated PR numbers (deduplicated) | `forge pr create`, `create-pr.sh` after a successful GraphQL or REST create |
+| `loom.output.comments` | Comma-separated item numbers (no body text) | `forge comment`, `forge issue\|pr comment`, `notify-cleared-blockers` |
+| `loom.output.labels` | `<item>:+<add>,-<remove>;…` (merged per item) | `forge verdict-labels`, `forge doctor-handback`, `forge issue\|pr edit`, `curation-complete`, `park-record apply`, `operator-decision apply`, `notify-cleared-blockers` |
+| `loom.output.merges` | Comma-separated PR numbers (deduplicated) | `forge pr merge` (direct merge), `merge-pr merge-exec` (verified merge) |
+| `loom.output.unattributed_writes` | Integer count (absent when `0`) | Direct `gh` forge writes observed by `agent_gh` without `LOOM_GH_BOOKED=1` (writes bypassing the shared dispatcher) |
+
+### 18.2 Journal compatibility and bypass accounting
+
+`Journal::record_forge_output` walks `parent_span_id` from the caller's
+`LOOM_TRACEPARENT` up to its active `loom.role_attempt` ancestor and appends an
+updated `Entry::Started` record (the same backward-compatible mechanism as
+`Journal::annotate_active`, #15418 — no new journal entry variant).
+
+Writes made through the dispatcher run `gh` via `GhInvocation`, which exports
+`LOOM_GH_BOOKED=1`; `agent_gh` skips those and counts only unbooked direct `gh`
+writes (`forge_output::is_gh_write`) as `loom.output.unattributed_writes`.
+Because `forge_call_stats.rs` is a host-wide hourly sink with no trace or
+attempt identity, counting bypasses at `agent_gh` (inside the attempt's own
+process tree with `LOOM_TRACEPARENT` + `LOOM_TRACE_CONTEXT_FILE`) attributes
+each bypass to the exact attempt that ran it.

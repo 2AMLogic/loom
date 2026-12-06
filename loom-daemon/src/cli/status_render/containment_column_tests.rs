@@ -6,29 +6,16 @@
 //! render path actually wires `log_path`/`sweep_id` through correctly.
 use super::{format_containment_column, render_in_flight_table};
 use crate::cli::status::sample_report::sample_report;
-use crate::types::{SweepInfo, SweepKind, SweepState};
-use chrono::Utc;
+use crate::types::{SweepInfo, SweepKind};
 use std::path::PathBuf;
 
 fn mk(sweep_id: &str, issue: u32, log_path: PathBuf) -> SweepInfo {
     SweepInfo {
-        pgid: None,
-        sweep_id: sweep_id.to_string(),
-        kind: SweepKind::Issue(issue),
-        pid: 4242,
         token_name: "agent-1.token".to_string(),
         runtime: "claude".to_string(),
-        runtime_source: None,
-        log_path,
-        idempotency_key: None,
-        started_at: Utc::now(),
-        state: SweepState::Running,
         latest_phase: Some("builder".to_string()),
-        pr_number: None,
-        model: None,
-        effort: None,
-        depends_on: None,
         repo: Some("/repos/loom".to_string()),
+        ..SweepInfo::test_fixture(sweep_id, SweepKind::Issue(issue), 4242, log_path)
     }
 }
 

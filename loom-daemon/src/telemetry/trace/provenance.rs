@@ -4,9 +4,8 @@
 //! Every span records the version and full git SHA of the binary that created
 //! it ([`stamp`]). An execution's root span also records the installed Loom
 //! surface it ran against and a digest of the exact prompt files
-//! ([`workspace`]): the sweep child runs the workspace's installed
-//! `.claude/commands/loom/` and `.loom/roles/`, not the daemon binary, so the
-//! binary's SHA alone does not say which prompts ran.
+//! ([`workspace`]). The files include the installed commands and roles and
+//! consumer role overrides in `.loom-project/roles/`.
 
 use super::TraceAttributes;
 use sha2::{Digest, Sha256};
@@ -23,13 +22,17 @@ pub const DAEMON_TREE_STATE: &str = "loom.daemon.tree_state";
 pub const INSTALL_VERSION: &str = "loom.install.version";
 /// `loom_commit` from the workspace's `.loom/install-metadata.json`.
 pub const INSTALL_REVISION: &str = "loom.install.revision";
-/// `sha256:<hex>` over every installed prompt file, path and content.
+/// `sha256:<hex>` over every workspace prompt file, path and content.
 pub const PROMPTS_DIGEST: &str = "loom.prompts.digest";
 /// `sha256:<hex>` over the resolved hyperparameter vector (Issue #9683) the
 /// daemon started under — the run-provenance stamp that makes a span's
 /// telemetry reproducible from the exact tunables it ran with. Omitted when
 /// the process never ran `hyperparams::startup_init` (CLI subcommands).
 pub const HYPERPARAMS_DIGEST: &str = "loom.hyperparams.digest";
+/// The registered prompt modifier a single-step run was launched under
+/// (Issue #15017). Omitted when none is set, so an unmodified run's spans are
+/// unchanged.
+pub const PROMPT_MODIFIER: &str = crate::prompt_modifier::ATTRIBUTE;
 
 /// The allowlisted provenance attribute keys.
 pub const KEYS: &[&str] = &[
@@ -40,10 +43,15 @@ pub const KEYS: &[&str] = &[
     INSTALL_REVISION,
     PROMPTS_DIGEST,
     HYPERPARAMS_DIGEST,
+    PROMPT_MODIFIER,
 ];
 
 /// Workspace-relative directories whose files are the prompts a sweep runs.
-const PROMPT_ROOTS: &[&str] = &[".claude/commands/loom", ".loom/roles"];
+const PROMPT_ROOTS: &[&str] = &[
+    ".claude/commands/loom",
+    ".loom/roles",
+    ".loom-project/roles",
+];
 
 /// The running binary's identity: version, full git SHA and tree state.
 ///
@@ -92,6 +100,13 @@ pub fn stamp(attributes: &mut TraceAttributes) {
         attributes
             .entry(HYPERPARAMS_DIGEST.into())
             .or_insert_with(|| digest.into());
+    }
+    // Issue #15017: the prompt modifier, same never-overwrite contract. Absent
+    // unless the caller named one, and the same value the digest folds in.
+    if let Some(modifier) = crate::prompt_modifier::current() {
+        attributes
+            .entry(PROMPT_MODIFIER.into())
+            .or_insert_with(|| modifier.into());
     }
 }
 
@@ -218,6 +233,13 @@ mod tests {
 
         std::fs::write(root.join(".loom/roles/builder.md"), "build!").unwrap();
         assert_ne!(workspace(root)[PROMPTS_DIGEST], first[PROMPTS_DIGEST]);
+
+        let project = root.join(".loom-project/roles");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("builder.md"), "project version 1").unwrap();
+        let before_edit = workspace(root);
+        std::fs::write(project.join("builder.md"), "project version 2").unwrap();
+        assert_ne!(workspace(root)[PROMPTS_DIGEST], before_edit[PROMPTS_DIGEST]);
     }
 
     #[test]

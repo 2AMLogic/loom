@@ -11,8 +11,12 @@
 #
 # Inputs (env):
 #   LOOM_ROOT     — Loom source checkout root (defaults/ lives here)
-#   TARGET_PATH   — target repo root (consulted for the package.json carve-out)
+#   TARGET_PATH   — target repo root (consulted for the package.json carve-out
+#                   and, in linked mode, for symlinked managed directories)
 #   DOGFOOD_MODE  — "true" to exclude .claude/agents/* (issue #3311)
+#   LINKED_MODE   — "true" for a linked install (#16387): the installed-files
+#                   manifest then omits every path under a symlinked managed
+#                   directory in TARGET_PATH (#16391)
 #
 # Output: a single JSON array literal on stdout, e.g.
 #   [".loom/config.json",".loom/roles/builder.json",".claude/settings.json"]
@@ -45,6 +49,117 @@ _read_loom_internal_skip_list() {
       print
     }
   ' "$list_file"
+}
+
+# ── Linked install mode (#16391, parent #16387) ────────────────────────────
+#
+# A linked consumer replaces some Loom-managed directories with a directory
+# symlink into a shared, read-only host install (`.loom/scripts ->
+# /opt/agent-tools/loom/stable/scripts`). Two consequences drive every helper
+# in this section:
+#
+#   1. `[[ -f "$root/.loom/scripts/x.sh" ]]` is TRUE through the link, so
+#      `rm -f` / `git rm` on that path would delete x.sh INSIDE the shared host
+#      install -- taking it away from every other consumer on the host. Every
+#      deletion path therefore asks _has_symlink_ancestor_under first and
+#      treats such a path as off-limits: only the symlink itself is ever
+#      removed, never anything reached through it.
+#   2. The ownership manifest (.loom/install-metadata.json) has to say "this
+#      directory is a link, and this is where it points" separately from the
+#      regular-file list. "installed_links" is an array of
+#      {"path": "<repo-relative-dir>", "target": "<readlink target>"} objects
+#      alongside "installed_files", which stays a JSON array of plain file
+#      paths so every existing reader keeps working. Copy-mode installs omit
+#      the field entirely, so their metadata is byte-for-byte what it was.
+
+# The repo-relative directories linked mode may replace with a directory
+# symlink. One table shared by the installer (what to record), the uninstaller
+# (what to unlink) and the stale sweep (what a stale link may name). No entry
+# is an ancestor of another. Consumed by the scripts that source this file.
+# shellcheck disable=SC2034
+LOOM_MANAGED_LINK_DIRS=(
+  ".loom/bin"
+  ".loom/roles"
+  ".loom/scripts"
+  ".loom/docs"
+  ".loom/hooks"
+  ".loom/runtimes"
+  ".claude/commands/loom"
+  ".agents/skills/loom"
+)
+
+# _has_symlink_ancestor_under <root> <rel_path>
+#   Returns 0 when some STRICT parent component of <root>/<rel_path> is itself
+#   a symlink -- reaching <rel_path> would traverse a linked directory -- and
+#   1 otherwise. <root> is never tested: a checkout reached through a symlinked
+#   path is not a linked install. <rel_path> is repo-relative.
+_has_symlink_ancestor_under() {
+  local root="$1" rel="$2"
+  rel="${rel#./}"
+  rel="${rel%/}"
+  [[ -n "$rel" && "$rel" != "/" && "$rel" != "." ]] || return 1
+  local parent="${rel%/*}"
+  while [[ "$parent" != "$rel" ]]; do
+    if [[ -L "$root/$parent" ]]; then
+      return 0
+    fi
+    [[ "$parent" == */* ]] || break
+    parent="${parent%/*}"
+  done
+  return 1
+}
+
+# The reader both helpers below delegate to is the shipped verifier's --
+# defaults/scripts/verify-install.sh sources the same library -- so the two
+# sides cannot disagree about what install-metadata.json says (#16787). It is
+# located relative to this file, so it resolves however this file is sourced.
+# shellcheck source=../../defaults/scripts/lib/install-metadata-json.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/install-metadata-json.sh"
+
+# _parse_installed_files <metadata_path>
+#   Prints the "installed_files" entries of an install-metadata.json as a
+#   NUL-delimited stream, one exact path per record -- read it with
+#   `IFS= read -r -d ''`. Only the array's own elements are read, so a sibling
+#   "installed_links" array can never be mistaken for the file list (#16391).
+#   Missing file or field: no output.
+_parse_installed_files() {
+  _parse_metadata_json files "$1"
+}
+
+# _parse_installed_links <metadata_path>
+#   Prints one "<path><NUL><target><NUL>" pair per "installed_links" entry, in
+#   file order -- one record is two `IFS= read -r -d ''` reads. No output when
+#   the field is absent or empty (every copy-mode install).
+_parse_installed_links() {
+  _parse_metadata_json links "$1"
+}
+
+# _emit_installed_links_manifest <root> [<repo-relative-dir> ...]
+#   Prints the "installed_links" JSON array for whichever of the given
+#   directories under <root> are symlinks, in argument order, e.g.
+#   [{"path":".loom/scripts","target":"/opt/agent-tools/loom/stable/scripts"}].
+#   A real directory (or an absent one) is omitted; a dangling symlink is still
+#   a link and is recorded with whatever target it names. The target is the
+#   literal `readlink` string, never resolved, so `verify-install.sh verify`
+#   can compare it byte-for-byte later.
+_emit_installed_links_manifest() {
+  local root="$1"
+  shift
+  local json="[" first=true d target
+  for d in "$@"; do
+    [[ -n "$d" ]] || continue
+    [[ -L "$root/$d" ]] || continue
+    target="$(readlink "$root/$d")" || continue
+    target="${target//\\/\\\\}"
+    target="${target//\"/\\\"}"
+    if [[ "$first" == "true" ]]; then
+      first=false
+    else
+      json="${json},"
+    fi
+    json="${json}{\"path\":\"${d}\",\"target\":\"${target}\"}"
+  done
+  printf '%s' "${json}]"
 }
 
 # Print the installed-files manifest as a JSON array.
@@ -259,6 +374,17 @@ _emit_installed_files_manifest() {
       continue
     fi
 
+    # Linked mode (issue #16391): a path under a symlinked managed directory
+    # is not a file this repo holds -- it lives in the shared host install the
+    # link points at. Listing it would make the uninstaller and the stale sweep
+    # chase (and delete) files inside the host tree; "installed_links" records
+    # the link instead. _emit_loom_ownership_set runs with the mode off, so
+    # the ownership boundary the deletion gates intersect against stays whole.
+    if [[ "${LINKED_MODE:-}" == "true" && -n "${TARGET_PATH:-}" ]] \
+        && _has_symlink_ancestor_under "$TARGET_PATH" "$target_path"; then
+      continue
+    fi
+
     _append "$target_path"
   done < <(find -L "$defaults_dir" -type f \
     -not -name '.DS_Store' \
@@ -295,9 +421,15 @@ _emit_installed_files_manifest() {
 #
 # Output: one target-relative path per line, sorted deterministically by
 # the underlying find. Missing `defaults/` → empty output.
+#
+# The boundary is mode-independent: a linked install still OWNS every path
+# defaults/ ships (it just delivers some through a symlink), so linked mode's
+# installed-files exclusion (#16391) is switched off for this call and every
+# deletion gate that intersects against this set keeps working unchanged.
 _emit_loom_ownership_set() {
   local json
-  json="$(_emit_installed_files_manifest)"
+  # shellcheck disable=SC1007  # temporary env assignment for the call, not a value
+  json="$(LINKED_MODE='' _emit_installed_files_manifest)"
 
   # Strip JSON array delimiters and split the comma-delimited string
   # into one entry per line, stripping surrounding quotes/whitespace.

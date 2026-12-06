@@ -44,6 +44,49 @@
 //! routed to Curator, the step is refused `already_landed`, and the Builder
 //! is held off it fleet-wide ([`SweepRegistry::hold_landed_builder`]).
 //!
+//! # Running CI (#15972)
+//!
+//! Before a Judge step claims a PR, the forge is asked once whether CI is
+//! still running young at its current head (`ci_pending_at_spawn`). The step
+//! draw's per-tick hold reads only the first few Judge heads in item order
+//! and draws the rest unread, so on a repo with many PRs in CI nearly every
+//! drawn Judge step spent its session reporting "CI pending" (544 such steps
+//! on one host in one day, 94% of them heads that hold never read). Running
+//! CI refuses the step [`CI_PENDING_REASON`] before any claim, and the
+//! step-outcome ledger cools the pair like a `ci_pending` no-op. An
+//! unreadable read, CI pending past the 6 h cap, and a head that already has
+//! a completed failure a Judge can read mid-run (#15946, the `ci_gate` rule)
+//! spawn as before: the saving never starves a PR, nor delays a verdict
+//! whose evidence is final.
+//!
+//! # The status broker (#16588)
+//!
+//! A `champion_merge` step whose repository runs `champion.mergeMode=queue`
+//! and whose status route requires the trusted broker
+//! (`forge.mergeQueue.statusCommand` resolved from the host's registered
+//! workspace, machine policy, or an earlier route record) cannot run in a
+//! private-clone session: the container mounts neither the workspace's fleet
+//! tier, nor the machine policy, nor the registry that resolves it, and the
+//! handoff there fell through to the direct writer and failed after the
+//! grant. The launch bars containment for such a step, so the preference walk
+//! falls through to a host-checkout runtime; with none left, the step is
+//! refused [`status_route::BROKER_UNAVAILABLE_REASON`] before any claim. The
+//! child carries the required target's slug as
+//! `LOOM_MERGE_QUEUE_BROKER_REQUIRED`, so a session that cannot see the
+//! requirement still refuses before any grant.
+//!
+//! # The Codex escalation (#16802)
+//!
+//! After two Builder attempts on an issue ran on the GLM route and failed
+//! ([`crate::step_dispatch::glm_escalation`]), the issue's next Builder draw
+//! is pinned to Codex: the launch admission runs over that one tap alone, so
+//! it never falls back to Claude, and a host with no Codex headroom refuses
+//! the step [`glm_escalation::WAIT_REASON`] before any claim. The decision is
+//! the ledger's, read under the lock; the issue inputs that can reset it are
+//! read with the lock released. An operator pin still wins. The escalated
+//! launch carries its reason to its `loom.dispatch.step` span and its
+//! `loom.sweep` close as `loom.role_draw.escalated*`.
+//!
 //! # The captain (#12450)
 //!
 //! With `fleetDispatch.enabled`, the claim is asked of the fleet-dispatch
@@ -60,8 +103,11 @@
 //! its end emits the role tick's capture ([`capture`]).
 
 use super::*;
+use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE};
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
+use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
+use crate::step_dispatch::glm_escalation::{self, Escalation};
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
 
@@ -116,6 +162,15 @@ pub struct StepSpawnRequest {
     /// (#13029): read at the step's end for `champion.run`'s `auth_before`.
     /// `None` for a legacy hold or an item with no hold.
     pub hold_auth: Option<String>,
+    /// The step's kind and what the draw saw of its PR (#16722): sent with
+    /// the captain claim, kept on the grant, and sent again with a
+    /// no-progress release. `None` for a step not compared by input or one
+    /// whose inputs the draw could not read whole.
+    pub inputs: Option<crate::fleet_dispatch::table::Inputs>,
+    /// #16709: the runtimes an independent second-review Judge step must
+    /// not run on (those that already approved the head). Empty for every
+    /// other step, which leaves the launch unchanged.
+    pub exclude_runtimes: Vec<String>,
 }
 
 impl StepSpawnRequest {
@@ -131,6 +186,8 @@ impl StepSpawnRequest {
             draw: None,
             story_points: None,
             hold_auth: None,
+            inputs: None,
+            exclude_runtimes: Vec::new(),
         }
     }
 
@@ -162,7 +219,13 @@ pub struct StepRefusal {
     /// facts the spawn records as a route hold. `None` for every other
     /// refusal.
     pub writer_limit: Option<Box<crate::writer_limit::WriterLimited>>,
-    seat_unavailable: bool,
+    /// The runtime reported no usable seat. The captain and the local draw
+    /// both use this signal to back off after a launch refusal.
+    pub(crate) seat_unavailable: bool,
+    pub ci_gate: Option<Box<CiGateReading>>,
+    /// #16802: the Builder escalation the refused draw was pinned by, when
+    /// one was in force: its span says the attempt was escalated.
+    pub escalation: Option<Box<crate::step_dispatch::glm_escalation::Escalation>>,
 }
 
 impl StepRefusal {
@@ -176,11 +239,24 @@ impl StepRefusal {
             hold_secs: None,
             writer_limit: None,
             seat_unavailable: false,
+            ci_gate: None,
+            escalation: None,
         }
+    }
+
+    /// #16802: the refusal of a draw this escalation pinned to Codex.
+    fn with_escalation(mut self, escalation: Option<&Escalation>) -> Self {
+        self.escalation = escalation.map(|escalation| Box::new(escalation.clone()));
+        self
     }
 
     fn with_seat_unavailable(mut self, seat_unavailable: bool) -> Self {
         self.seat_unavailable |= seat_unavailable;
+        self
+    }
+
+    fn with_ci_gate(mut self, reading: Option<Box<CiGateReading>>) -> Self {
+        self.ci_gate = self.ci_gate.or(reading);
         self
     }
 
@@ -210,9 +286,10 @@ pub(crate) fn captain_claim(
     root: &Path,
     item: u32,
     role: StepRole,
+    inputs: Option<&crate::fleet_dispatch::table::Inputs>,
 ) -> std::result::Result<Option<crate::fleet_dispatch::worker::Grant>, StepRefusal> {
     use crate::fleet_dispatch::worker::Ask;
-    match crate::fleet_dispatch::worker::claim(root, item, role) {
+    match crate::fleet_dispatch::worker::claim(root, item, role, inputs) {
         Ask::Off | Ask::FailOpen => Ok(None),
         Ask::Granted(grant) => Ok(Some(grant)),
         Ask::Refused(reason, refusal) => Err(StepRefusal::captain(reason, refusal)),
@@ -257,9 +334,51 @@ pub(crate) struct StepLaunch {
     /// The selection-time fallback that changed configured → launched
     /// (#13873), when one fired.
     pub(crate) model_fallback: Option<crate::sweep_registry::model_fallback::ModelFallbackDecision>,
+    /// #16148: the model the admitted **native** profile launches with — the
+    /// model of a `StepLaunch` whose [`Self::model`] is `None` because the
+    /// harness resolves its own. Read on the launcher's own profile lookup,
+    /// so `loom.step.model_launched` names it before the child opens a span.
+    pub(crate) profile_model: Option<String>,
     /// A private-clone containment selection (#8787), when admission needed
     /// one; the launch uses exactly it.
     pub(crate) selection: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
+    /// #16802: the Builder escalation that pinned this launch to Codex, when
+    /// one did. Rides to the step's spans.
+    pub(crate) escalation: Option<crate::step_dispatch::glm_escalation::Escalation>,
+}
+
+impl StepLaunch {
+    /// The runtime the launch admitted (`LOOM_RUNTIME` of the child), if any.
+    pub(crate) fn runtime(&self) -> Option<&str> {
+        self.admission.admitted.as_ref().map(|a| a.runtime.as_str())
+    }
+}
+
+/// #16709: an independent-review Judge step (`request.exclude_runtimes`
+/// non-empty) whose admitted runtime is one it must not run on, or that no
+/// runtime was admitted for, is refused before any lock, claim or session:
+/// the review it is drawn for must come from another runtime. The draw
+/// offers it again; another runtime draw, or another host, takes it. Pure.
+pub(crate) fn excluded_runtime_refusal(
+    request: &StepSpawnRequest,
+    launch: &StepLaunch,
+) -> Option<StepRefusal> {
+    if request.exclude_runtimes.is_empty() {
+        return None;
+    }
+    match launch.runtime() {
+        Some(r) if !request.exclude_runtimes.iter().any(|x| x == r) => None,
+        admitted => Some(StepRefusal::new(
+            "runtime_excluded",
+            format!(
+                "an independent second review of #{} must run on a runtime other than {} \
+                 (admitted: {}, #16709)",
+                request.item,
+                request.exclude_runtimes.join(","),
+                admitted.unwrap_or("none")
+            ),
+        )),
+    }
 }
 
 /// A spawned step awaiting its account-selection poll, which the caller runs
@@ -277,12 +396,31 @@ pub struct PreparedStep {
     claim: Option<lease::ClaimFacts>,
     /// The captain's grant, when it gave one (#12450).
     assignment: Option<crate::fleet_dispatch::worker::Grant>,
+    ci_gate: Option<Box<CiGateReading>>,
     _mid_spawn: roll_gate::MidSpawn,
 }
 
 fn non_empty(value: String) -> Option<String> {
     let value = value.trim().to_string();
     (!value.is_empty()).then_some(value)
+}
+
+/// #16802: log the Codex-pin decision the ledger made for `item`'s Builder
+/// draw once its streak of failed GLM-route attempts reached the threshold.
+pub(crate) fn note_builder_escalation(item: u32, escalation: Option<&Escalation>) {
+    match escalation {
+        Some(escalation) => log::info!(
+            "sweep_registry: builder step on #{item} is escalated to {} after {} failed {} \
+             attempt(s) (#16802)",
+            glm_escalation::ESCALATION_ROUTE,
+            escalation.failures,
+            escalation.from
+        ),
+        None => log::info!(
+            "sweep_registry: builder step on #{item} draws as usual: its issue inputs moved \
+             since the last GLM failure, so the streak is reset (#16802)"
+        ),
+    }
 }
 
 /// Whether issue `item`'s work already landed, asked of the forge right
@@ -298,6 +436,35 @@ pub(crate) fn landed_refusal(item: u32, pr: u32) -> StepRefusal {
     StepRefusal::new(
         ALREADY_LANDED_REASON,
         format!("issue #{item} is still open but PR #{pr}, which lands it, has merged"),
+    )
+}
+
+/// The spawn refusal of a Judge step whose head's CI is still running
+/// (#15972). Refused before any claim; the step-outcome ledger cools the
+/// pair like a `ci_pending` no-op, so a PR whose CI runs for an hour is
+/// asked once per cooldown, not once per tick.
+pub const CI_PENDING_REASON: &str = "ci_pending";
+
+/// The head of PR `item` with the gate's reading of it, asked of the forge
+/// right before a Judge step claims it (#15972): the one moment pending CI
+/// costs a model session, so one read per spawn like
+/// [`landed_at_spawn`]'s, where the draw's per-tick hold is budgeted. What
+/// was read rides to the step's span (#16728). `target` is the registry's
+/// `(gh, root, slug)`.
+pub(crate) fn ci_pending_at_spawn(target: &(PathBuf, PathBuf, String), item: u32) -> CiGateReading {
+    let (gh_bin, root, _) = target;
+    crate::pr_planning::ci_pending_head(root, gh_bin, item)
+}
+
+/// The refusal of a Judge step on PR `item` whose `head` has CI running.
+pub(crate) fn ci_pending_refusal(item: u32, head: &str) -> StepRefusal {
+    StepRefusal::new(
+        CI_PENDING_REASON,
+        format!(
+            "CI is still running at PR #{item}'s head {} (#15972); the step is drawn once it \
+             concludes",
+            &head[..head.len().min(12)]
+        ),
     )
 }
 
@@ -319,6 +486,23 @@ pub(crate) fn refusal_of(outcome: &crate::role_runner::RoleTickOutcome) -> StepR
             StepRefusal::new("model_runtime_mismatch", mismatch.detail())
         }
         other => StepRefusal::new("admission_refused", format!("{other:?}")),
+    }
+}
+
+/// The refusal of a `champion_merge` launch whose admission was rejected
+/// (#16588): `broker_unavailable` when the target requires the host's status
+/// broker and the one-line rejection says a private-clone session was barred
+/// for it — so no host-checkout runtime was left on this worker — else the
+/// ordinary `runtime_rejected`. Pure.
+pub(crate) fn launch_refusal(
+    rejection: &crate::runtime_admission::RuntimeRejection,
+    broker_target: Option<&str>,
+) -> StepRefusal {
+    let line = rejection.refusal_line();
+    if broker_target.is_some() && line.contains(HOST_BROKER_CONTAINMENT_NOTE) {
+        StepRefusal::new(status_route::BROKER_UNAVAILABLE_REASON, line)
+    } else {
+        StepRefusal::new("runtime_rejected", line)
     }
 }
 
@@ -354,6 +538,8 @@ impl SweepRegistry {
                 refusal.claim.as_deref(),
                 refusal.assignment_id.as_deref(),
                 refusal.captain.as_deref(),
+                refusal.ci_gate.as_deref(),
+                refusal.escalation.as_deref(),
             );
             log::info!(
                 "sweep_registry: {} step on #{} not spawned — {refusal}",
@@ -373,7 +559,8 @@ impl SweepRegistry {
         self.roll_gate
             .admit(&kind)
             .map_err(|e| StepRefusal::new("roll_paused", e))?;
-        let grant = captain_claim(&self.config.workspace_root, item, role)?;
+        let grant =
+            captain_claim(&self.config.workspace_root, item, role, request.inputs.as_ref())?;
         match self.begin_granted_step(request) {
             Ok(mut prepared) => {
                 prepared.assignment = grant;
@@ -398,24 +585,72 @@ impl SweepRegistry {
                 return Err(landed_refusal(item, pr));
             }
         }
-        let launch = Self::resolve_step_launch(&self.config, role, &kind)?;
-        let sweep_id = generate_sweep_id(&kind);
+        // #16802: only a Builder draw escalates.
+        let escalation = (role == StepRole::Builder)
+            .then(|| self.builder_escalation(item))
+            .flatten();
+        let launch = Self::resolve_step_launch(&self.config, role, &kind, escalation.as_ref())?;
+        if let Some(refusal) = excluded_runtime_refusal(request, &launch) {
+            return Err(refusal);
+        }
+        // After the launch admission (a busy seat refuses with no forge call),
+        // before any lock, claim or session.
+        let ci_gate = (role == StepRole::Judge).then(|| {
+            Box::new(
+                self.open_pr_listing_target()
+                    .map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, item)),
+            )
+        });
+        if let Some(head) = ci_gate.as_ref().and_then(|reading| reading.pending_head()) {
+            return Err(ci_pending_refusal(item, head).with_ci_gate(ci_gate));
+        }
+        self.claim_and_launch_step(request, launch, ci_gate)
+    }
+
+    fn claim_and_launch_step(
+        &mut self,
+        request: &StepSpawnRequest,
+        launch: StepLaunch,
+        ci_gate: Option<Box<CiGateReading>>,
+    ) -> std::result::Result<PreparedStep, StepRefusal> {
+        let (item, role) = (request.item, request.role);
+        let sweep_id = generate_sweep_id(&request.kind());
+        let gated = |refusal: StepRefusal| refusal.with_ci_gate(ci_gate.clone());
         let locked = if role.acts_on_pr() {
             self.acquire_pr_lock(item, &sweep_id)
         } else {
             self.acquire_lock(item, &sweep_id)
         };
-        locked.map_err(|e| StepRefusal::new("claimed", format!("{e:#}")))?;
-        let claim = match self.pre_claim_step(item, role, &sweep_id) {
+        locked.map_err(|e| gated(StepRefusal::new("claimed", format!("{e:#}"))))?;
+        let claim = match self.pre_claim_step(item, role, &sweep_id, launch.runtime()) {
             Ok(claim) => claim,
             Err(refusal) => {
                 self.unwind_step_claim(item, role, &sweep_id, false);
-                return Err(refusal);
+                return Err(gated(refusal));
             }
         };
-        let mut prepared = self.spawn_prepared_step(request, &sweep_id, launch, false)?;
+        let mut prepared = self
+            .spawn_prepared_step(request, &sweep_id, launch, false)
+            .map_err(gated)?;
         prepared.claim = claim;
+        prepared.ci_gate = ci_gate;
         Ok(prepared)
+    }
+
+    /// #16802: the Codex pin of the next Builder draw on `item`, decided
+    /// before the launch admission: nothing while the issue's streak of failed
+    /// GLM-route attempts is under the threshold; past it, the issue's inputs
+    /// are read and a change since the last failure resets the streak.
+    /// Holds the lock across that forge read, as [`Self::begin_granted_step`]'s
+    /// landed check does; the unlocked spawn ([`unlocked`]) releases it.
+    fn builder_escalation(&mut self, item: u32) -> Option<Escalation> {
+        if !self.builder_escalation_pending(item) {
+            return None;
+        }
+        let inputs = self.step_inputs(item).unwrap_or_default();
+        let escalation = self.resolve_builder_escalation(item, &inputs);
+        note_builder_escalation(item, escalation.as_ref());
+        escalation
     }
 
     /// Refuse a step whose `/loom:<role>` command is not installed in the
@@ -430,6 +665,11 @@ impl SweepRegistry {
         let name = role.role_name();
         if !self.config.role_command_missing(role) {
             self.missing_command_warned.remove(name);
+            if role == StepRole::Builder {
+                self.config
+                    .check_builder_worktree()
+                    .map_err(|err| StepRefusal::new("install_incompatible", err.to_string()))?;
+            }
             return Ok(());
         }
         let path = self.config.role_command_path(role);
@@ -497,6 +737,7 @@ impl SweepRegistry {
                 launch,
                 claim: None,
                 assignment: None,
+                ci_gate: None,
                 _mid_spawn: self.roll_gate.enter(),
             }),
             Err(e) => {
@@ -558,6 +799,7 @@ impl SweepRegistry {
         item: u32,
         role: StepRole,
         sweep_id: &str,
+        runtime: Option<&str>,
     ) -> std::result::Result<Option<lease::ClaimFacts>, StepRefusal> {
         if self.config.skip_label_flip {
             return Ok(None);
@@ -570,7 +812,9 @@ impl SweepRegistry {
             | StepRole::ChampionPromote
             | StepRole::Judge
             | StepRole::Doctor
-            | StepRole::ChampionMerge => self.pre_claim_step_lease(item, role, sweep_id).map(Some),
+            | StepRole::ChampionMerge => self
+                .pre_claim_step_lease(item, role, sweep_id, runtime)
+                .map(Some),
         }
     }
 
@@ -647,7 +891,9 @@ impl SweepRegistry {
         if claimed && !self.config.skip_label_flip {
             match role {
                 StepRole::Builder => {
-                    if let Err(e) = self.restore_step_claim(item, role, sweep_id) {
+                    // No session ran under this step, so nothing in the
+                    // worktree is its own; dated now, for the marker probe.
+                    if let Err(e) = self.restore_step_claim(item, role, sweep_id, Utc::now()) {
                         log::warn!("Builder spawn failure on #{item}: claim restore failed: {e:#}");
                     }
                     self.note_label_flip(item);
@@ -684,6 +930,7 @@ impl SweepRegistry {
             mut launch,
             claim,
             assignment,
+            ci_gate,
             ..
         } = prepared;
         let (item, role) = (request.item, request.role);
@@ -705,6 +952,8 @@ impl SweepRegistry {
                 claim.as_ref(),
                 refusal.assignment_id.as_deref(),
                 None,
+                ci_gate.as_deref(),
+                launch.escalation.as_ref(),
             );
             return Err(refusal.into());
         }
@@ -764,7 +1013,17 @@ impl SweepRegistry {
             self.step_hold_auth.retain(|id, _| entries.contains_key(id));
             self.step_hold_auth.insert(sweep_id.clone(), auth.clone());
         }
-        self.start_step_lease_renewal(item, role, &sweep_id, pid, &log_path);
+        let runtime = launch.runtime().map(str::to_string);
+        // #16802: the escalation the launch was pinned by rides to the step's
+        // `loom.sweep` close, like its story points.
+        if let Some(escalation) = &launch.escalation {
+            let entries = &self.entries;
+            self.step_escalations
+                .retain(|id, _| entries.contains_key(id));
+            self.step_escalations
+                .insert(sweep_id.clone(), escalation.clone());
+        }
+        self.start_step_lease_renewal(item, role, &sweep_id, pid, &log_path, runtime.as_deref());
         self.publish_step_slots();
         self.emit_dispatch(&sweep_id, &launch.admission, None, None);
         self.emit_step_work_started(&sweep_id, item, role);
@@ -788,7 +1047,9 @@ impl SweepRegistry {
             None,
             Some(dispatch_step::StepModels {
                 selected: selected.as_deref(),
-                launched: launch.model.as_deref(),
+                // #16148: the --model the dispatch handed over, else the one
+                // the native profile launches with.
+                launched: launch.model.as_deref().or(launch.profile_model.as_deref()),
                 configured: launch.model_configured.as_deref(),
                 fallback: launch.model_fallback.as_ref().map(|f| {
                     dispatch_step::StepModelFallback {
@@ -803,6 +1064,8 @@ impl SweepRegistry {
             admitted
                 .and_then(|a| a.preference.as_ref())
                 .and_then(|p| p.draw.as_deref()),
+            ci_gate.as_deref(),
+            launch.escalation.as_ref(),
         );
         if let Some(grant) = assignment {
             crate::fleet_dispatch::worker::note_spawned(
@@ -837,6 +1100,8 @@ impl SweepRegistry {
         claim: Option<&lease::ClaimFacts>,
         assignment_id: Option<&str>,
         captain: Option<&crate::fleet_dispatch::worker::Refusal>,
+        ci_gate: Option<&CiGateReading>,
+        escalation: Option<&Escalation>,
     ) {
         self.record_step_dispatch_with(
             request,
@@ -851,6 +1116,8 @@ impl SweepRegistry {
             None,
             None,
             None,
+            ci_gate,
+            escalation,
         );
     }
 
@@ -872,6 +1139,8 @@ impl SweepRegistry {
         runtime: Option<&str>,
         effort: Option<&str>,
         role_draw: Option<&RoleDrawRecord>,
+        ci_gate: Option<&CiGateReading>,
+        escalation: Option<&Escalation>,
     ) {
         dispatch_step::record(
             &self.config.workspace_root,
@@ -894,6 +1163,8 @@ impl SweepRegistry {
                 runtime,
                 effort,
                 role_draw,
+                ci_gate,
+                escalation,
             },
         );
     }
@@ -931,10 +1202,15 @@ impl SweepRegistry {
     /// The role's resolvers' answer for a step of `role` (module docs). Reads
     /// only the configuration, so it runs with the registry lock released
     /// (the containment preparation, #8787, can call Docker).
+    ///
+    /// `escalation` (#16802) pins the admission to Codex: a Builder draw on an
+    /// issue whose last two GLM-route attempts failed. A launch it cannot
+    /// serve is refused [`glm_escalation::WAIT_REASON`], never on Claude.
     pub(crate) fn resolve_step_launch(
         config: &SweepRegistryConfig,
         role: StepRole,
         kind: &SweepKind,
+        escalation: Option<&Escalation>,
     ) -> std::result::Result<StepLaunch, StepRefusal> {
         use crate::role_runner::model_resolution as models;
         let root = &config.workspace_root;
@@ -955,7 +1231,9 @@ impl SweepRegistry {
                 effort,
                 model_configured,
                 model_fallback,
+                profile_model: None,
                 selection: None,
+                escalation: None,
             });
         }
         // #8787: a binding whose only unmet requirement is repository
@@ -994,6 +1272,21 @@ impl SweepRegistry {
                 }
             }),
         );
+        // #16588: a `champion_merge` step whose target requires the host's
+        // merge-queue status broker cannot run in a private-clone session —
+        // the container mounts neither the workspace's fleet tier, nor the
+        // machine policy, nor the registry that resolves it (#8787). Bar
+        // containment, so the preference walk falls through to a host-checkout
+        // runtime; with none left, the refusal is typed `broker_unavailable`.
+        let broker_target = match role {
+            StepRole::ChampionMerge => {
+                crate::forge_merge_queue::status_route::host_broker_required_target(root)
+            }
+            _ => None,
+        };
+        if broker_target.is_some() {
+            containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
+        }
         let statically = match crate::runtime_admission::resolve_and_admit(root, name, None) {
             Err(rejection) if rejection.containment_eligible() => {
                 use crate::runtime_preference::ContainmentPreparer;
@@ -1008,18 +1301,37 @@ impl SweepRegistry {
             name,
             Some(&statically),
             &mut containment,
+            escalation,
         )
         .map_err(|outcome| {
             if matches!(outcome, crate::role_runner::RoleTickOutcome::PoolExhausted { .. }) {
                 log::info!("sweep_registry: the {name} pool is exhausted; steps refused (#11906)");
             }
-            refusal_of(&outcome).with_seat_unavailable(containment.seat_unavailable())
+            let refusal = match &outcome {
+                crate::role_runner::RoleTickOutcome::RuntimeRejected(rejection) => {
+                    launch_refusal(rejection, broker_target.as_deref())
+                }
+                other => refusal_of(other),
+            };
+            let refusal = refusal.with_seat_unavailable(containment.seat_unavailable());
+            let operator_pinned = crate::runtime_preference::operator_pin(name, None).is_some();
+            match escalation
+                .filter(|_| glm_escalation::is_codex_wait_unless_pinned(&outcome, operator_pinned))
+            {
+                // #16802: the one pinned tap could not serve the launch. That
+                // is a wait for Codex headroom whatever the walk reported, so
+                // it never rides the doubling admission streak.
+                Some(escalation) => StepRefusal::new(glm_escalation::WAIT_REASON, refusal.detail)
+                    .with_seat_unavailable(refusal.seat_unavailable)
+                    .with_escalation(Some(escalation)),
+                None => refusal,
+            }
         })?;
         let selection = containment.take().map(|(selection, _)| selection);
         let admitted = match chosen.admitted.map_or(statically, Ok) {
             Ok(admitted) => admitted,
             Err(rejection) => {
-                return Err(StepRefusal::new("runtime_rejected", rejection.refusal_line())
+                return Err(launch_refusal(&rejection, broker_target.as_deref())
                     .with_seat_unavailable(containment.seat_unavailable()));
             }
         };
@@ -1037,7 +1349,20 @@ impl SweepRegistry {
                 let drawn = admitted.preference.as_ref().and_then(|p| p.model.clone());
                 let (model, source) = match drawn {
                     Some(drawn) => (drawn, "role-draw".to_string()),
-                    None => models::resolve_role_runner_model(root, name),
+                    // #14962: through the launch form, which drops a
+                    // *configured-tier* model the admitted native profile's
+                    // own model differs from (the profile's model launches
+                    // instead of a `profile_selection` refusal); a drawn pin
+                    // is forwarded verbatim and keeps its refusal.
+                    None => models::resolve_role_runner_model_for_launch(
+                        root,
+                        name,
+                        Some(&admitted.runtime),
+                        admitted
+                            .preference
+                            .as_ref()
+                            .and_then(|p| p.model_profile.as_deref()),
+                    ),
                 };
                 let (model, _) =
                     models::reconcile_unpinned_model_with_runtime(&admitted.runtime, model, source);
@@ -1056,6 +1381,39 @@ impl SweepRegistry {
         // runtime the configured Claude-shaped model fit.
         let (model, model_configured, model_fallback) =
             with_model_fallback(root, kind, role, model);
+        let selection = if selection.is_none()
+            && admitted.runtime == "codex"
+            && crate::runtime_preference::codex_guard::guarded(name)
+            && crate::role_runner::runtime_preflight::codex_pool_is_the_wall(root, &admitted)
+        {
+            Some(
+                crate::tokens_pool::private_workspace::dispatch::Selection::guarded_shared_step(
+                    root,
+                    name,
+                    model.as_deref(),
+                )
+                .map_err(|error| {
+                    let seat_unavailable =
+                        error.is::<crate::tokens_pool::health::NoHealthyAccountError>();
+                    // #16802: an escalated draw's missing Codex seat is the
+                    // wait for headroom, not a pool exhaustion of the role.
+                    match escalation.filter(|_| {
+                        admitted
+                            .preference
+                            .as_ref()
+                            .is_some_and(|p| p.escalation.is_some())
+                    }) {
+                        Some(escalation) => StepRefusal::new(glm_escalation::WAIT_REASON, error)
+                            .with_seat_unavailable(seat_unavailable)
+                            .with_escalation(Some(escalation)),
+                        None => StepRefusal::new("pool_exhausted", error)
+                            .with_seat_unavailable(seat_unavailable),
+                    }
+                })?,
+            )
+        } else {
+            selection
+        };
         // #14017: effort is resolved once the runtime is admitted, so a
         // `roleEfforts.<role>@<runtime>` entry and the Codex default can apply.
         // #14963: resolved through the launch form, which drops an
@@ -1072,9 +1430,34 @@ impl SweepRegistry {
                     .preference
                     .as_ref()
                     .and_then(|p| p.model_profile.as_deref()),
+                // #15205: the post-fallback model `select` will see.
+                model.as_deref(),
             )
             .0,
         );
+        // #16148: a native launch's model is its profile's, which the harness
+        // adds as its own --model; resolved here on the launcher's lookup so the
+        // step span can name it before any child span exists.
+        let profile_model = crate::worker_spawn::is_native(&admitted.runtime)
+            .then(|| {
+                crate::worker_spawn::profiles::launch_model(
+                    &admitted.runtime,
+                    admitted
+                        .preference
+                        .as_ref()
+                        .and_then(|p| p.model_profile.as_deref()),
+                    model.as_deref(),
+                    &crate::config_resolver::resolve_effective_config(root),
+                )
+            })
+            .flatten();
+        // An operator pin outranks the escalation: a launch it decided ran
+        // on the pinned runtime, and was not escalated.
+        let escalation = admitted
+            .preference
+            .as_ref()
+            .and_then(|p| p.escalation.as_deref())
+            .cloned();
         Ok(StepLaunch {
             admission: crate::runtime_preference::DispatchAdmission {
                 admitted: Some(admitted),
@@ -1084,7 +1467,9 @@ impl SweepRegistry {
             effort,
             model_configured,
             model_fallback,
+            profile_model,
             selection,
+            escalation,
         })
     }
 }
@@ -1129,8 +1514,10 @@ fn with_model_fallback(
 /// in, so a timed-out step's leases are reaped (#11931); the daemon's lease
 /// host id (`LOOM_LEASE_HOST_ID`), so its pre-taken lease is the session's own
 /// wherever the session runs; its pick journal
-/// (#11877's capture), the service tier for its admitted runtime, and the
-/// curation provenance the role runner gives Curator children.
+/// (#11877's capture), the service tier for its admitted runtime, the
+/// curation provenance the role runner gives Curator children, and the
+/// broker-required declaration a `champion_merge` step's target may carry
+/// (#16588).
 pub(crate) fn apply_step_env(
     cmd: &mut Command,
     root: &Path,
@@ -1170,6 +1557,23 @@ pub(crate) fn apply_step_env(
     } else {
         cmd.env_remove("LOOM_CURATION_MODEL")
             .env_remove("LOOM_CURATION_RUNTIME");
+    }
+    // #16588: a `champion_merge` step whose target requires the host's status
+    // broker carries that fact — the slug alone — into its session, so a
+    // checkout that cannot see the host's registry, fleet tier or policy
+    // refuses before any grant instead of selecting the direct writer.
+    let broker_required = if role == StepRole::ChampionMerge {
+        status_route::host_broker_required_target(root)
+    } else {
+        None
+    };
+    match broker_required {
+        Some(target) => {
+            cmd.env(status_route::BROKER_REQUIRED_ENV, target);
+        }
+        None => {
+            cmd.env_remove(status_route::BROKER_REQUIRED_ENV);
+        }
     }
 }
 

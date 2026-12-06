@@ -102,6 +102,8 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     role,
                     admission_result.as_ref(),
                     &mut containment,
+                    // #16802: only a Builder step escalates; a role tick never.
+                    None,
                 ) {
                     // #8554: a configured `runtimes.preference` /
                     // `rolePreference.<role>` list decided this tick's tap —
@@ -150,7 +152,20 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     .and_then(|p| p.model.clone());
                 let (model, model_source) = match drawn_model {
                     Some(drawn) => (drawn, "role-draw".to_string()),
-                    None => resolve_role_runner_model(&self.workspace_root, role),
+                    // #14962: through the launch form, which drops a
+                    // *configured-tier* model the admitted native profile's
+                    // own model differs from (the profile's model launches
+                    // instead of a `profile_selection` refusal); a drawn pin
+                    // is forwarded verbatim and keeps its refusal.
+                    None => resolve_role_runner_model_for_launch(
+                        &self.workspace_root,
+                        role,
+                        admission.as_ref().map(|a| a.runtime.as_str()),
+                        admission
+                            .as_ref()
+                            .and_then(|a| a.preference.as_ref())
+                            .and_then(|p| p.model_profile.as_deref()),
+                    ),
                 };
                 // Issue #7894: an UNPINNED model that conflicts with the admitted
                 // runtime degrades to the runtime CLI's own default rather than being
@@ -247,6 +262,8 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                         .as_ref()
                         .and_then(|a| a.preference.as_ref())
                         .and_then(|p| p.model_profile.as_deref()),
+                    // #15205: the post-fallback model `select` will see.
+                    Some(model.as_str()),
                 );
                 // Issue #8056: the launched values, captured for the durable
                 // `role_tick.outcome` record. Set here — after every pre-spawn bail-out
@@ -293,10 +310,10 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
         self.unlaunched_failure = unlaunched;
         self.last_output = read_log_since(&log_path, log_start);
         if let Some(launch) = &mut self.resolved_launch {
-            launch.codex_session_id = self
-                .last_output
-                .as_deref()
-                .and_then(crate::usage_source::role_tick_codex_session_id);
+            // #14664/#16148: the session ids and the evidence of a session at
+            // all, read once off this invocation's own output.
+            launch.output =
+                crate::role_tick_telemetry::LaunchOutput::read(self.last_output.as_deref());
         }
         outcome
     }

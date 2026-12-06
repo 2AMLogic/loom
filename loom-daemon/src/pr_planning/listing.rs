@@ -1,5 +1,7 @@
 //! Paginated conditional REST reads retain author association/type, unlike
 //! the reduced issue listing. Cache keys include repo and credential scope.
+//! On a Gitea checkout the same pages are read from the Gitea API instead
+//! (`crate::gitea_read`, #14939).
 use super::*;
 use crate::forge_call_stats::{ops, ForgeOp};
 use crate::forge_etag_store as store;
@@ -15,9 +17,26 @@ fn read(root: &Path, gh: &Path, op: ForgeOp, suffix: &str) -> Result<Value> {
     let repo = std::env::var("LOOM_REPO").ok();
     let target = store::resolve_target(Some(root), repo.as_deref());
     let url = format!("repos/{}/{}", target.repo.as_deref().unwrap_or("{owner}/{repo}"), suffix);
+    // #14939: a Gitea checkout is read through its own API. `gh` cannot
+    // resolve the remote, and refuses the `host:port` of its origin as a
+    // hostname. The transport is chosen here alone: the planner, the hold
+    // checks and the guard decisions downstream see the same pages.
+    if crate::gitea_read::on_gitea(root) {
+        return crate::gitea_read::read_page(root, &url)
+            .map_err(|e| anyhow!("PR queue read failed: {e}"));
+    }
     let key = store::cache_key(Some(root), &target, &url);
     let path = store::disk_cache_path(&key);
     let sent = store::read_disk_entry(&path);
+    // Gateway-first, not exempt (#15103): `fetch_conditional` offers the gateway
+    // profile ahead of any reader App, so a `route=direct_read` row here is a
+    // fallback. Either the gateway was withdrawn when the read was routed, by
+    // any caller's refused or faulted request (#15134), or its own attempt
+    // faulted and the read was rerun on a reader; with no live profile in this
+    // process (a CLI that adopted no `LOOM_GH_GATEWAY_DIR`) or an unresolved
+    // repo, a reader App or the writer serves it. The daemon log's `gateway
+    // withdrawn` and `gateway did not answer` lines mark the first case.
+    // `defaults/docs/github-authentication.md`, "Reads through a read gateway".
     let (status, response, stderr) = store::fetch_conditional(
         store::ConditionalRead::new("pr_planning", op),
         gh,
@@ -321,15 +340,106 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
     let (Some(number), Some(head)) = (row["number"].as_u64(), row["head"]["sha"].as_str()) else {
         return false;
     };
-    let pending = ci_pending_at_sha(root, gh, head);
+    let base = row["base"]["ref"].as_str();
+    let pending = ci_pending_on_base(root, gh, head, base);
     if pending {
         eprintln!(
             "Judge CI gate: PR #{number} skipped — CI is still running at head {} (#11971); \
-             it is served once CI concludes",
+             it is served once CI concludes or a check fails (#15946)",
             &head[..head.len().min(12)]
         );
     }
     pending
+}
+
+/// The current head of PR `number` and whether CI is still running young at
+/// it, with what the gate read ([`CiGateReading`]): the step draw's Judge
+/// spawn gate (#15972) refuses on [`CiGateReading::pending_head`]. A head
+/// that already has a completed failure a Judge can read mid-run is not
+/// pending either (#15946, the `ci_gate` rule). The gather's per-tick hold
+/// reads only the first few heads in item order and draws the rest unread, so
+/// a Judge step about to spawn asks for its own head first — one conditional
+/// `pulls/{number}` read for the head, then the per-head rule and cache
+/// ([`ci_gate_on_base`]). Unreadable is not pending, like every read here,
+/// and neither is CI pending past the 6 h cap: stuck CI is reviewed (the
+/// `ci_gate` rule, [`ci_pending`]).
+///
+/// The base branch's required contexts count too (#16721): one that has not
+/// registered on the head holds it like young pending CI, for the same 6 h
+/// from when CI began there, because the Judge's `wait-checks` snapshot
+/// waits on it ([`super::ci_gate::ci_gate_required`]).
+pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> CiGateReading {
+    let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok();
+    let head = pr
+        .as_ref()
+        .and_then(|pr| pr.get("head")?.get("sha")?.as_str())
+        .map(str::to_string);
+    let base = pr
+        .as_ref()
+        .and_then(|pr| pr.get("base")?.get("ref")?.as_str());
+    let facts = match &head {
+        Some(sha) => ci_gate_on_base(root, gh, sha, base),
+        None => CiGateFacts::default(),
+    };
+    CiGateReading { head, facts }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiGateReading {
+    pub head: Option<String>,
+    pub facts: CiGateFacts,
+}
+
+impl CiGateReading {
+    #[must_use]
+    pub fn pending_head(&self) -> Option<&str> {
+        self.facts
+            .pending()
+            .then_some(self.head.as_deref())
+            .flatten()
+    }
+}
+
+/// [`ci_pending_at_sha`] for a PR into `base`, whose required contexts are
+/// read ([`required_contexts_on`]) and held on while missing (#16721).
+/// `None` reads no required set: [`ci_pending_at_sha`] itself. Cached apart
+/// from it, so the draw's cheaper answer never stands in for this one.
+pub fn ci_pending_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> bool {
+    ci_gate_on_base(root, gh, sha, base).pending()
+}
+
+pub fn ci_gate_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> CiGateFacts {
+    let Some(base) = base.filter(|b| !b.is_empty()) else {
+        return ci_gate_at_sha(root, gh, sha);
+    };
+    super::ci_gate::cached(root, &format!("{sha}@{base}"), || {
+        let required = required_contexts_on(root, gh, base);
+        super::ci_gate::ci_gate_required(sha, chrono::Utc::now(), &required, |kind, path| {
+            let op = match kind {
+                CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
+                CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
+            };
+            read(root, gh, op, path).ok()
+        })
+    })
+}
+
+/// The status-check contexts the rulesets in force on `base` require
+/// (`rules/branches/{base}`, the conditional read), reused for
+/// [`super::ci_gate::REQUIRED_TTL`]; empty when unreadable. Classic branch
+/// protection is not read here (a GraphQL read with no ETag on every spawn);
+/// a context only it requires is not held on, as before #16721.
+fn required_contexts_on(root: &Path, gh: &Path, base: &str) -> Vec<String> {
+    super::ci_gate::required_cached(root, base, || {
+        let v = read(
+            root,
+            gh,
+            ops::PROTECTION_READ_EFFECTIVE_RULES,
+            &format!("rules/branches/{base}"),
+        )
+        .ok()?;
+        crate::merge_pr::stale_checks::fetch::ruleset_contexts(&v.to_string()).ok()
+    })
 }
 
 /// Whether CI is still running at head `sha` of the repository at `root`
@@ -337,8 +447,12 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
 /// per-head cache. Unreadable is not pending. The one read behind both the
 /// role-runner gate above and the step draw's Judge hold (#12042).
 pub fn ci_pending_at_sha(root: &Path, gh: &Path, sha: &str) -> bool {
+    ci_gate_at_sha(root, gh, sha).pending()
+}
+
+pub fn ci_gate_at_sha(root: &Path, gh: &Path, sha: &str) -> CiGateFacts {
     super::ci_gate::cached(root, sha, || {
-        super::ci_gate::ci_pending(sha, chrono::Utc::now(), |kind, path| {
+        super::ci_gate::ci_gate(sha, chrono::Utc::now(), |kind, path| {
             let op = match kind {
                 CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
                 CiRead::CommitStatus => ops::CI_COMMIT_STATUS,

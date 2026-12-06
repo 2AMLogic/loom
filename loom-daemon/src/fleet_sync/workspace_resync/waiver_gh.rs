@@ -1,8 +1,11 @@
 //! The `gh`-backed [`Source`] and [`Landing`] for the daemon's own resync
 //! landing (#13487). Thin on purpose: the rules are in [`super::waiver`].
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -10,14 +13,70 @@ use serde_json::Value;
 use super::waiver::{self, Checks, File, Kind, Landing, Pr, Source, Waived};
 use crate::cmd_out::CmdOutcome;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::self_spawn_log::output_tracked;
 
 /// Per-call deadline for one `gh` request.
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The `mode` the tree API gives a symlink.
+const SYMLINK_MODE: &str = "120000";
+
+/// One upstream tree at a tag: path -> (`mode`, blob SHA).
+type Tree = Result<HashMap<String, (String, String)>, String>;
 
 /// `gh` reads and writes for one repo's resync PR.
 pub struct Gh<'a> {
     pub root: &'a Path,
     pub nwo: &'a str,
+    /// Each upstream tree by `(repo, tag)`, read once per proof.
+    trees: RefCell<HashMap<(&'static str, String), Rc<Tree>>>,
+}
+
+impl<'a> Gh<'a> {
+    pub fn new(root: &'a Path, nwo: &'a str) -> Self {
+        Self {
+            root,
+            nwo,
+            trees: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// `kind.upstream()`'s whole tree at `tag`, read once. A tree the API
+    /// truncates is `Err`: an entry missing from it could be a symlink.
+    fn tree(&self, kind: Kind, tag: &str) -> Rc<Tree> {
+        let key = (kind.upstream(), tag.to_string());
+        if let Some(tree) = self.trees.borrow().get(&key) {
+            return Rc::clone(tree);
+        }
+        let tree = Rc::new(
+            self.json(
+                "resync_waiver.upstream_tree",
+                &format!("repos/{}/git/trees/{tag}?recursive=1", kind.upstream()),
+            )
+            .and_then(|v| {
+                let entries = match (v["truncated"].as_bool(), v["tree"].as_array()) {
+                    (Some(false), Some(entries)) => entries,
+                    (Some(true), _) => {
+                        return Err(format!("upstream tree at {tag} is truncated"));
+                    }
+                    _ => return Err(format!("upstream tree at {tag} is unreadable")),
+                };
+                entries
+                    .iter()
+                    .map(|e| {
+                        let field = |k: &str| {
+                            e[k].as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| format!("upstream tree at {tag}: entry without {k}"))
+                        };
+                        Ok((field("path")?, (field("mode")?, field("sha")?)))
+                    })
+                    .collect()
+            }),
+        );
+        self.trees.borrow_mut().insert(key, Rc::clone(&tree));
+        tree
+    }
 }
 
 impl Gh<'_> {
@@ -71,6 +130,7 @@ impl Source for Gh<'_> {
         Ok(Pr {
             title: v["title"].as_str().ok_or("no title")?.to_string(),
             head_sha: v["head"]["sha"].as_str().ok_or("no head")?.to_string(),
+            base_sha: v["base"]["sha"].as_str().unwrap_or_default().to_string(),
             changed_files: usize::try_from(v["changed_files"].as_u64().ok_or("no count")?)
                 .map_err(|e| e.to_string())?,
         })
@@ -132,30 +192,6 @@ impl Source for Gh<'_> {
         Ok(v["tag_name"].as_str() == Some(tag) && v["draft"].as_bool() == Some(false))
     }
 
-    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
-        let got = self.gh(
-            "resync_waiver.resync_ignore",
-            AccessIntent::Read,
-            &[
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                &format!("repos/{}/contents/.loom/resync-ignore?ref={sha}", self.nwo),
-            ],
-        );
-        match got {
-            Ok(raw) => Ok(raw
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(str::to_string)
-                .collect()),
-            // No pin file is the common case; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
-    }
-
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
         let v = self.json(
             "resync_waiver.upstream_blob",
@@ -165,24 +201,165 @@ impl Source for Gh<'_> {
             .then(|| v["sha"].as_str().map(str::to_string))
             .flatten())
     }
+
+    fn upstream_exists(&self, kind: Kind, path: &str, tag: &str) -> Result<bool, String> {
+        tree_mode(path, tag, |tree| {
+            self.json(
+                "resync_waiver.upstream_exists",
+                &format!("repos/{}/git/trees/{tree}", kind.upstream()),
+            )
+        })
+        .map(|mode| mode.is_some())
+    }
+
+    /// The tree is the only forge read that tells a symlink: the contents API
+    /// presents one as a file carrying the link's own blob (#16338). The
+    /// link's blob, read raw, is its target as committed.
+    fn upstream_symlink(
+        &self,
+        kind: Kind,
+        path: &str,
+        tag: &str,
+    ) -> Result<Option<String>, String> {
+        let tree = self.tree(kind, tag);
+        let entries = match tree.as_ref() {
+            Ok(entries) => entries,
+            Err(e) => return Err(e.clone()),
+        };
+        let Some((mode, sha)) = entries.get(path) else {
+            return Ok(None);
+        };
+        if mode != SYMLINK_MODE {
+            return Ok(None);
+        }
+        let text = self.gh(
+            "resync_waiver.upstream_link",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                &format!("repos/{}/git/blobs/{sha}", kind.upstream()),
+            ],
+        )?;
+        Ok(Some(text))
+    }
+
+    fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
+        let got = self.gh(
+            "resync_waiver.upstream_text",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
+            ],
+        );
+        match got {
+            Ok(raw) => Ok(Some(raw)),
+            // Absent, as a tag that ships no such file; anything else is unreadable.
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let op = if path == crate::resync_pin::IGNORE_FILE {
+            "resync_waiver.resync_ignore"
+        } else {
+            "resync_waiver.repo_text"
+        };
+        let got = self.gh(
+            op,
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+            ],
+        );
+        match got {
+            Ok(raw) => Ok(Some(raw)),
+            // Absent, as a file the PR adds is at its base; anything else is unreadable.
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let got = self.json(
+            "resync_waiver.repo_blob",
+            &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+        );
+        match got {
+            Ok(v) => Ok((v["type"].as_str() == Some("file"))
+                .then(|| v["sha"].as_str().map(str::to_string))
+                .flatten()),
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read from `git/trees`, never from `contents`: the latter follows a
+    /// symlink and reports it as a `file` (`.loom/docs/*.md` in this very
+    /// repo), which is the one case this read exists to tell apart. The
+    /// commit's own tree is the root; each directory on the way down is one
+    /// listing, so a removal costs `1 + depth` small reads.
+    fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        tree_mode(path, sha, |tree| {
+            self.json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))
+        })
+    }
 }
 
-/// `cmd.output()` for a `loom-daemon` self-spawn, attributed in `daemon.log`
-/// (#14417, #14100): a `self_spawn start` line when the child spawns and a
-/// `self_spawn exit` line (status, wall time, peak RSS) once it is reaped, so a
-/// kernel `Killed process <pid> (loom-daemon)` line names this site. Captures
-/// stdout and stderr with null stdin, as at the original `.output()` call
-/// sites. Spawn failures still return `Err`.
-fn output_tracked(site: &'static str, cmd: &mut Command) -> std::io::Result<Output> {
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let tracked = crate::self_spawn_log::track(site, cmd, child.id());
-    let out = child.wait_with_output()?;
-    tracked.finish(out.status);
-    Ok(out)
+/// Follow the tagged or base tree one directory at a time. Only a complete
+/// listing that omits the next path component proves absence. In particular,
+/// an HTTP 404 for the tree itself tells us nothing about its entries.
+fn tree_mode(
+    path: &str,
+    root: &str,
+    mut read_tree: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        truncated: bool,
+        tree: Vec<Entry>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        path: String,
+        mode: String,
+        #[serde(rename = "type")]
+        kind: String,
+        sha: String,
+    }
+
+    let mut tree = root.to_string();
+    let mut parts = path.split('/').peekable();
+    while let Some(name) = parts.next() {
+        if name.is_empty() {
+            return Err("empty tree path component".into());
+        }
+        let listing: Listing =
+            serde_json::from_value(read_tree(&tree)?).map_err(|e| e.to_string())?;
+        if listing.truncated {
+            return Err("incomplete git tree listing".into());
+        }
+        let Some(entry) = listing.tree.into_iter().find(|e| e.path == name) else {
+            return Ok(None);
+        };
+        if parts.peek().is_none() {
+            return Ok(Some(entry.mode));
+        }
+        if entry.kind != "tree" || entry.sha.is_empty() {
+            return Err(format!("cannot traverse tree entry {name}"));
+        }
+        tree = entry.sha;
+    }
+    Err("empty tree path".into())
 }
 
 impl Landing for Gh<'_> {
@@ -200,8 +377,7 @@ impl Landing for Gh<'_> {
             "--timeout",
             "0",
         ])
-        .current_dir(self.root)
-        .stdin(Stdio::null());
+        .current_dir(self.root);
         let out = output_tracked("workspace_resync_waiver_checks", &mut cmd);
         let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         match text.as_deref().map(str::trim) {
@@ -305,7 +481,7 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
     ) {
         return Waived::Held("the write scope does not allow this repo".to_string());
     }
-    let gh = Gh { root, nwo };
+    let gh = Gh::new(root, nwo);
     waiver::land(&gh, &gh, number)
 }
 
@@ -316,16 +492,15 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
 /// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
 /// stderr. Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
 /// (#13668) it runs the daemon's landing proof instead, read-only: no label,
-/// comment or merge is written.
+/// comment or merge is written. A removal the strict proof admits
+/// (#16535) is printed as `RESYNC_WAIVER_REMOVED=<path>`, never as a record
+/// line: it is byte-identical to nothing.
 pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
     let root = std::env::current_dir().unwrap_or_default();
     let nwo = match repo {
         Some(r) => r.to_string(),
         None => {
-            let probe = Gh {
-                root: &root,
-                nwo: "",
-            };
+            let probe = Gh::new(&root, "");
             match probe.gh(
                 "resync_waiver.repo_view",
                 AccessIntent::Read,
@@ -347,10 +522,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             }
         }
     };
-    let gh = Gh {
-        root: &root,
-        nwo: &nwo,
-    };
+    let gh = Gh::new(&root, &nwo);
     let verdict = if strict {
         waiver::evaluate_strict(&gh, pr)
     } else {
@@ -361,6 +533,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             tag,
             record,
             gate_paths_included,
+            retired_removed,
             ..
         } => {
             println!("RESYNC_WAIVER=ELIGIBLE");
@@ -368,6 +541,9 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             println!("RESYNC_WAIVER_GATE_PATHS_INCLUDED={gate_paths_included}");
             for (path, sha) in record {
                 println!("RESYNC_WAIVER_RECORD={path}: {sha}");
+            }
+            for path in retired_removed {
+                println!("RESYNC_WAIVER_REMOVED={path}");
             }
             0
         }
@@ -381,38 +557,50 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::tree_mode;
+    use serde_json::json;
 
     #[test]
-    fn output_tracked_captures_output_and_logs_start_and_exit() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "echo LOOM-CHECKS-GREEN; echo oops >&2; exit 3"])
-            .stdin(Stdio::null());
-        let mut out = None;
-        let records = crate::test_log_capture::capture_logs(|| {
-            out = Some(output_tracked("workspace_resync_waiver_checks", &mut cmd));
-        });
-        let out = out.unwrap().unwrap();
-        assert_eq!(out.status.code(), Some(3));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "LOOM-CHECKS-GREEN");
-        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "oops");
-        let lines: Vec<&str> = records.iter().map(|(_, m)| m.as_str()).collect();
-        assert!(
-            lines.iter().any(|l| l.starts_with("self_spawn start pid=")
-                && l.contains("site=workspace_resync_waiver_checks")),
-            "{lines:?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.starts_with("self_spawn exit pid=")
-                && l.contains("site=workspace_resync_waiver_checks")
-                && l.contains("exit status: 3")),
-            "{lines:?}"
-        );
+    fn release_tree_distinguishes_a_missing_path_from_any_present_entry() {
+        let root = json!({"truncated": false, "tree": [
+            {"path": "defaults", "type": "tree", "mode": "040000", "sha": "subtree"}
+        ]});
+        let payload = json!({"truncated": false, "tree": [
+            {"path": "scripts", "type": "tree", "mode": "040000", "sha": "scripts-tree"},
+            {"path": "file", "type": "blob", "mode": "100644", "sha": "blob"},
+            {"path": "link", "type": "blob", "mode": "120000", "sha": "symlink"},
+            {"path": "submodule", "type": "commit", "mode": "160000", "sha": "commit"}
+        ]});
+        for (path, expected) in [
+            ("defaults/absent", None),
+            ("missing/ancestor/leaf", None),
+            ("defaults/scripts", Some("040000")),
+            ("defaults/file", Some("100644")),
+            ("defaults/link", Some("120000")),
+            ("defaults/submodule", Some("160000")),
+        ] {
+            let mode = tree_mode(path, "v1.2.3", |tree| match tree {
+                "v1.2.3" => Ok(root.clone()),
+                "subtree" => Ok(payload.clone()),
+                _ => Err(format!("unexpected tree {tree}")),
+            })
+            .unwrap();
+            assert_eq!(mode.as_deref(), expected, "{path}");
+        }
     }
 
     #[test]
-    fn output_tracked_spawn_failure_is_an_err_not_a_panic() {
-        let mut cmd = Command::new("/nonexistent/loom-daemon");
-        assert!(output_tracked("workspace_resync_waiver_checks", &mut cmd).is_err());
+    fn incomplete_malformed_and_failed_tree_reads_cannot_prove_absence() {
+        for listing in [
+            json!([]),
+            json!({}),
+            json!({"tree": []}),
+            json!({"truncated": true, "tree": []}),
+            json!({"truncated": false, "tree": [{"path": "old", "mode": "100644", "sha": "blob"}]}),
+            json!({"truncated": false, "tree": [{"path": "old", "mode": "100644", "type": "blob"}]}),
+        ] {
+            assert!(tree_mode("old", "tag", |_| Ok(listing.clone())).is_err(), "{listing}");
+        }
+        assert!(tree_mode("old", "tag", |_| Err("HTTP 404".into())).is_err());
     }
 }

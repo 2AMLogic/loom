@@ -9,20 +9,21 @@
 //! line, the summary, the dispatch plan, `pick.decision`) reads.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
     GUARANTEED_FLOOR,
 };
-use super::item_draw::{weigh, ItemWeights, PoolKnobs, WeighContext};
+use super::item_draw::{weigh, Exclusion, ItemWeights, PoolKnobs, WeighContext};
 use super::stage_entry::{default_cache_path, StageEntryProvider, DEFAULT_EVENTS_BUDGET};
 use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, StepWorkspace};
 use crate::forge_bucket_book::{self, BucketKey};
+use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest, StepSpawnTimings};
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::ops::{MetricName, MetricPoint};
@@ -95,7 +96,20 @@ pub fn shape_pool(
     };
     if listing.fixes_only {
         weighing.pool.retain(|c| {
-            c.item.lane == Lane::RedMain || !matches!(c.step, Step::Builder | Step::ChampionMerge)
+            if c.item.lane == Lane::RedMain
+                || !matches!(c.step, Step::Builder | Step::ChampionMerge)
+            {
+                return true;
+            }
+            *weighing.excluded.entry(Exclusion::RedMainOnly).or_default() += 1;
+            weighing
+                .excluded_items
+                .push(super::item_draw::ExcludedItem {
+                    item: c.item.clone(),
+                    exclusion: Exclusion::RedMainOnly,
+                    gate_until: None,
+                });
+            false
         });
     }
     held
@@ -155,6 +169,10 @@ pub struct StepDriver {
     requests: Option<crate::fleet_dispatch::request::Loop>,
     /// Reports stale-draw claim refusals to the mirror (#12318).
     recheck: crate::discovery::recheck::Shared,
+    /// The Champion merge ladder's last word on each PR it kept out of the
+    /// pool or let back in, by `(repo, PR)` (#16798): a line is logged when
+    /// that word changes, then the PR stays quiet.
+    champion_gates: HashMap<(String, u32), String>,
 }
 
 impl Default for StepDriver {
@@ -166,6 +184,7 @@ impl Default for StepDriver {
             starvation: Starvation::default(),
             requests: None,
             recheck: crate::discovery::recheck::Shared::default(),
+            champion_gates: HashMap::new(),
         }
     }
 }
@@ -188,6 +207,8 @@ struct RegistrySpawner {
     recheck: Option<crate::discovery::recheck::Shared>,
     /// Evidence captured before applying the per-route draw gate.
     writer_holds_before_draw: HashMap<BucketKey, i64>,
+    /// Previously exhausted roles the draw let through on this tick, by workspace.
+    retried_roles: HashMap<usize, BTreeSet<String>>,
 }
 
 fn refusal_reason(e: &anyhow::Error) -> String {
@@ -296,7 +317,10 @@ impl RegistrySpawner {
                 let reason = refusal_reason(&e);
                 if let Some(secs) = e
                     .downcast_ref::<StepRefusal>()
-                    .filter(|r| r.reason == super::tick::REFUSAL_CAPTAIN_COOLDOWN)
+                    .filter(|r| {
+                        r.reason == super::tick::REFUSAL_CAPTAIN_COOLDOWN
+                            || r.reason == super::tick::REFUSAL_SKIPPED_UNCHANGED
+                    })
                     .and_then(|r| r.hold_secs)
                 {
                     lock(registry).arm_captain_hold(request.item, request.role, secs);
@@ -345,10 +369,11 @@ impl RegistrySpawner {
                     super::step_end::record_refusal(
                         root,
                         registry,
-                        request.item,
-                        request.role,
-                        &reason,
-                        e.downcast_ref::<StepRefusal>().map(|r| r.detail.as_str()),
+                        request,
+                        e.downcast_ref::<StepRefusal>(),
+                        self.retried_roles
+                            .get(&idx)
+                            .is_some_and(|roles| roles.contains(request.role.role_name())),
                     );
                 }
                 self.report_stale_draw(idx, request.item, &e);
@@ -361,6 +386,46 @@ impl RegistrySpawner {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Split marked roles into those still excluded and those allowed to retry.
+/// Probe once outside the registry lock. If launch then refuses a retry,
+/// the spawner uses the second set to cool the item without probing again.
+pub(crate) fn probe_exhausted_roles(
+    root: &Path,
+    registry: &Mutex<SweepRegistry>,
+    now: chrono::DateTime<Utc>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    use crate::role_runner::runtime_preflight::codex_pool_state_for;
+    use crate::runtime_preference::{
+        resolve_runtime_for, sandbox_hold, Decision, DispatchContext, Intent,
+    };
+    use crate::tokens_pool::codex_hooks::is_private_clone;
+
+    let marked = lock(registry).pool_exhausted_roles(now);
+    let at = u64::try_from(now.timestamp()).unwrap_or(0);
+    let probe = DispatchContext {
+        intent: Intent::Probe,
+        role_tick: true,
+        escalation: None,
+    };
+    // Private-account health is shared by this workspace's mutable roles.
+    // Their draw tables, active attempts and operator pins are role-specific.
+    let private_codex_available = std::cell::OnceCell::new();
+    marked.into_iter().partition(|role| {
+        let Ok(Decision::Preference { resolution, .. }) =
+            resolve_runtime_for(root, role, None, at, probe)
+        else {
+            return true;
+        };
+        let may_launch = resolution.chosen.is_some()
+            || (resolution.any_containment_liftable_skip()
+                && *private_codex_available.get_or_init(|| {
+                    sandbox_hold::active("codex", at).is_none()
+                        && codex_pool_state_for(root, at, false, is_private_clone).spawnable > 0
+                }));
+        !may_launch
+    })
 }
 
 /// One repo the tick lists (#12256), set aside by the serial first pass.
@@ -408,7 +473,123 @@ pub(crate) fn occupancy(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
     reg.occupied_issues().len()
 }
 
+/// Exclusions are known after shaping. For an off-head rung, the final
+/// queue row tells us whether Champion actually ran or which gate refused it.
+#[derive(Default)]
+struct ChampionGates {
+    messages: HashMap<u32, String>,
+    lifted_heads: HashMap<u32, String>,
+}
+
+impl ChampionGates {
+    fn from_weighing(
+        now: DateTime<Utc>,
+        gathered: &super::gather::Gathered,
+        cooldowns: &super::outcome_ledger::StepCooldowns,
+        weighing: &super::item_draw::Weighing,
+    ) -> Self {
+        use crate::work_finder::step_item::ItemState;
+
+        let head_of = |pr: u32| gathered.heads.get(&pr).map_or("unknown", String::as_str);
+        let mut messages = HashMap::new();
+        for e in &weighing.excluded_items {
+            let Some(pr) = e.item.pr else { continue };
+            // A classifier pass has no step or target, but still names the PR.
+            let champion = match e.item.step() {
+                Some(step) => StepRole::from(step) == StepRole::ChampionMerge,
+                None if e.item.state == ItemState::SharedPr => false,
+                None => {
+                    matches!(e.item.state, ItemState::Approved | ItemState::Held)
+                        || gathered.reevals.contains_key(&pr)
+                }
+            };
+            if !champion {
+                continue;
+            }
+            let reason = if e.exclusion == Exclusion::CoolingDown {
+                let cause = match cooldowns.cause(pr, StepRole::ChampionMerge) {
+                    Some(cause) => format!("{} cooldown", cause.as_str()),
+                    None => gathered
+                        .reevals
+                        .get(&pr)
+                        .filter(|r| {
+                            r.binds_at(gathered.heads.get(&pr).map(String::as_str))
+                                && Some(r.due_at(now)) == e.gate_until
+                        })
+                        .map_or_else(
+                            || "cooldown".into(),
+                            |r| format!("re-evaluation ladder rung {}", r.rung),
+                        ),
+                };
+                match e.gate_until {
+                    Some(until) => format!(
+                        "{cause} holds until {}",
+                        until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    ),
+                    None => cause,
+                }
+            } else {
+                e.exclusion.as_str().to_owned()
+            };
+            messages.insert(
+                pr,
+                format!("champion_merge not drawn at head {}: {reason} (#16798)", head_of(pr)),
+            );
+        }
+        let lifted_heads = gathered
+            .reevals
+            .iter()
+            .filter_map(|(&pr, rung)| {
+                let head = gathered.heads.get(&pr)?;
+                (!rung.binds_at(Some(head))).then(|| (pr, head.clone()))
+            })
+            .collect();
+        Self {
+            messages,
+            lifted_heads,
+        }
+    }
+
+    fn finish_draw(
+        &mut self,
+        pr: u32,
+        disposition: crate::types::QueueDisposition,
+        detail: Option<&str>,
+    ) {
+        let Some(head) = self.lifted_heads.remove(&pr) else {
+            return;
+        };
+        let message = if disposition == crate::types::QueueDisposition::Dispatched {
+            format!(
+                "champion_merge dispatched at head {head} after the previous rung lifted (#16798)"
+            )
+        } else {
+            let reason = detail.unwrap_or_else(|| disposition.as_str());
+            format!("champion_merge deferred at head {head}: {reason} (#16798)")
+        };
+        self.messages.insert(pr, message);
+    }
+}
+
 impl StepDriver {
+    /// Publish one message per PR when its final decision changes.
+    fn note_champion_gate(
+        &mut self,
+        repo: &str,
+        gates: ChampionGates,
+        mut emit: impl FnMut(u32, &str),
+    ) {
+        self.champion_gates
+            .retain(|(slug, pr), _| slug != repo || gates.messages.contains_key(pr));
+        for (pr, gate) in gates.messages {
+            let key = (repo.to_string(), pr);
+            if self.champion_gates.get(&key) != Some(&gate) {
+                emit(pr, &gate);
+                self.champion_gates.insert(key, gate);
+            }
+        }
+    }
+
     /// Report this tick's capacity to the work-request loop and, when it is
     /// due, ask the captain for items (#12817). The loop's own schedule
     /// decides whether a request goes out (capacity-driven, backed off on
@@ -463,6 +644,7 @@ impl StepDriver {
         let occupied: Vec<usize> = registries.iter().map(occupancy).collect();
         let held_capabilities = crate::capability::held_capabilities();
         let mut workspaces = Vec::new();
+        let mut champion_gates = HashMap::new();
         // Per workspace: (idx, failed listing, listing state, Builders held).
         let mut notes: Vec<(usize, Option<anyhow::Error>, Option<ListingState>, usize)> =
             Vec::new();
@@ -481,6 +663,7 @@ impl StepDriver {
         // Pass 1, serial and local: settle each repo's ended steps (so the
         // cooldowns they arm hold for this draw) and set the held repos aside.
         let mut jobs: Vec<GatherJob> = Vec::new();
+        let mut retried_roles = HashMap::new();
         for idx in order {
             let root = &input.roots[idx];
             super::step_end::settle(root, &registries[idx]);
@@ -513,12 +696,17 @@ impl StepDriver {
                 });
                 continue;
             }
+            let (pool_exhausted_roles, retried) =
+                probe_exhausted_roles(root, &registries[idx], now);
+            if !retried.is_empty() {
+                retried_roles.insert(idx, retried);
+            }
             jobs.push(GatherJob {
                 idx,
                 fixes_only,
                 repo,
                 weight,
-                pool_exhausted_roles: lock(&registries[idx]).pool_exhausted_roles(now),
+                pool_exhausted_roles,
                 escalated: self.starvation.escalate(root),
             });
         }
@@ -585,6 +773,9 @@ impl StepDriver {
         crate::observability::ops::hold_age::observe(&snapshot);
         // Pass 3, serial and in walk order: stage entry, weighing, shaping.
         let filter_started = Instant::now();
+        // Resolved once per tick: the weighing's host (#7456) and the draw's
+        // seed name the same host.
+        let host_id = crate::sweep_registry::host_identity();
         let now_ts = now.timestamp();
         let writer_holds_before_draw: HashMap<_, _> =
             forge_bucket_book::writer_holds_snapshot(now_ts)
@@ -628,7 +819,7 @@ impl StepDriver {
                 let reg = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (reg.step_cooldowns(now), reg.draw_claims())
+                (reg.step_cooldowns_at_heads(now, &gathered.heads), reg.draw_claims())
             };
             // #13026: read each tick, so a change needs no roll.
             claims.merge_concurrency = crate::config_resolver::champion_merge_concurrency(root);
@@ -639,22 +830,38 @@ impl StepDriver {
                 now,
                 build_backoff_engaged: input.build_backoff.get(idx).copied().unwrap_or(false),
                 pool_exhausted_roles,
+                // #15971: a parked review lane keeps the repo's Judge and
+                // Doctor steps out of the pool.
+                parked_roles: super::review_lane_park::parked_roles(gathered.parked.is_some()),
+                host_id: host_id.clone(),
                 workspace_idx: idx,
                 cooldowns,
             };
             let mut weighing = weigh(&gathered.inputs, &ctx, &ItemWeights::for_root(root));
+            // #7456: an item pinned to other hosts never entered the pool;
+            // name each, as the retired finder's step 0b did (#16248).
+            for e in weighing
+                .excluded_items
+                .iter()
+                .filter(|e| e.exclusion == Exclusion::HostConstraint)
+            {
+                if let Some(input) = gathered.inputs.iter().find(|i| i.item == e.item) {
+                    log::info!(
+                        "work_finder: {repo}: {}",
+                        input
+                            .host_constraint
+                            .skip_line(input.item.target().unwrap_or_default(), &host_id)
+                    );
+                }
+            }
             // #13367: a queue-mode repo's merge limit follows its eligible debt.
             let eligible = weighing
                 .pool
                 .iter()
                 .filter(|c| c.step == Step::ChampionMerge)
                 .count();
-            let queue_mode = matches!(
-                crate::forge_merge_queue::mode::resolve_merge_mode(root),
-                Ok(m) if m.mode == crate::forge_merge_queue::mode::MergeMode::Queue
-            );
             claims.merge_concurrency = effective_merge_limit(
-                queue_mode,
+                gathered.queue_mode,
                 claims.merge_concurrency,
                 eligible,
                 crate::role_runner::demand::read_demand_config(root).lane_k,
@@ -669,6 +876,13 @@ impl StepDriver {
             // items leave the pool.
             let in_flight = claims.items.len();
             let held = shape_pool(&mut weighing, &claims, listing);
+            champion_gates.insert(
+                idx,
+                (
+                    repo.clone(),
+                    ChampionGates::from_weighing(now, &gathered, &ctx.cooldowns, &weighing),
+                ),
+            );
             // #13029: the merge lane's per-PR waits, from what the shape just did.
             crate::observability::lane_wait::observe(&repo, &weighing, &claims);
             if held > 0 {
@@ -710,6 +924,7 @@ impl StepDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let gather = walk.stats(Instant::now());
         self.next_start = walk.next_start();
+        let deadline_skipped: Vec<usize> = walk.skipped_indices().to_vec();
         if gather.truncated {
             log::warn!(
                 "work_finder: step gather truncated by the tick deadline after {}ms: {} repo(s) \
@@ -753,12 +968,13 @@ impl StepDriver {
             parts: StepSpawnTimings::default(),
             recheck: input.discovery.is_worklist().then(|| self.recheck.clone()),
             writer_holds_before_draw,
+            retried_roles,
         };
         self.recheck.begin_tick();
         let minute = u64::try_from(now.timestamp() / 60).unwrap_or(0);
         let seed = SeedBase {
             minute,
-            host: crate::sweep_registry::host_identity(),
+            host: host_id,
             tick_counter: tick::next_tick_counter(),
         };
         // The draw spawns from what was gathered: its pre-claim reads run
@@ -801,6 +1017,21 @@ impl StepDriver {
         }
         let draw_total = draw_started.elapsed();
         let mut report = result.report;
+        for row in &report.queue {
+            if row.step.map(StepRole::from) != Some(StepRole::ChampionMerge) {
+                continue;
+            }
+            if let (Some((_, gates)), Some(disposition)) =
+                (champion_gates.get_mut(&row.key.workspace_idx), row.disposition)
+            {
+                gates.finish_draw(row.key.number, disposition, row.detail.as_deref());
+            }
+        }
+        for (_, (repo, gates)) in champion_gates {
+            self.note_champion_gate(&repo, gates, |pr, gate| {
+                log::info!("work_finder: {repo}: #{pr} {gate}");
+            });
+        }
         report.gather = Some(gather);
         report.discovery = Some(snapshot.stats());
         report.phases = Some(TickPhases {
@@ -831,6 +1062,15 @@ impl StepDriver {
         });
         for (idx, failed, listing, held) in &notes {
             note_listing(&mut report, *idx, failed.as_ref(), *listing, *held);
+        }
+        // #15182: a repo the gather deadline skipped was never listed this
+        // tick — its ready queue is unread, not empty. Recording the listing
+        // incomplete gives it the same #11139 treatment a partial listing
+        // already gets, so consumers that read a missing row as a departure
+        // (the disposition tracker, dwell, dispatch eligibility) preserve its
+        // rows instead of emitting false `left_queue` observations.
+        for idx in &deadline_skipped {
+            report.note_listing(*idx, false);
         }
         report.occupancy = Some(total + report.dispatched);
         report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());

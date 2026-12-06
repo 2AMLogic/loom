@@ -141,7 +141,6 @@ pub const WORK_FINDER_EXTRA_SKIP_LABELS_ENV: &str = "LOOM_WORK_FINDER_EXTRA_SKIP
 pub mod affected_files;
 pub mod build_backoff;
 pub mod dispatch_plan;
-pub mod dispatch_plan_merge;
 pub mod halt_cause;
 mod labels;
 pub mod landed_prefilter;
@@ -155,8 +154,10 @@ mod recheck_interval;
 pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
+pub use tick_line::STALL_LINE_MARKER;
 mod tick_report;
 mod tick_summary;
+mod tick_watchdog;
 mod tracking_parent;
 pub mod vi_cap;
 pub mod workspace_draw;
@@ -1124,33 +1125,7 @@ pub fn tick_with_lanes(
 /// concurrency budget is filled in that order, so a higher-priority tool repo
 /// is usually served first without a permanently-full tier starving the rest.
 /// The cap/budget mechanics are unchanged — this only orders the queue.
-/// Compute, per root (parallel to `roots`), whether the work-finder should hold
-/// new dispatch off that root this tick — the `halted` slice `tick_multi`
-/// consumes.
 ///
-/// A root is held when its `main` is verified-red (`is_halted`, #3930) **or**
-/// (#4084) a build-gate run against it is currently in flight and the
-/// `suppress_dispatch_during_gate` knob is on — the latter keeps a fresh sweep
-/// build from racing the gate's own build for cores. The suppression is strictly
-/// **per root**: a sibling root with no gate in flight is never held on account
-/// of another root's gate run, preserving the #3930 per-repo isolation contract.
-/// With `suppress_dispatch_during_gate = false` the in-flight term drops out
-/// entirely, so the result is byte-for-byte the pre-#4084 `is_halted`-only vector.
-#[must_use]
-pub fn dispatch_held_per_root(
-    health_states: &WorkspaceHealthStates,
-    roots: &[std::path::PathBuf],
-    suppress_dispatch_during_gate: bool,
-) -> Vec<bool> {
-    roots
-        .iter()
-        .map(|r| {
-            health_states.is_halted(r)
-                || (suppress_dispatch_during_gate && health_states.is_gate_in_flight(r))
-        })
-        .collect()
-}
-
 /// The plain multi-workspace tick: no halt causes, lanes or build back-off.
 /// See [`tick_multi_with_build_backoff`].
 pub fn tick_multi<S: WorkSource, D: WorkDispatcher>(
@@ -1598,19 +1573,13 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
 /// Env override for the tick interval — `None` when unset, zero, or
 /// unparseable (a zero-interval busy loop is never useful).
 fn env_interval_secs() -> Option<u64> {
-    std::env::var(WORK_FINDER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(WORK_FINDER_INTERVAL_ENV)
 }
 
 /// Env override for the max-concurrency ceiling — `None` when unset, zero, or
 /// unparseable (a zero cap would dispatch nothing, defeating the loop).
 fn env_max_concurrent() -> Option<usize> {
-    std::env::var(WORK_FINDER_MAX_CONCURRENT_ENV)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(WORK_FINDER_MAX_CONCURRENT_ENV)
 }
 
 /// Resolve the tick interval from [`WORK_FINDER_INTERVAL_ENV`], falling back to
@@ -1627,9 +1596,8 @@ pub fn resolve_interval() -> Duration {
 // ============================================================================
 //
 // WorkFinderConfig / read_work_finder_config / the deprecated-CPU-knob notice
-// live in their own file, `config.rs` (Issue #9034), as `configured_max`
-// below does. Pure
-// move, re-exported here so every existing `WorkFinderConfig` /
+// live in their own file, `config.rs` (Issue #9034), as `configured_max` below
+// does. Pure move, re-exported here so every existing `WorkFinderConfig` /
 // `read_work_finder_config` reference in this file and its siblings is
 // unchanged.
 pub mod config;
@@ -1645,10 +1613,9 @@ pub use config::{
 /// change).
 #[must_use]
 pub fn resolve_enabled(config: &WorkFinderConfig) -> bool {
-    if let Ok(v) = std::env::var(WORK_FINDER_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(WORK_FINDER_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve the tick interval with precedence **env > config > default**.
@@ -1825,6 +1792,11 @@ pub fn spawn_multi_work_finder_task(
     configured_max::log_loop_start(interval, configured_max);
     // #12222: about daemon start (spawned during `run_daemon` startup).
     let spawned_at = std::time::Instant::now();
+    let host_id = crate::sweep_registry::host_identity();
+    let process_id = crate::observability::ops::busy_slots::reporting_process_id();
+    // #16434: a dedicated thread watches the tick record from outside the
+    // loop's runtime and locks, so a tick that never completes is logged.
+    let watch = tick_watchdog::spawn(&host_id, process_id);
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
@@ -1876,8 +1848,6 @@ pub fn spawn_multi_work_finder_task(
         let mut idle_trigger = crate::role_runner::IdleTrigger::new();
         let mut was_rate_limited = false;
         let mut step_driver = crate::step_dispatch::driver::StepDriver::default();
-        let host_id = crate::sweep_registry::host_identity();
-        let process_id = crate::observability::ops::busy_slots::reporting_process_id();
         let mut previous_published = None;
         loop {
             let wait_started = Instant::now();
@@ -1885,6 +1855,7 @@ pub fn spawn_multi_work_finder_task(
             let began = Instant::now();
             let (number, tick_budget) =
                 crate::step_dispatch::gather_budget::begin_tick(&fallback_root);
+            let _tick = watch.begin(number, tick_budget, tick_watchdog::PRE_SPAN_ALLOWANCE);
             let timing = tick_line::TickTiming {
                 number,
                 host_id: &host_id,
@@ -2063,12 +2034,7 @@ pub fn spawn_multi_work_finder_task(
             let now_tick = chrono::Utc::now();
             let (preflight_held, preflight_causes, preflight_probe_roots) =
                 pool_preflight::preflight_held_causes_per_root(&pool, &roots, now_tick);
-            // #9017: compute the per-root CAUSE, then project the `halted`
-            // bool from it, so the slice the tick routes on and the causes
-            // its rows record are one fold and can never disagree — the same
-            // terms, same inputs, same instant as the pre-#9017 inline bool
-            // fold (a bool fold of `dispatch_held_per_root`, pre-flight and drain,
-            // which `causes_per_root` mirrors cause-for-cause).
+            // Derive dispatch holds from the same causes recorded in the tick's rows.
             let halt_causes = halt_cause::causes_per_root(
                 &health_states,
                 &roots,

@@ -175,6 +175,23 @@ pub(in crate::fleet_sync) fn note_remote_head_at(
 }
 
 // ============================================================================
+// Expected origin URLs from the fleet roster (#16000)
+// ============================================================================
+
+/// Drop a workspace probe that predates an origin change.
+pub(super) fn forget_remote_head(root: &Path) {
+    if let Ok(mut heads) = remote_heads().lock() {
+        heads.remove(root);
+    }
+}
+
+fn expected_origin(root: &Path) -> Option<String> {
+    let key = crate::workspace_registry::normalize_path(root);
+    let status = crate::fleet_sync::cell().lock().ok()?;
+    status.as_ref()?.roster.expected_origins.get(&key).cloned()
+}
+
+// ============================================================================
 // The main-health gate's states
 // ============================================================================
 
@@ -230,6 +247,7 @@ struct Live<'a> {
     backing_off: &'a [PathBuf],
     budget: Duration,
     gate: Option<&'a GateProbe>,
+    expected_origin: &'a dyn Fn(&Path) -> Option<String>,
     /// When the workspace pass this follows began: a head it heard after
     /// that is trusted. `None` at startup, before any workspace pass.
     since: Option<DateTime<Utc>>,
@@ -251,28 +269,37 @@ fn run_live(live: &Live<'_>, roots: &[PathBuf], memory: &mut Memory) -> Checkout
         budget: Some(live.budget),
         elapsed: &|| started.elapsed(),
         clock: &Utc::now,
-        pr_merged: &|root, sha| {
+        pr_head: &|root, sha| {
             if !live.network || crate::rate_limit_breaker::global_skip_pass(CALLER) {
                 return None;
             }
-            pr_head_merged(root, sha)
+            pr_head(root, sha)
         },
+        expected_origin: live.expected_origin,
     };
     super::run(&env, roots, memory)
 }
 
-/// Does the forge report `sha` as the head of a merged pull request (#13588)?
-/// `None` when the lookup fails for any reason: a caller must not read that as
-/// "not merged" and act on it, only as "unknown".
-fn pr_head_merged(root: &Path, sha: &str) -> Option<bool> {
+/// The jq that answers "does the forge report `sha` as the head of any pull
+/// request, open or merged" (#13588 merged-only; open added by #14973): the
+/// checkout a reviewer leaves behind is parked on an OPEN PR's head, and
+/// `refs/pull/N/head` keeps the commits on the forge either way — the rehome
+/// writes a rescue ref first regardless, so nothing is lost by trusting the
+/// forge copy.
+fn pr_head_jq(sha: &str) -> Option<String> {
+    (!sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("any(.[]; .head.sha == \"{sha}\")"))
+}
+
+/// Does the forge report `sha` as the head of any pull request, open or
+/// merged (#13588, #14973)? `None` when the lookup fails for any reason: a
+/// caller must not read that as "no such PR" and act on it, only as "unknown".
+fn pr_head(root: &Path, sha: &str) -> Option<bool> {
     use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
-    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+    let jq = pr_head_jq(sha)?;
     let path = format!("repos/{{owner}}/{{repo}}/commits/{sha}/pulls");
-    let jq = format!("any(.[]; .merged_at != null and .head.sha == \"{sha}\")");
     let out = GhInvocation::new(
-        Operation::new("checkout_ff.pr_merged"),
+        Operation::new("checkout_ff.pr_head"),
         AccessIntent::Read,
         GhTarget::None,
         Duration::from_secs(20),
@@ -361,7 +388,7 @@ pub(in crate::fleet_sync) fn startup(
         &inputs.workspace,
     );
     let mut guard = memory().lock().unwrap_or_else(PoisonError::into_inner);
-    let pass = boot_step(&mut guard, &roots, inputs.auto_apply.checkout, &gate);
+    let pass = boot_step(&mut guard, &roots, inputs.auto_apply.checkout, &gate, &status.roster);
     status.checkouts = pass.checkouts;
     pass.transitions
 }
@@ -379,6 +406,7 @@ pub(in crate::fleet_sync) fn boot_step(
     roots: &[PathBuf],
     auto_apply: bool,
     gate: &dyn Fn() -> HostGateInputs,
+    roster: &crate::fleet_sync::RosterPass,
 ) -> CheckoutPass {
     let live = Live {
         write: auto_apply,
@@ -387,6 +415,12 @@ pub(in crate::fleet_sync) fn boot_step(
         backing_off: &[],
         budget: STARTUP_BUDGET,
         gate: None,
+        expected_origin: &|root| {
+            roster
+                .expected_origins
+                .get(&crate::workspace_registry::normalize_path(root))
+                .cloned()
+        },
         since: None,
     };
     run_live(&live, roots, memory)
@@ -465,6 +499,7 @@ pub(in crate::fleet_sync) fn timer_step(
         backing_off: &resync.backing_off,
         budget: PASS_BUDGET.min(left),
         gate,
+        expected_origin: &expected_origin,
         since: Some(Utc::now() - chrono::Duration::from_std(spent).unwrap_or_default()),
     };
     Stepped::Ran(run_live(&live, &roots(), &mut guard))
@@ -546,5 +581,23 @@ fn publish(stepped: Stepped, bus: Option<&EventBus>) {
             announce(&found.transitions, bus);
         }
         Stepped::Busy => crate::fleet_sync::publish_checkouts(None, Some(BUSY_NOTE)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pr_head_jq;
+
+    /// #14973: the head of an OPEN PR must satisfy the lookup. The jq keeps
+    /// matching on `.head.sha` alone — no `merged_at` filter — so a checkout
+    /// parked on a live PR's head (a reviewer's fetch) is rehomed once every
+    /// local gate has agreed, not held as `wrong-branch` forever.
+    #[test]
+    fn the_pr_head_lookup_accepts_an_open_pr() {
+        let jq = pr_head_jq("0123abcd").unwrap();
+        assert_eq!(jq, "any(.[]; .head.sha == \"0123abcd\")");
+        // A sha that cannot be one is not asked about.
+        assert!(pr_head_jq("").is_none());
+        assert!(pr_head_jq("not-a-sha").is_none());
     }
 }

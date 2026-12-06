@@ -71,9 +71,12 @@ pub mod bootstrap;
 pub mod check;
 pub mod claude_seat;
 pub mod codex_check;
+#[cfg(test)]
+pub(crate) mod codex_home_env;
 pub mod codex_hooks;
 pub mod codex_probe;
 pub mod codex_reset;
+pub mod codex_reset_credit;
 pub mod docker_cli;
 pub mod failure_counts;
 pub mod fleet_probe;
@@ -85,6 +88,9 @@ pub mod monitor_db;
 pub mod monitor_dir;
 pub mod monitor_ranking_json;
 pub mod monitor_stale;
+#[cfg(test)]
+pub(crate) mod opencode_db_env;
+pub mod opencode_seat;
 pub mod operator_interrupt;
 pub mod paths;
 pub mod private_workspace;
@@ -98,6 +104,8 @@ pub mod ranking_weekly;
 pub mod rng;
 pub mod rotation;
 pub mod round_summary;
+pub mod sandbox_seat_hold;
+pub(super) mod seat;
 pub mod select;
 pub mod session_dispatch_lock;
 pub mod session_drift_removal;
@@ -112,8 +120,8 @@ pub mod session_state;
 pub mod status_order;
 
 pub use account_registry::{
-    account_inventory, account_inventory_quiet, select_account, AccountBinding, AccountDescriptor,
-    AccountId, AccountProvider, CredentialKind, InventoryProvenance, SelectedAccount,
+    account_inventory, account_inventory_quiet, AccountBinding, AccountDescriptor, AccountId,
+    AccountProvider, CredentialKind, InventoryProvenance, SelectedAccount,
 };
 pub use health::{
     account_health, clear_reauth, health_snapshot, provider_capacity_at, record_availability_at,

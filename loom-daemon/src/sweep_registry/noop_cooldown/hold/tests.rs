@@ -358,6 +358,43 @@ fn a_lift_beside_another_veto_does_not_restore_the_queue_label() {
     assert!(!lift.contains("--add-label loom:issue"), "{lift}");
 }
 
+/// #16162: lifting a no-op park off a tracker — the body's standalone marker —
+/// does not restore `loom:issue`, and the line names this writer. A fenced
+/// mention is not a tracker: it gets the label.
+#[test]
+#[serial]
+fn a_lift_off_a_tracker_does_not_restore_the_queue_label() {
+    for (marker, restores) in [
+        ("<!-- loom:tracker -->\n", false),
+        ("```\n<!-- loom:tracker -->\n```\n", true),
+    ] {
+        let (mut reg, forge, _dir) = forge_registry(2);
+        let body = format!("{marker}## Dependencies\n- [ ] #77 the upstream\n");
+        forge.set_issue(ISSUE, "open", &body, &["loom:issue"]);
+        forge.set_issue(77, "open", "", &[]);
+        reg.record_noop_release(ISSUE, None);
+        reg.record_noop_release(ISSUE, None);
+        assert!(reg.noop_hold_applied(ISSUE));
+        forge.set_issue(ISSUE, "open", &body, &["loom:blocked"]);
+        forge.set_issue(77, "closed", "", &[]);
+        let lines = crate::test_log_capture::capture_logs(|| {
+            reg.reconcile_noop_holds(std::time::Instant::now() + RECONCILE_INTERVAL * 2);
+        });
+        assert!(!reg.noop_hold_applied(ISSUE));
+        let lift = forge.calls("issue edit").pop().unwrap();
+        assert!(lift.contains("--remove-label loom:blocked"), "{marker}: {lift}");
+        assert_eq!(lift.contains("--add-label loom:issue"), restores, "{marker}: {lift}");
+        assert_eq!(
+            lines.iter().any(|(level, line)| *level == log::Level::Info
+                && line.contains("sweep_registry: no-op hold release:")
+                && line.contains("NOT re-adding `loom:issue`")
+                && line.contains(&format!("#{ISSUE}"))),
+            !restores,
+            "{marker}: {lines:?}"
+        );
+    }
+}
+
 #[test]
 #[serial]
 fn an_operator_who_already_lifted_the_park_is_not_edited_again() {
@@ -944,6 +981,8 @@ fn step_run(
         outcome: crate::step_dispatch::outcome_ledger::StepOutcome::new(class, reason),
         ran_for: Duration::from_secs(300),
         failure_class: None,
+        attempt: None,
+        inputs: None,
     }
 }
 

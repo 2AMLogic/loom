@@ -48,7 +48,7 @@ use chrono::Utc;
 
 use crate::generated_artifact::build_tree::{self, BuildRoot};
 
-use crate::fs_util::newest_mtime_and_size;
+use crate::fs_util::tree_size_bytes;
 use crate::target_orphan_reclaim::{
     current_euid, owned_by_us, production_open_handles, vet_path_inside,
 };
@@ -272,14 +272,14 @@ fn root_bytes(worktree: &Path, root: &BuildRoot) -> u64 {
     if root.symlink {
         return 0;
     }
-    newest_mtime_and_size(&worktree.join(&root.rel)).map_or(0, |(_, bytes)| bytes)
+    tree_size_bytes(&worktree.join(&root.rel))
 }
 
 fn measured(meta: &std::fs::Metadata, path: &Path) -> u64 {
     if meta.file_type().is_symlink() {
         return 0;
     }
-    newest_mtime_and_size(path).map_or(0, |(_, bytes)| bytes)
+    tree_size_bytes(path)
 }
 
 /// Phase one over one class of worktree under `repo_root`: record why each
@@ -568,9 +568,7 @@ fn floor_reached(artifact: &ArtifactDir, floor_gb: u64) -> Option<String> {
 /// whose scheduled pass is in flight is skipped (#7512).
 #[must_use]
 pub fn reclaim_idle_targets_below_floor(fallback_root: &Path, floor_gb: u64) -> ReclaimReport {
-    let roots = crate::workspace_registry::WorkspaceRegistry::load_default()
-        .unwrap_or_default()
-        .effective_roots(fallback_root);
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let stop = |a: &ArtifactDir| floor_reached(a, floor_gb);
     reclaim_idle_targets(&roots, false, &production_artifact_probes(), &stop)
 }

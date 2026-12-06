@@ -200,23 +200,14 @@ mod tests {
 
         fn mk(issue: u32, dep: Option<u32>, state: SweepState) -> SweepInfo {
             SweepInfo {
-                pgid: None,
-                sweep_id: format!("s{issue}"),
-                kind: SweepKind::Issue(issue),
-                pid: 2_147_483_640,
-                token_name: "unknown".into(),
-                runtime: "unknown".into(),
-                runtime_source: None,
-                log_path: PathBuf::from(format!(".loom/logs/sweep-issue-{issue}.log")),
-                idempotency_key: None,
-                started_at: Utc::now(),
                 state,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
                 depends_on: dep,
-                repo: None,
+                ..SweepInfo::test_fixture(
+                    format!("s{issue}"),
+                    SweepKind::Issue(issue),
+                    2_147_483_640,
+                    PathBuf::from(format!(".loom/logs/sweep-issue-{issue}.log")),
+                )
             }
         }
         registry

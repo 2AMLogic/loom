@@ -113,10 +113,7 @@ pub const RECENCY_TOLERANCE_SECS: i64 = 5;
 /// Resolve whether the startup quarantine reconciliation pass is enabled.
 #[must_use]
 pub fn reconciliation_enabled() -> bool {
-    match std::env::var(RECONCILE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(RECONCILE_ENABLED_ENV)
 }
 
 /// A `loom:blocked` issue reported by the forge, trimmed to the fields the
@@ -332,16 +329,27 @@ pub mod forge {
     fn release(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
         let n = issue.to_string();
         // #11480: never hand the item back to the queue past another hold.
-        let veto = crate::release_veto::quarantine_veto(gh_bin, root, issue);
-        if veto.as_deref() == Some(crate::work_finder::FROZEN_LABEL) {
+        // The same read carries the body for the tracker guard (#16162).
+        let read = crate::release_veto::quarantine_veto(gh_bin, root, issue);
+        let (veto, body) = read.map_or((None, None), |read| (read.veto, read.body));
+        let veto = veto.as_deref();
+        if veto == Some(crate::work_finder::FROZEN_LABEL) {
             log::info!("quarantine_reconciliation: #{issue} is `loom:frozen` — no write (#11743)");
             return Ok(());
         }
-        let add: &[&str] = if let Some(label) = &veto {
+        let add: &[&str] = if let Some(label) = veto {
             log::info!(
                 "quarantine_reconciliation: #{issue} carries `{label}` — removing the \
                  quarantine's `loom:blocked` only, NOT re-adding `loom:issue` (#11480)"
             );
+            &[]
+        } else if crate::step_dispatch::gather::tracker_restore_veto(
+            "quarantine_reconciliation: release",
+            root,
+            issue,
+            body.as_deref(),
+        ) {
+            // A tracker (#16162): the guard logged the site, issue and repo.
             &[]
         } else {
             &["--add-label", "loom:issue"]
@@ -777,7 +785,7 @@ case "$*" in
   echo '[{{"body":"Auto-quarantined by loom-daemon (#3939): insta-crashed 3 times","user":{{"login":"loom-fleet-dispatch[bot]","type":"Bot"}}}}]'
   exit 0 ;;
 *"/issues/99 --jq"*)
-  echo '["loom:blocked","loom:needs-capability"]'
+  echo '{{"labels":["loom:blocked","loom:needs-capability"],"body":""}}'
   exit 0 ;;
 esac
 exit 0
@@ -792,6 +800,66 @@ exit 0
         let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
         assert!(gh_calls.contains("issue edit 99 --remove-label loom:blocked"), "{gh_calls}");
         assert!(!gh_calls.contains("--add-label loom:issue"), "{gh_calls}");
+    }
+
+    /// #16162: releasing a stranded quarantine off a tracker — the body's
+    /// standalone marker — removes `loom:blocked` but does not re-arm
+    /// `loom:issue`, and the line names this writer. A fenced mention is not
+    /// a tracker: it gets the label.
+    #[test]
+    #[serial]
+    fn reconcile_workspace_does_not_re_arm_a_tracker() {
+        for (body, restores) in [
+            ("hub\\n<!-- loom:tracker -->\\n- [ ] #1", false),
+            ("```\\n<!-- loom:tracker -->\\n```", true),
+        ] {
+            let dir = tempdir().unwrap();
+            let repo_root = dir.path().join("repo");
+            std::fs::create_dir_all(&repo_root).unwrap();
+            let gh_log = dir.path().join("gh-invocations.log");
+            let script = format!(
+                r#"#!/bin/bash
+printf '%s\n' "$*" >> "{log}"
+case "$*" in *issues?labels=loom:blocked*)
+  printf 'HTTP/2.0 200 OK\r\n\r\n'
+  echo '[{{"number":99,"state":"open","updated_at":"2026-01-01T00:00:00Z","labels":[{{"name":"loom:blocked"}}]}}]'
+  exit 0 ;; esac
+case "$*" in
+ */issues/99/comments*)
+  echo '[{{"body":"Auto-quarantined by loom-daemon (#3939): insta-crashed 3 times","user":{{"login":"loom-fleet-dispatch[bot]","type":"Bot"}}}}]'
+  exit 0 ;;
+*"/issues/99 --jq"*)
+  echo '{{"labels":["loom:blocked"],"body":"{body}"}}'
+  exit 0 ;;
+esac
+exit 0
+"#,
+                log = gh_log.display(),
+            );
+            let fake_gh = write_fake_gh(dir.path(), &script);
+
+            let ws = WritableRoot::register_with_gh(&repo_root, &fake_gh);
+            let mut outcome = None;
+            let lines = crate::test_log_capture::capture_logs(|| {
+                outcome = Some(forge::reconcile_workspace(&ws.gh, &repo_root));
+            });
+
+            assert_eq!(outcome, Some((1, 1)), "{body}");
+            let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+            assert!(
+                gh_calls.contains("issue edit 99 --remove-label loom:blocked"),
+                "{body}: {gh_calls}"
+            );
+            assert_eq!(gh_calls.contains("--add-label loom:issue"), restores, "{body}: {gh_calls}");
+            assert_eq!(
+                lines.iter().any(|(level, line)| *level == log::Level::Info
+                    && line.contains("quarantine_reconciliation: release:")
+                    && line.contains("NOT re-adding `loom:issue`")
+                    && line.contains("#99")),
+                !restores,
+                "{body}: {lines:?}"
+            );
+        }
     }
 
     /// #10089: N unchanged passes over a re-parked `loom:blocked` issue cost
@@ -987,7 +1055,8 @@ exit 0
     #[serial]
     fn a_breaker_skip_is_reported_for_the_deferred_retry() {
         use crate::rate_limit_breaker::{
-            with_test_global, RateLimitBreakerConfig, SharedRateLimitBreaker,
+            evidence::ResetEvidence, with_test_global, RateLimitBreakerConfig,
+            SharedRateLimitBreaker,
         };
         let fresh =
             || std::sync::Arc::new(SharedRateLimitBreaker::new(RateLimitBreakerConfig::default()));
@@ -1004,7 +1073,7 @@ exit 0
         let ws = WritableRoot::register_with_gh(&repo_root, &fake_gh);
 
         let tripped = fresh();
-        tripped.observe_failure("API rate limit exceeded", "test", None, Utc::now());
+        tripped.trip("test", &ResetEvidence::Fallback { reason: "test" }, Utc::now());
         let out = with_test_global(tripped, || forge::reconcile_workspace_pass(&ws.gh, &repo_root));
         assert_eq!(out, None);
         assert!(!gh_log.exists(), "a cooling breaker makes no gh call");

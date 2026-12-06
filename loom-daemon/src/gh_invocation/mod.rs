@@ -379,6 +379,12 @@ pub fn is_local_command(args: &[OsString]) -> bool {
     }
 }
 
+/// A `gh release …` command (#15158): releases never use the forge gateway.
+#[must_use]
+fn is_release_command(args: &[OsString]) -> bool {
+    args.first().and_then(|a| a.to_str()) == Some("release")
+}
+
 /// `gh api rate_limit`: free against every budget, and an answer about the
 /// asking credential itself (a bucket probe), so never reader-only.
 #[must_use]
@@ -415,6 +421,7 @@ pub struct GhInvocation {
     stripped_env: Vec<&'static str>,
     /// The [`OutputContract::CredentialHelper`] request written to stdin.
     stdin_input: Vec<u8>,
+    inherit_stdin: bool,
     /// Never route this read to a reader App (#9872).
     writer_only: bool,
     /// This read may never run on the ambient writer credential (#12555),
@@ -445,9 +452,13 @@ pub struct GhInvocation {
     /// (`facade.cwd_route.disagree`), so its accounting row must not count
     /// it again (one counter, one count per call).
     disagree_counted: bool,
-    /// Never route this read through the forge gateway (2am#4367 P4): the
-    /// fleet store fetch, which must work while the gateway is broken so the
-    /// gateway can be unset ([`GhInvocation::gateway_exempt`]).
+    /// Never let the facade route this call through the forge gateway
+    /// (2am#4367 P4): the fleet store's requests, which must work while the
+    /// gateway is broken so the gateway can be unset
+    /// ([`GhInvocation::gateway_exempt`]). The store's cacheable reads reach
+    /// the gateway only through their own explicit, fall-back-to-readers
+    /// attempt (2am#15098, `fleet_store::gh`); its fresh claim reads and
+    /// writes never do.
     gateway_exempt: bool,
     /// A listing the daemon makes to find work (#12310): the site said so
     /// ([`GhInvocation::discovery`]) or built the call inside a
@@ -481,6 +492,7 @@ impl GhInvocation {
             strip_token_env: false,
             stripped_env: Vec::new(),
             stdin_input: Vec::new(),
+            inherit_stdin: false,
             writer_only: false,
             reader_only: false,
             site_credential: None,
@@ -624,6 +636,17 @@ impl GhInvocation {
     #[cfg(test)]
     pub(crate) fn is_gateway_exempt(&self) -> bool {
         self.gateway_exempt
+    }
+
+    /// Whether this read skips the forge gateway: the site opted out
+    /// ([`GhInvocation::gateway_exempt`]) **or** the argv is a `gh release …`
+    /// command (#15158). `forge_gateway` documents that releases never use
+    /// it, and a refused asset download classifies as `Failure::Credential`,
+    /// which withdraws the gateway for the whole owner (#15134). Deciding it
+    /// here, from the argv, means a new `gh release` site cannot reintroduce
+    /// that by forgetting the per-site flag.
+    pub(crate) fn skips_gateway(&self) -> bool {
+        self.gateway_exempt || is_release_command(&self.args)
     }
 
     /// Keep this read on the writer credential (#9872): for a read whose
@@ -851,6 +874,13 @@ impl GhInvocation {
         self
     }
 
+    /// Leave stdin connected to the caller when capturing a command's output.
+    #[must_use]
+    pub fn inherit_stdin(mut self) -> Self {
+        self.inherit_stdin = true;
+        self
+    }
+
     /// Switch to interactive passthrough (inherited stdio, no deadline).
     #[must_use]
     pub fn passthrough(mut self) -> Self {
@@ -1031,7 +1061,7 @@ impl GhInvocation {
         }
         // 2am#4367 P4: the gateway profile first (a no-op while
         // `forge.gateway` is unset), unless the site opted out.
-        let route = read_router(self.gateway_exempt);
+        let route = read_router(self.skips_gateway());
         let lookup = move |req: &crate::forge_identity::RouteRequest<'_>| {
             route(req, std::time::SystemTime::now())
         };
@@ -1091,7 +1121,11 @@ impl GhInvocation {
         let mut cmd = self.command(program, span.child_context(&self.parent));
         match self.contract {
             OutputContract::Captured { timeout } => {
-                cmd.stdin(Stdio::null());
+                cmd.stdin(if self.inherit_stdin {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                });
                 let result = proc_exec::run_bounded(cmd, timeout);
                 let (outcome, code) = telemetry::classify_captured(&result);
                 let captured = match &result {
@@ -1176,6 +1210,10 @@ mod migrated_sites_tests_d;
 #[cfg(test)]
 #[path = "migrated_sites_tests_e.rs"]
 mod migrated_sites_tests_e;
+
+#[cfg(test)]
+#[path = "release_gateway_tests.rs"]
+mod release_gateway_tests;
 
 /// The read router an execution uses (2am#4367 P4): the forge gateway first
 /// ([`crate::forge_gateway::route_read`]), or — for a

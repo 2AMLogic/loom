@@ -7,8 +7,8 @@
 # Dependencies checklists are deliberately NOT swept), wrapped-bullet joining,
 # "a checked box is not evidence", the `loom:ac-verified` marker's anchoring and
 # abbreviation-tolerant SHA comparison, the #4840-style prose-quoting false-
-# positive guard, and the bare-word false-positive discipline the vocabulary is
-# built around.
+# positive guard, the bare-word false-positive discipline the vocabulary is
+# built around, and the whole-item `out-of-band: none` declaration exemption.
 #
 # Hermetic: drives the script purely through --body-file / --evidence-file, so
 # no forge, network, or token is touched.
@@ -342,50 +342,203 @@ run_classify "## Acceptance Criteria
 - [ ] confirm the export lands on the _next run_ of the nightly job"
 assert_eq "12" "$CAP_RC" "_next run_ underscore emphasis is a boundary (#14004)"
 
-# -------- Test 23: the shipped hold notice never embeds a live marker (#13900) --------
-echo "Test 23: the Champion hold notice renders without a live-matchable marker"
-# Sourcing re-runs the subject's own TTY-colour block (same caveat as Test 20).
-_NC_SAVE23="$NC"
-# shellcheck source=/dev/null
-source "$CLASSIFY_SCRIPT"
-NC="$_NC_SAVE23"
-# Installed (.loom/scripts -> ../../.claude) vs. source (defaults/scripts ->
-# ../.claude) layouts differ in depth; probe both (#6725).
-if [[ -d "$SCRIPTS_DIR/../../.claude/commands/loom" ]]; then
-    CHAMPION_MD="$SCRIPTS_DIR/../../.claude/commands/loom/champion-pr-merge.md"
-else
-    CHAMPION_MD="$SCRIPTS_DIR/../.claude/commands/loom/champion-pr-merge.md"
-fi
-if [[ ! -f "$CHAMPION_MD" ]]; then
-    echo -e "${RED}FATAL${NC}: champion-pr-merge.md not found at $CHAMPION_MD" >&2
-    exit 1
-fi
-# Lift the shipped hold_issue_on_unverified_ac block (extract-and-execute,
-# #7979), anchored to the DEFINITION line -- the function name also appears in
-# an earlier fence's call site. Render it the way the template would
-# interpolate $head_sha at post time.
-T23_FENCE="$(awk '
-    /^```bash$/ { in_fence = 1; capturing = 0; next }
-    in_fence && /^```$/ { if (capturing) exit; in_fence = 0; next }
-    in_fence && !capturing && index($0, "hold_issue_on_unverified_ac() {") { capturing = 1 }
-    in_fence && capturing { print }
-' "$CHAMPION_MD")"
-T23_SHA="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-T23_RENDERED_FENCE="${T23_FENCE//'$head_sha'/$T23_SHA}"
-T23_IN_FENCE="$(_extract_ac_verified_shas "$T23_RENDERED_FENCE")"
-assert_eq "" "$T23_IN_FENCE" "the rendered hold_issue_on_unverified_ac block contains no live-matchable loom:ac-verified marker"
-# The notice body alone, as the whole evidence corpus, must NOT satisfy the
-# gate for the held head -- this is the self-satisfying-hold regression.
-T23_NOTICE="$(printf '%s\n' "$T23_FENCE" \
-    | sed -n '/--body "\$marker/,$p' \
-    | sed '1s/^.*--body "\$marker//' | sed '$s/"$//')"
-T23_RENDERED="${T23_NOTICE//'$head_sha'/$T23_SHA}"
+# -------- Test 23 retired (#14905) --------
+# It lifted Champion's `hold_issue_on_unverified_ac` block out of
+# champion-pr-merge.md and proved the rendered notice carried no live
+# `loom:ac-verified` marker (#13900). That block moved to the daemon's
+# merge-observation pass; the same assertion now runs against the notice it
+# actually posts: `the_hold_notice_never_embeds_a_live_ac_verified_marker` in
+# loom-daemon/src/claim_reconciliation/pass_loop/merge_observation_tests.rs.
+# The classifier-side anchoring of the marker (hex SHA only, full comment form)
+# stays covered by this file's marker tests above.
+
+# -------- Test 24: whole-item `out-of-band: none` declaration (#16385) --------
+echo "Test 24: a whole-item 'out-of-band: none; all criteria are CI-checkable' declaration is not out-of-band"
+# Row 1 of #16385's reproduction table: the AC section of kicad-tools #10971
+# verbatim (h3 heading, no blank line after it). The Test Plan checklist that
+# follows carries a `Manual verification:` item that stays outside the AC section.
+run_classify "### Acceptance Criteria
+- [ ] A fixture with identical six-section centerlines on F.Cu/In1.Cu/In2.Cu/B.Cu, two short sections per layer inside the first source land, resolves with every segment on the path and \`audit.fully_covered\`, in both path directions.
+- [ ] The entry group reports one narrowest actual entry width per fully connected layer (four layers), and \`PathAmpacityRule\` no longer assigns the full load to two front sections.
+- [ ] A layer with no continuous entry from the pad centre to the shared landing adds no capacity (its width is absent from \`layer_widths()\`), whether the missing layer is inner or outer.
+- [ ] A narrow inner entry lowers the reported total accordingly (each layer judged on its narrowest piece).
+- [ ] Existing #10300 controls (two-layer split entry, Kelvin sense stub, missing/narrow back entry) keep their verdicts.
+- [ ] Out-of-band: none; all criteria are CI-checkable.
+
+### Implementation Guidance
+Generalize the two-layer F/B condition.
+
+### Test Plan
+- [ ] Manual verification: \`kct\`/\`audit_current_paths\` on the four-layer fixture reports full coverage, both directions."
+assert_eq "0" "$CAP_RC" "row 1 (original #10971 body): the declaration is not an out-of-band criterion"
+assert_eq "" "$CAP_OUT" "row 1 reports nothing (the Test Plan below it is not swept)"
 run_classify "## Acceptance Criteria
 
-- [ ] confirm the nightly export lands on the next real run" "$T23_RENDERED" "$T23_SHA"
-assert_eq "12" "$CAP_RC" "a corpus of only the rendered hold notice -> exit 12 (not 11)"
-assert_contains "$T23_SHA" "$T23_RENDERED" "the notice still names the exact head SHA to use"
-assert_contains "sha=<head>" "$T23_NOTICE" "the notice still shows the marker shape"
+- [ ] Out-of-band: none; all criteria are CI-checkable."
+assert_eq "0" "$CAP_RC" "row 2 (the declaration alone in the list) exits 0"
+assert_eq "" "$CAP_OUT" "row 2 prints nothing"
+run_classify "## Acceptance Criteria
+
+- [ ] \`cargo test\` passes with the new selector"
+assert_eq "0" "$CAP_RC" "row 3 (ordinary unit-test criterion) exits 0"
+run_classify "## Acceptance Criteria
+
+- [ ] Confirm delivery on the next scheduled run."
+assert_eq "12" "$CAP_RC" "row 4 (scheduled-run criterion) still exits 12"
+assert_contains "scheduled run" "$CAP_OUT" "row 4 reports the scheduled-run phrase"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none; all criteria are CI-checkable.
+- [ ] Confirm delivery on the next scheduled run."
+assert_eq "12" "$CAP_RC" "row 5 (declaration + scheduled-run bullet) still exits 12"
+assert_contains "Confirm delivery on the next scheduled run" "$CAP_OUT" "row 5 reports the scheduled-run bullet"
+assert_not_contains "Out-of-band: none" "$CAP_OUT" "row 5 quotes only the real instruction, not the declaration"
+assert_eq "1" "$(printf '%s\n' "$CAP_OUT" | grep -c .)" "row 5 reports exactly one criterion"
+run_classify "## Acceptance Criteria
+
+- [ ] No external check is needed for the unit tests; confirm delivery on the next scheduled run."
+assert_eq "12" "$CAP_RC" "row 6 (no-external-check-then-scheduled-run one-liner) still exits 12"
+assert_contains "scheduled run" "$CAP_OUT" "row 6 reports the one-liner"
+
+# -------- Test 25: the exemption is applied to the normalized item text --------
+echo "Test 25: checkbox state, wrapped lines and emphasis markup do not hide the declaration"
+run_classify "## Acceptance Criteria
+
+- [x] Out-of-band: none; all criteria are CI-checkable."
+assert_eq "0" "$CAP_RC" "declaration in a checked box is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none; all criteria are
+      CI-checkable."
+assert_eq "0" "$CAP_RC" "declaration wrapped across two lines is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] **Out-of-band: none; all criteria are CI-checkable.**"
+assert_eq "0" "$CAP_RC" "bold-wrapped declaration is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] \`Out-of-band: none; all criteria are CI-checkable.\`"
+assert_eq "0" "$CAP_RC" "backtick-wrapped declaration is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] _out-of-band: none; all criteria are ci-checkable_"
+assert_eq "0" "$CAP_RC" "underscore-wrapped, lower-case declaration is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none, all criteria are CI-checkable"
+assert_eq "0" "$CAP_RC" "optional ',' after 'none' and no trailing '.' are exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none. All criteria are CI-checkable"
+assert_eq "0" "$CAP_RC" "optional '.' after 'none' is exempt"
+
+# -------- Test 26: the exemption is whole-item only --------
+echo "Test 26: any text beyond the declaration keeps the item in the vocabulary"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none; all criteria are CI-checkable, except as noted below"
+assert_eq "12" "$CAP_RC" "declaration plus a trailing clause in the SAME item still exits 12"
+assert_contains "out-of-band" "$CAP_OUT" "the near-declaration still reports its group-4 phrase"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none; all criteria are CI-checkable; confirm delivery on the next scheduled run"
+assert_eq "12" "$CAP_RC" "declaration plus a real instruction in the SAME item still exits 12"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none yet"
+assert_eq "12" "$CAP_RC" "a bare declaration with a qualifier still exits 12"
+assert_contains "out-of-band" "$CAP_OUT" "the qualified near-declaration still reports its group-4 phrase"
+run_classify "## Acceptance Criteria
+
+- [ ] out of band: none"
+assert_eq "12" "$CAP_RC" "the spaced sibling of the bare declaration still exits 12"
+assert_contains "out of band" "$CAP_OUT" "the spaced sibling reports its group-4 phrase"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none (all criteria are CI-checkable)"
+assert_eq "12" "$CAP_RC" "a parenthesised clause after the bare declaration still exits 12"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none; some criteria are CI-checkable"
+assert_eq "12" "$CAP_RC" "a declaration with a changed word still exits 12"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: noneall criteria are CI-checkable"
+assert_eq "12" "$CAP_RC" "no separator between 'none' and 'all' is not the declaration"
+_NONE_RE="${OUT_OF_BAND_NONE_RE:-}"
+assert_eq '^' "${_NONE_RE:0:1}" "the clause-form exemption regex is anchored at start (whole-item)"
+assert_eq '$' "${_NONE_RE: -1}" "the clause-form exemption regex is anchored at end (whole-item)"
+_NONE_BARE_RE="${OUT_OF_BAND_NONE_BARE_RE:-}"
+assert_eq '^' "${_NONE_BARE_RE:0:1}" "the bare-form exemption regex is anchored at start (whole-item)"
+assert_eq '$' "${_NONE_BARE_RE: -1}" "the bare-form exemption regex is anchored at end (whole-item)"
+
+# -------- Test 27: the bare `out-of-band: none` declaration (#16871) --------
+echo "Test 27: a whole-item bare 'out-of-band: none' declaration is not out-of-band"
+# Both forms that held merged klayout-tools issues clear with no evidence at
+# all: the bare declaration, and the declaration with its CI-checkable clause.
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none"
+assert_eq "0" "$CAP_RC" "the bare declaration exits 0 (CLEAR) with empty evidence"
+assert_eq "" "$CAP_OUT" "the bare declaration prints nothing"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band: none; all criteria are CI-checkable"
+assert_eq "0" "$CAP_RC" "the declaration with its CI-checkable clause exits 0 with empty evidence"
+assert_eq "" "$CAP_OUT" "the declaration with its CI-checkable clause prints nothing"
+# The AC section of klayout-tools #9102 as curated (abridged): an h3 heading
+# in lower case, real CI-checkable bullets, the declaration last.
+run_classify "### Acceptance criteria
+
+- [ ] \`erc_ties_checked_by_assertion\` returns only identities that start with \`erc.missing_tie:\`, in their original order. Non-string entries are still dropped.
+- [ ] Item 11's verdict and every other \`power_delivery\` key are unchanged. A run with no substrate assertion produces byte-identical JSON.
+- [ ] Out-of-band: none; all criteria are CI-checkable.
+
+### Affected Files
+
+- \`src/klayout_tools/signoff_power_delivery_substrate.py\`"
+assert_eq "0" "$CAP_RC" "the klayout-tools #9102 shape clears"
+assert_eq "" "$CAP_OUT" "the klayout-tools #9102 shape reports nothing"
+# The bare form reaches the regex through the same normalization as the
+# clause form: checkbox state, wrapping, emphasis, case, spacing after the
+# colon, and one trailing separator.
+run_classify "## Acceptance Criteria
+
+- [x] Out-of-band: none."
+assert_eq "0" "$CAP_RC" "bare declaration in a checked box with a trailing '.' is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] the docs table is updated
+- [ ] Out-of-band: none;"
+assert_eq "0" "$CAP_RC" "bare declaration with a trailing ';' beside a CI-checkable bullet is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] **Out-of-band: none**"
+assert_eq "0" "$CAP_RC" "bold-wrapped bare declaration is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] Out-of-band:
+      none"
+assert_eq "0" "$CAP_RC" "bare declaration wrapped across two lines is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] out-of-band:none"
+assert_eq "0" "$CAP_RC" "bare declaration with no space after the colon is exempt"
+run_classify "## Acceptance Criteria
+
+- [ ] OUT-OF-BAND: NONE"
+assert_eq "0" "$CAP_RC" "upper-cased bare declaration is exempt"
+# A mixed checklist still holds on its real verification step, and the report
+# quotes only that step.
+run_classify "## Acceptance Criteria
+
+- [ ] the classifier exempts the bare declaration (unit test)
+- [ ] Out-of-band: none
+- [ ] Confirm delivery on the next scheduled run."
+assert_eq "12" "$CAP_RC" "a bare declaration beside a scheduled-run bullet still exits 12"
+assert_contains "Confirm delivery on the next scheduled run" "$CAP_OUT" "the mixed checklist reports the scheduled-run bullet"
+assert_not_contains "Out-of-band" "$CAP_OUT" "the mixed checklist does not quote the declaration"
+assert_eq "1" "$(printf '%s\n' "$CAP_OUT" | grep -c .)" "the mixed checklist reports exactly one criterion"
 
 # -------- Summary --------
 echo ""

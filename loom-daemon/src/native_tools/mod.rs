@@ -129,6 +129,8 @@ fn execute_inner(
                 .clamp(1, 600);
             let mut child = Command::new("bash");
             child.args(["-c", command]).current_dir(cwd);
+            // The launcher's installer-only npm config must stop at this boundary.
+            provision::install::scrub(&mut child);
             if let Some(span) = span {
                 span.command(&mut child);
             }

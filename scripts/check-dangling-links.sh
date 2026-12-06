@@ -37,14 +37,13 @@
 # class of bug that shipped a dangling link in
 # `defaults/.claude/commands/loom/builder.md`, installed 3 directories
 # deeper than the template's own location, with no CI check to catch it).
-# Two files in this set — `defaults/.loom/CLAUDE.md` and
-# `defaults/.loom/AGENTS.md` — additionally get their `.loom/`- and
-# `.github/`-prefixed link *targets* rewritten at install time by
-# `localize_dotloom_doc_links()` (`loom-daemon/src/init/templates.rs`, issue
-# #5975 / PR #6001, already merged); NEEDS_LOCALIZE below mirrors that exact
-# transform so this script validates what actually ships, not the
-# pre-rewrite template text (which is intentionally still authored
-# repo-root-relative — see that function's own doc comment).
+# `defaults/.loom/CLAUDE.md` and `defaults/.loom/AGENTS.md` are checked the
+# same way, against the `.loom/` they are installed into, with NO rewrite of
+# their link targets: since #16398 the templates are authored with targets
+# relative to `.loom/` (`docs/x.md`, `../.github/x.md`) and installed byte
+# for byte, so a repo-root-relative target in either is a bug this flags
+# (it used to be papered over by mirroring the install-time rewrite that
+# #5975 added and #16398 removed).
 #
 # What it checks:
 #   For every git-tracked *.md file outside `defaults/` (plus the two
@@ -90,8 +89,9 @@
 #     NOT be flagged, and a valid link) plus the destination-aware
 #     `defaults/**` mode (a link that only resolves once rebased to its
 #     installed directory, and a `defaults/.loom/CLAUDE.md`-style fixture
-#     needing the localize-rewrite transform) — and asserts the checker
-#     discriminates correctly in both modes. Does not touch the real repo tree.
+#     whose root-relative link must be flagged and whose `.loom/`-relative
+#     links must resolve) — and asserts the checker discriminates correctly
+#     in both modes. Does not touch the real repo tree.
 #
 # Exit codes: 0 = clean (or self-test passed); 1 = dangling link(s) found (or
 # self-test failed) — details printed to stderr as `file:line`.
@@ -139,14 +139,8 @@ normalize_path() {
 #                 `dirname "$relfile"` — used for the `defaults/**`
 #                 destination-aware mode, where the file's installed
 #                 directory differs from its location in this source repo.
-#   localize      "1" to apply the same `](.loom/` -> `](` and
-#                 `](.github/` -> `](../.github/` link-target rewrite that
-#                 `localize_dotloom_doc_links()` (loom-daemon/src/init/templates.rs)
-#                 applies at install time, before extracting link targets —
-#                 for the two files that transform actually runs on
-#                 (`defaults/.loom/CLAUDE.md`, `defaults/.loom/AGENTS.md`).
 check_file() {
-  local root="$1" relfile="$2" dir_override="${3:-}" localize="${4:-0}"
+  local root="$1" relfile="$2" dir_override="${3:-}"
   local f="$root/$relfile"
   local dir fail=0
   if [[ -n "$dir_override" ]]; then
@@ -161,9 +155,7 @@ check_file() {
   # "lineno<TAB>target" for every "](target)" match on a line that is not
   # inside a fenced code block (``` or ~~~ toggles fence state, mirroring
   # GitHub's own fencing rule of "any line starting with the fence marker,
-  # ignoring leading whitespace"). `localize` runs the install-time link
-  # rewrite through `sed` first so line numbers still match the source file
-  # (the rewrite never changes line count, only `](...)` targets).
+  # ignoring leading whitespace").
   while IFS=$'\t' read -r lineno target; do
     [[ -z "$lineno" ]] && continue
 
@@ -212,11 +204,7 @@ check_file() {
       fail=1
     fi
   done < <(
-    if [[ "$localize" == "1" ]]; then
-      sed -e 's/\](\.loom\//](/g' -e 's/\](\.github\//](..\/.github\//g' "$f"
-    else
-      cat "$f"
-    fi | awk '
+    awk '
     BEGIN { infence = 0 }
     {
       line = $0
@@ -229,7 +217,8 @@ check_file() {
         s = substr(s, RSTART + RLENGTH)
       }
     }
-  ')
+  ' "$f"
+  )
 
   return $fail
 }
@@ -362,31 +351,42 @@ EOF
   fi
 
   # --- Case 2: a `defaults/.loom/CLAUDE.md`-shaped fixture — a
-  # repo-root-relative `](.loom/docs/...)` link that is WRONG if resolved
-  # literally against the installed `.loom/` directory (localize=0), but
-  # correct once the localize-rewrite (localize=1) strips the `.loom/`
-  # prefix, mirroring `localize_dotloom_doc_links()`.
+  # repo-root-relative `](.loom/docs/...)` link is WRONG resolved against
+  # the installed `.loom/` directory, and nothing rewrites it at install time
+  # any more (#16398: the templates are authored with link targets relative
+  # to `.loom/`), so the checker must flag it rather than paper over it. The
+  # authored form, `](docs/...)`, resolves.
   mkdir -p "$tmp/installed/.loom/docs"
   echo "# Daemon reference" >"$tmp/installed/.loom/docs/daemon-reference.md"
 
   cat >"$tmp/claude-md-fixture.md" <<'EOF'
-# CLAUDE.md fixture
+# CLAUDE.md fixture, root-relative (wrong)
 
 See [daemon-reference](.loom/docs/daemon-reference.md).
 EOF
 
-  echo "check-dangling-links --self-test (installed-destination mode): asserting the .loom/CLAUDE.md-style link is dangling without the localize rewrite, but resolves with it..."
-  if check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" 0 >/dev/null 2>&1; then
-    echo "SELF-TEST FAIL: expected the un-localized link to be flagged as dangling" >&2
+  echo "check-dangling-links --self-test (installed-destination mode): asserting a root-relative .loom/docs link in a .loom/CLAUDE.md-shaped file is flagged..."
+  if check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: expected the root-relative link to be flagged as dangling" >&2
     self_test_fail=1
   else
-    echo "  ok: un-localized link correctly flagged as dangling"
+    echo "  ok: root-relative link correctly flagged as dangling"
   fi
-  if ! check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" 1 >/dev/null 2>&1; then
-    echo "SELF-TEST FAIL: expected the localize-rewritten link to resolve cleanly" >&2
+
+  cat >"$tmp/claude-md-fixture.md" <<'EOF'
+# CLAUDE.md fixture, authored for .loom/ (right)
+
+See [daemon-reference](docs/daemon-reference.md) and [config](../.github/CONFIGURATION.md).
+EOF
+  mkdir -p "$tmp/installed/.github"
+  echo "# Configuration" >"$tmp/installed/.github/CONFIGURATION.md"
+
+  echo "check-dangling-links --self-test (installed-destination mode): asserting the authored .loom/-relative links resolve cleanly..."
+  if ! check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: expected the .loom/-relative links to resolve cleanly" >&2
     self_test_fail=1
   else
-    echo "  ok: localize-rewritten link correctly resolves"
+    echo "  ok: .loom/-relative links correctly resolve"
   fi
 
   if [[ "$self_test_fail" -ne 0 ]]; then
@@ -431,13 +431,6 @@ SKIP_PREFIXES=("defaults/")
 # check below instead of being skipped. See the header comment.
 DIRECT_MAP_PREFIXES=("defaults/.loom/" "defaults/.claude/" "defaults/.github/")
 
-# The two files that get `localize_dotloom_doc_links()` applied to their
-# link targets at install time (loom-daemon/src/init/templates.rs, #5975 /
-# PR #6001) — see the header comment.
-needs_localize() {
-  [[ "$1" == "defaults/.loom/CLAUDE.md" || "$1" == "defaults/.loom/AGENTS.md" ]]
-}
-
 is_skipped() {
   local relfile="$1" prefix
   for prefix in "${SKIP_PREFIXES[@]}"; do
@@ -467,10 +460,8 @@ while IFS= read -r -d '' relfile; do
     # Installed path = "defaults/" stripped (the mapped subtrees rename
     # nothing beyond that — see DIRECT_MAP_PREFIXES above).
     installed_relfile="${relfile#defaults/}"
-    localize_flag=0
-    needs_localize "$relfile" && localize_flag=1
     files_checked=$((files_checked + 1))
-    check_file "$ROOT" "$relfile" "$(dirname "$installed_relfile")" "$localize_flag" || overall_fail=1
+    check_file "$ROOT" "$relfile" "$(dirname "$installed_relfile")" || overall_fail=1
     continue
   fi
   is_skipped "$relfile" && continue

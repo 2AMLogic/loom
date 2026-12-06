@@ -126,6 +126,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::daemon_install_state::{
+    launchctl_pid_for_service, pid_alive, probe_output, resolve_launchd_domain_detailed,
+    DomainResolution, DEFAULT_LAUNCHD_LABEL, PROBE_TIMEOUT,
+};
+use crate::daemon_update::supervisor::parse_launchctl_pid as parse_launchctl_pid_raw;
+
 // ============================================================================
 // Knobs
 // ============================================================================
@@ -153,13 +159,6 @@ pub const DEFAULT_RECOVERY_POLL_SECS: u64 = 15;
 pub const POLL_INTERVAL_SECS_ENV: &str = "LOOM_DAEMON_RESTART_POLL_INTERVAL";
 /// Default for [`POLL_INTERVAL_SECS_ENV`].
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
-
-/// Wall-clock bound on every query-only subprocess probe here (`systemctl
-/// show`, `launchctl print`, `kill -0`, `id -u`). Mirrors
-/// `daemon_install_state`'s #4548 rationale: a wedged `systemd --user` bus can
-/// make `systemctl` block on its D-Bus connect, and an unbounded probe would
-/// wedge the very command an operator runs to recover.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ============================================================================
 // Supervisor
@@ -462,8 +461,8 @@ pub fn resolve_systemd_unit() -> String {
 /// negative primary-domain probe is trusted as "the daemon is not running"
 /// rather than merely "not found in the domain we happened to check".
 ///
-/// This mirrors `DomainResolution` / `resolve_launchd_domain_detailed()` in
-/// `daemon_install_state.rs` (#4694), which solved the identical ambiguity for
+/// This delegates to `DomainResolution` / `resolve_launchd_domain_detailed()` in
+/// `daemon_install_state` (#4694, #16506), which solved the identical ambiguity for
 /// the watchdog-provisioning probe: a single `launchctl print gui/<uid>`
 /// reachability check cannot distinguish "genuinely no GUI/Aqua session" from
 /// "a transient flake, or a GUI session still coming up" (e.g. during
@@ -494,30 +493,22 @@ pub fn resolve_launchd_service_detailed() -> LaunchdServiceResolution {
     let label = std::env::var("LOOM_LAUNCHD_LABEL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| crate::daemon_install_state::DEFAULT_LAUNCHD_LABEL.to_string());
-    if let Some(domain) = std::env::var("LOOM_LAUNCHD_DOMAIN")
+        .unwrap_or_else(|| DEFAULT_LAUNCHD_LABEL.to_string());
+    let domain_override = std::env::var("LOOM_LAUNCHD_DOMAIN")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        return LaunchdServiceResolution {
-            service: format!("{domain}/{label}"),
-            fallback_check_service: None,
-        };
-    }
-    let uid = current_uid().unwrap_or_default();
-    let gui = format!("gui/{uid}");
-    let mut cmd = Command::new("launchctl");
-    cmd.args(["print", &gui]);
-    if probe(cmd).is_some_and(|o| o.status.success()) {
-        LaunchdServiceResolution {
-            service: format!("{gui}/{label}"),
-            fallback_check_service: None,
-        }
-    } else {
-        LaunchdServiceResolution {
-            service: format!("user/{uid}/{label}"),
-            fallback_check_service: Some(format!("{gui}/{label}")),
-        }
+        .filter(|s| !s.trim().is_empty());
+    let DomainResolution {
+        domain,
+        fallback_check_domain,
+    } = resolve_launchd_domain_detailed(domain_override.as_deref());
+    let fallback_check_service = fallback_check_domain.map(|d| format!("{d}/{label}"));
+    let service = match domain {
+        Some(d) => format!("{d}/{label}"),
+        None => label,
+    };
+    LaunchdServiceResolution {
+        service,
+        fallback_check_service,
     }
 }
 
@@ -534,82 +525,26 @@ pub fn resolve_launchd_service() -> String {
 // Subprocess probes (thin — every decision above is pure)
 // ============================================================================
 
-/// Run a query-only probe, collapsing every failure mode (absent binary, spawn
-/// failure, hang past [`PROBE_TIMEOUT`]) to `None`.
-///
-/// Moved onto the shared bounded executor in epic #7810 PR 1, keeping the same
-/// [`PROBE_TIMEOUT`] budget and the same `Option` contract callers already rely
-/// on. The collapse is retained deliberately: these are *query-only* probes
-/// whose callers act only on a definite affirmative answer, so "could not ask"
-/// and "asked and got no" are equivalent to them.
-///
-/// What changes is that the collapse now happens here, in one readable match,
-/// instead of in a `.ok().flatten()` that silently discarded distinctions the
-/// executor had already computed. Probes also no longer risk reporting a large
-/// result as a hang, and a probe that outlives its budget no longer leaves
-/// descendants running — both properties come from [`crate::proc_exec`].
-fn probe(cmd: Command) -> Option<std::process::Output> {
-    let mut cmd = cmd;
-    cmd.stdin(std::process::Stdio::null());
-    match crate::proc_exec::run_bounded(cmd, PROBE_TIMEOUT) {
-        Ok(crate::proc_exec::Completion::Exited(o)) => Some(o),
-        // Timed out, or never started. Either way this probe has no answer —
-        // and must not be mistaken for one.
-        Ok(crate::proc_exec::Completion::TimedOut { .. }) | Err(_) => None,
-    }
-}
-
-/// Current uid via `id -u` (same mechanism `daemon_install_state` uses, so no
-/// new dependency is introduced for one integer).
-fn current_uid() -> Option<String> {
-    let mut cmd = Command::new("id");
-    cmd.arg("-u");
-    let out = probe(cmd)?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-/// `kill -0 <pid>` — is the process alive (and signalable by this user)?
-fn pid_alive(pid: u32) -> bool {
-    let mut cmd = Command::new("kill");
-    cmd.args(["-0", &pid.to_string()]);
-    probe(cmd).is_some_and(|o| o.status.success())
-}
-
 /// One `systemctl --user show -p <property> --value <unit>` read.
 #[must_use]
 pub fn systemctl_show(unit: &str, property: &str) -> Option<String> {
     let mut cmd = Command::new("systemctl");
     cmd.args(["--user", "show", "-p", property, "--value", unit]);
-    let out = probe(cmd)?;
+    let out = probe_output(cmd, PROBE_TIMEOUT)?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!s.is_empty()).then_some(s)
 }
 
 /// Parse a `pid = N` line out of `launchctl print <service>` output — the same
 /// field `launchd_job_pid()` awks for in `loom-daemon-update.sh`.
+///
+/// The typed view of the one raw-digits primitive every `pid = ` reader shares
+/// (#15853, [`crate::daemon_update::supervisor::parse_launchctl_pid`]). `None`
+/// covers both "no `pid = ` line" and "a `pid = ` line carrying no `u32`",
+/// which is all this module's callers distinguish.
 #[must_use]
 pub fn parse_launchctl_pid(output: &str) -> Option<u32> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("pid = ") {
-            let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
-            if let Ok(pid) = digits.parse::<u32>() {
-                return Some(pid);
-            }
-        }
-    }
-    None
-}
-
-/// One `launchctl print <service>` probe, folded straight down to a pid (or
-/// `None` on any failure — absent job, absent binary, timeout).
-fn launchctl_print_pid(service: &str) -> Option<u32> {
-    let mut cmd = Command::new("launchctl");
-    cmd.args(["print", service]);
-    probe(cmd)
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_launchctl_pid(&String::from_utf8_lossy(&o.stdout)))
+    parse_launchctl_pid_raw(output)?.parse::<u32>().ok()
 }
 
 /// The supervisor's current view of the daemon's pid, and whether it is alive.
@@ -630,11 +565,11 @@ pub fn supervised_pid(supervisor: Supervisor) -> (Option<u32>, bool) {
             .filter(|p| *p != 0),
         Supervisor::Launchd => {
             let resolution = resolve_launchd_service_detailed();
-            launchctl_print_pid(&resolution.service).or_else(|| {
+            launchctl_pid_for_service(&resolution.service).or_else(|| {
                 resolution
                     .fallback_check_service
                     .as_deref()
-                    .and_then(launchctl_print_pid)
+                    .and_then(launchctl_pid_for_service)
             })
         }
     };
@@ -652,7 +587,11 @@ pub fn supervised_pid(supervisor: Supervisor) -> (Option<u32>, bool) {
 /// put a credential on stderr (#14175). Nested `{ ... }` inside the block are
 /// tracked by depth; an unterminated block drops everything after it
 /// (fail closed).
-fn redact_environment_blocks(text: &str) -> Vec<String> {
+///
+/// The one redactor behind every `launchctl print` diagnostic snapshot —
+/// [`log_one_diagnostic`] here and `daemon_update::restart::log_launchd_diagnostics`,
+/// the sink #14175 missed (#15853) — so a fix to it cannot leave a copy behind.
+pub(crate) fn redact_environment_blocks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     for line in text.lines() {
@@ -686,7 +625,7 @@ fn log_one_diagnostic(bin: &str, args: &[String], label: &str) {
     let mut cmd = Command::new(bin);
     cmd.args(args);
     eprintln!("  {label} diagnostic snapshot:");
-    match probe(cmd) {
+    match probe_output(cmd, PROBE_TIMEOUT) {
         Some(out) => {
             let text = format!(
                 "{}{}",
@@ -884,10 +823,10 @@ fn heal_systemd(pre_pid: Option<u32>, recovery_secs: u64, interval: Duration) ->
     );
     let mut reset = Command::new("systemctl");
     reset.args(["--user", "reset-failed", &unit]);
-    let _ = probe(reset);
+    let _ = probe_output(reset, PROBE_TIMEOUT);
     let mut start = Command::new("systemctl");
     start.args(["--user", "start", &unit]);
-    let _ = probe(start);
+    let _ = probe_output(start, PROBE_TIMEOUT);
 
     match poll_until_relaunched(pre_pid, Duration::from_secs(recovery_secs), interval, || {
         supervised_pid(Supervisor::Systemd)
@@ -912,7 +851,7 @@ fn heal_launchd(pre_pid: Option<u32>, recovery_secs: u64, interval: Duration) ->
     );
     let mut cmd = Command::new("launchctl");
     cmd.args(["kickstart", &service]);
-    let _ = probe(cmd);
+    let _ = probe_output(cmd, PROBE_TIMEOUT);
 
     match poll_until_relaunched(pre_pid, Duration::from_secs(recovery_secs), interval, || {
         supervised_pid(Supervisor::Launchd)
@@ -1554,6 +1493,56 @@ com.rjwalters.loom-daemon = {
             resolution.fallback_check_service, None,
             "an explicit override is honored verbatim — no cross-check"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn resolve_launchd_service_detailed_skips_launchctl_probe_when_id_fails() {
+        std::env::remove_var("LOOM_LAUNCHD_DOMAIN");
+        std::env::set_var("LOOM_LAUNCHD_LABEL", "com.example.test-16506");
+        let stub_dir = tempfile::tempdir().unwrap();
+        let probe_marker = stub_dir.path().join("launchctl-called");
+        write_stub(stub_dir.path(), "id", "#!/bin/sh\nexit 1\n");
+        write_stub(
+            stub_dir.path(),
+            "launchctl",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", probe_marker.display()),
+        );
+
+        let resolution = with_path_prefix(stub_dir.path(), resolve_launchd_service_detailed);
+        std::env::remove_var("LOOM_LAUNCHD_LABEL");
+
+        assert!(
+            !probe_marker.exists(),
+            "undeterminable uid must skip the bogus `launchctl print gui/` probe"
+        );
+        assert_eq!(resolution.service, "com.example.test-16506");
+        assert_eq!(resolution.fallback_check_service, None);
+    }
+
+    #[test]
+    #[serial]
+    fn resolve_launchd_service_detailed_ignores_stdout_from_failing_id() {
+        std::env::remove_var("LOOM_LAUNCHD_DOMAIN");
+        std::env::set_var("LOOM_LAUNCHD_LABEL", "com.example.test-16506");
+        let stub_dir = tempfile::tempdir().unwrap();
+        let probe_marker = stub_dir.path().join("launchctl-called");
+        write_stub(stub_dir.path(), "id", "#!/bin/sh\necho 501\nexit 1\n");
+        write_stub(
+            stub_dir.path(),
+            "launchctl",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", probe_marker.display()),
+        );
+
+        let resolution = with_path_prefix(stub_dir.path(), resolve_launchd_service_detailed);
+        std::env::remove_var("LOOM_LAUNCHD_LABEL");
+
+        assert!(
+            !probe_marker.exists(),
+            "a failing `id -u` that emits text on stdout must not be treated as a valid uid"
+        );
+        assert_eq!(resolution.service, "com.example.test-16506");
+        assert_eq!(resolution.fallback_check_service, None);
     }
 
     #[test]

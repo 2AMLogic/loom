@@ -586,8 +586,8 @@ enum Scope {
     /// the repo with `loom_write_repo` and passes it as `--repo`.
     ShellVetted(&'static str),
     /// A CLI verb whose target is `git remote get-url origin` or an explicit
-    /// `--repo` from its caller, never gh's base-repo resolution; the file
-    /// named must keep resolving origin first.
+    /// `--repo` from its caller. The named CLI must delegate to the shared
+    /// resolver, which checks origin before falling back to `gh repo view`.
     OriginResolved(&'static str),
     /// An operator-run verb with an explicit, configured target, never run by
     /// an autonomous path. Not write-scoped yet; listed so the gap is visible.
@@ -609,6 +609,10 @@ fn daemon_write_paths_are_scoped() {
     let reviewed: &[(&str, Scope)] = &[
         (PASS, Gated),
         ("claim_reconciliation.rs", Via(PASS, "reclaim + anchor passes")),
+        (
+            "claim_reconciliation/curating_reclaim.rs",
+            Via(PASS, "Curator claim recovery: label release and re-curation comment (#14816)"),
+        ),
         ("claim_reconciliation/verdict_invalidation.rs", Via(PASS, "verdict pass")),
         (
             "claim_reconciliation/unanchored_verdict.rs",
@@ -627,6 +631,10 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("claim_reconciliation/pass_loop/building_heal.rs", Via(PASS, "heal pass")),
         (
+            "claim_reconciliation/pass_loop/merge_observation.rs",
+            Via(PASS, "merge-observation pass: issue close, label strip and audit comments (#14902)"),
+        ),
+        (
             "claim_reconciliation/ci_gate_recovery.rs",
             Via(PASS, "CI-gate recovery pass: audit comment + label swap"),
         ),
@@ -634,8 +642,17 @@ fn daemon_write_paths_are_scoped() {
             "claim_reconciliation/orphan_stack.rs",
             Via(
                 PASS,
-                "orphan-stack pass (#12760): base retarget PATCH, conflict label, flag \
-                 comment; its scratch-worktree push (orphan_stack_git.rs) rides the same gate",
+                "orphan-stack pass (#12760): conflict label add/remove; its scratch-worktree \
+                 push (orphan_stack_git.rs) rides the same gate",
+            ),
+        ),
+        (
+            "claim_reconciliation/stack_reconcile.rs",
+            Via(
+                PASS,
+                "stack passes (#12760, #14903): the base retarget PATCH and comment POST both \
+                 orphan_stack and merged_stack share; their scratch-worktree pushes \
+                 (orphan_stack_git.rs) ride the same gate",
             ),
         ),
         (
@@ -681,6 +698,7 @@ fn daemon_write_paths_are_scoped() {
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
+        ("step_dispatch/review_lane_park.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",
@@ -825,7 +843,9 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("cli/forge_action.rs", Gated),
+        ("cli/guide_docs_pr.rs", Gated),
         ("cli/forge_verdict_cmd.rs", ShellVetted("post-verdict.sh")),
+        ("cli/forge_verdict_cmd/held_review.rs", Gated),
         ("role_runner/launch.rs", Gated),
         // #10832: gives back the claim label a role run a roll could not
         // resume had taken; `release_claim` gates on the root itself.
@@ -836,13 +856,18 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("operator_decision/cli.rs", Gated),
         ("cli/labels_migrate.rs", Gated),
-        (
-            "cli/labels_migrate_holds.rs",
-            Via("cli/labels_migrate.rs", "labels migrate --holds, gated by its write_gate"),
-        ),
         ("cli/curation_complete.rs", Gated),
         ("cli/labels_undeclared.rs", Gated),
         ("cli/pr_lease.rs", Gated),
+        (
+            "cli/pr_lease/backstop.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
+                 `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
+                 `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
         ("cli/lease_release.rs", Gated),
         (
             "fleet/drain_reset.rs",
@@ -878,16 +903,8 @@ fn daemon_write_paths_are_scoped() {
             NotAWrite("reads the forge and runs local git; only its test names git's `-X theirs`"),
         ),
         (
-            "gh_invocation/accounting.rs",
-            NotAWrite("classifies an invocation's argv for call accounting, runs none"),
-        ),
-        (
             "gh_invocation/affinity.rs",
             NotAWrite("derives a read's routing key from argv; only its tests name `--method`"),
-        ),
-        (
-            "gh_invocation/cwd_route.rs",
-            NotAWrite("classifies an invocation's argv to refuse mutations a reader route, runs none"),
         ),
         (
             "gh_invocation/api_kind.rs",
@@ -923,6 +940,14 @@ fn daemon_write_paths_are_scoped() {
         (
             "observability/pick_journal.rs",
             NotAWrite("classifies an agent gh argv for pick.decision, runs none"),
+        ),
+        (
+            "forge_cmd/passthrough_output.rs",
+            NotAWrite("reads issue/PR state with gh view and records the observed changes in the local trace journal"),
+        ),
+        (
+            "telemetry/trace/journal/forge_output.rs",
+            NotAWrite("parses gh arguments and records forge outputs in the local trace journal"),
         ),
         (
             "cli/forge_read.rs",
@@ -1058,13 +1083,34 @@ fn daemon_write_paths_are_scoped() {
                     "{file} relies on {script} vetting its --repo with loom_write_repo"
                 );
             }
-            OriginResolved(resolver) => {
-                let text = std::fs::read_to_string(src.join(resolver)).unwrap_or_default();
-                let origin = text.find(r#"["remote", "get-url", "origin"]"#);
-                let gh = text.find(r#"["repo", "view""#);
+            OriginResolved(caller) => {
+                // Limit each check to the resolver itself, excluding docs, other
+                // functions and test fixtures that can mention the same commands.
+                fn resolve_repo_body(source: &str) -> &str {
+                    let (_, definition) =
+                        source.split_once("fn resolve_repo(").expect("resolve_repo");
+                    let (_, body) = definition.split_once('{').expect("start of resolve_repo");
+                    let (body, _) = body.split_once("\n}").expect("end of resolve_repo");
+                    body.trim()
+                }
+
+                assert!(matches(file), "stale entry: {file} no longer writes");
+                let cli = std::fs::read_to_string(src.join(caller)).unwrap();
+                assert_eq!(
+                    resolve_repo_body(&cli),
+                    r#"crate::script_helpers::resolve_repo(cwd, "dep.repo_view")"#,
+                    "{file} relies on {caller} delegating to the shared resolver"
+                );
+
+                let shared = std::fs::read_to_string(src.join("script_helpers/mod.rs")).unwrap();
+                let body = resolve_repo_body(&shared);
+                // The origin read is the shared cached `git remote get-url
+                // origin` (#16638); it must still come before the gh fallback.
+                let origin = body.find("git_utils::origin_url_bounded(dir");
+                let fallback = body.find(r#"["repo", "view""#);
                 assert!(
-                    matches(file) && origin.is_some() && gh.is_none_or(|g| origin < Some(g)),
-                    "{file} relies on {resolver} resolving origin before any gh repo view"
+                    matches!((origin, fallback), (Some(origin), Some(fallback)) if origin < fallback),
+                    "{file} relies on the shared resolver checking origin before gh repo view"
                 );
             }
             OperatorOnly(why) | NotAWrite(why) => {

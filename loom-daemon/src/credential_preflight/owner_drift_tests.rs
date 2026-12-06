@@ -282,3 +282,59 @@ fn a_default_watch_detects_nothing_and_warns_nothing() {
     assert!(watch.startup_roots.is_empty());
     assert!(watch.take_warn_lines(vec![]).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// baseline adoption (#14450)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_empty_baseline_adopts_the_first_authoritative_snapshot() {
+    let mut watch = DriftWatch::new(Vec::new());
+    let current = pairs(&[("a", "Acme/widget")]);
+    assert!(watch.adopt_baseline_if_unset(&current));
+    assert_eq!(watch.startup_roots, current);
+    // Once set, a later snapshot is compared, never re-adopted.
+    assert!(!watch.adopt_baseline_if_unset(&pairs(&[("a", "Globex/widget")])));
+    assert_eq!(watch.startup_roots, current);
+}
+
+#[test]
+fn an_established_or_empty_current_never_adopts() {
+    let mut watch = DriftWatch::new(pairs(&[("a", "Acme/widget")]));
+    assert!(!watch.adopt_baseline_if_unset(&pairs(&[("b", "Acme/gadget")])));
+    let mut empty = DriftWatch::new(Vec::new());
+    assert!(!empty.adopt_baseline_if_unset(&[]));
+    assert!(empty.startup_roots.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// roots bound at lookup time (#13306)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_root_bound_at_lookup_time_is_watched_from_the_remote_it_was_bound_for() {
+    let mut watch = DriftWatch::new(pairs(&[("a", "Acme/widget")]));
+    let bound = pairs(&[("late", "Globex/late")]);
+    watch.adopt(&bound);
+    let current = pairs(&[("a", "Acme/widget"), ("late", "Globex/late")]);
+    assert!(detect_owner_drift(&watch.startup_roots, &current).is_empty());
+    watch.adopt(&bound);
+    assert_eq!(watch.startup_roots, current, "idempotent: a watched root keeps its entry");
+
+    // Re-pointed after it was bound: drift, against the binding-time remote.
+    let moved = pairs(&[("a", "Acme/widget"), ("late", "Initech/late")]);
+    let drift = detect_owner_drift(&watch.startup_roots, &moved);
+    assert_eq!(
+        drift,
+        vec![OwnerDrift {
+            root: root("late"),
+            startup_nwo: "Globex/late".into(),
+            current_nwo: "Initech/late".into(),
+        }]
+    );
+
+    // The cure's own adoption stands: a stale record never overwrites it.
+    watch.cure_roots(&drift);
+    watch.adopt(&bound);
+    assert_eq!(watch.startup_roots, moved);
+}

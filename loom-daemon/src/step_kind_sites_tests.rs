@@ -28,7 +28,7 @@ fn rust_sources_under(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// A test-only source file: `*_tests.rs`, `tests.rs`, anything under a
 /// `tests/` directory, or the registry's `test_support.rs`. Not any path that
-/// merely contains "test" (`test_parser.rs` is production code).
+/// merely contains "test".
 fn is_test_file(rel: &str) -> bool {
     let rel = rel.replace('\\', "/");
     rel.ends_with("_tests.rs")
@@ -232,18 +232,11 @@ const ISSUE_KIND_FIELDS: &[(&str, usize, &str)] = &[
         2,
         "SlotLedger counts steps; TurnoverLedger is issue-only by design",
     ),
-    ("safehouse/envelopes.rs", 1, "event_to_envelope names Step"),
     (
         "sweep_registry/published_repo.rs",
         1,
         "a #[cfg(test)] fixture seeding a live issue sweep; the lookup itself goes \
          through live_issue_sweep_id, which already names the Builder step",
-    ),
-    (
-        "safehouse.rs",
-        1,
-        "digest batching of issue dispatches; any other dispatch goes to \
-         event_to_envelope, which names Step",
     ),
 ];
 

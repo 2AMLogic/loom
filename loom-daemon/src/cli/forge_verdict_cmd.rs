@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::claim_reconciliation::VerdictKind;
+use crate::telemetry::trace::journal::forge_output::{has_ambient_context, record_labels};
 use crate::verdict_gate::{self as gate, Decision, GateInput};
 use anyhow::Result;
 use serde_json::Value;
@@ -29,6 +30,25 @@ const fn journal_action(kind: VerdictKind) -> &'static str {
 /// The PR's label names, live (uncached). `None` when the read failed.
 fn read_labels(repo: &str, pr: u64, root: &Path) -> Option<Vec<String>> {
     let path = format!("repos/{repo}/issues/{pr}/labels?per_page=100");
+    let out = crate::script_helpers::gh_read("verdict.labels", &["api", &path], root, false);
+    let doc = serde_json::from_slice::<Value>(&out.ok_output()?.stdout).ok()?;
+    gate::label_names(&doc)
+}
+
+/// The PR's label names for a **write-gating read-back** (#15185): the same
+/// REST read as [`read_labels`], but every call carries a unique `verify=`
+/// query component, so no URL-keyed cache layer between this process and the
+/// forge (the gateway relay's ETag cache, a coalescing front) can answer it
+/// from a body that predates the writes being verified. In the #15185
+/// incident the approving transition's `loom:review-requested` DELETE was
+/// lost in flight while the read-back was served a label set that no longer
+/// matched the forge, and the resulting exit 0 left `loom:pr` beside
+/// `loom:review-requested` for seven hours. GitHub ignores unknown query
+/// components, and a cache that has never seen the URL cannot hold a body
+/// for it. `None` when the read failed — never a pass (#10605).
+fn read_labels_uncached(repo: &str, pr: u64, root: &Path) -> Option<Vec<String>> {
+    let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let path = format!("repos/{repo}/issues/{pr}/labels?per_page=100&verify={nonce}-{pr}");
     let out = crate::script_helpers::gh_read("verdict.labels", &["api", &path], root, false);
     let doc = serde_json::from_slice::<Value>(&out.ok_output()?.stdout).ok()?;
     gate::label_names(&doc)
@@ -164,6 +184,11 @@ pub(crate) fn verdict_gate(
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-gate", verdict);
     let root = super::forge_identity_cmd::workspace();
+    // #14898: capture the reviewed head when the Judge evaluates it, before
+    // any write — an unconfirmed or absent `verdict-labels` write then still
+    // leaves the evaluated head on the step's evidence, and a later PR tip
+    // can never stand in for it. Telemetry only; no forge call.
+    crate::observability::pick_journal::record_review(pr, sha);
     let flag_started = review_started.map(|s| {
         chrono::DateTime::parse_from_rfc3339(s.trim())
             .map(|d| d.with_timezone(&chrono::Utc))
@@ -200,6 +225,10 @@ pub(crate) fn verdict_gate(
     };
     let labels = read_labels(repo, pr, &root);
     let own_sweep = std::env::var("LOOM_SWEEP_ID").ok();
+    // #16709: the runtime this caller's comment records (the same env value
+    // `post-verdict.sh` writes), so a same-head approval from another runtime
+    // is not deduped as a repeat.
+    let own_runtime = gate::independent::own_runtime();
     let decision = gate::decide(&GateInput {
         verdict: kind,
         sha,
@@ -212,6 +241,7 @@ pub(crate) fn verdict_gate(
         issues: issues.as_deref(),
         own_sweep: own_sweep.as_deref(),
         acknowledged: acknowledged_comment,
+        own_runtime: own_runtime.as_deref(),
     });
     if matches!(decision, Decision::Proceed(_)) && (comments.is_none() || labels.is_none()) {
         eprintln!(
@@ -241,6 +271,11 @@ fn opposite_of(kind: VerdictKind) -> VerdictKind {
 /// `forge verdict-reconcile` (read-only): after the post and label transition,
 /// re-read the PR and say whether a rival verdict landed at the same head
 /// after this caller's gate read (a cross-host race the host lock cannot see).
+///
+/// A re-read that succeeds without listing this caller's own comment is the
+/// forge's read-after-write lag (#15992), so it is re-read with a bounded
+/// backoff until the comment shows up ([`gate::reconcile_until_visible`]); a
+/// failed read keeps the reader's own #14002 retry and nothing more.
 pub(crate) fn verdict_reconcile(
     pr: u64,
     repo: &str,
@@ -252,10 +287,22 @@ pub(crate) fn verdict_reconcile(
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-reconcile", verdict);
     let root = super::forge_identity_cmd::workspace();
-    let comments =
-        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
-    let outcome =
-        gate::reconcile(kind, sha, seen_opposite, seen_same_max_id, nonce, comments.as_deref());
+    let (outcome, reads) = gate::reconcile_until_visible(
+        kind,
+        sha,
+        seen_opposite,
+        seen_same_max_id,
+        nonce,
+        || {
+            crate::comment_trust::records::fetch_trusted_comments(
+                repo,
+                &pr.to_string(),
+                &root,
+                false,
+            )
+        },
+        crate::forge_retry::thread_sleep,
+    );
     // The loser of an identical-verdict race withdraws its own comment, so
     // exactly one stands. A failed delete is an unconfirmed state, not a pass.
     if let gate::Reconciled::Duplicate(id) = &outcome {
@@ -276,17 +323,120 @@ pub(crate) fn verdict_reconcile(
             std::process::exit(1)
         }
     }
-    let (line, code) = outcome.render();
+    // A comment only a re-read listed gets ` listed-after=N` appended (#16004):
+    // a suffix, so `post-verdict.sh`'s prefix matches are unaffected, and only
+    // on stdout — stderr noise before the line would break them.
+    let (line, code) = outcome.render_after_reads(reads);
     println!("{line}");
     std::process::exit(code)
+}
+
+/// `forge verdict-proof` (#16709, read-only): are there approvals from two
+/// different runtimes at the PR's live head, read from its trusted comments?
+/// See [`gate::independent::prove`]; exits 0 COMPLETE, 10 INCOMPLETE, 1 UNREAD.
+pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> Result<()> {
+    // No `--repo` (Champion's `distinct-runtime-approvals` seam, #16712): the
+    // checkout's own vetted origin, as `doctor-handback` resolves it.
+    let cwd = std::env::current_dir()?;
+    let repo = match crate::write_scope::may_write_from(&cwd, repo) {
+        crate::write_scope::Verdict::Allow(nwo) => nwo,
+        crate::write_scope::Verdict::Deny(why) => {
+            println!(
+                "{} UNREAD pr={pr} the repository could not be resolved: {why}",
+                gate::independent::PROOF_SENTINEL
+            );
+            std::process::exit(1)
+        }
+    };
+    let repo = repo.as_str();
+    let root = super::forge_identity_cmd::workspace();
+    let path = format!("repos/{repo}/pulls/{pr}");
+    let pull = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)
+        .ok_output()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    let head = pull.as_ref().and_then(|d| {
+        d.pointer("/head/sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let comments =
+        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
+    let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
+    // The proof never claims more than the labels do: an approval whose label
+    // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
+    let proof = gate::independent::with_labels(proof, pull.as_ref().map(pull_labels).as_deref());
+    let (line, code) = proof.render(repo, pr);
+    println!("{line}");
+    std::process::exit(code)
+}
+
+/// The label names on a REST pull object (`labels[].name`).
+fn pull_labels(pull: &Value) -> Vec<String> {
+    pull.get("labels")
+        .and_then(Value::as_array)
+        .map(|ls| {
+            ls.iter()
+                .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `forge verdict-labels`.
 pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: Option<&str>) -> Result<()> {
     let kind = verdict_or_exit("verdict-labels", verdict);
     let root = super::forge_identity_cmd::workspace();
+    match apply_labels(pr, repo, kind, &root) {
+        Ok(()) => {
+            // Telemetry only (#12362): the verdict the run observed, from this
+            // write; no forge call.
+            crate::observability::pick_journal::record_verdict(pr, journal_action(kind), sha);
+            println!("{} OK {}", gate::LABELS_SENTINEL, gate::transition(kind).0.join(","));
+            Ok(())
+        }
+        Err(problems) => {
+            eprintln!(
+                "forge verdict-labels: PR #{pr}'s {} label transition did not hold: {}.\n  Repair: {}",
+                kind.marker_token(),
+                problems.join("; "),
+                gate::repair_command(pr, repo, kind)
+            );
+            std::process::exit(1)
+        }
+    }
+}
+
+/// How many times [`apply_labels`] reads the labels back before a mismatching
+/// set is reported as a failed transition (#15185). The first read-back is
+/// the #10605 verify; the extras re-issue the removals a lost DELETE left
+/// behind, so a transiently lost write is healed inside the same verdict
+/// transaction instead of exiting 8 for a human to repair.
+const VERIFY_ATTEMPTS: usize = 3;
+/// Pause between [`VERIFY_ATTEMPTS`]' read-backs, giving the forge a moment
+/// to settle before the next read.
+const VERIFY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Apply the verdict's base label transition and verify that it held
+/// (#10605, #15185). The verdict label lands first: a failure there leaves
+/// the existing queue/claim labels in place, never a verdict with no label.
+/// Each removal is then a lone REST `DELETE` whose individual result is not
+/// consultable — a 404 is the documented no-op for a label the PR does not
+/// carry, so success and a silently lost write look alike here. What decides
+/// is the read-back loop: [`read_labels_uncached`] names every removal still
+/// present, those `DELETE`s are re-issued and the labels re-read, and only a
+/// read-back that matches [`gate::transition`] is a pass. After
+/// [`VERIFY_ATTEMPTS`] attempts the mismatching problems are returned —
+/// `post-verdict.sh` turns them into its exit 8 with the repair command, so
+/// a transition can no longer end as a silent exit 0 with a
+/// self-contradictory label set.
+fn apply_labels(pr: u64, repo: &str, kind: VerdictKind, root: &Path) -> Result<(), Vec<String>> {
     let (add, remove) = gate::transition(kind);
     let base = format!("repos/{repo}/issues/{pr}/labels");
+    let before = if has_ambient_context() {
+        read_labels_uncached(repo, pr, root)
+    } else {
+        None
+    };
     // Add first: a failure after this point leaves the verdict label on,
     // never a verdict with no label (#10605).
     let mut args: Vec<String> = vec!["api".into(), "-X".into(), "POST".into(), base.clone()];
@@ -298,47 +448,70 @@ pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: Option<&st
     // Never delete the source/claim labels unless the add landed: a failed
     // POST followed by the DELETEs would drop the PR out of its queue with
     // no verdict label to replace it.
-    if crate::script_helpers::gh_write("verdict.add_labels", &argv, &root, false)
+    if crate::script_helpers::gh_write("verdict.add_labels", &argv, root, false)
         .ok_output()
         .is_none()
     {
-        eprintln!(
-            "forge verdict-labels: PR #{pr}'s {} label could not be added; the existing queue/claim \
-             labels were left in place.\n  Repair: {}",
-            kind.marker_token(),
-            gate::repair_command(pr, repo, kind)
-        );
-        std::process::exit(1)
+        return Err(vec![format!(
+            "the {} label could not be added; the existing queue/claim labels were left in place",
+            kind.marker_token()
+        )]);
     }
-    // A DELETE of a label the PR does not carry is a 404; the re-read below
+    // A DELETE of a label the PR does not carry is a 404; the read-back below
     // is what decides success, so the individual results are not consulted.
     for l in remove {
         let path = format!("{base}/{}", l.replace(':', "%3A"));
         let _ = crate::script_helpers::gh_write(
             "verdict.remove_label",
             &["api", "-X", "DELETE", &path],
-            &root,
+            root,
             false,
         );
     }
-    let problems = match read_labels(repo, pr, &root) {
-        Some(labels) => gate::label_problems(kind, &labels),
-        None => vec!["the labels could not be re-read to verify the transition".to_string()],
-    };
-    if problems.is_empty() {
-        // Telemetry only (#12362): the verdict the run observed, from this
-        // write; no forge call.
-        crate::observability::pick_journal::record_verdict(pr, journal_action(kind), sha);
-        println!("{} OK {}", gate::LABELS_SENTINEL, add.join(","));
-        return Ok(());
+    let mut problems = Vec::new();
+    for attempt in 0..VERIFY_ATTEMPTS {
+        problems = match read_labels_uncached(repo, pr, root) {
+            Some(labels) => {
+                if let Some(before) = &before {
+                    let has = |state: &[String], l: &str| state.iter().any(|name| name == l);
+                    let added = add
+                        .iter()
+                        .copied()
+                        .filter(|l| !has(before, l) && has(&labels, l))
+                        .map(str::to_owned)
+                        .collect();
+                    let removed = remove
+                        .iter()
+                        .copied()
+                        .filter(|l| has(before, l) && !has(&labels, l))
+                        .map(str::to_owned)
+                        .collect();
+                    record_labels(pr, added, removed);
+                }
+                gate::label_problems(kind, &labels)
+            }
+            None => vec!["the labels could not be re-read to verify the transition".to_string()],
+        };
+        if problems.is_empty() {
+            return Ok(());
+        }
+        if attempt + 1 < VERIFY_ATTEMPTS {
+            // Heal in-transaction (#15185): re-issue every removal — one the
+            // forge lost is the write the read-back just flagged, and one
+            // already gone stays a 404 no-op — then settle and read again.
+            for l in remove {
+                let path = format!("{base}/{}", l.replace(':', "%3A"));
+                let _ = crate::script_helpers::gh_write(
+                    "verdict.remove_label",
+                    &["api", "-X", "DELETE", &path],
+                    root,
+                    false,
+                );
+            }
+            std::thread::sleep(VERIFY_RETRY_PAUSE);
+        }
     }
-    eprintln!(
-        "forge verdict-labels: PR #{pr}'s {} label transition did not hold: {}.\n  Repair: {}",
-        kind.marker_token(),
-        problems.join("; "),
-        gate::repair_command(pr, repo, kind)
-    );
-    std::process::exit(1)
+    Err(problems)
 }
 
 /// Whether a `gh` failure is an authentication refusal: the session
@@ -355,15 +528,40 @@ struct GhHandback<'a> {
     repo: String,
     pr: u64,
     labels: String,
+    observed_labels: Option<Vec<String>>,
     pull: String,
     root: &'a Path,
+    held_gh: std::path::PathBuf,
+    /// The claim's `--watch-pid`, so the held route resolves the claim's lease
+    /// identity even when the session PID is not exported.
+    watch_pid: Option<u32>,
     /// #14165: which forge call failed and why (a 401 classed as
     /// `[github_auth]`), so a `FAILED` outcome names the call instead of a
     /// generic "could not be read".
     failure: Option<String>,
+    /// The pushed head the hand-back's logic confirmed from a read (#16102):
+    /// what the Doctor route journals once the outcome says the PR is on
+    /// review at it.
+    confirmed_head: Option<String>,
 }
 
+pub(crate) mod held_review;
+
 impl GhHandback<'_> {
+    fn label_applied(&mut self, label: &str, added: bool) {
+        let Some(labels) = &mut self.observed_labels else {
+            return;
+        };
+        let present = labels.iter().any(|l| l == label);
+        if added && !present {
+            labels.push(label.to_owned());
+            record_labels(self.pr, vec![label.to_owned()], vec![]);
+        } else if !added && present {
+            labels.retain(|l| l != label);
+            record_labels(self.pr, vec![], vec![label.to_owned()]);
+        }
+    }
+
     /// Record a named forge-call failure (#14165).
     fn note(&mut self, call: &str, out: &crate::cmd_out::CmdOutcome) {
         let mut why = out.failure_reason(call);
@@ -375,6 +573,10 @@ impl GhHandback<'_> {
 }
 
 impl crate::doctor_handback::Forge for GhHandback<'_> {
+    fn held_approval(&mut self, expected_head: &str) -> Option<crate::doctor_handback::Outcome> {
+        held_review::doctor(self, expected_head)
+    }
+
     fn read(&mut self) -> Option<crate::doctor_handback::Snapshot> {
         // One `pulls/{n}` read carries both labels and head, so they agree.
         let out = crate::script_helpers::gh_read(
@@ -396,7 +598,10 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
             }
         };
         match crate::doctor_handback::snapshot_from_pull(&doc) {
-            Some(s) => Some(s),
+            Some(s) => {
+                self.observed_labels = Some(s.labels.clone());
+                Some(s)
+            }
             None => {
                 self.failure = Some(
                     "pull read (labels+head): the head SHA or labels were absent from the body"
@@ -406,11 +611,16 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
             }
         }
     }
+    fn pushed_head(&mut self, head: &str) {
+        self.confirmed_head = Some(head.to_string());
+    }
     fn add(&mut self, label: &str) -> bool {
         let field = format!("labels[]={label}");
         let argv = ["api", "-X", "POST", &self.labels, "-f", &field];
         let out = crate::script_helpers::gh_write("verdict.handback_add", &argv, self.root, false);
-        if !out.succeeded() {
+        if out.succeeded() {
+            self.label_applied(label, true);
+        } else {
             self.note(&format!("label add {label}"), &out);
         }
         out.succeeded()
@@ -423,7 +633,9 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
             self.root,
             false,
         );
-        if !out.succeeded() {
+        if out.succeeded() {
+            self.label_applied(label, false);
+        } else {
             self.note(&format!("label remove {label}"), &out);
         }
         out.succeeded()
@@ -558,6 +770,29 @@ fn arm_deadline_watchdog(deadline_secs: Option<u64>) {
     });
 }
 
+/// Telemetry only (#16102): journal the head a Doctor-route hand-back
+/// confirmed, so the step's `doctor_step_v1` record names the repaired head.
+/// Only the outcomes reached past the head check
+/// ([`crate::doctor_handback::Outcome::at_pushed_head`]) and only when the
+/// logic reported one — a same-SHA hand-back (#13936) pushed nothing.
+/// `--recover-held` is the staleness guard's call from outside any Doctor
+/// step (`verdict-staleness-guard.sh`), so its `HeldReview` journals nothing:
+/// an `Applied` line would read as that run's own write on the PR. No forge
+/// call; a no-op outside a journaled run.
+fn journal_handback(
+    pr: u64,
+    outcome: &crate::doctor_handback::Outcome,
+    confirmed_head: Option<&str>,
+    recover_held: bool,
+) {
+    if recover_held || !outcome.at_pushed_head() {
+        return;
+    }
+    if let Some(head) = confirmed_head {
+        crate::observability::pick_journal::record_handback(pr, head);
+    }
+}
+
 /// `forge doctor-handback` (#9388). Held under the per-PR verdict lock so a
 /// same-host `post-verdict.sh` cannot interleave; the re-read covers other hosts.
 /// Self-bounded (#14165): every forge call has a per-call deadline, the lock
@@ -567,6 +802,8 @@ pub(crate) fn doctor_handback(
     repo: Option<&str>,
     expected_head: &str,
     deadline_secs: Option<u64>,
+    recover_held: bool,
+    watch_pid: Option<u32>,
 ) -> Result<()> {
     use crate::doctor_handback as hb;
     if expected_head.trim().is_empty() {
@@ -596,23 +833,23 @@ pub(crate) fn doctor_handback(
     let outcome = match acquire_lock(&lock, wait) {
         Ok(()) => {
             publish_held_lock(&lock);
-            let mut forge = GhHandback {
-                repo: repo.clone(),
-                pr,
-                labels: format!("repos/{repo}/issues/{pr}/labels"),
-                pull: format!("repos/{repo}/pulls/{pr}"),
-                root: &root,
-                failure: None,
+            let mut forge = GhHandback::new(repo, pr, &root);
+            forge.watch_pid = watch_pid;
+            let outcome = if recover_held {
+                held_review::recover_cli(&mut forge, expected_head)
+            } else {
+                hb::run(&mut forge, expected_head)
             };
-            let outcome = hb::run(&mut forge, expected_head);
             unpublish_held_lock();
             let _ = std::fs::remove_dir(&lock);
-            match (outcome, forge.failure) {
+            let outcome = match (outcome, forge.failure) {
                 (hb::Outcome::Failed(why), Some(named)) => {
                     hb::Outcome::Failed(format!("{why}; {named}"))
                 }
                 (outcome, _) => outcome,
-            }
+            };
+            journal_handback(pr, &outcome, forge.confirmed_head.as_deref(), recover_held);
+            outcome
         }
         Err(LockError::Held(holder_age)) => hb::lock_held_outcome(pr, holder_age, wait),
         Err(LockError::Unavailable(err)) => hb::lock_unavailable_outcome(pr, &lock, &err),
@@ -825,14 +1062,7 @@ mod lock_tests {
         let tmp = std::env::temp_dir();
         let out = gh_401();
         assert!(is_github_auth(&out), "an HTTP 401 must class as github_auth");
-        let mut forge = GhHandback {
-            repo: "owner/name".into(),
-            pr: 1,
-            labels: "repos/owner/name/issues/1/labels".into(),
-            pull: "repos/owner/name/pulls/1".into(),
-            root: &tmp,
-            failure: None,
-        };
+        let mut forge = GhHandback::new("owner/name".into(), 1, &tmp);
         forge.note("pull read (labels+head)", &out);
         let named = forge.failure.expect("the failure must be recorded");
         assert!(named.contains("pull read"), "the failing call must be named: {named}");
@@ -860,5 +1090,241 @@ mod lock_tests {
         let line = crate::doctor_handback::deadline_exceeded_line(300);
         assert!(line.starts_with(crate::doctor_handback::SENTINEL), "{line}");
         assert!(line.contains("deadline of 300s"), "{line}");
+    }
+}
+
+/// #16102: the Doctor route journals the head its hand-back confirmed, for
+/// the outcomes reached only past the head check; nothing else does.
+#[cfg(test)]
+mod handback_journal_tests {
+    use super::*;
+    use crate::doctor_handback::Outcome;
+    use crate::observability::pick_journal::{self, JournalEntry};
+
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+
+    fn journaled(f: impl FnOnce()) -> Vec<JournalEntry> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        pick_journal::set_test_journal(Some(path.clone()));
+        f();
+        pick_journal::set_test_journal(None);
+        pick_journal::parse(&std::fs::read_to_string(&path).unwrap_or_default())
+    }
+
+    #[test]
+    fn the_doctor_route_journals_the_confirmed_head_for_the_four_confirmed_outcomes() {
+        for outcome in [
+            Outcome::HandedBack,
+            Outcome::HeldReview,
+            Outcome::AlreadyAdvanced(vec!["loom:review-requested".into()]),
+            Outcome::Raced(vec!["loom:pr".into()]),
+        ] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), false));
+            assert!(
+                matches!(
+                    entries.as_slice(),
+                    [JournalEntry::Applied { number: 7, is_pr: true, action, by, head_sha: Some(sha), .. }]
+                        if action == "handed_back" && by == "doctor-handback" && sha == HEAD
+                ),
+                "{outcome:?}: {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_else_journals_a_hand_back() {
+        for outcome in [
+            Outcome::NoHeldReview,
+            Outcome::ClaimLost,
+            Outcome::HeadMoved(HEAD.into()),
+            Outcome::Failed("lock held: another verdict on PR #7".into()),
+        ] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), false));
+            assert!(entries.is_empty(), "{outcome:?}: {entries:?}");
+        }
+        // The staleness guard's `--recover-held` runs outside any Doctor step.
+        for outcome in [Outcome::HandedBack, Outcome::HeldReview] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), true));
+            assert!(entries.is_empty(), "{outcome:?}: {entries:?}");
+        }
+        // No head the logic confirmed: a same-SHA hand-back pushed nothing.
+        let entries = journaled(|| journal_handback(7, &Outcome::HandedBack, None, false));
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+}
+
+#[cfg(test)]
+mod labels_verify_tests {
+    use super::*;
+    use serial_test::serial;
+
+    /// A stateful fake forge for the label transition (#15185): one `gh`
+    /// whose `state` file holds the PR's label names, updated by the POST and
+    /// by every DELETE that is not scenario-dropped. A dropped DELETE exits
+    /// 0 with the state untouched — a write silently lost in flight, exactly
+    /// the shape the incident's timeline shows (no `unlabeled` event, the
+    /// label still on the PR, the caller none the wiser).
+    fn fake_gh(dir: &Path) -> std::path::PathBuf {
+        let bin = dir.join("fake-gh.sh");
+        std::fs::write(
+            &bin,
+            r#"#!/usr/bin/env bash
+D="${LOOM_LABELS_FAKE_DIR:?}"
+printf '%s\n' "$*" >> "$D/gh.log"
+if [[ "$*" == *" -X POST repos/o/r/issues/7/labels"* ]]; then
+  [[ -f "$D/post-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "-f" && "$a" == "labels[]="* ]]; then
+      l="${a#labels[]=}"
+      grep -Fxq "$l" "$D/state" 2>/dev/null || printf '%s\n' "$l" >> "$D/state"
+    fi
+    prev="$a"
+  done
+  echo '{}'
+  exit 0
+fi
+if [[ "$*" == *" -X DELETE repos/o/r/issues/7/labels/"* ]]; then
+  label="$(printf '%s' "$*" | sed -e 's#.*/labels/##' -e 's/%3A/:/g')"
+  if [[ "$label" == "loom:review-requested" ]]; then
+    if [[ -f "$D/drop-review-requested-always" ]]; then exit 0; fi
+    if [[ -f "$D/drop-review-requested-once" && ! -f "$D/dropped" ]]; then
+      touch "$D/dropped"
+      exit 0
+    fi
+  fi
+  grep -Fxv "$label" "$D/state" > "$D/state.t" 2>/dev/null && mv "$D/state.t" "$D/state"
+  exit 0
+fi
+if [[ "$*" == *"repos/o/r/issues/7/labels?per_page=100&verify="* ]]; then
+  [[ -f "$D/labels-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
+  printf '['
+  first=1
+  while IFS= read -r l; do
+    (( first )) || printf ','
+    first=0
+    printf '{"name":"%s"}' "$l"
+  done < "$D/state"
+  printf ']'
+  exit 0
+fi
+echo "fake-gh: no route for: $*" 1>&2
+exit 1
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// The incident's pre-state: queued for review, under review.
+    fn fixture(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join(name);
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(fake.join("state"), "loom:review-requested\nloom:reviewing\n").unwrap();
+        let gh = fake_gh(&fake);
+        std::env::set_var("LOOM_GH_BIN", &gh);
+        std::env::set_var("LOOM_LABELS_FAKE_DIR", &fake);
+        (dir, fake)
+    }
+
+    fn teardown(_fake: &Path) {
+        std::env::remove_var("LOOM_GH_BIN");
+        std::env::remove_var("LOOM_LABELS_FAKE_DIR");
+    }
+
+    fn log(fake: &Path) -> String {
+        std::fs::read_to_string(fake.join("gh.log")).unwrap_or_default()
+    }
+
+    fn deletions_of(fake: &Path, label: &str) -> usize {
+        log(fake)
+            .lines()
+            .filter(|l| l.contains("-X DELETE") && l.contains(&format!("labels/{label}")))
+            .count()
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_lost_delete_is_healed_inside_the_transaction() {
+        let (dir, fake) = fixture("heal");
+        std::fs::write(fake.join("drop-review-requested-once"), "").unwrap();
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        assert!(out.is_ok(), "{out:?}");
+        let state = std::fs::read_to_string(fake.join("state")).unwrap();
+        assert_eq!(state, "loom:pr\n", "the transition held on the forge");
+        assert!(
+            deletions_of(&fake, "loom%3Areview-requested") >= 2,
+            "the lost DELETE was re-issued: {}",
+            log(&fake)
+        );
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_never_converging_transition_fails_loudly() {
+        let (dir, fake) = fixture("stuck");
+        std::fs::write(fake.join("drop-review-requested-always"), "").unwrap();
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        let problems = out.expect_err("the label set never matched");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "still carries loom:review-requested"),
+            "{problems:?}"
+        );
+        let reads = log(&fake)
+            .lines()
+            .filter(|l| l.contains("labels?per_page=100&verify="))
+            .count();
+        assert_eq!(reads, VERIFY_ATTEMPTS, "every attempt read the labels back");
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn every_verifying_read_carries_a_cache_defeating_component() {
+        let (dir, fake) = fixture("nonce");
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        assert!(out.is_ok(), "{out:?}");
+        let argv = log(&fake);
+        let reads = argv
+            .lines()
+            .filter(|l| l.contains("/labels?"))
+            .collect::<Vec<_>>();
+        assert!(!reads.is_empty(), "the labels were read back");
+        assert!(
+            reads.iter().all(|l| l.contains("&verify=")),
+            "no URL-keyed cache can answer a unique URL: {reads:?}"
+        );
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_failed_add_never_touches_the_removals() {
+        let (dir, fake) = fixture("addfail");
+        std::fs::write(fake.join("post-fail"), "").unwrap();
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        let problems = out.expect_err("a failed add is a failed transition");
+        assert!(problems.iter().any(|p| p.contains("could not be added")), "{problems:?}");
+        assert_eq!(deletions_of(&fake, "loom%3A"), 0, "no removal was issued");
+    }
+
+    #[test]
+    fn the_incidents_label_set_is_self_contradictory() {
+        let after = ["loom:pr", "loom:review-requested"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gate::label_problems(VerdictKind::Approved, &after),
+            vec!["still carries loom:review-requested"]
+        );
     }
 }

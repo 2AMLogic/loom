@@ -321,30 +321,15 @@ pub fn load(path: &Path) -> WatchRegistry {
     }
 }
 
-/// Persist the registry to `path` atomically (temp file + rename), creating the
-/// parent directory as needed. Mirrors [`crate::sweep_journal::save`].
+/// Persist the registry to `path` atomically ([`crate::fs_util::write_atomic`]:
+/// uniquely named temp file per writer, so intra-daemon concurrent writers never
+/// collide), creating the parent directory as needed. Mirrors
+/// [`crate::sweep_journal::save`].
 pub fn save(path: &Path, registry: &WatchRegistry) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating watches dir {}", parent.display()))?;
-    }
     let mut json = serde_json::to_string_pretty(registry)?;
     json.push('\n');
-    // Unique-per-writer temp name: all in-process writers (the monitor task and
-    // every IPC handler task) share `std::process::id()`, so a PID-only suffix
-    // would collide under intra-daemon concurrency and defeat the atomic-rename
-    // guarantee. Appending a fresh uuid makes each writer's temp path unique
-    // (belt-and-suspenders alongside the watches-file lock below).
-    let tmp = path.with_extension(format!(
-        "json.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&tmp, json.as_bytes())
-        .with_context(|| format!("writing temp watches file {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+    crate::fs_util::write_atomic(path, json.as_bytes(), crate::fs_util::AtomicOpts::default())
+        .with_context(|| format!("writing watches file {}", path.display()))
 }
 
 /// Append one [`WatchResult`] as a JSON line to the durable results log at
@@ -755,20 +740,16 @@ pub fn read_watch_monitor_config(repo_root: &Path) -> WatchMonitorConfig {
 /// Resolve whether the loop is enabled: **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &WatchMonitorConfig) -> bool {
-    if let Ok(v) = std::env::var(WATCH_MONITOR_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(WATCH_MONITOR_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the poll cadence: **env > config > default**. A zero/unparseable env
 /// value falls through rather than busy-looping.
 #[must_use]
 pub fn resolve_interval(config: &WatchMonitorConfig) -> Duration {
-    std::env::var(WATCH_MONITOR_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(WATCH_MONITOR_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(
             || Duration::from_secs(DEFAULT_WATCH_MONITOR_INTERVAL_SECS),

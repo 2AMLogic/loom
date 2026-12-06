@@ -10,7 +10,7 @@ use opentelemetry_proto::tonic::trace::v1::{
 };
 use std::collections::BTreeMap;
 
-pub(super) fn build_traces_request(
+pub(crate) fn build_traces_request(
     envelopes: &[TelemetryEnvelope],
 ) -> Option<ExportTraceServiceRequest> {
     let mut by_host: BTreeMap<&str, Vec<Span>> = BTreeMap::new();

@@ -88,11 +88,22 @@ impl Harness {
         let mut command = Command::new(&bin);
         let cwd = std::env::current_dir().map_err(|e| LaunchError::config(e.to_string()))?;
         command.env("PWD", &cwd);
-        command.env("LOOM_NATIVE_WORKER_PID", std::process::id().to_string());
+        // #15455: this pid owns the session for as long as the launch lasts —
+        // the Unix path `exec`s the harness into it, and the egress-proxy
+        // launcher stays alive as the harness's parent — so it is what a
+        // tool shell's `${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}` must
+        // resolve to, never the tool's own short-lived parent.
+        let launch_pid = std::process::id().to_string();
+        command.env("LOOM_NATIVE_WORKER_PID", &launch_pid);
+        command.env("LOOM_AGENT_SESSION_PID", &launch_pid);
         // Explicit env > API-key pool > nothing; resolved upstream so the
         // secret has exactly one consumer (#8401).
         credential.apply(&mut command);
+        // #14370: inside an OpenCode seat the login is the seat's own
+        // (`auth.json` in its data home), so the host advice below is wrong there.
+        let seated = super::nonempty_env(crate::tokens_pool::opencode_seat::ACTIVE_ENV).is_some();
         if guarded
+            && !seated
             && credential.source == Source::None
             && std::env::var_os("LOOM_NATIVE_AUTH_FILE").is_none_or(|value| value.is_empty())
         {
@@ -117,6 +128,7 @@ impl Harness {
                         self.name(),
                         &format!("{}/{}", selection.provider, selection.model),
                         &provider,
+                        None,
                     )
                     .map_err(|e| LaunchError::config(e.to_string()))?;
                 }
@@ -145,7 +157,8 @@ impl Harness {
             Self::OpenCode => {
                 // Probed before anything is provisioned: the launch `exec`s, so an
                 // unsupported CLI (or an unverified guard) can only be refused here.
-                let major = super::opencode_version::detect(&bin, guarded)?;
+                let probed = super::opencode_version::detect(&bin, guarded)?;
+                let major = probed.major;
                 if prompt.is_some() {
                     command.args(["run", "--format", "json"]);
                     match major {
@@ -159,12 +172,15 @@ impl Harness {
                     };
                 }
                 if guarded {
+                    // The probed version pins the plugin to the CLI that loads
+                    // it (#16377).
                     crate::native_tools::provision::configure(
                         &mut command,
                         root,
                         self.name(),
                         &format!("{}/{}", selection.provider, selection.model),
                         &provider,
+                        probed.version.as_deref(),
                     )
                     .map_err(|e| LaunchError::config(e.to_string()))?;
                 } else {
@@ -239,6 +255,7 @@ impl Harness {
                         self.name(),
                         &format!("{}/{}", selection.provider, selection.model),
                         &provider,
+                        None,
                     )
                     .map_err(|e| LaunchError::config(e.to_string()))?;
                 }

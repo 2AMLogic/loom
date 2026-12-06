@@ -220,7 +220,7 @@ pub enum Commands {
     /// add-worker <ssh-host> --repo <repo>` takes a reachable, already-provisioned
     /// Ubuntu host to "daemon running, workspace registered, tokens ranked,
     /// dispatch verified" in one idempotent command, over ssh. Generic VM
-    /// provisioning stays in `repo:remote` — this consumes a reachable box + an
+    /// provisioning stays outside loom — this consumes a reachable box + an
     /// SSH alias, it never wrangles a cloud CLI. The bootstrap is an ordered,
     /// idempotent plan; `--dry-run` prints it without touching the host.
     Fleet {
@@ -781,6 +781,15 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Sample one process's memory from `/proc` on a fixed cadence and write
+    /// the series as TSV (issue #16591): `Rss`, `Pss`, `Anonymous`, the thread
+    /// count and a breakdown of resident bytes by owner, with glibc's
+    /// non-main arenas recognised by their 64 MiB reservations. Read-only: it
+    /// never attaches, stops or signals the target, so it is safe against the
+    /// running daemon, which is the default target. Exits `4` when the process
+    /// ends or its PID is reused before the window closes.
+    AllocatorProbe(super::allocator_probe::AllocatorProbeArgs),
+
     /// Native port of `loom-cleanup` (Issue #4272): log archival, the only
     /// cleanup.py functionality that survived the daemon-brain retirement
     /// (#3396). Purely file-based; does not require a running daemon.
@@ -1239,8 +1248,8 @@ pub enum FleetAction {
     /// anything is touched) and must be onboarded by hand — see the
     /// `fleet add-worker` section of the daemon reference.
     AddWorker {
-        /// SSH alias/host to reach the worker (from `repo:remote` or operator
-        /// supplied). Must be a Linux (Debian/Ubuntu) host.
+        /// SSH alias/host to reach the worker (operator supplied). Must be a
+        /// Linux (Debian/Ubuntu) host.
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1386,8 +1395,7 @@ pub enum FleetAction {
     /// fleet registry. Idempotent: a re-run against an already-bootstrapped
     /// host (at the same pins) reports every step already-satisfied.
     BootstrapSpice {
-        /// SSH alias/host to reach the runner (from `repo:remote` or
-        /// operator supplied).
+        /// SSH alias/host to reach the runner (operator supplied).
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1501,8 +1509,8 @@ pub enum FleetAction {
     /// module doc), workspace deregistration, and
     /// finally removing the worker from the fleet registry. Idempotent +
     /// resumable: an interrupted drain re-runs from its last completed phase.
-    /// Never calls a cloud CLI itself — prints the exact `repo:remote --down`
-    /// teardown command instead (epic #4340's boundary).
+    /// Never calls a cloud CLI itself — the final report names the host to
+    /// "terminate at your provider" instead (epic #4340's boundary).
     Drain {
         /// SSH alias/host to drain (must already be in the fleet registry;
         /// draining a host not in the registry is a clean no-op).
@@ -1844,7 +1852,8 @@ pub enum TokensAction {
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
 
-        /// Spawning role name — the second half of the prompt-cache affinity
+        /// Spawning role name. Narrows guarded Codex roles to hook-ready seats.
+        /// For Claude this is the second half of the prompt-cache affinity
         /// key (issue #8146). Read from the `LOOM_ROLE` env var (already in
         /// every spawner's environment, no shell-side passing needed) rather
         /// than requiring `--role` on the command line, so an older daemon
@@ -1862,6 +1871,17 @@ pub enum TokensAction {
         /// that just failed.
         #[arg(long, value_name = "ROLE", env = "LOOM_ROLE")]
         role: Option<String>,
+
+        /// Select exactly this Claude account (issue #14981): a seat-stored
+        /// session resume only works in the account whose `CLAUDE_CONFIG_DIR`
+        /// holds the transcript. Never a draw: when the account is missing,
+        /// empty, bad-marked or ranked exhausted/blocked the command exits
+        /// non-zero (78) and selects nothing. Deliberately NOT env-backed: a
+        /// stray exported value must not re-pin `claude-wrapper.sh`'s
+        /// post-failure rotation. Claude only; ignored with `--provider codex`
+        /// (Codex pins through `LOOM_CODEX_HOME`).
+        #[arg(long, value_name = "ACCOUNT")]
+        pin_account: Option<String>,
     },
 
     /// Materialize `.loom/tokens/` from `ACCOUNT_*_N` triples, merging by email
@@ -2474,6 +2494,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         } => {
             super::tmpfs_scratch_gc::handle_tmpfs_scratch_gc_command(staleness_secs, dry_run, json)
         }
+        Commands::AllocatorProbe(args) => args.run(),
         Commands::Cleanup { action } => handle_cleanup_command(action),
         Commands::RecoverOrphans {
             workspace,

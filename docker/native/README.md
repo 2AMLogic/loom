@@ -37,7 +37,7 @@ than another CLI bolted into that one.
 
 ## What this image adds on top of `loom-worker`, and nothing else
 
-The base image's `FROM` contract (Ubuntu 24.04, `loom-daemon`, Claude Code CLI,
+The base image's `FROM` contract (Ubuntu 26.04, `loom-daemon`, Claude Code CLI,
 `git`/`gh`/`jq`/`tmux`/build-essential, non-root `loom` user uid/gid `1000`,
 `/workspace`) is unchanged — see [`docker/worker/README.md`](../worker/README.md).
 This layer adds exactly five things:

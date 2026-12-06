@@ -54,17 +54,19 @@ ARG DEBIAN_FRONTEND=noninteractive
 # test-image.sh, including the real-engine hook check, against the new CLI. CODEX_MIN_VERSION is the
 # runtime-adapter floor this build enforces regardless of which version is
 # pinned above it; bump both deliberately together when the floor moves.
-ARG CODEX_VERSION=0.171.0
+ARG CODEX_VERSION=0.174.0
 ARG CODEX_MIN_VERSION=0.146.0
 
 # Node.js LTS release, pinned + checksum-verified below — Codex CLI's only
 # distribution channel is npm, and npm needs a Node runtime. Deliberately NOT
-# `apt-get install nodejs npm`: Ubuntu 24.04's `npm` package pulls in its
+# `apt-get install nodejs npm`: Ubuntu 26.04's `npm` package pulls in its
 # entire Debian-packaged build-from-source dependency chain (eslint, webpack,
-# babel, and ~150 `node-*` library packages) to satisfy its own postinst,
-# ballooning this layer by 600+ MB for tooling this image never uses. The
-# official upstream tarball bundles `node` + `npm` + `npx` together with none
-# of that, at a fraction of the size.
+# babel, and ~370 `node-*` library packages) to satisfy its own postinst,
+# ballooning this layer by ~750 MB for tooling this image never uses — figures
+# re-measured on 26.04 (2026-11-30); the ~150 / 600+ MB quoted before was a
+# stale 24.04-era count (24.04 shows the same ~370 today), not a 26.04
+# regression. The official upstream tarball bundles `node` + `npm` + `npx`
+# together with none of that, at a fraction of the size.
 #
 # Multi-arch (#7388): `TARGETARCH` is set automatically by `docker buildx`
 # (amd64/arm64 — Docker's own naming) and does NOT match Node's own tarball

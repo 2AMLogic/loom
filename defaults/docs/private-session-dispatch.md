@@ -181,6 +181,23 @@ refusal above still applies. Every path the reap removes is reported to the
 host on both success and refusal. The host logs each removed path with its
 account and repository before returning the preparation result.
 
+### An unwritable seat temp directory (`seat_temp_unwritable`)
+
+Preparation refuses with a message starting `seat_temp_unwritable:` when the
+seat's resolved temp directory (`/tmp` on the container's 512 MB tmpfs unless
+`TMPDIR` says otherwise) cannot hold a private probe directory, before any
+clone work is touched (#14929). A full or read-only temp dir previously
+surfaced downstream as a misleading `workspace Git fetch failed` or dirty
+clone refusal; the preflight names the actual cause. Two standing rules keep
+the temp dir from filling in the first place: every long-lived cache and Loom
+state dir the seat grows (`UV_CACHE_DIR`, `GH_CACHE_DIR`, the forge listing
+cache, the forge-call sink, the write-scope cache, the lease-renew store) is
+pinned to `/workspace/cache/*` at container create — only the per-container uv
+venv stays on `/tmp` — and a relative `TMPDIR` is ignored by every
+`host_tmp_base()` resolver so a state dir can never resolve into the job's
+working directory. Per-run step scratch on the temp base is drained by the
+session-exec worker when the invocation's lease ends (below).
+
 ### Who reaps what: preparation vs the periodic seat pass
 
 Two paths reclaim inside a seat volume, with different rules (#14483 vs
@@ -200,17 +217,89 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   proven running and idle, and **no `prepare` step**, so a dirty seat still
   gets its pass — removes step scratch (`cache/<role>-<n>.*`, top-level
   `*-tmp` and `<role>-<n>.*` dirs) older than
-  `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`, and reaps a linked
+  `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`, reaps a linked
   worktree only when it is clean, fully published, unlocked, in-volume, and
   its branch has a confirmed **merged** PR at that exact tip past
-  `autonomous.worktreeReaper.gracePeriodSecs`. It never quarantines and
+  `autonomous.worktreeReaper.gracePeriodSecs`, and evicts the checked-out
+  working tree of an idle additional clone (`work/<slug>`) unused for at least
+  `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` (default `168`,
+  i.e. 7 days; env override `LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS`, passed
+  to `private-workspace seat-reclaim` as `--clone-max-age-secs`, default
+  `604800`, #16005), and — after a second, longer window — removes such an
+  evicted clone whole, `.git` included (#16145, below). It never quarantines and
   never takes a backup; a worktree it cannot prove finished is preserved
   with a reason (dirty, unpublished, open PR, closed-unmerged, grace not
-  passed, state unreadable). The pass honors the existing
-  `scratchReclaim.*` surface — no new flags — and reports reclaimed bytes
+  passed, state unreadable). Likewise, an additional clone's working tree is
+  evicted only when the same cleanliness/unpublished check as
+  `accounts session recover` passes — no linked worktree, no dirty files, no
+  unpublished branch, no stranded detached commit, and no stash (#16145) — and
+  its recorded `work/.identity/<slug>.json` last-preparation timestamp is at
+  least `cloneMaxAgeHours` old (clock-skewed future timestamps are never
+  evicted); otherwise the clone is preserved and the report names why (`linked
+  worktree in use`, `uncommitted changes in clone`, `unpushed commits on
+  branch …`, `unpushed commits on detached HEAD`, `stash in clone`, `clone used
+  recently, grace period not passed`). Eviction removes only the working tree,
+  records `.git/info/loom-tree-evicted`, and keeps `.git` (and any `#14680`
+  mirror alternate) intact; each eviction is exported as a typed
+  `reaper.removal` span (`kind = "tree"`, path `work/<slug>`, freed `bytes`)
+  and folded into `PHASE_RECLAIM`. The next `prepare_target` on that clone
+  re-materializes the working tree from `.git` before running
+  `clean_worktrees`, while `accounts session recover` and `accounts session
+  rebind` treat an evicted clone as clean.
+- **Whole idle clone removal** (#16145). An additional clone whose tree an
+  earlier pass evicted (`.git/info/loom-tree-evicted` still present) and whose
+  last preparation is older still — at least
+  `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours` (default
+  `720`, i.e. 30 days; env override `LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS`,
+  passed to `private-workspace seat-reclaim` as `--clone-remove-after-secs`,
+  default `2592000`) — is removed **whole**: `work/<slug>` with its `.git`,
+  and its `work/.identity/<slug>.json` record with it. The same cleanliness
+  gates as the tree eviction apply first (no linked worktree, dirty files,
+  unpublished branch, stranded detached commit or stash), so only a clone
+  whose every byte is reproducible from origin goes; a clone with a stash is
+  kept whole, where the tree eviction alone would have kept the stash in
+  `.git`. Removal renames the clone to `work/.removing-<slug>` first, then
+  drops the record, then deletes the directory — so a failure in the last step
+  leaves the seat re-clonable and the next pass finishes the residue (never
+  followed through a symlink). It is one `reaper.removal` span (`kind =
+  "clone"`, path `work/<slug>`, the whole clone's `bytes`) in
+  `PHASE_RECLAIM`, and the per-seat line and walk summary count it
+  (`… {} clone(s)`) with its bytes folded into the seat's total. The next
+  `prepare_target` for that repository writes a fresh identity record and
+  clones again, so the step runs normally. **Cost of that re-preparation:**
+  without `#14680` mirrors it is a full network clone of the repository
+  through the Git read relay (#14935); with a mirror the clone is made with
+  `--reference-if-able` against the host mirror, so the fetch carries only
+  what that mirror lacks. The primary clone (`/workspace/repo`) is never
+  removed. **Off switches:** `cloneMaxAgeHours: 0` disables the working-tree
+  eviction and `cloneRemoveAfterHours: 0` the whole-clone removal, each on
+  its own (config or env; a clone can only be removed after its tree was
+  evicted, so with the tree window off and the clone window on, only clones
+  evicted earlier are ever removed). Additional repositories are already
+  cloned lazily on first
+  job use rather than pre-cloned at registration time, and the single primary
+  clone (`/workspace/repo`) keeps its working tree materialized because
+  `bundle::observe` and `worker_setup::setup` read
+  `/workspace/repo/.loom/scripts/provision-codex-hooks.sh` on every admission
+  across the seat without preparing `/workspace/repo`. The pass honors the
+  `scratchReclaim.*` surface and reports reclaimed bytes
   and preserved reasons through `reaper.pass` spans (class `seat`, the span's
   repo label the seat's account name) instead of the host reaper's blanket
-  `preserved.private_workspace` wording for what it now handles.
+  `preserved.private_workspace` wording for what it now handles. It is
+  scheduled from the eager-reclaim pass below the free-space floor and, since
+  #15968, from the scheduled reaper's tick above it as well — at most one
+  walk per host per `scratchReclaim.minIntervalSecs` from both paths
+  together, under the same `scratchReclaim.enabled` gate. The walk's
+  completion line names each skipped seat's class
+  (`agent-1=1.4s:skip(image)`, never a bare `:skip`): `busy`, `stopped` and
+  `not-idle` are the pass working as designed and stay at `debug`; any other
+  skip — a session image that predates the verb, a protocol mismatch or a
+  failed exec (`image`), another error on the way to the verb (`error`) — is
+  one `warn` per walk, so at most one per host per cooldown, naming the
+  accounts, the verb and the cure (**update the session image**). A walk
+  that reached no seat at all turns the next eager-reclaim `ALERT` from
+  "ran out of candidates" into "the seat pass could not run" with that
+  cause; a walk whose seats ran and found nothing keeps the old wording.
 
 The preservation guarantee — a dirty, unpublished, open-PR or
 closed-unmerged worktree is never removed — is the **seat pass's** rule. A
@@ -218,6 +307,17 @@ dirty worktree whose tip is published at a merged PR past grace is the
 dividing case: preparation may force-remove it at the next admission of that
 clone, the seat pass preserves and reports it. `.identity` records and the
 no-alternates / private-clone invariants are untouched by both paths.
+
+A third, smaller drain runs at a different cadence again: when the
+session-exec worker has reaped the invocation's whole process tree and the
+job's lease is over, it removes that run's step scratch (`<role>-<n>.*`,
+`*-tmp`) from the resolved **temp base** only (#14929), and only entries modified at/after the
+invocation started — the temp base is not a Loom-owned namespace (a seat's
+`/tmp` holds the long-lived `tmux-<uid>` socket dir, which matches the scratch
+name shape), so a pre-existing resident is never drained. Volume-side scratch
+stays with the age-gated seat pass above — the worker never touches the
+volume — and the shapes never match the long-lived caches, which live on the
+cache volume.
 
 ## Rebinding a registration after a repository transfer
 

@@ -225,23 +225,16 @@ fn telemetry_outcome_records_cancel_as_cancelled() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
             token_name: "agent-6".into(),
             runtime: "claude".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(4706),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
             model: Some("opus".to_string()),
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(4706),
+            )
         },
     );
 
@@ -413,13 +406,7 @@ fn seed_worktree_with_diff(registry: &SweepRegistry, issue: u32) -> PathBuf {
     let wt = registry.worktree_path(issue);
     std::fs::create_dir_all(&wt).unwrap();
     let git = |args: &[&str]| {
-        let ok = Command::new("git")
-            .args(args)
-            .current_dir(&wt)
-            .output()
-            .unwrap()
-            .status
-            .success();
+        let ok = crate::test_git_helpers::git_out(&wt, args).status.success();
         assert!(ok, "git {args:?} failed in {}", wt.display());
     };
     git(&["init", "-q", "--initial-branch=main"]);

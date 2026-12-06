@@ -14,7 +14,7 @@ Full architecture context: **ADR-0017**,
 
 ## What this image adds on top of `loom-worker`, and nothing else
 
-The base image's own `FROM` contract (Ubuntu 24.04, `loom-daemon`, Claude Code
+The base image's own `FROM` contract (Ubuntu 26.04, `loom-daemon`, Claude Code
 CLI, `git`/`gh`/`jq`/`tmux`/build-essential, non-root `loom` user uid/gid
 `1000`, `/workspace`) is unchanged — see
 [`docker/worker/README.md`](../worker/README.md) for that contract in full.
@@ -26,7 +26,7 @@ This layer adds exactly these things:
 | Node.js + npm | Codex CLI's only distribution channel is npm, so a Node runtime is a genuine transitive dependency — installed from the official upstream tarball (checksum-verified), not `apt-get install nodejs npm`, which pulls Ubuntu's entire Debian-packaged build-from-source dependency chain for a footprint this image never uses. |
 | tmux-server entrypoint | `tini` (PID 1) → a thin entrypoint script that starts (or resumes) a detached tmux session named `session`, then blocks forever. This is what makes the container *persistent* — see "Entrypoint behavior" below. |
 | `CODEX_HOME` convention | `ENV CODEX_HOME=/home/loom/.codex-profile` — an empty, read-write directory owned by uid `1000` at build time. A per-account Codex profile volume binds over this path at container-start time (Phase 2's session lifecycle); it is never baked with content. |
-| `uv` + `UV_PROJECT_ENVIRONMENT` | Pinned static `uv` binary (multi-arch, from `ghcr.io/astral-sh/uv`) so Judge/Auditor sessions can `uv run pytest` a Python repo; `python3` and `git` already come from loom-worker. `UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` (and `UV_CACHE_DIR=/tmp/loom-uv-cache`) keep uv's venv out of the mounted checkout, whose `.venv` may be a macOS one. `/tmp` is chosen because private-workspace containers run `--read-only --user 1000:1000` with only `/tmp` and the workspace volume writable. The env dir is shared by all projects in the container, so uv recreates it when switching repos. |
+| `uv` + `UV_PROJECT_ENVIRONMENT` | Pinned static `uv` binary (multi-arch, from `ghcr.io/astral-sh/uv`) so Judge/Auditor sessions can `uv run pytest` a Python repo; `python3` and `git` already come from loom-worker. `UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` (and `UV_CACHE_DIR=/tmp/loom-uv-cache`) keep uv's venv out of the mounted checkout, whose `.venv` may be a macOS one. `/tmp` is chosen because private-workspace containers run `--read-only --user 1000:1000` with only `/tmp` and the workspace volume writable. The env dir is shared by all projects in the container, so uv recreates it when switching repos. These image defaults serve the non-private shape; a private-workspace seat overrides `UV_CACHE_DIR` (plus `GH_CACHE_DIR` and the Loom state dirs) to `/workspace/cache/*` at container create (#14929) — the seat's 512 MB `/tmp` tmpfs otherwise filled with multi-day caches. Only the per-container venv stays on `/tmp`. |
 
 **Zero secrets in this image**, same guarantee as the base image — verified
 by [`test-image.sh`](test-image.sh)'s `docker history` scan (extended with
@@ -236,6 +236,27 @@ the workspace, the profile, the bundle or a credential path — see the
 daemon reference for the full denylist. Track the derived image's
 repository in `autonomous.dockerImageRetention.trackedRepos` so its old
 tags are pruned per `keepLastN`.
+
+**OpenCode seats need the CLI in the derived image (issue #14370).** This
+image installs the Codex CLI and inherits Claude Code from the base; it
+installs **no** OpenCode CLI. `loom-daemon accounts session start <name>
+--provider opencode` therefore refuses the stock image, and the plumbing never
+installs the CLI for you. A derived image serving OpenCode seats installs it at
+the version `.loom/docs/guardrail-parity-native.md` records as tested — the
+same pin `docker/native/Dockerfile` and `.github/workflows/harness-pins.yml`
+carry — under the user-owned npm prefix this image sets:
+
+```dockerfile
+FROM ghcr.io/2amlogic/loom-worker-session:<version>
+RUN npm install -g "opencode-ai@<OPENCODE_VERSION>" \
+    && npm cache clean --force && rm -rf /home/loom/.npm
+```
+
+`start` runs `opencode --version` in a throwaway container from the image and
+refuses a CLI that is missing or outside the guarded range; the container runs
+with `OPENCODE_DISABLE_AUTOUPDATE=1`. Seat mounts: `/home/loom/.loom-opencode-seat/data`
+and `/home/loom/.loom-opencode-seat/config` are the seat's own directories —
+treat them like `CODEX_HOME`, as mount points rather than baked content.
 
 ## Security posture of a host-mode session container (issue #9979)
 
@@ -464,6 +485,31 @@ Local-path/SSH remotes and URL credentials are unsupported and fail before
 creation. The account's existing persistent authentication profile remains its
 single refresh owner.
 
+**The seat image follows the daemon's release (#14112).** A private-clone
+seat started without `--image` is created from
+`ghcr.io/2amlogic/loom-worker-session:<daemon version>` — the tag this
+release publishes, never the mutable `:latest` (which a seat created from an
+older daemon still runs). `accounts.session.image` wins when it is
+configured, and an explicit `--image` wins over both. The daemon's session
+reconcile pass keeps a seat on the stock image in step with the daemon: when
+a running seat's image is not the running daemon's release image, an **idle**
+seat moves to the release image using its existing volume, clones and profile.
+A busy seat waits. The reconciler obtains the image, checks mounts and rechecks
+the seat and holds under the account lease. It keeps the original container
+stopped while it provisions and verifies the replacement. If the replacement
+fails, it restores the original container's name, controls and running state
+before returning the error. If Docker also refuses restoration, the error
+identifies the original container for recovery. Failed pulls back off because
+the session image follows a release by about 25 minutes.
+`accounts session status` reports the running and expected images when they differ.
+
+An explicit `--image` selects the starting image. A tag or digest in the
+current or legacy stock repository still follows the daemon's release once
+idle, unless the seat is already on a newer release. The reconciler keeps
+images from other repositories and any recorded `accounts.session.image`
+digest pin. To move a derived image to a new release, rebuild it `FROM` the
+new base, update its configured digest, then stop and start the seat.
+
 **Several repositories per account (#10795).** The first `--private-clone`
 repository stays at `/workspace/repo` (an existing single-repository volume,
 container and unfinished work are untouched). Repeating `session start
@@ -476,8 +522,17 @@ into place only when complete, so an interrupted clone is retried, never
 treated as ready. A repository the fleet roster marks `firewall: true`
 (notebook, corporate) is refused before any clone, and a job for an
 unregistered repository is refused. The account-wide lease still admits one
-job at a time across all of the account's clones. Dispatch admission remains
-primary-repository-only until #10796.
+job at a time across all of the account's clones, and every additional
+registration is HTTPS only (like the primary) and keeps the base chosen when
+it was registered: re-registering an existing repository with a different
+base is refused until its clone is resolved deliberately. Dispatch is no
+longer primary-repository-only (#10796): it resolves the workspace's
+repository exactly as `session job --repository` does, so a seat holding
+several repositories serves each of them. A launch admitted on private-clone
+containment (#8787) draws only accounts whose registrations (primary or
+additional) cover the workspace's repository; when no such account exists,
+the refusal is one line naming the repository and any host-mode accounts,
+which cannot provide containment (#14110).
 
 **Declaring the repositories instead of starting each by hand (#14111).** The
 per-account, per-host `session start --private-clone` step can be replaced by a

@@ -34,7 +34,7 @@ fn argv_for(path: &[&str], cmd: &Command) -> Vec<String> {
         }
     }
     // `required_unless_present` is conditional, so `is_required_set` misses it.
-    if path == ["rerun"] {
+    if path == ["rerun"] || path == ["pr-stack"] {
         argv.push("1".into());
     }
     argv
@@ -142,6 +142,7 @@ fn shared_and_queue_verbs_are_served() {
         (&["merge-queue", "enqueue", "1", "--approved-sha", "a"], true),
         (&["merge-queue", "dequeue", "1"], true),
         (&["merge-queue", "status", "1"], true),
+        (&["merge-queue", "forecast"], true),
         (&["parent", "split-state", "--parent", "1"], true),
         (&["check-claim", "1"], true),
     ] {
@@ -180,9 +181,11 @@ fn only_verbs_without_a_forge_call_skip_the_mode_gate() {
             "calls",
             "dashboard-link",
             "journal-ci-refusal",
+            "journal-pr-opened",
             "rebase-guard",
             "verdict-body-check",
             "verdict-lock",
+            "workflow-secrets-check",
             "workflow-write-all-check"
         ]
     );
@@ -218,6 +221,7 @@ fn merge_queue_verbs_reach_the_forge_by_effect() {
         (vec!["mode"], true, true),
         (vec!["preflight"], true, true),
         (vec!["status", "7"], true, true),
+        (vec!["forecast"], true, true),
         // Vetted by `write_target` before the direct-mode refusal.
         (vec!["enqueue", "7", "--approved-sha", &sha], true, true),
         (vec!["dequeue", "7"], true, true),

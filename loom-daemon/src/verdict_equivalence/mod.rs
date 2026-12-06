@@ -100,10 +100,7 @@ pub const VERDICT_EQUIVALENCE_ENABLED_ENV: &str = "LOOM_VERDICT_EQUIVALENCE";
 /// [`VERDICT_EQUIVALENCE_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_equivalence_enabled() -> bool {
-    match std::env::var(VERDICT_EQUIVALENCE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_EQUIVALENCE_ENABLED_ENV)
 }
 
 /// Which equivalence carried the verdict. Recorded verbatim in the re-anchor
@@ -693,7 +690,7 @@ pub fn reanchor_body(
 /// one-shot CLI path calls this, before any `gh` runs. `None` changes nothing.
 fn pin_repo(repo: Option<&str>) -> Result<(), String> {
     let Some(repo) = repo else { return Ok(()) };
-    if !crate::forge_version_only_diff::valid_repo(repo) {
+    if !crate::forge_pr_diff::valid_repo(repo) {
         return Err("--repo is not a plain OWNER/REPO".to_string());
     }
     std::env::set_var("LOOM_REPO", repo);

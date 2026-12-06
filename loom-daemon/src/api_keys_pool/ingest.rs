@@ -73,17 +73,17 @@
 //!    region is a whole run's transcript, and the exhaustion needles are
 //!    ordinary English an agent emits routinely (`judge.md`'s own rate-limit
 //!    signature table quotes three of them verbatim). So this path classifies
-//!    through [`classify_launch_region`], whose prose table sees only the
-//!    lines the provider/harness wrote — never the model's own event
-//!    payloads. Guards 1-4 all held while the matched text came from the
+//!    only the [`provider_lines`] following the selected launch record.
+//!    Guards 1-4 all held while the matched text came from the
 //!    agent, which is why this one had to be its own guard rather than a
 //!    tightening of another.
 //!
-//! # Marks are class-scoped when the record names a model
+//! # Model-class and account-wide marks
 //!
 //! The launch record carries the resolved model, so an automatic mark is
-//! scoped to that model class (#8424 item 3) and an account-wide mark is used
-//! only when there is no usable model. That direction is chosen on purpose:
+//! scoped to that model class (#8424 item 3) unless the provider reports
+//! weekly/monthly exhaustion or the record lacks a usable model. In those
+//! cases the mark is account-wide. That direction is chosen on purpose:
 //! under-marking self-corrects (the next spawn on a genuinely dry account
 //! fails once more and marks the second class too), while over-marking idles
 //! an allowance that was never exhausted.
@@ -93,7 +93,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::bad_marks::{self, BadMark};
-use super::classify::{classify_launch_region, provider_lines, Classification};
+use super::classify::{mark_scope_class, provider_lines, rate_limit_is_terminal, Classification};
 use super::reset;
 
 /// Prefix of the line `worker_spawn::run` writes before handing off to a
@@ -103,6 +103,8 @@ pub const LAUNCH_RECORD_PREFIX: &str = "# LOOM_LAUNCH ";
 /// The parts of a `# LOOM_LAUNCH` record this module acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRecord {
+    /// Harness named by the selected launch record.
+    pub runtime: Option<String>,
     /// `credentialSource`: `pool`, `env`, `gateway` (#9473) or `none`.
     pub credential_source: String,
     /// `credentialProvider` — the **pool namespace** (`zai`), not the
@@ -131,6 +133,13 @@ pub struct LaunchFeedback {
     /// The model class the mark was scoped to, or `None` for account-wide.
     pub model_class: Option<String>,
     pub classification: Classification,
+    /// Whether the OpenCode launch **ended on** a rate limit it never recovered from
+    /// (#16599): [`super::classify::rate_limit_is_terminal`] over the ordered
+    /// lines after the selected record. `false` whenever `classification` is not
+    /// [`Classification::RateLimited`], and always on the in-run watcher's
+    /// feedback (`apply_mark`), which is handed filtered text and reads no
+    /// ordering.
+    pub terminal_rate_limit: bool,
     /// The mark recorded. `None` when the classification must not bad-mark
     /// (a credential failure) — the feedback is still returned so the caller
     /// can log it.
@@ -145,9 +154,9 @@ pub struct LaunchFeedback {
 ///
 /// `None` when the anchor is absent, so a previous run's output can never be
 /// read as this one's. The same `rfind` anchoring
-/// `sweep_registry::parse_terminal_result_after` and
-/// `role_runner::toolless_launch` use. An empty anchor means "the whole text"
-/// — for a caller holding a log that belongs to exactly one launch.
+/// `role_runner::failure_sentinel::tick_region` uses. An empty anchor means
+/// "the whole text" — for a caller holding a log that belongs to exactly one
+/// launch.
 #[must_use]
 pub fn region_after<'a>(contents: &'a str, anchor: &str) -> Option<&'a str> {
     if anchor.is_empty() {
@@ -183,12 +192,19 @@ pub fn region_after<'a>(contents: &'a str, anchor: &str) -> Option<&'a str> {
 ///   `credential_source`), never as a fallback to an earlier record.
 #[must_use]
 pub fn last_launch_record_body(region: &str) -> Option<&str> {
-    region.lines().rev().find_map(|line| {
+    last_launch_record_and_output(region).map(|(body, _)| body)
+}
+
+/// Pair the last valid record with the output following its line. A retry
+/// under the same sweep anchor must never inherit an earlier launch's refusal.
+fn last_launch_record_and_output(region: &str) -> Option<(&str, &str)> {
+    let mut end = region.len();
+    region.split_inclusive('\n').rev().find_map(|line| {
+        let output = &region[end..];
+        end -= line.len();
         let json = line.trim().strip_prefix(LAUNCH_RECORD_PREFIX)?;
-        // Parsed only to decide "is this a usable record?" — the body is
-        // handed back as text so each caller can read its own keys off it.
         serde_json::from_str::<Value>(json).ok()?;
-        Some(json)
+        Some((json, output))
     })
 }
 
@@ -199,7 +215,11 @@ pub fn last_launch_record_body(region: &str) -> Option<&str> {
 /// [`last_launch_record_body`]'s.
 #[must_use]
 pub fn parse_launch_record(region: &str) -> Option<LaunchRecord> {
-    let value: Value = serde_json::from_str(last_launch_record_body(region)?).ok()?;
+    credential_fields(last_launch_record_body(region)?)
+}
+
+fn credential_fields(body: &str) -> Option<LaunchRecord> {
+    let value: Value = serde_json::from_str(body).ok()?;
     let string = |key: &str| {
         value
             .get(key)
@@ -209,6 +229,7 @@ pub fn parse_launch_record(region: &str) -> Option<LaunchRecord> {
             .map(str::to_string)
     };
     Some(LaunchRecord {
+        runtime: string("runtime"),
         credential_source: string("credentialSource").unwrap_or_default(),
         provider: string("credentialProvider"),
         account: string("credentialAccount"),
@@ -229,20 +250,34 @@ pub fn classify_launch_log(
     anchor: &str,
     exit_code: Option<i32>,
 ) -> Option<(LaunchRecord, Classification)> {
+    classify_launch_with_evidence(contents, anchor, exit_code)
+        .map(|(record, classification, ..)| (record, classification))
+}
+
+/// The launch's classification with the two texts behind it: its provider
+/// lines ([`provider_lines`], the reset-horizon evidence) and its raw output
+/// in order, which [`classify::rate_limit_is_terminal`] reads.
+fn classify_launch_with_evidence<'a>(
+    contents: &'a str,
+    anchor: &str,
+    exit_code: Option<i32>,
+) -> Option<(LaunchRecord, Classification, String, &'a str)> {
     // Guard 3: a completed run is not evidence about an allowance.
     if exit_code == Some(0) {
         return None;
     }
     let region = region_after(contents, anchor)?;
     // Guard 2 + 1: Loom's own record, and only a pool-selected credential.
-    let record = parse_launch_record(region)?;
+    let (body, output) = last_launch_record_and_output(region)?;
+    let record = credential_fields(body)?;
     if !record.is_pool_selected() || record.provider.is_none() || record.account.is_none() {
         return None;
     }
-    // Guard 5: the region is a whole transcript, so the prose table is shown
-    // only the lines the provider/harness wrote — never the agent's own.
-    let classification = classify_launch_region(region, exit_code.unwrap_or(1))?;
-    Some((record, classification))
+    // Guard 5: classification, reset and scope all use this launch's provider lines.
+    let provider_text = provider_lines(output);
+    let classification =
+        super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1))?;
+    Some((record, classification, provider_text, output))
 }
 
 /// The hook: classify `contents` and, when it names a pool account that ran
@@ -280,12 +315,23 @@ pub fn ingest_launch_log_since(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    let (record, classification) = classify_launch_log(contents, anchor, exit_code)?;
-    // The reset horizon (#11286) is read from the same provider-only lines
-    // the classifier saw — never the agent's transcript.
-    let provider_text = provider_lines(region_after(contents, anchor)?);
+    let (record, classification, provider_text, output) =
+        classify_launch_with_evidence(contents, anchor, exit_code)?;
     let evidence_at = evidence_at.unwrap_or_else(bad_marks::epoch_now);
-    apply_mark_at(workspace, record, classification, &provider_text, "the launch log", evidence_at)
+    // Only OpenCode's stream has the event shapes the ordered scan understands.
+    let terminal_rate_limit = classification == Classification::RateLimited
+        && record.runtime.as_deref() == Some("opencode")
+        && rate_limit_is_terminal(output);
+    let mut feedback = apply_mark_at(
+        workspace,
+        record,
+        classification,
+        &provider_text,
+        "the launch log",
+        evidence_at,
+    )?;
+    feedback.terminal_rate_limit = terminal_rate_limit;
+    Some(feedback)
 }
 
 /// Record the bad mark `classification` implies for a pool-selected
@@ -325,10 +371,15 @@ pub fn apply_mark_at(
 ) -> Option<LaunchFeedback> {
     let provider = record.provider?;
     let account = record.account?;
-    let model_class = record
+    let launch_class = record
         .model
         .as_deref()
         .and_then(bad_marks::normalize_model_class);
+    // #15572: a weekly/monthly exhaustion belongs to the account, so it is
+    // marked account-wide whatever class this launch ran; everything else
+    // keeps the launch's class. Same decision as the egress proxy's.
+    let model_class = mark_scope_class(classification, provider_text, launch_class.as_deref())
+        .map(str::to_string);
     let scope = model_class
         .as_deref()
         .map_or_else(|| "account-wide".to_string(), |class| format!("model class {class}"));
@@ -346,6 +397,7 @@ pub fn apply_mark_at(
             account,
             model_class,
             classification,
+            terminal_rate_limit: false,
             mark: None,
         });
     }
@@ -364,11 +416,17 @@ pub fn apply_mark_at(
                 account,
                 model_class,
                 classification,
+                terminal_rate_limit: false,
                 mark: None,
             });
         }
     };
-    let window = reset::configured_window(&root, &provider, &account);
+    let window = reset::configured_window(
+        &root,
+        &provider,
+        &account,
+        &super::limits::ConfiguredLimits::from_workspace(workspace),
+    );
     let (cooldown, source) =
         reset::resolve_cooldown(classification, provider_text, evidence_at, window)?;
     let resets_at = evidence_at.saturating_add(cooldown);
@@ -383,6 +441,7 @@ pub fn apply_mark_at(
             account,
             model_class,
             classification,
+            terminal_rate_limit: false,
             mark: None,
         });
     }
@@ -439,6 +498,7 @@ pub fn apply_mark_at(
         account,
         model_class,
         classification,
+        terminal_rate_limit: false,
         mark,
         detail,
     })

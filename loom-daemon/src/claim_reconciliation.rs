@@ -289,10 +289,8 @@ use crate::sweep_journal::{self, JournalEntry, SweepJournal};
 
 /// Env var to disable the startup reconciliation pass entirely (kill switch,
 /// not a feature gate — this is corrective crash recovery in the same spirit
-/// as the daemon's existing unconditional stale-claim release in
-/// `activity::release_stale_claims` and `SweepRegistry::reconstruct`, so it
-/// defaults to ON). `0`/`false`/`no`/`off` disables; anything else (including
-/// unset) leaves it enabled.
+/// as `SweepRegistry::reconstruct`, so it defaults to ON). `0`/`false`/`no`/
+/// `off` disables; anything else (including unset) leaves it enabled.
 pub const RECONCILE_ENABLED_ENV: &str = "LOOM_STALE_CLAIM_RECONCILE";
 
 /// Env var overriding the no-record staleness threshold, in hours.
@@ -350,10 +348,7 @@ pub const DEFAULT_SAFEHOUSE_RECONCILE_INTERVAL_SECS: u64 = 1800;
 /// should prefer.
 #[must_use]
 pub fn resolve_reconcile_interval() -> Duration {
-    let secs = std::env::var(RECONCILE_INTERVAL_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&v| v > 0)
+    let secs = crate::env_flag::env_positive(RECONCILE_INTERVAL_ENV)
         .unwrap_or(DEFAULT_RECONCILE_INTERVAL_SECS);
     Duration::from_secs(secs.max(MIN_RECONCILE_INTERVAL_SECS))
 }
@@ -372,11 +367,7 @@ pub fn resolve_reconcile_interval() -> Duration {
 /// Always clamped up to [`MIN_RECONCILE_INTERVAL_SECS`] regardless of source.
 #[must_use]
 pub fn resolve_reconcile_interval_for(root: &Path) -> Duration {
-    if let Some(secs) = std::env::var(RECONCILE_INTERVAL_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-    {
+    if let Some(secs) = crate::env_flag::env_positive::<u64>(RECONCILE_INTERVAL_ENV) {
         return Duration::from_secs(secs.max(MIN_RECONCILE_INTERVAL_SECS));
     }
     let safehouse_enabled = crate::safehouse::resolve_config(root).enabled;
@@ -398,10 +389,7 @@ pub fn resolve_reconcile_interval_for(root: &Path) -> Duration {
 /// Resolve whether the startup reconciliation pass is enabled.
 #[must_use]
 pub fn reconciliation_enabled() -> bool {
-    match std::env::var(RECONCILE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(RECONCILE_ENABLED_ENV)
 }
 
 /// Resolve the no-record staleness threshold (hours) from
@@ -1306,20 +1294,14 @@ pub const VERDICT_MARKER_PREFIX: &str = "<!-- loom:verdict-sha sha=";
 /// Is the stale-verdict backstop enabled? See [`VERDICT_STALENESS_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_staleness_enabled() -> bool {
-    match std::env::var(VERDICT_STALENESS_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_STALENESS_ENABLED_ENV)
 }
 
 /// Is the unmarked-verdict anchoring remediation enabled? See
 /// [`VERDICT_ANCHOR_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_anchoring_enabled() -> bool {
-    match std::env::var(VERDICT_ANCHOR_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_ANCHOR_ENABLED_ENV)
 }
 
 /// Which terminal review verdict a [`VerdictPr`] carries.
@@ -1412,6 +1394,44 @@ pub struct VerdictPr {
     /// Suppresses only the duplicate *comment*; the label swap is unaffected,
     /// which is what makes the retry after a failed label write still work.
     pub invalidation_recorded: bool,
+    /// #15068 (porting the shell guard's #13586/#14516 step 4b to this pass):
+    /// a trusted actor **other than the marker's author** applied this
+    /// `loom:changes-requested` label at a time newer than the newest marker
+    /// comment, and no `committed` / `head_ref_force_pushed` event follows
+    /// that label. Every condition is verified by
+    /// [`super::verdict_send_back::fetch_operator_send_back`] BEFORE this
+    /// field is set — [`decide_verdict`] only checks `is_some()`, never
+    /// re-derives the evidence. `None` means "no such evidence" **or**
+    /// "evidence unavailable" (an unreadable timeline, an untrusted or
+    /// unverifiable actor, a missing field): both fail closed to the ordinary
+    /// marker-vs-head result, exactly as before this field existed.
+    ///
+    /// A hand-posted operator ruling writes no marker, so the newest marker
+    /// names an OLDER verdict's tree and the marker comparison alone would
+    /// clear the operator's rejection and re-queue the very head they
+    /// rejected — the #14470 incident. Clearing a *rejection* is the unsafe
+    /// direction, so this evidence pins the label to the current head until
+    /// the head actually moves. `changes-requested` only: an approval keeps
+    /// the strict marker rule (a missing marker fails safe by re-queueing,
+    /// never by anchoring, #9258).
+    pub operator_send_back: Option<OperatorSendBack>,
+}
+
+/// Positively verified evidence that the standing `loom:changes-requested`
+/// label was applied by a trusted human at the current head (#15068,
+/// porting `verdict-staleness-guard.sh` step 4b — #13586, hardened by
+/// #14516). Carried on [`VerdictPr`] like `on_hold` and `marker_scan_ok` so
+/// [`decide_verdict`] stays a pure function of its input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorSendBack {
+    /// The `labeled loom:changes-requested` event's actor, verified trusted
+    /// (write-or-higher collaborator permission, or the comment-trust
+    /// predicate's other rules) and a DIFFERENT login from the newest
+    /// marker's author.
+    pub actor: String,
+    /// When that label event landed — always newer than the newest marker
+    /// comment, with no head-moving timeline event after it.
+    pub labeled_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Why [`decide_verdict`] left a verdict in place.
@@ -1420,6 +1440,11 @@ pub enum VerdictKeepReason {
     /// The recorded SHA matches the current head — the verdict still
     /// describes the tree in front of it.
     Fresh,
+    /// A trusted human's `loom:changes-requested` label, applied after the
+    /// newest marker at an unmoved head ([`OperatorSendBack`], #15068) — the
+    /// marker names a superseded tree, but the label itself describes the
+    /// head in front of it, so it stays until the head moves.
+    OperatorSendBack,
     /// No marker for this verdict kind. Fail safe: never force-clear a
     /// verdict on missing evidence (this is every pre-#5686 verdict).
     Unverifiable,
@@ -1595,6 +1620,19 @@ impl VerdictReconcileStats {
 /// for a superseded verdict vouch for (or wrongly invalidate) the live one.
 #[must_use]
 pub fn extract_latest_verdict_sha(bodies: &[String], kind: VerdictKind) -> Option<String> {
+    let re = verdict_marker_regex(kind)?;
+    bodies
+        .iter()
+        .rev()
+        .find_map(|body| re.captures_iter(body).last().map(|c| c[1].to_string()))
+}
+
+/// The `verdict-sha` marker pattern for `kind` — canonical spelling plus the
+/// tolerated aliases ([`VerdictKind::marker_tokens`]). One implementation so
+/// [`extract_latest_verdict_sha`] and the marker-comment lookup in
+/// `verdict_send_back` (#15068) can never drift apart.
+#[must_use]
+pub(crate) fn verdict_marker_regex(kind: VerdictKind) -> Option<regex::Regex> {
     let tokens = kind
         .marker_tokens()
         .iter()
@@ -1602,11 +1640,14 @@ pub fn extract_latest_verdict_sha(bodies: &[String], kind: VerdictKind) -> Optio
         .collect::<Vec<_>>()
         .join("|");
     let pattern = format!(r"<!-- loom:verdict-sha sha=([0-9a-f]{{7,40}}) verdict=(?:{tokens}) -->");
-    let re = regex::Regex::new(&pattern).ok()?;
-    bodies
-        .iter()
-        .rev()
-        .find_map(|body| re.captures_iter(body).last().map(|c| c[1].to_string()))
+    regex::Regex::new(&pattern).ok()
+}
+
+/// Whether `body` carries any `verdict-sha` marker of `kind` — the same
+/// pattern [`extract_latest_verdict_sha`] scans with.
+#[must_use]
+pub(crate) fn body_carries_verdict_marker(body: &str, kind: VerdictKind) -> bool {
+    verdict_marker_regex(kind).is_some_and(|re| re.is_match(body))
 }
 
 /// Pure decision function for one verdict-labelled PR — no I/O, fully
@@ -1644,6 +1685,20 @@ pub fn decide_verdict(pr: &VerdictPr) -> VerdictAction {
     }
     if pr.on_hold {
         return VerdictAction::Keep(VerdictKeepReason::Held);
+    }
+    // #15068: the daemon-side port of the shell guard's step 4b
+    // (#13586/#14516). A human applying `loom:changes-requested` by hand
+    // writes no marker, so the newest marker names an older verdict's SHA and
+    // the marker comparison above reads their send-back as stale. The
+    // evidence that the label describes THIS head was verified before it
+    // reached this struct ([`VerdictPr::operator_send_back`]): trusted actor,
+    // different login from the marker's author, label newer than the marker,
+    // and no commit / force-push after it. `changes-requested` only — an
+    // approval keeps the strict marker rule above, because a missing approval
+    // marker must keep failing safe by re-queueing (#9258), and an operator
+    // never *approves* by hand-labeling around the pipeline.
+    if pr.kind == VerdictKind::ChangesRequested && pr.operator_send_back.is_some() {
+        return VerdictAction::Keep(VerdictKeepReason::OperatorSendBack);
     }
     VerdictAction::Invalidate {
         marker_sha: marker_sha.to_string(),
@@ -1794,9 +1849,7 @@ pub fn run_reconciliation_pass(fallback_root: &Path, is_startup: bool) {
         );
         return;
     }
-    let workspace_registry =
-        crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     let pass_kind = if is_startup { "startup" } else { "periodic" };
     let pass_loop::ReconciliationPassStats {
@@ -1972,25 +2025,43 @@ pub(crate) mod ci_gate_recovery;
 /// sibling file.
 mod unanchored_verdict;
 
+/// The timeline walk behind [`VerdictPr::operator_send_back`] (#15068): the
+/// daemon-side port of `verdict-staleness-guard.sh` step 4b (#13586,
+/// hardened by #14516) — a trusted human's `loom:changes-requested` label at
+/// an unmoved head pins the verdict to that head — a sibling file, so the
+/// I/O stays out of [`decide_verdict`].
+mod verdict_send_back;
+
 pub mod merge_sequence;
 /// The #8922 base-conflict pass for `loom:review-requested` PRs — a sibling
 /// file, run on the same tick right after [`forge::reconcile_pr_verdicts`].
 pub mod review_conflict;
 
-/// Retarget open PRs stacked on a parent closed unmerged (#12760) — and its
-/// scratch-worktree git mechanics — sibling files.
+/// Retarget open PRs stacked on a parent closed unmerged (#12760) — and the
+/// scratch-worktree git mechanics and descendant-cascade/marker helpers it
+/// shares with [`merged_stack`] — sibling files.
 pub mod orphan_stack;
 pub(crate) mod orphan_stack_git;
+mod stack_reconcile;
+
+/// Retarget the stacked children of a parent that merged outside
+/// `merge-pr.sh` — including the ones GitHub already retargeted (#14903) —
+/// a sibling of [`orphan_stack`] reusing its git mechanics and cascade walk.
+pub mod merged_stack;
 
 /// The per-repo loop of one reconciliation pass, plus the #8953 mid-pass
 /// rate-limit-breaker re-check that stops it early — a sibling file rather
-/// than more inline logic here.
-mod pass_loop;
+/// than more inline logic here. `pub(crate)` for `merge_observation`'s
+/// predicates, which the merge-pr bookkeeping shares (#15145).
+pub(crate) mod pass_loop;
 
 /// The ETag-cached `loom:building` listing [`forge`] reconciles against — a
 /// sibling file, attributed to `claim_reconciliation` in the #9251 forge-call
 /// accounting.
 mod building_listing;
+/// Issue-side `loom:curating` claims left stale by the #14811 roll-requeue
+/// bug — lease-evidenced release with a re-curation record (#14816).
+mod curating_reclaim;
 /// Keep `loom:building` on an issue whose PR is open (#11852).
 pub(crate) mod open_pr_hold;
 /// The ETag-cached REST open-PR listing the PR-side passes share (#10349).
@@ -2080,29 +2151,54 @@ pub mod forge {
     /// manufacturing a false failure — consistent with this module's
     /// existing best-effort convention (mirrors `reclaim_pr`'s own
     /// best-effort label re-fetch).
-    pub(crate) fn reclaim(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
-        reclaim_edit(gh_bin, root, issue)?;
-        verify_reclaim_labels(gh_bin, root, issue)
+    /// Issue #16162: the `body` is what the caller's release read already
+    /// carried. When it marks the issue a tracker, the edit is claim-only —
+    /// `loom:issue` is not re-added — and there is no second half to confirm.
+    pub(crate) fn reclaim(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
+        if reclaim_edit(gh_bin, root, issue, body)? {
+            verify_reclaim_labels(gh_bin, root, issue, body)
+        } else {
+            Ok(())
+        }
     }
 
-    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    /// `Ok(true)` when the edit re-added `loom:issue`; `Ok(false)` when the
+    /// tracker guard (Issue #16162) kept it claim-only.
+    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32, body: Option<&str>) -> Result<bool> {
         let n = issue.to_string();
-        let out = gh_call::output(
-            gh_call::write("claim.issue_reclaim", gh_bin, root)
-                .args(["issue", "edit", &n, "--remove-label", "loom:building"])
-                .args(["--add-label", "loom:issue"])
-                .args(gh_call::loom_repo_flag()),
-        )?;
+        let readd = !crate::step_dispatch::gather::tracker_restore_veto(
+            "claim_reconciliation: reclaim",
+            root,
+            issue,
+            body,
+        );
+        let mut cmd = gh_call::write("claim.issue_reclaim", gh_bin, root).args([
+            "issue",
+            "edit",
+            &n,
+            "--remove-label",
+            "loom:building",
+        ]);
+        if readd {
+            cmd = cmd.args(["--add-label", "loom:issue"]);
+        }
+        let out = gh_call::output(cmd.args(gh_call::loom_repo_flag()))?;
         if !out.status.success() {
             let (root, err) = (root.display(), gh_call::stderr(&out));
             return Err(anyhow!("gh issue edit failed for #{issue} in {root}: {err}"));
         }
-        Ok(())
+        Ok(readd)
     }
 
     /// Fetch `issue`'s current label names (best-effort). Mirrors
-    /// `pr_label_names` below, for the issue side.
-    fn issue_label_names(gh_bin: &Path, root: &Path, issue: u32) -> Result<Vec<String>> {
+    /// `pr_label_names` below, for the issue side. Shared with the
+    /// `loom:curating` pass (#14816) for its pre-write fresh-label read.
+    pub(crate) fn issue_label_names(gh_bin: &Path, root: &Path, issue: u32) -> Result<Vec<String>> {
         #[derive(Debug, Deserialize)]
         struct GhLabel {
             name: String,
@@ -2141,7 +2237,12 @@ pub mod forge {
 
     /// Post-mutation verification for [`reclaim`] (#6263) — see its doc
     /// comment for the full rationale. Bounded to exactly one retry.
-    fn verify_reclaim_labels(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    fn verify_reclaim_labels(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
         match reclaim_labels_confirmed(gh_bin, root, issue) {
             Ok(true) => return Ok(()),
             Ok(false) => {
@@ -2164,7 +2265,7 @@ pub mod forge {
 
         // Bounded retry: exactly one. Re-issuing --remove-label/--add-label
         // is idempotent for whichever half already landed.
-        reclaim_edit(gh_bin, root, issue).with_context(|| {
+        reclaim_edit(gh_bin, root, issue, body).with_context(|| {
             format!("retry of partial reclaim for #{issue} in {} failed", root.display())
         })?;
 
@@ -2638,6 +2739,64 @@ pub mod forge {
             .max()
     }
 
+    /// One `labeled` / `unlabeled` event of a claim label on an item's
+    /// timeline, oldest first.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ClaimLabelEvent {
+        /// `true` for a `labeled` event, `false` for `unlabeled`.
+        pub labeled: bool,
+        pub at: DateTime<Utc>,
+    }
+
+    /// Every `labeled` / `unlabeled` event of `label` on `number`'s timeline,
+    /// oldest first (Issue #16614). [`fetch_claim_labeled_at`] keeps only the
+    /// applications, so two claims can share one `labeled_at`; the removals
+    /// between them are what tells a current claim from an earlier one.
+    /// `None` when the read failed or an event's kind or time is unreadable —
+    /// callers keep the claim.
+    pub(crate) fn fetch_claim_label_history(
+        gh_bin: &Path,
+        root: &Path,
+        number: u32,
+        label: &str,
+    ) -> Option<Vec<ClaimLabelEvent>> {
+        let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/timeline?per_page=100");
+        let jq = format!(
+            r#".[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "{label}") | {{event, created_at}}"#
+        );
+        let out = gh_call::ok_stdout(gh_call::read("claim.pr_timeline", gh_bin, root).args([
+            "api",
+            &path,
+            "--paginate",
+            "--jq",
+            &jq,
+        ]))?;
+        parse_claim_label_history(&out)
+    }
+
+    /// Parse the history read (one record per event; `--paginate` re-runs the
+    /// filter per page, Issue #4637). `None` on a malformed record or an
+    /// event whose kind or time cannot be read: an incomplete history is not
+    /// evidence.
+    pub(crate) fn parse_claim_label_history(stdout: &[u8]) -> Option<Vec<ClaimLabelEvent>> {
+        crate::comment_trust::records::parse_records(stdout)?
+            .iter()
+            .map(|e| {
+                let labeled = match e.get("event").and_then(serde_json::Value::as_str) {
+                    Some("labeled") => true,
+                    Some("unlabeled") => false,
+                    _ => return None,
+                };
+                Some(ClaimLabelEvent {
+                    labeled,
+                    at: DateTime::parse_from_rfc3339(e.get("created_at")?.as_str()?)
+                        .ok()?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
     /// Outcome of probing the forge for a claim's lease-record freshness
     /// (Issue #7591). Deliberately distinguishes "the forge was consulted and
     /// answered" (`Found`/`NotFound`) from "the forge was NOT successfully
@@ -2966,7 +3125,17 @@ pub mod forge {
         crate::comment_trust::TrustPolicy::for_root(root).trusted_bodies(&out)
     }
 
-    fn list_verdict_prs(gh_bin: &Path, root: &Path, kind: VerdictKind) -> Result<Vec<VerdictPr>> {
+    struct ListedVerdict {
+        pr: VerdictPr,
+        held_repair: bool,
+        updated_at: Option<String>,
+    }
+
+    fn list_verdict_prs(
+        gh_bin: &Path,
+        root: &Path,
+        kind: VerdictKind,
+    ) -> Result<Vec<ListedVerdict>> {
         let label = kind.label();
         let rows = super::open_pr_listing::list_with_label(gh_bin, root, label)?;
         Ok(rows
@@ -3006,14 +3175,54 @@ pub mod forge {
                     });
                     scan.map_or((None, false, false), |(sha, recorded)| (sha, true, recorded))
                 };
-                VerdictPr {
-                    number: r.number,
-                    kind,
-                    head_sha: r.head_sha,
-                    marker_sha,
-                    marker_scan_ok,
-                    on_hold,
-                    invalidation_recorded,
+                // #15068: only the one shape that is about to be invalidated —
+                // a `changes-requested` verdict whose marker names a different
+                // tree than the head — pays for the timeline walk that checks
+                // for a human send-back at the current head. Everything else
+                // (approvals, fresh verdicts, held PRs, unreadable comment
+                // listings) answers exactly as before, and an unavailable or
+                // negative answer here fails closed to that same
+                // marker-vs-head result inside [`decide_verdict`].
+                let operator_send_back = if kind == VerdictKind::ChangesRequested
+                    && marker_scan_ok
+                    && !on_hold
+                    && matches!(
+                        (marker_sha.as_deref(), r.head_sha.as_deref()),
+                        (Some(m), Some(h)) if !m.is_empty() && !h.is_empty() && !h.starts_with(m)
+                    ) {
+                    let head = r.head_sha.as_deref().unwrap_or_default();
+                    let what = format!("sendback:{label}@{head}");
+                    let key =
+                        super::read_cache::key(root, r.number, &what, r.updated_at.as_deref());
+                    super::read_cache::VERDICT_SEND_BACK
+                        .get_or(key, || {
+                            // `get_or` only stores a `Some`; `None` (a failed walk
+                            // OR no send-back, indistinguishable here) is
+                            // re-walked next tick — fail closed is never cached.
+                            super::verdict_send_back::fetch_operator_send_back(
+                                gh_bin, root, r.number, kind,
+                            )
+                            .map(Some)
+                        })
+                        .flatten()
+                } else {
+                    None
+                };
+                let held_repair = kind == VerdictKind::Approved
+                    && crate::doctor_handback::held_review::candidate(&r.labels);
+                ListedVerdict {
+                    pr: VerdictPr {
+                        number: r.number,
+                        kind,
+                        head_sha: r.head_sha,
+                        marker_sha,
+                        marker_scan_ok,
+                        on_hold,
+                        invalidation_recorded,
+                        operator_send_back,
+                    },
+                    held_repair,
+                    updated_at: r.updated_at,
                 }
             })
             .collect())
@@ -3037,7 +3246,7 @@ pub mod forge {
     /// staleness behavior of every already-marked verdict is untouched; an
     /// unmarked APPROVAL is re-queued instead of anchored (#9258).
     ///
-    /// # Held PRs are NOT covered by this pass (pre-existing, #8900 scope note)
+    /// # Parked PRs retain their hold (#8900, #14714)
     ///
     /// "Runs on the periodic tick regardless" is true of every PR this pass can
     /// *see*, and a PR on an explicit hold (`loom:operator`, `loom:blocked`,
@@ -3054,8 +3263,9 @@ pub mod forge {
     /// `verdict-staleness-guard.sh --clear`, which judge.md / doctor.md /
     /// champion-pr-merge.md do run over held PRs and which shells out to
     /// `loom-daemon forge disable-auto-merge --audit-comment --hold <label>`.
-    /// Do not "fix" this by making the daemon pass write to held PRs without
-    /// deciding that question on its own merits first.
+    /// The separate held Doctor recovery acts only on a recorded, verified
+    /// exact-head repair. It retains the park and leaves ordinary hold behavior
+    /// and preventive disarm to the existing routes.
     ///
     /// Returns [`VerdictReconcileStats`] summed across both verdict labels.
     pub fn reconcile_pr_verdicts(gh_bin: &Path, root: &Path) -> VerdictReconcileStats {
@@ -3097,7 +3307,26 @@ pub mod forge {
             };
             stats.checked += prs.len();
 
-            for pr in prs {
+            for listed in prs {
+                let pr = listed.pr;
+                if let Some(head) = pr.head_sha.as_deref().filter(|_| listed.held_repair) {
+                    use crate::cli::forge_verdict_cmd::held_review::recover;
+                    use crate::doctor_handback::held_review::Outcome;
+                    let key =
+                        super::read_cache::key(root, pr.number, head, listed.updated_at.as_deref());
+                    super::read_cache::NO_HELD_INTENT.get_or(key, || {
+                        match recover(gh_bin, root, pr.number, head) {
+                            Outcome::NoIntent => return Some(()),
+                            Outcome::Requeued => stats.invalidated += 1,
+                            Outcome::Interrupted => log::warn!(
+                                "claim_reconciliation: held Doctor repair for PR #{} remains pending",
+                                pr.number
+                            ),
+                            Outcome::Ineligible => {}
+                        }
+                        None
+                    });
+                }
                 match decide_verdict(&pr) {
                     VerdictAction::Invalidate {
                         marker_sha,
@@ -3114,6 +3343,13 @@ pub mod forge {
                     VerdictAction::Keep(VerdictKeepReason::Unverifiable) => {
                         super::unanchored_verdict::handle_unverifiable(
                             gh_bin, root, &pr, anchoring, &mut stats,
+                        );
+                    }
+                    VerdictAction::Keep(VerdictKeepReason::OperatorSendBack) => {
+                        log::info!(
+                            "verdict reconcile: PR #{} keeps its hand-applied changes-requested \
+                             (trusted operator send-back at an unmoved head, #15068)",
+                            pr.number
                         );
                     }
                     VerdictAction::Keep(_) => {}
@@ -3151,6 +3387,11 @@ mod rest_only_tests;
 // #9258: an unmarked approval is re-queued, never anchored.
 #[cfg(test)]
 mod unanchored_verdict_tests;
+
+// #15068: the operator send-back walk (`verdict_send_back`), pure and
+// end-to-end.
+#[cfg(test)]
+mod verdict_send_back_tests;
 
 // #12230: a slow startup pass beside work-finder ticks dispatches once.
 #[cfg(test)]

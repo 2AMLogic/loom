@@ -11,6 +11,7 @@ use crate::forge_call_stats::ops::{self, ForgeOp};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::points_marker::resolve_points;
 use crate::story_points::POINTS_LABEL_PREFIX;
+use crate::telemetry::trace::journal::forge_output::record_labels;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
@@ -47,7 +48,59 @@ impl CurationCompleteArgs {
             crate::write_scope::Verdict::Allow(_) => Ok(()),
             crate::write_scope::Verdict::Deny(why) => Err(why),
         };
-        self.run_with(std::ffi::OsStr::new("gh"), &policy, &may_write)
+        self.run_with(std::ffi::OsStr::new("gh"), &policy, Some(&may_write), &|issue, points| {
+            self.project_labels(std::ffi::OsStr::new("gh"), issue, points)
+        })
+    }
+
+    /// The fleet route (#14465): the reads (issue body, trusted comments)
+    /// still run through the fleet reader the mode gate configured, and the
+    /// label projection goes to the broker's scoped `complete_curation`
+    /// operation instead of a local `gh` write. There is no write-scope
+    /// probe here: it would consult the reader for a credential that never
+    /// carries the write; the broker verifies the caller, repository and
+    /// target server-side before its first mutation. A broker failure fails
+    /// the command — nothing falls back to a local writer.
+    pub fn run_fleet<T: crate::fleet_curation_broker::Transport>(
+        &self,
+        broker: &crate::fleet_curation_broker::Broker<T>,
+    ) -> Result<()> {
+        self.run_fleet_with(std::ffi::OsStr::new("gh"), broker)
+    }
+
+    fn run_fleet_with<T: crate::fleet_curation_broker::Transport>(
+        &self,
+        gh: &std::ffi::OsStr,
+        broker: &crate::fleet_curation_broker::Broker<T>,
+    ) -> Result<()> {
+        crate::forge_cmd::decline_gitea(Some(&self.workspace_root));
+        let policy = TrustPolicy::for_root(&self.workspace_root);
+        self.run_with(gh, &policy, None, &|issue, points| {
+            let result = broker
+                .complete_curation(&self.repo, self.issue, points)
+                .map_err(|e| anyhow::anyhow!("fleet curation write failed: {e}"))?;
+            if result.changed && !result.replayed {
+                let mut added = Vec::new();
+                let wanted = format!("{POINTS_LABEL_PREFIX}{points}");
+                if !result.previous_points.contains(&wanted) {
+                    added.push(wanted.clone());
+                }
+                if result.curated
+                    && issue["labels"].as_array().is_some_and(|labels| {
+                        labels.iter().all(|label| label["name"] != "loom:curated")
+                    })
+                {
+                    added.push("loom:curated".to_string());
+                }
+                let removed = result
+                    .previous_points
+                    .into_iter()
+                    .filter(|label| label != &wanted)
+                    .collect();
+                record_labels(self.issue.into(), added, removed);
+            }
+            Ok(())
+        })
     }
 
     fn gh(
@@ -115,14 +168,25 @@ impl CurationCompleteArgs {
             AccessIntent::Write,
             &args,
         )?;
-        let stale = issue
+        let previous = issue
             .get("labels")
             .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|l| l.get("name").and_then(serde_json::Value::as_str))
-            .filter(|name| name.starts_with(POINTS_LABEL_PREFIX) && *name != wanted);
-        for name in stale {
+            .collect::<Vec<_>>();
+        if issue["labels"].is_array() {
+            let added = [wanted.as_str(), "loom:curated"]
+                .into_iter()
+                .filter(|label| !previous.contains(label))
+                .map(str::to_owned)
+                .collect();
+            record_labels(self.issue.into(), added, vec![]);
+        }
+        for name in previous
+            .into_iter()
+            .filter(|name| name.starts_with(POINTS_LABEL_PREFIX) && *name != wanted)
+        {
             let path = format!("{path}/{}", super::labels_migrate::enc(name));
             let args = ["api", "-X", "DELETE", &path, "--silent"];
             if let Err(e) = self.gh(
@@ -136,19 +200,24 @@ impl CurationCompleteArgs {
                 if !format!("{e:#}").contains("404") {
                     return Err(e);
                 }
+            } else {
+                record_labels(self.issue.into(), vec![], vec![name.to_owned()]);
             }
         }
         Ok(())
     }
 
     fn run_with(
-        self,
+        &self,
         gh: &std::ffi::OsStr,
         policy: &TrustPolicy,
-        may_write: &dyn Fn() -> std::result::Result<(), String>,
+        may_write: Option<&dyn Fn() -> std::result::Result<(), String>>,
+        project: &dyn Fn(&serde_json::Value, u32) -> Result<()>,
     ) -> Result<()> {
         // Refuse before anything is labeled.
-        may_write().map_err(|why| anyhow::anyhow!("refusing to label {}: {why}", self.repo))?;
+        if let Some(gate) = may_write {
+            gate().map_err(|why| anyhow::anyhow!("refusing to label {}: {why}", self.repo))?;
+        }
         let issue = self.issue_json(gh)?;
         let path = format!("repos/{}/issues/{}/comments", self.repo, self.issue);
         let listing = self
@@ -166,7 +235,7 @@ impl CurationCompleteArgs {
         let body = issue.get("body").and_then(|v| v.as_str()).unwrap_or("");
         let points = resolve_points(body, policy.trusts_json(&issue), &comments)
             .map_err(|e| anyhow::anyhow!("issue {}#{}: {e}", self.repo, self.issue))?;
-        self.project_labels(gh, &issue, points)?;
+        project(&issue, points)?;
         println!(
             "{}",
             serde_json::json!({"recorded":true,"points":points,"completion_id":self.completion_id})

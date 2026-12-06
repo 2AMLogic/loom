@@ -84,6 +84,7 @@ use crate::tokens_pool::bad_tokens;
 use crate::tokens_pool::{self, AccountId, AccountProvider, TerminalClassification};
 use crate::types::{Event, SweepId, SweepInfo, SweepKind, SweepOutcome, SweepState};
 use crate::{quarantine_reconciliation, sweep_journal, sweep_outcomes};
+use brake_knobs::*;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -114,6 +115,7 @@ pub use crate::telemetry::DispatchOrigin;
 // `generate_sweep_id` lives with the `SweepKind` it names (model.rs) — moved out
 // of this file; re-exported for the existing callers.
 pub use model::generate_sweep_id;
+mod brake_knobs;
 mod config_paths;
 mod decline_cooldown;
 mod dispatch;
@@ -377,6 +379,21 @@ impl SweepRegistryConfig {
             .join("loom")
             .join("sweep.md")
             .exists()
+    }
+
+    /// An old installed prompt may never pass the strict worktree argument.
+    /// Refuse the Builder dispatch before its claim in such a workspace.
+    fn check_builder_worktree(
+        &self,
+    ) -> Result<(), crate::workspace_hold::WorkspaceHeldDispatchError> {
+        crate::install_compat::require_builder_worktree(
+            &self.workspace_root.join(".loom/scripts/worktree.sh"),
+        )
+        .map_err(|detail| crate::workspace_hold::WorkspaceHeldDispatchError {
+            workspace: self.workspace_root.clone(),
+            kind: crate::workspace_hold::HoldKind::InstallIncompatible,
+            detail,
+        })
     }
 
     /// The workspace file holding `role`'s slash command (`/loom:<role>`).
@@ -664,6 +681,10 @@ pub struct SweepRegistry {
     step_cap_notices: HashMap<u32, DateTime<Utc>>,
     /// Sweep ids whose Builder `noop` / `failed` reason comment was posted (#13054).
     step_outcome_notices: std::collections::HashSet<String>,
+    /// Attempt lines per issue whose outcome comment could not be read when
+    /// they ended (#15413); folded into the next successful write so a
+    /// transient read failure never splits the history into a fresh comment.
+    step_outcome_pending: HashMap<u32, Vec<String>>,
     /// No-op re-dispatch cooldown parameters (Issue #6670). `main.rs` /
     /// [`crate::workspace_pool::WorkspacePool`] set the resolved env > config >
     /// default value at provision time, mirroring
@@ -893,6 +914,10 @@ pub struct SweepRegistry {
     /// its spawn request: `champion.run`'s `auth_before`. In memory only;
     /// pruned to the registry's entries on every insert.
     step_hold_auth: HashMap<SweepId, String>,
+    /// #16802: each live step's Builder escalation, keyed by sweep id, from
+    /// its launch: the step's `loom.sweep` close says it was escalated. In
+    /// memory only; pruned to the registry's entries on every insert.
+    step_escalations: HashMap<SweepId, crate::step_dispatch::glm_escalation::Escalation>,
 }
 
 /// Env var restoring the pre-#6322 behavior of publishing this host's RAW
@@ -1092,6 +1117,7 @@ impl SweepRegistry {
             step_ledger_persisted: String::new(),
             step_cap_notices: HashMap::new(),
             step_outcome_notices: std::collections::HashSet::new(),
+            step_outcome_pending: HashMap::new(),
             noop_cooldown_config: NoopCooldownConfig::default(),
             noop_cooldown: NoopCooldownTable::default(),
             decline_cooldown_config: DeclineCooldownConfig::default(),
@@ -1113,6 +1139,7 @@ impl SweepRegistry {
             missing_command_warned: HashSet::new(),
             step_points: HashMap::new(),
             step_hold_auth: HashMap::new(),
+            step_escalations: HashMap::new(),
         };
         registry.restore_step_ledger();
         registry

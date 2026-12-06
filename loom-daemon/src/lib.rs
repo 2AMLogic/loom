@@ -145,8 +145,12 @@ pub mod agent_gh;
 pub mod agent_residue_reaper;
 pub mod agent_session;
 pub mod agent_skills;
+/// Per-model usage for the `agy` runtime, read off the launch's own log (#16152).
+pub mod agy_usage;
 /// Alert transitions as `alert.transition` OTLP log records (#11295, #12806).
 pub mod alerts;
+/// Process-memory attribution from `/proc` (#16591).
+pub mod allocator;
 pub mod api_keys_pool;
 pub mod auto_update;
 pub mod autonomy_marker;
@@ -192,6 +196,7 @@ pub mod dep_recheck;
 /// from the mirror's worklist or per-repo listings.
 pub mod discovery;
 pub mod disk_headroom;
+pub mod docker_bin;
 pub mod docker_image_clean;
 pub mod doctor_escalation;
 /// Doctor hand-back as a conditional, verified label transition (#9388).
@@ -211,6 +216,7 @@ pub mod filing_lock;
 pub mod fleet;
 pub mod fleet_alert;
 pub mod fleet_captain;
+pub mod fleet_curation_broker;
 pub mod fleet_dispatch;
 pub mod fleet_singletons;
 pub mod fleet_state;
@@ -232,7 +238,7 @@ pub mod forge_denial;
 pub mod forge_disable_auto_merge;
 pub(crate) mod forge_etag_store;
 pub mod forge_gateway;
-pub mod forge_host;
+pub(crate) mod forge_gitea_view;
 pub mod forge_identity;
 pub mod forge_inventory;
 pub mod forge_listing;
@@ -241,8 +247,9 @@ pub mod forge_merge_config;
 pub mod forge_merge_method;
 pub mod forge_merge_queue;
 pub mod forge_mirror;
-pub mod forge_parser;
 pub mod forge_pr_congestion;
+pub(crate) mod forge_pr_diff;
+pub mod forge_pr_stack;
 pub mod forge_priority_labels;
 pub mod forge_probe;
 pub mod forge_pull_listing;
@@ -264,11 +271,12 @@ pub mod gh_state_probe;
 pub mod git_ff_identical;
 pub mod git_tmp_reclaim;
 pub mod git_utils;
+mod gitea_builder;
+pub(crate) mod gitea_read;
 pub mod guard_wiring;
 pub mod guards_status;
 pub mod hard_exclusion;
 pub mod health;
-pub mod health_monitor;
 pub mod hooks_home;
 pub mod host_affinity;
 pub mod host_identity;
@@ -283,6 +291,17 @@ pub mod host_status;
 /// single-sourced (#14861). Each pass owns its own instance — a shared
 /// timestamp would let one pass suppress the other two.
 pub(crate) mod host_wide_cooldown;
+/// HTTP/1.1 request framing for the daemon's hand-rolled `TcpStream`
+/// listeners (the OTLP relay receiver and the egress proxy): one bounded head
+/// reader and one `Content-Length`/`chunked` body reader, so no listener's
+/// copy can drift behind another's (#16519).
+pub(crate) mod http1_frame;
+/// The daemon's one bridge from synchronous code to async HTTP (#15661): the
+/// runtime that synchronous callers of its outbound HTTP clients (fleet
+/// dispatch, the forge mirror) spawn their requests onto, and the class those
+/// clients log a transport error under. It is only built and spawned onto,
+/// never entered with `block_on`.
+pub(crate) mod http_bridge;
 pub mod hyperparams;
 pub mod idle_exit;
 pub mod inflight;
@@ -307,6 +326,10 @@ pub mod launch_record;
 pub mod launchd_env_drift;
 pub mod launchd_reload;
 pub mod limit_calibration;
+/// Test-only: spool `--list` output when stdout is a pipe, so nextest's
+/// discovery never finds the lib test binary stuck on a full pipe (#15553).
+#[cfg(all(test, target_os = "linux"))]
+mod list_pipe_spool;
 pub mod live_claim;
 /// Test-only: a `gh` stand-in prepended to `PATH` before `main`, failing the
 /// run on any spawn of the real `gh` (#10138).
@@ -320,6 +343,10 @@ pub mod mcp_tool_guard;
 pub mod merge_group_ci;
 pub mod merge_pr;
 pub mod observability;
+/// Rotation of the per-host Loom-managed OpenCode session store (#16376):
+/// `VACUUM INTO` an archive, verify it, and replace the live file only in a
+/// moment no process holds it. Rides the scheduled `worktree_reaper` tick.
+pub mod opencode_db_rotation;
 pub mod opencode_usage;
 pub mod operator_decision;
 pub mod operator_stop;
@@ -346,6 +373,7 @@ pub mod priority_pick;
 pub mod private_control_gate;
 pub mod proc_exec;
 pub mod promotion_author;
+pub mod prompt_modifier;
 pub mod provenance;
 pub mod quarantine_reconciliation;
 pub mod quarantine_stash_status;
@@ -393,14 +421,19 @@ pub mod runtime_launch;
 pub mod runtime_preference;
 #[cfg(test)]
 pub(crate) mod runtime_selection_test_support;
+/// Test-only gate for the Rust cache prune plan (#16319).
+#[cfg(test)]
+mod rust_cache_prune_tests;
 pub mod safehouse;
 pub mod scratch_reclaim;
+pub mod scratch_root_reaper;
 pub mod script_helpers;
 /// Content scan for credential-shaped values before commit/push (#9133).
 pub mod secret_scan;
 pub mod self_spawn_log;
 pub mod self_update;
 pub mod serve;
+pub mod session_filter;
 pub mod session_reconcile;
 pub mod session_status;
 pub mod shell_quote;
@@ -460,7 +493,8 @@ pub mod telemetry;
 pub mod telemetry_join;
 pub mod terminal;
 pub mod terminal_restore;
-/// Test-only hermetic git helpers shared by the orphan-stack test modules.
+/// Test-only hermetic git helpers shared by every in-crate test module that
+/// drives real repositories (see the module docs for what "hermetic" pins).
 #[cfg(test)]
 pub mod test_git_helpers;
 /// Test-only capturing logger (see module docs) — single-sourced so the crate's

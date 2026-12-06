@@ -211,8 +211,9 @@ pub fn canonical_drift_warn_line(d: &CanonicalDrift) -> String {
 
 /// The state one primary-refresh tick task keeps across ticks (#14223): the
 /// per-root `owner/repo` snapshot the credentials were resolved against
-/// (captured at startup by `daemon_service::credential_startup`), and the
-/// warn keys already logged once.
+/// (captured at startup by `daemon_service::credential_startup`, and grown
+/// by the roots bound at lookup time, #13306), and the warn keys already
+/// logged once.
 #[derive(Debug, Clone, Default)]
 pub struct DriftWatch {
     startup_roots: Vec<(PathBuf, String)>,
@@ -227,6 +228,18 @@ impl DriftWatch {
             startup_roots,
             warned: HashSet::new(),
         }
+    }
+
+    /// When the startup baseline is empty (the registry read failed at
+    /// startup, or no root had a GitHub remote), adopt `current` — an
+    /// authoritative snapshot — as the baseline. Returns whether it did, so
+    /// the caller skips drift detection for that tick (#14450).
+    pub fn adopt_baseline_if_unset(&mut self, current: &[(PathBuf, String)]) -> bool {
+        if !self.startup_roots.is_empty() || current.is_empty() {
+            return false;
+        }
+        self.startup_roots = current.to_vec();
+        true
     }
 
     /// The lines to log for `(key, line)` entries not warned yet, marking
@@ -253,6 +266,18 @@ impl DriftWatch {
             self.warned.remove(&owner_drift_warn_key(d));
         }
     }
+
+    /// Grow the baseline by the roots bound after startup (#13306), each
+    /// with the `owner/repo` it was bound for, so their `origin` is watched
+    /// like a startup-bound root's. A root already in the baseline keeps its
+    /// entry; idempotent, so the tick can call it with the whole list.
+    pub fn adopt(&mut self, bound: &[(PathBuf, String)]) {
+        for (root, nwo) in bound {
+            if !self.startup_roots.iter().any(|(r, _)| r == root) {
+                self.startup_roots.push((root.clone(), nwo.clone()));
+            }
+        }
+    }
 }
 
 /// The blocking per-tick check and cure, against the real registries and
@@ -263,7 +288,24 @@ fn check_blocking(
     script_path: &Path,
     watch: &mut DriftWatch,
 ) {
-    let current = cross_owner::managed_roots(workspace_root);
+    let (current, registry_loaded) = cross_owner::managed_roots(workspace_root);
+    // A failed registry read yields only the workspace-root fallback, which is
+    // not authoritative: comparing it (or forge-checking it) could report
+    // drift that is really a failed read. Skip the tick; the next one retries
+    // (#14450).
+    if !registry_loaded {
+        log::debug!("credential_preflight: owner-drift check skipped, registry unreadable");
+        return;
+    }
+    // A startup baseline captured from a failed read is empty; adopt the
+    // first authoritative snapshot instead of watching nothing for the whole
+    // process lifetime (#14450).
+    if watch.adopt_baseline_if_unset(&current) {
+        return;
+    }
+    // #13306: a workspace registered after startup is bound at lookup time,
+    // outside this baseline; adopt it so its `origin` is watched too.
+    watch.adopt(&super::roots_bound_at_lookup());
     let drift = detect_owner_drift(&watch.startup_roots, &current);
     if drift.is_empty() {
         // Canonical-name case, only when no owner drifted — a re-point

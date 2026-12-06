@@ -48,9 +48,20 @@
 //! read that fails yields the same answer it always did (`{}` for an issue, no
 //! commit messages), and a pass that cannot establish its facts changes
 //! nothing.
+//!
+//! # The observation replay (#15145)
+//!
+//! The same `run` is also driven asynchronously by the merge-observation
+//! pass, with `Inputs::merged_at` set. That caller — and only it — arms the
+//! branch close's reopened-after-merge gate: a human may already have acted
+//! on the merge (the close comment itself invites a reopen), so an
+//! observation replay must not close what they reopened, and an unreadable
+//! timeline returns [`Outcome::Defer`] (nothing done, retry later) rather
+//! than guessing. The synchronous shell protocol above is unchanged: it
+//! supplies no `merged_at`, so it never gates and never defers.
 
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use regex::bytes::Regex;
@@ -63,6 +74,7 @@ use super::partial_comment::{
 use super::partial_reset::{self, hold_from_json, IssueView, PreMerge, Step};
 use super::refs::partial_increment_refs;
 use crate::claim_reconciliation::gh_call;
+use crate::claim_reconciliation::pass_loop::merge_observation::reopened_after_merge;
 use crate::gh_invocation::{AccessIntent, GhInvocation};
 
 /// Last stdout line of a finished run.
@@ -97,6 +109,12 @@ pub struct Inputs {
     pub conflicted: String,
     /// `$PARTIAL_OPEN_BEFORE_MERGE`, space separated.
     pub open_before_merge: String,
+    /// The merge's `mergedAt` (RFC 3339), set only by the asynchronous
+    /// observation replay (`merge_observation`): it arms the branch close's
+    /// reopened-after-merge gate (#15145). `None` — the synchronous shell
+    /// caller, which runs before any human can have reacted to the merge —
+    /// never gates and never reads a timeline.
+    pub merged_at: Option<String>,
 }
 
 /// Facts the shell supplies once asked.
@@ -126,6 +144,12 @@ impl Need {
 pub enum Outcome {
     Need(Need),
     Done(Vec<Record>),
+    /// A fact the pass could not establish made it do nothing (#15145):
+    /// today only the observation-driven branch close's reopen timeline
+    /// being unreadable. The synchronous shell protocol never produces it
+    /// (its caller sets no `merged_at`, so the gate never runs) — the
+    /// observation caller leaves the pass unmarked and retries later.
+    Defer(Vec<Record>),
 }
 
 /// Everything the pass does to the outside world.
@@ -142,6 +166,11 @@ pub trait Host {
     fn helper(&self, func: &str, args: &[&str]) -> bool;
     /// `gh issue close <n> --repo <nwo> --reason completed --comment <body>`.
     fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool;
+    /// The issue's timeline JSON (`repos/<nwo>/issues/<n>/timeline`, label
+    /// and reopen events); `None` when unreadable. Consulted only by the
+    /// observation-driven branch close (its caller sets `Inputs::merged_at`)
+    /// — the synchronous shell path never reads it (#15145).
+    fn label_events(&self, repo: &str, issue: &str) -> Option<String>;
     /// The sign-off timestamp the audit comments carry.
     fn timestamp(&self) -> String;
 }
@@ -199,9 +228,29 @@ fn reset_one(issue: &str, inputs: &Inputs, host: &dyn Host, out: &mut Vec<Record
         conflicted: member(&inputs.conflicted, issue),
         open_before_merge: member(&inputs.open_before_merge, issue),
     };
+    let steps = partial_reset::plan(issue, pr, repo, &view, pre);
+    apply_partial_steps(issue, pr, repo, &issue_json, &steps, host, out);
+}
+
+/// Apply one planned partial-reset sequence — the reopen (#4569), the label
+/// swap and the two audit comments, in the retired shell's order.
+///
+/// Split out of [`reset_one`] so the merge-observation pass
+/// (`claim_reconciliation::pass_loop::merge_observation`, #14902) can plan
+/// with its own reconstructed pre-merge facts and still reuse this loop
+/// verbatim: one copy of the ordering that is load-bearing.
+pub(crate) fn apply_partial_steps(
+    issue: &str,
+    pr: &str,
+    repo: &str,
+    issue_json: &str,
+    steps: &[Step],
+    host: &dyn Host,
+    out: &mut Vec<Record>,
+) {
     let at = host.timestamp();
     let mut reopened = false;
-    for step in partial_reset::plan(issue, pr, repo, &view, pre) {
+    for step in steps {
         match step {
             Step::Info(m) => out.extend(m.split('\n').map(|l| rec("INFO", l))),
             Step::Warning(m) => out.extend(m.split('\n').map(|l| rec("WARNING", l))),
@@ -243,7 +292,7 @@ fn reset_one(issue: &str, inputs: &Inputs, host: &dyn Host, out: &mut Vec<Record
                         ),
                     ));
                     let body = if held.is_some() {
-                        let reason = hold_from_json(&issue_json).unwrap_or_default();
+                        let reason = hold_from_json(issue_json).unwrap_or_default();
                         partial_merged_held_comment(pr, reopened, &reason, &at)
                     } else {
                         partial_merged_comment(pr, reopened, &at)
@@ -318,6 +367,40 @@ fn branch_close_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome
     if host.issue_kind(&inputs.repo, issue) != "open" {
         return done(Vec::new());
     }
+    // The reopened-after-merge gate (#15145), observation replay only: the
+    // synchronous shell caller sets no `merged_at`, so its close is exactly
+    // what it was. A deliberate reopen after the merge must survive the
+    // replay — this pass's own close comment invites one — and an
+    // unreadable timeline skips the close rather than guess, the same fail
+    // direction `claim_predates_merge` has.
+    if let Some(merged_at) = inputs.merged_at.as_deref().filter(|s| !s.is_empty()) {
+        match reopened_after_merge(
+            &host.label_events(&inputs.repo, issue).unwrap_or_default(),
+            merged_at,
+        ) {
+            Some(false) => {}
+            Some(true) => {
+                return done(vec![rec(
+                    "INFO",
+                    format!(
+                        "Issue #{issue}: reopened after PR #{} merged — not closing it again (a \
+                         deliberate reopen is not this pass's to undo, #15145)",
+                        inputs.pr_number
+                    ),
+                )]);
+            }
+            None => {
+                return Outcome::Defer(vec![rec(
+                    "WARNING",
+                    format!(
+                        "Issue #{issue}: could not verify it was not reopened after PR #{}'s \
+                         merge — not closing it this pass (#15145)",
+                        inputs.pr_number
+                    ),
+                )]);
+            }
+        }
+    }
     let (pr, branch, repo) = (&inputs.pr_number, &inputs.pr_branch, &inputs.repo);
     let comment = format!(
         "Closing: PR #{pr} merged from `{branch}` without a closing keyword or a `Part of #{issue}` partial-increment reference, so this issue's work is delivered (#12615). If more work remains, reopen it and have the follow-up PR declare `Part of #{issue}`."
@@ -383,41 +466,117 @@ fn strip_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome {
 // The real host
 // ---------------------------------------------------------------------------
 
+/// The telemetry operation names a [`SystemHost`] books its forge calls
+/// under. One host serves both callers of these passes (#15641) — the
+/// `merge-pr post-merge-bookkeeping` verb and the daemon's merge-observation
+/// pass — and each keeps the names its `forge_call_stats` rows always had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BookkeepingOps {
+    issue_read: &'static str,
+    commits: &'static str,
+    issue_kind: &'static str,
+    timeline: &'static str,
+    issue_close: &'static str,
+}
+
+impl BookkeepingOps {
+    /// `merge-pr post-merge-bookkeeping`, the shell verb.
+    pub const POST_MERGE: Self = Self {
+        issue_read: "post_merge.issue_read",
+        commits: "post_merge.commits",
+        issue_kind: "post_merge.issue_kind",
+        timeline: "post_merge.timeline",
+        issue_close: "post_merge.issue_close",
+    };
+    /// The daemon's merge-observation pass (#14902).
+    pub const MERGED_OBS: Self = Self {
+        issue_read: "merged_obs.issue_read",
+        commits: "merged_obs.commits",
+        issue_kind: "merged_obs.issue_kind",
+        timeline: "merged_obs.timeline",
+        issue_close: "merged_obs.issue_close",
+    };
+}
+
 /// The live forge and the shell helper library.
+///
+/// Both callers of these passes use this one host (#15641), each bound to
+/// its own invocation context by its constructor — the way the worktree
+/// cleanup shares `post_merge_cleanup::SystemHost` (#14904).
 pub struct SystemHost {
     /// Path to `lib/forge-helpers.sh`.
-    pub forge_helpers: String,
+    forge_helpers: PathBuf,
+    ops: BookkeepingOps,
+    /// The `gh` program the facade runs.
+    gh_bin: PathBuf,
+    /// The working directory of the forge calls.
+    gh_cwd: PathBuf,
+    /// Whether a read names its repository ([`GhInvocation::reader_repo`]).
+    reader_repo: bool,
+    /// The working directory of the helper calls; `None` inherits the
+    /// caller's.
+    helper_cwd: Option<PathBuf>,
 }
 
-/// Run `gh <args…>` through the facade (#10089), booked under `op`.
-///
-/// The working directory is not a checkout of `repo`, so a read names it
-/// (`reader_repo`) or the facade cannot route it to a reader and sheds it.
-pub(crate) fn gh_inv(
-    op: &'static str,
-    intent: AccessIntent,
-    repo: &str,
-    args: &[&str],
-) -> GhInvocation {
-    let gh = crate::gh_invocation::gh_bin();
-    let inv = gh_call::inv(op, intent, Path::new(&gh), Path::new(".")).args(args);
-    if intent == AccessIntent::Read {
-        inv.reader_repo(repo)
-    } else {
-        inv
+impl SystemHost {
+    /// The `merge-pr post-merge-bookkeeping` verb: `gh` as the facade
+    /// resolves it, run from the caller's working directory.
+    ///
+    /// That directory is not a checkout of `repo`, so a read names it
+    /// (`reader_repo`) or the facade cannot route it to a reader and sheds
+    /// it.
+    pub fn for_merge_pr(forge_helpers: String) -> Self {
+        Self {
+            forge_helpers: PathBuf::from(forge_helpers),
+            ops: BookkeepingOps::POST_MERGE,
+            gh_bin: PathBuf::from(crate::gh_invocation::gh_bin()),
+            gh_cwd: PathBuf::from("."),
+            reader_repo: true,
+            helper_cwd: None,
+        }
     }
-}
 
-pub(crate) fn gh_stdout(op: &'static str, repo: &str, args: &[&str]) -> Option<String> {
-    gh_call::ok_stdout(gh_inv(op, AccessIntent::Read, repo, args))
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    /// The daemon's merge-observation pass: its `gh_bin` and the workspace
+    /// `root`, the checkout whose route serves the reads. The helper runs
+    /// from `root` and sources the `forge-helpers.sh` installed under it.
+    pub fn for_merge_observation(gh_bin: &Path, root: &Path) -> Self {
+        Self {
+            forge_helpers: root.join(".loom/scripts/lib/forge-helpers.sh"),
+            ops: BookkeepingOps::MERGED_OBS,
+            gh_bin: gh_bin.to_path_buf(),
+            gh_cwd: root.to_path_buf(),
+            reader_repo: false,
+            helper_cwd: Some(root.to_path_buf()),
+        }
+    }
+
+    /// Run `gh <args…>` through the facade (#10089), booked under `op`.
+    fn gh_inv(
+        &self,
+        op: &'static str,
+        intent: AccessIntent,
+        repo: &str,
+        args: &[&str],
+    ) -> GhInvocation {
+        let inv = gh_call::inv(op, intent, &self.gh_bin, &self.gh_cwd).args(args);
+        if intent == AccessIntent::Read && self.reader_repo {
+            inv.reader_repo(repo)
+        } else {
+            inv
+        }
+    }
+
+    fn gh_stdout(&self, op: &'static str, repo: &str, args: &[&str]) -> Option<String> {
+        gh_call::ok_stdout(self.gh_inv(op, AccessIntent::Read, repo, args))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
 }
 
 impl Host for SystemHost {
     fn read_issue(&self, repo: &str, issue: &str) -> String {
         let path = format!("repos/{repo}/issues/{issue}");
-        let o = gh_call::output(gh_inv(
-            "post_merge.issue_read",
+        let o = gh_call::output(self.gh_inv(
+            self.ops.issue_read,
             AccessIntent::Read,
             repo,
             &["api", &path],
@@ -436,7 +595,8 @@ impl Host for SystemHost {
 
     fn commit_messages(&self, repo: &str, pr: &str) -> String {
         let path = format!("repos/{repo}/pulls/{pr}/commits");
-        let Some(raw) = gh_stdout("post_merge.commits", repo, &["api", &path, "--paginate"]) else {
+        let Some(raw) = self.gh_stdout(self.ops.commits, repo, &["api", &path, "--paginate"])
+        else {
             return String::new();
         };
         // `--paginate` concatenates one JSON array per page.
@@ -454,7 +614,7 @@ impl Host for SystemHost {
 
     fn issue_kind(&self, repo: &str, issue: &str) -> String {
         let path = format!("repos/{repo}/issues/{issue}");
-        let Some(raw) = gh_stdout("post_merge.issue_kind", repo, &["api", &path]) else {
+        let Some(raw) = self.gh_stdout(self.ops.issue_kind, repo, &["api", &path]) else {
             return String::new();
         };
         match serde_json::from_str::<Value>(&raw) {
@@ -468,15 +628,24 @@ impl Host for SystemHost {
         }
     }
 
+    fn label_events(&self, repo: &str, issue: &str) -> Option<String> {
+        let path = format!("repos/{repo}/issues/{issue}/timeline?per_page=100");
+        let args = ["api", path.as_str(), "--paginate"];
+        self.gh_stdout(self.ops.timeline, repo, &args)
+    }
+
     fn helper(&self, func: &str, args: &[&str]) -> bool {
-        Command::new("bash")
-            .arg("-c")
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
             .arg(r#"source "$1" || exit 127; shift; "$@""#)
             .arg("_")
             .arg(&self.forge_helpers)
             .arg(func)
-            .args(args)
-            .stdin(Stdio::null())
+            .args(args);
+        if let Some(cwd) = &self.helper_cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -484,8 +653,8 @@ impl Host for SystemHost {
     }
 
     fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
-        gh_call::output(gh_inv(
-            "post_merge.issue_close",
+        gh_call::output(self.gh_inv(
+            self.ops.issue_close,
             AccessIntent::Write,
             repo,
             &[
@@ -510,20 +679,15 @@ impl Host for SystemHost {
 
 /// Print a finished run in the wrapper's line protocol.
 pub fn print_records(records: &[Record]) {
-    print_records_with(records, DONE);
-}
-
-/// [`print_records`] with an explicit terminator (shared by sibling verbs).
-pub fn print_records_with(records: &[Record], done: &str) {
     let mut out = std::io::stdout().lock();
     for (level, text) in records {
         for line in text.split('\n') {
             let _ = writeln!(out, "{level}\t{line}");
         }
     }
-    let _ = writeln!(out, "{done}");
+    let _ = writeln!(out, "{DONE}");
     let _ = out.flush();
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::merge_pr) mod tests;

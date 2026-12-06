@@ -102,8 +102,8 @@ use crate::workspace_registry::WorkspaceRegistry;
 // with the repo does not belong in this file (#8243).
 mod owned_paths;
 use owned_paths::{
-    BUILD_ARTIFACT_LOCKFILE_BASENAMES, INSTALLED_SURFACE_PREFIXES, INSTALL_METADATA_PATH,
-    LOOM_OWNED_PREFIXES,
+    BUILD_ARTIFACT_LOCKFILE_BASENAMES, INSTALLED_SURFACE_FILES, INSTALLED_SURFACE_PREFIXES,
+    INSTALL_METADATA_PATH, LOOM_OWNED_PREFIXES,
 };
 
 // `WorkspaceHealthStates::find` (#11565) lives in its own sibling module.
@@ -180,9 +180,6 @@ pub const DEFAULT_GATE_MAX_DEFER_SECS: u64 = 1800;
 /// #3749 schema example).
 pub const DEFAULT_BUILD_GATE_TIMEOUT_SECS: u64 = 600;
 
-/// Poll granularity while waiting for the gate command to finish.
-const GATE_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
 /// Max bytes of captured gate-command output retained for the red-detail log
 /// line (the *tail* is kept — the failing assertion is usually last).
 const MAX_OUTPUT_TAIL_BYTES: usize = 4096;
@@ -217,10 +214,10 @@ const MAX_STATUS_REASON_CHARS: usize = 240;
 /// Cheaply-checked halt flag shared between the gate loop (writer) and the
 /// [`crate::work_finder`] loop (reader).
 ///
-/// Modeled on [`crate::health_monitor::TmuxHealthState`]'s `Arc<Atomic*>`
-/// idiom: safe under concurrent access from the gate-check thread and the
-/// work-finder tick with no mutex. `halted == true` means "a `buildGate` run
-/// against `main` most recently failed — do not dispatch new work."
+/// `halted` is a plain `AtomicBool` behind the shared `Arc<MainHealthState>`:
+/// safe under concurrent access from the gate-check thread and the work-finder
+/// tick with no mutex. `halted == true` means "a `buildGate` run against `main`
+/// most recently failed — do not dispatch new work."
 pub struct MainHealthState {
     /// Whether autonomous dispatch is currently halted due to a **verified-red**
     /// `main` — a gate command that ran to completion and reported failure.
@@ -1007,10 +1004,7 @@ pub fn resolve_gate_load_threshold(repo_root: &Path) -> f64 {
 /// Env override for [`BUILD_GATE_MAX_DEFER_ENV`] — `None` unless set to a
 /// parseable value `> 0`.
 fn env_gate_max_defer_secs() -> Option<u64> {
-    std::env::var(BUILD_GATE_MAX_DEFER_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(BUILD_GATE_MAX_DEFER_ENV)
 }
 
 /// `buildGate.maxDeferSeconds` from config, filtered to `> 0`.
@@ -1281,9 +1275,7 @@ const CI_PROBE_RUN_LIMIT: usize = 30;
 /// [`GATE_CI_CORROBORATION_ENV`]).
 #[must_use]
 pub fn ci_corroboration_enabled() -> bool {
-    std::env::var(GATE_CI_CORROBORATION_ENV).map_or(true, |v| {
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    })
+    crate::env_flag::env_default_on(GATE_CI_CORROBORATION_ENV)
 }
 
 /// The forge's CI conclusion for one commit.
@@ -1514,8 +1506,11 @@ fn parse_gh_run_list(stdout: &str, sha: &str, ci_workflow: Option<&str>) -> CiVe
 
 /// Run `program args…` in `cwd`, capturing stdout, killing it after `timeout`.
 ///
-/// stdout goes to a temp file rather than a pipe for the same reason the gate
-/// command's does (no pipe-buffer deadlock while polling); stderr is discarded.
+/// Delegates to [`crate::proc_exec::run_bounded`] (#15001 slice B): stdout and
+/// stderr are piped and drained concurrently, so output volume can never look
+/// like a hang (which is why the old temp-file workaround from #4005 is gone),
+/// and the deadline terminates the child's whole process group, so descendants
+/// do not outlive it. stderr is drained but discarded.
 ///
 /// `pub(crate)` (rather than private) so [`crate::credential_preflight`] can
 /// reuse the same bounded-subprocess helper for its `gh auth status` probe
@@ -1526,43 +1521,25 @@ pub(crate) fn run_capture_with_timeout(
     cwd: &Path,
     timeout: Duration,
 ) -> std::result::Result<String, String> {
-    let log_path =
-        std::env::temp_dir().join(format!("loom-gate-ci-probe-{}.json", uuid::Uuid::new_v4()));
-    let out_file = std::fs::File::create(&log_path)
-        .map_err(|e| format!("could not create probe output file: {e}"))?;
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&log_path);
-            format!("could not spawn `{program}`: {e}")
-        })?;
-
-    let start = Instant::now();
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                break std::fs::read_to_string(&log_path)
-                    .map_err(|e| format!("could not read probe output: {e}"));
-            }
-            Ok(Some(status)) => break Err(format!("`{program}` exited with {status}")),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(format!("`{program}` timed out after {}s", timeout.as_secs()));
-                }
-                std::thread::sleep(GATE_POLL_INTERVAL);
-            }
-            Err(e) => break Err(format!("could not poll `{program}`: {e}")),
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).stdin(Stdio::null());
+    match crate::proc_exec::run_bounded(cmd, timeout) {
+        Ok(crate::proc_exec::Completion::Exited(out)) if out.status.success() => {
+            String::from_utf8(out.stdout).map_err(|e| format!("could not read probe output: {e}"))
         }
-    };
-    let _ = std::fs::remove_file(&log_path);
-    result
+        Ok(crate::proc_exec::Completion::Exited(out)) => {
+            Err(format!("`{program}` exited with {}", out.status))
+        }
+        Ok(crate::proc_exec::Completion::TimedOut { .. }) => {
+            Err(format!("`{program}` timed out after {}s", timeout.as_secs()))
+        }
+        Err(crate::proc_exec::ExecError::Spawn(e)) => {
+            Err(format!("could not spawn `{program}`: {e}"))
+        }
+        Err(crate::proc_exec::ExecError::Collect(e)) => {
+            Err(format!("could not read probe output: {e}"))
+        }
+    }
 }
 
 /// The concrete [`GateRunner`]: syncs the workspace to `origin/main`, then shells
@@ -2208,13 +2185,21 @@ pub(crate) fn run_gate_tick_with_fns(
     Some(outcome)
 }
 
-/// If `path` falls under one of [`INSTALLED_SURFACE_PREFIXES`], return its
-/// `defaults/`-relative source counterpart path. `defaults/` source paths
-/// themselves are deliberately **not** in the mapping's domain — this only
-/// ever maps *installed* copies to their source, never the reverse, so a
-/// dirty `defaults/docs/x.md` (an operator editing the source directly)
-/// never matches here and stays non-ignorable.
+/// If `path` is one of [`INSTALLED_SURFACE_FILES`], or falls under one of
+/// [`INSTALLED_SURFACE_PREFIXES`], return its `defaults/`-relative source
+/// counterpart path. An exact entry is answered before the prefixes are
+/// tried. `defaults/` source paths themselves are deliberately **not** in
+/// the mapping's domain — this only ever maps *installed* copies to their
+/// source, never the reverse, so a dirty `defaults/docs/x.md` (an operator
+/// editing the source directly) never matches here and stays
+/// non-ignorable.
 fn installed_surface_defaults_counterpart(path: &str) -> Option<String> {
+    if let Some((_, defaults)) = INSTALLED_SURFACE_FILES
+        .iter()
+        .find(|(installed, _)| path == *installed)
+    {
+        return Some((*defaults).to_string());
+    }
     INSTALLED_SURFACE_PREFIXES
         .iter()
         .find_map(|(installed, defaults)| {
@@ -2611,92 +2596,47 @@ fn run_command_with_timeout(
     timeout: Duration,
     build_slot_held: bool,
 ) -> GateOutcome {
-    use std::fs::File;
-
-    let log_path =
-        std::env::temp_dir().join(format!("loom-main-health-gate-{}.log", uuid::Uuid::new_v4()));
-    let out_file = match File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => {
-            return GateOutcome::unevaluated(
-                UnevaluatedClass::SpawnFailure,
-                format!(
-                    "failed to create gate output file {}: {e}; main was NOT evaluated",
-                    log_path.display()
-                ),
-            );
-        }
-    };
-    let err_file = match out_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return GateOutcome::unevaluated(
-                UnevaluatedClass::SpawnFailure,
-                format!("failed to clone gate output file handle: {e}; main was NOT evaluated"),
-            );
-        }
-    };
-
-    let mut child = match Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
         .env(crate::build_slot::BUILD_SLOT_HELD_ENV, if build_slot_held { "1" } else { "0" })
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(err_file))
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return GateOutcome::unevaluated(
-                UnevaluatedClass::SpawnFailure,
-                format!("failed to spawn gate command '{command}': {e}; main was NOT evaluated"),
-            );
-        }
-    };
+        .stdin(Stdio::null());
 
     let start = Instant::now();
-    let outcome = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
+    match crate::proc_exec::run_bounded_to_file(cmd, timeout, "loom-main-health-gate-") {
+        Ok(out) => match out.completion() {
+            crate::proc_exec::FileCompletion::Exited(status) => {
                 if status.success() {
-                    break GateOutcome::Green {
+                    GateOutcome::Green {
                         elapsed: start.elapsed(),
-                    };
+                    }
+                } else {
+                    let tail = read_output_tail(out.path());
+                    classify_failed_exit(command, &status, &tail)
                 }
-                let tail = read_output_tail(&log_path);
-                break classify_failed_exit(command, &status, &tail);
             }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let tail = read_output_tail(&log_path);
-                    break GateOutcome::unevaluated(
-                        UnevaluatedClass::Timeout,
-                        format!(
-                            "gate command '{command}' timed out after {}s and was killed; main was NOT evaluated{}",
-                            timeout.as_secs(),
-                            format_tail(&tail)
-                        ),
-                    );
-                }
-                std::thread::sleep(GATE_POLL_INTERVAL);
+            crate::proc_exec::FileCompletion::TimedOut => {
+                let tail = read_output_tail(out.path());
+                GateOutcome::unevaluated(
+                    UnevaluatedClass::Timeout,
+                    format!(
+                        "gate command '{command}' timed out after {}s and was killed; main was NOT evaluated{}",
+                        timeout.as_secs(),
+                        format_tail(&tail)
+                    ),
+                )
             }
-            Err(e) => {
-                break GateOutcome::unevaluated(
-                    UnevaluatedClass::SpawnFailure,
-                    format!("failed to poll gate command '{command}': {e}; main was NOT evaluated"),
-                );
-            }
-        }
-    };
-
-    let _ = std::fs::remove_file(&log_path);
-    outcome
+        },
+        Err(crate::proc_exec::ExecError::Spawn(e)) => GateOutcome::unevaluated(
+            UnevaluatedClass::SpawnFailure,
+            format!("failed to spawn gate command '{command}': {e}; main was NOT evaluated"),
+        ),
+        Err(crate::proc_exec::ExecError::Collect(e)) => GateOutcome::unevaluated(
+            UnevaluatedClass::SpawnFailure,
+            format!("failed to poll gate command '{command}': {e}; main was NOT evaluated"),
+        ),
+    }
 }
 
 /// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of the gate's captured output.
@@ -2857,9 +2797,7 @@ where
 /// env > config > default).
 #[must_use]
 pub fn enabled() -> bool {
-    std::env::var(MAIN_HEALTH_GATE_ENABLE_ENV).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    crate::env_flag::env_flag(MAIN_HEALTH_GATE_ENABLE_ENV).unwrap_or(false)
 }
 
 /// The subset of `.loom/config.json → autonomous.mainHealthGate` this module
@@ -2944,10 +2882,9 @@ pub fn resolve_ci_workflow(repo_root: &Path) -> Option<String> {
 /// letting a repo enable the gate entirely from committed config.
 #[must_use]
 pub fn resolve_enabled(config: &AutonomousGateConfig) -> bool {
-    if let Ok(v) = std::env::var(MAIN_HEALTH_GATE_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(MAIN_HEALTH_GATE_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve whether the work-finder suppresses dispatch into a root while its
@@ -2959,11 +2896,8 @@ pub fn resolve_enabled(config: &AutonomousGateConfig) -> bool {
 /// env-master-switch shape.
 #[must_use]
 pub fn resolve_suppress_dispatch_during_gate(config: &AutonomousGateConfig) -> bool {
-    if let Ok(v) = std::env::var(MAIN_HEALTH_GATE_SUPPRESS_DISPATCH_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config
-        .suppress_dispatch_during_gate
+    crate::env_flag::env_flag(MAIN_HEALTH_GATE_SUPPRESS_DISPATCH_ENV)
+        .or(config.suppress_dispatch_during_gate)
         .unwrap_or(DEFAULT_SUPPRESS_DISPATCH_DURING_GATE)
 }
 
@@ -2987,14 +2921,10 @@ pub fn effective_enabled(repo_root: &Path) -> bool {
 /// falls back to the default.
 #[must_use]
 pub fn resolve_interval() -> Duration {
-    std::env::var(MAIN_HEALTH_GATE_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .map_or_else(
-            || Duration::from_secs(DEFAULT_MAIN_HEALTH_GATE_INTERVAL_SECS),
-            Duration::from_secs,
-        )
+    crate::env_flag::env_positive(MAIN_HEALTH_GATE_INTERVAL_ENV).map_or_else(
+        || Duration::from_secs(DEFAULT_MAIN_HEALTH_GATE_INTERVAL_SECS),
+        Duration::from_secs,
+    )
 }
 
 // ============================================================================
@@ -3113,14 +3043,11 @@ pub fn spawn_multi_main_health_gate_task(
 
             // Resolve the current workspace set fresh each tick so registry edits
             // (`workspace add|remove`) are hot-applied without a daemon restart.
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "main_health_gate: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "main_health_gate",
+                module_path!(),
+                &fallback_root,
+            );
 
             for root in roots {
                 // Per-root enablement (env > config > default). The env master

@@ -1,6 +1,8 @@
+use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 #[derive(clap::Subcommand)]
@@ -24,6 +26,15 @@ pub enum WorkerCommand {
         #[arg(long)]
         issue: Option<u64>,
     },
+    /// Report this binary's launch-path capabilities as read-only JSON
+    /// (#15397): today, whether it can run the sealed-registration trust
+    /// path. A host asks the RUNNING container this before admitting
+    /// `Trust::Sealed` for it, because a private session's image does not
+    /// roll with the host daemon (#14112); an older image's binary refuses
+    /// the unknown subcommand, which the host reads as unsupported.
+    /// `bundle::Report` and `CONTROL_VERSION` stay unchanged, so older hosts
+    /// and healthy `recorded`-trust v2 containers are unaffected.
+    Capabilities,
     /// Refuse unsupported host execution from private workers.
     CheckHostJob,
     /// Validate direct adapter entry before any host Codex probe or launch.
@@ -54,6 +65,25 @@ pub enum WorkerCommand {
     },
 }
 
+/// The capability report `private-workspace capabilities` prints (#15397).
+/// Field-shaped for forward compatibility: a host reads the fields it knows
+/// and treats anything it cannot parse — or a binary that refuses the
+/// subcommand outright — as absent, which fails closed to "unsupported".
+#[derive(Serialize)]
+struct Capabilities {
+    /// This binary runs the sealed-registration launch path (#14181): it
+    /// vets the profile's controls and the clone's project layers
+    /// in-container and passes Codex the trust waiver, so a host may admit
+    /// `Trust::Sealed` for a guarded role on this image.
+    sealed_trust: bool,
+}
+
+/// This binary's own capabilities. Nothing here probes the environment:
+/// the answer is a property of the code the container is already running.
+fn capabilities() -> Capabilities {
+    Capabilities { sealed_trust: true }
+}
+
 #[derive(clap::Args)]
 pub struct PrepareArgs {
     #[arg(long)]
@@ -70,6 +100,12 @@ pub struct PrepareArgs {
     /// cloned at `<volume>/work/<slug>`. Absent: the legacy `<volume>/repo`.
     #[arg(long)]
     pub slug: Option<String>,
+    /// The read-only origin object mirror this clone borrows published
+    /// objects through (#14680): `MIRRORS/<slug>/objects`, bound by the host
+    /// and recorded in the container's mount inventory. Absent: the clone
+    /// keeps fully private Git objects.
+    #[arg(long)]
+    pub mirror_objects: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -160,6 +196,9 @@ impl WorkerCommand {
             Self::Snapshot { issue } => {
                 println!("{}", serde_json::to_string(&export::snapshot(issue)?)?)
             }
+            Self::Capabilities => {
+                println!("{}", serde_json::to_string(&capabilities())?)
+            }
             Self::CheckHostJob => worker_setup::check_host_job()?,
             Self::CheckAdapter { profile } => {
                 adapter::check_environment()?;
@@ -230,7 +269,21 @@ fn helper_cause(stderr: &[u8]) -> Option<&'static str> {
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let result = Command::new("git")
+    git_envs(root, args, &[], &[])
+}
+
+/// [`git`] with variables added on and removed from the child (#14935): a
+/// relay-routed read adds its `GIT_CONFIG_*` route and strips the exec's
+/// installation token, so the credential class of the Git process is the
+/// route's alone.
+fn git_envs(
+    root: &Path,
+    args: &[&str],
+    add: &[(String, String)],
+    strip: &[&str],
+) -> Result<String> {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args([
@@ -241,9 +294,14 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .context("start workspace Git operation")?;
+        .stdin(Stdio::null());
+    for (name, value) in add {
+        command.env(name, value);
+    }
+    for name in strip {
+        command.env_remove(name);
+    }
+    let result = command.output().context("start workspace Git operation")?;
     if !result.status.success() {
         // Neither URLs nor Git's stderr are emitted: a configured helper may
         // include a secret in its own diagnostic. Preserve the clone in place.
@@ -259,6 +317,20 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
         );
     }
     String::from_utf8(result.stdout).context("workspace Git returned invalid text")
+}
+
+/// The Git child shape a relay-routed preparation read uses (#14935): the
+/// same argv and helper contract as [`git`], over the route's environment
+/// (see `git_relay::git_read`). The canonical-origin check and every other
+/// invocation stay unwritten by the route, so they keep seeing the clone as
+/// it is recorded.
+pub(super) fn git_routed(
+    root: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    strip: &[&str],
+) -> Result<String> {
+    git_envs(root, args, env, strip)
 }
 
 /// What one `prepare` resolved, plus the finished-PR linked worktrees its
@@ -306,7 +378,7 @@ pub(super) fn prepare_response(
 }
 
 pub(super) fn prepare(root: &Path, args: &PrepareArgs) -> Result<PrepareOutcome, PrepareFailure> {
-    prepare_with_pr_lookup(root, args, &finished_pr)
+    prepare_with_pr_lookup(root, args, &finished_pr, &crate::forge_etag_store::host_tmp_base())
 }
 
 /// The real lookup uses the credentials that the host already scopes to this
@@ -315,11 +387,68 @@ pub(super) fn prepare_with_pr_lookup(
     root: &Path,
     args: &PrepareArgs,
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
+    temp_base: &Path,
+) -> Result<PrepareOutcome, PrepareFailure> {
+    // #14935: the exec's relay route, adopted only when the daemon proved
+    // one. A violated contract is a refusal, never a silent direct fetch.
+    let relay = match RelayRead::from_env_for(&args.repository, &|name| std::env::var_os(name)) {
+        Ok(relay) => relay,
+        Err(error) => {
+            return Err(PrepareFailure {
+                error: anyhow::Error::msg(error),
+                reaped: Vec::new(),
+            });
+        }
+    };
+    prepare_with_relay(root, args, has_finished_pr, temp_base, relay.as_ref())
+}
+
+/// [`prepare_with_pr_lookup`] with the relay route injected (tests); the
+/// production path adopts it from the exec's environment.
+pub(super) fn prepare_with_relay(
+    root: &Path,
+    args: &PrepareArgs,
+    has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
+    temp_base: &Path,
+    relay: Option<&RelayRead>,
 ) -> Result<PrepareOutcome, PrepareFailure> {
     let mut reaped = Vec::new();
-    match prepare_revision(root, args, has_finished_pr, &mut reaped) {
+    match prepare_revision(root, args, has_finished_pr, temp_base, &mut reaped, relay) {
         Ok(revision) => Ok(PrepareOutcome { revision, reaped }),
         Err(error) => Err(PrepareFailure { error, reaped }),
+    }
+}
+
+/// The directory [`require_writable_temp`] probes in: private (0700), unique
+/// per call (#16056 — a path keyed on the pid alone is one path for every
+/// concurrent caller in a process, and two of them remove or recreate each
+/// other's probe), and removed when the handle is dropped.
+fn temp_probe(temp_base: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("loom-temp-probe-")
+        // `tempfile` 3.27 creates with the process default unless told
+        // otherwise, which a umask of 022 makes world-readable.
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(temp_base)
+}
+
+/// Probe that [`temp_base`] can hold a private directory and a file in it
+/// (#14929). A full or read-only seat temp dir previously surfaced as a
+/// misleading `workspace Git fetch failed (…128)` or dirty-clone refusal;
+/// refusing here names the actual cause before any clone work is touched,
+/// and no Loom state directory is ever created in the job's working
+/// directory as a fallback (the resolved base stays absolute — see
+/// [`crate::forge_etag_store::host_tmp_base`]).
+fn require_writable_temp(temp_base: &Path) -> Result<()> {
+    let probed =
+        temp_probe(temp_base).and_then(|probe| std::fs::write(probe.path().join("writable"), b""));
+    match probed {
+        Ok(()) => Ok(()),
+        Err(error) => bail!(
+            "{SEAT_TEMP_UNWRITABLE_REASON}: resolved temp directory {} is not writable ({error}); \
+             reclaim the seat's temp space (caches belong on its cache volume) before retrying",
+            temp_base.display()
+        ),
     }
 }
 
@@ -327,11 +456,25 @@ fn prepare_revision(
     root: &Path,
     args: &PrepareArgs,
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
+    temp_base: &Path,
     reaped: &mut Vec<String>,
+    relay: Option<&RelayRead>,
 ) -> Result<String> {
     valid_base(&args.base)?;
+    require_writable_temp(temp_base)?;
     if args.account.is_empty() || args.container_id.is_empty() {
         bail!("workspace account and container identity are required");
+    }
+    // Before any mutation: a mirror path may only ever be this repository's
+    // own canonical mirror location, never another repository's or an
+    // arbitrary objects directory (#14680).
+    if let Some(objects) = &args.mirror_objects {
+        if mirror_alternate(&args.repository).as_deref() != Some(objects.as_str()) {
+            bail!(
+                "object mirror {objects} is not this repository's own read-only origin mirror; \
+                 refusing to borrow another repository's objects"
+            );
+        }
     }
     let root = root.canonicalize()?;
     let (repo, record, staging) = match &args.slug {
@@ -368,6 +511,13 @@ fn prepare_revision(
         save(&record, &identity)?;
         identity
     };
+    // Whether THIS call performed the clone: a clone we just made carries no
+    // work yet, so its alternates file is ours to normalize rather than a
+    // foreign one to refuse (#14680).
+    let fresh_clone = match &staging {
+        Some(_) => repo.symlink_metadata().is_err(),
+        None => !repo.exists(),
+    };
     if let Some(staging) = &staging {
         if repo.symlink_metadata().is_err() {
             // A staging directory is only ever a clone that never completed:
@@ -375,40 +525,31 @@ fn prepare_revision(
             // no work and is safe to discard (a ready clone is never staged).
             discard_staging(staging)?;
             let relative = staging.strip_prefix(&root)?.to_string_lossy().into_owned();
-            git(
+            git_relay::git_read(
                 &root,
-                &[
-                    "clone",
-                    "--no-local",
-                    "--no-hardlinks",
-                    "--",
-                    &args.repository,
-                    &relative,
-                ],
+                &clone_args(&args.repository, &relative, args.mirror_objects.as_deref())?,
+                relay,
+                &args.repository,
             )?;
             // The ready path appears only once the clone is complete.
             std::fs::rename(staging, &repo)?;
         }
     } else if !repo.exists() {
-        git(
+        git_relay::git_read(
             &root,
-            &[
-                "clone",
-                "--no-local",
-                "--no-hardlinks",
-                "--",
-                &args.repository,
-                "repo",
-            ],
+            &clone_args(&args.repository, "repo", args.mirror_objects.as_deref())?,
+            relay,
+            &args.repository,
         )?;
     }
+    let borrow = args.mirror_objects.clone();
     if !repo.join(".git").is_dir()
         || repo.canonicalize()? != repo
         || repo.join(".git").canonicalize()? != repo.join(".git")
-        || repo.join(".git/objects/info/alternates").exists()
     {
-        bail!("workspace must own a real clone and private Git objects, without symlinks or alternates");
+        bail!("workspace must own a real clone and private Git objects, without symlinks");
     }
+    verify_alternates(&repo, args.mirror_objects.as_deref())?;
     private_metadata(&repo.join(".git"))?;
     if Path::new(git(&repo, &["rev-parse", "--show-toplevel"])?.trim()).canonicalize()? != repo {
         bail!("workspace clone is not its own independent Git root");
@@ -416,7 +557,15 @@ fn prepare_revision(
     if git(&repo, &["remote", "get-url", "origin"])?.trim() != args.repository {
         bail!("private clone origin changed; preserve work and restore its verified identity");
     }
-    git(&repo, &["fetch", "--prune", "origin"])?;
+    // A fresh clone borrows from its mirror: normalize the alternate git
+    // wrote (or establish it), then shed the local copies. An existing clone
+    // migrates in place through the same idempotent step, keeping every ref,
+    // the index, linked worktrees and unpublished commits (#14680).
+    if let Some(objects) = borrow {
+        borrow_published(&repo, &objects, fresh_clone)?;
+    }
+    git_relay::git_read(&repo, &["fetch", "--prune", "origin"], relay, &args.repository)?;
+    restore_evicted_tree(&repo)?;
     reap_finished_worktrees(&root, &repo, &args.repository, has_finished_pr, reaped)?;
     clean_worktrees(&root, &repo, &args.account)?;
     // Unpublished commits are only stranded when no branch names them:
@@ -513,13 +662,139 @@ fn prepare_revision(
     Ok(revision)
 }
 
+/// The `git clone` argument list, borrowing from the origin object mirror
+/// when one is bound (#14680): `--reference-if-able` names the mirror's own
+/// directory so a fresh clone announces the mirror's objects as haves and
+/// starts life with the alternate already in place. A reference git cannot
+/// use is skipped with a warning, and [`borrow_published`] below establishes
+/// or refuses the alternate regardless of what git wrote.
+fn clone_args<'a>(
+    repository: &'a str,
+    dest: &'a str,
+    mirror: Option<&'a str>,
+) -> Result<Vec<&'a str>> {
+    let mut args = vec!["clone", "--no-local", "--no-hardlinks"];
+    if let Some(objects) = mirror {
+        let reference = Path::new(objects)
+            .parent()
+            .context("object mirror path has no repository directory")?;
+        args.push("--reference-if-able");
+        args.push(
+            reference
+                .to_str()
+                .context("object mirror path is not valid UTF-8")?,
+        );
+    }
+    args.extend(["--", repository, dest]);
+    Ok(args)
+}
+
+/// The one alternate shape a clone may carry (#14680): no
+/// alternate at all (a private clone, always supported), or exactly the
+/// mirror objects path the caller authorized for THIS repository. Anything
+/// else — a second entry, a wrong path, an alternate with no authorized
+/// mirror — is refused, preserving the work in place. The caller decides
+/// what is authorized: preparation passes the mirror the host bound (or
+/// `None`, refusing every alternate), admission passes the repository's
+/// canonical mirror path.
+pub(super) fn verify_alternates(repo: &Path, mirror: Option<&str>) -> Result<()> {
+    let file = repo.join(".git/objects/info/alternates");
+    let content = match std::fs::read_to_string(&file) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(expected) = mirror else {
+        bail!(
+            "workspace must own a real clone and private Git objects; its object alternate is \
+             not authorized for this session (a clone that already borrows needs its mirror \
+             bind back: restore the mirror, or re-enable accounts.session.objectMirrors)"
+        );
+    };
+    if content.lines().count() > 1 || content.trim() != expected {
+        bail!(
+            "workspace must own a real clone and private Git objects; its object alternate must \
+             name exactly this repository's read-only origin mirror"
+        );
+    }
+    Ok(())
+}
+
+/// Marker recording that a clone finished borrowing from its mirror: present
+/// together with a matching alternates file, it makes re-preparation skip
+/// straight past the migration; absent (an interrupted migration), the whole
+/// idempotent step simply runs again.
+const MIRROR_MIGRATED: &str = ".git/objects/info/loom-migrated";
+
+/// Make `repo` borrow its repository's published objects from the mirror at
+/// `objects`, shedding the local copies (#14680). Every step is idempotent
+/// and ordered so an interruption is retried safely: the alternate is
+/// verified and written first, `repack -a -d -l` then rewrites only the
+/// local store (`-l` never pulls borrowed objects back in) and drops the
+/// local duplicates, and `fsck --full` proves object connectivity through
+/// the borrowed store before the completion marker is written.
+///
+/// `fresh`: the caller performed the clone in this same call, so git's own
+/// `--reference-if-able` output is normalized rather than treated as
+/// foreign. Any other pre-existing alternate content is refused, never
+/// overwritten.
+pub(super) fn borrow_published(repo: &Path, objects: &str, fresh: bool) -> Result<()> {
+    let alternates = repo.join(".git/objects/info/alternates");
+    let current = std::fs::read_to_string(&alternates).ok();
+    let settled = current.as_deref().is_some_and(|c| c.trim() == objects)
+        && std::fs::read_to_string(repo.join(MIRROR_MIGRATED))
+            .map(|m| m.trim() == objects)
+            .unwrap_or(false);
+    if settled {
+        return Ok(());
+    }
+    if let Some(current) = &current {
+        if !(fresh || current.trim() == objects) {
+            bail!(
+                "private clone carries a foreign object alternate; retain it for recovery \
+                 instead of re-pointing it"
+            );
+        }
+    }
+    // Verify the alternate BEFORE repacking against it: a missing, symlinked
+    // or indirect mirror must refuse the migration, not strand the clone.
+    let mirror = Path::new(objects);
+    let metadata = std::fs::symlink_metadata(mirror)
+        .with_context(|| format!("origin object mirror {objects} is not mounted"))?;
+    if !metadata.is_dir()
+        || mirror
+            .canonicalize()
+            .with_context(|| format!("origin object mirror {objects} is not a real directory"))?
+            != mirror
+    {
+        bail!("origin object mirror {objects} must be a real directory, not a link");
+    }
+    if mirror.join("info/alternates").exists() {
+        bail!("origin object mirror {objects} carries its own alternates; indirect mirrors are refused");
+    }
+    std::fs::create_dir_all(
+        alternates
+            .parent()
+            .context("alternates file has no parent directory")?,
+    )?;
+    std::fs::write(&alternates, format!("{objects}\n"))?;
+    // Local-only repack: borrowed objects stay borrowed, local duplicates of
+    // published objects are dropped, and unpublished work stays local.
+    git(repo, &["repack", "-a", "-d", "-l"])?;
+    // Connectivity through the borrowed store is the migration's proof:
+    // every ref of this clone must resolve through mirror + local objects.
+    git(repo, &["fsck", "--full"])?;
+    std::fs::write(repo.join(MIRROR_MIGRATED), format!("{objects}\n"))?;
+    Ok(())
+}
+
 /// Worktree HEADs (the main checkout included) whose detached HEAD carries
 /// commits no ref of `origin` reaches: preparation could leave them unnamed.
 pub(super) fn stranded_heads(repo: &Path) -> Result<Vec<DetachedWork>> {
     let mut stranded = Vec::new();
     for worktree in worktrees(repo)? {
-        // `rev-parse --abbrev-ref HEAD` answers `HEAD` only when detached.
-        if git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim() != "HEAD" {
+        // `current_branch` answers `None` only when detached.
+        if current_branch(&worktree)?.is_some() {
             continue;
         }
         let ahead = ahead_of_origin(&worktree, "HEAD")?;
@@ -544,7 +819,7 @@ pub(super) fn holding_worktree(repo: &Path, branch: &str) -> Result<Option<PathB
         if worktree.canonicalize()? == main {
             continue;
         }
-        if git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim() == branch {
+        if current_branch(&worktree)?.as_deref() == Some(branch) {
             return Ok(Some(worktree));
         }
     }
@@ -592,16 +867,41 @@ pub(super) fn held_branch_refusal(
     Ok(message)
 }
 
+/// Every local branch of `repo` as `(full ref, branch name)`, enumerated by
+/// full refname with the single `refs/heads/` prefix stripped once: PR-fetch
+/// residue (`refs/<name>`, `refs/remotes/<name>`) cannot shorten
+/// `refs/heads/<name>` into the non-name `heads/<name>` the way
+/// `%(refname:short)` does (#15027).
+fn local_branch_refs(repo: &Path) -> Result<Vec<(String, String)>> {
+    let refs = git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads/"])?;
+    Ok(refs
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            r.strip_prefix("refs/heads/")
+                .map(|name| (r.to_owned(), name.to_owned()))
+        })
+        .collect())
+}
+
+/// The branch checked out at `path`, or `None` when detached. `git branch
+/// --show-current` prints the true name where `rev-parse --abbrev-ref HEAD`
+/// shortens a residue-shadowed branch to `heads/<name>` (#15027).
+pub(super) fn current_branch(path: &Path) -> Result<Option<String>> {
+    let name = git(path, &["branch", "--show-current"])?.trim().to_owned();
+    Ok((!name.is_empty()).then_some(name))
+}
+
 /// Every local branch with commits no remote-tracking ref of `origin`
 /// reaches, with its ahead count.
 pub(super) fn unpublished_branches(repo: &Path) -> Result<Vec<UnpublishedBranch>> {
-    let names = git(repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
     let mut unpublished = Vec::new();
-    for name in names.lines().map(str::trim).filter(|name| !name.is_empty()) {
-        let ahead = ahead_of_origin(repo, &format!("refs/heads/{name}"))?;
+    for (full_ref, name) in local_branch_refs(repo)? {
+        let ahead = ahead_of_origin(repo, &full_ref)?;
         if ahead > 0 {
             unpublished.push(UnpublishedBranch {
-                branch: name.to_owned(),
+                branch: name,
                 ahead,
             });
         }
@@ -725,9 +1025,9 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
     }
     if !scope.is_empty() {
-        let local = git(&repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+        let local = local_branch_refs(&repo)?;
         for name in &scope {
-            if !local.lines().any(|line| line.trim() == name) {
+            if !local.iter().any(|(_, local)| local == name) {
                 outcome.ignored.push(name.clone());
             }
         }
@@ -777,10 +1077,178 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
             outcome.discarded.push(name.clone());
         }
     }
-    outcome.branches = unpublished_branches(&repo)?;
-    outcome.detached = stranded_heads(&repo)?;
-    outcome.dirty_worktrees = dirty_worktrees(root, &repo)?;
+    let remaining = inspect_recoverable_work(root, &repo)?;
+    outcome.branches = remaining.branches;
+    outcome.detached = remaining.detached;
+    outcome.dirty_worktrees = remaining.dirty_worktrees;
     Ok(outcome)
+}
+
+/// The clone-level unpublished/dirty state `accounts session recover` reports
+/// (#14030, #14458) and `seat-reclaim` consults before evicting an idle
+/// clone's working tree (#16005).
+pub(super) struct CloneRecoverableWork {
+    pub(super) branches: Vec<UnpublishedBranch>,
+    pub(super) detached: Vec<DetachedWork>,
+    pub(super) dirty_worktrees: Vec<DirtyWorktree>,
+}
+
+pub(super) fn inspect_recoverable_work(root: &Path, repo: &Path) -> Result<CloneRecoverableWork> {
+    Ok(CloneRecoverableWork {
+        branches: unpublished_branches(repo)?,
+        detached: stranded_heads(repo)?,
+        dirty_worktrees: dirty_worktrees(root, repo)?,
+    })
+}
+
+/// Marker recording that `seat-reclaim` evicted this clone's working tree
+/// while keeping `.git` (#16005). Stored as a regular file under `.git/info/`
+/// (never a symlink, preserving [`private_metadata`]).
+pub(super) const TREE_EVICTED_MARKER: &str = ".git/info/loom-tree-evicted";
+
+pub(super) fn is_tree_evicted(repo: &Path) -> bool {
+    repo.join(TREE_EVICTED_MARKER).is_file()
+}
+
+/// Re-materialize an idle clone's working tree if `seat-reclaim` evicted it
+/// (#16005). Restores tracked files from `HEAD` without touching untracked
+/// files, then clears the marker before [`clean_worktrees`] runs.
+fn restore_evicted_tree(repo: &Path) -> Result<()> {
+    if !is_tree_evicted(repo) {
+        return Ok(());
+    }
+    if git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        git(repo, &["checkout", "--force", "HEAD"])?;
+    }
+    match std::fs::remove_file(repo.join(TREE_EVICTED_MARKER)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Non-`.git` direct children of `repo` (#16005).
+pub(super) fn working_tree_entries(repo: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(repo)? {
+        let entry = entry?;
+        if entry.file_name() != std::ffi::OsStr::new(".git") {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `repo` holds any stash (`refs/stash` reflog non-empty). A stash
+/// lives only in `.git`, so it survives a working-tree eviction but is lost
+/// with the clone: the seat pass preserves a stashed clone (#16145).
+pub(super) fn has_stash(repo: &Path) -> Result<bool> {
+    Ok(!git(repo, &["stash", "list"])?.trim().is_empty())
+}
+
+/// The prefix of the directory an in-progress whole-clone removal moved the
+/// clone to (#16145): `work/.removing-<slug>`. It fails `safe_segment`, so
+/// `seat_reclaim::volume_clones` never enumerates it, and `prepare` only
+/// ever looks at `.cloning-<slug>`.
+pub(super) const REMOVING_PREFIX: &str = ".removing-";
+
+/// Remove an additional clone whole, `.git` included, with its identity
+/// record (#16145). The caller has proven the clone idle and clean; this is
+/// the mechanics, ordered so no failure can strand the seat on a half-state:
+///
+/// 1. the clone is **renamed** out of its ready path into
+///    `work/.removing-<slug>` (atomic, same directory), so from here on
+///    `prepare` for this slug sees no clone and re-clones cleanly;
+/// 2. the identity record is removed (already absent is fine) — a record
+///    without a clone is re-cloned too, so this order is safe either way;
+/// 3. the renamed directory is deleted. If that fails, the leftover is
+///    outside every enumeration and the next pass finishes it through
+///    `sweep_abandoned_removals`.
+///
+/// Returns the bytes the whole clone held, measured before the rename.
+pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<u64> {
+    let bytes = crate::fs_util::dir_size_bytes(clone).unwrap_or(0);
+    let parent = clone.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
+    })?;
+    let name = clone.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
+    })?;
+    let removing = parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy()));
+    std::fs::rename(clone, &removing)?;
+    match std::fs::remove_file(record) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::remove_dir_all(&removing)?;
+    Ok(bytes)
+}
+
+/// Finish a whole-clone removal an earlier pass left behind (#16145): delete
+/// every `work/.removing-<slug>` directory under `work`. Such a directory is
+/// only ever written by `remove_idle_clone`, after the clone passed every
+/// idle and cleanliness gate, so its contents are garbage by construction. A
+/// symlink is never followed and never removed; a directory that still cannot
+/// be deleted is left for the next pass. Returns the bytes freed.
+pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
+    let mut freed = 0;
+    let Ok(entries) = std::fs::read_dir(work) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(REMOVING_PREFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let bytes = crate::fs_util::dir_size_bytes(&entry.path()).unwrap_or(0);
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => freed += bytes,
+            Err(error) => log::debug!(
+                "seat_reclaim: could not finish removing {}: {error}",
+                entry.path().display()
+            ),
+        }
+    }
+    freed
+}
+
+/// Evict `repo`'s checked-out working tree while keeping `.git` intact
+/// (#16005). Writes [`TREE_EVICTED_MARKER`] first so an interrupted removal is
+/// recovered cleanly by the next `seat-reclaim` or `prepare` pass rather than
+/// misclassified as uncommitted deletions. Never follows symlinks.
+pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::Result<u64> {
+    let bytes: u64 = entries
+        .iter()
+        .map(|p| crate::fs_util::tree_size_bytes(p))
+        .fold(0u64, u64::saturating_add);
+    crate::fs_util::write_atomic(
+        &repo.join(TREE_EVICTED_MARKER),
+        b"1\n",
+        crate::fs_util::AtomicOpts::default(),
+    )?;
+    for entry in entries {
+        if entry.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            continue;
+        }
+        let res = match std::fs::symlink_metadata(entry) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(entry),
+            Ok(_) => std::fs::remove_file(entry),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        res?;
+    }
+    Ok(bytes)
 }
 
 fn clone_state(path: &Path) -> Result<CloneState> {
@@ -800,7 +1268,11 @@ fn clone_state(path: &Path) -> Result<CloneState> {
 }
 
 fn is_dirty(path: &Path) -> Result<bool> {
-    Ok(!git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty())
+    let evicted = is_tree_evicted(path);
+    let status = git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    Ok(status
+        .lines()
+        .any(|line| !(evicted && line.starts_with(" D "))))
 }
 
 /// The local work a move must leave exactly as it found it: every branch tip,
@@ -1023,7 +1495,7 @@ fn holds_of(repo: &Path, branches: &[String]) -> Result<Holds> {
     };
     for name in branches {
         for worktree in worktrees(repo)? {
-            if git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim() != name {
+            if current_branch(&worktree)?.as_deref() != Some(name.as_str()) {
                 continue;
             }
             let is_main = worktree.canonicalize()? == main;
@@ -1199,6 +1671,7 @@ const DIRTY_PATH_LIMIT: usize = 10;
 /// keeping each changed path on a single line. Both prefixes are literal in
 /// a quoted path, so status of any tracked edit is preserved verbatim.
 pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
+    let evicted = is_tree_evicted(path);
     let status = git(
         path,
         &[
@@ -1212,6 +1685,9 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
     Ok(status
         .lines()
         .filter(|line| {
+            if evicted && line.starts_with(" D ") {
+                return false;
+            }
             !line.strip_prefix("?? ").is_some_and(|path| {
                 let path = path.strip_prefix('"').unwrap_or(path);
                 path.starts_with(".loom/lease-renew/") || path.starts_with(".cache/")
@@ -1267,14 +1743,12 @@ fn dirty_worktrees(root: &Path, repo: &Path) -> Result<Vec<DirtyWorktree>> {
             continue;
         }
         let untracked = status.iter().filter(|line| line.starts_with("?? ")).count();
-        let branch = git(&path, &["rev-parse", "--abbrev-ref", "HEAD"])?
-            .trim()
-            .to_owned();
+        let branch = current_branch(&path)?;
         let canonical = path.canonicalize()?;
         let unpublished = ahead_of_origin(&path, "HEAD")?;
         dirty.push(DirtyWorktree {
             path: path.display().to_string(),
-            branch: (branch != "HEAD").then_some(branch),
+            branch,
             tracked: status.len() - untracked,
             untracked,
             unpublished,
@@ -1385,13 +1859,14 @@ fn reap_finished_worktrees(
         if locked || canonical == repo || !canonical.starts_with(root) {
             continue;
         }
-        let branch = git(&path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-        let branch = branch.trim();
-        if branch == "HEAD" || ahead_of_origin(&path, "HEAD")? > 0 {
+        let Some(branch) = current_branch(&path)? else {
+            continue;
+        };
+        if ahead_of_origin(&path, "HEAD")? > 0 {
             continue;
         }
         let tip = git(&path, &["rev-parse", "HEAD"])?;
-        if has_finished_pr(repo, repository, branch, tip.trim()) {
+        if has_finished_pr(repo, repository, &branch, tip.trim()) {
             let display_path = path.display().to_string();
             git(repo, &["worktree", "remove", "--force", &display_path])?;
             reaped.push(display_path);
@@ -1487,6 +1962,76 @@ fn private_metadata(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// #16056: under plain `cargo test` every test shares one pid, so a probe
+/// path keyed on the pid alone is ONE path for every concurrent caller of
+/// `prepare()`, and two callers remove each other's probe (`EEXIST`, or a
+/// write into a directory the other just deleted). The probe path is unique
+/// per call, so concurrent callers on one base never touch the same directory.
+#[cfg(test)]
+mod temp_probe_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_callers_on_one_temp_base_never_share_a_probe_path() {
+        const THREADS: usize = 8;
+        const ITERATIONS: usize = 200;
+        let base = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(THREADS);
+        let failures: Vec<String> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut first_failure = None;
+                        for _ in 0..ITERATIONS {
+                            // Every iteration lines the callers up, so each
+                            // one overlaps the other seven's probe.
+                            start.wait();
+                            // Keep looping past a failure: a thread that
+                            // returned early would leave the rest waiting on
+                            // the barrier forever.
+                            if let Err(error) = require_writable_temp(base.path()) {
+                                first_failure.get_or_insert_with(|| error.to_string());
+                            }
+                        }
+                        first_failure
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().expect("a probing thread panicked"))
+                .collect()
+        });
+        assert!(
+            failures.is_empty(),
+            "{THREADS} concurrent callers x {ITERATIONS} probes on one base, {} failed: {}",
+            failures.len(),
+            failures.join("\n")
+        );
+        // A successful probe leaves nothing behind in the base.
+        let residue: Vec<String> = std::fs::read_dir(base.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(residue, Vec::<String>::new(), "no probe residue is left behind");
+    }
+
+    /// The behaviour the unique path must not change: the probe is a private
+    /// (0700) directory, and it is gone once its handle is dropped.
+    #[test]
+    fn the_probe_is_a_private_directory_removed_with_its_handle() {
+        let base = tempfile::tempdir().unwrap();
+        let probe = temp_probe(base.path()).unwrap();
+        let path = probe.path().to_path_buf();
+        assert!(path.starts_with(base.path()) && path.is_dir(), "{}", path.display());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "the probe directory is private");
+        drop(probe);
+        assert!(!path.exists(), "the probe is removed afterwards");
+    }
+}
+
 #[cfg(test)]
 mod helper_cause_tests {
     use super::*;
@@ -1503,5 +2048,35 @@ mod helper_cause_tests {
             helper_cause(b"fatal: unable to access 'https://x:ghs_SECRET@github.com/a/b/'"),
             None
         );
+    }
+}
+
+/// #15397: the capabilities report is read-only JSON a host parses with
+/// serde, so its shape is pinned here — including that it is NOT part of
+/// `bundle::Report` (whose `deny_unknown_fields` an older host would reject).
+#[cfg(test)]
+mod capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_names_sealed_trust_and_the_control_version_is_unchanged() {
+        let report = serde_json::to_value(capabilities()).unwrap();
+        assert_eq!(report, serde_json::json!({"sealed_trust": true}));
+        // The compatibility contract of the probe: the report is a NEW
+        // endpoint, not a field on the existing control report.
+        let control: serde_json::Value = serde_json::to_value(bundle::Report {
+            protocol: bundle::CONTROL_PROTOCOL.into(),
+            control_version: bundle::CONTROL_VERSION,
+            status: bundle::Status::Ready,
+            codex_cli: "codex 0.146.0".into(),
+            identity: "a".repeat(64),
+            profile: Default::default(),
+            managed: true,
+        })
+        .unwrap();
+        assert_eq!(control["control_version"], 2);
+        assert!(control.get("sealed_trust").is_none());
+        // And the shape an older host's strict parser accepts stays intact.
+        assert!(serde_json::from_str::<bundle::Report>(&control.to_string()).is_ok());
     }
 }

@@ -92,26 +92,51 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "restore.label_timeline"
         | "sequence.label_timeline"
         | "intake.label_events"
-        | "champion.label_events" => ops::TIMELINE_READ,
+        | "champion.label_events"
+        | "verdict.pr_timeline"
+        | "merged_obs.timeline"
+        | "post_merge.timeline" => ops::TIMELINE_READ,
         "guard.open_pr_graphql" => ops::PR_CLOSING_ISSUE_REFERENCES,
+        "merged_obs.close_targets" => ops::PR_CLOSING_ISSUE_REFERENCES,
         "claim.lease_comments"
         | "guard.lease_comments"
         | "guard.finished_builder_lease"
+        | "claim.curating_comments"
         | "claim.pr_activity_comments"
         | "verdict.pr_comments"
         | "quarantine.issue_comments"
         | "sequence.trusted_bodies"
         | "roster.comments"
         | "landed.route_marker"
-        | "orphan_stack.comments" => ops::COMMENT_LIST,
-        "claim.pr_labels" | "sequence.predecessor" => ops::PR_VIEW_STATE,
-        "orphan_stack.parent_lookup" => ops::PR_LIST_BY_HEAD,
-        "orphan_stack.retarget" => ops::PR_EDIT_BASE,
+        | "orphan_stack.comments"
+        | "merged_obs.issue_comments"
+        | "merged_obs.comments_trusted"
+        | "merged_stack.comments" => ops::COMMENT_LIST,
+        "claim.pr_labels" | "sequence.predecessor" | "ratification.pr_head" => ops::PR_VIEW_STATE,
+        // The ratification lane's head-content read (#15877): a
+        // `GET contents/{path}?ref=` of a candidate file at its head, and the
+        // same read of a pinned instruction file; and its pin's own commit
+        // resolution (#15912), a `GET commits/{sha}`.
+        "ratification.raw" | "ratification.pin_commit" => ops::GIT_READ_OBJECTS,
+        // The lane's formal-review history read (main's approval check).
+        "ratification.pr_reviews" => ops::REVIEW_LIST_FORMAL,
+        "ratification.repo_private" => ops::REPO_VIEW,
+        "orphan_stack.parent_lookup" | "merged_stack.parent_lookup" => ops::PR_LIST_BY_HEAD,
+        // The Builder escalation's two reads of an issue's inputs (#16802).
+        "glm.issue_inputs" => ops::ISSUE_VIEW_STATE,
+        "glm.pr_head_inputs" => ops::PR_LIST_BY_HEAD,
+        "orphan_stack.retarget" | "merged_stack.retarget" => ops::PR_EDIT_BASE,
         "park_hold.issue_view"
         | "release_veto.issue_labels"
         | "intake.recheck"
         | "landed.issue_labels"
-        | "claim.labels_rest" => ops::ISSUE_VIEW_STATE,
+        | "claim.labels_rest"
+        | "merged_obs.issue_read"
+        | "merged_obs.issue_kind"
+        | "merged_obs.item_read"
+        | "merged_stack.issue_labels"
+        | "post_merge.issue_read"
+        | "post_merge.issue_kind" => ops::ISSUE_VIEW_STATE,
         "parent_link.marker_children_rest" => ops::ISSUE_SEARCH,
         "park_hold.issue_body" => ops::ISSUE_EDIT_BODY,
         "quarantine.issue_list" => ops::ISSUE_LIST,
@@ -138,7 +163,9 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "restore.label"
         | "prless.hold_label"
         | "park_hold.issue_labels"
-        | "orphan_stack.label" => ops::ISSUE_EDIT_LABELS,
+        | "orphan_stack.label"
+        | "merged_obs.issue_add_label"
+        | "claim.curating_release" => ops::ISSUE_EDIT_LABELS,
         "verdict.anchor_comment"
         | "verdict.reanchor_comment"
         | "verdict.stale_comment"
@@ -156,10 +183,13 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "prless.comment"
         | "intake.demote_comment"
         | "landed.comment"
-        | "orphan_stack.comment" => ops::COMMENT_CREATE,
+        | "orphan_stack.comment"
+        | "merged_stack.comment"
+        | "claim.curating_recuration_comment" => ops::COMMENT_CREATE,
         "roster.delete" | "roster.patch" | "sequence.comment_patch" | "sequence.comment_delete" => {
             ops::COMMENT_EDIT_DELETE
         }
+        "merged_obs.issue_close" | "post_merge.issue_close" => ops::ISSUE_CLOSE_WITH_REASON,
         _ => return None,
     })
 }

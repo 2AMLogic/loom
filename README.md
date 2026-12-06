@@ -1,6 +1,5 @@
 # Loom
 
-[![codecov](https://codecov.io/gh/2AMLogic/loom/branch/main/graph/badge.svg)](https://codecov.io/gh/2AMLogic/loom)
 [![GitHub Release](https://img.shields.io/github/v/release/2AMLogic/loom?include_prereleases)](https://github.com/2AMLogic/loom/releases)
 
 **AI-powered development orchestration using your forge as the coordination layer.**
@@ -190,7 +189,7 @@ stateDiagram-v2
 
 ## Forge Support
 
-Loom's forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` plus the Rust `loom-daemon/src/forge_listing.rs`, `forge_cached_list.rs`, `forge_parser.rs`, and `forge_cmd.rs` modules — provides a unified interface across forges. All orchestration features — label-driven workflows, issue claiming, PR review, auto-merge — work identically on both platforms.
+Loom's forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` plus the Rust `loom-daemon/src/forge_listing.rs`, `forge_cached_list.rs`, and `forge_cmd.rs` modules — provides a unified interface across forges. All orchestration features — label-driven workflows, issue claiming, PR review, auto-merge — work identically on both platforms.
 
 | Feature | GitHub | Gitea |
 |---------|--------|-------|
@@ -232,11 +231,26 @@ executable, so there is no `./loom-daemon` to run):
 loom-daemon init /path/to/your/repo
 ```
 
+To share one Loom installation across several repositories on a host, install
+the payload on the host and link each repository to its release channel.
+Run the first command once per host and the second for each repository.
+
+```bash
+./install.sh --host --channel stable
+./install.sh --link=stable /path/to/your/repo
+```
+
+Each host that uses a linked checkout needs the same link root and channel.
+See [Linked install mode](docs/design/linked-install-mode.md) for the layout
+and how to switch versions.
+
 ### What Gets Installed
 
 ```
 your-repo/
 ├── .loom/
+│   ├── CLAUDE.md        # Installed Claude guide (root CLAUDE.md points here)
+│   ├── AGENTS.md        # Installed AGENTS guide (root AGENTS.md points here)
 │   ├── config.json      # Terminal configuration
 │   ├── config/          # Additional config data (e.g. skill-routes.json)
 │   ├── roles/           # Agent role definitions
@@ -245,9 +259,16 @@ your-repo/
 │   ├── hooks/           # Guard hooks (PreToolUse)
 │   ├── docs/            # Reference documentation
 │   └── bin/             # CLI entry point (loom)
-├── .claude/commands/loom/  # Slash commands
-├── .github/labels.yml   # Workflow labels
-└── CLAUDE.md            # AI context document
+├── .claude/
+│   ├── agents/          # Role subagent definitions
+│   ├── commands/loom/   # Slash commands
+│   └── settings.json    # Project-level Claude Code settings (merged on reinstall)
+├── .agents/skills/      # Agent skills (e.g. loom-curator/SKILL.md)
+├── .github/
+│   ├── labels.yml       # Workflow labels
+│   └── ISSUE_TEMPLATE/  # Issue templates (config.yml, task.yml)
+├── CLAUDE.md            # Root pointer to .loom/CLAUDE.md
+└── AGENTS.md            # Root pointer to .loom/AGENTS.md
 ```
 
 The installer also makes user-level changes outside your repo (`--dry-run` lists them):
@@ -306,12 +327,12 @@ Sweep is self-contained — there is no separate daemon to start. Checkpoints un
 For autonomous multi-account batches, run the Rust `loom-daemon` and enqueue sweeps against it from any Claude Code session:
 
 ```text
-mcp__loom__dispatch_sweep    # detach one token-rotated sweep per issue
+mcp__loom__dispatch_sweep    # dispatch one sweep per issue
 mcp__loom__list_sweeps       # inspect running sweeps
 mcp__loom__cancel_sweep      # cancel a running sweep
 ```
 
-Each dispatched sweep runs in its own detached process and picks its own OAuth token via `spawn-claude.sh` for multi-account rotation. By default the daemon is **not** a work generator — work arrives only via `dispatch_sweep` and the cron workflows. Three opt-in, default-off subsystems let it generate its own work when enabled: the autonomous work finder, the epic supervisor, and the role runner. Periodic support roles run either through that daemon-native role runner (`autonomous.roleRunner.enabled=true`, preferred — same rotated token pool as sweeps) or through the [GitHub Actions cron workflows](.github/workflows/) for Champion / Curator / Judge / Auditor / Guide (opt-in per workflow, single static key, no rotation). See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) for the full MCP surface and the `autonomous` config block.
+Each dispatched sweep runs in its own detached process. A native worker runs the lifecycle phases in sequence. Claude sweeps use `spawn-claude.sh` for multi-account OAuth rotation. By default the daemon is **not** a work generator — work arrives only via `dispatch_sweep` and the cron workflows. Three opt-in, default-off subsystems let it generate its own work when enabled: the autonomous work finder, the epic supervisor, and the role runner. Periodic support roles run either through that daemon-native role runner (`autonomous.roleRunner.enabled=true`, preferred — same rotated token pool as sweeps) or through the [GitHub Actions cron workflows](.github/workflows/) for Champion / Curator / Judge / Auditor / Guide (opt-in per workflow, single static key, no rotation). See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) for the full MCP surface and the `autonomous` config block.
 
 > The legacy `spawn-loop.sh` was **removed in v0.11.0** — use `loom-daemon` + `mcp__loom__dispatch_sweep` instead. See the [migration guide](docs/migration/v0.10.0-shepherd-deprecation.md).
 
@@ -362,7 +383,6 @@ gh pr create --label "loom:review-requested"
 |-----------|----------|
 | [`mcp-loom/`](mcp-loom/README.md) | Unified Loom MCP server for Claude Code integration |
 | `2AMLogic/loom-ui` | Fleet observability backend (Cloudflare Workers) and web dashboard (moved out of this repo) |
-| [`loom-api/`](loom-api/README.md) | REST API server for external access to Loom analytics data |
 | [`examples/`](examples/README.md) | Example Loom workspace configurations |
 | [`quickstarts/`](quickstarts/README.md) | Pre-configured project templates for common use cases |
 | [`docker/`](docker/README.md) | `loom-worker` pinned base image for fleet workers |
@@ -374,14 +394,14 @@ gh pr create --label "loom:review-requested"
 | `/loom:sweep` | Single-issue lifecycle orchestration (Curator → Merge) | Per-issue |
 | `loom-daemon` + `mcp__loom__dispatch_sweep` | Multi-issue detached dispatch (Tier 2) | Continuous, opt-in |
 | `/loom:builder` | Implement features and fixes | Manual |
-| `/loom:judge` | Review pull requests | Cron via GH Actions |
-| `/loom:curator` | Enhance and organize issues | Cron via GH Actions |
+| `/loom:judge` | Review pull requests | Daemon role runner (preferred, opt-in) or GH Actions cron |
+| `/loom:curator` | Enhance and organize issues | Daemon role runner (preferred, opt-in) or GH Actions cron |
 | `/loom:architect` | Create architectural proposals | Manual (cadence #3381) |
 | `/loom:hermit` | Identify simplification opportunities | Manual (cadence #3381) |
 | `/loom:doctor` | Fix PR feedback and conflicts | Manual |
-| `/loom:champion` | Evaluate proposals, auto-merge PRs | Cron via GH Actions |
-| `/loom:guide` | Triage the issue queue (tier labels, unblocking, WORK_PLAN) | Cron via GH Actions |
-| `/loom:auditor` | Validate main branch builds | Cron via GH Actions |
+| `/loom:champion` | Evaluate proposals, auto-merge PRs | Daemon role runner (preferred, opt-in) or GH Actions cron |
+| `/loom:guide` | Triage the issue queue (tier labels, unblocking, WORK_PLAN) | Daemon role runner (preferred, opt-in) or GH Actions cron |
+| `/loom:auditor` | Validate main branch builds | Daemon role runner (preferred, opt-in) or GH Actions cron |
 | `/loom:driver` | Plain shell environment — no autonomous role behavior | Manual |
 
 ## Development

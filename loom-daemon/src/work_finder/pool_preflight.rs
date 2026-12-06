@@ -383,6 +383,8 @@ impl PoolHoldState {
 
         // Not preference-exhausted: release this root's own preference hold
         // (once), regardless of what any other root on the pool is doing.
+        // audited (#16431): the arm only logs; self.lock() is taken after this expression
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(hold) = self.lock_pref().remove(root) {
             log::info!(
                 "work_finder: {PROBE_ROLE} preference list of workspace {} recovered after {} \

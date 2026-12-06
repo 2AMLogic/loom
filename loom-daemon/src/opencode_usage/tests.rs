@@ -479,6 +479,8 @@ fn time_created_is_decoded_as_epoch_milliseconds_matching_the_live_schema() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn discover_opencode_dbs_finds_every_installed_version() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     let tmp = tempfile::tempdir().unwrap();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
@@ -499,19 +501,39 @@ fn discover_opencode_dbs_finds_every_installed_version() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn discover_opencode_dbs_env_override_short_circuits_the_scan() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("pinned.db");
     std::fs::write(&db, b"").unwrap();
+    // The pinned file's own rotation archives are read beside it (#16376) —
+    // always named `opencode.db.<ts>.archive` whatever the pin is called — and
+    // a managed store elsewhere under the home is not.
+    std::fs::write(tmp.path().join("opencode.db.20261201T000000Z.archive"), b"").unwrap();
+    std::fs::write(tmp.path().join("opencode.db.archive.partial"), b"").unwrap();
+    let managed = tmp
+        .path()
+        .join(".loom/opt/opencode-1.18.31/xdg/data/opencode");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join("opencode.db"), b"").unwrap();
     std::env::set_var(OPENCODE_DB_ENV, &db);
     let found = discover_opencode_dbs(Some(tmp.path()));
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
-    assert_eq!(found, vec![db]);
+    assert_eq!(
+        found,
+        vec![
+            db.clone(),
+            tmp.path().join("opencode.db.20261201T000000Z.archive")
+        ]
+    );
 }
 
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn discover_opencode_dbs_yields_nothing_for_a_host_with_no_install() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -524,6 +546,8 @@ fn discover_opencode_dbs_yields_nothing_for_a_host_with_no_install() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn discover_opencode_dbs_includes_the_xdg_default_store() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -543,6 +567,8 @@ fn discover_opencode_dbs_includes_the_xdg_default_store() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn discover_opencode_dbs_honours_xdg_data_home() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("xdg-data");
@@ -563,6 +589,8 @@ fn discover_opencode_dbs_honours_xdg_data_home() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn discover_opencode_dbs_reads_a_store_reachable_two_ways_once() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     let tmp = tempfile::tempdir().unwrap();
     let managed = tmp.path().join(".loom/opt/opencode-2.0.10/xdg/data");
@@ -584,6 +612,8 @@ fn discover_opencode_dbs_reads_a_store_reachable_two_ways_once() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn discover_opencode_dbs_includes_guarded_per_launch_stores() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -610,6 +640,8 @@ fn discover_opencode_dbs_includes_guarded_per_launch_stores() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn per_launch_stores_are_deduplicated_by_canonical_path() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp
@@ -624,6 +656,201 @@ fn per_launch_stores_are_deduplicated_by_canonical_path() {
     let found = discover_opencode_dbs(Some(tmp.path()));
     std::env::remove_var("XDG_DATA_HOME");
     assert_eq!(found.len(), 1, "{found:?}");
+}
+
+// --- Rotation archives (#16376) -------------------------------------------
+
+/// A rotation leaves a self-contained `opencode.db.<timestamp>.archive`
+/// beside the live file, and the reader discovers both; the in-progress
+/// `.archive.partial` is never a store, nor are the WAL companions.
+#[test]
+#[serial_test::serial(opencode_db_env)]
+fn discover_opencode_dbs_includes_rotation_archives_beside_each_live_store() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
+    std::env::remove_var(OPENCODE_DB_ENV);
+    std::env::remove_var("XDG_DATA_HOME");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp
+        .path()
+        .join(".loom/opt/opencode-1.18.31/xdg/data/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "opencode.db",
+        "opencode.db.20261130T000000Z.archive",
+        "opencode.db.20261201T000000Z.archive",
+        "opencode.db.archive.partial",
+        "opencode.db-wal",
+        "opencode.db-shm",
+        "opencode.db.rotate.lock",
+    ] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+
+    let mut found = discover_opencode_dbs(Some(tmp.path()));
+    found.sort();
+    assert_eq!(
+        found,
+        vec![
+            dir.join("opencode.db"),
+            dir.join("opencode.db.20261130T000000Z.archive"),
+            dir.join("opencode.db.20261201T000000Z.archive"),
+        ],
+        "the live file first, then its archives; nothing else is a store"
+    );
+}
+
+/// Probe reporting a quiet host for the rotation fixture below.
+fn quiet(_: &[PathBuf]) -> crate::opencode_db_rotation::Holders {
+    crate::opencode_db_rotation::Holders::Clear
+}
+
+fn managed_store(home: &Path, rows: &[Row<'_>]) -> PathBuf {
+    let dir = home.join(".loom/opt/opencode-1.18.31/xdg/data/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("opencode.db");
+    seed_db(&db, rows);
+    db
+}
+
+fn ids_of(sessions: &[OpencodeSessionUsage]) -> Vec<String> {
+    let mut ids = sessions
+        .iter()
+        .map(|s| s.session_id.clone().unwrap_or_default())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+/// Issue #16376, acceptance: a live store with N sessions is rotated (the
+/// real rotation, with the holder probe reporting quiet), OpenCode's next
+/// launch writes M fresh sessions into the new live file, and
+/// [`sessions`]` over live + archive returns each of the N + M exactly once.
+#[test]
+#[serial_test::serial(opencode_db_env)]
+fn a_live_store_and_its_rotation_archive_yield_each_session_exactly_once() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
+    std::env::remove_var(OPENCODE_DB_ENV);
+    std::env::remove_var("XDG_DATA_HOME");
+    let tmp = tempfile::tempdir().unwrap();
+    let model = model_json("zai-org/GLM-5.3", "friendli");
+    let live = managed_store(
+        tmp.path(),
+        &[
+            id_row("ses_old_1", &model, "/repo/a", 10),
+            id_row("ses_old_2", &model, "/repo/a", 20),
+            id_row("ses_old_3", &model, "/repo/a", 30),
+        ],
+    );
+    let before = tokens_by_model(&dirs(&["/repo/a"]), None, Some(tmp.path())).unwrap();
+    assert_eq!(before[0].input, 60);
+
+    let report = crate::opencode_db_rotation::rotate_store(&live, Utc::now(), false, &quiet);
+    assert!(
+        matches!(report.outcome, crate::opencode_db_rotation::RotationOutcome::Rotated { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert!(!live.exists(), "the live file is replaced, not copied");
+
+    // The next launches write into the fresh store OpenCode recreates.
+    seed_db(
+        &live,
+        &[
+            id_row("ses_new_1", &model, "/repo/a", 40),
+            id_row("ses_new_2", &model, "/repo/a", 50),
+        ],
+    );
+
+    let listed = sessions(&dirs(&["/repo/a"]), None, Some(tmp.path()));
+    assert_eq!(
+        ids_of(&listed),
+        [
+            "ses_new_1",
+            "ses_new_2",
+            "ses_old_1",
+            "ses_old_2",
+            "ses_old_3"
+        ],
+        "each session exactly once across live + archive"
+    );
+    let after = tokens_by_model(&dirs(&["/repo/a"]), None, Some(tmp.path())).unwrap();
+    assert_eq!(after[0].input, 150, "60 before + 90 after, nothing double-counted");
+
+    // The by-id key spans the rotation the same way.
+    let ids = ["ses_old_2".to_string(), "ses_new_2".to_string()];
+    let listed = sessions_for_ids(&ids, Some(tmp.path()));
+    assert_eq!(ids_of(&listed), ["ses_new_2", "ses_old_2"]);
+}
+
+/// A swap interrupted between finalising the archive and removing the old
+/// live file leaves the pair overlapping — the old sessions sit in both.
+/// The reader still counts each once, under either key.
+#[test]
+#[serial_test::serial(opencode_db_env)]
+fn an_archive_overlapping_the_live_store_counts_each_session_once() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
+    std::env::remove_var(OPENCODE_DB_ENV);
+    std::env::remove_var("XDG_DATA_HOME");
+    let tmp = tempfile::tempdir().unwrap();
+    let model = model_json("zai-org/GLM-5.3", "friendli");
+    let live = managed_store(
+        tmp.path(),
+        &[
+            id_row("ses_old_1", &model, "/repo/a", 10),
+            id_row("ses_old_2", &model, "/repo/a", 20),
+        ],
+    );
+    crate::opencode_db_rotation::rotate_store(&live, Utc::now(), false, &quiet);
+    // The interrupted swap: live still holds everything, and has grown since.
+    seed_db(
+        &live,
+        &[
+            id_row("ses_old_1", &model, "/repo/a", 10),
+            id_row("ses_old_2", &model, "/repo/a", 20),
+            id_row("ses_new_1", &model, "/repo/a", 40),
+        ],
+    );
+
+    let listed = sessions(&dirs(&["/repo/a"]), None, Some(tmp.path()));
+    assert_eq!(ids_of(&listed), ["ses_new_1", "ses_old_1", "ses_old_2"]);
+    let totals = tokens_by_model(&dirs(&["/repo/a"]), None, Some(tmp.path())).unwrap();
+    assert_eq!(totals[0].input, 70, "10 + 20 + 40");
+    let ids = ["ses_old_1".to_string(), "ses_new_1".to_string()];
+    assert_eq!(ids_of(&sessions_for_ids(&ids, Some(tmp.path()))), ["ses_new_1", "ses_old_1"]);
+}
+
+/// The dedupe keys on a present id only: a row without one has nothing to
+/// deduplicate on and must survive a directory-keyed read as before.
+#[test]
+#[serial_test::serial(opencode_db_env)]
+fn rows_without_an_id_survive_the_cross_store_dedupe_under_a_directory_key() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
+    std::env::remove_var(OPENCODE_DB_ENV);
+    std::env::remove_var("XDG_DATA_HOME");
+    let tmp = tempfile::tempdir().unwrap();
+    let model = model_json("zai-org/GLM-5.3", "friendli");
+    let live = managed_store(tmp.path(), &[id_row("ses_a", &model, "/repo/a", 10)]);
+    let dir = live.parent().unwrap();
+    let archive = dir.join("opencode.db.20261201T000000Z.archive");
+    seed_db(&archive, &[id_row("ses_a", &model, "/repo/a", 10)]);
+    for db in [&live, &archive] {
+        Connection::open(db)
+            .unwrap()
+            .execute(
+                "INSERT INTO session (id, model, tokens_input, directory, time_created) \
+                 VALUES (NULL, ?1, 5, '/repo/a', 1000)",
+                [&model],
+            )
+            .unwrap();
+    }
+
+    let listed = sessions(&dirs(&["/repo/a"]), None, Some(tmp.path()));
+    assert_eq!(listed.len(), 3, "the id-bearing row once, each NULL-id row kept: {listed:?}");
+    assert_eq!(listed.iter().filter(|s| s.session_id.is_none()).count(), 2);
 }
 
 #[test]
@@ -697,6 +924,8 @@ fn a_launch_backlog_over_the_inspection_bound_keeps_the_newest_launches() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn tokens_by_model_reads_a_guarded_per_launch_store() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -719,6 +948,8 @@ fn tokens_by_model_reads_a_guarded_per_launch_store() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn tokens_by_model_reads_the_xdg_default_store() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -741,10 +972,17 @@ fn tokens_by_model_reads_the_xdg_default_store() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn tokens_by_model_merges_matching_rows_across_every_installed_db() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
-    for (version, input) in [("opencode-1.18.31", 10), ("opencode-2.0.10", 20)] {
+    // Two DIFFERENT sessions (distinct ids, as OpenCode's UUIDs always are),
+    // one per installed version's store, both in the attributed directory.
+    for (version, id, input) in [
+        ("opencode-1.18.31", "ses_118", 10),
+        ("opencode-2.0.10", "ses_2010", 20),
+    ] {
         let dir = tmp
             .path()
             .join(".loom")
@@ -759,6 +997,7 @@ fn tokens_by_model_merges_matching_rows_across_every_installed_db() {
             &[Row {
                 input,
                 output: 1,
+                id: Some(id),
                 ..row(&model_json("zai-org/GLM-5.3", "friendli"), "/repo/a", 1_000)
             }],
         );
@@ -774,6 +1013,8 @@ fn tokens_by_model_merges_matching_rows_across_every_installed_db() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn tokens_by_model_returns_none_when_no_db_is_installed() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -818,6 +1059,8 @@ fn id_row<'a>(id: &'a str, model: &'a str, directory: &'a str, input: i64) -> Ro
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn an_exact_id_set_selects_only_the_sessions_it_names() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("opencode.db");
     seed_db(
@@ -849,6 +1092,8 @@ fn an_exact_id_set_selects_only_the_sessions_it_names() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn ids_no_store_holds_answer_none_not_an_empty_breakdown() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("opencode.db");
     seed_db(
@@ -930,11 +1175,6 @@ fn session_id_selection_counts_only_the_named_sessions_not_their_directory_neigh
     assert_eq!(sessions_by_id_in(&db, &ids).unwrap(), Vec::new());
 }
 
-#[test]
-fn no_session_ids_yield_no_totals() {
-    assert_eq!(tokens_by_session_ids(&[], None), None);
-}
-
 // --- Id branch is the whole key (#14278) ---------------------------------
 
 fn raw_row(id: &str, directory: &str, time_created: Option<i64>) -> RawSessionRow {
@@ -972,11 +1212,12 @@ fn an_id_keyed_row_without_a_decodable_time_created_is_still_attributed() {
         .is_none());
 }
 
-/// One session id held by two installed stores (a cross-version copy) is one
-/// session: BOTH id-keyed entry points count it once.
+/// A session copied across installed stores contributes usage only once.
 #[test]
 #[serial_test::serial(opencode_db_env)]
-fn one_id_in_two_stores_is_counted_once_by_both_id_entry_points() {
+fn one_id_in_two_stores_is_counted_once() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -1003,29 +1244,27 @@ fn one_id_in_two_stores_is_counted_once_by_both_id_entry_points() {
     let ids = ["ses_dup".to_string()];
 
     assert_eq!(sessions_for_ids(&ids, Some(tmp.path())).len(), 1);
-    for totals in [
-        tokens_by_model_for_ids(&ids, Some(tmp.path())),
-        tokens_by_session_ids(&ids, Some(tmp.path())),
-    ] {
-        let totals = totals.unwrap();
-        assert_eq!(totals.len(), 1);
-        assert_eq!(totals[0].input, 10, "the duplicated id must not be summed twice");
-    }
+    let totals = tokens_by_model_for_ids(&ids, Some(tmp.path())).unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0].input, 10, "the duplicated id must not be summed twice");
 
-    // Directory-keyed reads are unchanged: they are not id-deduped.
+    // Directory-keyed reads dedupe by id too (#16376): a live file overlapping
+    // its rotation archive must not double-count, whatever key selected it.
     let listed = sessions(&dirs(&["/repo/a"]), None, Some(tmp.path()));
-    assert_eq!(listed.len(), 2);
+    assert_eq!(listed.len(), 1, "one session in two stores is one session: {listed:?}");
+    assert_eq!(listed[0].input, 10);
 }
 
 /// The cross-store dedupe runs over usage-bearing rows only: when the
 /// first-discovered copy of an id is the all-zero creation row OpenCode writes
 /// before any usage lands, it must not claim the id slot and shadow the other
-/// store's copy that holds the usage (#14440). Both id-keyed entry points report
-/// that usage exactly once. The seeded store names sort so the zero row is
-/// discovered first (loom-managed stores are visited in sorted order).
+/// store's copy that holds the usage (#14440). The seeded store names sort so
+/// the zero row is discovered first (loom-managed stores are visited in sorted order).
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn an_all_zero_first_copy_does_not_shadow_the_usage_bearing_copy() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -1052,14 +1291,10 @@ fn an_all_zero_first_copy_does_not_shadow_the_usage_bearing_copy() {
     let listed = sessions_for_ids(&ids, Some(tmp.path()));
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].input, 10);
-    for totals in [
-        tokens_by_model_for_ids(&ids, Some(tmp.path())),
-        tokens_by_session_ids(&ids, Some(tmp.path())),
-    ] {
-        let totals = totals.expect("the usage-bearing copy must be counted, not shadowed");
-        assert_eq!(totals.len(), 1);
-        assert_eq!(totals[0].input, 10);
-    }
+    let totals = tokens_by_model_for_ids(&ids, Some(tmp.path()))
+        .expect("the usage-bearing copy must be counted, not shadowed");
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0].input, 10);
 }
 
 /// An empty id set matches nothing through every id-keyed entry point, even
@@ -1067,6 +1302,8 @@ fn an_all_zero_first_copy_does_not_shadow_the_usage_bearing_copy() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn an_empty_id_set_selects_nothing_even_with_a_populated_store() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();
@@ -1090,7 +1327,6 @@ fn an_empty_id_set_selects_nothing_even_with_a_populated_store() {
     );
     assert_eq!(sessions_for_ids(&[], Some(tmp.path())), Vec::new());
     assert_eq!(tokens_by_model_for_ids(&[], Some(tmp.path())), None);
-    assert_eq!(tokens_by_session_ids(&[], Some(tmp.path())), None);
 }
 
 /// #14566: `lookup_ids` says why a by-id read came back empty: no store at
@@ -1098,6 +1334,8 @@ fn an_empty_id_set_selects_nothing_even_with_a_populated_store() {
 #[test]
 #[serial_test::serial(opencode_db_env)]
 fn lookup_ids_tells_no_store_from_not_found_from_no_usage_from_found() {
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole test.
+    let _opencode_db_lock = crate::tokens_pool::opencode_db_env::lock();
     std::env::remove_var(OPENCODE_DB_ENV);
     std::env::remove_var("XDG_DATA_HOME");
     let tmp = tempfile::tempdir().unwrap();

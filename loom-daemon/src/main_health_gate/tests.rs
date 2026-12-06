@@ -585,6 +585,22 @@ fn resolve_gate_max_defer_precedence() {
 }
 
 #[test]
+#[serial]
+fn resolve_interval_env_override_is_trimmed() {
+    std::env::remove_var(MAIN_HEALTH_GATE_INTERVAL_ENV);
+    assert_eq!(resolve_interval(), Duration::from_secs(DEFAULT_MAIN_HEALTH_GATE_INTERVAL_SECS));
+    std::env::set_var(MAIN_HEALTH_GATE_INTERVAL_ENV, "45");
+    assert_eq!(resolve_interval(), Duration::from_secs(45));
+    std::env::set_var(MAIN_HEALTH_GATE_INTERVAL_ENV, " 45 ");
+    assert_eq!(resolve_interval(), Duration::from_secs(45));
+    std::env::set_var(MAIN_HEALTH_GATE_INTERVAL_ENV, "0");
+    assert_eq!(resolve_interval(), Duration::from_secs(DEFAULT_MAIN_HEALTH_GATE_INTERVAL_SECS));
+    std::env::set_var(MAIN_HEALTH_GATE_INTERVAL_ENV, "notanumber");
+    assert_eq!(resolve_interval(), Duration::from_secs(DEFAULT_MAIN_HEALTH_GATE_INTERVAL_SECS));
+    std::env::remove_var(MAIN_HEALTH_GATE_INTERVAL_ENV);
+}
+
+#[test]
 fn resolve_gate_fast_command_defaults_to_env_prefixed_base() {
     let tmp = tempfile::tempdir().unwrap();
     // No `fastCommand` ⇒ prefix the base command with the tier env var so
@@ -915,8 +931,10 @@ fn test_command_runner_red_on_nonzero_exit_captures_output() {
 #[test]
 #[serial]
 fn test_command_runner_timeout_is_unevaluated_not_red() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pidfile = tmp.path().join("grandchild.pid");
     let cfg = BuildGateConfig {
-        command: "sleep 10".to_string(),
+        command: format!("/bin/sleep 120 & echo $! > '{}'; exec /bin/sleep 120", pidfile.display()),
         timeout: Duration::from_secs(1),
         ..Default::default()
     };
@@ -934,6 +952,34 @@ fn test_command_runner_timeout_is_unevaluated_not_red() {
         "timeout detail expected, got: {}",
         outcome.detail()
     );
+
+    #[cfg(unix)]
+    {
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("grandchild must have recorded its pid")
+            .trim()
+            .parse()
+            .expect("pid must parse");
+        assert!(pid > 0, "fixture must capture a real pid");
+        let mut alive = true;
+        let reap_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < reap_deadline {
+            // SAFETY: signal 0 performs error checking only; it never delivers a signal.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            // Do not leak the process if the assertion is about to fail.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(
+            !alive,
+            "grandchild pid {pid} outlived the deadline — timeout killed only the immediate child"
+        );
+    }
 }
 
 #[test]
@@ -1440,17 +1486,7 @@ fn advance_origin_main(origin: &Path) {
 }
 
 fn head_commit(dir: &Path) -> String {
-    String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string()
+    git(dir, &["rev-parse", "HEAD"])
 }
 
 #[test]
@@ -1555,6 +1591,21 @@ fn test_is_ignorable_dirt_loom_owned_prefixes() {
     assert!(is_ignorable_dirt(".loom/sweep-checkpoint/issue-1.json", repo_root));
     assert!(is_ignorable_dirt(".loom/accounts.env", repo_root));
     assert!(is_ignorable_dirt(".loom-managed", repo_root));
+}
+
+#[test]
+fn test_is_ignorable_dirt_operator_stop_signals() {
+    // #15545: an operator's `signal.sh stop` is Loom-owned control state. Git
+    // reports the bare directory in a repo with tracked files under `.loom/`,
+    // and a child path when the directory is already tracked or listed.
+    let repo_root = tempfile::tempdir().unwrap();
+    let repo_root = repo_root.path();
+    assert!(is_ignorable_dirt(".loom/signals/", repo_root));
+    assert!(is_ignorable_dirt(".loom/signals/stop-terminal-1", repo_root));
+    // A lookalike sibling is still dirt.
+    assert!(!is_ignorable_dirt(".loom/signals-old/stray", repo_root));
+    let status = "?? .loom/signals/\n?? .loom/signals-old/stray\n";
+    assert_eq!(non_ignorable_dirt(status, repo_root), vec!["?? .loom/signals-old/stray"]);
 }
 
 #[test]
@@ -1690,6 +1741,268 @@ fn test_non_ignorable_dirt_untracked_installed_surface_byte_match() {
     assert!(non_ignorable_dirt(status, repo_root).is_empty());
 }
 
+// ===================================================================
+// Single-file installed surface (#15554) — `.loom/pricing.json` is one
+// `sync_one` copy of `defaults/pricing.json`, so no directory prefix
+// describes it. It is ignorable IFF it byte-matches that source: the
+// same rule as the directory surfaces above.
+// ===================================================================
+
+/// AC1 (#15554): a rate card left modified by a resync, byte-identical to
+/// `defaults/pricing.json`, is ignorable.
+#[test]
+fn test_is_ignorable_dirt_pricing_card_byte_match() {
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = repo.path();
+    write_rel(repo_root, "defaults/pricing.json", "{\"model\": 1}\n");
+    write_rel(repo_root, ".loom/pricing.json", "{\"model\": 1}\n");
+    assert!(
+        is_ignorable_dirt(".loom/pricing.json", repo_root),
+        "byte-identical installed rate card is provably resync output"
+    );
+}
+
+/// AC2 (#15554): a rate card that differs from `defaults/pricing.json` is
+/// an operator's hand-edit or a pinned fork, never assumed to be resync
+/// output.
+#[test]
+fn test_is_ignorable_dirt_pricing_card_content_mismatch_stays_non_ignorable() {
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = repo.path();
+    write_rel(repo_root, "defaults/pricing.json", "source rates\n");
+    write_rel(repo_root, ".loom/pricing.json", "operator's rates\n");
+    assert!(
+        !is_ignorable_dirt(".loom/pricing.json", repo_root),
+        "content that diverges from defaults/pricing.json must not be assumed to be resync output"
+    );
+}
+
+/// AC2 (#15554): with no `defaults/pricing.json` in the worktree (a
+/// consumer repo, or a checkout predating #8177) there is nothing to
+/// byte-match against, so the rate card stays non-ignorable.
+#[test]
+fn test_is_ignorable_dirt_pricing_card_without_source_stays_non_ignorable() {
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = repo.path();
+    write_rel(repo_root, ".loom/pricing.json", "some content\n");
+    // Deliberately no defaults/pricing.json.
+    assert!(!is_ignorable_dirt(".loom/pricing.json", repo_root));
+}
+
+/// The entry is an exact path: a file whose name merely extends the rate
+/// card's is not covered, even when a byte-identical file sits where a
+/// prefix rewrite would have looked for its source.
+#[test]
+fn test_is_ignorable_dirt_pricing_card_entry_does_not_match_by_prefix() {
+    for path in [".loom/pricing.json.bak", ".loom/pricing.json/old"] {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        let source = format!("defaults/{}", &path[".loom/".len()..]);
+        write_rel(repo_root, &source, "same bytes\n");
+        write_rel(repo_root, path, "same bytes\n");
+        assert!(
+            !is_ignorable_dirt(path, repo_root),
+            "{path} must not match the .loom/pricing.json entry by prefix"
+        );
+    }
+}
+
+/// Edge cases (#15554): the status code is irrelevant — a modified (` M`),
+/// an untracked (`??`) and a renamed-in (`R  … ->`) rate card are all keyed
+/// on the path and classified by content.
+#[test]
+fn test_non_ignorable_dirt_pricing_card_status_line_variants() {
+    let status =
+        " M .loom/pricing.json\n?? .loom/pricing.json\nR  rate-card.json -> .loom/pricing.json\n";
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = repo.path();
+    write_rel(repo_root, "defaults/pricing.json", "resynced rates\n");
+    write_rel(repo_root, ".loom/pricing.json", "resynced rates\n");
+    assert!(non_ignorable_dirt(status, repo_root).is_empty());
+
+    std::fs::write(repo_root.join(".loom/pricing.json"), "operator's rates\n").unwrap();
+    assert_eq!(
+        non_ignorable_dirt(status, repo_root),
+        vec![
+            " M .loom/pricing.json",
+            "?? .loom/pricing.json",
+            "R  rate-card.json -> .loom/pricing.json",
+        ],
+        "a diverged rate card must stay dirt on every status line"
+    );
+}
+
+const OTHER_SINGLE_FILE_SURFACES: [(&str, &str); 5] = [
+    (".claude/README.md", "defaults/.claude/README.md"),
+    (".github/CONFIGURATION.md", "defaults/.github/CONFIGURATION.md"),
+    (".loom/README.md", "defaults/.loom-README.md"),
+    (".loom/biome.jsonc", "defaults/.loom/biome.jsonc"),
+    (".claude/biome.jsonc", "defaults/.claude/biome.jsonc"),
+];
+
+const OTHER_DIRECTORY_SURFACES: [(&str, &str, &str); 2] = [
+    (".agents/skills/", "defaults/.agents/skills/", "loom-builder/SKILL.md"),
+    (".loom/runtimes/", "defaults/runtimes/", "claude.json"),
+];
+
+#[test]
+fn test_is_ignorable_dirt_other_single_file_surface_byte_match() {
+    for (installed, source) in OTHER_SINGLE_FILE_SURFACES {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        write_rel(repo_root, source, "resynced content\n");
+        write_rel(repo_root, installed, "resynced content\n");
+        assert!(
+            is_ignorable_dirt(installed, repo_root),
+            "{installed}: a byte-identical copy of {source} is provably resync output"
+        );
+    }
+}
+
+#[test]
+fn test_is_ignorable_dirt_other_single_file_surface_content_mismatch_stays_non_ignorable() {
+    for (installed, source) in OTHER_SINGLE_FILE_SURFACES {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        write_rel(repo_root, source, "source content\n");
+        write_rel(repo_root, installed, "operator edit\n");
+        assert!(
+            !is_ignorable_dirt(installed, repo_root),
+            "{installed}: content that diverges from {source} must not be assumed to be resync output"
+        );
+    }
+}
+
+#[test]
+fn test_is_ignorable_dirt_other_single_file_surface_without_source_stays_non_ignorable() {
+    for (installed, source) in OTHER_SINGLE_FILE_SURFACES {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        write_rel(repo_root, installed, "some content\n");
+        assert!(
+            !is_ignorable_dirt(installed, repo_root),
+            "{installed}: with no {source} to byte-match against, the file stays dirt"
+        );
+    }
+}
+
+#[test]
+fn test_non_ignorable_dirt_other_single_file_surface_status_line_variants() {
+    for (installed, source) in OTHER_SINGLE_FILE_SURFACES {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        write_rel(repo_root, source, "resynced content\n");
+        write_rel(repo_root, installed, "resynced content\n");
+        let status = format!(" M {installed}\n?? {installed}\nR  old.md -> {installed}\n");
+        assert!(
+            non_ignorable_dirt(&status, repo_root).is_empty(),
+            "{installed}: a byte-identical copy must be ignored on every status line"
+        );
+
+        std::fs::write(repo_root.join(installed), "operator edit\n").unwrap();
+        assert_eq!(
+            non_ignorable_dirt(&status, repo_root),
+            status.lines().collect::<Vec<_>>(),
+            "{installed}: a diverged copy must stay dirt on every status line"
+        );
+    }
+}
+
+#[test]
+fn test_is_ignorable_dirt_other_directory_surface_byte_match() {
+    for (installed_prefix, source_prefix, child) in OTHER_DIRECTORY_SURFACES {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        let installed = format!("{installed_prefix}{child}");
+        let source = format!("{source_prefix}{child}");
+        write_rel(repo_root, &source, "resynced content\n");
+        write_rel(repo_root, &installed, "resynced content\n");
+        assert!(
+            is_ignorable_dirt(&installed, repo_root),
+            "{installed}: a byte-identical copy of {source} is provably resync output"
+        );
+    }
+}
+
+#[test]
+fn test_is_ignorable_dirt_other_directory_surface_content_mismatch_stays_non_ignorable() {
+    for (installed_prefix, source_prefix, child) in OTHER_DIRECTORY_SURFACES {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        let installed = format!("{installed_prefix}{child}");
+        let source = format!("{source_prefix}{child}");
+        write_rel(repo_root, &source, "source content\n");
+        write_rel(repo_root, &installed, "operator edit\n");
+        assert!(
+            !is_ignorable_dirt(&installed, repo_root),
+            "{installed}: content that diverges from {source} must not be assumed to be resync output"
+        );
+    }
+}
+
+#[test]
+fn test_is_ignorable_dirt_other_directory_surface_without_source_stays_non_ignorable() {
+    for path in [
+        ".agents/skills/loom-custom/SKILL.md",
+        ".loom/runtimes/local-runtime.json",
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = repo.path();
+        write_rel(repo_root, path, "some content\n");
+        assert!(
+            !is_ignorable_dirt(path, repo_root),
+            "{path}: with no defaults/ counterpart to byte-match against, the file stays dirt"
+        );
+    }
+}
+
+#[test]
+fn test_is_ignorable_dirt_agent_skills_locally_edited_stays_non_ignorable() {
+    const SKILL: &str = ".agents/skills/loom-builder/SKILL.md";
+    const MARKER: &str = "<!-- loom-managed-skill -->\n";
+    let source = format!("---\nname: loom-builder\n---\n{MARKER}generated body\n");
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = repo.path();
+    write_rel(repo_root, "defaults/.agents/skills/loom-builder/SKILL.md", &source);
+
+    write_rel(repo_root, SKILL, &source.replace("generated body", "locally edited body"));
+    assert!(
+        !is_ignorable_dirt(SKILL, repo_root),
+        "a locally edited skill diverges from its source and must stay dirt"
+    );
+
+    std::fs::write(repo_root.join(SKILL), source.replace(MARKER, "")).unwrap();
+    assert!(
+        !is_ignorable_dirt(SKILL, repo_root),
+        "a skill detached from generation by stripping its marker must stay dirt"
+    );
+}
+
+#[test]
+fn test_is_ignorable_dirt_agent_skills_symlink_itself_stays_non_ignorable() {
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = repo.path();
+    write_rel(repo_root, "defaults/.agents/skills", "same bytes\n");
+    write_rel(repo_root, ".agents/skills", "same bytes\n");
+    assert!(
+        !is_ignorable_dirt(".agents/skills", repo_root),
+        "the .agents/skills link itself is an operator edit, not a file under the prefix"
+    );
+}
+
+#[test]
+fn test_non_ignorable_dirt_loom_runtimes_backfilled_file_byte_match() {
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = repo.path();
+    write_rel(repo_root, "defaults/runtimes/new-runtime.json", "{}\n");
+    write_rel(repo_root, ".loom/runtimes/new-runtime.json", "{}\n");
+    let status = "?? .loom/runtimes/new-runtime.json\n";
+    assert!(
+        non_ignorable_dirt(status, repo_root).is_empty(),
+        "a backfilled runtime identical to its source is resync output"
+    );
+}
+
 /// AC1(a): a workspace with ONLY Loom-owned transient paths dirty must NOT
 /// block the gate (prep proceeds to sync/reset, not Skip).
 #[test]
@@ -1703,24 +2016,12 @@ fn test_prepare_ignores_loom_owned_transient_dirt() {
     // subtree), which no single ignore-list prefix matches.
     std::fs::create_dir_all(clone.path().join(".loom")).unwrap();
     std::fs::write(clone.path().join(".loom/config.json"), "{}\n").unwrap();
-    Command::new("git")
-        .args(["add", ".loom/config.json"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "add .loom/config.json"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
+    git(clone.path(), &["add", ".loom/config.json"]);
+    git(clone.path(), &["commit", "-m", "add .loom/config.json"]);
     // Push so this commit is on `origin/main` too — otherwise the clone
     // would be (correctly) skipped as "ahead of origin" by step 4,
     // unrelated to the dirty-tree behavior this test targets.
-    Command::new("git")
-        .args(["push", "origin", "main"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
+    git(clone.path(), &["push", "origin", "main"]);
 
     std::fs::create_dir_all(clone.path().join(".loom/logs")).unwrap();
     std::fs::write(clone.path().join(".loom/logs/sweep-issue-1.log"), "log\n").unwrap();
@@ -1739,24 +2040,12 @@ fn test_prepare_ignores_loom_owned_transient_dirt() {
 fn test_prepare_ignores_lockfile_only_dirt() {
     let (_origin, clone) = make_origin_and_clone();
     std::fs::write(clone.path().join("package-lock.json"), "{}\n").unwrap();
-    Command::new("git")
-        .args(["add", "package-lock.json"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "add lockfile"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
+    git(clone.path(), &["add", "package-lock.json"]);
+    git(clone.path(), &["commit", "-m", "add lockfile"]);
     // Push so the lockfile-add commit is on `origin/main` too — otherwise
     // the clone would be (correctly) skipped as "ahead of origin" by step
     // 4, unrelated to the dirty-tree behavior this test targets.
-    Command::new("git")
-        .args(["push", "origin", "main"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
+    git(clone.path(), &["push", "origin", "main"]);
     // Now mutate it — a benign build-side-effect regen, no real change.
     std::fs::write(clone.path().join("package-lock.json"), "{ \"regen\": true }\n").unwrap();
     let outcome = prepare_workspace_to_origin_main(clone.path());
@@ -1778,42 +2067,18 @@ fn test_prepare_ignores_resync_shaped_installed_surface_dirt() {
     std::fs::create_dir_all(clone.path().join(".loom/docs")).unwrap();
     std::fs::write(clone.path().join("defaults/docs/foo.md"), "old content\n").unwrap();
     std::fs::write(clone.path().join(".loom/docs/foo.md"), "old content\n").unwrap();
-    Command::new("git")
-        .args(["add", "defaults/docs/foo.md", ".loom/docs/foo.md"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "seed installed surface"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["push", "origin", "main"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
+    git(clone.path(), &["add", "defaults/docs/foo.md", ".loom/docs/foo.md"]);
+    git(clone.path(), &["commit", "-m", "seed installed surface"]);
+    git(clone.path(), &["push", "origin", "main"]);
 
     // Simulate a resync: the source under `defaults/` changed upstream
     // (already committed) and the installed copy is refreshed to match —
     // exactly what `resync-installed.sh` does, and exactly the dirt this
     // issue is about.
     std::fs::write(clone.path().join("defaults/docs/foo.md"), "new content\n").unwrap();
-    Command::new("git")
-        .args(["add", "defaults/docs/foo.md"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "update defaults/docs/foo.md"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["push", "origin", "main"])
-        .current_dir(clone.path())
-        .status()
-        .unwrap();
+    git(clone.path(), &["add", "defaults/docs/foo.md"]);
+    git(clone.path(), &["commit", "-m", "update defaults/docs/foo.md"]);
+    git(clone.path(), &["push", "origin", "main"]);
     // The installed copy is now stale relative to the freshly-committed
     // source — resync rewrites it to match, leaving it dirty (tracked,
     // modified) but byte-identical to `defaults/docs/foo.md`.
@@ -2030,17 +2295,7 @@ fn test_decide_gate_run_changed_sha_glob_diff_matches() {
     // for the diff — mirrors what `resolve_remote_main_sha` + the
     // subsequent fetch inside `diff_touches_globs` do in production.
     git(clone.path(), &["fetch", "origin", "main"]);
-    let after = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "origin/main"])
-            .current_dir(clone.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let after = git(clone.path(), &["rev-parse", "origin/main"]);
     let globs = vec!["*.rs".to_string()];
     assert_eq!(
         decide_gate_run(Some(&before), &after, &globs, clone.path()),
@@ -2055,17 +2310,7 @@ fn test_decide_gate_run_changed_sha_glob_diff_does_not_match() {
     let before = head_commit(clone.path());
     push_file_change(origin.path(), "README.md", "docs only\n");
     git(clone.path(), &["fetch", "origin", "main"]);
-    let after = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "origin/main"])
-            .current_dir(clone.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let after = git(clone.path(), &["rev-parse", "origin/main"]);
     let globs = vec!["*.rs".to_string(), "*.toml".to_string()];
     assert_eq!(
         decide_gate_run(Some(&before), &after, &globs, clone.path()),
@@ -3023,4 +3268,146 @@ fn test_global_credential_tracker_holds_a_real_tick_and_releases_it() {
     assert_eq!(runs(), 2);
 
     crate::credential_preflight::reset_forge_credential_streaks();
+}
+
+// ===================================================================
+// run_capture_with_timeout on proc_exec::run_bounded (#15006, #15001
+// slice B)
+//
+// The helper's contract is pinned end-to-end through real children: the
+// returned stdout string, the byte-identical historical error strings, the
+// process-group kill on timeout, and pipe draining for large outputs — the
+// properties the temp-file + `child.kill()` implementation used to provide
+// (plus the descendants fix it did not).
+// ===================================================================
+
+/// Pin the stdout contract: a real child that prints known bytes comes back
+/// byte-identical. The old implementation returned `fs::read_to_string` of a
+/// temp file; the new one decodes piped bytes with `String::from_utf8` — the
+/// two must agree for every caller of the helper.
+#[test]
+fn run_capture_with_timeout_returns_child_stdout_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_capture_with_timeout(
+        "/bin/sh",
+        &["-c", "printf 'line-one\\nline-two\\n'"],
+        dir.path(),
+        Duration::from_secs(10),
+    )
+    .expect("sh must run and print");
+    assert_eq!(out, "line-one\nline-two\n", "stdout must be byte-identical, no more, no less");
+}
+
+/// A nonzero exit keeps the historical error-string shape (`` `{program}`
+/// exited with {status} ``), so callers matching on it keep working.
+#[test]
+fn run_capture_with_timeout_reports_nonzero_exit_with_historical_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let err =
+        run_capture_with_timeout("/bin/sh", &["-c", "exit 3"], dir.path(), Duration::from_secs(10))
+            .unwrap_err();
+    assert!(
+        err.starts_with("`/bin/sh` exited with"),
+        "nonzero-exit error must keep the historical prefix, got: {err}"
+    );
+    assert!(
+        err.contains("exit status: 3"),
+        "the child's own exit status must be reported, got: {err}"
+    );
+}
+
+/// Spawn failure keeps the historical error-string shape
+/// (`could not spawn \`{program}\`: {e}`).
+#[test]
+fn run_capture_with_timeout_reports_spawn_failure_with_historical_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = run_capture_with_timeout(
+        "loom-no-such-binary-15006",
+        &["--version"],
+        dir.path(),
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert!(
+        err.starts_with("could not spawn `loom-no-such-binary-15006`:"),
+        "spawn-failure error must keep the historical prefix, got: {err}"
+    );
+}
+
+/// Non-UTF-8 stdout keeps the historical "could not read probe output"
+/// error-string shape (the old `fs::read_to_string` io::Error and the new
+/// `String::from_utf8` error differ in detail but not in prefix).
+#[test]
+fn run_capture_with_timeout_maps_non_utf8_stdout_onto_the_read_error_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = run_capture_with_timeout(
+        "/bin/sh",
+        &["-c", r"printf 'a\377b'"],
+        dir.path(),
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert!(
+        err.starts_with("could not read probe output:"),
+        "non-UTF-8 stdout must surface as the read-failure string, got: {err}"
+    );
+}
+
+/// A child that sleeps past the deadline returns the historical timeout
+/// string, and — the fix this slice exists for — a grandchild it spawned is
+/// gone: `run_bounded` terminates the child's whole process group, where the
+/// old `child.kill()` reached only the immediate child.
+#[test]
+#[cfg(unix)]
+fn run_capture_with_timeout_timeout_kills_the_process_group_including_grandchildren() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("grandchild.pid");
+    let script = format!("/bin/sleep 120 & echo $! > {}; exec /bin/sleep 120", pidfile.display());
+    let err =
+        run_capture_with_timeout("/bin/sh", &["-c", &script], dir.path(), Duration::from_secs(1))
+            .unwrap_err();
+    assert_eq!(
+        err, "`/bin/sh` timed out after 1s",
+        "timeout error must stay byte-identical to the historical string"
+    );
+
+    // Give the group kill a moment to be reaped before asking.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .expect("grandchild must have recorded its pid")
+        .trim()
+        .parse()
+        .expect("pid must parse");
+    assert!(pid > 0, "fixture must capture a real pid");
+
+    // SAFETY: signal 0 performs error checking only; it never delivers a signal.
+    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    if alive {
+        // Do not leak the process if the assertion is about to fail.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    assert!(
+        !alive,
+        "grandchild pid {pid} outlived the deadline — the timeout killed only the immediate child"
+    );
+}
+
+/// A child writing more than the pipe buffer (>64 KiB) to stdout completes
+/// without deadlock. The old implementation avoided the deadlock with a temp
+/// file; the new one drains the pipe concurrently — output volume must stay
+/// indistinguishable from a fast exit.
+#[test]
+fn run_capture_with_timeout_completes_large_stdout_without_deadlock() {
+    const SIZE: usize = 256 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_capture_with_timeout(
+        "/bin/sh",
+        &["-c", &format!("head -c {SIZE} /dev/zero | tr '\\0' 'x'")],
+        dir.path(),
+        Duration::from_secs(30),
+    )
+    .expect("a large payload must complete, not hang and time out");
+    assert_eq!(out.len(), SIZE, "every byte must be captured, not just the first pipe-full");
+    assert!(out.chars().all(|c| c == 'x'), "payload must survive intact");
 }

@@ -85,7 +85,7 @@
 use crate::fs_util::truncate_tail;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::tokens_pool::round_summary::{self, RoundSummary};
 use crate::workspace_registry::WorkspaceRegistry;
@@ -117,9 +117,6 @@ pub const DEFAULT_TOKEN_RANKING_REFRESH_INTERVAL_SECS: u64 = 600;
 /// generous headroom for a slow network without letting a hung probe wedge the
 /// loop indefinitely.
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Poll granularity while waiting for the probe to finish.
-const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Max bytes of captured probe output retained in a failure log line.
 const MAX_OUTPUT_TAIL_BYTES: usize = 2048;
@@ -315,9 +312,9 @@ fn apply_codex_snapshot_feedback(repo_root: &Path) {
 }
 
 /// Run `bin tokens check --ranking --workspace <repo_root>` with `repo_root`
-/// as both the `--workspace` argument and the child's cwd, capturing combined
-/// output to a temp file (never a pipe — avoids the pipe-buffer deadlock the
-/// health gate's equivalent helper documents) and killing it after `timeout`.
+/// as both the `--workspace` argument and the child's cwd, through
+/// [`crate::proc_exec`] (concurrent pipe draining, and a deadline after
+/// `timeout` that kills the probe's whole process group).
 /// `summary_path` is handed to the child in
 /// [`round_summary::ROUND_SUMMARY_FILE_ENV`].
 fn run_probe_with_timeout(
@@ -326,21 +323,7 @@ fn run_probe_with_timeout(
     timeout: Duration,
     summary_path: &Path,
 ) -> RefreshOutcome {
-    let log_path = std::env::temp_dir()
-        .join(format!("loom-token-ranking-refresh-{}.log", uuid::Uuid::new_v4()));
-    let out_file = match std::fs::File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => {
-            return RefreshOutcome::Failure(format!("could not create probe output file: {e}"))
-        }
-    };
-    let stderr_file = match out_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return RefreshOutcome::Failure(format!("could not clone probe output handle: {e}"));
-        }
-    };
+    use crate::proc_exec::{Completion, ExecError};
 
     let mut command = Command::new(bin);
     command
@@ -351,55 +334,32 @@ fn run_probe_with_timeout(
         .arg(repo_root)
         .current_dir(repo_root)
         .env(round_summary::ROUND_SUMMARY_FILE_ENV, summary_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(stderr_file));
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return RefreshOutcome::Failure(format!("could not spawn `{}`: {e}", bin.display()));
-        }
-    };
+        .stdin(Stdio::null());
     // #14100: the probe is the daemon's own binary; attribute its pid.
-    let tracked = crate::self_spawn_log::track("token_ranking_refresh", &command, child.id());
-
-    let start = Instant::now();
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                tracked.finish(status);
-                break RefreshOutcome::Success;
-            }
-            Ok(Some(status)) => {
-                tracked.finish(status);
-                let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-                break RefreshOutcome::Failure(format!(
-                    "`{}` exited with {status}: {}",
-                    bin.display(),
-                    truncate_tail(&tail, MAX_OUTPUT_TAIL_BYTES)
-                ));
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    tracked.finish("timed out");
-                    break RefreshOutcome::Failure(format!(
-                        "`{}` timed out after {}s",
-                        bin.display(),
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(PROBE_POLL_INTERVAL);
-            }
-            Err(e) => {
-                break RefreshOutcome::Failure(format!("could not poll `{}`: {e}", bin.display()))
-            }
+    match crate::self_spawn_log::run_bounded_tracked("token_ranking_refresh", command, timeout) {
+        Ok(Completion::Exited(out)) if out.status.success() => RefreshOutcome::Success,
+        Ok(Completion::Exited(out)) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            RefreshOutcome::Failure(format!(
+                "`{}` exited with {}: {}",
+                bin.display(),
+                out.status,
+                truncate_tail(&combined, MAX_OUTPUT_TAIL_BYTES)
+            ))
         }
-    };
-    let _ = std::fs::remove_file(&log_path);
-    result
+        Ok(Completion::TimedOut { .. }) => RefreshOutcome::Failure(format!(
+            "`{}` timed out after {}s",
+            bin.display(),
+            timeout.as_secs()
+        )),
+        Err(ExecError::Spawn(e)) => {
+            RefreshOutcome::Failure(format!("could not spawn `{}`: {e}", bin.display()))
+        }
+        Err(ExecError::Collect(e)) => {
+            RefreshOutcome::Failure(format!("could not poll `{}`: {e}", bin.display()))
+        }
+    }
 }
 
 // ============================================================================
@@ -454,10 +414,9 @@ pub fn read_token_ranking_refresh_config(repo_root: &Path) -> TokenRankingRefres
 /// default-on decision documented at the module level.
 #[must_use]
 pub fn resolve_enabled(config: &TokenRankingRefreshConfig) -> bool {
-    if let Ok(v) = std::env::var(TOKEN_RANKING_REFRESH_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(TOKEN_RANKING_REFRESH_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the refresh cadence with precedence **env > config > default**. A
@@ -465,10 +424,7 @@ pub fn resolve_enabled(config: &TokenRankingRefreshConfig) -> bool {
 /// than producing a busy loop.
 #[must_use]
 pub fn resolve_interval(config: &TokenRankingRefreshConfig) -> Duration {
-    std::env::var(TOKEN_RANKING_REFRESH_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(TOKEN_RANKING_REFRESH_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(
             || Duration::from_secs(DEFAULT_TOKEN_RANKING_REFRESH_INTERVAL_SECS),
@@ -479,52 +435,6 @@ pub fn resolve_interval(config: &TokenRankingRefreshConfig) -> Duration {
 // ============================================================================
 // Runtime wiring
 // ============================================================================
-
-/// Spawn the token-ranking refresh loop for a single workspace on the shared
-/// daemon runtime. Intended for tests; production uses
-/// [`spawn_multi_token_ranking_refresh_task`] (the multi-workspace entry
-/// point wired into `main.rs`).
-///
-/// Unlike [`crate::main_health_gate::spawn_multi_main_health_gate_task`] /
-/// [`crate::work_finder`]'s loops, the **first tick is not skipped**: a ranking
-/// probe is a handful of cheap read-only HTTP calls with no dispatch side
-/// effect, so refreshing immediately at boot (rather than waiting a full
-/// cadence for the first data) is strictly better — there is no "churn on
-/// startup" cost to avoid here.
-pub fn spawn_token_ranking_refresh_task<R>(
-    mut runner: R,
-    interval: Duration,
-) -> tokio::task::JoinHandle<()>
-where
-    R: RankingRefreshRunner + Send + 'static,
-{
-    log::info!("token_ranking_refresh: starting loop (interval={}s)", interval.as_secs());
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            let joined = tokio::task::spawn_blocking(move || {
-                let outcome = runner.refresh();
-                (outcome, runner)
-            })
-            .await;
-            match joined {
-                Ok((outcome, r)) => {
-                    runner = r;
-                    log_outcome(&outcome);
-                }
-                Err(e) => {
-                    log::error!(
-                        "token_ranking_refresh: refresh task panicked ({e}); stopping loop \
-                         (the last-written .ranking, if any, is left as-is)"
-                    );
-                    return;
-                }
-            }
-        }
-    })
-}
 
 /// Spawn the **multi-workspace** token-ranking refresh loop (mirrors
 /// [`crate::main_health_gate::spawn_multi_main_health_gate_task`]) on the
@@ -538,9 +448,41 @@ where
 /// every root). Probes run **sequentially** per tick (matches the health
 /// gate's sequencing rationale — no shared mutable state to leak across repos,
 /// and it avoids bursting several accounts' rate-limit probes at once).
+///
+/// Unlike [`crate::main_health_gate::spawn_multi_main_health_gate_task`] /
+/// [`crate::work_finder`]'s loops, the **first tick is not skipped**: a ranking
+/// probe is a handful of cheap read-only HTTP calls with no dispatch side
+/// effect, so refreshing immediately at boot (rather than waiting a full
+/// cadence for the first data) is strictly better — there is no "churn on
+/// startup" cost to avoid here.
 pub fn spawn_multi_token_ranking_refresh_task(
     fallback_root: PathBuf,
     interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    spawn_multi_token_ranking_refresh_task_with(
+        fallback_root,
+        interval,
+        std::sync::Arc::new(|root| Box::new(ScriptRankingRefreshRunner::new(root))),
+    )
+}
+
+/// Builds the refresh runner for one root.
+pub(crate) type RankingRunnerFactory =
+    std::sync::Arc<dyn Fn(PathBuf) -> Box<dyn RankingRefreshRunner + Send> + Send + Sync>;
+
+/// The runner seam behind [`spawn_multi_token_ranking_refresh_task`] (#14986,
+/// the #13832 pattern): the identical production loop with the per-root runner
+/// factory injected, so tests drive the loop the daemon actually runs instead
+/// of a second hand-maintained copy of it (the removed
+/// single-workspace refresh loop, which stopped on a panic where this loop
+/// records it and continues, and skipped the registry, enable gate and
+/// telemetry). The public entry point passes [`ScriptRankingRefreshRunner::new`];
+/// everything else — the registry re-read, the per-root enable gate, telemetry,
+/// panic survival and outcome logging — is the production path unchanged.
+pub(crate) fn spawn_multi_token_ranking_refresh_task_with(
+    fallback_root: PathBuf,
+    interval: Duration,
+    runner_factory: RankingRunnerFactory,
 ) -> tokio::task::JoinHandle<()> {
     log::info!(
         "token_ranking_refresh: starting multi-workspace loop (interval={}s)",
@@ -552,14 +494,11 @@ pub fn spawn_multi_token_ranking_refresh_task(
         loop {
             ticker.tick().await;
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "token_ranking_refresh: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "token_ranking_refresh",
+                module_path!(),
+                &fallback_root,
+            );
 
             let mut outcomes: Vec<(PathBuf, RefreshOutcome)> = Vec::new();
             for root in roots {
@@ -575,9 +514,10 @@ pub fn spawn_multi_token_ranking_refresh_task(
                 }
                 let root_for_task = root.clone();
                 let started_at = chrono::Utc::now();
+                let factory = runner_factory.clone();
                 let joined = tokio::task::spawn_blocking(move || {
-                    let mut runner = ScriptRankingRefreshRunner::new(root_for_task.clone());
-                    telemetry::refresh_and_record(&root_for_task, &mut runner)
+                    let mut runner = factory(root_for_task.clone());
+                    telemetry::refresh_and_record(&root_for_task, &mut *runner)
                 })
                 .await;
                 match joined {
@@ -595,17 +535,6 @@ pub fn spawn_multi_token_ranking_refresh_task(
             log_tick_outcomes(&outcomes);
         }
     })
-}
-
-/// Log a single-workspace refresh outcome at a severity matching its
-/// significance. Never escalates to `error!` — a probe failure is never fatal.
-fn log_outcome(outcome: &RefreshOutcome) {
-    match outcome {
-        RefreshOutcome::Success => log::debug!("token_ranking_refresh: ranking refreshed"),
-        RefreshOutcome::Failure(reason) => log::warn!(
-            "token_ranking_refresh: probe failed (logged and skipped, never fatal): {reason}"
-        ),
-    }
 }
 
 /// Log every root's outcome for one multi-workspace tick, **collapsing**
@@ -657,6 +586,7 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use std::fs;
+    use std::time::Instant;
 
     fn write_config(root: &Path, contents: &str) {
         fs::create_dir_all(root.join(".loom")).unwrap();
@@ -786,15 +716,29 @@ mod tests {
         let profiles = tempfile::tempdir().unwrap();
         let _profile_root = ProfileRootEnv::set(profiles.path());
         let tmp = tempfile::tempdir().unwrap();
-        let bin = write_fake_bin(tmp.path(), "fake-daemon.sh", "sleep 30");
+        #[cfg(unix)]
+        let pidfile = tmp.path().join("grandchild.pid");
+        // A child that hangs behind a recorded grandchild: the deadline must
+        // take the whole process group, the grandchild included (#15580).
+        #[cfg(unix)]
+        let body = crate::exec_test_support::hung_with_grandchild(&pidfile);
+        #[cfg(not(unix))]
+        let body = "sleep 30".to_string();
+        let bin = write_fake_bin(tmp.path(), "fake-daemon.sh", &body);
         let mut runner = ScriptRankingRefreshRunner::new(tmp.path().to_path_buf())
             .with_bin(bin)
-            .with_timeout(Duration::from_millis(300));
+            .with_timeout(Duration::from_millis(600));
         let outcome = runner.refresh();
         let RefreshOutcome::Failure(reason) = outcome else {
             panic!("expected Failure");
         };
-        assert!(reason.contains("timed out"), "{reason}");
+        assert!(reason.contains(" timed out after "), "{reason}");
+        assert_eq!(telemetry::failure_class(&reason), "timeout");
+        #[cfg(unix)]
+        assert!(
+            !crate::exec_test_support::grandchild_outlived(&pidfile),
+            "the probe's grandchild outlived the deadline"
+        );
     }
 
     #[test]
@@ -1217,17 +1161,73 @@ mod tests {
         }
     }
 
+    /// Points the machine-level workspace registry at a not-yet-created file
+    /// and clears the enable override for the guard's lifetime, so the
+    /// multi-workspace loop resolves exactly its `fallback_root` (enabled by
+    /// default) and never reads the host's real `~/.loom/workspaces.json`.
+    /// Tests holding one must be `#[serial]`.
+    struct IsolatedLoop {
+        prev_registry: Option<std::ffi::OsString>,
+        prev_enable: Option<std::ffi::OsString>,
+        root: tempfile::TempDir,
+    }
+    impl IsolatedLoop {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let prev_registry = std::env::var_os(crate::workspace_registry::REGISTRY_PATH_ENV);
+            let prev_enable = std::env::var_os(TOKEN_RANKING_REFRESH_ENABLE_ENV);
+            std::env::set_var(
+                crate::workspace_registry::REGISTRY_PATH_ENV,
+                root.path().join("workspaces.json"),
+            );
+            std::env::remove_var(TOKEN_RANKING_REFRESH_ENABLE_ENV);
+            Self {
+                prev_registry,
+                prev_enable,
+                root,
+            }
+        }
+        fn root(&self) -> PathBuf {
+            self.root.path().to_path_buf()
+        }
+    }
+    impl Drop for IsolatedLoop {
+        fn drop(&mut self) {
+            for (key, prev) in [
+                (crate::workspace_registry::REGISTRY_PATH_ENV, &self.prev_registry),
+                (TOKEN_RANKING_REFRESH_ENABLE_ENV, &self.prev_enable),
+            ] {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    // #14986: the loop tests drive the production multi-workspace loop through
+    // its `spawn_multi_token_ranking_refresh_task_with` seam (the removed
+    // single-workspace refresh loop was a drifted copy).
+
     #[tokio::test]
+    #[serial]
     async fn test_loop_refreshes_immediately_without_skipping_first_tick() {
+        let isolated = IsolatedLoop::new();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let runner = FakeRunner {
-            outcomes: vec![RefreshOutcome::Success; 3],
-            calls: calls.clone(),
-        };
+        let factory_calls = calls.clone();
         // A short real interval so the test completes quickly without needing
         // a paused virtual clock (which can't observe a genuine spawn_blocking
         // OS thread completing).
-        let handle = spawn_token_ranking_refresh_task(runner, Duration::from_millis(20));
+        let handle = spawn_multi_token_ranking_refresh_task_with(
+            isolated.root(),
+            Duration::from_millis(20),
+            std::sync::Arc::new(move |_root| {
+                Box::new(FakeRunner {
+                    outcomes: vec![RefreshOutcome::Success; 3],
+                    calls: factory_calls.clone(),
+                })
+            }),
+        );
 
         wait_for_calls(&calls, 1, SCHEDULER_WAIT).await;
         wait_for_calls(&calls, 3, SCHEDULER_WAIT).await;
@@ -1236,18 +1236,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_loop_stops_cleanly_when_runner_panics() {
-        struct PanicOnceRunner;
-        impl RankingRefreshRunner for PanicOnceRunner {
+    #[serial]
+    async fn test_loop_survives_a_panicking_runner_and_keeps_ticking() {
+        /// Panics on its first refresh, then succeeds — production records the
+        /// panic and continues to the next tick rather than ending the loop.
+        struct PanicFirstRunner {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl RankingRefreshRunner for PanicFirstRunner {
             fn refresh(&mut self) -> RefreshOutcome {
-                panic!("boom");
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(n > 0, "boom");
+                RefreshOutcome::Success
             }
         }
-        let handle = spawn_token_ranking_refresh_task(PanicOnceRunner, Duration::from_millis(20));
-        // The loop should observe the panicked blocking task and return
-        // (rather than hang or propagate the panic to the caller).
-        let result = tokio::time::timeout(SCHEDULER_WAIT, handle).await;
-        assert!(result.is_ok(), "loop task should finish (not hang) after the runner panics");
+        let isolated = IsolatedLoop::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory_calls = calls.clone();
+        let handle = spawn_multi_token_ranking_refresh_task_with(
+            isolated.root(),
+            Duration::from_millis(20),
+            std::sync::Arc::new(move |_root| {
+                Box::new(PanicFirstRunner {
+                    calls: factory_calls.clone(),
+                })
+            }),
+        );
+
+        // The first refresh panicked; the loop must still run later ticks.
+        wait_for_calls(&calls, 3, SCHEDULER_WAIT).await;
+        assert!(!handle.is_finished(), "loop must survive a panicking runner, not stop");
+
+        handle.abort();
     }
 
     // ===================================================================

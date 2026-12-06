@@ -198,6 +198,14 @@ docs/telemetry-replay.md
 # #13118 (2026-10-24) — worktree-return.sh and worktree.sh --return-to are removed (PR #13160).
 scripts/worktree-return.sh
 
+# #15935 (2026-11-29) — merge-admission-telemetry.sh was built by #6978 to
+# persist _recheck_mergeable_before_refusal() outcomes from merge-pr.sh; that
+# producer and its `record` call were deleted in #12063 slice 2 (82c65485a),
+# leaving the script and its CI-wired suite with no caller. The operator
+# approved retiring the deliberate surface (option a); the suite leaves with it.
+scripts/merge-admission-telemetry.sh
+scripts/tests/test-merge-admission-telemetry.sh
+
 # #13148 (2026-10-27) — the forked installer sync-labels test is removed with the fork (PR #13213).
 scripts/tests/test-install-sync-labels.sh
 
@@ -233,3 +241,17 @@ scripts/tests/test-generate-agents-md-layouts.sh
 # (T38e) at the daemon boundary; the prompt boundary is pinned by
 # test-guide-unblock-open-crossrepo.sh.
 scripts/tests/test-guide-unblock-merged-blocker.sh
+
+# #14905 — merge observation took over stacked-child reconciliation, closed-issue
+# label cleanup and branch-derived issue closure.
+scripts/tests/test-merge-pr-auto-reconcile.sh
+scripts/tests/test-merge-pr-closed-issue-cleanup.sh
+scripts/tests/test-merge-pr-feature-branch-close.sh
+
+# #16113 (2026-12-02) — the wrong-repo GH_CONFIG_DIR escalation ladder
+# (forge_gh_repo_safe and its helpers) was removed from
+# scripts/lib/forge-helpers.sh together with its self-referential suite: the
+# ladder's only caller, the tier-2.5 issue-body fetch, was deleted in #11665,
+# and #6722 fixed the underlying cross-owner dispatch bug in loom-daemon's
+# credential preflight.
+scripts/tests/test-repo-mismatch-fallback.sh

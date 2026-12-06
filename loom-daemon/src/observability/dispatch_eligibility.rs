@@ -29,6 +29,13 @@
 //! - its **eligibility class** flips (`changed`, including first sight), or
 //! - the refresh window elapsed (`refresh`, re-stating the unchanged class).
 //!
+//! No row is dropped, but one sample enqueues at most
+//! [`MAX_EMISSIONS_PER_SAMPLE`] of them (#13538): the rest stay due and the
+//! following samples emit them, so one sample never fills the shared export
+//! queue. Changed rows go first, so while more than that many change every
+//! sample the `refresh` rows wait for a quieter one: above the cap the
+//! re-state window is best-effort.
+//!
 //! Each record carries when the current class began ([`block_start`]), the
 //! effective eligible work-ahead (host pool and repo pool), and the resource
 //! pool, so a reader can split `ready_wait` dwell at the eligibility boundary
@@ -38,17 +45,16 @@
 //! [`block_start`]: crate::telemetry::kinds::dispatch_eligibility::DispatchEligibilityRecord::block_start
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
 
-use super::queue::{DurableQueue, FanoutQueue, QueueSink};
 use super::repo_ref::cached_repo_ref;
 use crate::telemetry::kinds::dispatch_eligibility::{
     DispatchEligibilityRecord, Eligibility, EligibilityTransition,
     DISPATCH_ELIGIBILITY_SCHEMA_VERSION,
 };
-use crate::telemetry::{RepoVisibility, TelemetryEnvelope, TelemetryRecord};
+use crate::telemetry::{RepoVisibility, TelemetryRecord};
 use crate::types::WorkFinderTickSummary;
 
 /// Env override for the refresh cadence, in seconds.
@@ -56,44 +62,13 @@ pub const REFRESH_SECS_ENV: &str = "LOOM_DISPATCH_ELIGIBILITY_REFRESH_SECS";
 /// Default refresh cadence: ten minutes (matching `ops::disposition`).
 pub const DEFAULT_REFRESH_SECS: i64 = 600;
 
-/// Offers `eta.dispatch_eligibility` envelopes, stamped with this daemon's host
-/// id, to the OTLP exporters' queues.
-#[derive(Clone)]
-pub struct DispatchEligibilitySink {
-    queue: Arc<dyn QueueSink>,
-    host_id: String,
-}
-
-impl DispatchEligibilitySink {
-    #[must_use]
-    pub fn new(queue: Arc<dyn QueueSink>, host_id: impl Into<String>) -> Self {
-        DispatchEligibilitySink {
-            queue,
-            host_id: host_id.into(),
-        }
-    }
-
-    /// Enqueue one record.
-    pub fn push(&self, record: DispatchEligibilityRecord) {
-        self.queue.offer(TelemetryEnvelope::new(
-            self.host_id.clone(),
-            TelemetryRecord::DispatchEligibility(record),
-        ));
-    }
-}
-
-static GLOBAL_SINK: OnceLock<DispatchEligibilitySink> = OnceLock::new();
-
-/// Register the OTLP queues (called once from [`super::spawn_task`]). With no
-/// OTLP exporter nothing is registered, and [`record`] returns before doing any
-/// work.
-pub fn register_sink(otlp_queues: Vec<Arc<DurableQueue>>, host_id: &str) {
-    if otlp_queues.is_empty() {
-        return;
-    }
-    let _ = GLOBAL_SINK
-        .set(DispatchEligibilitySink::new(Arc::new(FanoutQueue::new(otlp_queues)), host_id));
-}
+/// The most rows one sample enqueues (#13538). The export queue is shared by
+/// every producer and holds 2,000 records; a refresh re-stated every waiting
+/// ready item in one sample (`eta.dispatch_eligibility=366` resident at one
+/// overflow). An eighth of the queue per five-minute sample leaves the other
+/// producers the rest; a waiting set past 500 has its refresh stretched over
+/// further samples rather than dropped.
+pub const MAX_EMISSIONS_PER_SAMPLE: usize = 250;
 
 /// One waiting ready item reduced to what the record and the tracker need.
 /// Built by [`build_rows`] from a [`WorkFinderTickSummary`].
@@ -208,6 +183,14 @@ struct Tracked {
     emitted_at: DateTime<Utc>,
 }
 
+/// A row that wants an emission this sample, before the per-sample cap
+/// decides which get one.
+struct Due {
+    index: usize,
+    transition: EligibilityTransition,
+    block_start: DateTime<Utc>,
+}
+
 /// Per-`(slug, issue)` last-emitted eligibility class, when that class began,
 /// and when it was last emitted (Issue #12790). Modeled on
 /// [`super::ops::disposition::DispositionTracker`]: a pure [`Self::diff`]
@@ -227,6 +210,11 @@ impl EligibilityTracker {
     /// `failed_slugs` are repos whose listing this tick was not whole: a key in
     /// one is kept untouched (neither emitted nor forgotten), so a transient
     /// listing gap never re-anchors an item's class.
+    ///
+    /// At most [`MAX_EMISSIONS_PER_SAMPLE`] rows are returned, `changed` rows
+    /// first and each group in row order. A row left out stays due — it keeps
+    /// its previous state (or none), so a later sample emits it as the change
+    /// or refresh it was: spread across samples, never dropped.
     pub fn diff(
         &mut self,
         rows: &[EligRow],
@@ -236,9 +224,9 @@ impl EligibilityTracker {
         refresh: Duration,
     ) -> Vec<Emission> {
         let mut next: HashMap<(String, u32), Tracked> = HashMap::new();
-        let mut emissions = Vec::new();
+        let mut due: Vec<(Due, Tracked)> = Vec::new();
 
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             let key = (row.slug.clone(), row.issue);
             let previous = self.last.get(&key).copied();
             let (transition, block_start) = match previous {
@@ -253,24 +241,45 @@ impl EligibilityTracker {
                 // First sight, or a class flip: re-anchor to this tick.
                 _ => (Some(EligibilityTransition::Changed), tick_at),
             };
-            let emitted_at = match (transition, previous) {
-                (Some(_), _) | (None, None) => now,
-                (None, Some(state)) => state.emitted_at,
-            };
-            next.insert(
-                key,
-                Tracked {
-                    class: row.eligibility,
-                    block_start,
-                    emitted_at,
+            let tracked = Tracked {
+                class: row.eligibility,
+                block_start,
+                emitted_at: match (transition, previous) {
+                    (Some(_), _) | (None, None) => now,
+                    (None, Some(state)) => state.emitted_at,
                 },
-            );
-            if let Some(transition) = transition {
+            };
+            match transition {
+                Some(transition) => due.push((
+                    Due {
+                        index,
+                        transition,
+                        block_start,
+                    },
+                    tracked,
+                )),
+                None => {
+                    next.insert(key, tracked);
+                }
+            }
+        }
+
+        // `changed` before `refresh`; a stable sort keeps each in row order.
+        due.sort_by_key(|(due, _)| due.transition != EligibilityTransition::Changed);
+        let mut emissions = Vec::new();
+        for (rank, (due, tracked)) in due.into_iter().enumerate() {
+            let key = (rows[due.index].slug.clone(), rows[due.index].issue);
+            if rank < MAX_EMISSIONS_PER_SAMPLE {
                 emissions.push(Emission {
-                    row: row.clone(),
-                    transition,
-                    block_start,
+                    row: rows[due.index].clone(),
+                    transition: due.transition,
+                    block_start: due.block_start,
                 });
+                next.insert(key, tracked);
+            } else if let Some(previous) = self.last.get(&key) {
+                // Left out: keep its previous state, so it is just as due
+                // next sample.
+                next.insert(key, *previous);
             }
         }
 
@@ -340,7 +349,7 @@ static LAST_SAMPLED_TICK: Mutex<Option<DateTime<Utc>>> = Mutex::new(None);
 /// no-op when the work finder has not ticked since the previous sample. Makes
 /// no forge call: repo roots resolve only through the synchronous cache.
 pub(super) fn record() {
-    let Some(sink) = GLOBAL_SINK.get() else {
+    let Some(sink) = super::ops::global_ops_sink() else {
         return;
     };
     let Some(summary) = crate::work_finder::last_tick_summary() else {
@@ -359,17 +368,36 @@ pub(super) fn record() {
         .collect();
     let now = Utc::now();
     let refresh = Duration::seconds(refresh_secs(std::env::var(REFRESH_SECS_ENV).ok().as_deref()));
-    let emissions = TRACKER
+    let mut tracker = TRACKER
         .get_or_init(|| Mutex::new(EligibilityTracker::default()))
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .diff(&rows, &failed_slugs, summary.at, now, refresh);
-    for emission in &emissions {
-        sink.push(build_record(emission, &sink.host_id, now, summary.at));
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    emit_sample(sink, &mut tracker, &rows, &failed_slugs, summary.at, now, refresh);
     *LAST_SAMPLED_TICK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary.at);
+}
+
+/// One sample's emission: fold `rows` through `tracker` and offer every row
+/// it returns to `sink` — at most [`MAX_EMISSIONS_PER_SAMPLE`] records.
+fn emit_sample(
+    sink: &super::ops::OpsSink,
+    tracker: &mut EligibilityTracker,
+    rows: &[EligRow],
+    failed_slugs: &[String],
+    tick_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    refresh: Duration,
+) {
+    let emissions = tracker.diff(rows, failed_slugs, tick_at, now, refresh);
+    for emission in &emissions {
+        sink.emit_record(TelemetryRecord::DispatchEligibility(build_record(
+            emission,
+            sink.host_id(),
+            now,
+            tick_at,
+        )));
+    }
 }
 
 #[cfg(test)]

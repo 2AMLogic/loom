@@ -108,7 +108,7 @@ pub(crate) fn prepare(
             // fall back to the unchanged preparation path.
             drop(containment);
             let resolved = model.resolve(&config, kind, admission.admitted.as_ref());
-            let selection = Selection::prepare(
+            let selection = Selection::prepare_for_role(
                 &config.workspace_root,
                 admission
                     .admitted
@@ -118,6 +118,8 @@ pub(crate) fn prepare(
                 JobKind::Sweep,
                 issue,
                 &owner,
+                Some("sweep-lifecycle"),
+                crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_kind(JobKind::Sweep),
             )?;
             (selection, resolved)
         };
@@ -214,23 +216,15 @@ mod tests {
         std::fs::create_dir_all(root.path().join(".loom/private-jobs")).unwrap();
         std::fs::write(root.path().join(".loom/private-jobs/issue-7.json"), "{}").unwrap();
         let entry = SweepInfo {
-            pgid: None,
-            sweep_id: "existing".into(),
-            kind: SweepKind::Issue(7),
-            pid: 123,
             token_name: "private-account".into(),
             runtime: "codex".into(),
-            runtime_source: None,
-            log_path: root.path().join("existing.log"),
             idempotency_key: Some("same-key".into()),
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                "existing",
+                SweepKind::Issue(7),
+                123,
+                root.path().join("existing.log"),
+            )
         };
         registry.entries.insert(entry.sweep_id.clone(), entry);
         let registry = Arc::new(Mutex::new(registry));

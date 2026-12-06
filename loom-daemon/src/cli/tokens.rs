@@ -630,7 +630,11 @@ fn print_monitor_import(result: &crate::tokens_pool::monitor_db::MonitorImportRe
 /// `total == 0` cannot reach here through `read_ranking` (it returns `None`
 /// instead), but it is matched explicitly anyway so this function can never
 /// divide by zero regardless of who constructs the snapshot.
-fn format_pressure(snapshot: Option<crate::capacity::RankingSnapshot>) -> String {
+///
+/// `guide create-docs-pr` (Step 5) renders the same fraction in-process
+/// through this function (#15851), so the reading never depends on which
+/// daemon a shell `loom-daemon` resolves to.
+pub(crate) fn format_pressure(snapshot: Option<crate::capacity::RankingSnapshot>) -> String {
     match snapshot {
         Some(s) if s.total > 0 => {
             format!("{:.4}", s.unhealthy() as f64 / s.total as f64)
@@ -656,6 +660,7 @@ pub(crate) fn handle_tokens_command(action: TokensAction) -> Result<()> {
             auto_unpin,
             model,
             role,
+            pin_account,
         } => select_cmd::handle_select(select_cmd::SelectArgs {
             workspace,
             provider,
@@ -664,6 +669,7 @@ pub(crate) fn handle_tokens_command(action: TokensAction) -> Result<()> {
             auto_unpin,
             model,
             role,
+            pin_account,
         }),
 
         TokensAction::Bootstrap {

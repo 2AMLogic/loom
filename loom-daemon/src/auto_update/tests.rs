@@ -84,7 +84,7 @@ fn test_config_reads_all_fields() {
     let tmp = tempfile::tempdir().unwrap();
     write_config(
         tmp.path(),
-        r#"{"autonomous": {"autoUpdate": {"enabled": true, "intervalSecs": 120, "settleSecs": 30, "deferDeadlineSecs": 7200}}}"#,
+        r#"{"autonomous": {"autoUpdate": {"enabled": true, "intervalSecs": 120, "settleSecs": 30, "deferDeadlineSecs": 7200, "restartAboveRssBytes": 2048}}}"#,
     );
     assert_eq!(
         read_auto_update_config(tmp.path()),
@@ -93,6 +93,7 @@ fn test_config_reads_all_fields() {
             interval_secs: Some(120),
             settle_secs: Some(30),
             defer_deadline_secs: Some(7200),
+            restart_above_rss_bytes: Some(2048),
             overdue_secs: None,
             converge_deadline_secs: None,
             removed_keys: Vec::new(),
@@ -105,12 +106,13 @@ fn test_config_zero_values_dropped_to_none() {
     let tmp = tempfile::tempdir().unwrap();
     write_config(
         tmp.path(),
-        r#"{"autonomous": {"autoUpdate": {"intervalSecs": 0, "settleSecs": 0, "deferDeadlineSecs": 0}}}"#,
+        r#"{"autonomous": {"autoUpdate": {"intervalSecs": 0, "settleSecs": 0, "deferDeadlineSecs": 0, "restartAboveRssBytes": 0}}}"#,
     );
     let cfg = read_auto_update_config(tmp.path());
     assert_eq!(cfg.interval_secs, None);
     assert_eq!(cfg.settle_secs, None);
     assert_eq!(cfg.defer_deadline_secs, None);
+    assert_eq!(cfg.restart_above_rss_bytes, None);
 }
 
 // ===================================================================
@@ -729,9 +731,41 @@ fn test_run_update_script_exit_5_is_terminal() {
 #[test]
 fn test_run_update_script_timeout_is_retryable() {
     let tmp = tempfile::tempdir().unwrap();
-    let s = write_fake_script(tmp.path(), "sleep 30");
-    let o = run_update_script(&s, tmp.path(), Duration::from_millis(300), false);
+    let pidfile = tmp.path().join("grandchild.pid");
+    let s = write_fake_script(
+        tmp.path(),
+        &format!("/bin/sleep 120 & echo $! > '{}'; exec /bin/sleep 120", pidfile.display()),
+    );
+    let o = run_update_script(&s, tmp.path(), Duration::from_millis(600), false);
     assert!(matches!(o, RebuildOutcome::Retryable(m) if m.contains("timed out")));
+
+    #[cfg(unix)]
+    {
+        let pid: i32 = fs::read_to_string(&pidfile)
+            .expect("grandchild must have recorded its pid")
+            .trim()
+            .parse()
+            .expect("pid must parse");
+        assert!(pid > 0, "fixture must capture a real pid");
+        let mut alive = true;
+        let reap_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < reap_deadline {
+            // SAFETY: signal 0 performs error checking only; it never delivers a signal.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            // Do not leak the process if the assertion is about to fail.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(
+            !alive,
+            "grandchild pid {pid} outlived the deadline — timeout killed only the immediate child"
+        );
+    }
 }
 
 #[test]
@@ -1100,8 +1134,11 @@ async fn test_ipc_roll_trigger_refuses_an_unsupervised_host_without_pausing() {
         IpcRollTrigger::new(drain.clone(), pool, root, bus, tokio::runtime::Handle::current());
 
     let accepted = trigger.trigger_pause_roll(&RollTarget::repo_ahead());
+    let rss_accepted =
+        trigger.trigger_pause_roll(&RollTarget::rss_restart(env!("CARGO_PKG_VERSION")));
     std::env::remove_var(crate::workspace_registry::REGISTRY_PATH_ENV);
 
+    assert!(!rss_accepted, "an RSS restart uses the same supervisor gate");
     assert!(!accepted, "unsupervised host must refuse the roll (no bare restart fallback)");
     assert!(!drain.is_draining(), "a refused roll must not pause dispatch");
     assert_eq!(drain.generation(), 0, "a refused roll must not bump the drain generation");

@@ -106,8 +106,9 @@ pub enum JournalEntry {
         head_sha: Option<String>,
     },
     /// A write a daemon subcommand made with its own forge calls, which the
-    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`)
-    /// and `operator-decision apply` (`escalated`). `by` names the command.
+    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`),
+    /// `operator-decision apply` (`escalated`) and `forge doctor-handback`
+    /// (`handed_back`, #16102). `by` names the command.
     Applied {
         at: DateTime<Utc>,
         number: u32,
@@ -115,9 +116,22 @@ pub enum JournalEntry {
         action: String,
         by: String,
         /// The head the write was made against, when the caller knew it
-        /// (`forge verdict-labels --sha`, #12362).
+        /// (`forge verdict-labels --sha`, #12362), or the head `pulls/{pr}`
+        /// reported once `forge doctor-handback` confirmed the PR is at the
+        /// pushed SHA (#16102).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head_sha: Option<String>,
+    },
+    /// The head a run evaluated a verdict against (`forge verdict-gate
+    /// --sha`, #14898), journaled at the evaluation, before any write: the
+    /// step's evidence then names the evaluated head even when the
+    /// verdict-labels write is unconfirmed or absent, and a later PR tip can
+    /// never stand in for it. Not a write: nothing moved.
+    Reviewed {
+        at: DateTime<Utc>,
+        number: u32,
+        /// The reviewed head SHA.
+        head_sha: String,
     },
     /// A PR lease release a daemon subcommand made (`lease pr release`,
     /// #14639): the typed outcome Champion's release records on its marker.
@@ -153,6 +167,13 @@ pub enum JournalEntry {
         /// `decision`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confidence_pct: Option<u8>,
+        /// The role whose pass tripped the per-head bound (#15967), on a
+        /// `no-change-hold`. Absent on every other hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// How many no-change passes tripped it (#15967). Absent elsewhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
     },
 }
 
@@ -317,6 +338,15 @@ pub fn peek(root: &Path) -> Option<Journal> {
     Some(journal_of(std::fs::read_to_string(path)))
 }
 
+/// Read a step's journal file without consuming it (#14898): the step's
+/// `loom.sweep` close projects the Judge verdict of record from the same
+/// evidence the detached drain will take. A missing or unreadable file
+/// reads empty with `read=false`, exactly as a drained one.
+#[must_use]
+pub fn peek_step(root: &Path, sweep_id: &str) -> Journal {
+    journal_of(std::fs::read_to_string(step_path(root, sweep_id)))
+}
+
 fn journal_of(raw: std::io::Result<String>) -> Journal {
     Journal {
         read: raw.is_ok(),
@@ -478,7 +508,14 @@ where
     let Some(role) = crate::pr_planning::PrRole::from_name(role) else {
         return;
     };
-    let Ok(rows) = fetch(role) else { return };
+    let rows = match fetch(role) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // #16179: a failed read is named on the tick's record, not silent.
+            crate::observability::pick_decision::record_serving_queue_failure(&e.to_string());
+            return;
+        }
+    };
     // The PATH the agent will receive: its own override, else the daemon's.
     let path_env = env_of("PATH").unwrap_or_else(|| std::env::var_os("PATH"));
     append_to(
@@ -639,13 +676,9 @@ fn is_marker(line: &str) -> bool {
 /// token; `champion-targeted.md` step 1, #13200). A local read; `None` when
 /// there is none.
 fn champion_pin_head(number: u32) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+    let common = crate::git_utils::git_common_dir(Path::new("."))?;
     // The shell side hashes `git rev-parse ... | sha256sum`: the path plus a newline.
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let common = common.to_string_lossy();
     let key = {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(format!("{common}\n").as_bytes()))[..12].to_string()
@@ -722,6 +755,23 @@ pub fn record_verdict(pr: u64, action: &str, head_sha: Option<&str>) {
     record_applied_at(pr, true, action, VERDICT_LABELS_BY, head_sha);
 }
 
+/// Journal the head a verdict is being evaluated against (`forge
+/// verdict-gate --sha`, #14898), before any write — the reviewed head is then
+/// on the step's evidence even when the verdict-labels write is unconfirmed
+/// or absent. A no-op outside a journaled run; no forge call.
+pub fn record_review(pr: u64, head_sha: &str) {
+    if journal_path().is_none() {
+        return;
+    }
+    if let Ok(number) = u32::try_from(pr) {
+        append(&JournalEntry::Reviewed {
+            at: Utc::now(),
+            number,
+            head_sha: head_sha.to_string(),
+        });
+    }
+}
+
 /// [`record_applied`] with the head the write was made against (#12362).
 pub fn record_applied_at(number: u64, is_pr: bool, action: &str, by: &str, head_sha: Option<&str>) {
     if journal_path().is_none() {
@@ -737,6 +787,21 @@ pub fn record_applied_at(number: u64, is_pr: bool, action: &str, by: &str, head_
             head_sha: head_sha.filter(|s| !s.is_empty()).map(str::to_string),
         });
     }
+}
+
+/// The `by` of the hand-back write `forge doctor-handback` journals (#16102).
+pub const DOCTOR_HANDBACK_BY: &str = "doctor-handback";
+
+/// The `action` of the hand-back write `forge doctor-handback` journals
+/// (#16102).
+pub const HANDED_BACK_ACTION: &str = "handed_back";
+
+/// Journal a Doctor hand-back on PR `pr` (#16102): `head_sha` is the head
+/// `pulls/{pr}` reported once the hand-back confirmed the PR is at the pushed
+/// SHA, so the Doctor step's record names the repaired head. A no-op outside
+/// a journaled run; makes no forge call.
+pub fn record_handback(pr: u64, head_sha: &str) {
+    record_applied_at(pr, true, HANDED_BACK_ACTION, DOCTOR_HANDBACK_BY, Some(head_sha));
 }
 
 /// Journal a successful Champion merge lease release only in the journal
@@ -788,6 +853,33 @@ pub fn record_hold(
             confirmed,
             entered_at,
             confidence_pct,
+            role: None,
+            count: None,
+        });
+    }
+}
+
+/// Journal the per-head bound's hold on PR `number` (#15967): a
+/// `hold.transition` `add` of reason `no-change-hold`, naming the role whose
+/// pass tripped it and how many passes did. `confirmed` is whether the label
+/// write held. Best-effort, a no-op outside a journaled run.
+pub fn record_bound_hold(number: u64, role: &str, count: usize, confirmed: bool) {
+    use crate::judge_backstop::{HOLD_REASON_CODE, HOLD_TRIGGER};
+    if journal_path().is_none() {
+        return;
+    }
+    if let Ok(number) = u32::try_from(number) {
+        append(&JournalEntry::Hold {
+            at: Utc::now(),
+            number,
+            transition: crate::telemetry::kinds::hold_transition::transition::ADD.to_string(),
+            reason_code: HOLD_REASON_CODE.to_string(),
+            trigger: HOLD_TRIGGER.to_string(),
+            confirmed,
+            entered_at: None,
+            confidence_pct: None,
+            role: Some(role.to_string()),
+            count: u32::try_from(count).ok(),
         });
     }
 }

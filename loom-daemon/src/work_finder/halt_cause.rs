@@ -69,11 +69,15 @@ pub enum HaltCause {
     /// The root's draw weight is 0 (#11742): it is never drawn, so its ready
     /// issues wait. An operator's choice; clears when the weight is raised.
     WeightZero,
+    /// The root's checkout is a linked install whose link root, or the
+    /// version directory a committed link points at, is missing on this host
+    /// (#16408). Clears on the first workspace pass after the path exists.
+    LinkRootMissing,
 }
 
 impl HaltCause {
     /// Every halt cause, in [`Self::as_str`] wire-token order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::MainRed,
         Self::GatePending,
         Self::TokenPool,
@@ -85,6 +89,7 @@ impl HaltCause {
         Self::DaemonTooOld,
         Self::MaintainOnly,
         Self::WeightZero,
+        Self::LinkRootMissing,
     ];
 
     /// The cause whose [`Self::as_str`] is `raw`, or `None` when `raw` is not
@@ -115,6 +120,7 @@ impl HaltCause {
             Self::DaemonTooOld => "daemon_too_old",
             Self::MaintainOnly => "maintain_only",
             Self::WeightZero => "weight_zero",
+            Self::LinkRootMissing => "link_root_missing",
         }
     }
 }
@@ -136,8 +142,8 @@ pub fn held_summary(causes: &[Option<HaltCause>]) -> String {
     parts.join(", ")
 }
 
-/// The per-root cause fold — [`super::dispatch_held_per_root`]'s holds plus the
-/// pre-flight causes and the daemon-global `draining` term (#9017).
+/// Determine why each root is held using its health, gate and pre-flight state
+/// and the daemon-wide drain flag (#9017).
 ///
 /// `preflight_causes` is parallel to `roots`, as computed by
 /// [`crate::work_finder::pool_preflight::preflight_held_causes_per_root`];

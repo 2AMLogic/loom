@@ -61,8 +61,8 @@ pub(super) fn fake_defaults(root: &Path) -> PathBuf {
     write(&d.join("runtimes/r.json"), "{}\n");
     write(&d.join(".loom/bin/loom"), "#!/bin/sh\n");
     write(&d.join(".loom/biome.jsonc"), "{}\n");
-    // Scaffolded (template-substituted), never part of the payload diff.
-    write(&d.join(".loom/CLAUDE.md"), "installed {{INSTALL_DATE}}\n");
+    // Written as its template renders, never part of the payload diff.
+    write(&d.join(".loom/CLAUDE.md"), "installed guide\n");
     write(&d.join(".claude/commands/loom/builder.md"), "cmd\n");
     write(&d.join(".claude/commands/loom/internal.md"), "internal\n");
     write(&d.join(".loom-internal.list"), ".claude/commands/loom/internal.md\n");
@@ -309,6 +309,235 @@ fn removed_loom_owned_file_is_deleted_and_repo_owned_files_survive() {
     assert!(!is_exec(&ws.join(".loom/hooks/post-worktree.sh")), "repo-owned: mode untouched");
     assert!(ws.join(".loom/docs/d.md").is_file(), "no ownership evidence: kept");
     assert_eq!(meta_json(&ws)["installed_files"], serde_json::json!([]));
+}
+
+/// The 16 manifest entries of #16309, verbatim: each retired upstream by an
+/// earlier release, its file gone from the workspace before the run, the
+/// `installed_files` entry left behind.
+const STALE_ENTRIES_16309: &[&str] = &[
+    ".loom/scripts/classify-capacity-defer.sh",
+    ".loom/scripts/lib/label-preflight.sh",
+    ".loom/scripts/require-complexity-marker.sh",
+    ".loom/scripts/resolve-tier-model.sh",
+    ".loom/scripts/urgent-flip-guard.sh",
+    ".loom/scripts/tests/test-classify-capacity-defer.sh",
+    ".loom/scripts/tests/test-guide-operator-only-exclude.sh",
+    ".loom/scripts/tests/test-guide-work-plan-operator-only-exclude.sh",
+    ".loom/scripts/tests/test-label-preflight.sh",
+    ".loom/scripts/tests/test-operator-only-subkind.sh",
+    ".loom/scripts/tests/test-require-complexity-marker.sh",
+    ".loom/scripts/tests/test-resolve-tier-model.sh",
+    ".loom/scripts/tests/test-spawn-worker.sh",
+    ".loom/scripts/tests/test-urgent-flip-guard.sh",
+    ".loom/scripts/tests/test-merge-pr-chain-lock.sh",
+    ".loom/hooks/tests/test-guard-forge-egress.sh",
+];
+
+fn stale_sorted() -> Vec<String> {
+    let mut out: Vec<String> = STALE_ENTRIES_16309.iter().map(|s| s.to_string()).collect();
+    out.sort();
+    out
+}
+
+/// A manifest entry whose file an EARLIER run removed is reconciled too
+/// (#16309). The diff is read off the filesystem, so such a path is in none
+/// of its lists; left there, the over-claim #14012 named would survive every
+/// later daemon resync, which is what consumer repos saw. With nothing else
+/// to write, the prune alone makes the run non-empty and re-stamps the
+/// metadata; a run with nothing to prune writes nothing (#11680).
+#[test]
+fn already_absent_retired_entries_are_pruned_from_the_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    let mut files = vec![".loom/scripts/lib/b.sh".to_string()];
+    files.extend(STALE_ENTRIES_16309.iter().map(|s| s.to_string()));
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = serde_json::json!(files);
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let before = freeze(&ws);
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert_eq!(diff.stale, stale_sorted(), "{diff:?}");
+    assert!(
+        diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty(),
+        "{diff:?}"
+    );
+    assert!(!diff.is_empty(), "a prune alone is a change");
+
+    let outcome = apply(&ws, &diff).unwrap();
+    assert_eq!(
+        outcome,
+        ResyncOutcome::Applied {
+            written: vec![META.to_string()]
+        }
+    );
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+    let meta = meta_json(&ws);
+    assert_eq!(meta["installed_files"], serde_json::json!([".loom/scripts/lib/b.sh"]));
+    assert_eq!(meta["loom_version"], "0.19.881");
+
+    let before = freeze(&ws);
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert!(diff.is_empty(), "{diff:?}");
+    assert_eq!(apply(&ws, &diff).unwrap(), ResyncOutcome::Unchanged);
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
+}
+
+/// Only a retirement is stale: the file gone AND the payload done with it,
+/// on a surface the prune is allowed to touch, and not the repo's to keep.
+#[test]
+fn stale_entry_prune_keeps_what_is_not_a_retirement() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    write(&ws.join(".loom/resync-ignore"), "scripts/a.sh\n");
+    fs::remove_file(ws.join(".loom/docs/d.md")).unwrap();
+    fs::remove_file(ws.join(".loom/scripts/a.sh")).unwrap();
+    fs::remove_file(defaults.join("scripts/a.sh")).unwrap();
+    let kept = serde_json::json!([
+        ".loom/scripts/lib/b.sh",
+        ".loom/docs/d.md",
+        ".github/workflows/ci.yml",
+        ".loom/scripts/a.sh",
+        ".agents/skills/loom-old/SKILL.md",
+        ".gitignore",
+        ".loom/CLAUDE.md",
+        7,
+    ]);
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = kept.clone();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert!(diff.stale.is_empty(), "{diff:?}");
+    // `.loom/docs/d.md` is gone from disk but still shipped: a copy gap this
+    // run restores, so its entry stays.
+    assert_eq!(diff.added, vec![".loom/docs/d.md"], "{diff:?}");
+    assert!(diff.changed.is_empty() && diff.removed.is_empty(), "{diff:?}");
+
+    apply(&ws, &diff).unwrap();
+    assert_eq!(meta_json(&ws)["installed_files"], kept);
+}
+
+/// The conditional-copy surfaces of #16336 as a small payload: the two
+/// `Rule::CopyIfPresent` files and two agents for `Rule::CopyTreeIfDir`.
+/// Neither resync recreates a file, or a directory, the workspace removed.
+fn conditional_copy_defaults(root: &Path) -> PathBuf {
+    let d = fake_defaults(root);
+    write(&d.join(".claude/README.md"), "readme\n");
+    write(&d.join(".github/CONFIGURATION.md"), "configuration\n");
+    write(&d.join(".claude/agents/loom-builder.md"), "builder\n");
+    write(&d.join(".claude/agents/loom-judge.md"), "judge\n");
+    d
+}
+
+/// #16336: an entry for a `CopyIfPresent` file the workspace removed is
+/// pruned, though the release still ships the file. No resync stages or
+/// recreates it, so the entry would otherwise name a file nothing ever writes
+/// back. Nothing is touched on disk but the metadata.
+#[test]
+fn an_absent_copy_if_present_entry_is_pruned_and_the_file_is_not_recreated() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = conditional_copy_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    assert!(!ws.join(".claude/README.md").exists() && !ws.join(".github").exists());
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = serde_json::json!([
+        ".loom/scripts/lib/b.sh",
+        ".claude/README.md",
+        ".github/CONFIGURATION.md",
+    ]);
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let before = freeze(&ws);
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert_eq!(diff.stale, vec![".claude/README.md", ".github/CONFIGURATION.md"], "{diff:?}");
+    assert!(
+        diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty(),
+        "{diff:?}"
+    );
+
+    apply(&ws, &diff).unwrap();
+    assert!(!ws.join(".claude/README.md").exists());
+    assert!(!ws.join(".github").exists(), "not even the directory");
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+    assert_eq!(meta_json(&ws)["installed_files"], serde_json::json!([".loom/scripts/lib/b.sh"]));
+}
+
+/// #16336: with the whole `.claude/agents/` directory gone, no agent under it
+/// is staged (`Rule::CopyTreeIfDir` copies into an existing directory only),
+/// so every entry there is pruned and the directory is not recreated.
+#[test]
+fn agent_entries_of_an_absent_agents_directory_are_pruned_and_it_is_not_recreated() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = conditional_copy_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    assert!(!ws.join(".claude/agents").exists());
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = serde_json::json!([
+        ".loom/scripts/lib/b.sh",
+        ".claude/agents/loom-builder.md",
+        ".claude/agents/loom-judge.md",
+    ]);
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let before = freeze(&ws);
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert_eq!(
+        diff.stale,
+        vec![
+            ".claude/agents/loom-builder.md",
+            ".claude/agents/loom-judge.md"
+        ],
+        "{diff:?}"
+    );
+    assert!(
+        diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty(),
+        "{diff:?}"
+    );
+
+    apply(&ws, &diff).unwrap();
+    assert!(!ws.join(".claude/agents").exists());
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+    assert_eq!(meta_json(&ws)["installed_files"], serde_json::json!([".loom/scripts/lib/b.sh"]));
+}
+
+/// #16336, the other side of the rule: with `.claude/agents/` present and one
+/// shipped agent missing, the file is staged and restored (`added`), so its
+/// entry is not a retirement and stays.
+#[test]
+fn a_missing_agent_in_a_present_agents_directory_is_restored_and_kept() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = conditional_copy_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    fs::create_dir_all(ws.join(".claude/agents")).unwrap();
+    write(&ws.join(".claude/agents/loom-judge.md"), "judge\n");
+    let kept = serde_json::json!([
+        ".loom/scripts/lib/b.sh",
+        ".claude/agents/loom-builder.md",
+        ".claude/agents/loom-judge.md",
+    ]);
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = kept.clone();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert!(diff.stale.is_empty(), "{diff:?}");
+    assert_eq!(diff.added, vec![".claude/agents/loom-builder.md"], "{diff:?}");
+    assert!(diff.changed.is_empty() && diff.removed.is_empty(), "{diff:?}");
+
+    apply(&ws, &diff).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join(".claude/agents/loom-builder.md")).unwrap(),
+        "builder\n"
+    );
+    assert_eq!(meta_json(&ws)["installed_files"], kept);
 }
 
 #[test]
@@ -692,6 +921,7 @@ fn gate_proceeds_at_or_below_running_and_for_unrecorded_versions() {
     let meta = |ver: Option<&str>, req: Option<&str>| InstallMeta {
         loom_version: ver.map(str::to_string),
         requires_daemon: req.map(str::to_string),
+        ..InstallMeta::default()
     };
     assert_eq!(
         resync_gate(&meta(Some("0.19.880"), Some("0.19.772")), &daemon),
@@ -735,6 +965,7 @@ fn is_exec(path: &Path) -> bool {
 #[test]
 fn embedded_payload_is_the_tracked_defaults_tree() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // Hand-rolled on purpose: skips without git; `git_out` panics when git cannot be spawned.
     let Ok(out) = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)

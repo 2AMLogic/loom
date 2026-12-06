@@ -89,9 +89,9 @@ impl TokenUsage {
     /// #9443): every input-side counter summed — uncached input, cache reads and
     /// cache writes — against `output` alone.
     ///
-    /// Mirrors [`crate::transcript_tokens::sum_sweep_tokens_split`] exactly, so
-    /// a per-phase split derived from per-model rows reconciles against the
-    /// sweep total that function produces. Negative counters (impossible from a
+    /// Mirrors [`crate::sweep_usage::flatten`] exactly, so a per-phase split
+    /// derived from per-model rows reconciles against the sweep total that
+    /// function produces. Negative counters (impossible from a
     /// real reader) clamp to `0` rather than wrapping.
     #[must_use]
     pub fn split(&self) -> (u64, u64) {
@@ -229,7 +229,11 @@ pub fn journal_missing(
                 .map(String::as_str)
                 .or(runtime);
             let reason = reason.or_else(|| {
-                (runtime == Some("opencode")).then_some(missing::UsageMissing::NoAttributableUsage)
+                // #16152: `agy` joins `opencode` — a run its reader could not
+                // count (no `result` event, an unmeasured one, an unreadable
+                // log) says so instead of staying silent.
+                matches!(runtime, Some("opencode" | "agy"))
+                    .then_some(missing::UsageMissing::NoAttributableUsage)
             })?;
             Some(marker(&run.context, (run.started_at, run.ended_at), reason, runtime))
         })
@@ -365,6 +369,12 @@ pub fn journal_phase_usage(
         let parent = &attempt.context;
         let mut common = TraceAttributes::new();
         billing::attempt(&trace, &runs, attempt).stamp(&mut common);
+        crate::observability::llm_account::stamp_agreed(
+            &mut common,
+            billing::runs_for_attempt(&trace, &runs, attempt)
+                .into_iter()
+                .map(|run| &run.attributes),
+        );
         common.insert("loom.sweep_id".into(), execution.to_string());
         common.insert("loom.role".into(), phase.role.to_string());
         common.insert("loom.phase".into(), phase.role.to_string());
@@ -451,6 +461,10 @@ pub fn journal_usage(
     // #10749: the per-model totals span every launch of the execution, so
     // they carry only a class all launches share (mixed: `unknown`).
     billing::execution(&runs).stamp(&mut common);
+    crate::observability::llm_account::stamp_agreed(
+        &mut common,
+        runs.iter().map(|run| &run.attributes),
+    );
     let spans = spans::model_usage_spans(
         parent,
         (started_at, ended_at),

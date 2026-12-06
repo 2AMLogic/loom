@@ -157,17 +157,11 @@ off: Step 4 then skips the classifier and never adds `loom:operator` for an
 out-of-band criterion. Absent, unreadable or non-boolean values keep it on.
 First use case: 2AMLogic/loom-ui, whose live site is where testing happens.
 
-**Handling**: `champion-pr-merge.md` → Step 4 → "Out-of-Band Acceptance-Criteria
-Gate" runs `./.loom/scripts/classify-ac-verification.sh --issue <N> --pr <PR>
---head-sha <head>` for every linked issue before confirming or forcing its close:
-
-- `0` CLEAR (AC list found, all items CI-checkable) / `10` NO-AC (no
-  acceptance-criteria checklist at all) / `11` SATISFIED → close exactly as
-  before. **`10` is the common case and must remain a byte-for-byte no-op.**
-- `12` UNVERIFIED (out-of-band criterion, no marker) / `13` STALE-MARKER (marker
-  names another tree) / `1` ERROR (fails closed) → **hold**: reopen the issue if
-  GitHub already closed it, post a comment quoting the unmet criterion verbatim,
-  and apply `loom:operator`. The merge itself is never reversed.
+Step 4 uses the classifier before unblocking dependents. The daemon applies
+the out-of-band hold on its merge-observation tick. An unverified criterion,
+a stale marker, or a classifier failure keeps the issue out of Champion's
+ready list. The daemon reopens the issue if necessary, posts the unmet
+criterion, and adds `loom:operator`.
 
 **The evidence marker** — the sibling of Edge Case 3's `loom:verdict-sha`:
 
@@ -352,20 +346,10 @@ A passing proposal is never held back with no verdict. Its idempotency classifie
 
 **Scenario**: PR body contains "Closes #123, Closes #456, Fixes #789".
 
-**Handling**: this is exactly `champion-pr-merge.md`'s own Step 4 ("Verify
-Issue Auto-Close") — extract `LINKED_ISSUES` via `forge_pr_close_targets`,
-then for each candidate run the `has-unnegated-closing-ref` cross-check
-**before** closing (#1057: `does not fix #N` reads as a closing keyword to
-GitHub's parser too, so an unguarded `gh issue close` here closes an issue
-the author explicitly said to leave open). Do not re-implement the loop here
-— follow Step 4 in `champion-pr-merge.md` so this edge case and Step 4 cannot
-drift apart into two different close policies.
-
-**Decision**: **Allow merge, verify all linked issues** - standard practice.
-
-**Rationale**: GitHub auto-closes multiple issues, but verify and manually
-close if needed — through the same negation-aware check Step 4 uses, not a
-second, unguarded copy of the close call.
+`champion-pr-merge.md` Step 4 checks each linked issue before unblocking its
+dependents. GitHub can auto-close an issue on “does not fix #N” (#1057). The
+daemon checks whether this merge closed it before reopening it (#8942). An
+affirmative reference to another issue in the same PR applies only to that issue.
 
 ---
 
@@ -571,13 +555,35 @@ monotonically-growing held-PR backlog documented in #6848.
 contents at the PR head SHA) holds any file that carries a privilege and
 covers any file that does not, whatever it is called. `forbiddenDiffPatterns`
 still catches a PR that adds a privilege. Example list for `ci-steps`:
-`["secrets\\.(?!GITHUB_TOKEN\\b)", "secrets:\\s*inherit", "^\\s*environment:", ":\\s*write\\b", "write-all", "id-token", "pull_request_target", "workflow_run", "^\\s*release:", "types:.*released", "wrangler\\s+deploy", "npm\\s+publish", "gh\\s+release"]`.
+`["secrets\\.(?!GITHUB_TOKEN\\b)", "secrets:\\s*inherit", "^\\s*environment:", ":\\s*write\\b", "write-all", "id-token", "pull_request_target", "\\bworkflow_run\\b", "^\\s*release:", "types:.*released", "wrangler\\s+deploy", "npm\\s+publish", "gh\\s+release"]`.
+The `workflow_run` entry is word-bounded (#16412): the privileged thing is
+the `workflow_run` *event*, not the Actions API's plural `.workflow_runs[]`
+response field, which a read-only job may list under `actions: read`. A bare
+`workflow_run` regex matches that field and produced the six kicad-tools holds
+in #16412, each on one untouched jq line. JSON doubles the backslash; in the
+shell array it is `'\bworkflow_run\b'`. **Where the default matcher is supplied**:
+the built-in CI-workflow check uses `PRIVILEGED_CONTENT_PATTERNS` from
+`defaults/.claude/commands/loom/champion-pr-merge.md`.
+`./.loom/scripts/resync-installed.sh` updates that check in the installed
+`.claude/commands/loom/`. A standing-authorization class uses the example
+regexes only if its configuration supplies them in `privilegedContentPatterns`.
+An omitted or empty list supplies no regexes. A repository that copied the
+bare `workflow_run` pattern must update its own configuration to use the
+word-bounded pattern.
 For a class that covers only GitHub workflow YAML, set `"checkWorkflowWriteAll": true`
 to check `write-all` at workflow and job scope instead of matching that text
 in a test name or command. Keep exactly one literal `write-all` pattern as
 the older Champion's fallback. The opt-in requires the native YAML check and
 holds when that check cannot read or classify the file. Custom regexes keep
 their ordinary matching behavior.
+Set `"checkWorkflowSecrets": true` for the same substitution on the two
+secrets entries: an evaluated `${{ secrets.NAME }}` reference (other than the
+built-in `secrets.GITHUB_TOKEN`) or a `secrets: inherit` key holds, while
+literal text — a `deploy_secrets.py` path filter, a `secrets.sh tests` step
+name, a YAML comment naming either — clears (#14915). Keep at least one of
+the literal `secrets\\.(?!GITHUB_TOKEN\\b)` / `secrets:\\s*inherit` patterns
+as the fallback; other regexes are untouched. The vetted CI-workflow check
+uses this classifier for its own list unconditionally.
 Unreadable or empty content, an oversized or removed file, an invalid regex or
 a head SHA that moved fails closed. Whole-line YAML comments are not scanned
 (a comment grants nothing; the 2026-10-20 fixtures say "no id-token: write"
@@ -712,54 +718,7 @@ schema, the matcher, and the condition vocabulary.
 
 ### Edge Case 14: Follow-on Issue Creation
 
-**Scenario**: Merged PR contains TODOs, FIXMEs, deferred scope sections, or review comments suggesting future work.
-
-**Handling**:
-```bash
-# After merge, scan for follow-on indicators
-# Stage 1: Extract TODO/FIXME from diff with file:line attribution
-TODOS=$(gh pr diff "$PR_NUMBER" | awk '...')  # See champion-pr-merge.md
-
-# Stage 2: Parse PR body for follow-on sections
-FOLLOWON=$(echo "$PR_BODY" | sed -n '/^## Follow-on/,/^## /p')
-
-# Stage 3: Parse review comments for deferred suggestions
-NOTES=$(gh api repos/.../pulls/$PR_NUMBER/comments --jq '...')
-
-# Stage 4: Apply threshold logic
-# - 1+ critical (FIXME/HACK/XXX) -> always create
-# - Explicit follow-on section -> always create
-# - 3+ TODOs -> create consolidated
-# - Otherwise -> skip (too noisy)
-
-# Stage 5: Duplicate detection
-EXISTING=$(gh issue list --search "Follow-on from PR #$PR_NUMBER" --limit 500)
-
-# Stage 6: Create issue with proper linking
-./.loom/scripts/create-issue.sh --title "Follow-on: Work identified in PR #$PR_NUMBER" --label "$LABEL"
-```
-
-**Decision**: **Create follow-on issue if thresholds met** - captures future work.
-
-**Rationale**: Prevents valuable context about follow-on work from being lost when PRs merge. TODOs in code, deferred scope items, and review suggestions become trackable issues.
-
-**Threshold Logic**:
-
-| Indicator | Threshold | Action |
-|-----------|-----------|--------|
-| Critical patterns (FIXME, HACK, XXX) | 1+ | Always create |
-| Explicit follow-on section | Any | Always create |
-| Standard TODOs | 3+ | Create consolidated |
-| Below threshold | < 3 TODOs, no sections | Skip |
-
-**Follow-on Issue Labeling**: Follow-on issues are created with the `loom:triage` label (Curator admission first, #11820).
-
-**Edge Cases Within Follow-on**:
-
-1. **PR with no original issue**: Use PR title instead of issue title for context
-2. **TODO without colon**: Pattern requires `TODO:` not just `TODO` to avoid false positives
-3. **Multi-line TODOs**: Only first line captured, truncated at 200 chars
-4. **Duplicate follow-on issue exists**: Search before creation, skip if found
+Use Step 5.5 in `.claude/commands/loom/champion-pr-merge.md` after merge. For example, three TODOs added as parser fixtures are example inputs. When the linked issue is complete, leave them in the PR. For a demonstrated failure that persists on the merged revision, Step 5.5 checks existing coverage and uses `create-issue.sh` to file uncovered work in triage.
 
 ---
 
@@ -792,7 +751,7 @@ EXISTING=$(gh issue list --search "Follow-on from PR #$PR_NUMBER" --limit 500)
 | PR matches an operator-declared standing authorization class (`champion.standingAuthorizations`, #6850) and every stated condition holds | Allow | The `merge-risk` criterion passes without the four-axis judgment; runs after the sticky-hold precheck and docs-only fast path, orthogonal to `loom:auto-merge-ok`; no config present = unchanged behavior |
 | API rate limit | Error | Comment and continue |
 | Multiple approvals | Allow | Label is source of truth |
-| Follow-on indicators found | Create | If thresholds met |
+| Follow-on indicators found | Inspect | File verified, uncovered work under Step 5.5 |
 
 ---
 

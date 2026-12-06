@@ -15,7 +15,10 @@
 //! [`crate::main_health_gate::read_build_gate_config`]) is untouched. A
 //! follow-up issue migrates call sites one at a time.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
 
@@ -124,10 +127,16 @@ pub fn private_defaults_path() -> Option<PathBuf> {
 /// error, mirroring the soft-fail contract already used by
 /// `work_finder::read_work_finder_config` and
 /// `main_health_gate::read_build_gate_config`.
+///
+/// A read that fails for any reason other than the file being absent also
+/// marks the current resolution as one not to cache ([`SAW_INPUT_FAILURE`]).
 pub(crate) fn soft_read_json_object(path: &Path) -> Value {
     let text = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                SAW_INPUT_FAILURE.with(|c| c.set(true));
+            }
             log::debug!("config_resolver: could not read {}: {e}", path.display());
             return Value::Object(Map::new());
         }
@@ -150,18 +159,42 @@ pub(crate) fn soft_read_json_object(path: &Path) -> Value {
 }
 
 /// Run `git -C root <args>`, returning stdout on success (`None` on any
-/// failure: not a repo, missing ref, non-zero exit, non-UTF-8).
+/// failure: not a repo, missing ref, non-zero exit, non-UTF-8). A `git` that
+/// cannot be spawned also marks the current resolution as one not to cache.
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    #[cfg(test)]
+    GIT_CALLS.with(|c| c.set(c.get() + 1));
+    let out = match git_spawn(root, args) {
+        Ok(out) => out,
+        Err(e) => {
+            SAW_INPUT_FAILURE.with(|c| c.set(true));
+            log::debug!("config_resolver: could not run git {args:?} in {}: {e}", root.display());
+            return None;
+        }
+    };
     if !out.status.success() {
         return None;
     }
     String::from_utf8(out.stdout).ok()
+}
+
+/// [`crate::git_utils::git_run`]; under test, a test can make it report a
+/// spawn failure instead.
+#[cfg(not(test))]
+fn git_spawn(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    crate::git_utils::git_run(root, args)
+}
+
+#[cfg(test)]
+fn git_spawn(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    if GIT_SPAWN_FAILS.with(std::cell::Cell::get) {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "git could not be spawned (test seam)",
+        ))
+    } else {
+        crate::git_utils::git_run(root, args)
+    }
 }
 
 /// Text of a **tracked** tier file as it stands on the default branch (#10352).
@@ -176,15 +209,22 @@ fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
 /// or detached-ahead `HEAD`, local edit — returns `None` and the caller reads
 /// the working copy exactly as before.
 fn default_branch_tier_ref(repo_root: &Path, rel: &str) -> Option<String> {
-    let top = git_stdout(repo_root, &["rev-parse", "--show-toplevel"])?;
+    // One process for all three facts (#16603): toplevel, HEAD, origin/HEAD.
+    // The trailing `--` forces both names to be read as revisions; a missing
+    // `origin/HEAD` (or an unborn HEAD) fails the call, which is `None`.
+    let out =
+        git_stdout(repo_root, &["rev-parse", "--show-toplevel", "HEAD", "origin/HEAD", "--"])?;
+    let mut lines = out.lines();
+    let (top, head, remote) = (lines.next()?, lines.next()?, lines.next()?);
     if std::fs::canonicalize(top.trim()).ok()? != std::fs::canonicalize(repo_root).ok()? {
         return None;
     }
-    let head = git_stdout(repo_root, &["rev-parse", "--verify", "-q", "HEAD"])?;
-    let remote = git_stdout(repo_root, &["rev-parse", "--verify", "-q", "origin/HEAD"])?;
     if head.trim() == remote.trim() {
         return None;
     }
+    // From here the answer depends on the index and the tier's mode too
+    // (`diff --quiet HEAD`), so the cache must watch the index (#16603).
+    SAW_HEAD_DIFFER.with(|c| c.set(true));
     git_stdout(repo_root, &["merge-base", "--is-ancestor", "HEAD", "origin/HEAD"])?;
     // `diff --quiet` exits 1 on a modification; `git_stdout` maps that to None.
     git_stdout(repo_root, &["diff", "--quiet", "HEAD", "--", rel])?;
@@ -314,8 +354,285 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 /// exactly that file's parsed content: byte-for-byte identical to reading
 /// `.loom/config.json` directly, satisfying the #4039 behavior-preservation
 /// requirement.
+///
+/// **Cached per root (#16603).** The daemon resolves config from about 190
+/// call sites, hundreds of times a second across its workspaces, and each
+/// uncached resolution read five files and ran `git` for the #10352
+/// default-branch rule. A result is reused while [`resolution_stamp`] is
+/// unchanged (every tier file's mtime, length and mode, the inode and ctime
+/// on unix, and the git refs the default-branch rule reads) and for at most
+/// [`RESOLVE_CACHE_TTL`], so a hit costs a handful of `stat` calls and no
+/// subprocess.
+///
+/// A resolution in which an input failed transiently — `git` could not be
+/// spawned, or a tier could not be read though it is there — is not cached
+/// (#16626). Its fallback is returned for that call alone, so the next call
+/// retries the input instead of serving the fallback for up to the TTL.
 #[must_use]
 pub fn resolve_effective_config(repo_root: &Path) -> Value {
+    let tiers = tier_paths_by_precedence(repo_root);
+    let cache = RESOLVE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    // Take references under the lock; stat and deep-clone outside it, so
+    // worker threads never serialise on either.
+    let hit = cache.lock().ok().and_then(|map| {
+        map.get(repo_root)
+            .filter(|e| e.at.elapsed() < RESOLVE_CACHE_TTL && e.tiers == tiers)
+            .map(|e| (Arc::clone(&e.watched), Arc::clone(&e.value)))
+    });
+    if let Some((watched, value)) = hit {
+        // A hit is stat-only: the paths were resolved on the miss.
+        if watched.iter().all(FileStamp::unchanged) {
+            return Value::clone(&value);
+        }
+    }
+    // Stamp before resolving, so a change made during the resolve shows up
+    // as a mismatch on the next call rather than being hidden.
+    let (mut watched, index) = resolution_stamp(repo_root, &tiers);
+    SAW_HEAD_DIFFER.with(|c| c.set(false));
+    SAW_INPUT_FAILURE.with(|c| c.set(false));
+    let value = Arc::new(resolve_effective_config_uncached(repo_root));
+    if SAW_HEAD_DIFFER.with(std::cell::Cell::get) {
+        watched.extend(index);
+    }
+    if SAW_INPUT_FAILURE.with(std::cell::Cell::get) {
+        return Value::clone(&value);
+    }
+    if let Ok(mut map) = cache.lock() {
+        // Evict expired roots (a finished worktree never resolves again), so
+        // the cache holds only roots resolved in the last TTL.
+        if map.len() >= RESOLVE_CACHE_SWEEP_AT {
+            map.retain(|_, e| e.at.elapsed() < RESOLVE_CACHE_TTL);
+        }
+        if map.len() >= RESOLVE_CACHE_MAX_ROOTS {
+            map.clear();
+        }
+        map.insert(
+            repo_root.to_path_buf(),
+            ResolveCacheEntry {
+                tiers,
+                watched: Arc::new(watched),
+                at: Instant::now(),
+                value: Arc::clone(&value),
+            },
+        );
+    }
+    Value::clone(&value)
+}
+
+/// Upper bound on how long a cached resolution is trusted, as a backstop for
+/// any input [`resolution_stamp`] does not see.
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Size at which an insert first drops expired entries. A daemon resolves on
+/// the order of a hundred workspaces plus their live worktrees.
+const RESOLVE_CACHE_SWEEP_AT: usize = 256;
+
+/// Hard ceiling: if this many roots are all live at once, empty the cache.
+const RESOLVE_CACHE_MAX_ROOTS: usize = 4096;
+
+struct ResolveCacheEntry {
+    tiers: Vec<PathBuf>,
+    watched: Arc<Vec<FileStamp>>,
+    at: Instant,
+    value: Arc<Value>,
+}
+
+thread_local! {
+    /// Set by [`default_branch_tier_ref`] when `HEAD` and `origin/HEAD`
+    /// differ during the current resolution: only then does the answer also
+    /// depend on the index, which is then added to the watched set.
+    static SAW_HEAD_DIFFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by [`git_stdout`] and [`soft_read_json_object`] when an input of
+    /// the current resolution failed in a way that may clear on its own: `git`
+    /// could not be spawned, or a tier could not be read for another reason
+    /// than being absent. The resolution is then returned for its own call
+    /// and not cached (#16626).
+    static SAW_INPUT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static RESOLVE_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEntry>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// `git` processes spawned by this module on the current thread (tests only).
+    static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// When set, [`git_spawn`] reports a spawn failure instead of running
+    /// `git` (tests only).
+    static GIT_SPAWN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A file's identity for cache validation: its path and, when it exists,
+/// what one `stat` saw of it ([`FileMeta`]). `dir_only` watches just "is a
+/// directory" (used for a `.git` directory, whose own mtime moves on every
+/// index write).
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    dir_only: bool,
+    meta: Option<FileMeta>,
+}
+
+impl FileStamp {
+    fn new(path: PathBuf) -> Self {
+        let meta = observe(&path, false);
+        FileStamp {
+            path,
+            dir_only: false,
+            meta,
+        }
+    }
+
+    fn dir_only(path: PathBuf) -> Self {
+        let meta = observe(&path, true);
+        FileStamp {
+            path,
+            dir_only: true,
+            meta,
+        }
+    }
+
+    /// One `stat`: does the file still look as it did when stamped?
+    fn unchanged(&self) -> bool {
+        observe(&self.path, self.dir_only) == self.meta
+    }
+}
+
+/// What one `stat` of a watched file saw: its mtime, length and mode, and on
+/// unix its inode and ctime too. The last two are what an atomic replacement
+/// changes even when the new file keeps the old length and mtime (#16626):
+/// git ref writes and `fs_util::write_atomic` both rename a sibling into
+/// place, and nothing in user space can keep the ctime across that.
+#[derive(PartialEq, Eq)]
+struct FileMeta {
+    modified: SystemTime,
+    len: u64,
+    mode: u32,
+    #[cfg(unix)]
+    inode: u64,
+    /// `(seconds, nanoseconds)`.
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+impl FileMeta {
+    /// What a directory watched only for being one always looks like.
+    const DIRECTORY: Self = Self {
+        modified: SystemTime::UNIX_EPOCH,
+        len: 0,
+        mode: 0,
+        #[cfg(unix)]
+        inode: 0,
+        #[cfg(unix)]
+        ctime: (0, 0),
+    };
+}
+
+fn observe(path: &Path, dir_only: bool) -> Option<FileMeta> {
+    let m = std::fs::metadata(path).ok()?;
+    if dir_only && m.is_dir() {
+        return Some(FileMeta::DIRECTORY);
+    }
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
+    #[cfg(not(unix))]
+    let mode = u32::from(m.permissions().readonly());
+    #[cfg(unix)]
+    let (inode, ctime) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (m.ino(), (m.ctime(), m.ctime_nsec()))
+    };
+    Some(FileMeta {
+        modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        len: m.len(),
+        mode,
+        #[cfg(unix)]
+        inode,
+        #[cfg(unix)]
+        ctime,
+    })
+}
+
+/// Everything a resolution of `repo_root` depends on: each tier file (mode
+/// included, since a mode change is a local edit to `git diff`), and for the
+/// #10352 rule the root's `.git`, a linked worktree's `commondir`, `HEAD`
+/// and the branch it names, `refs/remotes/origin/HEAD` and its target,
+/// `packed-refs` and the reftable table lists — the common dir's, and a
+/// linked worktree's own, where its `HEAD` and per-worktree refs live. Git
+/// writes refs by lock-and-rename, so any move of `HEAD` or `origin/HEAD`
+/// changes a stamp.
+///
+/// Also returns the per-worktree index stamp, which the caller watches only
+/// when `HEAD` differed from `origin/HEAD` (the one case where the index can
+/// change the answer), so routine `git status` refreshes keep a warm entry.
+/// The file reads here happen only on a miss; a hit re-`stat`s these paths.
+fn resolution_stamp(repo_root: &Path, tiers: &[PathBuf]) -> (Vec<FileStamp>, Option<FileStamp>) {
+    let mut stamp: Vec<FileStamp> = tiers.iter().cloned().map(FileStamp::new).collect();
+    let dot_git = repo_root.join(".git");
+    stamp.push(FileStamp::dir_only(dot_git.clone()));
+    let Some((git_dir, common_dir)) = git_dirs(&dot_git, repo_root) else {
+        return (stamp, None);
+    };
+    if git_dir != dot_git {
+        stamp.push(FileStamp::new(git_dir.join("commondir")));
+    }
+    for (dir, name) in [
+        (&git_dir, "HEAD"),
+        (&common_dir, "refs/remotes/origin/HEAD"),
+    ] {
+        let path = dir.join(name);
+        let target = std::fs::read_to_string(&path).ok().and_then(|text| {
+            text.trim()
+                .strip_prefix("ref:")
+                .map(|r| common_dir.join(r.trim()))
+        });
+        stamp.push(FileStamp::new(path));
+        if let Some(target) = target {
+            stamp.push(FileStamp::new(target));
+        }
+    }
+    stamp.push(FileStamp::new(common_dir.join("packed-refs")));
+    // Reftable repos keep every ref in `reftable/`; its table list is
+    // rewritten on each ref update. Absent (and constant) in files-backend repos.
+    stamp.push(FileStamp::new(common_dir.join("reftable/tables.list")));
+    // A linked worktree's own `HEAD` and per-worktree refs are in its own
+    // table list, not the common dir's (#16626).
+    if git_dir != common_dir {
+        stamp.push(FileStamp::new(git_dir.join("reftable/tables.list")));
+    }
+    (stamp, Some(FileStamp::new(git_dir.join("index"))))
+}
+
+/// The git dir and common dir behind `<root>/.git`: the directory itself, or
+/// for a linked worktree the `gitdir:` it points at and that dir's
+/// `commondir`. `None` when there is no readable `.git`.
+fn git_dirs(dot_git: &Path, repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let git_dir = if std::fs::metadata(dot_git).ok()?.is_dir() {
+        dot_git.to_path_buf()
+    } else {
+        let text = std::fs::read_to_string(dot_git).ok()?;
+        let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        if target.is_relative() {
+            repo_root.join(target)
+        } else {
+            target
+        }
+    };
+    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(text) => {
+            let p = PathBuf::from(text.trim());
+            if p.is_relative() {
+                git_dir.join(p)
+            } else {
+                p
+            }
+        }
+        Err(_) => git_dir.clone(),
+    };
+    Some((git_dir, common_dir))
+}
+
+fn resolve_effective_config_uncached(repo_root: &Path) -> Value {
     let mut effective = Value::Object(Map::new());
 
     if let Some(defaults_path) = private_defaults_path() {
@@ -444,6 +761,48 @@ pub fn source_of(repo_root: &Path, dotted: &str) -> Option<PathBuf> {
     tier_paths_by_precedence(repo_root)
         .into_iter()
         .find(|path| get_path(&soft_read_json_object(path), dotted).is_some_and(|v| !v.is_null()))
+}
+
+/// The highest-precedence tier file in which the exact key path `segments`
+/// (each one object key, so a profile name containing `.` is not split) is
+/// present and non-null — [`source_of`] without dot-splitting (#15252).
+#[must_use]
+pub fn source_of_segments(repo_root: &Path, segments: &[&str]) -> Option<PathBuf> {
+    tier_paths_by_precedence(repo_root)
+        .into_iter()
+        .find(|path| {
+            let mut cur = soft_read_json_object(path);
+            segments
+                .iter()
+                .all(|segment| match cur.get_mut(*segment).map(Value::take) {
+                    Some(next) => {
+                        cur = next;
+                        true
+                    }
+                    None => false,
+                })
+                && !cur.is_null()
+        })
+}
+
+/// Name the tier a config source file (from [`tier_paths_by_precedence`] /
+/// [`source_of`]) belongs to: `local`, `fleet-repo`, `project`, `committed`, or
+/// `defaults` (the rendered machine tier). Shared by `loom-daemon config get`
+/// and `worker profile-check`.
+#[must_use]
+pub fn tier_name(repo_root: &Path, source: &Path) -> &'static str {
+    let is = |rel: &str| source == repo_root.join(rel);
+    if is(LOCAL_CONFIG_REL) {
+        "local"
+    } else if is(FLEET_REPO_CONFIG_REL) {
+        "fleet-repo"
+    } else if is(PROJECT_CONFIG_REL) {
+        "project"
+    } else if is(LEGACY_CONFIG_REL) {
+        "committed"
+    } else {
+        "defaults"
+    }
 }
 
 /// One leaf config key that two or more tiers set to different values, where at
@@ -622,12 +981,8 @@ pub const DEFAULT_FLEET_CAPTAIN_ARM_TTL_SECS: u64 = 6 * 60 * 60;
 /// through to the next one, same soft-fail contract as [`fleet_captain`].
 #[must_use]
 pub fn fleet_captain_arm_ttl_secs(repo_root: &Path) -> u64 {
-    if let Ok(raw) = std::env::var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV) {
-        if let Ok(parsed) = raw.trim().parse::<u64>() {
-            if parsed > 0 {
-                return parsed;
-            }
-        }
+    if let Some(parsed) = crate::env_flag::env_positive::<u64>(FLEET_CAPTAIN_ARM_TTL_SECS_ENV) {
+        return parsed;
     }
     let effective = resolve_effective_config(repo_root);
     get_path(&effective, FLEET_CAPTAIN_ARM_TTL_SECS_KEY)
@@ -670,10 +1025,8 @@ pub fn champion_merge_concurrency_in(effective: &Value) -> usize {
 /// unset key is `1`: today's one merge in flight per repo.
 #[must_use]
 pub fn champion_merge_concurrency(repo_root: &Path) -> usize {
-    if let Ok(raw) = std::env::var(CHAMPION_MERGE_CONCURRENCY_ENV) {
-        if let Some(parsed) = raw.trim().parse::<u64>().ok().filter(|v| *v > 0) {
-            return usize::try_from(parsed).unwrap_or(usize::MAX);
-        }
+    if let Some(parsed) = crate::env_flag::env_positive::<u64>(CHAMPION_MERGE_CONCURRENCY_ENV) {
+        return usize::try_from(parsed).unwrap_or(usize::MAX);
     }
     champion_merge_concurrency_in(&resolve_effective_config(repo_root))
 }
@@ -1069,6 +1422,499 @@ mod tests {
         assert_eq!(edited, json!({"a": 9}));
     }
 
+    fn git_calls() -> usize {
+        GIT_CALLS.with(std::cell::Cell::get)
+    }
+
+    fn rev(root: &Path, name: &str) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rev-parse {name}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_evicts_expired_roots() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dirs: Vec<_> = (0..RESOLVE_CACHE_SWEEP_AT + 8)
+            .map(|_| tempdir().unwrap())
+            .collect();
+        for d in &dirs {
+            let _ = resolve_effective_config(d.path());
+        }
+        // Age every entry past the TTL, then one more insert sweeps them.
+        let cache = RESOLVE_CACHE.get().unwrap();
+        for e in cache.lock().unwrap().values_mut() {
+            e.at = Instant::now().checked_sub(RESOLVE_CACHE_TTL * 2).unwrap();
+        }
+        let fresh = tempdir().unwrap();
+        let _ = resolve_effective_config(fresh.path());
+        // Assert on our own keys only: tests outside this serial group may
+        // insert into the same process-wide cache concurrently.
+        let map = cache.lock().unwrap();
+        let survivors = dirs.iter().filter(|d| map.contains_key(d.path())).count();
+        let fresh_cached = map.contains_key(fresh.path());
+        drop(map);
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(survivors, 0, "expired roots must be evicted on insert");
+        assert!(fresh_cached, "the inserting root must be cached");
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_hit_spawns_no_git_and_git_moves_invalidate() {
+        use std::process::Command;
+        let dir = tempdir().unwrap();
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 2}"#);
+        git(&["commit", "-q", "-am", "two"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+
+        // Up to date with origin/HEAD: the working copy is read.
+        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+        let before = git_calls();
+        for _ in 0..50 {
+            assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+        }
+        assert_eq!(git_calls(), before, "a cache hit must not spawn git");
+
+        // Lag the checkout with the working copy left alone, then publish
+        // origin/HEAD at the same commit: the working copy (v=1) is read.
+        git(&["reset", "-q", "--hard", "HEAD~1"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        let one = rev(root, "HEAD");
+        let two = rev(root, "HEAD@{1}");
+        // The moves above each cost their own miss, so count from here.
+        let settled = git_calls();
+
+        // Only origin/HEAD moves ahead (no file in the tree changes): the
+        // #10352 rule now reads origin/HEAD's copy, so this must miss.
+        git(&["update-ref", "refs/remotes/origin/main", &two]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+        assert!(git_calls() > settled, "an origin/HEAD move must miss the cache");
+
+        // Only HEAD moves (branch ref, no checkout): HEAD == origin/HEAD, so
+        // the working copy (still v=1) is read again.
+        git(&["update-ref", "refs/heads/main", &two]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        git(&["update-ref", "refs/heads/main", &one]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+
+        // A tier edit invalidates (the checkout is still behind and clean, so
+        // the tracked tier stays origin/HEAD's v=2).
+        write(&root.join(LOCAL_CONFIG_REL), r#"{"local": true}"#);
+        assert_eq!(resolve_effective_config(root), json!({"v": 2, "local": true}));
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_sees_index_and_mode_local_edits_when_behind() {
+        use std::process::Command;
+        let dir = tempdir().unwrap();
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "core.fileMode=true",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "core.fileMode", "true"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 2}"#);
+        git(&["commit", "-q", "-am", "two"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        git(&["reset", "-q", "--hard", "HEAD~1"]);
+        // Clean and strictly behind: origin/HEAD's copy.
+        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+
+        // Index-only change: the tier is no longer tracked in the index, so
+        // `diff --quiet HEAD` reports a local edit and the working copy wins.
+        git(&["rm", "-q", "--cached", LEGACY_CONFIG_REL]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        git(&["reset", "-q", "HEAD", "--", LEGACY_CONFIG_REL]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+
+        // Mode-only change: also a local edit.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = root.join(LEGACY_CONFIG_REL);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        }
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_stays_warm_across_index_refresh_when_up_to_date() {
+        use std::process::Command;
+        let dir = tempdir().unwrap();
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        write(&root.join("README"), "x");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        let before = git_calls();
+        let index = root.join(".git/index");
+        for i in 0..3 {
+            // Touch another tracked file, then let `git status` refresh and
+            // rewrite the index (and the .git dir mtime) without moving refs.
+            let old = std::fs::metadata(&index).unwrap().modified().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            write(&root.join("README"), "x");
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["status", "--porcelain"])
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+            assert_ne!(
+                std::fs::metadata(&index).unwrap().modified().unwrap(),
+                old,
+                "round {i}: index not rewritten"
+            );
+            assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        }
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(git_calls(), before, "index refreshes must not cost a miss when up to date");
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_follows_a_linked_worktree_head() {
+        use std::process::Command;
+        let dir = tempdir().unwrap();
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let main = dir.path().join("main");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&main).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&main, &["init", "-q", "-b", "main"]);
+        write(&main.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "one"]);
+        write(&main.join(LEGACY_CONFIG_REL), r#"{"v": 2}"#);
+        git(&main, &["commit", "-q", "-am", "two"]);
+        git(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(
+            &main,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        // The worktree's working copy says v=2 and HEAD == origin/HEAD.
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 2}));
+        let one = rev(&main, "HEAD~1");
+        // Make the worktree's working copy match the older commit (v=1) while
+        // HEAD still equals origin/HEAD: the working copy is read.
+        write(&wt.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        // Move only the worktree's own detached HEAD (no file changes): now
+        // clean and strictly behind, so origin/HEAD's v=2 must be read. This
+        // proves the worktree HEAD stamp (through `gitdir:`) invalidates.
+        git(&wt, &["update-ref", "--no-deref", "HEAD", &one]);
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 2}));
+        // Now move only origin/main back to HEAD in the shared common dir
+        // (no file in the worktree changes): the working copy (v=1) is read.
+        git(&main, &["update-ref", "refs/remotes/origin/main", &one]);
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        // A local edit wins, as before.
+        write(&wt.join(LEGACY_CONFIG_REL), r#"{"v": 7}"#);
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 7}));
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
+    /// Makes [`git_spawn`] fail until dropped, standing in for a `git` that
+    /// cannot be spawned.
+    struct GitUnspawnable;
+
+    impl GitUnspawnable {
+        fn arm() -> Self {
+            GIT_SPAWN_FAILS.with(|c| c.set(true));
+            Self
+        }
+    }
+
+    impl Drop for GitUnspawnable {
+        fn drop(&mut self) {
+            GIT_SPAWN_FAILS.with(|c| c.set(false));
+        }
+    }
+
+    fn init_origin_head(root: &Path, git: impl Fn(&[&str])) {
+        git(&["init", "-q", "-b", "main"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 2}"#);
+        git(&["commit", "-q", "-am", "two"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+    }
+
+    fn git_in(root: &Path) -> impl Fn(&[&str]) + '_ {
+        move |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        }
+    }
+
+    fn temp_root(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        (dir, root)
+    }
+
+    // ===== what the cache refuses to hold (#16626) =====
+
+    /// A `git` that cannot be spawned used to affect one call: the #10352
+    /// rule fell back to the working copy. That fallback is kept for the
+    /// call, but once `git` answers again the next call must retry it.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_does_not_hold_a_git_spawn_failure() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let (_dir, root) = temp_root("repo");
+        let git = git_in(&root);
+        init_origin_head(&root, &git);
+        git(&["reset", "-q", "--hard", "HEAD~1"]);
+
+        // Clean and strictly behind, so the #10352 rule reads origin/HEAD's
+        // copy — except while `git` cannot be spawned: that one call falls
+        // back to the working copy.
+        let (watched, _) = resolution_stamp(&root, &tier_paths_by_precedence(&root));
+        let fallback = {
+            let _unspawnable = GitUnspawnable::arm();
+            resolve_effective_config(&root)
+        };
+        assert_eq!(fallback, json!({"v": 1}), "the current call keeps its fallback");
+
+        // No watched input moved, so only an unheld fallback lets the next
+        // call read origin/HEAD's copy.
+        assert!(watched.iter().all(FileStamp::unchanged), "fixture: no watched input moved");
+        let before = git_calls();
+        assert_eq!(resolve_effective_config(&root), json!({"v": 2}));
+        assert!(git_calls() > before, "the call after the failure must resolve again");
+
+        // An ordinary git result — `diff --quiet` reporting a local edit — is
+        // still an answer, and is held.
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 9}"#);
+        assert_eq!(resolve_effective_config(&root), json!({"v": 9}));
+        let settled = git_calls();
+        for _ in 0..10 {
+            assert_eq!(resolve_effective_config(&root), json!({"v": 9}));
+        }
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(git_calls(), settled, "an ordinary git result is held");
+    }
+
+    /// A tier read that fails with anything but `NotFound` is not an answer
+    /// either: the tier contributes `{}` for that call, and the next call
+    /// reads it again. Here the tier path is a directory, so the read fails.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_does_not_hold_an_unreadable_tier() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(&dir.path().join(LEGACY_CONFIG_REL), r#"{"a": 1}"#);
+        std::fs::create_dir_all(dir.path().join(LOCAL_CONFIG_REL)).unwrap();
+        assert_eq!(resolve_effective_config(dir.path()), json!({"a": 1}));
+        let first = git_calls();
+        assert_eq!(resolve_effective_config(dir.path()), json!({"a": 1}));
+        let second = git_calls();
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert!(second > first, "an unreadable tier must be read again");
+    }
+
+    /// Two same-length rewrites inside one mtime tick look unchanged to an
+    /// mtime/length/mode stamp. The replacement is the kind a ref write or
+    /// `fs_util::write_atomic` makes — a sibling renamed over the original,
+    /// carrying its mtime and mode — so only the inode and ctime differ.
+    #[cfg(unix)]
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_sees_a_same_length_rewrite_that_keeps_the_mtime() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(LOCAL_CONFIG_REL);
+        write(&path, r#"{"a": 1}"#);
+        assert_eq!(resolve_effective_config(dir.path()), json!({"a": 1}));
+
+        let before = std::fs::metadata(&path).unwrap();
+        let sibling = path.with_extension("new");
+        write(&sibling, r#"{"a": 2}"#);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sibling)
+            .unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        drop(file);
+        std::fs::set_permissions(&sibling, before.permissions()).unwrap();
+        std::fs::rename(&sibling, &path).unwrap();
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap(), "fixture: mtime kept");
+        assert_eq!(after.len(), before.len(), "fixture: same length");
+        assert_eq!(after.permissions().mode(), before.permissions().mode(), "fixture: same mode");
+        assert_ne!(after.ino(), before.ino(), "fixture: a new inode");
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(
+            resolve_effective_config(dir.path()),
+            json!({"a": 2}),
+            "a rewrite that keeps the mtime must miss the cache"
+        );
+    }
+
+    /// A linked worktree in a reftable repository keeps its own `HEAD` and
+    /// per-worktree refs in its own `reftable/tables.list`, beside the common
+    /// dir's. A ref update there rewrites only the worktree's list. Both lists
+    /// are written by hand, which pins the watched path without needing a git
+    /// new enough to create a reftable repository.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_watches_a_linked_worktrees_own_reftable_table_list() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let (dir, main) = temp_root("main");
+        let wt = dir.path().join("wt");
+        let git = git_in(&main);
+        git(&["init", "-q", "-b", "main"]);
+        write(&main.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ]);
+
+        let (git_dir, common_dir) = git_dirs(&wt.join(".git"), &wt).unwrap();
+        assert_ne!(git_dir, common_dir, "fixture: a linked worktree has its own git dir");
+        let common_list = common_dir.join("reftable/tables.list");
+        let worktree_list = git_dir.join("reftable/tables.list");
+        write(&common_list, "common tables\n");
+        write(&worktree_list, "worktree tables\n");
+
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        let before = git_calls();
+        for _ in 0..10 {
+            assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        }
+        assert_eq!(git_calls(), before, "fixture: held while both lists are still");
+
+        // A ref update in the worktree rewrites its own list; the common
+        // list stays as it is.
+        write(&worktree_list, "worktree tables, updated\n");
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert!(git_calls() > before, "the worktree's own table list must be watched");
+    }
+
     #[test]
     #[serial(loom_config_env)]
     fn test_resolve_disjoint_keys_across_tiers_all_present() {
@@ -1448,6 +2294,22 @@ mod tests {
         assert_eq!(ttl, 60);
     }
 
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_fleet_captain_arm_ttl_secs_env_zero_or_garbage_falls_back_to_config() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(&dir.path().join(LEGACY_CONFIG_REL), r#"{"fleet": {"captainArmTtlSecs": 900}}"#);
+        for bad in ["0", "abc", ""] {
+            std::env::set_var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV, bad);
+            assert_eq!(fleet_captain_arm_ttl_secs(dir.path()), 900, "env {bad:?}");
+        }
+        std::env::set_var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV, " 60 ");
+        assert_eq!(fleet_captain_arm_ttl_secs(dir.path()), 60);
+        std::env::remove_var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV);
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
     // ===== Cross-language conformance fixture (#4039 AC) =====
     //
     // The same fixture tree (`defaults/scripts/tests/fixtures/config_resolver/`,
@@ -1504,6 +2366,77 @@ mod tests {
         let conflicts = tier_conflicts(root.path());
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
         assert!(conflicts.is_empty());
+    }
+
+    // ===== modelProfileOverrides tiering (#15252) =====
+
+    /// A host-local override beats the machine-defaults and fleet-repo tiers,
+    /// sibling override keys survive the merge, and `null` clears a lower tier.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_model_profile_overrides_layer_local_over_fleet_over_defaults() {
+        let root = tempdir().unwrap();
+        let defaults = root.path().join("machine-defaults.json");
+        write(
+            &defaults,
+            r#"{"runtimes":{"modelProfileOverrides":{"zai-full":{"model":"glm-5.3","effort":"high"}}}}"#,
+        );
+        write(
+            &root.path().join(FLEET_REPO_CONFIG_REL),
+            r#"{"runtimes":{"modelProfileOverrides":{"zai-full":{"model":"glm-5.4"}}}}"#,
+        );
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, &defaults);
+        let fleet_wins = resolve_effective_config(root.path());
+        write(
+            &root.path().join(LOCAL_CONFIG_REL),
+            r#"{"runtimes":{"modelProfileOverrides":{"zai-full":{"model":"glm-5.5"}}}}"#,
+        );
+        let local_wins = resolve_effective_config(root.path());
+        let source = source_of_segments(
+            root.path(),
+            &["runtimes", "modelProfileOverrides", "zai-full", "model"],
+        );
+        write(
+            &root.path().join(LOCAL_CONFIG_REL),
+            r#"{"runtimes":{"modelProfileOverrides":{"zai-full":{"model":null}}}}"#,
+        );
+        let null_source = source_of_segments(
+            root.path(),
+            &["runtimes", "modelProfileOverrides", "zai-full", "model"],
+        );
+        let cleared = resolve_effective_config(root.path());
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+
+        let at = |v: &Value| v["runtimes"]["modelProfileOverrides"]["zai-full"].clone();
+        assert_eq!(at(&fleet_wins), serde_json::json!({"model": "glm-5.4", "effort": "high"}));
+        assert_eq!(at(&local_wins), serde_json::json!({"model": "glm-5.5", "effort": "high"}));
+        assert_eq!(source, Some(root.path().join(LOCAL_CONFIG_REL)));
+        assert_eq!(tier_name(root.path(), source.as_deref().unwrap()), "local");
+        assert_eq!(at(&cleared), serde_json::json!({"model": null, "effort": "high"}));
+        // An explicit null is not a source; the fleet-repo tier still "sets" it.
+        assert_eq!(null_source, Some(root.path().join(FLEET_REPO_CONFIG_REL)));
+        assert_eq!(tier_name(root.path(), null_source.as_deref().unwrap()), "fleet-repo");
+        assert_eq!(tier_name(root.path(), &defaults), "defaults");
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_source_of_segments_does_not_split_dots_in_a_name() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let root = tempdir().unwrap();
+        write(
+            &root.path().join(LEGACY_CONFIG_REL),
+            r#"{"runtimes":{"modelProfileOverrides":{"a.b":{"model":"m"}}}}"#,
+        );
+        let hit =
+            source_of_segments(root.path(), &["runtimes", "modelProfileOverrides", "a.b", "model"]);
+        let miss = source_of_segments(
+            root.path(),
+            &["runtimes", "modelProfileOverrides", "a", "b", "model"],
+        );
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(hit, Some(root.path().join(LEGACY_CONFIG_REL)));
+        assert_eq!(miss, None);
     }
 
     // ===== source_of / tier_paths_by_precedence (#4512) =====
@@ -1686,5 +2619,39 @@ mod tests {
         ] {
             assert_eq!(champion_merge_concurrency_in(&key(bad.clone())), 1, "{bad}");
         }
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_champion_merge_concurrency_env_positive_wins_and_saturates() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(LEGACY_CONFIG_REL),
+            r#"{"champion": {"mergeConcurrencyPerRepo": 2}}"#,
+        );
+        std::env::set_var(CHAMPION_MERGE_CONCURRENCY_ENV, " 3 ");
+        assert_eq!(champion_merge_concurrency(dir.path()), 3);
+        std::env::set_var(CHAMPION_MERGE_CONCURRENCY_ENV, u64::MAX.to_string());
+        assert_eq!(champion_merge_concurrency(dir.path()), usize::MAX);
+        std::env::remove_var(CHAMPION_MERGE_CONCURRENCY_ENV);
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_champion_merge_concurrency_env_zero_or_garbage_falls_back_to_config() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(LEGACY_CONFIG_REL),
+            r#"{"champion": {"mergeConcurrencyPerRepo": 2}}"#,
+        );
+        for bad in ["0", "abc", ""] {
+            std::env::set_var(CHAMPION_MERGE_CONCURRENCY_ENV, bad);
+            assert_eq!(champion_merge_concurrency(dir.path()), 2, "env {bad:?}");
+        }
+        std::env::remove_var(CHAMPION_MERGE_CONCURRENCY_ENV);
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
     }
 }

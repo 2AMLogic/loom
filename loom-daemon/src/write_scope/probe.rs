@@ -325,8 +325,9 @@ pub(crate) fn classify_gitea_permissions(body: &str) -> Option<Permission> {
 
 /// Split curl's `-o - -w "\n%{http_code}"` output into the response body and
 /// the numeric status. The marker is the *last* newline: a JSON body never
-/// contains a raw one.
-fn split_body_and_status(raw: &str) -> Option<(&str, u16)> {
+/// contains a raw one. Shared with the Gitea comment transport (#14940), so
+/// the two curl callers cannot drift on the convention.
+pub(crate) fn split_body_and_status(raw: &str) -> Option<(&str, u16)> {
     let (body, code) = raw.rsplit_once('\n')?;
     Some((body, code.trim().parse().ok()?))
 }
@@ -353,6 +354,16 @@ pub(crate) struct GiteaProbe {
 }
 
 impl GiteaProbe {
+    /// The Gitea connection a write from `root` carries (#14940): the same
+    /// resolution this probe authenticates with (env overrides, then config),
+    /// so a vetted write uses the instance, repository and credential the
+    /// permission check approved — never a second, differently-resolved one.
+    /// `Err` carries why it could not resolve (no credential, a malformed
+    /// config, …), which the caller fails closed on.
+    pub(crate) fn writer_connection(root: &Path) -> Result<crate::forge_cmd::GiteaConfig, String> {
+        Self::resolve(root)
+    }
+
     /// Resolve the credential writes from `root` will carry. `GITEA_URL`
     /// beats `.loom/config.json`'s `forge.gitea.url`; the token falls back
     /// `GITEA_TOKEN`, then config, then `FORGE_TOKEN` (the generic fallback
@@ -378,6 +389,12 @@ impl GiteaProbe {
             })
             .unwrap_or_default();
         Self { resolved, id }
+    }
+
+    /// The connection this probe resolved and authenticates with, for a caller
+    /// that must write with exactly it (#14940); `None` when unresolved.
+    pub(crate) fn connection(&self) -> Option<crate::forge_cmd::GiteaConfig> {
+        self.resolved.as_ref().ok().cloned()
     }
 
     /// The resolved connection's digest; empty when the connection could not
@@ -431,77 +448,165 @@ impl GiteaProbe {
     }
 
     fn probe(&self, cfg: &crate::forge_cmd::GiteaConfig, repo: &str) -> Permission {
-        let auth = match &cfg.username {
-            // base64 of `user:password`, computed here so the credential
-            // still never reaches argv (curl's own `-u` would put it there).
-            Some(u) => {
-                use base64::engine::general_purpose;
-                use base64::Engine as _;
-                format!(
-                    "Authorization: Basic {}\n",
-                    general_purpose::STANDARD.encode(format!("{u}:{}", cfg.token))
-                )
-            }
-            None => format!("Authorization: token {}\n", cfg.token),
+        let (status, body) = match gitea_get(cfg, &format!("repos/{repo}")) {
+            Ok(answer) => answer,
+            Err(why) => return Permission::Unknown(why),
         };
-        let mut cmd = Command::new("curl");
-        // `-q` must come first: it stops `~/.curlrc` adding `--location`, a
-        // proxy or anything else to a credentialed request. `--globoff`
-        // keeps `{}`/`[]` in the interpolated repo slug literal.
-        cmd.args(["-q", "--globoff", "--silent", "--show-error", "--max-time"])
-            .arg(PROBE_TIMEOUT.as_secs_f64().to_string())
-            .arg("-o")
-            .arg("-")
-            .arg("-w")
-            .arg("\n%{http_code}")
-            .arg("-H")
-            .arg("@-")
-            .arg(format!("{}/api/v1/repos/{repo}", cfg.base_url))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let Ok(mut child) = cmd.spawn() else {
-            return Permission::Unknown("could not spawn curl".into());
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write as _;
-            let _ = stdin.write_all(auth.as_bytes());
-        }
-        let output = match child.wait_with_output() {
-            Ok(o) => o,
-            Err(e) => return Permission::Unknown(format!("curl: {e}")),
-        };
-        if !output.status.success() {
-            let why = String::from_utf8_lossy(&output.stderr);
-            return Permission::Unknown(format!(
-                "curl exit {}: {}",
-                output.status.code().unwrap_or(-1),
-                why.trim().lines().next().unwrap_or_default()
-            ));
-        }
-        let raw = String::from_utf8_lossy(&output.stdout);
         // A 200 with a parseable `permissions` object is the only definitive
         // answer; every other status (a wrong URL 404s, a refused credential
         // 401/403s) is `Unknown` — the issue's fail-closed rule.
-        let Some((_, 200)) = split_body_and_status(&raw) else {
-            let status = raw.rsplit('\n').next().unwrap_or("").trim();
-            return Permission::Unknown(format!(
-                "the Gitea API answered {}",
-                if status.is_empty() {
-                    "nothing parseable"
-                } else {
-                    status
-                }
-            ));
-        };
-        classify_gitea_permissions(body_of(&raw))
+        if status != 200 {
+            return Permission::Unknown(format!("the Gitea API answered {status}"));
+        }
+        classify_gitea_permissions(&body)
             .unwrap_or_else(|| Permission::Unknown("unparseable repo payload".into()))
     }
 }
 
-/// The response body from combined `-o - -w "\n%{http_code}"` output.
-fn body_of(raw: &str) -> &str {
-    raw.rsplit_once('\n').map_or(raw, |(body, _)| body)
+/// The Gitea connection a read or a write from `root` carries: the one
+/// resolver for the write-scope probe and for the native reads
+/// ([`crate::gitea_read`]), so a read never runs under a credential a write
+/// would not carry.
+pub(crate) fn gitea_connection(root: &Path) -> Result<crate::forge_cmd::GiteaConfig, String> {
+    GiteaProbe::resolve(root)
+}
+
+/// One authenticated `GET {base}/api/v1/{path}` on a resolved connection.
+/// House style is the sync `curl` subprocess (`tokens_pool::check`,
+/// `script_helpers::usage`): the credential is never placed in argv, where it
+/// would be world-readable via `/proc/<pid>/cmdline` and `ps` (#5982); the
+/// `Authorization` header is written to curl's stdin (`-H @-`).
+///
+/// `Err` is why nothing was read: curl could not run, or answered no status
+/// line. A refusal from the server is `Ok` with its status and body, which
+/// every caller fails closed on.
+pub(crate) fn gitea_get(
+    cfg: &crate::forge_cmd::GiteaConfig,
+    path: &str,
+) -> Result<(u16, String), String> {
+    gitea_get_formatted(cfg, path, false)
+}
+
+/// Include Gitea's optional advertised listing size so a reader can detect a
+/// truncated listing even when the server answers the next page with HTTP 200.
+pub(crate) fn gitea_get_counted(
+    cfg: &crate::forge_cmd::GiteaConfig,
+    path: &str,
+) -> Result<(u16, String, Option<usize>), String> {
+    // The headers are dumped ahead of the body (`-D -`), which every curl
+    // writes; curl's `--write-out` header selector needs 7.84 (#15161).
+    let (status, dumped) = gitea_get_formatted(cfg, path, true)?;
+    let (body, total) = split_counted(&dumped)?;
+    Ok((status, body.to_owned(), total))
+}
+
+/// Split what `curl -D - -o -` wrote ahead of the status marker into the
+/// body and the advertised listing size. The header block ends at the first
+/// blank line, so a body holding one — or the text `X-Total-Count` — is never
+/// read as headers; `-q` and no `--location` keep curl to a single block.
+///
+/// A response that closes no header block is `Err`, never `Ok(.., None)`: an
+/// unreadable count must not pass for an answer that carries none.
+fn split_counted(dumped: &str) -> Result<(&str, Option<usize>), String> {
+    let end = header_block_end(dumped).ok_or("the Gitea API answered no header block")?;
+    let (headers, body) = dumped.split_at(end);
+    Ok((body, x_total_count(headers)?))
+}
+
+/// The byte offset just past the first blank line, which ends a dumped
+/// header block; `None` when the dump never closes one. Either line ending
+/// counts: a server may answer with bare LF.
+fn header_block_end(dumped: &str) -> Option<usize> {
+    let mut end = 0;
+    for line in dumped.split_inclusive('\n') {
+        end += line.len();
+        if line == "\n" || line == "\r\n" {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Gitea's advertised listing size from a dumped header block: `None` when
+/// the answer carries none (a single-object answer never does), exactly one
+/// readable count as `Some`, and `Err` for a count that is present but is not
+/// exactly one number.
+fn x_total_count(headers: &str) -> Result<Option<usize>, String> {
+    const INVALID: &str = "invalid Gitea X-Total-Count";
+    let mut total: Option<usize> = None;
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("x-total-count") {
+            continue;
+        }
+        if total.is_some() {
+            return Err(INVALID.into());
+        }
+        total = Some(value.trim().parse().map_err(|_| INVALID)?);
+    }
+    Ok(total)
+}
+
+fn gitea_get_formatted(
+    cfg: &crate::forge_cmd::GiteaConfig,
+    path: &str,
+    dump_headers: bool,
+) -> Result<(u16, String), String> {
+    let auth = match &cfg.username {
+        // base64 of `user:password`, computed here so the credential
+        // still never reaches argv (curl's own `-u` would put it there).
+        Some(u) => {
+            use base64::engine::general_purpose;
+            use base64::Engine as _;
+            format!(
+                "Authorization: Basic {}\n",
+                general_purpose::STANDARD.encode(format!("{u}:{}", cfg.token))
+            )
+        }
+        None => format!("Authorization: token {}\n", cfg.token),
+    };
+    let mut cmd = Command::new("curl");
+    // `-q` must come first: it stops `~/.curlrc` adding `--location`, a
+    // proxy or anything else to a credentialed request. `--globoff` keeps
+    // `{}`/`[]` in the interpolated repo slug literal.
+    cmd.args(["-q", "--globoff", "--silent", "--show-error", "--max-time"])
+        .arg(PROBE_TIMEOUT.as_secs_f64().to_string())
+        .arg("-o")
+        .arg("-")
+        .arg("-w")
+        .arg("\n%{http_code}");
+    if dump_headers {
+        cmd.args(["-D", "-"]);
+    }
+    cmd.arg("-H")
+        .arg("@-")
+        .arg(format!("{}/api/v1/{path}", cfg.base_url))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return Err("could not spawn curl".into());
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = stdin.write_all(auth.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+    if !output.status.success() {
+        let why = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "curl exit {}: {}",
+            output.status.code().unwrap_or(-1),
+            why.trim().lines().next().unwrap_or_default()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let Some((body, status)) = split_body_and_status(&raw) else {
+        return Err("the Gitea API answered nothing parseable".into());
+    };
+    Ok((status, body.to_string()))
 }
 
 impl PermissionProbe for GiteaProbe {
@@ -801,5 +906,65 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["entry.json"]);
+    }
+
+    /// What `curl -D - -o -` writes ahead of the status marker: a CRLF
+    /// header block, then the body.
+    fn dumped(headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}")
+    }
+
+    #[test]
+    fn counted_read_takes_the_count_from_the_header_block_in_any_case() {
+        let raw = dumped("Content-Type: application/json\r\nX-TOTAL-COUNT: 42\r\n", "[{}]");
+        assert_eq!(split_counted(&raw), Ok(("[{}]", Some(42))));
+        let raw = dumped("x-total-count: 7\r\n", "[]");
+        assert_eq!(split_counted(&raw), Ok(("[]", Some(7))));
+        let raw = dumped("X-Total-Count: 0\r\n", "");
+        assert_eq!(split_counted(&raw), Ok(("", Some(0))));
+    }
+
+    #[test]
+    fn counted_read_keeps_a_body_blank_line_and_header_text_for_the_body() {
+        // The header block ends at the FIRST blank line: everything after it
+        // is body, however it is shaped.
+        let body = "[{\"body\":\"X-Total-Count: 9\"}]\n\nX-Total-Count: 9\n";
+        let raw = dumped("X-Total-Count: 2\r\n", body);
+        assert_eq!(split_counted(&raw), Ok((body, Some(2))));
+    }
+
+    #[test]
+    fn counted_read_answers_none_when_the_response_carries_no_count() {
+        // A single-object answer (`issues/{n}`) advertises no listing size;
+        // a reader that needs one fails closed on `None` itself.
+        let raw = dumped("Content-Type: application/json\r\n", "{\"number\":12}");
+        assert_eq!(split_counted(&raw), Ok(("{\"number\":12}", None)));
+    }
+
+    #[test]
+    fn counted_read_rejects_a_count_it_cannot_read() {
+        for headers in [
+            "X-Total-Count: many\r\n",
+            "X-Total-Count: 42, 43\r\n",
+            "X-Total-Count: 42\r\nX-Total-Count: 43\r\n",
+        ] {
+            let raw = dumped(headers, "[]");
+            assert_eq!(split_counted(&raw), Err("invalid Gitea X-Total-Count".into()));
+        }
+    }
+
+    #[test]
+    fn counted_read_rejects_a_response_without_a_header_block() {
+        // Never `Ok(.., None)`: a dump that closes no block is not an answer
+        // without a count.
+        for raw in ["[]", "HTTP/1.1 200 OK\r\nX-Total-Count: 42\r\n"] {
+            assert_eq!(split_counted(raw), Err("the Gitea API answered no header block".into()));
+        }
+    }
+
+    #[test]
+    fn counted_read_accepts_bare_lf_line_endings() {
+        let raw = "HTTP/1.1 200 OK\nX-Total-Count: 3\n\n[]";
+        assert_eq!(split_counted(raw), Ok(("[]", Some(3))));
     }
 }

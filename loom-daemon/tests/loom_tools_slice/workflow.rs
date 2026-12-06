@@ -8,10 +8,10 @@ use std::process::Output;
 #[path = "../support/write_scope_root.rs"]
 mod write_scope_root;
 
-struct Forge(tempfile::TempDir);
+pub(super) struct Forge(tempfile::TempDir);
 
 impl Forge {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_scope_root::writable_env(root);
@@ -24,17 +24,17 @@ impl Forge {
         forge
     }
 
-    fn root(&self) -> &Path {
+    pub(super) fn root(&self) -> &Path {
         self.0.path()
     }
-    fn set(&self, name: &str, value: &str) {
+    pub(super) fn set(&self, name: &str, value: &str) {
         fs::write(self.root().join(name), value).unwrap()
     }
-    fn get(&self, name: &str) -> String {
+    pub(super) fn get(&self, name: &str) -> String {
         fs::read_to_string(self.root().join(name)).unwrap()
     }
 
-    fn call(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+    pub(super) fn call(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = base(bin, self.root(), self.root());
         cmd.env("LOOM_GH_BIN", self.root().join("gh"))
             .env("LOOM_LISTING_CACHE_DIR", self.root().join("etag"))
@@ -52,7 +52,7 @@ fn compare(scenario: impl Fn(&Forge, &str) -> Vec<Output>) {
     assert_eq!(tools, daemon, "status, stdout or stderr differed");
 }
 
-const CURATE: &[&str] = &[
+pub(super) const CURATE: &[&str] = &[
     "curation-complete",
     "--repo",
     "acme/role-probe",
@@ -67,8 +67,9 @@ const CURATE: &[&str] = &[
     "--workspace-root",
     ".",
 ];
-const NOTIFY: &[&str] = &["notify-cleared-blockers", "--closed", "10"];
-const PARK: &str = "<!-- loom:park Blocked by: #10 by=curator at=2026-01-01T00:00:00Z -->";
+pub(super) const NOTIFY: &[&str] = &["notify-cleared-blockers", "--closed", "10"];
+pub(super) const PARK: &str =
+    "<!-- loom:park Blocked by: #10 by=curator at=2026-01-01T00:00:00Z -->";
 
 #[test]
 fn hold_diagnostics_read_only_parity() {
@@ -100,36 +101,168 @@ fn hold_diagnostics_read_only_parity() {
 }
 
 #[test]
-fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() {
-    const ARGV: &[&str] = &[
+fn calibration_reports_incomplete_records_alongside_valid_releases() {
+    use serde_json::json;
+    let f = Forge::new();
+    let git = |args: &[&str]| super::worktree_fixture_git(f.root(), f.root(), args);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    let marker = "<!-- champion:merge-risk-self-release -->";
+    let cases = [
+        (
+            167,
+            "OWNER",
+            "**Champion self-release** at `e42f81f`. Confidence 0.97 against the 0.90 threshold.",
+        ),
+        (168, "OWNER", "Threshold 0.90"),
+        (169, "OWNER", "Confidence — 1.3 (threshold 0.90)"),
+        (170, "OWNER", "Confidence — 0.93 (threshold 0.90)"),
+        (171, "NONE", "Confidence 0.99"),
+        (172, "OWNER", "Minimum confidence: 0.90."),
+        (173, "OWNER", "Required confidence: 0.90. Actual confidence: 0.97."),
+        (174, "OWNER", "Threshold: 0.90 confidence."),
+        (175, "OWNER", "Threshold: 0.90 confidence. Actual confidence: 0.97."),
+        (176, "OWNER", "Confidence: 0.90 minimum. Actual confidence: 0.97."),
+        (177, "OWNER", "1. Confidence was not recorded."),
+        (
+            178,
+            "OWNER",
+            "I assessed review depth at 0.97 confidence against the 0.90 threshold.",
+        ),
+        (179, "OWNER", "Self-release requires 0.90 confidence."),
+        (180, "OWNER", "Self-release requires 0.90 confidence. Actual confidence: 0.97."),
+        (181, "OWNER", "Release policy: >= 0.90 confidence. Actual confidence: 0.97."),
+        (182, "OWNER", "Confidence: 0.90 (minimum). Actual confidence: 0.97."),
+        // Soft-wrapped counterparts to 179, 180 and the release on 167.
+        (183, "OWNER", "Self-release requires\n0.90 confidence."),
+        (184, "OWNER", "Self-release requires\n0.90 confidence. Actual confidence: 0.97."),
+        (
+            185,
+            "OWNER",
+            "**Champion self-release** at `e42f81f`. Confidence\n0.97 against the 0.90 threshold.",
+        ),
+    ];
+    let mut merged = Vec::new();
+    let mut comments = json!({});
+    for (pr, association, text) in cases {
+        merged.push(json!({
+            "number": pr,
+            "mergedAt": "2025-01-01T00:00:00Z",
+            "mergeCommit": {"oid": "abc"}
+        }));
+        comments[pr.to_string()] = json!([{
+            "user": {"login": "reviewer"},
+            "author_association": association,
+            "body": format!("{marker}\n{text}")
+        }]);
+    }
+    f.set("merged-prs", &json!(merged).to_string());
+    f.set("calibration-comments", &comments.to_string());
+    let args = [
         "champion-hold",
-        "ratification",
-        "--pr",
-        "12",
+        "self-release-calibration",
         "--repo",
         "acme/role-probe",
     ];
+    let out = f.call(DAEMON, &args, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let report = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "PR #167 confidence=0.97",
+        "PR #170 confidence=0.93",
+        "PR #168 omitted: missing confidence",
+        "PR #169 omitted: confidence 1.3 is outside [0,1]",
+        "PR #172 omitted: missing confidence",
+        "PR #173 confidence=0.97",
+        "PR #174 omitted: missing confidence",
+        "PR #175 confidence=0.97",
+        "PR #176 confidence=0.97",
+        "PR #177 omitted: missing confidence",
+        "PR #178 confidence=0.97",
+        "PR #179 omitted: missing confidence",
+        "PR #180 confidence=0.97",
+        "PR #181 confidence=0.97",
+        "PR #182 confidence=0.97",
+        "PR #183 omitted: missing confidence",
+        "PR #184 confidence=0.97",
+        "PR #185 confidence=0.97",
+        "[0.90,0.95) 1 0 100%",
+        "[0.95,1.00] 10 0 100%",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    assert!(!report.contains("#171"), "{report}");
+
+    merged[3]["mergeCommit"] = json!(null);
+    f.set("merged-prs", &json!(merged).to_string());
+    let out = f.call(DAEMON, &args, &[]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR #170: merge commit unreadable"));
+}
+
+const RATIFICATION: &[&str] = &[
+    "champion-hold",
+    "ratification",
+    "--pr",
+    "12",
+    "--repo",
+    "acme/role-probe",
+];
+
+#[test]
+fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() {
     const WALK: &[(&str, &str)] = &[("LOOM_GH_PAGE_WALK", "1")];
+    const NOTICE: &str =
+        "<!-- champion:ratification-hold -->\n<!-- champion:hold-state head=abc -->";
     compare(|f, bin| {
-        f.set("paginated-ratification", "");
-        let legacy = f.call(bin, ARGV, &[]);
-        let walked = f.call(bin, ARGV, WALK);
-        assert_eq!(walked, legacy);
+        f.set("paginated-ratification", NOTICE);
+        let refresh = f.call(bin, RATIFICATION, WALK);
+        assert!(refresh.status.success(), "{refresh:?}");
+        let stdout = String::from_utf8_lossy(&refresh.stdout);
+        assert!(
+            stdout.contains("verdict=hold action=hold") && stdout.contains(" held=true "),
+            "{stdout}"
+        );
+        assert!(stdout.contains(" ee=- market=- "), "{stdout}");
+        let stamp = stdout
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("reviews="))
+            .unwrap();
+
+        f.set(
+            "paginated-ratification",
+            &format!("{NOTICE}\n<!-- champion:ratification-reviews {stamp} -->"),
+        );
+        let paginated = f.call(bin, RATIFICATION, &[]);
+        f.set("calls", "");
+        let walked = f.call(bin, RATIFICATION, WALK);
+        assert_eq!(walked, paginated);
         assert!(walked.status.success(), "{walked:?}");
         let stdout = String::from_utf8_lossy(&walked.stdout);
-        assert!(stdout.contains("verdict=hold action=stands"));
+        assert!(stdout.contains("verdict=hold action=stands"), "{stdout}");
         assert!(stdout.contains("files=spec/workflow.md"));
         let calls = f.get("calls");
         for endpoint in ["pulls/12/files", "issues/12/comments"] {
             assert!(calls.contains(&format!("{endpoint}?per_page=100&page=2")), "{calls}");
         }
-        let mut outputs = vec![walked];
+        let mut outputs = vec![refresh, walked];
         for (failure, diagnostic) in [
             ("fail-files", "file list"),
             ("fail-comments", "trusted comments"),
         ] {
             f.set(failure, "");
-            let out = f.call(bin, ARGV, WALK);
+            let out = f.call(bin, RATIFICATION, WALK);
             assert_eq!(out.status.code(), Some(3), "{out:?}");
             assert!(out.stdout.is_empty());
             assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic), "{out:?}");
@@ -138,6 +271,67 @@ fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() 
         }
         outputs
     });
+}
+
+#[test]
+fn ratification_reads_authors_only_for_a_pending_doctor_handoff() {
+    use serde_json::json;
+    let f = Forge::new();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let hold =
+        format!("<!-- champion:ratification-hold -->\n<!-- champion:hold-state head={head} -->");
+    let released = format!("<!-- champion:ratification-release-respected -->\n<!-- champion:hold-state head={head} -->");
+    let routed = format!("{released}\n<!-- champion:ratification-doctor head={head} -->");
+    let rejection = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=acme/role-probe#12 sha={head} reviewer=ratification-ee date=2026-12-03T12:00:00Z -->");
+
+    let tick = |declares: bool, history: &[&str], commit_count: u64| {
+        let comments: Vec<_> = history
+            .iter()
+            .enumerate()
+            .map(|(id, body)| {
+                json!({
+                    "id": id + 1, "body": body, "user": {"login": "maintainer"},
+                    "author_association": "OWNER", "created_at": "2026-12-03T12:00:00Z",
+                    "html_url": format!("https://example/pull/12#issuecomment-{}", id + 1),
+                })
+            })
+            .collect();
+        let responses = json!({
+            "pulls/12": {"head": {"sha": head}, "base": {"repo": {"full_name": "acme/role-probe"}},
+                         "user": {"login": "author"}, "commits": commit_count},
+            "pulls/12/files": [{"filename": "spec/workflow.md", "status": "modified"}],
+            "contents/spec/workflow.md": if declares { "Ratified only by the operator." } else { "Draft." },
+            "issues/12/comments": comments,
+            "pulls/12/commits": [{"author": {"login": "author"}}],
+        });
+        f.set("api-responses", &responses.to_string());
+        f.set("calls", "");
+        f.call(DAEMON, RATIFICATION, &[])
+    };
+    let assert_action = |out: &Output, action: &str| {
+        assert!(out.status.success(), "{action}: {out:?}");
+        let line = String::from_utf8_lossy(&out.stdout);
+        assert!(line.contains(&format!(" action={action} ")), "{line}");
+        assert!(line.contains(" ee=request-changes "), "{line}");
+    };
+    let standing = [hold.as_str(), rejection.as_str()];
+    for (declares, history, action) in [
+        (true, &[hold.as_str(), &rejection, "clear the hold"][..], "release"),
+        (true, &[rejection.as_str(), &released], "none"),
+        (true, &[rejection.as_str(), &routed], "routed"),
+        (false, &[rejection.as_str()][..], "none"),
+        (false, standing.as_slice(), "clear"),
+    ] {
+        assert_action(&tick(declares, history, 251), action);
+        assert!(!f.get("calls").contains("/pulls/12/commits"), "{action}");
+    }
+
+    assert_action(&tick(true, &standing, 1), "doctor");
+    assert!(f.get("calls").contains("/pulls/12/commits"));
+    let refused = tick(true, &standing, 251);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("author set could not be read"));
 }
 
 #[test]
@@ -221,7 +415,10 @@ fn scope_and_mode_gate_precede_mutations() {
                 ("LOOM_GH_GATEWAY_DIR", f.root().to_str().unwrap()),
             ],
         );
-        assert!(String::from_utf8_lossy(&fleet.stderr).contains("scoped fleet write broker"));
+        // #14465: fleet writes are no longer refused outright — they route to
+        // the scoped curation broker. A gateway that cannot be adopted still
+        // stops the run before any forge call: no usable fleet read route.
+        assert!(String::from_utf8_lossy(&fleet.stderr).contains("no usable fleet read route"));
         assert!(!f.root().join("calls").exists());
         f.set("body", &format!("{PARK}\n<!-- loom:points=5 -->"));
         f.set("labels", r#"["loom:blocked"]"#);
@@ -266,5 +463,23 @@ fn local_override_conflicting_with_fleet_config_refuses_workflow_writes() {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"), "{out:?}");
         assert!(!f.root().join("calls").exists());
+    }
+}
+
+/// #15260: the workflow gate resolves the route once per invocation, so the
+/// `LOOM_MODE`-vs-config disagreement note is printed once, not once per call.
+#[test]
+fn notify_cleared_blockers_reports_mode_disagreement_once() {
+    for dry_run in [false, true] {
+        let f = Forge::new();
+        fs::create_dir(f.root().join(".loom-local")).unwrap();
+        f.set(".loom-local/local.json", r#"{"mode":"local-daemon"}"#);
+        let mut argv = NOTIFY.to_vec();
+        if dry_run {
+            argv.push("--dry-run");
+        }
+        let out = f.call(TOOLS, &argv, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.matches("LOOM_MODE wins").count(), 1, "dry_run={dry_run}: {out:?}");
     }
 }

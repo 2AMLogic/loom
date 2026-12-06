@@ -95,7 +95,6 @@ impl ErrorCode {
 
     // Activity database error codes
     pub const ACTIVITY_DB_LOCKED: &'static str = "ACTIVITY_DB_LOCKED";
-    pub const ACTIVITY_QUERY_FAILED: &'static str = "ACTIVITY_QUERY_FAILED";
 
     // Terminal error codes
     pub const TERMINAL_NOT_FOUND: &'static str = "TERMINAL_NOT_FOUND";
@@ -216,20 +215,6 @@ impl DaemonError {
             "Activity database is locked",
         )
         .with_recovery_hint("The database may be busy. Wait briefly and retry.")
-    }
-
-    /// Creates a "database query failed" error
-    #[must_use]
-    pub fn activity_query_failed(operation: &str, error: &str) -> Self {
-        Self::new(
-            ErrorDomain::Activity,
-            ErrorCode::ACTIVITY_QUERY_FAILED,
-            format!("Failed to {operation}: {error}"),
-        )
-        .with_details(serde_json::json!({
-            "operation": operation,
-            "error": error
-        }))
     }
 
     // IPC errors
@@ -396,9 +381,6 @@ impl From<anyhow::Error> for DaemonError {
             .recoverable(false)
     }
 }
-
-/// Result type alias for daemon operations
-pub type DaemonResult<T> = Result<T, DaemonError>;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

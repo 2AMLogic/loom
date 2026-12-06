@@ -17,7 +17,7 @@ pub const APPROVED_LABEL: &str = "loom:pr";
 /// Rework routed to Doctor (the existing conflict / CI-failure handler).
 pub const CHANGES_REQUESTED_LABEL: &str = "loom:changes-requested";
 /// "A human is needed" — the existing hold for an unexplained removal.
-pub const OPERATOR_LABEL: &str = "loom:operator";
+pub const OPERATOR_LABEL: &str = crate::work_finder::OPERATOR_HOLD_LABEL;
 /// A Judge review claim or a Doctor treating claim is in progress.
 pub const CLAIM_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 /// Present next to `loom:pr`, these contradict the approval.

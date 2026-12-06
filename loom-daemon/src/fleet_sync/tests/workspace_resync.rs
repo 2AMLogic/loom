@@ -17,7 +17,7 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use tempfile::TempDir;
 
-use super::git::WORKTREE_PREFIX;
+use super::git::{resync_message, WORKTREE_PREFIX};
 use super::*;
 use crate::fleet_store::resync_claim::test_support::{FakeRefForge, Fault, Shared};
 use crate::fleet_store::resync_claim::{claim_message, CLAIM_REF};
@@ -1151,6 +1151,112 @@ fn a_resync_branch_left_without_a_pull_request_gets_its_pull_request() {
     assert_eq!(fx.forge.pulls.borrow().len(), 1);
 }
 
+/// A resync commit for the running version that an earlier try left on
+/// `branch`, built wherever origin's `main` is when this runs. Another host's
+/// trailer, so it is never the commit the daemon under test would build, and
+/// a push to the branch is never a fast-forward.
+fn retain_resync_branch(fx: &Fixture, branch: &str) -> String {
+    git(&fx.seed, &["pull", "--quiet", "--ff-only", "origin", "main"]);
+    let outcome = resync_workspace_with(&payload_from(&fx.new_defaults), &fx.seed).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    git(&fx.seed, &["add", "-A"]);
+    git(
+        &fx.seed,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            &resync_message("another-host", RUNNING),
+        ],
+    );
+    git(
+        &fx.seed,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("HEAD:refs/heads/{branch}"),
+        ],
+    );
+    let head = git(&fx.origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    git(&fx.seed, &["reset", "--quiet", "--hard", "origin/main"]);
+    head
+}
+
+fn origin_branch_head(fx: &Fixture, branch: &str) -> String {
+    git(&fx.origin, &["rev-parse", &format!("refs/heads/{branch}")])
+}
+
+#[test]
+fn a_stale_resync_branch_opens_no_pull_request_and_is_never_rewritten() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    // An earlier try proposed its resync from the base `main` had then. Main
+    // has moved since, so that head no longer contains the base (#16139).
+    let retained = retain_resync_branch(&fx, &branch);
+    fx.push_from_seed("main moves on", |seed| write(&seed.join("src.txt"), "x\n"));
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    let main = fx.origin_head();
+    let stale = "does not contain the current base";
+
+    let mut pass = None;
+    let logs = crate::test_log_capture::capture_logs(|| pass = Some(host.pass()));
+    let pass = pass.unwrap();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    let text = reason(report);
+    assert!(text.contains("pull-request route: "), "{text}");
+    for want in [branch.as_str(), &retained[..12], stale] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(
+        logs.iter()
+            .any(|l| l.0 == log::Level::Error && l.1.contains(stale)),
+        "{logs:?}"
+    );
+    assert!(fx.forge.pulls.borrow().is_empty(), "no PR for a stale head");
+    assert_eq!(pass.alerts.len(), 1, "a person is told once per repo");
+    assert_eq!(pass.alerts[0].kind, "branch-protection");
+    assert_eq!(fx.origin_head(), main, "main is untouched");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+    assert!(host.resync_worktrees().is_empty());
+
+    // Past the backoff the head is as stale as before: still no PR, and the
+    // branch is left alone.
+    host.now
+        .set(t0() + ChronoDuration::hours(6) + ChronoDuration::seconds(1));
+    let again = host.pass();
+    assert!(reason(only(&again)).contains(stale), "{again:?}");
+    assert!(fx.forge.pulls.borrow().is_empty(), "still no PR");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "still never forced");
+    assert_eq!(fx.origin_head(), main);
+    assert!(again.alerts.is_empty(), "alerted once per repo");
+    assert_eq!(host.memory.borrow().backoff[&host.root].failures, 2);
+}
+
+#[test]
+fn a_retained_resync_branch_that_contains_the_base_still_gets_its_pull_request() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    // An earlier try built its resync from the base this pass reads too, and
+    // opened no PR. The branch is kept as it is; the PR is what is missing.
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    let main = fx.origin_head();
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(reason(report).contains("resync pull request open: #1 "), "{report:?}");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1);
+    assert_eq!(fx.origin_head(), main, "main is untouched");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+}
+
 #[test]
 fn a_merged_resync_pull_request_makes_the_repo_current_and_clears_the_alert() {
     let fx = Fixture::new(STALE);
@@ -1396,9 +1502,13 @@ mod dogfood;
 mod head_check;
 #[path = "workspace_resync_hold.rs"]
 mod hold_pass;
+#[path = "workspace_resync_linked.rs"]
+mod linked;
 #[path = "workspace_resync_online.rs"]
 mod online;
 #[path = "workspace_resync_supersede.rs"]
 mod supersede;
 #[path = "workspace_resync_surfaces.rs"]
 mod surfaces;
+#[path = "workspace_resync_wait.rs"]
+mod wait_note;

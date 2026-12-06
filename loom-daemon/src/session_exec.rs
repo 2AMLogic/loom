@@ -2,13 +2,16 @@
 //! No PID files or account-wide cancellation: Linux subreaping keeps even
 //! setsid/double-fork descendants owned until they have all been reaped.
 
+mod claude;
 mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
 pub use host::run as run_host;
+mod opencode;
 mod owner;
 pub mod posture;
 pub mod refusal;
+mod seat_timing;
 #[cfg(target_os = "linux")]
 mod worker;
 
@@ -38,6 +41,16 @@ pub enum SessionExecCommand {
     Protocol,
     /// Host transport; owns heartbeats, cancellation and cleanup acknowledgement.
     Host(HostArgs),
+    /// Run the Claude adapter in the host-selected account's persistent seat.
+    ClaudeSeat(claude::Args),
+    /// Run the native dispatcher (`spawn-worker.sh`) in the named OpenCode
+    /// seat's persistent container (issue #14370).
+    ///
+    /// Named `opencode-seat` explicitly: clap's kebab-casing of the variant
+    /// would spell it `open-code-seat`, and `worker_spawn::opencode_seat`
+    /// execs this verb by name.
+    #[command(name = "opencode-seat")]
+    OpenCodeSeat(opencode::Args),
     /// Linux container endpoint. Stdin is the lease, never worker input.
     Worker(WorkerArgs),
     /// May Codex run with its own sandbox off in this container? Checks the
@@ -83,6 +96,8 @@ impl SessionExecCommand {
                 println!("{PROTOCOL}");
                 Ok(0)
             }
+            Self::ClaudeSeat(args) => claude::run(args),
+            Self::OpenCodeSeat(args) => opencode::run(args),
             Self::Host(args) => crate::tokens_pool::private_workspace::transport::run(args),
             Self::Posture(args) => Ok(posture::run(&args)),
             #[cfg(target_os = "linux")]

@@ -32,7 +32,8 @@ use super::{
     gh_config_dir_for_owner_slug, gh_config_dir_for_root, github_app_gh_config_dir_for_owner,
     nwo_from_git_remote, owner_of_nwo, plan_cross_owner_credentials, publish_outcome,
     register_owner_gh_config_dir, register_owner_refresh_source, register_root_gh_config_dir,
-    CrossOwnerCredentialPlan, GithubAppMinter, GithubAppOutcome, RealGithubAppMinter,
+    unregister_owner_gh_config_dir, CrossOwnerCredentialPlan, GithubAppMinter, GithubAppOutcome,
+    RealGithubAppMinter,
 };
 
 /// What one establishment pass did.
@@ -57,14 +58,28 @@ impl CrossOwnerPass {
 /// Every effective managed root of `workspace_root`'s registry, paired with
 /// the `owner/repo` its git remote names. Roots with no GitHub remote are
 /// dropped.
+///
+/// The `bool` is whether the registry was read: `false` means the read failed
+/// and the list is only the workspace-root fallback, so it is not
+/// authoritative about which owners are still managed (#14450).
 #[must_use]
-pub fn managed_roots(workspace_root: &Path) -> Vec<(PathBuf, String)> {
-    crate::workspace_registry::WorkspaceRegistry::load_default()
-        .unwrap_or_default()
+pub fn managed_roots(workspace_root: &Path) -> (Vec<(PathBuf, String)>, bool) {
+    let (registry, loaded) = match crate::workspace_registry::WorkspaceRegistry::load_default() {
+        Ok(registry) => (registry, true),
+        Err(e) => {
+            log::warn!(
+                "credential_preflight: workspace registry unreadable ({e:#}); not reaping \
+                 per-owner credentials for owners with no managed repo — #14450"
+            );
+            (Default::default(), false)
+        }
+    };
+    let managed = registry
         .effective_roots(workspace_root)
         .into_iter()
         .filter_map(|root| nwo_from_git_remote(&root).map(|nwo| (root, nwo)))
-        .collect()
+        .collect();
+    (managed, loaded)
 }
 
 /// [`establish_for_workspace`] on a blocking thread, for the refresh tick's
@@ -93,15 +108,16 @@ pub fn establish_for_workspace(
     root_owner_repo: &str,
     script_path: &Path,
 ) -> CrossOwnerPass {
-    let managed = managed_roots(workspace_root);
+    let (managed, registry_loaded) = managed_roots(workspace_root);
     let minter = RealGithubAppMinter {
         script_path: script_path.to_path_buf(),
         cwd: workspace_root.to_path_buf(),
     };
-    establish_cross_owner_credentials(
+    establish_cross_owner_credentials_with(
         workspace_root,
         owner_of_nwo(root_owner_repo),
         &managed,
+        registry_loaded,
         &minter,
     )
 }
@@ -120,8 +136,29 @@ pub fn establish_cross_owner_credentials(
     managed: &[(PathBuf, String)],
     minter: &dyn GithubAppMinter,
 ) -> CrossOwnerPass {
+    establish_cross_owner_credentials_with(workspace_root, root_owner, managed, true, minter)
+}
+
+/// [`establish_cross_owner_credentials`] with `managed_authoritative` false
+/// when `managed` came from a failed registry read (#14450): the reap then
+/// skips its no-plan arm, since `managed` is only the root fallback.
+pub fn establish_cross_owner_credentials_with(
+    workspace_root: &Path,
+    root_owner: &str,
+    managed: &[(PathBuf, String)],
+    managed_authoritative: bool,
+    minter: &dyn GithubAppMinter,
+) -> CrossOwnerPass {
     let mut pass = CrossOwnerPass::default();
-    for plan in plan_cross_owner_credentials(root_owner, managed) {
+    let plans = plan_cross_owner_credentials(root_owner, managed);
+    reap_stale_owner_credentials(
+        workspace_root,
+        root_owner,
+        managed,
+        managed_authoritative,
+        &plans,
+    );
+    for plan in plans {
         let owner_dir = match gh_config_dir_for_owner_slug(&plan.representative_owner_repo) {
             Some(dir) => dir,
             None => match mint_and_publish(workspace_root, &plan, minter) {
@@ -139,6 +176,128 @@ pub fn establish_cross_owner_credentials(
         pass.established.push(plan.owner);
     }
     pass
+}
+
+/// The writer-credential files `publish_minted` leaves in a by-owner
+/// directory. A reader App's tokens live in `<owner>/<app id>/` subdirectories
+/// and are never in this list.
+const OWNER_WRITER_FILES: [&str; 4] = ["hosts.yml", "hosts.yml.tmp", "config.yml", "identity.json"];
+
+/// A by-owner directory whose writer files were modified within this window
+/// may be a credential a live caller just published (the fleet store's
+/// memoized writer, a forced refresh) and is never reaped. It exceeds a
+/// GitHub App installation token's one-hour life, so a directory older than
+/// this holds only an expired token; judging by file mtime also covers a
+/// directory whose `identity.json` sidecar write failed. #14450 review.
+const REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
+/// `true` when any writer file in `dir` was modified within [`REAP_GRACE`],
+/// or its mtime cannot be read or is in the future (fail closed: keep it).
+fn recently_published(dir: &Path) -> bool {
+    let now = std::time::SystemTime::now();
+    OWNER_WRITER_FILES.iter().any(|f| {
+        match std::fs::symlink_metadata(dir.join(f)).and_then(|m| m.modified()) {
+            Ok(mtime) => now
+                .duration_since(mtime)
+                .map_or(true, |age| age < REAP_GRACE),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
+/// Remove the writer credential of every by-owner directory whose owner is
+/// no longer a cross-owner (#14450), so a leftover directory (for example
+/// the old root owner's after the root checkout changed owner) cannot be
+/// preferred over the live credential. Run on every establishment pass, over
+/// the primary root and every managed root:
+///
+/// - an owner equal to `root_owner` is stale in every root (the root owner's
+///   repos ride the process-global credential, never a by-owner directory);
+/// - in the primary root, an owner with no plan (no managed repo left) is
+///   stale too, but only when `managed_authoritative` (the registry was read)
+///   and `managed` is non-empty: a failed read must not wipe live credentials.
+///
+/// Only the writer files are removed, then the directory itself if that left
+/// it empty, and the registry entries naming it are evicted (#14548, so the
+/// next pass re-mints rather than short-circuiting on a registration whose
+/// credential is gone): a reader App's `<owner>/<app id>/` subdirectories, the live
+/// root-owner credential (`.loom/gh-config`) and every other cross-owner's
+/// directory are never touched. A directory published within [`REAP_GRACE`]
+/// is skipped (a live caller may hold it) and reaped on a later pass.
+/// Failures are logged and skipped.
+fn reap_stale_owner_credentials(
+    workspace_root: &Path,
+    root_owner: &str,
+    managed: &[(PathBuf, String)],
+    managed_authoritative: bool,
+    plans: &[CrossOwnerCredentialPlan],
+) {
+    let mut roots: Vec<&Path> = vec![workspace_root];
+    for (root, _) in managed {
+        if !roots.contains(&root.as_path()) {
+            roots.push(root.as_path());
+        }
+    }
+    for root in roots {
+        let is_primary = root == workspace_root;
+        let by_owner = root.join(".loom").join("gh-config-by-owner");
+        let Ok(entries) = std::fs::read_dir(&by_owner) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // `file_type` does not follow a symlink: never reap through one.
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(owner) = name
+                .to_str()
+                .filter(|n| crate::forge_bucket_book::valid_owner(n))
+            else {
+                continue;
+            };
+            let stale = (!root_owner.is_empty() && owner.eq_ignore_ascii_case(root_owner))
+                || (is_primary
+                    && managed_authoritative
+                    && !managed.is_empty()
+                    && !plans.iter().any(|plan| plan.owner == owner));
+            if stale && !recently_published(&entry.path()) {
+                remove_owner_writer_credential(&entry.path(), owner);
+            }
+        }
+    }
+}
+
+/// Delete `dir`'s writer files, then `dir` if empty (see
+/// [`reap_stale_owner_credentials`]).
+fn remove_owner_writer_credential(dir: &Path, owner: &str) {
+    let mut removed = false;
+    for file in OWNER_WRITER_FILES {
+        match std::fs::remove_file(dir.join(file)) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                "credential_preflight: could not remove stale per-owner credential file {} \
+                 ({e}); continuing — #14450",
+                dir.join(file).display()
+            ),
+        }
+    }
+    // Non-recursive: fails (and is ignored) while reader subdirectories remain.
+    let emptied = std::fs::remove_dir(dir).is_ok();
+    // #14548: the registry must not keep naming a directory whose writer
+    // credential is gone. Only evict once `hosts.yml` is verifiably absent (a
+    // failed removal above leaves the credential, so keep the registration).
+    if !dir.join("hosts.yml").exists() {
+        unregister_owner_gh_config_dir(dir);
+    }
+    if removed || emptied {
+        log::info!(
+            "credential_preflight: removed the stale per-owner credential for {owner} at {} — \
+             it is no longer a cross-owner (#14450)",
+            dir.display()
+        );
+    }
 }
 
 /// Mint and publish `plan`'s owner credential: `Ok(Some(dir))` once it is on
@@ -231,6 +390,91 @@ fn invalidate_write_scope(dirs: &[Option<PathBuf>]) {
         installation::forget(&installation::Credential::writer(dir.clone()));
         probe::expire_credential(dir.as_deref(), &probe::CacheScope::GitHub);
     }
+}
+
+/// Bind a registered root that no establishment plan covered to its owner's
+/// registered writer, the first time the daemon needs it (#13306).
+///
+/// A workspace registered while the daemon runs — over IPC
+/// (`RegisterWorkspace`), by the roster pass, or through a registry file
+/// another process wrote — is saved to `WorkspaceRegistry` alone: the pass
+/// that binds every other root to its owner's writer ran at startup and
+/// never sees it. Left alone the root fell through to the process
+/// credential, the workspace-root owner's writer, and its dispatch was
+/// refused "not in this App installation" until a restart — the 2026-11-05
+/// fleet incident, where a 2AMLogic repository was asked of the rjwalters
+/// installation.
+///
+/// `root` is resolved from its own `origin`, so only the writer registered
+/// for *that* owner can be bound, never another owner's, and only a
+/// registered workspace root is resolved at all. It is then registered and
+/// the write-scope answers cached under the process credential are expired,
+/// as [`register_plan`] does for a planned root, so the dispatch probe and
+/// every write it authorizes carry one installation. The binding is recorded
+/// for the owner-drift watch, so a later re-point of the root's `origin` is
+/// cured like a startup-bound root's. An owner with no registered writer
+/// binds nothing: the root stays on the process credential and is refused,
+/// as before — this reuses a writer, it never mints one.
+pub(crate) fn bind_root_to_owner_credential(root: &Path) -> Option<PathBuf> {
+    if !is_registered_workspace_root(root) {
+        return None;
+    }
+    let owner_repo = nwo_from_git_remote(root)?;
+    let (before, owner_dir) = super::bind_root_to_registered_owner(root, &owner_repo)?;
+    if before.as_deref() != Some(owner_dir.as_path()) {
+        invalidate_write_scope(&[before, Some(owner_dir.clone())]);
+        log::info!(
+            "credential_preflight: bound {} ({owner_repo}) to its owner's registered writer at \
+             {} — a workspace registered after startup, resolved at first use — #13306",
+            root.display(),
+            owner_dir.display()
+        );
+    }
+    Some(owner_dir)
+}
+
+/// Whether a root bound at lookup time no longer matches the registration it
+/// was bound for: it left the workspace registry, or its `origin` now names a
+/// different owner, or the owner registered a different writer. Startup
+/// bindings are maintained by the owner-drift watch. An unreadable `origin`
+/// alone keeps the binding while the same writer is registered.
+pub(crate) fn lookup_binding_is_stale(key: &Path, dir: &Path) -> bool {
+    let Some(bound) = super::lookup_bound_owner_repo(key) else {
+        return false;
+    };
+    if gh_config_dir_for_owner_slug(&bound).as_deref() != Some(dir)
+        || !is_registered_workspace_root(key)
+    {
+        return true;
+    }
+    nwo_from_git_remote(key).is_some_and(|now| {
+        !super::owner_of_nwo(&now).eq_ignore_ascii_case(super::owner_of_nwo(&bound))
+    })
+}
+
+/// Drop a stale lookup-time binding so the root is resolved again, expiring
+/// the write-scope answers cached under the credential it carried.
+pub(crate) fn unbind_lookup_bound_root(key: &Path) {
+    let before = super::owner_root_config_registry()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(key));
+    super::forget_lookup_bound_root(key);
+    if before.is_some() {
+        invalidate_write_scope(&[before]);
+    }
+}
+
+/// Whether the machine workspace registry names `key` (a canonical root,
+/// like the registry keys here): only such a root is resolved at lookup time
+/// (#13306). The owner-drift watch re-resolves a registered root whose
+/// `origin` moves ([`super::owner_drift`]); nothing maintains any other path.
+fn is_registered_workspace_root(key: &Path) -> bool {
+    crate::workspace_registry::WorkspaceRegistry::load_default()
+        .map(|registry| registry.roots())
+        .unwrap_or_default()
+        .iter()
+        .any(|root| root == key)
 }
 
 /// Longest gap between retries, in primary refresh ticks (12 × ~5 min ≈ 1 h).

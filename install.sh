@@ -23,7 +23,15 @@
 #                              (forwarded to scripts/install-loom.sh)
 #   --repo-only                Write only the target repo's files; skip the machine-level daemon
 #                              binary and user-scope hooks (env: LOOM_INSTALL_REPO_ONLY=1)
+#   --allow-downgrade          Let the machine-level loom-daemon provisioning replace a NEWER
+#                              installed daemon with this (older) checkout's build
+#                              (env: LOOM_INSTALL_ALLOW_DOWNGRADE=1; default: refused)
 #   --tools-only [ARGS]        Install only loom-tools (no loom-daemon); see scripts/install/provision-tools.sh
+#   --host [ARGS]              Linked install mode, host half: install once per machine under
+#                              <link-root>/loom/ and manage its channels (loom-daemon linked-install)
+#   --link[=CHANNEL] [ARGS] REPO
+#                              Linked install mode, consumer half: commit directory symlinks into the
+#                              host's channel instead of copying the payload (loom-daemon init --link)
 #   -h, --help                 Show this help message
 #
 # Examples:
@@ -76,7 +84,7 @@ is_loom_source_repo() {
   # Check for marker file
   [[ -f "$path/.loom-source" ]] && return 0
   # Check for Loom-specific directory structure
-  [[ -d "$path/loom-daemon" && -d "$path/loom-api" && -d "$path/defaults" ]] && return 0
+  [[ -d "$path/loom-daemon" && -d "$path/defaults" ]] && return 0
   return 1
 }
 
@@ -804,7 +812,7 @@ loom_daemon_binary_stale() {
   [[ -f "$binary" ]] || return 0
 
   local newer_file
-  newer_file="$(find "$loom_root/loom-daemon" "$loom_root/loom-api" \
+  newer_file="$(find "$loom_root/loom-daemon" \
       "$loom_root/Cargo.toml" "$loom_root/Cargo.lock" \
       -type f -newer "$binary" 2>/dev/null | head -n1)"
   [[ -n "$newer_file" ]]
@@ -912,6 +920,82 @@ run_daemon_build_with_progress() {
   cat "$log" 2>/dev/null || true
   rm -f "$log" 2>/dev/null || true
   return $status
+}
+
+# ── Linked install mode (#16399) ───────────────────────────────────────────
+#
+# Loom is installed once per machine under <link-root>/loom/, and a consumer
+# commits directory symlinks into it; a release then moves one channel pointer
+# and changes nothing in any consumer (docs/design/linked-install-mode.md).
+# Both halves are the daemon's -- `loom-daemon linked-install` and
+# `loom-daemon init --link` -- so this wrapper only produces the binary the
+# way the copy install does and hands the arguments over. Nothing else in
+# this script runs on that path: no worktree, no uninstall, no user-scope
+# provisioning.
+
+# linked_install_daemon <args...>: exec this checkout's loom-daemon with
+# <args>, building it first when it is missing or older than the source.
+linked_install_daemon() {
+  resolve_cargo_target_dir "$LOOM_ROOT"
+  local binary="${LOOM_CARGO_TARGET_DIR:-$LOOM_ROOT/target}/release/loom-daemon"
+  if [[ ! -x "$binary" ]] || loom_daemon_binary_stale "$LOOM_ROOT"; then
+    info "Building loom-daemon (linked install mode installs the build it runs)..."
+    run_daemon_build_with_progress "$LOOM_ROOT" || error "Failed to build loom-daemon"
+  fi
+  [[ -x "$binary" ]] || error "loom-daemon binary not found at $binary"
+  exec "$binary" "$@"
+}
+
+# linked_install_host <args...>: `install.sh --host [--root DIR] [--channel
+# NAME] [--dry-run]`, or `--host --activate VERSION --channel NAME`,
+# `--host --list`, `--host --prune`.
+linked_install_host() {
+  local verb=install version="" passthrough=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --list) verb=list; shift ;;
+      --prune) verb=prune; shift ;;
+      --activate)
+        [[ $# -ge 2 ]] || error "--activate requires a version"
+        version="$2"; shift 2 ;;
+      --activate=*) version="${1#--activate=}"; shift ;;
+      *) passthrough+=("$1"); shift ;;
+    esac
+  done
+  if [[ -n "$version" ]]; then
+    verb=activate
+    passthrough=(--version "$version" ${passthrough[@]+"${passthrough[@]}"})
+  fi
+  linked_install_daemon linked-install "$verb" ${passthrough[@]+"${passthrough[@]}"}
+}
+
+# linked_install_link <channel> <args...>: `install.sh --link[=<channel>]
+# [--root DIR] [--dry-run] [--force] [--mode MODE] <repo>`.
+linked_install_link() {
+  local channel="$1"; shift
+  local target="" args=(--link="$channel")
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --root)
+        [[ $# -ge 2 ]] || error "--root requires a directory"
+        args+=(--link-root "$2"); shift 2 ;;
+      --root=*|--link-root=*) args+=(--link-root "${1#*=}"); shift ;;
+      --link-root)
+        [[ $# -ge 2 ]] || error "--link-root requires a directory"
+        args+=(--link-root "$2"); shift 2 ;;
+      --dry-run|--force) args+=("$1"); shift ;;
+      --mode)
+        [[ $# -ge 2 ]] || error "--mode requires 'session' or 'default'"
+        args+=(--mode "$2"); shift 2 ;;
+      *)
+        [[ -z "$target" ]] || error "--link takes one target repository (got '$target' and '$1')"
+        target="$1"; shift ;;
+    esac
+  done
+  [[ -n "$target" ]] || error "--link requires the path of the repository to link"
+  target="${target/#\~/$HOME}"
+  args+=("$target")
+  linked_install_daemon init ${args[@]+"${args[@]}"}
 }
 
 # Issue #3588: re-append the current Loom ephemeral .gitignore patterns after a
@@ -1206,6 +1290,10 @@ SOURCE_OVERRIDE_FLAGS=()
 # appended to SOURCE_OVERRIDE_FLAGS below so the delegation is explicit.
 REPO_ONLY=false
 case "${LOOM_INSTALL_REPO_ONLY:-}" in 1|true|yes) REPO_ONLY=true ;; esac
+# --allow-downgrade / LOOM_INSTALL_ALLOW_DOWNGRADE=1 (issue #15261): permit the
+# machine-level daemon provisioning to replace a newer installed daemon with an
+# older source build. Exported so the delegated install-loom.sh sees it too.
+case "${LOOM_INSTALL_ALLOW_DOWNGRADE:-}" in 1|true|yes) export LOOM_INSTALL_ALLOW_DOWNGRADE=1 ;; esac
 # Install-time workspace mode (--mode session, issue #8884). Held as the literal
 # `loom-daemon init` argv pair so it can be spliced into both the direct init
 # calls below and the Full-Install delegation exec without re-deriving anything.
@@ -1243,6 +1331,21 @@ while [[ "${1:-}" == -* ]]; do
       shift
       exec "$LOOM_ROOT/scripts/install/provision-tools.sh" "$@"  # #12940: no daemon needed
       ;;
+    # Linked install mode (#16399): both halves are the daemon's, reached
+    # through this wrapper so the documented `install.sh --host` and
+    # `install.sh --link` forms work from a source checkout.
+    --host)
+      shift
+      linked_install_host "$@"
+      ;;
+    --link)
+      shift
+      linked_install_link stable "$@"
+      ;;
+    --link=*)
+      _link_channel="${1#--link=}"; shift
+      linked_install_link "$_link_channel" "$@"
+      ;;
     --dry-run) DRY_RUN=true; shift ;;
     --mode)
       # `default` is accepted as an explicit no-op so a caller can be explicit;
@@ -1256,6 +1359,7 @@ while [[ "${1:-}" == -* ]]; do
     # forwarded to scripts/install-loom.sh at the Full-Install delegation execs.
     --allow-non-main-source|--allow-stale-target) SOURCE_OVERRIDE_FLAGS+=("$1"); shift ;;
     --repo-only) REPO_ONLY=true; SOURCE_OVERRIDE_FLAGS+=("$1"); shift ;;
+    --allow-downgrade) export LOOM_INSTALL_ALLOW_DOWNGRADE=1; SOURCE_OVERRIDE_FLAGS+=("$1"); shift ;;
     -h|--help)
       echo "Usage: ./install.sh [OPTIONS] [TARGET_PATH]"
       echo ""
@@ -1276,6 +1380,17 @@ while [[ "${1:-}" == -* ]]; do
       echo "                             reinstalling."
       echo "  --tools-only [ARGS]        Install only loom-tools (+ payload), no loom-daemon; ARGS go to"
       echo "                             scripts/install/provision-tools.sh (--help there)"
+      echo "  --host [ARGS]              Linked install mode, host half: build this checkout's loom-daemon"
+      echo "                             and install it once, read-only, with its payload under"
+      echo "                             <link-root>/loom/versions/<version>/ (--root DIR, default"
+      echo "                             /opt/2amlogic). --channel NAME also points a channel at it;"
+      echo "                             --activate VERSION --channel NAME, --list and --prune manage"
+      echo "                             the channels. Runs loom-daemon linked-install."
+      echo "  --link[=CHANNEL] [ARGS] REPO"
+      echo "                             Linked install mode, consumer half: commit directory symlinks"
+      echo "                             into the host's CHANNEL (default stable) instead of copying the"
+      echo "                             payload in. ARGS: --root DIR, --dry-run, --force, --mode MODE."
+      echo "                             Runs loom-daemon init --link."
       echo "  --dry-run                  Print what would be written/removed and exit 0 without"
       echo "                             creating, modifying, or removing anything. Short-circuits"
       echo "                             before any interactive prompt. Composes with"
@@ -1291,6 +1406,9 @@ while [[ "${1:-}" == -* ]]; do
       echo "                             Loom source (forwarded to scripts/install-loom.sh)"
       echo "  --allow-stale-target       Permit installing over a newer/stale target"
       echo "                             (forwarded to scripts/install-loom.sh)"
+      echo "  --allow-downgrade          Let machine-level provisioning replace a newer installed"
+      echo "                             loom-daemon with this older build (env:"
+      echo "                             LOOM_INSTALL_ALLOW_DOWNGRADE=1; default: refused)."
       echo "  --repo-only                Write only the target repository's files (env:"
       echo "                             LOOM_INSTALL_REPO_ONLY=1; forwarded to scripts/install-loom.sh)."
       echo "                             Skips the machine-level steps and prints one line per skip:"
@@ -1311,6 +1429,8 @@ while [[ "${1:-}" == -* ]]; do
       echo "  ./install.sh --yes --allow-non-main-source /path/to/target  # Install from a non-main source"
       echo "  ./install.sh --dry-run ~/projects/my-app  # Preview a fresh install, no writes"
       echo "  ./install.sh --dry-run --confirm-reinstall ~/projects/my-app  # Preview a destructive reinstall"
+      echo "  ./install.sh --host --channel stable  # Linked mode: install once on this machine"
+      echo "  ./install.sh --link=stable ~/projects/my-app  # Linked mode: symlink a consumer into it"
       exit 0
       ;;
     *)
@@ -2033,7 +2153,8 @@ elif [[ -d "$TARGET_PATH/.loom" ]]; then
     if [[ "$REPO_ONLY" == "true" ]]; then
       info "Skipping machine-level loom-daemon provisioning (--repo-only)"
     else
-      provision_machine_daemon "$LOOM_CARGO_TARGET_DIR/release/loom-daemon" "" "$LOOM_ROOT/defaults" || true
+      provision_machine_change_notice "$LOOM_CARGO_TARGET_DIR/release/loom-daemon" || true
+      LOOM_PROVISION_REFUSE_DOWNGRADE=1 provision_machine_daemon "$LOOM_CARGO_TARGET_DIR/release/loom-daemon" "" "$LOOM_ROOT/defaults" || true
     fi
 
     # Guard-hook wiring (#4401). MUST run after install_hooks_and_cli (which
@@ -2541,7 +2662,8 @@ case "$METHOD" in
     if [[ "$REPO_ONLY" == "true" ]]; then
       info "Skipping machine-level loom-daemon provisioning (--repo-only)"
     else
-      provision_machine_daemon "$LOOM_CARGO_TARGET_DIR/release/loom-daemon" "" "$LOOM_ROOT/defaults" || true
+      provision_machine_change_notice "$LOOM_CARGO_TARGET_DIR/release/loom-daemon" || true
+      LOOM_PROVISION_REFUSE_DOWNGRADE=1 provision_machine_daemon "$LOOM_CARGO_TARGET_DIR/release/loom-daemon" "" "$LOOM_ROOT/defaults" || true
     fi
 
     # Guard-hook wiring (#4401) — same call as the --confirm-reinstall branch

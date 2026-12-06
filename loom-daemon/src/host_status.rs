@@ -21,6 +21,11 @@
 //! I/O and network counters have no cheap non-blocking source there and stay
 //! absent. GPU (NVIDIA, via `nvidia-smi`) is Linux-only and absent on any host
 //! without the binary or a listed GPU.
+//!
+//! Beside the host-wide signals, each tick reads the daemon's own resident set
+//! size ([`current_rss_bytes`], #16592) and carries it on the record
+//! unfiltered: one process, one instantaneous value, so there is no EWMA to
+//! keep across a failed read.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -129,6 +134,8 @@ pub struct Readings {
     pub volume_free_bytes: Option<u64>,
     /// Aggregate GPU readings; `None` on a host without a readable GPU.
     pub gpu: Option<GpuReadings>,
+    /// Resident set size of this daemon process ([`current_rss_bytes`]).
+    pub daemon_rss_bytes: Option<u64>,
 }
 
 /// One EWMA filter. A signal that goes unread for longer than
@@ -395,6 +402,7 @@ impl HostStatusSampler {
             raw: raw.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             filtered,
             volumes,
+            daemon_rss_bytes: readings.daemon_rss_bytes,
         }
     }
 }
@@ -431,6 +439,7 @@ pub fn read_os(workspace_root: &Path) -> Readings {
         net: read_net(),
         volume_free_bytes: volume_free_bytes(&workspace_root.join(".loom").join("worktrees")),
         gpu: read_gpu(),
+        daemon_rss_bytes: current_rss_bytes(),
     }
 }
 
@@ -490,6 +499,76 @@ fn read_net() -> Option<NetCounters> {
     None
 }
 
+/// Resident set size of the calling process — the daemon itself, by its own
+/// PID — in bytes. `None` when the platform could not report it: an absent
+/// reading is never turned into `0`, nor replaced by a stand-in such as the
+/// host's memory use or a child's peak. Read on every host-status tick
+/// (#16592); any in-process caller that needs the daemon's current RSS may
+/// call it directly, exporter or not.
+#[must_use]
+pub fn current_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| parse_vm_rss_bytes(&status))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        current_rss_bytes_macos()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// `VmRSS` from a `/proc/<pid>/status` body, KiB converted to bytes. `None`
+/// when the body has no `VmRSS` line (a zombie's, or a kernel that hides it),
+/// the line does not read `<kib> kB`, or the conversion would overflow `u64`:
+/// an unreadable sample is absent, not wrapped.
+#[must_use]
+pub fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
+    let mut fields = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace();
+    match (fields.next(), fields.next()) {
+        (Some(kib), Some("kB")) => kib.parse::<u64>().ok()?.checked_mul(1024),
+        _ => None,
+    }
+}
+
+/// `PROC_PIDTASKINFO` for the current PID: `pti_resident_size` is already in
+/// bytes. Accepted only when the kernel filled the whole structure, which it
+/// reports as the number of bytes written.
+#[cfg(target_os = "macos")]
+fn current_rss_bytes_macos() -> Option<u64> {
+    let size = std::mem::size_of::<libc::proc_taskinfo>();
+    let buffersize = libc::c_int::try_from(size).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    // SAFETY: `getpid()` names this live process, `PROC_PIDTASKINFO` is the
+    // flavor that fills a `proc_taskinfo`, and `info` is a valid pointer to
+    // `size` writable bytes — the `buffersize` passed alongside it. The kernel
+    // writes no more than that and returns how much it did; `assume_init`
+    // below runs only when it reported all `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            buffersize,
+        )
+    };
+    if usize::try_from(written).ok() != Some(size) {
+        return None;
+    }
+    // SAFETY: the kernel filled all `size` bytes of the structure.
+    let resident = unsafe { info.assume_init() }.pti_resident_size;
+    Some(resident)
+}
+
 /// Deadline for one `nvidia-smi` query: it blocks for long periods on a wedged
 /// driver, and the host-status tick must not stall behind it.
 #[cfg(target_os = "linux")]
@@ -525,61 +604,32 @@ fn query_nvidia_smi(
     program: &str,
     deadline: std::time::Duration,
 ) -> std::io::Result<Option<GpuReadings>> {
-    use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::time::Instant;
 
-    let mut child = Command::new(program)
-        .args([
-            "--query-gpu=utilization.gpu,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // Drain stdout on a thread so a chatty child cannot block on a full pipe.
-    let mut stdout = child.stdout.take();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout.as_mut() {
-            let _ = s.read_to_end(&mut buf);
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "--query-gpu=utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ])
+    .stdin(Stdio::null());
+    match crate::proc_exec::run_bounded(cmd, deadline) {
+        Ok(crate::proc_exec::Completion::Exited(out)) if out.status.success() => {
+            Ok(parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)))
         }
-        let _ = tx.send(buf);
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Ok(None) => {
-                log::debug!("nvidia-smi timed out after {deadline:?}; killing");
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
-            }
-            Err(e) => {
-                log::debug!("nvidia-smi wait failed: {e}");
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
-            }
+        Ok(crate::proc_exec::Completion::Exited(out)) => {
+            log::debug!("nvidia-smi exited with {}", out.status);
+            Ok(None)
         }
-    };
-    if !status.success() {
-        log::debug!("nvidia-smi exited with {status}");
-        return Ok(None);
+        Ok(crate::proc_exec::Completion::TimedOut { .. }) => {
+            log::debug!("nvidia-smi timed out after {deadline:?}; killing");
+            Ok(None)
+        }
+        Err(crate::proc_exec::ExecError::Spawn(e)) => Err(e),
+        Err(crate::proc_exec::ExecError::Collect(e)) => {
+            log::debug!("nvidia-smi wait failed: {e}");
+            Ok(None)
+        }
     }
-    // The child has exited; the reader normally finishes at once. Bound the
-    // wait in case a grandchild still holds the pipe open.
-    let Ok(buf) = rx.recv_timeout(std::time::Duration::from_millis(500)) else {
-        return Ok(None);
-    };
-    Ok(parse_nvidia_smi(&String::from_utf8_lossy(&buf)))
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -361,9 +361,10 @@ fn gather_filtered_for(
             cost.projected.graphql = selected
                 .iter()
                 .filter(|(_, row)| {
-                    row.body
-                        .as_deref()
-                        .is_some_and(|b| !crate::park_record::blockers(b).is_empty())
+                    row.body.as_deref().is_some_and(|b| {
+                        !crate::park_record::blockers(b).is_empty()
+                            || super::is_reason_only_conflict_park(b)
+                    })
                 })
                 .count() as u64;
         }
@@ -454,7 +455,7 @@ fn read_text(
         failed: None,
         row,
     };
-    if named_pr_resweep && p.declared.is_empty() {
+    if named_pr_resweep && p.declared.is_empty() && !super::is_reason_only_conflict_park(&p.body) {
         return (p, None);
     }
     let comments = if p.row.comments == 0 {
@@ -768,18 +769,27 @@ fn evidence_for(
             evidence.resolved_at = resolution_time(forge, p, states, guard);
         }
     }
-    if p.kind == Artifact::Pr && matches!(classify(&evidence), Verdict::Stale(_)) {
+    if p.kind == Artifact::Pr {
         if named_pr_resweep {
-            if evidence.prose.iter().all(|r| super::resolved(&r.state))
-                && evidence.remote.iter().all(|r| super::resolved(&r.state))
-            {
+            let named_ready = !p.declared.is_empty()
+                && matches!(classify(&evidence), Verdict::Stale(_))
+                && evidence.prose.iter().all(|r| super::resolved(&r.state))
+                && evidence.remote.iter().all(|r| super::resolved(&r.state));
+            let reason_only_ready = p.declared.is_empty()
+                && super::is_reason_only_conflict_park(&p.body)
+                && !evidence.permanent_block
+                && evidence.champion_hold.is_none()
+                && evidence.hold.is_none()
+                && !crate::work_finder::is_operator_hold(&p.row.labels)
+                && !crate::work_finder::is_frozen(&p.row.labels);
+            if named_ready || reason_only_ready {
                 guard.graphql_stop(&forge.meter())?;
                 evidence.pr_resweep_state =
                     Some(forge.pr_resweep_state(p.row.number, &p.body).map_err(|e| {
                         format!("PR #{} direct state is unevaluated: {e}", p.row.number)
                     })?);
             }
-        } else {
+        } else if matches!(classify(&evidence), Verdict::Stale(_)) {
             guard.core_stop(&forge.meter())?;
             evidence.self_block = self_block(forge, &p.row)?;
         }
@@ -1402,14 +1412,7 @@ pub(super) fn parse_pr_resweep_state(
 /// comment is recognised exactly as before, whichever spelling the fleet
 /// matcher is given.
 ///
-/// # Errors
-/// The body is not a comment array.
-pub fn parse_comments(body: &str) -> Result<Vec<extract::Comment>> {
-    parse_comments_with(body, None)
-}
-
-/// [`parse_comments`], also stamping each comment's `trusted` flag from
-/// `policy` (#13889). Without a policy nothing is trusted.
+/// A comment is marked `trusted` only when `policy` trusts its author (#13889).
 ///
 /// # Errors
 /// The body is not a comment array.

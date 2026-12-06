@@ -97,6 +97,35 @@ fn a_graphql_document_decides_not_the_http_transport() {
 }
 
 #[test]
+fn a_flag_bundled_behind_the_boolean_include_still_decides_the_access() {
+    // `gh api`'s `-i` takes no value, so `-iXPOST` is `-i -X POST` (#16076).
+    for write in [
+        &["api", "-iXPOST", "repos/o/r/issues/42/comments"][..],
+        &["api", "-iX", "POST", "repos/o/r/issues/42/comments"][..],
+        &["api", "-iiXDELETE", "repos/o/r/issues/42/labels/x"][..],
+        &["api", "-ifbody=x", "repos/o/r/issues/42/comments"][..],
+        &["api", "-iFbody=@-", "repos/o/r/issues/42/comments"][..],
+        &["api", "-iX=PUT", "repos/o/r"][..],
+        &["api", "graphql", "-ifquery=mutation{x}"][..],
+    ] {
+        assert_eq!(access(write), ArgvAccess::Write, "{write:?}");
+    }
+    for read in [
+        &["api", "-iXGET", "repos/o/r"][..],
+        &["api", "-iX", "GET", "repos/o/r"][..],
+        &["api", "-i", "repos/o/r"][..],
+        &["api", "-ii", "repos/o/r"][..],
+        &["api", "-i=true", "repos/o/r"][..],
+        &["api", "-i=false", "repos/o/r"][..],
+        // `-H` takes a value: `iXPOST` is the header, not `-i -X POST`.
+        &["api", "-HiXPOST", "repos/o/r"][..],
+        &["api", "graphql", "-ifquery=query{x}"][..],
+    ] {
+        assert_eq!(access(read), ArgvAccess::Read, "{read:?}");
+    }
+}
+
+#[test]
 fn porcelain_view_and_list_read_while_the_mutating_verbs_write() {
     for read in [
         &["issue", "view", "7", "--json", "state"][..],
@@ -167,6 +196,9 @@ fn a_read_labelled_write_is_refused_and_sends_nothing() {
         // A GraphQL query POSTed: the transport says POST, the document
         // says read — the document wins, and the write label is refused.
         &["api", "graphql", "-f", "query={ viewer { login } }"][..],
+        // The same document, its field flag bundled behind `-i` (#16076).
+        &["api", "graphql", "-ifquery=query{x}"][..],
+        &["api", "-iXGET", "repos/o/r"][..],
     ] {
         let out = crate::script_helpers::gh_write("t.probe", argv, root, false);
         match &out {
@@ -202,6 +234,11 @@ fn a_mutation_labelled_read_is_refused_and_sends_nothing() {
         &["api", "--input=fixture.json", "repos/o/r/issues/7/comments"][..],
         &["api", "graphql", "-f", "query=mutation{updateIssue}"][..],
         &["api", "/graphql", "-fquery=mutation{updateIssue}"][..],
+        // A write bundled behind the boolean `-i` is still a write (#16076).
+        &["api", "-iXPOST", "repos/o/r/issues/7/labels"][..],
+        &["api", "-iX", "POST", "repos/o/r/issues/7/labels"][..],
+        &["api", "-ifbody=fixture", "repos/o/r/issues/7/comments"][..],
+        &["api", "graphql", "-ifquery=mutation{updateIssue}"][..],
     ] {
         let out = crate::script_helpers::gh_read("t.probe", argv, tmp.path(), false);
         assert!(
@@ -335,6 +372,7 @@ fn a_json_query_and_a_repo_flag_target_their_owner() {
         root,
         false,
         None,
+        crate::cmd_out::DEFAULT_TIMEOUT,
     )
     .expect("a correctly labelled call builds");
     assert_eq!(inv.target().slug().as_deref(), Some("acme/widgets"));

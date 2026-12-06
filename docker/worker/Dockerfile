@@ -23,7 +23,7 @@
 # arrive at `docker run` time via volume mounts / env, never at build time.
 # See docker/worker/README.md for the full guarantee list and mount contract.
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 # --- Build shell: bash with pipefail (#6409) -------------------------------
 # Docker's default RUN shell is `/bin/sh -c`, where a pipeline's exit status is
@@ -33,7 +33,7 @@ FROM ubuntu:24.04
 # produced a green `docker build` whose image had no `claude` binary, caught
 # only several steps later by docker/worker/test-image.sh. `-o pipefail` makes
 # ANY `curl | sh`-shaped step in this file fail the build immediately, at the
-# step that broke, with the real error. (ubuntu:24.04 ships /bin/bash; the
+# step that broke, with the real error. (ubuntu:26.04 ships /bin/bash; the
 # exec-form CMD below is unaffected by SHELL.)
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -86,12 +86,22 @@ ARG DEBIAN_FRONTEND=noninteractive
 #
 # APT_MIRROR (optional, default EMPTY = upstream `archive.ubuntu.com`, so the
 # published image is unchanged): when set, rewrites the `archive.ubuntu.com`
-# URIs in ubuntu:24.04's deb822 `ubuntu.sources`. CI passes the runner-local
+# URIs in ubuntu:26.04's deb822 `ubuntu.sources`. CI passes the runner-local
 # Azure mirror (`http://azure.archive.ubuntu.com/ubuntu`). `security.ubuntu.com`
 # and the `cli.github.com` repo are not rewritten — the retries cover them. An
 # arm64 base uses `ports.ubuntu.com`, which has nothing to rewrite, so a set
 # APT_MIRROR there only warns.
 # USN-8944-1: reject pre-revocation CA bundles and invalidate cached apt layers.
+# The floor is a full, series-specific Debian revision string on purpose — the
+# `20260816` bundle date alone is NOT the security property. 26.10 and the
+# 27.04 dev release shipped a bare `20260816` in their Release pockets before
+# this USN, still carrying the revoked "emSign ECC Root CA - G3"; the removal
+# rides the `ubuntu0.<series>.1` revision, so a date-only floor would accept a
+# pre-revocation bundle. `0.24.04.1` is the USN's 24.04 fix revision: it sorts
+# at or below every later series' fix (`0.26.04.1`, `0.26.10.1`) yet above the
+# bare date (Launchpad publishing history, 2026-11-30). Re-derive it from the
+# new series' USN fix revision on any base change — a 22.04 base would
+# false-reject (`0.22.04` < `0.24.04`), fail-closed.
 ARG CA_CERTIFICATES_MIN_VERSION=20260816ubuntu0.24.04.1
 ARG APT_MIRROR=
 RUN printf '%s\n' \
@@ -140,7 +150,7 @@ RUN chmod 0755 /usr/local/bin/loom-daemon \
     && /usr/local/bin/loom-daemon --version
 
 # --- Non-root user --------------------------------------------------------
-# ubuntu:24.04 ships a pre-existing `ubuntu` user/group AT uid/gid 1000 (the
+# ubuntu:26.04 ships a pre-existing `ubuntu` user/group AT uid/gid 1000 (the
 # upstream image's own default non-root account) — a plain `groupadd --gid
 # 1000` collides with it (`groupadd: GID '1000' already exists`, exit 4).
 # Reuse/rename whatever already owns that uid/gid instead of assuming a clean

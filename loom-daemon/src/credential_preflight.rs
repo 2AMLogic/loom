@@ -88,11 +88,11 @@
 //!   path unchanged; that flag is explicit follow-up work once this core
 //!   lands (#4430 scope note).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use serde_json::Value;
@@ -326,10 +326,7 @@ pub fn resolve_github_app_mint_timeout(repo_root: &Path) -> Duration {
 
 /// [`GITHUB_APP_MINT_TIMEOUT_ENV`] as seconds, filtered to `> 0`.
 fn env_github_app_mint_timeout_secs() -> Option<u64> {
-    std::env::var(GITHUB_APP_MINT_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(GITHUB_APP_MINT_TIMEOUT_ENV)
 }
 
 /// `forge.githubApp.mintTimeoutSeconds` from config, filtered to `> 0`.
@@ -730,6 +727,8 @@ pub(crate) fn reset_forge_credential_streaks() {
     *forge_credential_streaks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = CredentialStreaks::default();
+    primary_token::reset(); // #15327
+    loom_ui::reset_expired_for_tests();
 }
 
 /// Resolve the stale-credential grace window: **env >
@@ -738,10 +737,7 @@ pub(crate) fn reset_forge_credential_streaks() {
 /// would be ambiguous about which repo's value wins.
 #[must_use]
 pub fn resolve_forge_credential_stale_grace() -> Duration {
-    std::env::var(FORGE_CREDENTIAL_STALE_GRACE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(FORGE_CREDENTIAL_STALE_GRACE_ENV)
         .map_or(DEFAULT_FORGE_CREDENTIAL_STALE_GRACE, Duration::from_secs)
 }
 
@@ -791,10 +787,13 @@ pub fn record_forge_credential_success(source: &str) {
 #[must_use]
 pub fn forge_credential_stale() -> bool {
     let grace = resolve_forge_credential_stale_grace();
-    forge_credential_streaks()
+    let streak_stale = forge_credential_streaks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_stale_at(Instant::now(), grace)
+        .is_stale_at(Instant::now(), grace);
+    // #15327: a published primary token past its `expires_at` is stale whether
+    // or not any refresh tick is still running to record a failure.
+    streak_stale || primary_token::stale_hold(grace)
 }
 
 /// A short, non-secret human-readable summary of the current stale window, or
@@ -803,10 +802,94 @@ pub fn forge_credential_stale() -> bool {
 #[must_use]
 pub fn forge_credential_stale_summary() -> Option<String> {
     let grace = resolve_forge_credential_stale_grace();
-    forge_credential_streaks()
+    let streaks = forge_credential_streaks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .summary_at(Instant::now(), grace)
+        .summary_at(Instant::now(), grace);
+    // #15327: expiry of the published primary token, when no streak explains it.
+    streaks.or_else(|| {
+        primary_token::stale_hold(grace)
+            .then(primary_token::expiry_reason)
+            .flatten()
+            .map(|reason| format!("{CREDENTIAL_SOURCE_PRIMARY}: {reason}"))
+    })
+}
+
+// ============================================================================
+// One diagnostic per continuous refresh failure (#14936)
+// ============================================================================
+
+/// Which refresh sources have already had their failure diagnostic logged.
+///
+/// A refresh tick that fails keeps failing on every tick (~5 min), and the
+/// per-tick warning says only that this tick failed. An operator reading the
+/// log needs the cause stated once per continuous failure — which workspace,
+/// which source, which directory it publishes to, and what the credential
+/// on disk looks like now — not the same line again every five minutes. The
+/// latch is per source, so a healthy owner's success neither suppresses nor
+/// re-arms a failing owner's diagnostic, and a success re-arms its own.
+#[derive(Debug, Default)]
+pub struct RefreshDiagnostics {
+    diagnosed: BTreeSet<String>,
+}
+
+impl RefreshDiagnostics {
+    /// Record one failed tick of `source`, which renews `config_dir` for
+    /// `workspace`, and log the diagnostic ([`refresh_failure_diagnostic`])
+    /// when this is the first failure of a new continuous failure. Returns
+    /// whether it logged: `true` on the first failing tick and on the first
+    /// again after a [`Self::success`], `false` for every tick in between.
+    pub fn failure(
+        &mut self,
+        workspace: &Path,
+        source: &str,
+        config_dir: &Path,
+        reason: &str,
+    ) -> bool {
+        if !self.diagnosed.insert(source.to_owned()) {
+            return false;
+        }
+        log::warn!(
+            "{}",
+            refresh_failure_diagnostic(workspace, source, config_dir, reason, SystemTime::now())
+        );
+        true
+    }
+
+    /// `source` refreshed successfully: its continuous failure is over, and
+    /// the next one is diagnosed again.
+    pub fn success(&mut self, source: &str) {
+        self.diagnosed.remove(source);
+    }
+}
+
+/// The one-line diagnostic for a refresh failure of `source` (#14936): the
+/// workspace and directory it was to renew, the credential actually on disk
+/// there, and the failure. Every part is non-secret — the reason is the
+/// shell helper's already-scrubbed text, and the credential is described by
+/// its publish time and its sidecar's expiry, never by its value.
+#[must_use]
+pub fn refresh_failure_diagnostic(
+    workspace: &Path,
+    source: &str,
+    config_dir: &Path,
+    reason: &str,
+    now: SystemTime,
+) -> String {
+    let published = published_credential(config_dir, now).map_or_else(
+        || "nothing is published there".to_owned(),
+        |credential| credential.describe(),
+    );
+    format!(
+        "writer refresh diagnostic: workspace={} source={} renews={} reason={}; published \
+         credential: {}; a Builder or Doctor seat drawing on this workspace is refused until a \
+         refresh publishes a fresh writer — #14936",
+        workspace.display(),
+        source,
+        config_dir.display(),
+        reason.split_whitespace().collect::<Vec<_>>().join(" "),
+        published
+    )
 }
 
 /// Resolve the `github-app-token.sh` path: prefer the installed
@@ -838,28 +921,7 @@ pub fn resolve_github_app_script(root: &Path) -> Option<PathBuf> {
 pub fn nwo_from_git_remote(cwd: &Path) -> Option<String> {
     // Bounded (#9715): a hung `git` must not stall the caller.
     let url = crate::forge_cmd::get_remote_url(cwd)?;
-    let stripped = url.strip_suffix(".git").unwrap_or(url.as_str());
-
-    let path = if let Some(rest) = stripped.strip_prefix("git@") {
-        // SSH: git@host:owner/repo
-        let (_host, p) = rest.split_once(':')?;
-        p
-    } else if let Some(rest) = stripped.strip_prefix("https://") {
-        // HTTPS: https://host/owner/repo
-        let (_host, p) = rest.split_once('/')?;
-        p
-    } else {
-        let rest = stripped.strip_prefix("http://")?;
-        let (_host, p) = rest.split_once('/')?;
-        p
-    };
-
-    let trimmed = path.trim_matches('/');
-    let (owner, repo) = trimmed.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
+    crate::forge_cmd::parse_remote_url(&url).map(|(_, nwo)| nwo)
 }
 
 /// The owner segment of a `"owner/repo"` string (everything before the first
@@ -868,6 +930,14 @@ pub fn nwo_from_git_remote(cwd: &Path) -> Option<String> {
 /// validated to contain a `/`, but stays total for any future caller.
 fn owner_of(owner_repo: &str) -> &str {
     owner_repo.split('/').next().unwrap_or(owner_repo)
+}
+
+/// The key an owner is registered and looked up under in the owner-slug map.
+/// GitHub owner names are case-insensitive, so a checkout whose `origin`
+/// spells the owner differently from the registration (`exampleowner` vs
+/// `ExampleOwner`) must still find the established writer (#13306).
+fn owner_key(owner: &str) -> String {
+    owner.to_ascii_lowercase()
 }
 
 /// The full startup preflight result when the GitHub App mechanism is in
@@ -1080,6 +1150,94 @@ pub fn publish_github_app_token(config_dir: &Path, token: &str) -> std::io::Resu
 }
 
 // ============================================================================
+// Published-credential state and refresh diagnostics (#14936)
+// ============================================================================
+
+/// How much of a published token's lifetime its `identity.json` sidecar
+/// claims is left (#14936).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialLife {
+    /// The sidecar's expiry is still ahead.
+    Live { remaining: Duration },
+    /// The sidecar's expiry has passed.
+    Expired { since: Duration },
+    /// No readable sidecar: the expiry is unknown, which is not expiry.
+    Unknown,
+}
+
+/// The non-secret state of one published App credential directory (#14936):
+/// when its token file was last written, and how much lifetime its sidecar
+/// claims. The token value is never read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedCredential {
+    /// How long ago `hosts.yml` was written. `None` when its modification
+    /// time cannot be read or is ahead of `now` (a skewed clock): unknown,
+    /// never reported as an age.
+    pub age: Option<Duration>,
+    /// The lifetime the `identity.json` sidecar claims.
+    pub life: CredentialLife,
+}
+
+impl PublishedCredential {
+    /// One phrase for a log line, naming each fact it cannot measure.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let age = match self.age {
+            Some(age) => format!("age {}", elapsed_text(age)),
+            None => "age unknown (no readable publish time)".to_owned(),
+        };
+        let life = match self.life {
+            CredentialLife::Live { remaining } => format!("{} left", elapsed_text(remaining)),
+            CredentialLife::Expired { since } => {
+                format!("expired {} ago", elapsed_text(since))
+            }
+            CredentialLife::Unknown => "expiry unknown (no identity sidecar)".to_owned(),
+        };
+        format!("{age}, {life}")
+    }
+}
+
+/// The state of the credential published in `dir`, or `None` when `dir`
+/// holds no `hosts.yml` (#14936).
+#[must_use]
+pub fn published_credential(dir: &Path, now: SystemTime) -> Option<PublishedCredential> {
+    let hosts = dir.join("hosts.yml");
+    let Ok(written) = std::fs::metadata(&hosts).and_then(|meta| meta.modified()) else {
+        return None;
+    };
+    let age = now.duration_since(written).ok();
+    let life = match crate::forge_identity::read_sidecar(dir) {
+        None => CredentialLife::Unknown,
+        Some(side) => match chrono::DateTime::parse_from_rfc3339(&side.expires_at) {
+            Err(_) => CredentialLife::Unknown,
+            Ok(expiry) => {
+                let expiry: SystemTime = expiry.with_timezone(&chrono::Utc).into();
+                match expiry.duration_since(now) {
+                    Ok(remaining) => CredentialLife::Live { remaining },
+                    Err(past) => CredentialLife::Expired {
+                        since: past.duration(),
+                    },
+                }
+            }
+        },
+    };
+    Some(PublishedCredential { age, life })
+}
+
+/// A duration for a diagnostic line: `45s`, `19m`, `2h 5m`, `3d 4h`.
+#[must_use]
+pub fn elapsed_text(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3_600, seconds % 3_600 / 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => format!("{seconds}s"),
+        (0, 0, minutes) => format!("{minutes}m"),
+        (0, hours, minutes) => format!("{hours}h {minutes}m"),
+        (days, hours, _) => format!("{days}d {hours}h"),
+    }
+}
+
+// ============================================================================
 // Per-owner credential delivery (#5401)
 // ============================================================================
 //
@@ -1131,9 +1289,82 @@ pub fn github_app_gh_config_dir_for_owner(workspace_root: &Path, owner: &str) ->
 /// refresh (`daemon_service.rs`) for owners OTHER than the workspace-root
 /// owner; the root-owner's repos are deliberately absent so they fall through
 /// to the process-global `GH_CONFIG_DIR`. Empty on a single-owner fleet.
+///
+/// A root no establishment plan covered — a workspace registered while the
+/// daemon runs — is added on its first lookup ([`gh_config_dir_for_root`],
+/// #13306).
 fn owner_root_config_registry() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
     static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Process-global `(root, owner/repo)` of every root bound at lookup time
+/// (#13306), each with the remote it was bound for. The owner-drift watch
+/// adopts them as its baseline ([`owner_drift::DriftWatch::adopt`]), so a
+/// workspace registered after startup has its credential re-resolved when
+/// its `origin` moves, exactly like one the startup pass bound.
+fn lookup_bound_roots() -> &'static Mutex<Vec<(PathBuf, String)>> {
+    static ROOTS: OnceLock<Mutex<Vec<(PathBuf, String)>>> = OnceLock::new();
+    ROOTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Record that `root` (canonical) was bound at lookup time for `owner_repo`.
+pub(crate) fn remember_lookup_bound_root(root: &Path, owner_repo: &str) {
+    if let Ok(mut roots) = lookup_bound_roots().lock() {
+        match roots.iter_mut().find(|(r, _)| r == root) {
+            Some(entry) => entry.1 = owner_repo.to_string(),
+            None => roots.push((root.to_path_buf(), owner_repo.to_string())),
+        }
+    }
+}
+
+/// Forget that `root` (canonical) was bound at lookup time.
+pub(crate) fn forget_lookup_bound_root(root: &Path) {
+    if let Ok(mut roots) = lookup_bound_roots().lock() {
+        roots.retain(|(r, _)| r != root);
+    }
+}
+
+/// The remote `root` was bound for at lookup time, if it was.
+pub(crate) fn lookup_bound_owner_repo(root: &Path) -> Option<String> {
+    lookup_bound_roots()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(r, _)| r == root)
+        .map(|(_, nwo)| nwo.clone())
+}
+
+/// Bind `root` to the writer registered for `owner_repo`'s owner, checking
+/// the writer and publishing the root while holding the owner-slug lock
+/// (#13306). [`unregister_owner_gh_config_dir`] takes that same lock to evict
+/// a writer before it drops the roots bound to it, so a bind either lands
+/// first and is removed by the eviction, or finds the writer gone and binds
+/// nothing: it can never republish a directory the eviction already removed.
+/// Returns the root's previous registration and the bound directory, or
+/// `None` when the owner has no writer (now).
+pub(crate) fn bind_root_to_registered_owner(
+    root: &Path,
+    owner_repo: &str,
+) -> Option<(Option<PathBuf>, PathBuf)> {
+    let owners = owner_slug_config_registry().lock().ok()?;
+    let dir = owners.get(&owner_key(owner_of(owner_repo)))?.clone();
+    let before = owner_root_config_registry()
+        .lock()
+        .ok()?
+        .insert(root.to_path_buf(), dir.clone());
+    remember_lookup_bound_root(root, owner_repo);
+    drop(owners);
+    Some((before, dir))
+}
+
+/// Every root bound at lookup time, with the remote each was bound for.
+#[must_use]
+pub fn roots_bound_at_lookup() -> Vec<(PathBuf, String)> {
+    lookup_bound_roots()
+        .lock()
+        .map(|roots| roots.clone())
+        .unwrap_or_default()
 }
 
 /// Best-effort canonicalization so a `root` registered at startup and the same
@@ -1148,8 +1379,9 @@ fn normalize_registry_key(root: &Path) -> PathBuf {
 /// `config_dir` as their `GH_CONFIG_DIR` (#5401). Idempotent; the refresh path
 /// re-registers the same mapping harmlessly.
 pub fn register_root_gh_config_dir(root: &Path, config_dir: &Path) {
+    let key = normalize_registry_key(root);
     if let Ok(mut map) = owner_root_config_registry().lock() {
-        map.insert(normalize_registry_key(root), config_dir.to_path_buf());
+        map.insert(key, config_dir.to_path_buf());
     }
 }
 
@@ -1157,18 +1389,19 @@ pub fn register_root_gh_config_dir(root: &Path, config_dir: &Path) {
 /// inherit the process-global credential again — the owner-drift cure for a
 /// root re-pointed back at the workspace-root owner (#14223), whose stale
 /// mapping no establish pass covers (`plan_cross_owner_credentials`' filter
-/// drops root-owner repos). A no-op for an unregistered root. The
-/// per-owner `GH_CONFIG_DIR` itself is left on disk: other roots may still
-/// use it, and the next mint overwrites it.
+/// drops root-owner repos). A no-op for an unregistered root. The per-owner
+/// `GH_CONFIG_DIR` itself is left on disk: other roots may still use it, and
+/// the next mint overwrites it.
 pub fn unregister_root_gh_config_dir(root: &Path) {
+    let key = normalize_registry_key(root);
     if let Ok(mut map) = owner_root_config_registry().lock() {
-        map.remove(&normalize_registry_key(root));
+        map.remove(&key);
     }
 }
 
 /// Drop every per-owner registration — the root-keyed (#5401), the
-/// owner-slug-keyed (#5431), and the refresh-source (#6171) maps. Used by
-/// tests to isolate the process-global registries between cases.
+/// owner-slug-keyed (#5431), the refresh-source (#6171) maps, and the roots
+/// bound at lookup time (#13306). Tests use this to isolate the registries.
 pub fn clear_owner_root_registry() {
     if let Ok(mut map) = owner_root_config_registry().lock() {
         map.clear();
@@ -1179,16 +1412,46 @@ pub fn clear_owner_root_registry() {
     if let Ok(mut map) = owner_refresh_registry().lock() {
         map.clear();
     }
+    if let Ok(mut roots) = lookup_bound_roots().lock() {
+        roots.clear();
+    }
 }
 
 /// The `GH_CONFIG_DIR` registered for `root`, or `None` when `root` is not a
 /// cross-owner managed repo (the common single-owner case, or the root-owner's
 /// own repos) — in which case the caller leaves the child's `GH_CONFIG_DIR`
 /// untouched so it inherits the daemon's process-global one.
+///
+/// A registered workspace added while the daemon runs is in no startup plan,
+/// so nothing registered it here: on a miss it is resolved from its own
+/// `origin` and bound to its owner's registered writer, the first time the
+/// daemon needs it ([`cross_owner::bind_root_to_owner_credential`], #13306).
+/// Misses are retried because the registry or origin can change outside this
+/// process and an owner can register a writer between lookups.
 #[must_use]
 pub fn gh_config_dir_for_root(root: &Path) -> Option<PathBuf> {
     let key = normalize_registry_key(root);
-    owner_root_config_registry().lock().ok()?.get(&key).cloned()
+    let registered = owner_root_config_registry()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned());
+    if let Some(dir) = registered {
+        // A binding made at lookup time is only as good as the workspace
+        // registration it was made for: the registry is rewritten behind the
+        // daemon's back, so a root removed and added again (possibly with a
+        // new `origin`) is revalidated rather than returned by path alone.
+        if !cross_owner::lookup_binding_is_stale(&key, &dir) {
+            return Some(dir);
+        }
+        cross_owner::unbind_lookup_bound_root(&key);
+    }
+    let no_owner_writer = owner_slug_config_registry()
+        .lock()
+        .map_or(true, |owners| owners.is_empty());
+    if no_owner_writer {
+        return None;
+    }
+    cross_owner::bind_root_to_owner_credential(&key)
 }
 
 /// Point `cmd`'s child `GH_CONFIG_DIR` at the credential scoped to `root`'s
@@ -1250,7 +1513,7 @@ pub(crate) fn apply_gh_config_for_root_with_recovery_using(
         {
             let root_owner = owner_of(root_owner_repo);
             let primary_owner = owner_of(primary_owner_repo);
-            if !root_owner.is_empty() && root_owner != primary_owner {
+            if !root_owner.is_empty() && !root_owner.eq_ignore_ascii_case(primary_owner) {
                 // Ignore the "retry me" signal deliberately: unlike
                 // `forge_listing.rs`'s caller (which retries a specific
                 // already-failed `gh` call), there is nothing to retry here
@@ -1332,8 +1595,35 @@ fn owner_slug_config_registry() -> &'static Mutex<HashMap<String, PathBuf>> {
 /// mapping harmlessly.
 pub fn register_owner_gh_config_dir(owner: &str, config_dir: &Path) {
     if let Ok(mut map) = owner_slug_config_registry().lock() {
-        map.insert(owner.to_string(), config_dir.to_path_buf());
+        map.insert(owner_key(owner), config_dir.to_path_buf());
     }
+}
+
+/// Drop every registration whose `GH_CONFIG_DIR` is exactly `config_dir` —
+/// the slug-keyed map (#5431), the refresh-source map (#6171) and the roots
+/// bound to it (#13306) — and return how many owners were dropped. Matching
+/// on the directory rather than the owner key means a registration pointing
+/// anywhere else (another root's live credential) is never touched. The reap
+/// of a stale by-owner directory calls this so the registry and the disk
+/// never disagree: without it every [`gh_config_dir_for_owner_slug`] caller
+/// keeps being pointed at a directory with no `hosts.yml`, and the "already
+/// established" short-circuits (`write_scope`, `cross_owner`) never re-mint
+/// (#14548). A root left bound to the reaped directory would be gated under
+/// a credential that is gone, so it is unbound too and resolves again.
+pub fn unregister_owner_gh_config_dir(config_dir: &Path) -> usize {
+    let mut dropped = 0;
+    if let Ok(mut map) = owner_slug_config_registry().lock() {
+        let before = map.len();
+        map.retain(|_, dir| dir.as_path() != config_dir);
+        dropped += before - map.len();
+    }
+    if let Ok(mut map) = owner_refresh_registry().lock() {
+        map.retain(|_, (_, dir)| dir.as_path() != config_dir);
+    }
+    if let Ok(mut map) = owner_root_config_registry().lock() {
+        map.retain(|_, dir| dir.as_path() != config_dir);
+    }
+    dropped
 }
 
 /// The `GH_CONFIG_DIR` registered for the owner segment of `owner_repo`, or
@@ -1349,7 +1639,7 @@ pub fn gh_config_dir_for_owner_slug(owner_repo: &str) -> Option<PathBuf> {
     owner_slug_config_registry()
         .lock()
         .ok()?
-        .get(owner)
+        .get(&owner_key(owner))
         .cloned()
 }
 
@@ -1435,7 +1725,9 @@ pub fn plan_cross_owner_credentials(
             continue;
         }
         let owner = owner_of(owner_repo);
-        if owner.is_empty() || owner == root_owner {
+        // GitHub owner names are case-insensitive: `2amlogic` is the root owner
+        // `2AMLogic`, matching `reap_stale_owner_credentials` (#15159).
+        if owner.is_empty() || owner.eq_ignore_ascii_case(root_owner) {
             continue;
         }
         match by_owner.get_mut(owner) {
@@ -1684,6 +1976,7 @@ pub mod owner_drift;
 pub mod pool;
 pub use pool::attach as attach_pool;
 mod minted;
+pub mod primary_token;
 pub use minted::{publish_minted, publish_outcome, Minted, ScopedIssuance};
 
 #[cfg(test)]
@@ -1990,6 +2283,20 @@ mod tests {
         assert!(set_url.success());
 
         assert_eq!(nwo_from_git_remote(path), Some("2AMLogic/klayout-tools".to_string()));
+
+        // #15624: ssh:// and userinfo remotes resolve through the shared parser.
+        for url in [
+            "ssh://git@github.com/o/r.git",
+            "https://token@github.com/o/r",
+        ] {
+            let set_url = Command::new("git")
+                .args(["remote", "set-url", "origin", url])
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(set_url.success());
+            assert_eq!(nwo_from_git_remote(path), Some("o/r".to_string()), "{url}");
+        }
     }
 
     #[test]
@@ -2046,6 +2353,20 @@ mod tests {
         // First-seen repo of that owner is the representative mint key.
         assert_eq!(plans[0].representative_owner_repo, "2AMLogic/marketing");
         assert_eq!(plans[0].roots, vec![PathBuf::from("/ws/marketing"), PathBuf::from("/ws/2am")]);
+    }
+
+    /// #15159: owner names are case-insensitive, so a managed root whose origin
+    /// spells the root owner in a different case is not a cross-owner.
+    #[test]
+    fn plan_cross_owner_credentials_skips_root_owner_in_any_ascii_case() {
+        let managed = vec![
+            (PathBuf::from("/ws/loom"), "2AMLogic/loom".to_string()),
+            (PathBuf::from("/ws/app"), "2amlogic/app".to_string()),
+            (PathBuf::from("/ws/other"), "rjwalters/other".to_string()),
+        ];
+        let plans = plan_cross_owner_credentials("2AMLogic", &managed);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        assert_eq!(plans[0].owner, "rjwalters");
     }
 
     #[test]
@@ -2173,6 +2494,70 @@ mod tests {
         );
         assert_eq!(owner_for_gh_config_dir(&owner_cfg).as_deref(), Some("xowner-12606"));
         assert_eq!(owner_for_gh_config_dir(&root_cfg), None);
+        clear_owner_root_registry();
+    }
+
+    /// #13306: a registered checkout can acquire a writer when its origin
+    /// changes. Record the binding for the drift watch and drop it on eviction.
+    #[test]
+    #[serial_test::serial(write_scope_cache)]
+    fn a_root_acquires_its_new_owners_writer_after_an_origin_change() {
+        a_root_acquires_its_new_owners_writer_after_an_origin_change_body();
+    }
+
+    #[serial_test::serial]
+    fn a_root_acquires_its_new_owners_writer_after_an_origin_change_body() {
+        use crate::env_test_support::EnvGuard;
+        use crate::test_git_helpers::run as git;
+        use crate::workspace_registry::WorkspaceRegistry;
+        clear_owner_root_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set("LOOM_WORKSPACES_PATH", dir.path().join("workspaces.json"))
+            .and_set(
+                "LOOM_WRITE_SCOPE_CACHE_DIR",
+                Some(dir.path().join("write-scope").as_os_str()),
+            );
+        let owner_dir = dir.path().join("gh-config-by-owner/xowner-13306");
+        register_owner_gh_config_dir("xowner-13306", &owner_dir);
+        let root = dir.path().join("late");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/other-owner/app.git",
+            ],
+        );
+        let mut registry = WorkspaceRegistry::default();
+        registry.add(&root, None).unwrap();
+        registry.save_default().unwrap();
+
+        assert_eq!(gh_config_dir_for_root(&root), None, "no writer for other-owner");
+        git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/xowner-13306/app.git",
+            ],
+        );
+        assert_eq!(gh_config_dir_for_root(&root), Some(owner_dir.clone()));
+        let key = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            roots_bound_at_lookup(),
+            vec![(key, "xowner-13306/app".to_string())],
+            "recorded for the drift watch, with the remote it was bound for"
+        );
+        unregister_owner_gh_config_dir(&owner_dir);
+        assert_eq!(
+            gh_config_dir_for_root(&root),
+            None,
+            "a root is never left bound to an evicted directory"
+        );
         clear_owner_root_registry();
     }
 
@@ -3092,5 +3477,150 @@ mod tests {
         );
 
         clear_owner_root_registry();
+    }
+
+    // ---- #14936: published-credential state and one diagnostic per failure ----
+
+    /// Publish a writer credential through the real publisher, so the
+    /// directory carries the token file and its sidecar exactly as a refresh
+    /// tick leaves them.
+    fn publish_writer(dir: &Path, expires_at: &str) {
+        publish_outcome(
+            dir,
+            &GithubAppOutcome::Minted {
+                token: "ghs_TESTONLY_14936".to_owned(),
+                installation_id: "2".to_owned(),
+                app_id: "1".to_owned(),
+                expires_at: expires_at.to_owned(),
+            },
+            "Acme-14936/widget",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_published_credential_reports_its_age_and_lifetime_against_a_fixed_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(published_credential(dir.path(), SystemTime::now()), None, "nothing published");
+
+        publish_writer(dir.path(), "2999-01-01T00:00:00Z");
+        let written = std::fs::metadata(dir.path().join("hosts.yml"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let now = written + Duration::from_secs(19 * 60);
+        let state = published_credential(dir.path(), now).unwrap();
+        assert_eq!(state.age, Some(Duration::from_secs(19 * 60)));
+        assert!(matches!(state.life, CredentialLife::Live { .. }));
+        let described = state.describe();
+        assert!(described.starts_with("age 19m, "), "{described}");
+        assert!(described.ends_with(" left"), "{described}");
+
+        // A clock behind the publish time measures no age, and says so.
+        let skewed = published_credential(dir.path(), written - Duration::from_secs(60)).unwrap();
+        assert_eq!(skewed.age, None);
+        assert!(
+            skewed
+                .describe()
+                .starts_with("age unknown (no readable publish time), "),
+            "{}",
+            skewed.describe()
+        );
+
+        // Expired.
+        publish_writer(dir.path(), "2020-01-01T00:00:00Z");
+        let state = published_credential(dir.path(), now).unwrap();
+        assert!(matches!(state.life, CredentialLife::Expired { .. }));
+        assert!(state.describe().contains(", expired "), "{}", state.describe());
+
+        // No sidecar: the expiry is unknown, which is not expiry. No token
+        // file: no credential at all.
+        std::fs::remove_file(dir.path().join("identity.json")).unwrap();
+        assert_eq!(published_credential(dir.path(), now).unwrap().life, CredentialLife::Unknown);
+        std::fs::remove_file(dir.path().join("hosts.yml")).unwrap();
+        assert_eq!(published_credential(dir.path(), now), None);
+    }
+
+    #[test]
+    fn elapsed_text_rounds_a_duration_for_a_diagnostic_line() {
+        assert_eq!(elapsed_text(Duration::from_secs(45)), "45s");
+        assert_eq!(elapsed_text(Duration::from_secs(19 * 60)), "19m");
+        assert_eq!(elapsed_text(Duration::from_secs(2 * 3600 + 5 * 60)), "2h 5m");
+        assert_eq!(elapsed_text(Duration::from_secs(3 * 86_400 + 4 * 3600 + 59 * 60)), "3d 4h");
+    }
+
+    /// #14936: repeated failures, recovery and recurrence in the refresh
+    /// loop's latch — one diagnostic per continuous failure of a source, a
+    /// new one after a success, each source on its own.
+    #[test]
+    fn a_continuous_refresh_failure_is_diagnosed_once_and_again_after_recovery() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().join(".loom").join("gh-config");
+        publish_writer(&dir, "2999-01-01T00:00:00Z");
+        let mut diagnostics = RefreshDiagnostics::default();
+        let primary = CREDENTIAL_SOURCE_PRIMARY;
+        let sibling = "per-owner github-app refresh (acme-14936/other)";
+        let fail = |diagnostics: &mut RefreshDiagnostics, source: &str| {
+            crate::test_log_capture::capture_logs(|| {
+                diagnostics.failure(workspace.path(), source, &dir, "mint timed out\nafter 20s");
+            })
+        };
+
+        let first = fail(&mut diagnostics, primary);
+        assert_eq!(first.len(), 1, "the first failing tick is diagnosed: {first:?}");
+        assert_eq!(first[0].0, log::Level::Warn);
+        let line = &first[0].1;
+        assert!(
+            line.starts_with(&format!(
+                "writer refresh diagnostic: workspace={} source={primary} renews={} ",
+                workspace.path().display(),
+                dir.display()
+            )),
+            "{line}"
+        );
+        assert!(line.contains("reason=mint timed out after 20s"), "one line: {line}");
+        assert!(
+            line.contains("published credential: age "),
+            "the credential on disk is described: {line}"
+        );
+        assert!(line.contains("#14936"), "{line}");
+        assert!(!line.contains("ghs_TESTONLY_14936"), "a token value never reaches the log");
+
+        // The streak continues: every further failing tick is silent.
+        assert!(fail(&mut diagnostics, primary).is_empty());
+        assert!(fail(&mut diagnostics, primary).is_empty());
+
+        // A healthy sibling source is neither suppressed by the failing one
+        // nor mixed into it: its own failure is diagnosed on its own.
+        let own = fail(&mut diagnostics, sibling);
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert!(own[0].1.contains(&format!("source={sibling}")), "{}", own[0].1);
+        assert!(fail(&mut diagnostics, sibling).is_empty());
+
+        // Recovery ends the streak; the next failure is a new one.
+        diagnostics.success(primary);
+        assert!(fail(&mut diagnostics, primary).len() == 1, "a new diagnostic after recovery");
+        assert!(fail(&mut diagnostics, primary).is_empty());
+        // A success for a source that never failed is harmless.
+        diagnostics.success("never failed");
+    }
+
+    #[test]
+    fn a_refresh_failure_diagnostic_names_an_unpublished_credential() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace
+            .path()
+            .join(".loom")
+            .join("gh-config-by-owner")
+            .join("acme");
+        let line = refresh_failure_diagnostic(
+            workspace.path(),
+            "per-owner github-app refresh (acme/widget)",
+            &dir,
+            "  the   App is not configured ",
+            SystemTime::now(),
+        );
+        assert!(line.contains("published credential: nothing is published there"), "{line}");
+        assert!(line.contains("reason=the App is not configured;"), "{line}");
     }
 }

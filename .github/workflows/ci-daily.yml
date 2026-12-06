@@ -6,7 +6,7 @@
 # time in five deliberate ways. Each is correct for a merge gate; none should
 # be the only verification the repo ever gets:
 #
-#   1. nextest is PARTITIONED five ways, so a cross-test interaction between
+#   1. nextest is PARTITIONED three ways, so a cross-test interaction between
 #      tests in different legs can no longer occur -- and therefore can no
 #      longer be observed.
 #   2. The shell suites are SHARDED two ways and run 4-wide inside each shard,
@@ -291,20 +291,15 @@ jobs:
       - uses: taiki-e/install-action@45fceba0fc176f41d2aee1ca9d6598ba628eea62 # cargo-deny
         with:
           tool: cargo-deny
-      - uses: taiki-e/install-action@45fceba0fc176f41d2aee1ca9d6598ba628eea62 # cargo-audit
-        with:
-          tool: cargo-audit
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
       # deny.toml has existed since the repo's early days and NO job has ever
-      # run it (confirmed in the #9065 supply-chain audit, 2026-09-26). Four
-      # separate steps rather than one `cargo deny check`, so a licence
-      # regression and an advisory cannot hide behind each other, and so the
-      # tracking issue's excerpt names which check went red.
-      - name: cargo-deny -- advisories
-        if: ${{ !cancelled() }}
-        run: cargo deny check advisories
+      # run it (confirmed in the #9065 supply-chain audit, 2026-09-26). Three
+      # separate steps (`bans`, `licenses`, `sources`) rather than one
+      # `cargo deny check`, so failures cannot hide behind each other and the
+      # tracking issue's excerpt names which check went red. Scheduled Rust
+      # advisory scanning moved to the central fleet check (2AMLogic/2am#9189).
       - name: cargo-deny -- bans
         if: ${{ !cancelled() }}
         run: cargo deny check bans
@@ -314,12 +309,6 @@ jobs:
       - name: cargo-deny -- sources
         if: ${{ !cancelled() }}
         run: cargo deny check sources
-      # The one cargo-audit run (#12106): it no longer runs on push or PR. A
-      # new advisory lands against an unchanged lockfile, so a daily scan of
-      # main catches it at the same latency whatever the PR traffic.
-      - name: cargo-audit
-        if: ${{ !cancelled() }}
-        run: cargo audit --deny warnings
       - name: npm audit (every lockfile)
         if: ${{ !cancelled() }}
         # Every package-lock.json in the tree, found rather than hand-listed --
@@ -938,8 +927,8 @@ jobs:
                   updated=$((updated + 1))
                 else
                   jq -n --arg t "$title" --arg run "$RUN_URL" --arg job "$job_url" \
-                        --arg ex "$body_excerpt" --arg label "$TRACKING_LABEL" --arg how "$how" \
-                    '{title: $t, labels: [$label], body: ("The nightly `ci-daily.yml` job \($how).\n\n- Run: \($run)\n- Job: \($job)\n\n<details><summary>First failing lines</summary>\n\n```\n\($ex)\n```\n\n</details>\n\nThis issue is opened, updated and closed by `.github/workflows/ci-daily.yml`. It closes itself on the next daily run in which this job is green. **Keep the title unchanged**: the workflow finds this issue by its exact title (whatever labels it carries), so a renamed issue is orphaned and a duplicate opens the next night.")}' \
+                        --arg ex "$body_excerpt" --arg lbl "$TRACKING_LABEL" --arg how "$how" \
+                    '{title: $t, labels: [$lbl], body: ("The nightly `ci-daily.yml` job \($how).\n\n- Run: \($run)\n- Job: \($job)\n\n<details><summary>First failing lines</summary>\n\n```\n\($ex)\n```\n\n</details>\n\nThis issue is opened, updated and closed by `.github/workflows/ci-daily.yml`. It closes itself on the next daily run in which this job is green. **Keep the title unchanged**: the workflow finds this issue by its exact title (whatever labels it carries), so a renamed issue is orphaned and a duplicate opens the next night.")}' \
                     > /tmp/payload.json
                   # REST, not `gh issue create`: that is GraphQL-backed, and
                   # this path also has no business going through

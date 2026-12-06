@@ -2,13 +2,14 @@
 //! **is** the act that ratifies a spec or decision record.
 //!
 //! A chip repo's target spec or decision record can say "ratified on merge" /
-//! "ratified only on human merge approval". Merging such a PR decides
-//! something that belongs to the operator, and every mechanical merge
-//! criterion can pass on it (2AMLogic/sky130-dsp-fft#6 would have merged in
-//! the 2026-10-20 shadow run). This module is the mechanical detector plus the
-//! hold's state machine; `champion-ratification-hold.md` is the tick that
-//! applies [`decide`]'s answer, `defaults/docs/ratification-hold.md` the
-//! rationale.
+//! "ratified only on human merge approval", or, with a status line, require the
+//! two reviewer keys and the flip to `Ratified` of its own PR before that PR
+//! merges (#15430). Merging such a PR decides something that belongs to the
+//! operator, and every mechanical merge criterion can pass on it
+//! (2AMLogic/sky130-dsp-fft#6 would have merged in the 2026-10-20 shadow run).
+//! This module is the mechanical detector plus the hold's state machine;
+//! `champion-ratification-hold.md` is the tick that applies [`decide`]'s
+//! answer, `defaults/docs/ratification-hold.md` the rationale.
 //!
 //! # What makes it a *hard* hold
 //!
@@ -19,14 +20,52 @@
 //!   self-release path skips it: the hold's own marker ([`HOLD_MARKER`]) is
 //!   what [`super::standing_hold`] reads, and [`super::HoldKind::Ratification`]
 //!   outranks the other holds there.
-//! - It is released by a **person's comment** ([`release_due`]), never by the
+//! - It is released by a **person's comment** ([`release_due`]) or by the
+//!   **two reviewer keys** approving the current head (#16711), never by the
 //!   label's absence (the critical-file hold's #9016 rule is deliberately NOT
 //!   reused): a hand-removed `loom:blocked` is re-asserted by the next tick.
 //!
+//! # Ratified by the keys (#16711)
+//!
+//! Operator ruling 2026-12-03 (#16708): the EE and market keys are enough to
+//! ratify by merge, without operator sign-off; the operator keeps a 24-hour
+//! **post-merge veto** (`defaults/docs/ratification-lane.md`). When both
+//! trusted keys approve the PR's current head
+//! ([`crate::role_runner::ratification_gate::evaluate_gate`]), [`decide`]
+//! answers [`Action::Keys`]: the tick records [`RELEASED_MARKER`] with a
+//! [`KEYS_LINE`] at this head — the same released state every reader already
+//! honours — and continues to the other criteria. A separate standing hold
+//! (merge-risk, critical-file, a permission increase) is not waived. A push
+//! re-arms, since the keys name the old head.
+//!
+//! # The ee key's rejection goes to Doctor (#16715)
+//!
+//! A review can land after the hold notice. When the ee key's effective
+//! marker at the head says `verdict=request-changes`, the PR is not one the
+//! operator can release (the keys do not approve) and not one Doctor's queue
+//! lists while it is held. [`decide`] then answers [`Action::Doctor`] instead
+//! of `Hold`/`Stands` — on the first tick and on an already-held one alike —
+//! and the tick moves the verdict labels (`loom:changes-requested` on,
+//! `loom:pr` off) and posts one comment linking the ee review. It mirrors
+//! 2am's `scripts/ratify-key.sh release` (2AMLogic/2am#9225), gates included
+//! ([`routing_gate`]): a key whose reviewer is an author of the PR, or two
+//! keys from one session, never routes a PR — the operator decides. A market
+//! `escalate` / `uncompetitive` under an approving ee key stays with the
+//! operator too. The routing notice opens with [`RELEASED_MARKER`] so every
+//! reader of the released state already ends the episode; its [`DOCTOR_LINE`]
+//! makes a repeat tick at that head answer [`Action::Routed`] (quiet, but the
+//! pass stops: nothing may merge a head the ee key rejected) and a moved head
+//! re-arm with a fresh hold for the keys to review.
+//!
 //! The marker strings are a wire format: they live in comments on open PRs.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
+
+use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
 
 /// The hold notice's first line.
 pub const HOLD_MARKER: &str = "<!-- champion:ratification-hold -->";
@@ -34,8 +73,53 @@ pub const HOLD_MARKER: &str = "<!-- champion:ratification-hold -->";
 pub const CLEARED_MARKER: &str = "<!-- champion:ratification-hold-cleared -->";
 /// A trusted person released the hold (`clear the hold — …`).
 pub const RELEASED_MARKER: &str = "<!-- champion:ratification-release-respected -->";
+/// The second line of a [`RELEASED_MARKER`] notice the keys released
+/// (#16711), followed by ` head=<sha> -->`. The notice still opens with
+/// [`RELEASED_MARKER`], so every reader of the released state is unchanged;
+/// this line tells the keys' release from a person's when auditing a veto.
+pub const KEYS_LINE: &str = "<!-- champion:ratification-keys-pass";
+/// The third line of a [`RELEASED_MARKER`] notice that routed the PR to
+/// Doctor (#16715), followed by ` head=<sha> -->`. The notice opens with
+/// [`RELEASED_MARKER`] on purpose: every reader of the released state
+/// (`standing_hold`, the merge-queue clear gate, Doctor's and the digest's
+/// selectors) already ends the hold's episode on it. This line tells the
+/// routing from a release when the episode is read back — at the head it
+/// records the PR is Doctor's ([`Action::Routed`]), never `None`, which
+/// would let the pass continue.
+pub const DOCTOR_LINE: &str = "<!-- champion:ratification-doctor";
 /// The park record `reason` of the hold.
 pub const HOLD_REASON: &str = "champion ratification hold";
+
+/// Resolve both keys from the same complete, trusted REST listing that a hold
+/// notice or a dispatch decision sees. A malformed record makes the status unknown.
+pub fn trusted_key_status(nwo: &str, pr: u64, head: &str, records: &[Value]) -> Option<LaneStatus> {
+    use crate::role_runner::ratification_lane::{resolve_status, MarkerComment};
+    let comments = records
+        .iter()
+        .map(MarkerComment::from_record)
+        .collect::<Option<Vec<_>>>()?;
+    Some(resolve_status(head, nwo, pr, &comments))
+}
+
+/// Bind a notice to the two reviews it actually considered. Include the
+/// verdict and reviewer so editing a marker in place also wakes Champion.
+pub fn review_stamp(status: Option<&LaneStatus>) -> String {
+    let Some(status) = status else {
+        return "unreadable".into();
+    };
+    let reviews = [&status.ee, &status.market].map(|key| {
+        key.effective
+            .as_ref()
+            .map(|m| (m.comment_id, &m.verdict, &m.reviewer))
+    });
+    crate::short_hash::short_sha16(&serde_json::json!(reviews).to_string())
+}
+
+/// Whether this notice recorded the current effective review pair.
+pub fn notice_covers_reviews(body: &str, stamp: &str) -> bool {
+    let marker = format!("<!-- champion:ratification-reviews {stamp} -->");
+    body.lines().any(|line| line == marker)
+}
 
 /// Path globs of the files that can declare ratification. A pattern with a `/`
 /// matches the whole path; one without matches the basename
@@ -62,6 +146,23 @@ pub const DEFAULT_PHRASES: [&str; 3] = [
 pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified)\b";
 /// "ratif…" within one clause of a merge / approval / operator.
 const CLAUSE: &str = r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator)\b";
+
+/// Complete denials and deferrals in proposed decision records. Both anchors
+/// matter: a qualifier or a second declaration makes the passage ambiguous.
+static EXPLICIT_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\A(?:",
+        r"(?:it\s+is\s+)?not\s+ratified\s+by\s+merging\s+this\s+pr",
+        r"|(?:this\s+pr\s+)?does\s+not\s+ratify\s+on\s+merge",
+        r"|(?:it\s+is\s+not\s+ratified,\s+and\s+)?",
+        r"merging\s+(?:this\s+pr|the\s+pr\s+that\s+carries\s+it)\s+does\s+not\s+ratify\s+it",
+        r"(?:\s+or\s+complete\s+t[0-9]+\s+item\s+[0-9]+)?",
+        r"|ratification\s+is\s+a\s+separate(?:,\s+operator-approved)?\s+pr",
+        r"(?:\s+that\s+flips\s+this\s+status\s+line)?",
+        r")\z",
+    ))
+    .expect("static deferral regex")
+});
 
 /// The repo's additions to the detector (`champion.ratificationPaths`,
 /// `champion.ratificationPhrases`). Additive only.
@@ -123,6 +224,16 @@ fn compile(pat: &str) -> Regex {
         .expect("an escaped literal is always a valid regex")
 }
 
+/// The text immediately before a period can end in a Markdown list marker.
+/// Allow indentation, block quotes and enclosing list markers on the same line.
+fn ends_in_list_ordinal(passage: &str) -> bool {
+    let line = passage.rsplit(['\r', '\n']).next().unwrap_or(passage);
+    line.ends_with(|c: char| c.is_ascii_digit())
+        && line.bytes().all(|b| {
+            b.is_ascii_digit() || matches!(b, b' ' | b'\t' | b'>' | b'-' | b'+' | b'.' | b')')
+        })
+}
+
 /// Whether the file (or the name it was renamed from) is a spec/decision path.
 #[must_use]
 pub fn is_candidate(f: &ChangedFile, cfg: &Config) -> bool {
@@ -140,10 +251,53 @@ pub fn is_candidate(f: &ChangedFile, cfg: &Config) -> bool {
         })
 }
 
-/// Whether `content` declares that merging ratifies it. Markdown emphasis and
-/// code ticks are dropped first (`ratified **on merge**`); a phrase inside a
-/// fence or quote still counts: a false hold costs one operator comment, a
-/// false pass ratifies a spec.
+/// #15430: the reviewer pair a record can require of its own PR — the lane's
+/// two keys, or the "two independent reviews" of the chip repos' rule. A plain
+/// `two reviews` or `two code reviews` is an ordinary review request.
+/// #15456: `key(s)` names the pair by itself, so up to two words may sit
+/// between it and `both` / `two` (`two keys`, `both ratification keys`,
+/// `both of the keys`), and the named pair needs no quantifier (`the EE and
+/// market keys`). `review(s)` keeps its closed adjective set. `independent
+/// review` matches in the singular too: the false hold costs one operator
+/// comment.
+const KEY_REVIEWS: &str = concat!(
+    r"\b(?:",
+    r"both\s+(?:(?:independent|reviewer|key)\s+)*(?:keys?|reviews?)",
+    r"|two\s+(?:(?:independent|key|reviewer)\s+)+",
+    r"(?:ee\s+and\s+market\s+)?(?:keys?|reviews?|reviewers?)",
+    r"|independent\s+(?:ee\s+and\s+market\s+)?",
+    r"(?:reviewer\s+)?(?:keys?|reviews?|reviewers?)",
+    r"|(?:both|two)\s+(?:\w+\s+){0,2}keys?",
+    r"|(?:the\s+)?ee\s+and\s+market\s+(?:\w+\s+){0,2}keys?",
+    r")\b",
+);
+
+/// #15430: the record's own PR — its merge, or the PR named as such. A
+/// "separate" or "later" PR is a deferral, not this PR.
+const OWN_PR: &str = concat!(
+    r"\b(?:merges?|merging|merged)\b",
+    r"|\bthis\s+PR\b",
+    r"|\b(?:that|the|its|their|this)\s+(?:same\s+|own\s+|record's\s+own\s+)PR\b",
+);
+
+/// Whether one paragraph of `text` (emphasis already stripped) requires the
+/// reviewer pair of the record's own PR: a ratification word, [`KEY_REVIEWS`]
+/// and [`OWN_PR`] together. Paragraphs, not lines: the policy reads the same
+/// however it is soft-wrapped.
+fn requires_key_reviews(text: &str) -> bool {
+    let ratif = compile(r"ratif\w*");
+    let pair = compile(KEY_REVIEWS);
+    let own_pr = compile(OWN_PR);
+    compile(r"\n\s*\n")
+        .split(text)
+        .any(|p| ratif.is_match(p) && pair.is_match(p) && own_pr.is_match(p))
+}
+
+/// Whether `content` declares that merging ratifies it, or that the record
+/// requires the reviewer pair of its own PR before it merges. Markdown
+/// emphasis and code ticks are dropped first (`ratified **on merge**`); a
+/// phrase inside a fence or quote still counts: a false hold costs one
+/// operator comment, a false pass ratifies a spec.
 #[must_use]
 pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     let text: String = content
@@ -157,7 +311,52 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     if phrases.map(compile).any(|re| re.is_match(&text)) {
         return true;
     }
-    compile(STATUS).is_match(&text) && compile(CLAUSE).is_match(&text)
+    let status = compile(STATUS);
+    if !status.is_match(&text) {
+        return false;
+    }
+    // #15430: a record that requires the reviewer pair of its own PR.
+    if requires_key_reviews(&text) {
+        return true;
+    }
+    let clause = compile(CLAUSE);
+    let holds = |previous: &str, passage: &str| {
+        if !clause.is_match(passage) {
+            return false;
+        }
+        if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
+            return true;
+        }
+        // A word-final dot can belong to an abbreviation ("Acme Inc. this PR ...").
+        // An ordered list marker ("1. This PR ...") can likewise separate a
+        // denial from the condition introducing the list.
+        let previous = previous.trim();
+        (previous.ends_with(char::is_alphabetic) || ends_in_list_ordinal(previous))
+            && !status
+                .find_iter(previous)
+                .any(|m| m.end() == previous.len())
+            && !EXPLICIT_DEFERRAL.is_match(previous)
+    };
+    let mut previous = "";
+    let mut start = 0;
+    for (dot, _) in text.match_indices('.') {
+        let before = &text[start..dot];
+        let after = &text[dot + 1..];
+        // Keep ellipses (including spaced ones) and dots inside tokens such
+        // as item 5.1 in the passage, so a condition on either side survives.
+        if before.trim_end().ends_with('.')
+            || after.trim_start().starts_with('.')
+            || !(after.is_empty() || after.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        if holds(previous, before) {
+            return true;
+        }
+        previous = before;
+        start = dot + 1;
+    }
+    holds(previous, &text[start..])
 }
 
 /// Scan a PR's change list. Only files the PR adds, modifies or renames count:
@@ -275,32 +474,62 @@ pub enum Episode {
     /// No open episode (never held, or cleared).
     None,
     /// A hold notice stands; `head` is the head it recorded.
-    Held { head: Option<String> },
+    Held {
+        head: Option<String>,
+        /// Champion must retry the Doctor handoff while this hold still stands.
+        retry_pending: bool,
+    },
     /// A person released it at `head`.
     Released { head: Option<String> },
+    /// The keys released it at `head` while both effective reviews approved.
+    KeysReleased { head: Option<String> },
+    /// The ee key requested changes at `head` (#16715): Doctor owns the next
+    /// step. Released-shaped, so every reader ends the episode; distinct, so
+    /// a repeat tick at that head stops rather than continues.
+    Routed { head: Option<String> },
 }
 
-/// The latest of the three markers (`starts_with`: a quote is prose, #5371).
+/// Read the latest trusted notice and the decision it recorded.
 #[must_use]
 pub fn episode(comments: &[Comment]) -> Episode {
-    let Some(c) = comments.iter().rev().find(|c| {
+    latest_episode(comments.iter().map(|c| c.body.as_str())).map_or(Episode::None, |(ep, _)| ep)
+}
+
+pub(super) fn latest_episode<'a>(
+    mut bodies: impl DoubleEndedIterator<Item = &'a str>,
+) -> Option<(Episode, &'a str)> {
+    let notice = bodies.rfind(|body| {
         [HOLD_MARKER, CLEARED_MARKER, RELEASED_MARKER]
             .iter()
-            .any(|m| c.body.starts_with(m))
-    }) else {
-        return Episode::None;
-    };
-    if c.body.starts_with(HOLD_MARKER) {
+            .any(|m| body.starts_with(m))
+    })?;
+    let head = recorded_head(notice);
+    let ep = if notice.starts_with(HOLD_MARKER) {
         Episode::Held {
-            head: recorded_head(&c.body),
+            head,
+            retry_pending: notice
+                .lines()
+                .any(|line| line == "<!-- champion:ratification-doctor-pending -->"),
         }
-    } else if c.body.starts_with(RELEASED_MARKER) {
-        Episode::Released {
-            head: recorded_head(&c.body),
-        }
-    } else {
+    } else if notice.starts_with(CLEARED_MARKER) {
         Episode::None
-    }
+    } else if has_head_line(notice, DOCTOR_LINE) {
+        Episode::Routed { head }
+    } else if has_head_line(notice, KEYS_LINE) {
+        Episode::KeysReleased { head }
+    } else {
+        Episode::Released { head }
+    };
+    Some((ep, notice))
+}
+
+/// A release records its source on a dedicated line. Ignore prose quoting it.
+fn has_head_line(body: &str, marker: &str) -> bool {
+    body.lines().any(|l| {
+        l.trim_end()
+            .strip_prefix(marker)
+            .is_some_and(|rest| rest.starts_with(" head="))
+    })
 }
 
 /// Whether a person has released the standing hold: a comment after the latest
@@ -331,6 +560,16 @@ pub enum Action {
     Stands,
     /// A person released it: post [`RELEASED_MARKER`], remove `loom:blocked`.
     Release,
+    /// Both trusted keys approve this head (#16711): post [`RELEASED_MARKER`]
+    /// with [`KEYS_LINE`], remove `loom:blocked` unless another hold stands.
+    Keys,
+    /// The ee key requested changes at this head (#16715): route to Doctor —
+    /// `loom:changes-requested` on, `loom:pr` off, one comment linking the ee
+    /// review; `loom:blocked` off unless another Champion hold stands.
+    Doctor,
+    /// Already routed at this very head (#16715): Doctor owns the next step.
+    /// Nothing to write, but the pass stops — never `None`.
+    Routed,
     /// The head no longer declares it: post [`CLEARED_MARKER`], remove the label.
     Clear,
 }
@@ -343,9 +582,36 @@ impl Action {
             Action::Hold => "hold",
             Action::Stands => "stands",
             Action::Release => "release",
+            Action::Keys => "keys",
+            Action::Doctor => "doctor",
+            Action::Routed => "routed",
             Action::Clear => "clear",
         }
     }
+}
+
+/// What the trusted reviewer keys say at the head (#16711, #16715), as the
+/// verb reads them off the PR's trusted markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keys {
+    /// Both keys approve this head (#16711).
+    pub pass: bool,
+    /// The ee key's effective marker says `request-changes` at this head and
+    /// no gate withholds the routing (#16715, [`routing_gate`]).
+    pub request_changes: bool,
+}
+
+impl Keys {
+    /// No key moves the hold.
+    pub const NONE: Keys = Keys {
+        pass: false,
+        request_changes: false,
+    };
+    /// Both keys approve.
+    pub const PASS: Keys = Keys {
+        pass: true,
+        request_changes: false,
+    };
 }
 
 /// The tick's decision from the detector's verdict, the trusted comments and
@@ -363,28 +629,207 @@ impl Action {
 /// newest `champion:hold-state` record at the old head and the release was
 /// refused forever.
 ///
+/// `keys` is what the trusted reviewer keys say at **this** head. When both
+/// approve ([`Keys::pass`], #16711), a held or never-held PR answers
+/// [`Action::Keys`] instead of `Hold`/`Stands`: no operator sign-off, no
+/// pre-merge delay. When the ee key alone says `request-changes`
+/// ([`Keys::request_changes`], #16715), the same PRs answer [`Action::Doctor`]:
+/// the hold notice may have gone out while that key was pending, so the
+/// handoff must fire on the repeat tick too. A person's pending release still
+/// answers `Release` (their act is recorded as theirs), and a clear verdict
+/// is unaffected. Keys that say neither change nothing.
+///
 /// A [`Verdict::Unreadable`] cannot reach `decide` from the CLI: the verb
 /// fails closed on it first (#13932). If one arrives anyway, it falls through
-/// to `Hold`/`Stands` — fail closed, never a silent pass.
+/// to `Hold`/`Stands` — fail closed, never a silent pass, whatever the keys.
 #[must_use]
-pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str) -> Action {
-    let ep = episode(comments);
-    if let Episode::Released { head: Some(h) } = &ep {
-        if h == head {
-            return Action::None;
+pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str, keys: Keys) -> Action {
+    match (verdict, episode(comments)) {
+        (_, Episode::Released { head: Some(h) })
+        | (Verdict::Clear, Episode::KeysReleased { head: Some(h) })
+            if h == head =>
+        {
+            Action::None
         }
-    }
-    match (verdict, ep) {
+        (Verdict::Hold(_), Episode::KeysReleased { head: Some(h) }) if h == head && keys.pass => {
+            Action::None
+        }
+        // A repeat tick at a head already routed is quiet as well, but it
+        // stops the pass: Doctor owns the next step, and nothing here may
+        // merge a head the ee key rejected.
+        (_, Episode::Routed { head: Some(h) }) if h == head => Action::Routed,
         (Verdict::Clear, Episode::None) => Action::None,
         (Verdict::Clear, _) => Action::Clear,
         (_, Episode::Held { .. }) if release_due(comments) => Action::Release,
+        (Verdict::Hold(_), _) if keys.pass => Action::Keys,
+        (Verdict::Hold(_), _) if keys.request_changes => Action::Doctor,
         // A repeat tick is quiet only at the head the standing notice records.
-        (_, Episode::Held { head: Some(h) }) if h == head => Action::Stands,
+        (
+            _,
+            Episode::Held {
+                head: Some(h),
+                retry_pending: false,
+            },
+        ) if h == head => Action::Stands,
         // A moved head (or a legacy notice with none): re-arm with a fresh
         // notice that records this head (#14833).
-        (_, Episode::Held { .. }) => Action::Hold,
-        (_, Episode::None | Episode::Released { .. }) => Action::Hold,
+        _ => Action::Hold,
     }
+}
+
+/// A login as the author set and a marker's `reviewer=` compare (2am's
+/// `norm_login`): no whitespace, no leading `@`, lowercase.
+#[must_use]
+pub fn norm_login(login: &str) -> String {
+    let squeezed: String = login.chars().filter(|c| !c.is_whitespace()).collect();
+    let bare = squeezed.strip_prefix('@').unwrap_or(&squeezed);
+    bare.to_ascii_lowercase()
+}
+
+/// One commit of the PR branch, as the author set reads it: the forge logins
+/// of its author and committer, and its message (for `Co-authored-by:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Commit {
+    pub author: Option<String>,
+    pub committer: Option<String>,
+    pub message: String,
+}
+
+static DESIGN_AUTHOR_TRAILER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*Design-Authors?:[ \t]*(.*)$").expect("static trailer regex")
+});
+static DESIGN_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(^|[^[:alnum:]_-])(closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve",
+        r"|ratifies|ratified|ratify|ratification of)",
+        r"[[:space:]]+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+"
+    ))
+    .expect("static design-ref regex")
+});
+static CO_AUTHORED_BY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)co-authored-by:[^<]*<([^>]+)>").expect("static regex"));
+static NOREPLY_ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A([0-9]+\+)?([A-Za-z0-9._-]+)@users\.noreply\.github\.com\z")
+        .expect("static regex")
+});
+
+/// The `Design-Author:` / `Design-Authors:` trailer values of a PR body,
+/// normalized (2am's rule (a)).
+#[must_use]
+pub fn design_authors(body: &str) -> Vec<String> {
+    DESIGN_AUTHOR_TRAILER
+        .captures_iter(body)
+        .flat_map(|c| {
+            c[1].split([',', ';'])
+                .flat_map(str::split_whitespace)
+                .map(norm_login)
+                .collect::<Vec<String>>()
+        })
+        .collect()
+}
+
+/// The issues a PR body closes or ratifies (2am's rule (d)): the
+/// `owner/name`, `None` for a bare `#N`, and the number. `Part of #N` and
+/// the like are not design authorship.
+#[must_use]
+pub fn design_refs(body: &str) -> Vec<(Option<String>, u64)> {
+    DESIGN_REF
+        .captures_iter(body)
+        .filter_map(|c| {
+            let token = c.get(0)?.as_str().split_whitespace().next_back()?;
+            let (repo, n) = token.rsplit_once('#')?;
+            let n = n.parse().ok()?;
+            Some(((!repo.is_empty()).then(|| repo.to_string()), n))
+        })
+        .collect()
+}
+
+/// The `Co-authored-by:` logins of a commit message whose address is a
+/// GitHub noreply address (`<login>@…` or `<id>+<login>@…`), the only form
+/// a login can be derived from without guessing (2am's rule (c)).
+fn co_authored_logins(message: &str) -> Vec<String> {
+    CO_AUTHORED_BY
+        .captures_iter(message)
+        .filter_map(|c| {
+            let address = NOREPLY_ADDRESS.captures(&c[1])?;
+            Some(norm_login(&address[2]))
+        })
+        .collect()
+}
+
+/// The author set of a PR — 2am's "WHO COUNTS AS AN AUTHOR", which its
+/// `release` checks the keys' reviewer sessions against: the PR author, the
+/// `Design-Author:` trailers, every commit author and committer login, the
+/// `Co-authored-by:` noreply logins, and the authors of the issues the body
+/// closes or ratifies. Logins are normalized ([`norm_login`]); an empty or
+/// `null` one is nobody.
+#[must_use]
+pub fn author_set(
+    pr_author: &str,
+    body: &str,
+    commits: &[Commit],
+    issue_authors: &[String],
+) -> BTreeSet<String> {
+    let mut logins: Vec<String> = vec![pr_author.into()];
+    logins.extend(design_authors(body));
+    for c in commits {
+        logins.extend(c.author.iter().cloned());
+        logins.extend(c.committer.iter().cloned());
+        logins.extend(co_authored_logins(&c.message));
+    }
+    logins.extend(issue_authors.iter().cloned());
+    logins
+        .iter()
+        .map(|l| norm_login(l))
+        .filter(|l| !l.is_empty() && l != "null")
+        .collect()
+}
+
+/// Why an ee `request-changes` is not routed to Doctor: one of the release
+/// decision's two independence checks fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// A key's reviewer session is in the PR's author set (2am#388).
+    SelfAuthor,
+    /// Both keys name one session (2am#378).
+    SameSession,
+}
+
+impl Gate {
+    /// The verb's `gate=` token.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Gate::SelfAuthor => "self-author",
+            Gate::SameSession => "same-session",
+        }
+    }
+}
+
+/// The gate on routing this head's ee `request-changes` to Doctor (#16715):
+/// `Some` when a key that does not count would otherwise move the PR. Both
+/// checks run in 2am's order, and a key the author set disqualifies is
+/// checked before the session one, exactly as in `release`.
+#[must_use]
+pub fn routing_gate(status: &LaneStatus, authors: &BTreeSet<String>) -> Option<Gate> {
+    fn reviewer(k: &KeyStatus) -> Option<&str> {
+        k.effective.as_ref().and_then(|m| m.reviewer.as_deref())
+    }
+    let is_author = |r: &str| authors.contains(&norm_login(r));
+    if [reviewer(&status.ee), reviewer(&status.market)]
+        .into_iter()
+        .flatten()
+        .any(is_author)
+    {
+        return Some(Gate::SelfAuthor);
+    }
+    if let (Some(e), Some(m)) = (reviewer(&status.ee), reviewer(&status.market)) {
+        let (e, m) = (norm_login(e), norm_login(m));
+        if !e.is_empty() && e == m {
+            return Some(Gate::SameSession);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

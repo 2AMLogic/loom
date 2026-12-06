@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 /// The label a held remainder is parked under.
-pub const HELD_LABEL: &str = "loom:operator";
+pub const HELD_LABEL: &str = crate::work_finder::OPERATOR_HOLD_LABEL;
 
 fn marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
