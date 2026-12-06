@@ -1353,6 +1353,36 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**Prose on a live body line no longer hides later writes (issue #16825).** The
+live line itself used to stay visible *whole*, and the primary scan reads it
+with the same quote-tracking passes it reads the command with. One quote
+character in the prose around the substitution — the apostrophe in
+`it's $(date)` — therefore opened a span there that nothing in the command
+closed, and every later write, after the heredoc or inside a later span of the
+same body, was masked as quoted data: `cat > /tmp/a.md <<EOF`, `it's $(date)`,
+`EOF`, then `cat > "<main-checkout>/evil.sh"` was **allowed**, while the same
+command with a quote-free body line denied. (An unmatched `[[` in the prose did
+the same, through the test-context tracking of `mask_gt()`.) Real bash reads a
+heredoc body raw up to its delimiter, so a quote in it swallows nothing for the
+shell — unlike an unterminated quote in the command itself, which bash also
+runs to the end of the input and rejects; there, allowing is right.
+`extract_write_targets()` now runs a **third, independent pass** over the same
+command with each heredoc body reduced to the bytes the shell will parse as
+code — the closed `$( … )`/backtick spans of an unquoted, non-interpreter-fed
+body — and nothing else, so the first command after the heredoc is read in the
+quote state the opener line left. The pass runs only for a command that holds
+a bare-delimiter heredoc plus a `$(` or backtick (a quoted-delimiter heredoc
+pays nothing), is emitted last because the caller keeps only the first 20
+target lines, and, like the #8035 pass, is purely additive: it can turn an
+allow into a deny and never the reverse. The primary scan is untouched, so a
+`>` that is prose on a live line (`$(echo x) > "a note"`) still denies there,
+as before. Three neighbouring gaps are outside that change and are tracked
+separately: a quote in an **interpreter-fed** body (`bash <<'EOF'`), which the
+primary scan leaves fully visible, can still hide the command after it
+(#16832); a `)` that is not the closing paren of the substitution hides a write
+on a *later* body line (#16833); and the scanner's own quote model does not
+know ANSI-C `$'…'` quoting, with or without a heredoc (#16834).
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.
