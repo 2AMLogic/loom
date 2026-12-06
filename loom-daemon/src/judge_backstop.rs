@@ -331,15 +331,43 @@ pub enum CiRead {
 /// to `repos/{o}/{r}/`: every page of its check runs, up to
 /// [`MAX_CHECK_RUN_PAGES`], then its legacy commit statuses (#11903). Stops at
 /// the first read that is [`CiState::Young`], so the usual cost is one call;
-/// an unreadable read contributes nothing.
+/// an unreadable read contributes nothing. Required contexts are not read:
+/// [`ci_state_required`] with an empty set.
 pub fn ci_state(
     sha: &str,
     now: DateTime<Utc>,
+    get: impl FnMut(CiRead, &str) -> Option<Value>,
+) -> CiState {
+    ci_state_required(sha, now, &[], get)
+}
+
+/// [`ci_state`], also counting a `required` context (the base branch's
+/// required set; empty when unknown) that has no check run and no status on
+/// the head as pending (#16721), the way `forge wait-checks` does: it waits
+/// on such a context, so a Judge's snapshot of the head reads `TIMEOUT`
+/// however long ago the rest of CI concluded. The authorization context
+/// ([`REQUIRED_CHECK_CONTEXT`]) is left out as there: it is an output of
+/// approval.
+///
+/// A missing context has no stamp of its own. It is stamped with when CI
+/// began on the head, the oldest stamp any check run or status carries, and
+/// so is [`CiState::Young`] for [`PENDING_EXEMPT_HOURS`] after that and
+/// [`CiState::Stuck`] once past it (a required job behind a path filter that
+/// never runs, sky130-ble-baseband PR #301: 46 Judge steps in one day). A
+/// head with no CI rows at all keeps today's answer: nothing has registered
+/// yet, and that is not evidence of a missing context.
+///
+/// [`REQUIRED_CHECK_CONTEXT`]: crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT
+pub fn ci_state_required(
+    sha: &str,
+    now: DateTime<Utc>,
+    required: &[String],
     mut get: impl FnMut(CiRead, &str) -> Option<Value>,
 ) -> CiState {
     let base = format!("commits/{sha}/check-runs?per_page={CI_PAGE}");
     let mut stuck = false;
     let mut read = 0;
+    let mut seen = Seen::default();
     for page in 1..=MAX_CHECK_RUN_PAGES {
         let path = if page == 1 {
             base.clone()
@@ -354,6 +382,7 @@ pub fn ci_state(
             return CiState::Young;
         }
         stuck |= !pending.is_empty();
+        seen.rows(&v, "check_runs", "name", "started_at");
         read += check_runs_listed(&v);
         if !more_check_runs(&v, read) {
             break;
@@ -366,11 +395,63 @@ pub fn ci_state(
             return CiState::Young;
         }
         stuck |= !pending.is_empty();
+        seen.rows(&v, "statuses", "context", "created_at");
+    }
+    if seen.misses(required) {
+        if pending_exempts(&seen.oldest(), now) {
+            return CiState::Young;
+        }
+        stuck = true;
     }
     if stuck {
         CiState::Stuck
     } else {
         CiState::Settled
+    }
+}
+
+/// The check names and stamps [`ci_state_required`] read, for the
+/// required-context presence test.
+#[derive(Default)]
+struct Seen {
+    names: std::collections::BTreeSet<String>,
+    stamps: Vec<DateTime<Utc>>,
+}
+
+impl Seen {
+    fn rows(&mut self, doc: &Value, list: &str, name: &str, at: &str) {
+        for row in doc
+            .get(list)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(n) = row.get(name).and_then(Value::as_str) {
+                self.names.insert(n.to_string());
+            }
+            if let Ok(t) = DateTime::parse_from_rfc3339(stamp(row, at).trim()) {
+                self.stamps.push(t.with_timezone(&Utc));
+            }
+        }
+    }
+
+    /// Whether some CI row was read and a required context is not among them.
+    fn misses(&self, required: &[String]) -> bool {
+        use crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+        !self.names.is_empty()
+            && required
+                .iter()
+                .any(|c| c != REQUIRED_CHECK_CONTEXT && !self.names.contains(c))
+    }
+
+    /// The oldest stamp read, as [`pending_exempts`] takes it (none: empty).
+    fn oldest(&self) -> Vec<String> {
+        self.stamps
+            .iter()
+            .min()
+            .map(DateTime::to_rfc3339)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -386,9 +467,7 @@ const CLAIM_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 /// Whether the backstop is on, given [`DISABLE_ENV`]'s value.
 #[must_use]
 pub fn enabled_from(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    })
+    !value.is_some_and(crate::env_flag::parse_falsy)
 }
 
 /// Whether the backstop is on in this process.

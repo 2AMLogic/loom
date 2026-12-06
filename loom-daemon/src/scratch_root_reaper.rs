@@ -81,6 +81,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 
 use crate::fs_util::human_size;
+use crate::host_wide_cooldown::PerRepoCooldown;
 
 mod mount_boundary;
 mod process_activity;
@@ -523,23 +524,11 @@ pub fn parent_repo_of(worktree: &Path) -> Option<PathBuf> {
 }
 
 /// The `origin` remote URL of `worktree`, or `None` (no origin / git failed).
+/// The shared cached read (#16638): asked once per root, again when the
+/// checkout's config changes.
 #[must_use]
 pub fn origin_url(worktree: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if url.is_empty() {
-        None
-    } else {
-        Some(url)
-    }
+    crate::git_utils::origin_url(worktree)
 }
 
 /// `owner/repo` for a GitHub `origin` URL (`https://` or `ssh`/`scp` forms),
@@ -1067,35 +1056,12 @@ pub fn log_report(report: &ScratchRootReport) {
 // Process-global per-repo cooldown state
 // ============================================================================
 
-static LAST_RUN_AT: OnceLock<Mutex<std::collections::BTreeMap<PathBuf, DateTime<Utc>>>> =
-    OnceLock::new();
-
-fn last_run_slot() -> &'static Mutex<std::collections::BTreeMap<PathBuf, DateTime<Utc>>> {
-    LAST_RUN_AT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
-}
-
-fn last_run_at(repo_root: &Path) -> Option<DateTime<Utc>> {
-    last_run_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(repo_root)
-        .copied()
-}
-
-fn record_run(repo_root: &Path, now: DateTime<Utc>) {
-    last_run_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(repo_root.to_path_buf(), now);
-}
+static COOLDOWN: PerRepoCooldown = PerRepoCooldown::new();
 
 /// Drop cooldown state. Test-only seam.
 #[doc(hidden)]
 pub fn reset_state_for_test() {
-    last_run_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    COOLDOWN.reset();
 }
 
 /// The production ticket probe: REST issue state of `<owner>/<repo>`'s
@@ -1172,25 +1138,20 @@ fn run_for_roots(
     }
 
     let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&config);
-    if let Some(last) = last_run_at(repo_root) {
-        let since_secs = (now - last).num_seconds();
-        if since_secs >= 0 && since_secs < i64::try_from(min_interval_secs).unwrap_or(i64::MAX) {
-            let report = ScratchRootReport {
-                repo_root: repo_root.to_path_buf(),
-                enabled: true,
-                dry_run,
-                candidates: 0,
-                removed: Vec::new(),
-                planned: Vec::new(),
-                preserved: Vec::new(),
-                deferred: Some(format!(
-                    "a pass ran {since_secs}s ago (cooldown {min_interval_secs}s)"
-                )),
-                at: now,
-            };
-            log_report(&report);
-            return report;
-        }
+    if let Some(reason) = COOLDOWN.deferred_reason(repo_root, now, min_interval_secs) {
+        let report = ScratchRootReport {
+            repo_root: repo_root.to_path_buf(),
+            enabled: true,
+            dry_run,
+            candidates: 0,
+            removed: Vec::new(),
+            planned: Vec::new(),
+            preserved: Vec::new(),
+            deferred: Some(reason),
+            at: now,
+        };
+        log_report(&report);
+        return report;
     }
 
     let max_age_secs =
@@ -1203,7 +1164,7 @@ fn run_for_roots(
     };
     let owner = unique_workspace_slug(repo_root);
     let report = sweep(repo_root, owner.as_deref(), roots, &probes, dry_run, recorder);
-    record_run(repo_root, now);
+    COOLDOWN.record(repo_root, now);
     log_report(&report);
     report
 }
@@ -1255,6 +1216,12 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
+    /// Fixture git runner. `maintenance.auto=false` is load-bearing
+    /// (#16232): since git 2.47, `commit`, `fetch` and `receive-pack` spawn
+    /// `git maintenance run --auto --detach`, whose detached child unlinks
+    /// `<gitdir>/objects/maintenance.lock` — bumping the `objects/` mtime —
+    /// after the spawning command has already returned. Disabling it is the
+    /// fixture's barrier: no detached writer can outlive a `git(...)` call.
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .arg("-C")
@@ -1262,6 +1229,9 @@ mod tests {
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+            .env("GIT_CONFIG_VALUE_0", "false")
             .output()
             .unwrap();
         assert!(
@@ -1274,30 +1244,72 @@ mod tests {
 
     /// Set a path's mtime (and a directory tree's, recursively) to
     /// `epoch_secs` ago — pure Rust, no `touch`, so the fixture works
-    /// everywhere the daemon builds.
+    /// everywhere the daemon builds. Loud: a path the walk cannot read or
+    /// re-date stays fresh and silently moves that root to the idle gate
+    /// (#16232). Symlink entries stay best-effort — their target may be
+    /// un-dateable (`/proc`) or absent.
     fn backdate(path: &Path, epoch_secs: i64) {
         let when = SystemTime::UNIX_EPOCH
             + std::time::Duration::from_secs(u64::try_from(epoch_secs.max(0)).unwrap_or(0));
+        fn set_modified(p: &Path, when: SystemTime) -> std::io::Result<()> {
+            let f = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(p)
+                .or_else(|_| std::fs::File::open(p))?;
+            f.set_modified(when)
+        }
         fn set_one(p: &Path, when: SystemTime) {
-            if let Ok(f) = std::fs::File::options().read(true).write(true).open(p) {
-                let _ = f.set_modified(when);
-                return;
-            }
-            if let Ok(f) = std::fs::File::open(p) {
-                let _ = f.set_modified(when);
-            }
+            set_modified(p, when)
+                .unwrap_or_else(|e| panic!("backdate: cannot re-date {}: {e}", p.display()));
         }
         set_one(path, when);
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    backdate(&p, epoch_secs);
-                } else {
-                    set_one(&p, when);
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            // A plain file has no tree to walk.
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return,
+            Err(e) => panic!("backdate: cannot read {}: {e}", path.display()),
+        };
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| {
+                panic!("backdate: cannot read an entry of {}: {e}", path.display())
+            });
+            let p = entry.path();
+            let is_symlink = entry.file_type().is_ok_and(|t| t.is_symlink());
+            if is_symlink {
+                let _ = set_modified(&p, when);
+            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                backdate(&p, epoch_secs);
+            } else {
+                set_one(&p, when);
+            }
+        }
+    }
+
+    /// Paths under `root` (the root itself included, symlinks never
+    /// followed) with an mtime strictly newer than `newer_than`, in walk
+    /// order.
+    fn fresh_paths(root: &Path, newer_than: SystemTime) -> Vec<PathBuf> {
+        let mut fresh = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let meta = std::fs::symlink_metadata(&path)
+                .unwrap_or_else(|e| panic!("fresh_paths: cannot stat {}: {e}", path.display()));
+            if meta.modified().is_ok_and(|m| m > newer_than) {
+                fresh.push(path.clone());
+            }
+            if meta.is_dir() {
+                let entries = std::fs::read_dir(&path)
+                    .unwrap_or_else(|e| panic!("fresh_paths: cannot read {}: {e}", path.display()));
+                for entry in entries {
+                    let entry = entry.unwrap_or_else(|e| {
+                        panic!("fresh_paths: cannot read an entry of {}: {e}", path.display())
+                    });
+                    stack.push(entry.path());
                 }
             }
         }
+        fresh
     }
 
     /// Named probe fns (never temporaries) for the common stub set.
@@ -2344,6 +2356,28 @@ mod tests {
         };
 
         let recorder = Mutex::new(Vec::new());
+        // Gate 4 reads mtimes, so anything that writes into a backdated root
+        // before the sweep silently turns the next gate's reason into the
+        // idle one (#16232). Prove the fixture's own precondition here and
+        // name the writer's path, instead of letting a wrong-reason
+        // assertion report it. 104 is fresh by design; 109 is a symlink the
+        // pass never dates.
+        let backdated =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(old).unwrap());
+        for name in [
+            "loom-100-builder.aaaa",
+            "loom-101-builder.bbbb",
+            "loom-102-builder.cccc",
+            "loom-103-builder.dddd",
+            "loom-105-builder.ffff",
+            "loom-106-judge.1111",
+            "loom-107-judge.2222",
+            "loom-108-judge.3333",
+            "loom-110-judge.5555",
+        ] {
+            let fresh = fresh_paths(&base.join(name), backdated);
+            assert!(fresh.is_empty(), "{name} has paths newer than its backdate: {fresh:?}");
+        }
         let report = sweep(
             base,
             Some("acme/widgets"),

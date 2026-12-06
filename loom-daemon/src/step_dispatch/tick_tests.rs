@@ -63,15 +63,22 @@ pub(crate) fn forge() -> Vec<RestIssue> {
 }
 
 pub(crate) fn workspace(idx: usize, repo: &str, rows: &[RestIssue]) -> StepWorkspace {
-    workspace_cooling(idx, repo, rows, Default::default())
+    workspace_cooling(idx, repo, rows, Default::default(), "host-a")
 }
 
-/// [`workspace`] weighed against `cooldowns`, as the draw's query returns them.
+/// [`workspace`] weighed on `host_id` (#7456).
+fn workspace_on(idx: usize, repo: &str, rows: &[RestIssue], host_id: &str) -> StepWorkspace {
+    workspace_cooling(idx, repo, rows, Default::default(), host_id)
+}
+
+/// [`workspace`] weighed against `cooldowns` on `host_id`, as the draw's
+/// query returns them.
 fn workspace_cooling(
     idx: usize,
     repo: &str,
     rows: &[RestIssue],
     cooldowns: crate::step_dispatch::outcome_ledger::StepCooldowns,
+    host_id: &str,
 ) -> StepWorkspace {
     let pulls = rows
         .iter()
@@ -91,6 +98,7 @@ fn workspace_cooling(
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
         parked_roles: BTreeSet::new(),
+        host_id: host_id.to_string(),
         workspace_idx: idx,
         cooldowns,
     };
@@ -244,6 +252,72 @@ fn every_stage_gets_its_step_and_claimed_and_parked_items_are_skipped() {
     assert_eq!(record.repos.len(), 1);
     let replayed = replay_record(record).unwrap();
     assert_eq!(replayed.len(), 6);
+}
+
+/// #16248: an issue pinned to other hosts (#7456) never enters a tick's draw
+/// on this host — the spawner is never asked, so there is no claim flip, no
+/// lease record and no cooldown — and the skip is counted and on the record.
+/// A captain's offer cannot take it past the gate. On a host it names, it
+/// draws like any other issue.
+#[test]
+fn a_host_pinned_issue_is_never_drawn_on_another_host_and_drawn_on_a_named_one() {
+    let rows = vec![
+        row(1, &["loom:issue"], "<!-- loom:requires-host=loom-worker-2 -->", false),
+        row(2, &["loom:issue"], "", false),
+    ];
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(
+        vec![workspace_on(0, "acme/one", &rows, "loom-crew-7")],
+        limits(10),
+        &mut spawner,
+    );
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.report.skipped_host_constraint, 1);
+    let asked: Vec<(u32, StepRole)> = spawner.asked.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(asked, vec![(2, StepRole::Builder)]);
+    assert!(tick.report.queue.iter().all(|r| r.key.number != 1));
+    let record = tick.report.item_draw.as_ref().unwrap();
+    let skipped: Vec<_> = record
+        .excluded
+        .iter()
+        .filter(|e| e.reason == "host_constraint")
+        .map(|e| (e.repo.as_str(), e.skip_reason, e.count))
+        .collect();
+    assert_eq!(skipped, vec![("acme/one", PickSkipReason::HostConstraint, 1)]);
+    let depth = tick
+        .report
+        .depth
+        .iter()
+        .find(|d| d.repo == "acme/one")
+        .unwrap();
+    assert_eq!(depth.excluded.get("host_constraint"), Some(&1));
+
+    // An offer is taken from the pool, which the pinned issue never entered.
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with_offers(
+        vec![workspace_on(0, "acme/one", &rows, "loom-crew-7")],
+        limits(10),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut spawner,
+        &[Offer {
+            repo: "acme/one".into(),
+            item: 1,
+            role: StepRole::Builder,
+        }],
+    );
+    assert!(!spawner.asked.iter().any(|a| a.1 == 1), "an offer cannot skip the gate");
+    assert_eq!(tick.report.dispatched, 1);
+
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(
+        vec![workspace_on(0, "acme/one", &rows, "loom-worker-2")],
+        limits(10),
+        &mut spawner,
+    );
+    assert_eq!(tick.report.skipped_host_constraint, 0);
+    let asked: BTreeSet<(u32, StepRole)> = spawner.asked.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(asked, BTreeSet::from([(1, StepRole::Builder), (2, StepRole::Builder)]));
 }
 
 #[test]
@@ -709,6 +783,33 @@ fn the_tick_names_its_stop_and_budget() {
 #[test]
 fn a_missing_role_command_reads_as_workspace_commands_missing() {
     assert_eq!(disposition_of("workspace_commands_missing"), Qd::WorkspaceCommandsMissing);
+}
+
+/// #16709: a second-review Judge step refused because the draw admitted an
+/// excluded runtime (`runtime_excluded`) is a host constraint, like
+/// `runtime_rejected`: on a single-runtime host it waits for another runtime
+/// or host, and never counts as a dispatch error.
+#[test]
+fn a_runtime_excluded_refusal_is_a_host_constraint_not_an_error() {
+    assert_eq!(disposition_of("runtime_excluded"), Qd::HostConstraint);
+    assert_eq!(disposition_of("runtime_excluded"), disposition_of("runtime_rejected"));
+    assert_eq!(refusal_skip("runtime_excluded"), PickSkipReason::Quota);
+    let rows: Vec<RestIssue> = (1..=4)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, "runtime_excluded")),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.report.errors, 0, "an excluded runtime is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::HostConstraint)
+            && r.detail.as_deref() == Some("runtime_excluded")));
 }
 
 fn many(n: u32) -> Vec<RestIssue> {
@@ -1426,7 +1527,7 @@ fn a_tick_after_captain_cooldown_refusals_does_not_ask_about_them_again() {
         cooldowns.insert(*item, *role, now() + chrono::Duration::seconds(300));
     }
     let mut second = FakeSpawner::default();
-    let ws = workspace_cooling(0, "acme/one", &rows, cooldowns);
+    let ws = workspace_cooling(0, "acme/one", &rows, cooldowns, "host-a");
     let tick = run_with(vec![ws], limits(1), &mut second);
     assert!(
         second
@@ -1844,6 +1945,7 @@ fn doctor_workspace(
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
         parked_roles: BTreeSet::new(),
+        host_id: "host-a".into(),
         workspace_idx: idx,
         cooldowns,
     };
@@ -2087,6 +2189,7 @@ esac
                     build_backoff_engaged: false,
                     pool_exhausted_roles: BTreeSet::new(),
                     parked_roles: BTreeSet::new(),
+                    host_id: "host-a".into(),
                     cooldowns: Default::default(),
                 },
                 &ItemWeights::default(),

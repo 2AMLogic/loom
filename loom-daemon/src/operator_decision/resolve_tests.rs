@@ -1,7 +1,7 @@
 use super::*;
 use crate::comment_trust::TrustPolicy;
 use crate::forge_identity::FleetLogins;
-use crate::operator_decision::resolution::tests::body;
+use crate::operator_decision::resolution::tests::{body, graphql_history};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -14,6 +14,7 @@ struct State {
     comments: Vec<(u64, Value)>,
     /// The body's edit history, any order (the fallback sorts it).
     history: Vec<BodyEdit>,
+    permissions: HashMap<(String, String), String>,
     /// Author JSON stamped on a comment this fake posts.
     poster: Value,
     log: Vec<String>,
@@ -42,6 +43,13 @@ impl ResolveForge for Fake {
         let mut s = self.0.borrow_mut();
         s.log.push("history".into());
         Ok(s.history.clone())
+    }
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        self.0
+            .borrow()
+            .permissions
+            .get(&(repo.to_owned(), login.to_owned()))
+            .cloned()
     }
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
         let mut s = self.0.borrow_mut();
@@ -318,6 +326,22 @@ fn a_ruling_that_replaced_the_block_resolves_from_the_history() {
 }
 
 #[test]
+fn resolve_recovers_a_graphql_edit_by_a_repository_writer() {
+    let s = state(operator());
+    {
+        let mut state = s.borrow_mut();
+        state.view.body = ruled_body();
+        state.history = graphql_history("repo-writer", "User", &body("w"));
+        state
+            .permissions
+            .insert(("acme/widgets".into(), "repo-writer".into()), "write".into());
+    }
+    let o = run(&s, &req("keep"), &mut yes);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("VERIFIED=true"), "{}", o.out);
+}
+
+#[test]
 fn no_block_and_no_recoverable_history_refuses_naming_the_fix() {
     let s = state(operator());
     s.borrow_mut().view.body = "just a ruling, the block is gone".into();
@@ -567,6 +591,10 @@ impl ResolveForge for MultiRepoFake {
 
     fn body_history(&mut self, _: u64) -> Result<Vec<BodyEdit>, String> {
         Ok(Vec::new())
+    }
+
+    fn collaborator_permission(&mut self, _: &str, _: &str) -> Option<String> {
+        unreachable!("this forge returns an empty edit history")
     }
 
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
@@ -1580,5 +1608,339 @@ fn a_dispatched_marker_closes_the_attested_gate_too() {
     assert_eq!(check_dispatched(None), Ok(()));
     for v in UNATTENDED_ENV {
         assert_eq!(check_dispatched(Some(v)), Err(Unattended::Dispatched(v)));
+    }
+}
+
+// --- #16032: `--attended-session`, recording the session's ruling ---
+
+const ROUND_ID: &str = "20261126-r21";
+const QUESTION_ID: &str = "r21-od1";
+
+fn session() -> Session {
+    Session::new(ROUND_ID, QUESTION_ID).unwrap()
+}
+
+fn run_session(
+    s: &Rc<RefCell<MultiRepoState>>,
+    specs: &[(&str, u64, &str)],
+    effect: Effect,
+    release: bool,
+    session: &Session,
+) -> Out {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = resolve_session(
+        &mut multi_forge(s),
+        &policy(),
+        &SessionRequest {
+            items: multi_items(specs),
+            effect,
+            release,
+        },
+        session,
+        &mut o,
+        &mut e,
+    );
+    Out {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(e).unwrap(),
+    }
+}
+
+/// Every receipt on `issues` carries the session's round and question, and
+/// the gate's own verifier reads each one as the resolution it records.
+fn assert_session_receipts(
+    s: &Rc<RefCell<MultiRepoState>>,
+    issues: &[(&str, u64)],
+    session: &Session,
+) {
+    let st = s.borrow();
+    for (repo, issue) in issues {
+        let k = (repo.to_string(), *issue);
+        assert_eq!(st.comment_count(repo, *issue), 1, "{repo}#{issue}: one receipt");
+        let body = st.comments[&k][0]["body"].as_str().unwrap();
+        let r = parse_marker(body).unwrap();
+        assert_eq!(r.via, Some(session.via()), "{repo}#{issue}");
+        assert!(
+            body.contains(&format!("round `{ROUND_ID}`, question `{QUESTION_ID}`")),
+            "{body}"
+        );
+        let view = &st.views[&k];
+        let cur = current(repo, *issue, &view.title, &view.body).unwrap();
+        let read = verify(&Evidence {
+            current: Ok(cur),
+            candidates: candidates(&policy(), &st.comments[&k]),
+        });
+        assert!(
+            matches!(&read.status, Status::Resolved(v) if v.via == r.via && v.effect == r.effect),
+            "{repo}#{issue}: {:?}",
+            read.status
+        );
+        assert_eq!(
+            read.status.approves(),
+            r.effect == Effect::Proceed,
+            "{repo}#{issue}: only a proceed resolution opens the gate"
+        );
+    }
+}
+
+#[test]
+fn an_attended_session_records_a_batch_with_no_confirmation_and_releases() {
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let o = run_session(&s, ROUND, Effect::Proceed, true, &session());
+    assert_eq!(o.code, exit::OK, "{}", o.err);
+    for k in [
+        "ITEM=1/3",
+        "QUESTION=Reverse the documented cache design?",
+        "BATCH_ITEMS=3",
+        "BATCH_REVIEWED=3",
+        "VIA=attended-session",
+        format!("VIA_ROUND={ROUND_ID}").as_str(),
+        format!("VIA_QUESTION={QUESTION_ID}").as_str(),
+        "RECORDED=true",
+        "VERIFIED=true",
+        "RELEASED=true",
+        "BATCH_RECORDED=3",
+        "BATCH_FAILED=0",
+    ] {
+        assert!(o.out.contains(k), "{k} in {}", o.out);
+    }
+    assert!(!o.out.contains("DRY_RUN") && !o.out.contains("PREPARE"), "{}", o.out);
+    assert!(retry_block(&o.out).is_none(), "{}", o.out);
+    // The session's ids never reuse the review block's per-item `QUESTION=`.
+    assert!(
+        !o.out
+            .lines()
+            .any(|l| l.starts_with("ROUND=") || l.starts_with("QUESTION=r")),
+        "{}",
+        o.out
+    );
+    {
+        let st = s.borrow();
+        for (repo, issue) in ROUND_ISSUES {
+            assert!(!st.is_held(repo, *issue), "{repo}#{issue} still held");
+        }
+        assert_eq!(st.log.iter().filter(|l| l.starts_with("post:")).count(), 3);
+        assert_eq!(st.log.iter().filter(|l| l.starts_with("remove:")).count(), 3);
+    }
+    assert_session_receipts(&s, ROUND_ISSUES, &session());
+}
+
+#[test]
+fn an_attended_session_records_a_single_item() {
+    let s = MultiRepoState::with_issues(&ROUND_ISSUES[..1], operator());
+    let o = run_session(&s, &ROUND[..1], Effect::Proceed, true, &session());
+    assert_eq!(o.code, exit::OK, "{}", o.err);
+    assert!(
+        o.out.contains("VIA=attended-session") && o.out.contains("RELEASED=true"),
+        "{}",
+        o.out
+    );
+    assert!(!s.borrow().is_held(ROUND[0].0, ROUND[0].1));
+    assert_session_receipts(&s, &ROUND_ISSUES[..1], &session());
+}
+
+#[test]
+fn a_session_run_honours_the_effect_and_needs_release_to_release() {
+    for (effect, release) in [(Effect::Defer, false), (Effect::Reject, false)] {
+        let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+        let o = run_session(&s, ROUND, effect, release, &session());
+        assert_eq!(o.code, exit::OK, "{}", o.err);
+        assert!(o.out.contains("RELEASE=false") && !o.out.contains("RELEASED="), "{}", o.out);
+        assert!(s.borrow().log.iter().all(|l| !l.starts_with("remove:")));
+        assert_session_receipts(&s, ROUND_ISSUES, &session());
+    }
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let o = run_session(&s, ROUND, Effect::Reject, true, &session());
+    assert_eq!(o.code, exit::USAGE, "--release needs --effect proceed");
+    assert!(s.borrow().log.is_empty(), "{:?}", s.borrow().log);
+}
+
+#[test]
+fn a_session_retry_of_a_standing_resolution_records_nothing_new() {
+    // The terminal path recorded `keep` on acme/alpha#812; the session
+    // resolving the same choice again is `RECORDED=already`, not a second
+    // receipt, and its hold still releases.
+    let s = MultiRepoState::with_issues(&ROUND_ISSUES[..1], operator());
+    let term = run_multi_batch(
+        &s,
+        &BatchRequest {
+            items: multi_items(&ROUND[..1]),
+            effect: Effect::Proceed,
+            release: false,
+            dry_run: false,
+        },
+        &mut yes,
+    );
+    assert_eq!(term.code, exit::OK, "{}", term.err);
+    let o = run_session(&s, &ROUND[..1], Effect::Proceed, true, &session());
+    assert_eq!(o.code, exit::OK, "{}", o.err);
+    assert!(o.out.contains("RECORDED=already"), "{}", o.out);
+    assert!(o.out.contains("RELEASED=true"), "{}", o.out);
+    assert_eq!(s.borrow().comment_count(ROUND[0].0, ROUND[0].1), 1);
+    assert_eq!(
+        s.borrow()
+            .log
+            .iter()
+            .filter(|l| l.starts_with("post:"))
+            .count(),
+        1
+    );
+}
+
+/// A forge whose body for `drift` changes after its first read: a concurrent
+/// edit between the review and the record.
+struct DriftingFake {
+    inner: MultiRepoFake,
+    drift: &'static str,
+    reads: Rc<RefCell<HashMap<String, usize>>>,
+}
+
+impl ResolveForge for DriftingFake {
+    fn repo(&mut self) -> Result<String, String> {
+        self.inner.repo()
+    }
+    fn view(&mut self, issue: u64) -> Result<IssueView, String> {
+        let mut v = self.inner.view(issue)?;
+        if self.inner.repo == self.drift {
+            let mut reads = self.reads.borrow_mut();
+            let seen = reads
+                .entry(format!("{}#{issue}", self.inner.repo))
+                .or_default();
+            *seen += 1;
+            if *seen > 1 {
+                v.body = v.body.replace("Remove it.", "Remove it and more.");
+            }
+        }
+        Ok(v)
+    }
+    fn comments(&mut self, issue: u64) -> Result<Vec<Value>, String> {
+        self.inner.comments(issue)
+    }
+    fn body_history(&mut self, issue: u64) -> Result<Vec<BodyEdit>, String> {
+        self.inner.body_history(issue)
+    }
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        self.inner.collaborator_permission(repo, login)
+    }
+    fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
+        self.inner.post_comment(issue, b)
+    }
+    fn remove_label(&mut self, issue: u64, l: &str) -> Result<(), String> {
+        self.inner.remove_label(issue, l)
+    }
+}
+
+#[test]
+fn a_session_run_rereads_each_item_and_refuses_one_that_changed() {
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let reads = Rc::new(RefCell::new(HashMap::new()));
+    let mut forge_for = |repo: &str| -> Box<dyn ResolveForge> {
+        Box::new(DriftingFake {
+            inner: MultiRepoFake {
+                repo: repo.to_string(),
+                state: s.clone(),
+            },
+            drift: "acme/beta",
+            reads: reads.clone(),
+        })
+    };
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = resolve_session(
+        &mut forge_for,
+        &policy(),
+        &SessionRequest {
+            items: multi_items(ROUND),
+            effect: Effect::Proceed,
+            release: true,
+        },
+        &session(),
+        &mut o,
+        &mut e,
+    );
+    let o = Out {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(e).unwrap(),
+    };
+    assert_eq!(o.code, exit::REFUSED, "{}", o.err);
+    assert!(o.err.contains("changed after you reviewed"), "{}", o.err);
+    assert!(
+        o.out.contains("BATCH_REVIEWED=3") && o.out.contains("BATCH_RECORDED=2"),
+        "{}",
+        o.out
+    );
+    assert!(o.out.contains("BATCH_FAILED=1"), "{}", o.out);
+    let st = s.borrow();
+    assert_eq!(st.comment_count("acme/beta", 26), 0, "the changed item records nothing");
+    assert!(st.is_held("acme/beta", 26), "and keeps its hold");
+    assert!(!st.is_held("acme/alpha", 812) && !st.is_held("acme/gamma", 101));
+    drop(st);
+    assert_session_receipts(&s, &[("acme/alpha", 812), ("acme/gamma", 101)], &session());
+}
+
+#[test]
+fn a_session_retry_block_keeps_the_session_flags() {
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    s.borrow_mut()
+        .next_post_errors
+        .insert(("acme/gamma".into(), 101), "HTTP 502 bad gateway".into());
+    let o = run_session(&s, ROUND, Effect::Proceed, true, &session());
+    assert_eq!(o.code, exit::FORGE, "{}", o.err);
+    let block = retry_block(&o.out).expect("the failed item is retried");
+    assert!(
+        block.contains(&format!(
+            "#   loom-daemon operator-decision resolve --from retry.txt --effect proceed --release \
+             --attended-session --round {ROUND_ID} --question {QUESTION_ID}"
+        )),
+        "{block}"
+    );
+    assert_eq!(parse_items(&block).unwrap(), multi_items(&[("acme/gamma", 101, "keep")]));
+    assert!(!block.contains("--prepare"), "a session retry prepares nothing: {block}");
+}
+
+#[test]
+fn a_session_run_with_nothing_reviewed_records_nothing() {
+    let s = MultiRepoState::with_issues(&[("acme/alpha", 812)], operator());
+    let o = run_session(&s, &[("acme/alpha", 812, "ghost")], Effect::Proceed, true, &session());
+    assert_eq!(o.code, exit::REFUSED);
+    assert!(!o.out.contains("VIA="), "no session line when nothing was reviewed: {}", o.out);
+    assert!(o.err.contains("ghost"), "{}", o.err);
+    assert!(s.borrow().log.is_empty(), "{:?}", s.borrow().log);
+}
+
+#[test]
+fn every_dispatched_marker_closes_the_session_gate() {
+    // `run_resolve_session` gates on `require_not_dispatched`, which is this
+    // leg over the process environment: each marker refuses the session.
+    for v in UNATTENDED_ENV {
+        assert_eq!(
+            check_dispatched(Some(v)),
+            Err(Unattended::Dispatched(v)),
+            "{v} must refuse --attended-session"
+        );
+    }
+}
+
+#[test]
+fn session_ids_are_trimmed_and_validated() {
+    let s = Session::new(" 20261126-r21 ", "\tr21-od1\n").unwrap();
+    assert_eq!((s.round.as_str(), s.question.as_str()), (ROUND_ID, QUESTION_ID));
+    assert_eq!(
+        s.via(),
+        Via::AttendedSession {
+            round: ROUND_ID.into(),
+            question: QUESTION_ID.into()
+        }
+    );
+    assert_eq!(
+        s.flags(),
+        format!(" --attended-session --round {ROUND_ID} --question {QUESTION_ID}")
+    );
+    for bad in ["", "  ", "r21 od1", "r21-->x", "a=b", "é"] {
+        let err = Session::new(bad, "q").unwrap_err();
+        assert!(err.contains("round") && err.contains("not a valid round id"), "{bad:?}: {err}");
+        let err = Session::new("r", bad).unwrap_err();
+        assert!(err.contains("not a valid question id"), "{bad:?}: {err}");
     }
 }

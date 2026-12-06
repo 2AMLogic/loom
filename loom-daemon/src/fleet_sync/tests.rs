@@ -448,15 +448,13 @@ fn plan_from(
     cache: &Path,
     registered: &[Registered],
 ) -> anyhow::Result<crate::fleet_store::roster::Plan> {
-    roster_pass(
-        forge,
-        cache,
-        &location(),
+    let loaded = fetch::load(forge, cache, &location(), Policy::FailClosed, Utc::now())?;
+    plan_snapshot(
+        &loaded.snapshot,
         Path::new("/home/op"),
         registered,
         &|p: &Path| p.to_path_buf(),
         &|_: &Path| true,
-        Utc::now(),
     )
 }
 
@@ -466,7 +464,7 @@ fn roster_drift_is_reported_without_applying_by_default() {
     let cache = tempfile::tempdir().expect("cache");
     let plan = plan_from(&forge, cache.path(), &[]).expect("plan");
     let mut applied: Vec<String> = Vec::new();
-    let pass = summarize_roster(&plan, false, &mut |c| {
+    let pass = roster_clone::summarize(&plan, false, &roster_clone::Clones::off(), &mut |c| {
         applied.push(roster::describe(c));
         Ok(())
     });
@@ -483,7 +481,7 @@ fn auto_apply_applies_every_appliable_change() {
     // Registered at the wrong weight -> one SetWeight change.
     let plan = plan_from(&forge, cache.path(), &[registered("/srv/src/app", 100)]).expect("plan");
     let mut applied: Vec<String> = Vec::new();
-    let pass = summarize_roster(&plan, true, &mut |c| {
+    let pass = roster_clone::summarize(&plan, true, &roster_clone::Clones::off(), &mut |c| {
         applied.push(roster::describe(c));
         Ok(())
     });
@@ -494,22 +492,70 @@ fn auto_apply_applies_every_appliable_change() {
 }
 
 #[test]
+fn origin_authority_expires_on_a_skipped_or_failed_roster_read() {
+    let scratch = tempfile::tempdir().unwrap();
+    let inputs = PassInputs {
+        workspace: scratch.path().join("workspace"),
+        location: location(),
+        host: "build-1".to_owned(),
+        cache: scratch.path().join("cache"),
+        interval: Duration::from_secs(60),
+        auto_apply: AutoApply::default(),
+        clones: roster_clone::CloneConfig::default(),
+    };
+    let mut files = sample_files();
+    let mut compiled = sample_compiled();
+    compiled["root"] = json!(scratch.path());
+    compiled["repos"][0]["remote"] = json!("git@github.com:acme/app.git");
+    files.insert("fleet.json".to_owned(), compiled.to_string());
+    let forge = FakeForge::new(files);
+    let run = |cached, registry| {
+        roster_half(
+            &inputs,
+            &forge,
+            &ConfigPass {
+                cached,
+                ..Default::default()
+            },
+            (Mode::Check, Mode::Check, false),
+            Utc::now(),
+            || Ok(registry),
+        )
+        .0
+    };
+    let registry = scratch.path().join("registry.json");
+    let live = run(false, registry.clone());
+    assert_eq!(
+        live.expected_origins
+            .get(&scratch.path().join("app"))
+            .map(String::as_str),
+        Some("https://github.com/acme/app.git"),
+        "{live:?}"
+    );
+    let skipped = run(true, registry);
+    assert!(skipped.skipped.is_some());
+    assert!(skipped.expected_origins.is_empty());
+    let failed = run(false, scratch.path().to_path_buf()); // reading a directory as JSON fails
+    assert!(failed.error.is_some());
+    assert!(failed.expected_origins.is_empty());
+}
+
+#[test]
 fn a_missing_clone_is_counted_unapplied_and_never_applied() {
     let forge = FakeForge::new(sample_files());
     let cache = tempfile::tempdir().expect("cache");
-    let plan = roster_pass(
-        &forge,
-        cache.path(),
-        &location(),
+    let loaded = fetch::load(&forge, cache.path(), &location(), Policy::FailClosed, Utc::now())
+        .expect("load");
+    let plan = plan_snapshot(
+        &loaded.snapshot,
         Path::new("/home/op"),
         &[],
         &|p: &Path| p.to_path_buf(),
         &|_: &Path| false, // nothing is cloned
-        Utc::now(),
     )
     .expect("plan");
     let mut applied = 0usize;
-    let pass = summarize_roster(&plan, true, &mut |_| {
+    let pass = roster_clone::summarize(&plan, true, &roster_clone::Clones::off(), &mut |_| {
         applied += 1;
         Ok(())
     });

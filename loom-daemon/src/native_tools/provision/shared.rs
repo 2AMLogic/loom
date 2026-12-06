@@ -56,14 +56,15 @@ const LAYOUT: &str = "opencode-bindings-v1";
 
 /// The key a binding tree is stored under: a digest over the layout tag and
 /// every provisioned byte, length-prefixed so no two inputs can collide by
-/// concatenation.
-#[must_use]
-pub(super) fn binding_key() -> String {
+/// concatenation. `manifest` is the exact [`super::plugin_manifest`] a launch
+/// resolved, so a host whose CLI pins a different plugin version than the
+/// image gets its own tree rather than reading the image's as its own.
+pub(super) fn binding_key(manifest: &str) -> String {
     let mut hasher = Sha256::new();
     for part in [
         LAYOUT.as_bytes(),
         include_str!("../opencode.mjs").as_bytes(),
-        super::OPENCODE_PLUGIN_MANIFEST.as_bytes(),
+        manifest.as_bytes(),
     ] {
         hasher.update(part.len().to_le_bytes());
         hasher.update(part);
@@ -72,14 +73,14 @@ pub(super) fn binding_key() -> String {
 }
 
 /// The `OPENCODE_CONFIG_DIR` this launch should use: a tree shared by every
-/// launch of `workspace` that provisions the same bindings.
+/// launch of `workspace` that provisions the same `manifest`.
 ///
 /// # Errors
 ///
 /// Propagates a filesystem failure, including a tree that cannot be made
 /// 0700-private and a publication that neither succeeded nor found a peer's.
-pub(super) fn opencode_config_dir(workspace: &Path) -> Result<PathBuf> {
-    let key = binding_key();
+pub(super) fn opencode_config_dir(workspace: &Path, manifest: &str) -> Result<PathBuf> {
+    let key = binding_key(manifest);
     let entry = workspace.join(super::reap::BINDINGS).join(&key);
     if !entry.is_dir() {
         let lock = workspace.join(format!(".binding-{key}.lock"));
@@ -87,26 +88,58 @@ pub(super) fn opencode_config_dir(workspace: &Path) -> Result<PathBuf> {
         // wrong result — `publish`'s rename decides who wins.
         let _lock = MkdirLock::try_acquire(&lock, LOCK_STALE).ok().flatten();
         if !entry.is_dir() {
-            publish(workspace, &entry)?;
+            publish(workspace, &entry, manifest)?;
         }
     }
     let config_dir = entry.join("opencode");
     // Idempotent (a matching file is not rewritten), and the self-heal for a
     // tree an operator or a half-finished install left incomplete.
-    super::write_opencode_bindings(&config_dir)?;
+    super::write_opencode_bindings(&config_dir, manifest)?;
     super::reap::mark_used(&entry);
     Ok(config_dir)
 }
 
+/// Whether the CLI's installer would find `config_dir` already satisfied —
+/// the two conditions its `Npm.install` checks before it resolves anything
+/// against the registry (read from the pinned 1.18.31 bundle, #16377): a
+/// `node_modules/` is present, and every dependency `package.json` names is
+/// named in the lockfile's root entry. `pin` is checked too: a tree the
+/// installer filled with another version (the image pin against an older host
+/// CLI) is not a warm tree for this manifest, and must be reconciled online
+/// rather than seeded as if it were.
+pub(super) fn installed(config_dir: &Path, pin: &str) -> bool {
+    let Ok(plugin) = fs::read(config_dir.join("node_modules/@opencode-ai/plugin/package.json"))
+    else {
+        return false;
+    };
+    let Ok(lock) = fs::read(config_dir.join("package-lock.json")) else {
+        return false;
+    };
+    let (Ok(plugin), Ok(lock)) = (
+        serde_json::from_slice::<serde_json::Value>(&plugin),
+        serde_json::from_slice::<serde_json::Value>(&lock),
+    ) else {
+        return false;
+    };
+    plugin.get("version").and_then(serde_json::Value::as_str) == Some(pin)
+        && lock
+            .get("packages")
+            .and_then(|packages| packages.get(""))
+            .and_then(|root| root.get("dependencies"))
+            .and_then(|deps| deps.get("@opencode-ai/plugin"))
+            .and_then(serde_json::Value::as_str)
+            == Some(pin)
+}
+
 /// Build the tree in a private staging directory and move it into place with a
 /// single `rename`.
-fn publish(workspace: &Path, entry: &Path) -> Result<()> {
+fn publish(workspace: &Path, entry: &Path, manifest: &str) -> Result<()> {
     state::private_directory(&workspace.join(super::reap::BINDINGS))?;
     let staging = workspace.join(super::reap::STAGING);
     state::private_directory(&staging)?;
     let staged = staging.join(uuid::Uuid::new_v4().to_string());
     state::private_directory(&staged)?;
-    if let Err(error) = super::write_opencode_bindings(&staged.join("opencode")) {
+    if let Err(error) = super::write_opencode_bindings(&staged.join("opencode"), manifest) {
         // Never leave a half-built tree where the reaper has to age it out.
         let _ = fs::remove_dir_all(&staged);
         return Err(error);

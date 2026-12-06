@@ -24,6 +24,8 @@ fn item(issue: Option<u32>, pr: Option<u32>, verdict: Verdict, lane: Lane) -> It
         hold_auth: None,
         pr_review: false,
         operator_hold_issue: None,
+        inputs: None,
+        second_review: None,
     }
 }
 
@@ -31,9 +33,23 @@ fn step_input(issue: u32, step: Step, labels: &[&str], created: &str) -> DrawInp
     DrawInput {
         item: item(Some(issue), None, Verdict::Step(step), Lane::Normal),
         labels: labels.iter().map(|l| (*l).to_string()).collect(),
+        host_constraint: HostConstraint::default(),
         created_at: Some(t(created)),
         stage_entry: None,
     }
+}
+
+/// [`step_input`] pinned to `hosts` through the body-marker convention, as
+/// the gather reads it off a row (#7456).
+fn pinned_input(issue: u32, step: Step, hosts: &[&str]) -> DrawInput {
+    let markers: Vec<String> = hosts
+        .iter()
+        .map(|h| format!("<!-- loom:requires-host={h} -->"))
+        .collect();
+    let mut input = step_input(issue, step, &[], "2026-10-01T00:00:00Z");
+    input.host_constraint =
+        crate::host_affinity::host_constraint::<&str>(&[], Some(&markers.join("\n")));
+    input
 }
 
 fn ctx() -> WeighContext {
@@ -42,9 +58,16 @@ fn ctx() -> WeighContext {
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
         parked_roles: BTreeSet::new(),
+        host_id: "host-a".into(),
         workspace_idx: 0,
         cooldowns: Default::default(),
     }
+}
+
+fn on_host(host_id: &str) -> WeighContext {
+    let mut c = ctx();
+    c.host_id = host_id.into();
+    c
 }
 
 fn key(tick_counter: u64) -> SeedKey {
@@ -137,6 +160,7 @@ fn passes_backoff_and_exhausted_pools_are_excluded_and_counted() {
         inputs.push(DrawInput {
             item: item(Some(n), None, Verdict::Pass(reason), Lane::Normal),
             labels: Vec::new(),
+            host_constraint: HostConstraint::default(),
             created_at: None,
             stage_entry: None,
         });
@@ -264,6 +288,119 @@ fn a_parked_review_lane_excludes_judge_and_doctor_but_not_a_red_main_fix() {
     assert_eq!(w.excluded.get(&Exclusion::ReviewLaneParked), Some(&1));
 }
 
+/// #16248 (AC4): an issue whose body names `loom-worker-2` is excluded on a
+/// host whose identity is `loom-crew-7`, and drawn on `loom-worker-2` — the
+/// retired finder's step 0b (#7456), on the step engine's weighing.
+#[test]
+fn a_host_pinned_item_is_excluded_off_its_host_and_drawn_on_it() {
+    let pinned = pinned_input(2, Step::Builder, &["loom-worker-2"]);
+    let elsewhere = step_input(1, Step::Builder, &[], "2026-10-01T00:00:00Z");
+
+    let w = weigh(
+        &[elsewhere.clone(), pinned.clone()],
+        &on_host("loom-crew-7"),
+        &ItemWeights::default(),
+    );
+    assert_eq!(w.excluded.get(&Exclusion::HostConstraint), Some(&1));
+    assert_eq!(Exclusion::HostConstraint.as_str(), "host_constraint");
+    let pooled: Vec<u32> = w.pool.iter().map(Candidate::target).collect();
+    assert_eq!(pooled, vec![1], "the pinned issue is not in the pool on loom-crew-7");
+    let skipped: Vec<_> = w
+        .excluded_items
+        .iter()
+        .filter(|e| e.exclusion == Exclusion::HostConstraint)
+        .map(|e| (e.item.issue, e.gate_until))
+        .collect();
+    assert_eq!(skipped, vec![(Some(2), None)], "no per-item gate: nothing lifts it here");
+
+    let w = weigh(&[elsewhere, pinned], &on_host("loom-worker-2"), &ItemWeights::default());
+    let pooled: Vec<u32> = w.pool.iter().map(Candidate::target).collect();
+    assert_eq!(pooled, vec![1, 2]);
+    assert!(w.excluded.is_empty());
+}
+
+/// The constraint is checked before every other gate, as step 0b did
+/// (#7456): a pinned item on the wrong host is `host_constraint`, whatever
+/// else holds it. An item that passes keeps its pass reason: no draw could
+/// have claimed it either way, and the pass counts feed the depth.
+#[test]
+fn the_host_constraint_is_checked_before_every_other_gate_and_after_the_verdict() {
+    let mut judge = pinned_input(1, Step::Judge, &["loom-worker-2"]);
+    judge.item.pr = Some(1);
+    let mut blocked = pinned_input(3, Step::Builder, &["loom-worker-2"]);
+    blocked.item.verdict = Verdict::Pass(PassReason::Blocked);
+    let inputs = [
+        pinned_input(2, Step::Builder, &["loom-worker-2"]),
+        judge,
+        blocked,
+        pinned_input(4, Step::Curator, &["loom-worker-2"]),
+    ];
+    let mut c = on_host("loom-crew-7");
+    c.cooldowns
+        .insert(2, StepRole::Builder, now() + chrono::Duration::hours(1));
+    c.pool_exhausted_roles
+        .insert(Step::Curator.role().to_string());
+    c.parked_roles = super::super::review_lane_park::parked_roles(true);
+    c.build_backoff_engaged = true;
+    let w = weigh(&inputs, &c, &ItemWeights::default());
+    assert_eq!(w.excluded.get(&Exclusion::HostConstraint), Some(&3));
+    assert_eq!(
+        w.excluded.keys().copied().collect::<Vec<_>>(),
+        vec![
+            Exclusion::Pass(PassReason::Blocked),
+            Exclusion::HostConstraint
+        ]
+    );
+    assert!(w.pool.is_empty());
+
+    // On a host the constraint names, every other gate applies as before.
+    let mut c = on_host("loom-worker-2");
+    c.cooldowns
+        .insert(2, StepRole::Builder, now() + chrono::Duration::hours(1));
+    c.pool_exhausted_roles
+        .insert(Step::Curator.role().to_string());
+    c.parked_roles = super::super::review_lane_park::parked_roles(true);
+    let w = weigh(&inputs, &c, &ItemWeights::default());
+    assert!(!w.excluded.contains_key(&Exclusion::HostConstraint));
+    assert_eq!(w.excluded.get(&Exclusion::CoolingDown), Some(&1));
+    assert_eq!(w.excluded.get(&Exclusion::ReviewLaneParked), Some(&1));
+    assert_eq!(w.excluded.get(&Exclusion::PoolExhausted), Some(&1));
+    assert_eq!(w.excluded.get(&Exclusion::Pass(PassReason::Blocked)), Some(&1));
+}
+
+/// Both conventions, ORed with any-of semantics, as the finder read them: the
+/// label and the body marker union into one set, either named host matches,
+/// and no declaration runs anywhere — zero behaviour change.
+#[test]
+fn the_label_and_body_conventions_match_any_named_host_and_nothing_else() {
+    let mut both =
+        step_input(1, Step::Builder, &["loom:host:loom-worker-1"], "2026-10-01T00:00:00Z");
+    both.host_constraint = crate::host_affinity::host_constraint(
+        &["loom:host:loom-worker-1".to_string()],
+        Some("## Task\n\n<!-- loom:requires-host=loom-worker-2 -->\n"),
+    );
+    assert_eq!(
+        both.host_constraint.required,
+        BTreeSet::from(["loom-worker-1".to_string(), "loom-worker-2".to_string()])
+    );
+    for (host_id, pooled) in [
+        ("loom-worker-1", true),
+        ("loom-worker-2", true),
+        ("loom-crew-7", false),
+    ] {
+        let w = weigh(&[both.clone()], &on_host(host_id), &ItemWeights::default());
+        assert_eq!(w.pool.len(), usize::from(pooled), "host_id={host_id}");
+        assert_eq!(w.excluded.contains_key(&Exclusion::HostConstraint), !pooled);
+    }
+    let w = weigh(
+        &[step_input(2, Step::Builder, &[], "2026-10-01T00:00:00Z")],
+        &on_host("any-host-at-all"),
+        &ItemWeights::default(),
+    );
+    assert_eq!(w.pool.len(), 1);
+    assert!(w.excluded.is_empty());
+}
+
 #[test]
 fn the_vi_cap_demotes_across_stages_before_weighting() {
     // Two very-important items at different stages: the older live one
@@ -285,6 +422,7 @@ fn the_vi_cap_demotes_across_stages_before_weighting() {
     let blocked = DrawInput {
         item: item(Some(9), None, Verdict::Pass(PassReason::Blocked), Lane::Normal),
         labels: vec!["loom:blocked".into(), "loom:very-important".into()],
+        host_constraint: HostConstraint::default(),
         created_at: Some(t("2026-08-01T00:00:00Z")),
         stage_entry: None,
     };

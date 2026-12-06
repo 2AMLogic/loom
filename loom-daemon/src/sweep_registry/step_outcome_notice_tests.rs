@@ -16,6 +16,7 @@ fn run(class: OutcomeClass, reason: &str, sweep: &str) -> StepRun {
         ran_for: Duration::from_secs(600),
         failure_class: None,
         attempt: None,
+        inputs: None,
     }
 }
 
@@ -240,6 +241,8 @@ fn with_attempt(
         ran_for: Duration::from_secs(secs),
         log: log.into(),
         launch_rejected: false,
+        memory_ceiling: None,
+        runtime: None,
     });
     run
 }

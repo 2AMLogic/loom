@@ -82,6 +82,82 @@ pub struct AttemptEvidence {
     /// ([`super::capture::never_started_reason`] answered `launch_rejected`):
     /// the coarse launch rejection, when no typed reason was reported.
     pub launch_rejected: bool,
+    /// The step died at its scope's memory ceiling (#16273): the scope's
+    /// peak, limit and `memory.events` at the death, read by the end
+    /// ([`super::capture::step_memory_ceiling`]). The ledger names the
+    /// ceiling and the peak from it, in its reason and in the park comment.
+    pub memory_ceiling: Option<crate::ram_peaks::ScopeMemory>,
+    /// The runtime the step's launch reported (`# LOOM_RUNTIME_RESOLVED`):
+    /// which route the attempt ran on. `None` when none was reported, so a
+    /// launch that never started is attributed to no route (#16802).
+    pub runtime: Option<String>,
+}
+
+/// Why a step's launch was refused by its provider, as its exit-time
+/// feedback classified it (#13966, #16599). One value, and every token the
+/// ledger, the captain, the lease reap and the role attempt record for it
+/// comes from here, so no two of them can disagree about one step. The
+/// step's `loom.sweep` close reads the same value (`span::step_failure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderRefusal {
+    /// The seat's allowance is used up to its reset: the launch died on an
+    /// empty credential (#13966).
+    Exhausted,
+    /// The provider's transient request limit ended the launch — the
+    /// harness retried it and never recovered (#16599).
+    RateLimited,
+}
+
+impl ProviderRefusal {
+    /// The word the daemon log and the failure detail carry.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exhausted => "exhausted",
+            Self::RateLimited => "rate-limited",
+        }
+    }
+
+    /// The ledger's refusal reason ([`crate::step_dispatch::outcome_ledger`]):
+    /// an uncharged refusal for both.
+    #[must_use]
+    pub fn ledger_reason(self) -> &'static str {
+        match self {
+            Self::Exhausted => crate::step_dispatch::outcome_ledger::PROVIDER_EXHAUSTED,
+            Self::RateLimited => crate::step_dispatch::outcome_ledger::RATE_LIMITED,
+        }
+    }
+
+    /// The captain release outcome ([`crate::fleet_dispatch::table`]): the
+    /// row ends and nothing is held.
+    #[must_use]
+    pub fn release_outcome(self) -> &'static str {
+        match self {
+            Self::Exhausted => crate::fleet_dispatch::table::PROVIDER_EXHAUSTED_OUTCOME,
+            Self::RateLimited => crate::fleet_dispatch::table::RATE_LIMITED_OUTCOME,
+        }
+    }
+
+    /// The lease reap reason ([`crate::pr_lease_reap`]): the run died on the
+    /// provider, not on the PR.
+    #[must_use]
+    pub fn reap_reason(self) -> &'static str {
+        match self {
+            Self::Exhausted => crate::pr_lease_reap::REASON_PROVIDER_EXHAUSTED,
+            Self::RateLimited => crate::pr_lease_reap::REASON_RATE_LIMITED,
+        }
+    }
+
+    /// The role attempt's failure site
+    /// ([`crate::observability::lifecycle::step`]).
+    #[must_use]
+    pub fn step_site(self) -> crate::observability::lifecycle::step::StepSite {
+        use crate::observability::lifecycle::step;
+        match self {
+            Self::Exhausted => step::PROVIDER_EXHAUSTED,
+            Self::RateLimited => step::RATE_LIMITED,
+        }
+    }
 }
 
 /// One ended step.
@@ -95,10 +171,12 @@ pub struct EndedStep {
     pub ran_for: Duration,
     /// Killed at its role's timeout.
     pub timed_out: bool,
-    /// The exit-time provider feedback classified its failure `Exhausted`
-    /// (#13966): the launch died on an empty api-key seat, so the ledger
-    /// records a refusal (`provider_exhausted`), never a run or a cooldown.
-    pub provider_exhausted: bool,
+    /// The exit-time provider feedback classified the launch's failure as a
+    /// provider refusal (#13966, #16599): the launch died on its api-key
+    /// seat, so the ledger records a refusal, never a run or a cooldown.
+    /// Whether the model was reached first does not matter — the provider,
+    /// not the item, ended the run.
+    pub provider_refusal: Option<ProviderRefusal>,
     /// The launcher's own typed preflight-rejection reason for THIS attempt
     /// (#14634): a `preflight_<stage>` token from the worker launcher's
     /// per-spawn socket (or the coarse `preflight_rejected`), accepted only

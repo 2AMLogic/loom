@@ -451,7 +451,14 @@ fn resolution_evidence(
             } else {
                 match graphql_body_history(repo, issue, repo_root) {
                     Some(history) => {
-                        current_with_history(repo, n, title, raw_body, &history, policy)
+                        current_with_history(repo, n, title, raw_body, &history, policy, |login| {
+                            crate::cli::collaborator_permission(
+                                "premise.permission",
+                                repo,
+                                login,
+                                repo_root,
+                            )
+                        })
                     }
                     None => Err(
                         "the issue body carries no ```decision block and its edit history could \

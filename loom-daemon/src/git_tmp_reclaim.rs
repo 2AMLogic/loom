@@ -133,10 +133,9 @@ pub fn read_config(repo_root: &Path) -> GitTmpReclaimConfig {
 /// Resolve whether the pass runs — **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &GitTmpReclaimConfig) -> bool {
-    if let Ok(v) = std::env::var(GIT_TMP_RECLAIM_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(GIT_TMP_RECLAIM_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the grace period (minutes) — **env > config > default**, never
@@ -215,20 +214,10 @@ pub fn is_tmp_debris_path(objects_dir: &Path, path: &Path) -> bool {
 /// the directory does not exist — the caller skips the repo.
 #[must_use]
 pub fn resolve_common_dir(repo_root: &Path) -> Option<PathBuf> {
-    let out =
-        crate::cmd_out::run("git", &["rev-parse", "--git-common-dir"], repo_root, GIT_TIMEOUT);
-    let output = out.ok_output()?;
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(raw);
-    let abs = if path.is_absolute() {
-        path
-    } else {
-        repo_root.join(path)
-    };
-    abs.canonicalize().ok().filter(|p| p.is_dir())
+    crate::git_utils::git_common_dir_bounded(repo_root, GIT_TIMEOUT)?
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir())
 }
 
 /// The directories a live `git` process may be working in for this object

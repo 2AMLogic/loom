@@ -21,8 +21,8 @@ pub(crate) use group_drain::{GroupDrain, PendingGroupReap};
 pub const DEFAULT_REAPER_INTERVAL_SECS: u64 = 30;
 
 /// Environment variable for overriding the reaper interval. Naming follows
-/// the existing `LOOM_*` conventions in `main.rs` (e.g., `LOOM_CLAIM_TTL_SECS`,
-/// `LOOM_WORKSPACE`, `LOOM_SOCKET_PATH`).
+/// the existing `LOOM_*` conventions in `main.rs` (e.g., `LOOM_WORKSPACE`,
+/// `LOOM_SOCKET_PATH`).
 pub const REAPER_INTERVAL_ENV: &str = "LOOM_SWEEP_REAPER_INTERVAL_SECS";
 
 /// Retention window after a sweep terminates before it is garbage-collected
@@ -82,10 +82,7 @@ pub(crate) const REAP_GH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// (`0`/`false`/`no`/`off`, case-insensitive). Any other value — or the var
 /// being unset — keeps the wrapper on.
 pub(crate) fn wrapper_dispatch_enabled() -> bool {
-    match std::env::var("LOOM_USE_WRAPPER") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on("LOOM_USE_WRAPPER")
 }
 
 /// Resolve the per-call reaper `gh` timeout (Issue #3973): the
@@ -1101,12 +1098,21 @@ impl SweepRegistry {
                             // alongside the phase. Best-effort: an unreadable
                             // log yields `None`, exactly like a clean exit.
                             let log_path = self.entries.get(&sweep_id).map(|i| i.log_path.clone());
+                            // #16273: a SIGKILL-shaped exit reads its scope's
+                            // memory facts first; a kill at the ceiling is
+                            // `memory-ceiling`, never `exit-137`.
+                            let scope_memory = (exit_code == Some(137))
+                                .then(|| resume_handle::scope_unit_of(&sweep_id))
+                                .flatten()
+                                .and_then(|unit| crate::ram_peaks::scope_memory_at_end(&unit));
                             let classification = log_path
                                 .as_deref()
                                 .and_then(|p| {
                                     dispatch_scoped_tail(p, EXHAUSTION_LOG_TAIL_LINES).ok()
                                 })
-                                .and_then(|tail| classify_crash(&tail, exit_code));
+                                .and_then(|tail| {
+                                    classify_crash_in_scope(&tail, exit_code, scope_memory.as_ref())
+                                });
                             // Issue #4386: whether THIS run's checkpoint write
                             // proves genuine progress (see the comment above
                             // the `if checkpoint_written_by_run` branch below)
@@ -1875,6 +1881,10 @@ impl SweepRegistry {
                             // checkpoint), so compute the same best-effort
                             // classification here for the durable outcome
                             // journal's `crash_classification` field.
+                            let scope_memory = (exit_code == Some(137))
+                                .then(|| resume_handle::scope_unit_of(&sweep_id))
+                                .flatten()
+                                .and_then(|unit| crate::ram_peaks::scope_memory_at_end(&unit));
                             let classification = self
                                 .entries
                                 .get(&sweep_id)
@@ -1882,7 +1892,9 @@ impl SweepRegistry {
                                 .and_then(|p| {
                                     dispatch_scoped_tail(&p, EXHAUSTION_LOG_TAIL_LINES).ok()
                                 })
-                                .and_then(|tail| classify_crash(&tail, exit_code));
+                                .and_then(|tail| {
+                                    classify_crash_in_scope(&tail, exit_code, scope_memory.as_ref())
+                                });
                             // #7708: captured before `classification` moves
                             // into the outcome journal below — see this
                             // branch's use further down. The exit-78

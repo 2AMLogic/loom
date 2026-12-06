@@ -42,6 +42,7 @@ fn res(c: &Current, option: &str, effect: Effect) -> Resolution {
         option: option.into(),
         option_digest: digest_option(o),
         effect,
+        via: None,
     }
 }
 
@@ -249,6 +250,145 @@ fn marker_round_trips_and_rejects_typos() {
     assert!(parse_marker(&format!("{m}\n{m}").replacen(" -->", " scope=x -->", 1)).is_err());
 }
 
+// --- #16032: `via=attended-session`, the attended-session record ---
+
+/// A session receipt as `resolve --attended-session` writes its marker: the
+/// terminal path's fields, then `via`, `round` and `question`.
+fn session_marker(tail: &str) -> String {
+    format!(
+        "{MARKER} v=1 repo=acme/widgets issue=7 decision={} scope={} option=keep \
+         option-digest={} effect=proceed{tail} -->",
+        "1".repeat(64),
+        "2".repeat(64),
+        "3".repeat(64),
+    )
+}
+
+const SESSION_TAIL: &str = " via=attended-session round=20261126-r21 question=r21-od1";
+
+fn session_via() -> Via {
+    Via::AttendedSession {
+        round: "20261126-r21".into(),
+        question: "r21-od1".into(),
+    }
+}
+
+#[test]
+fn a_session_marker_with_via_round_and_question_parses() {
+    let r = parse_marker(&session_marker(SESSION_TAIL)).unwrap();
+    assert_eq!(r.via, Some(session_via()));
+    // Everything else about the record is the terminal path's.
+    let plain = parse_marker(&session_marker("")).unwrap();
+    assert_eq!(plain.via, None);
+    assert_eq!(
+        (r.repo, r.issue, r.decision, r.scope, r.option, r.option_digest, r.effect),
+        (
+            plain.repo,
+            plain.issue,
+            plain.decision,
+            plain.scope,
+            plain.option,
+            plain.option_digest,
+            plain.effect
+        )
+    );
+}
+
+#[test]
+fn a_session_marker_round_trips_and_names_the_round_in_its_text() {
+    let c = cur(&body("w"));
+    let mut r = res(&c, "keep", Effect::Proceed);
+    r.via = Some(session_via());
+    assert_eq!(parse_marker(&render_comment(&r, "x")).unwrap(), r);
+    let marker = render_marker(&r);
+    assert!(
+        marker.ends_with(
+            " effect=proceed via=attended-session round=20261126-r21 question=r21-od1 -->"
+        ),
+        "{marker}"
+    );
+    let text = render_comment(&r, "Option keep");
+    assert!(text.starts_with(&marker), "{text}");
+    assert!(
+        text.contains("round `20261126-r21`, question `r21-od1`"),
+        "the readable text carries the audit trail: {text}"
+    );
+    assert!(text.contains("not a typed confirmation"), "{text}");
+}
+
+#[test]
+fn a_terminal_marker_and_its_text_are_unchanged() {
+    // The typed terminal path and a `--confirmation` attestation write no
+    // `via=`, and their comment is what it was before #16032.
+    let c = cur(&body("w"));
+    let r = res(&c, "keep", Effect::Proceed);
+    assert_eq!(r.via, None);
+    let marker = render_marker(&r);
+    assert!(marker.ends_with(" effect=proceed -->"), "{marker}");
+    assert!(!marker.contains("via="), "{marker}");
+    let text = render_comment(&r, "Option keep");
+    assert!(
+        text.contains("effect `proceed`.\n\nBound to decision"),
+        "no session line is inserted: {text}"
+    );
+    assert!(!text.contains("attended session"), "{text}");
+    assert_eq!(parse_marker(&text).unwrap(), r);
+}
+
+#[test]
+fn via_without_both_ids_or_an_id_without_via_is_malformed() {
+    for tail in [
+        " via=attended-session",
+        " via=attended-session round=20261126-r21",
+        " via=attended-session question=r21-od1",
+        " round=20261126-r21",
+        " question=r21-od1",
+        " round=20261126-r21 question=r21-od1",
+        " via=terminal",
+        " via=attended-session round= question=r21-od1",
+        " via=attended-session round=20261126-r21 question=r21 od1",
+    ] {
+        assert!(parse_marker(&session_marker(tail)).is_err(), "{tail:?}");
+    }
+    for (via, round, question, want) in [
+        ("terminal", "a", "b", "via=terminal (want attended-session)"),
+        ("attended-session", "a b", "q", "round=a b is not a valid round id"),
+        ("attended-session", "r", "q=s", "question=q=s is not a valid question id"),
+    ] {
+        let err = Via::parse(via, round, question).unwrap_err();
+        assert!(err.contains(want), "{err}");
+    }
+}
+
+#[test]
+fn via_is_not_part_of_a_resolution_s_identity() {
+    // The same choice recorded from a terminal and again from a session is
+    // one effective receipt, not a conflict.
+    let c = cur(&body("w"));
+    let mut session = res(&c, "keep", Effect::Proceed);
+    session.via = Some(session_via());
+    let a = verify(&ev(
+        c,
+        vec![
+            comment(&res(&cur(&body("w")), "keep", Effect::Proceed), true),
+            comment(&session, true),
+        ],
+    ));
+    assert!(matches!(a.status, Status::Resolved(_)), "{:?}", a.status);
+    assert!(a.status.approves(), "{:?}", a.status);
+}
+
+#[test]
+fn a_session_receipt_from_a_non_operator_is_prose() {
+    // `via=` grants nothing: the forge's author verdict still decides.
+    let c = cur(&body("w"));
+    let mut session = res(&c, "keep", Effect::Proceed);
+    session.via = Some(session_via());
+    let a = verify(&ev(c, vec![comment(&session, false)]));
+    assert_eq!(a.status, Status::Pending);
+    assert_eq!(a.ignored_unauthorized, 1);
+}
+
 #[test]
 fn option_ids_the_marker_cannot_carry_are_flagged() {
     assert!(id_is_markable("keep-it_2.0:a"));
@@ -268,6 +408,10 @@ fn edit(at: &str, login: &str, assoc: &str, body: String) -> BodyEdit {
             "author_association": assoc
         }),
     }
+}
+
+fn no_lookup(login: &str) -> Option<String> {
+    panic!("unexpected permission lookup for {login}")
 }
 
 fn test_policy() -> crate::comment_trust::TrustPolicy {
@@ -292,7 +436,8 @@ fn a_recovered_block_binds_to_the_text_the_operator_reviewed() {
         edit("2026-11-23T17:44:00Z", "rjwalters", "OWNER", published.clone()),
     ];
     let recovered =
-        current_with_history("Acme/Widgets", 7, TITLE, &ruled_body(), &history, &policy).unwrap();
+        current_with_history("Acme/Widgets", 7, TITLE, &ruled_body(), &history, &policy, no_lookup)
+            .unwrap();
     let standing = current("Acme/Widgets", 7, TITLE, &published).unwrap();
     assert_eq!(recovered.decision_digest, standing.decision_digest);
     assert_eq!(recovered.scope_digest, standing.scope_digest);
@@ -305,8 +450,16 @@ fn the_newest_parseable_version_wins_whatever_the_order() {
     let older = edit("2026-11-01T00:00:00Z", "rjwalters", "OWNER", body("first why"));
     let newer = edit("2026-11-02T00:00:00Z", "rjwalters", "OWNER", body("second why"));
     for history in [vec![older.clone(), newer.clone()], vec![newer, older]] {
-        let c = current_with_history("acme/widgets", 7, TITLE, &ruled_body(), &history, &policy)
-            .unwrap();
+        let c = current_with_history(
+            "acme/widgets",
+            7,
+            TITLE,
+            &ruled_body(),
+            &history,
+            &policy,
+            no_lookup,
+        )
+        .unwrap();
         let standing = current("acme/widgets", 7, TITLE, &body("second why")).unwrap();
         assert_eq!(c.decision_digest, standing.decision_digest);
     }
@@ -316,8 +469,9 @@ fn the_newest_parseable_version_wins_whatever_the_order() {
 fn a_recovered_block_from_an_untrusted_editor_is_ignored_and_named() {
     let policy = test_policy();
     let history = vec![edit("2026-11-02T00:00:00Z", "rando", "NONE", body("w"))];
-    let err = current_with_history("acme/widgets", 7, TITLE, &ruled_body(), &history, &policy)
-        .unwrap_err();
+    let err =
+        current_with_history("acme/widgets", 7, TITLE, &ruled_body(), &history, &policy, no_lookup)
+            .unwrap_err();
     assert!(err.contains("`rando`"), "{err}");
 }
 
@@ -332,7 +486,8 @@ fn a_block_that_fails_to_parse_in_the_body_stays_authoritative() {
         body("w"),
     )];
     let err =
-        current_with_history("acme/widgets", 7, TITLE, malformed, &history, &policy).unwrap_err();
+        current_with_history("acme/widgets", 7, TITLE, malformed, &history, &policy, no_lookup)
+            .unwrap_err();
     assert!(!err.contains("edit history"), "no fallback for a present block: {err}");
 }
 
@@ -348,8 +503,16 @@ fn an_empty_or_blockless_history_refuses_naming_the_fix() {
             ruled_body(),
         )],
     ] {
-        let err = current_with_history("acme/widgets", 7, TITLE, &ruled_body(), &history, &policy)
-            .unwrap_err();
+        let err = current_with_history(
+            "acme/widgets",
+            7,
+            TITLE,
+            &ruled_body(),
+            &history,
+            &policy,
+            no_lookup,
+        )
+        .unwrap_err();
         assert!(
             err.contains("no version in its edit history")
                 && err.contains("operator-decision apply"),
@@ -378,4 +541,58 @@ fn parse_body_history_reads_graphql_nodes_newest_first() {
     let errors = serde_json::json!({"errors": [{"message": "bad"}]});
     assert!(parse_body_history(errors.to_string().as_bytes()).is_none());
     assert!(parse_body_history(b"not json").is_none());
+}
+
+pub(crate) fn graphql_history(login: &str, kind: &str, published: &str) -> Vec<BodyEdit> {
+    let page = serde_json::json!({"data": {"repository": {"issue": {"userContentEdits": {"nodes": [{
+        "editedAt": "2026-11-23T17:44:00Z", "diff": published,
+        "editor": {"login": login, "__typename": kind}
+    }]}}}}});
+    parse_body_history(page.to_string().as_bytes()).unwrap()
+}
+
+#[test]
+fn graphql_editor_permission_controls_history_recovery() {
+    let published = body("w");
+    let policy = test_policy();
+    for (kind, permission, trusted) in [
+        ("User", Some("admin"), true),
+        ("User", Some("maintain"), true),
+        ("User", Some("write"), true),
+        ("User", Some("triage"), false),
+        ("User", Some("read"), false),
+        ("User", Some("none"), false),
+        ("User", None, false),
+        ("Bot", Some("write"), false),
+        ("Mannequin", Some("admin"), false),
+    ] {
+        let history = graphql_history("outside-account", kind, &published);
+        let current = current_with_history(
+            "acme/widgets",
+            7,
+            TITLE,
+            &ruled_body(),
+            &history,
+            &policy,
+            |login| {
+                assert_eq!(kind, "User", "only typed humans qualify for a lookup");
+                assert_eq!(login, "outside-account");
+                permission.map(str::to_owned)
+            },
+        );
+        if trusted {
+            assert_eq!(current.unwrap().decision_digest, cur(&published).decision_digest);
+        } else {
+            let assessment = verify(&Evidence {
+                current,
+                candidates: vec![],
+            });
+            assert_eq!(assessment.status.token(), "unreadable");
+            assert!(assessment
+                .status
+                .reason()
+                .unwrap()
+                .contains("outside-account"));
+        }
+    }
 }

@@ -29,15 +29,15 @@ fn native_status_and_ci_must_both_have_producers() {
 }
 
 #[test]
-fn publisher_can_read_the_group_sha_from_a_step_env_binding() {
+fn publisher_can_pass_the_group_sha_inline_or_via_step_env() {
+    // The template binds GROUP_SHA in the step env; a consumer repo may inline
+    // the expression instead. Both forms must resolve to the group head.
     let expr = "${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}";
-    let env_form = TEMPLATE
-        .replace(
-            "          GH_REPO:",
-            &format!("          GROUP_SHA: {expr}\n          GH_REPO:"),
-        )
-        .replace(&format!("--commit \"{expr}\""), "--commit \"$GROUP_SHA\"");
-    let e = eligibility(&["Gate", AUTH], &env_form);
+    let inline_form = TEMPLATE
+        .replace(&format!("          GROUP_SHA: {expr}\n"), "")
+        .replace("--commit \"$GROUP_SHA\"", &format!("--commit \"{expr}\""));
+    assert_ne!(inline_form, TEMPLATE);
+    let e = eligibility(&["Gate", AUTH], &inline_form);
     assert!(e.eligible, "{:?}", e.failures);
 }
 
@@ -48,21 +48,36 @@ fn a_job_name_or_an_unusable_status_publisher_does_not_satisfy_the_rule() {
         (cmd, "echo loom-daemon forge merge-queue group-check"),
         (cmd, "loom-daemon forge merge-queue status"),
         ("--repo \"$GH_REPO\"", "--repo other/project"),
-        ("    name: Merge authorization", "    name: loom/merge-authorization\n    permissions: read-all"),
+        (
+            "    name: Merge authorization",
+            "    name: loom/merge-authorization\n    permissions: read-all",
+        ),
         ("  checks: read\n", ""),
         ("  pull-requests: read\n", ""),
         ("  contents: read\n", ""),
         ("statuses: write", "statuses: read"),
         ("--repo \"$GH_REPO\"", "--repo owner/repo"),
         ("  merge_group:", "  pull_request:"),
-        ("      - name: Check merge-group authorization", "      - name: Check merge-group authorization\n        if: false"),
-        ("      - name: Check out .loom", "      - name: Check out .loom\n        if: false"),
-        ("--commit \"${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}\"", "--commit deadbeef"),
+        (
+            "      - name: Check merge-group authorization",
+            "      - name: Check merge-group authorization\n        if: false",
+        ),
+        (
+            "      - name: Check out trusted .loom from main",
+            "      - name: Check out trusted .loom from main\n        if: false",
+        ),
+        ("--commit \"$GROUP_SHA\"", "--commit deadbeef"),
     ] {
         let invalid = TEMPLATE.replace(original, replacement);
         assert_ne!(invalid, TEMPLATE);
         let e = eligibility(&["Gate", AUTH], &invalid);
         assert!(e.authorization_workflow.is_none(), "{replacement}");
-        assert!(e.failures.iter().any(|f| f.prereq == Prereq::WorkflowNotQualified), "{replacement}: {:?}", e.failures);
+        assert!(
+            e.failures
+                .iter()
+                .any(|f| f.prereq == Prereq::WorkflowNotQualified),
+            "{replacement}: {:?}",
+            e.failures
+        );
     }
 }

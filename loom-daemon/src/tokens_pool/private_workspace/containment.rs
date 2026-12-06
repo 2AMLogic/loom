@@ -443,7 +443,15 @@ pub fn admit_new(
     if !rejection.containment_eligible() {
         return Err(rejection);
     }
-    let selection = dispatch::Selection::prepare_contained(root, model, kind, issue, owner, role);
+    let selection = dispatch::Selection::prepare_contained(
+        root,
+        model,
+        kind,
+        issue,
+        owner,
+        role,
+        dispatch::ForgeNeed::of_role(role),
+    );
     admit_selection(root, role, explicit, rejection, selection)
 }
 
@@ -540,6 +548,8 @@ pub struct Preparer<'a> {
     model_for: ModelFor<'a>,
     held: Option<(dispatch::Selection, Option<ContainmentProof>, Option<String>)>,
     seat_unavailable: bool,
+    /// Why this launch requires the host checkout (#16588).
+    barred: Option<&'static str>,
 }
 
 impl<'a> Preparer<'a> {
@@ -559,7 +569,16 @@ impl<'a> Preparer<'a> {
             model_for,
             held: None,
             seat_unavailable: false,
+            barred: None,
         }
+    }
+
+    /// Keep both containment admission and ordinary seat reservation on the
+    /// host checkout. A private-only candidate refuses with `why`, so the
+    /// preference walk can try another runtime.
+    pub fn bar_containment(&mut self, why: &'static str) {
+        self.barred = Some(why);
+        self.held = None;
     }
 
     /// Whether a candidate could not reserve a seat on this host during the draw.
@@ -601,6 +620,9 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
         if !rejection.containment_eligible() {
             return Err(rejection);
         }
+        if let Some(why) = self.barred {
+            return Err(rejection.with_containment_failure(why));
+        }
         let model = (self.model_for)("codex", drawn_model);
         // One dispatch holds one account lease. A re-admission during the same
         // decision (the static pass, then the preference walk) reuses the proof
@@ -623,6 +645,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             self.issue,
             &self.owner,
             role,
+            dispatch::ForgeNeed::of_role(role),
         );
         self.note_seat_availability(&selection);
         let (admitted, selection, proof) =
@@ -648,6 +671,8 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             self.issue,
             &self.owner,
             &admitted.role,
+            dispatch::ForgeNeed::of_role(&admitted.role),
+            self.barred,
         );
         self.note_seat_availability(&selection);
         let selection = selection.map_err(|error| RuntimeRejection {

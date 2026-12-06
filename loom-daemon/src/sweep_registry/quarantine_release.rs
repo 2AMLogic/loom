@@ -29,8 +29,14 @@ impl SweepRegistry {
     ///
     /// `None` for a `loom:frozen` item (#11743): the release then makes no
     /// write at all, not even removing its own `loom:blocked`.
+    ///
+    /// Issue #16162: a tracker (the body's standalone marker) is treated like
+    /// a veto label — `loom:blocked` goes, `loom:issue` is not re-armed, and
+    /// the guard's line names this writer. The body is the one the signals
+    /// read already carried; an unreadable one fails open to the re-add.
     pub(crate) fn quarantine_release_plan(&self, issue: u32) -> Option<bool> {
         let signals = self.release_issue_signals(issue);
+        let body = signals.body;
         let labels = signals.labels;
         if crate::work_finder::is_frozen(&labels) {
             log::info!("sweep_registry: #{issue} is `loom:frozen` — quarantine release writes nothing (#11743)");
@@ -52,7 +58,12 @@ impl SweepRegistry {
             return Some(false);
         }
         let Some(veto) = crate::work_finder::restore_veto(&labels, &["loom:blocked"]) else {
-            return Some(true);
+            return Some(!crate::step_dispatch::gather::tracker_restore_veto(
+                "sweep_registry: quarantine release",
+                &self.config.workspace_root,
+                issue,
+                body.as_deref(),
+            ));
         };
         log::info!(
             "sweep_registry: quarantine release for #{issue} found `{veto}` — removing the \

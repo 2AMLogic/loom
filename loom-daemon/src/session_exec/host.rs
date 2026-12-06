@@ -1,11 +1,14 @@
 use super::*;
 use crate::tokens_pool::health::TerminalClassification;
-use anyhow::{bail, Context, Result};
+use crate::tokens_pool::seat::{CONTAINMENT_LABEL, RUNTIME_LABEL};
+use crate::tokens_pool::session_lifecycle::{SESSION_POSTURE, SESSION_POSTURE_LABEL};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
@@ -237,6 +240,82 @@ pub(super) trait Seat {
     fn bind_launch(&self, args: &mut HostArgs, state: &Value) -> Result<()>;
 }
 
+/// The verification every seat kind runs before its exec (Claude #14371,
+/// OpenCode #14370), shared so a third kind adds only its binding (#16155).
+/// The inspected container must be a managed seat of this kind — the
+/// `runtime` and `containment` labels under the shared label keys, and the
+/// hardened posture — and mount each entry of `state_mounts` (`(destination,
+/// host directory, what a refusal calls it)`) read-write from its registered
+/// host directory; every other mount's host source must pass
+/// `check_mount_sources`. Then both the launch record and the exec are bound
+/// to the inspected instance: a container recreated under the same name
+/// cannot receive this launch.
+pub(super) fn bind_seat_launch(
+    args: &mut HostArgs,
+    state: &Value,
+    kind: &str,
+    runtime: &str,
+    containment: &str,
+    state_mounts: &[(&str, &Path, &str)],
+    check_mount_sources: impl FnOnce(&[&Path]) -> Result<()>,
+) -> Result<()> {
+    let labels = &state["Config"]["Labels"];
+    ensure!(
+        labels[RUNTIME_LABEL] == runtime
+            && labels[CONTAINMENT_LABEL] == containment
+            && labels[SESSION_POSTURE_LABEL] == SESSION_POSTURE,
+        "container {} is not a managed {kind} seat",
+        args.container
+    );
+    let violations = posture::container_violations(state);
+    ensure!(violations.is_empty(), "{kind} seat posture mismatch: {}", violations.join(", "));
+    let mounts = state["Mounts"]
+        .as_array()
+        .with_context(|| format!("missing {kind} seat mounts"))?;
+    let is_state_mount = |mount: &Value, destination: &str| {
+        mount["Destination"] == destination && mount["Type"] == "bind" && mount["RW"] == true
+    };
+    for (destination, dir, missing) in state_mounts.iter().copied() {
+        let registered = dir.canonicalize()?;
+        ensure!(
+            mounts.iter().any(|mount| {
+                is_state_mount(mount, destination)
+                    && mount["Source"].as_str().map(Path::new) == Some(registered.as_path())
+            }),
+            "{kind} seat does not mount its registered {missing}"
+        );
+    }
+    // Every other mount — workspace roots, credential directories, extra
+    // read-only mounts — must not expose the seat-state tree or a pool.
+    let others: Vec<&Path> = mounts
+        .iter()
+        .filter(|mount| {
+            !state_mounts
+                .iter()
+                .any(|(destination, _, _)| is_state_mount(mount, destination))
+        })
+        .filter_map(|mount| mount["Source"].as_str().map(Path::new))
+        .collect();
+    check_mount_sources(&others)?;
+    if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
+        if !dir.is_empty() && posture::mounted(state, &dir) {
+            args.env.push("GH_CONFIG_DIR".into());
+        }
+    }
+    let (Some(id), Some(digest), Some(image)) =
+        (state["Id"].as_str(), state["Image"].as_str(), state["Config"]["Image"].as_str())
+    else {
+        bail!("{kind} seat inspect has no container or image identity");
+    };
+    ensure!(
+        !id.is_empty() && digest.starts_with("sha256:") && !image.is_empty(),
+        "incomplete {kind} seat launch identity"
+    );
+    eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={containment} container_id={id} image_digest={digest}");
+    args.container = id.to_owned();
+    Ok(())
+}
+
 /// Launch context every seat forwards into its exec, BY NAME only — never a
 /// value on argv (Claude #14371, OpenCode #14370): the Loom identifiers the
 /// in-container copy needs, plus the forge and tracing variables. HOME, the
@@ -285,6 +364,7 @@ pub(super) fn seat_context_env() -> Vec<String> {
                         | "LOOM_MODEL"
                         | "LOOM_EFFORT"
                         | "LOOM_SERVICE_TIER"
+                        | "LOOM_MERGE_QUEUE_BROKER_REQUIRED"
                         | "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
                         | "CARGO_PROFILE_DEV_DEBUG"
                         | "CARGO_PROFILE_TEST_DEBUG"

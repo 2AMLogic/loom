@@ -829,7 +829,9 @@ assert_ask "force-op:detached + \$(cd <path> || pwd) capture (#9405): pwd never 
     "W=\"\$(cd .loom/worktrees/issue-2 || pwd)\"
 git -C \"\$W\" reset --hard origin/feature/issue-2" "$FORCE_DETACHED_WT_REPO"
 assert_allow "force-op:detached + \$(cd <path> ; pwd) capture (#9405 non-regression): a \`;\` split runs pwd in the cd'd shell -- still resolves and allows" \
-    "W=\"\$(cd .loom/worktrees/issue-2 ; pwd)\"
+    "echo 'multiline
+argument'
+W=\"\$(cd .loom/worktrees/issue-2 ; pwd)\"
 git -C \"\$W\" reset --hard origin/feature/issue-2" "$FORCE_DETACHED_WT_REPO"
 assert_allow "force-op:detached + \$(cd <path> && pwd) capture (#9405 non-regression): the \`&&\` split still resolves and allows" \
     "W=\"\$(cd .loom/worktrees/issue-2 && pwd)\"

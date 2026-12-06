@@ -78,6 +78,7 @@ impl ForgeReadCli {
                 // is a no-op outside a journaled run or on an unknown class;
                 // no forge call (`pick_journal::record_ci_refusal`).
                 | ForgeAction::JournalCiRefusal { .. }
+                | ForgeAction::JournalPrOpened { .. }
         )
     }
 
@@ -148,6 +149,9 @@ impl ForgeAction {
     pub(crate) fn is_served(&self) -> bool {
         match self {
             Self::OperatorHolds(_) => false,
+            // #16709: new, read-only; served by `loom-daemon` only until a
+            // consumer (#16712) needs it on the tools path.
+            Self::VerdictProof { .. } | Self::DcoGate(_) => false,
             Self::Issue { .. }
             | Self::Pr { .. }
             | Self::Auth { .. }
@@ -157,6 +161,7 @@ impl ForgeAction {
             | Self::PrCongestion { .. }
             | Self::PrStack(_)
             | Self::JournalCiRefusal { .. }
+            | Self::JournalPrOpened { .. }
             | Self::WaitChecks { .. }
             | Self::Rerun { .. }
             | Self::CheckClaim { .. }
@@ -232,6 +237,7 @@ impl ForgeAction {
             Self::PrCongestion { .. } => "pr-congestion",
             Self::PrStack(_) => "pr-stack",
             Self::JournalCiRefusal { .. } => "journal-ci-refusal",
+            Self::DcoGate(_) => "dco-gate",
             Self::WaitChecks { .. } => "wait-checks",
             Self::Rerun { .. } => "rerun",
             Self::CheckClaim { .. } => "check-claim",
@@ -258,6 +264,7 @@ impl ForgeAction {
             Self::WorkflowWriteAllCheck => "workflow-write-all-check",
             Self::WorkflowSecretsCheck => "workflow-secrets-check",
             Self::VerdictGate { .. } => "verdict-gate",
+            Self::VerdictProof { .. } => "verdict-proof",
             Self::VerdictLabels { .. } => "verdict-labels",
             Self::DoctorHandback { .. } => "doctor-handback",
             Self::VerdictReconcile { .. } => "verdict-reconcile",
@@ -267,6 +274,7 @@ impl ForgeAction {
             Self::Identities { .. } => "identities",
             Self::Comment { .. } => "comment",
             Self::CreateIssue(_) => "create-issue",
+            Self::JournalPrOpened { .. } => "journal-pr-opened",
             Self::Parent { .. } => "parent",
             Self::DashboardLink { .. } => "dashboard-link",
         }

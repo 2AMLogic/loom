@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::claim_reconciliation::VerdictKind;
+use crate::telemetry::trace::journal::forge_output::{has_ambient_context, record_labels};
 use crate::verdict_gate::{self as gate, Decision, GateInput};
 use anyhow::Result;
 use serde_json::Value;
@@ -224,6 +225,10 @@ pub(crate) fn verdict_gate(
     };
     let labels = read_labels(repo, pr, &root);
     let own_sweep = std::env::var("LOOM_SWEEP_ID").ok();
+    // #16709: the runtime this caller's comment records (the same env value
+    // `post-verdict.sh` writes), so a same-head approval from another runtime
+    // is not deduped as a repeat.
+    let own_runtime = gate::independent::own_runtime();
     let decision = gate::decide(&GateInput {
         verdict: kind,
         sha,
@@ -236,6 +241,7 @@ pub(crate) fn verdict_gate(
         issues: issues.as_deref(),
         own_sweep: own_sweep.as_deref(),
         acknowledged: acknowledged_comment,
+        own_runtime: own_runtime.as_deref(),
     });
     if matches!(decision, Decision::Proceed(_)) && (comments.is_none() || labels.is_none()) {
         eprintln!(
@@ -325,6 +331,57 @@ pub(crate) fn verdict_reconcile(
     std::process::exit(code)
 }
 
+/// `forge verdict-proof` (#16709, read-only): are there approvals from two
+/// different runtimes at the PR's live head, read from its trusted comments?
+/// See [`gate::independent::prove`]; exits 0 COMPLETE, 10 INCOMPLETE, 1 UNREAD.
+pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> Result<()> {
+    // No `--repo` (Champion's `distinct-runtime-approvals` seam, #16712): the
+    // checkout's own vetted origin, as `doctor-handback` resolves it.
+    let cwd = std::env::current_dir()?;
+    let repo = match crate::write_scope::may_write_from(&cwd, repo) {
+        crate::write_scope::Verdict::Allow(nwo) => nwo,
+        crate::write_scope::Verdict::Deny(why) => {
+            println!(
+                "{} UNREAD pr={pr} the repository could not be resolved: {why}",
+                gate::independent::PROOF_SENTINEL
+            );
+            std::process::exit(1)
+        }
+    };
+    let repo = repo.as_str();
+    let root = super::forge_identity_cmd::workspace();
+    let path = format!("repos/{repo}/pulls/{pr}");
+    let pull = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)
+        .ok_output()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    let head = pull.as_ref().and_then(|d| {
+        d.pointer("/head/sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let comments =
+        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
+    let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
+    // The proof never claims more than the labels do: an approval whose label
+    // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
+    let proof = gate::independent::with_labels(proof, pull.as_ref().map(pull_labels).as_deref());
+    let (line, code) = proof.render(repo, pr);
+    println!("{line}");
+    std::process::exit(code)
+}
+
+/// The label names on a REST pull object (`labels[].name`).
+fn pull_labels(pull: &Value) -> Vec<String> {
+    pull.get("labels")
+        .and_then(Value::as_array)
+        .map(|ls| {
+            ls.iter()
+                .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// `forge verdict-labels`.
 pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: Option<&str>) -> Result<()> {
     let kind = verdict_or_exit("verdict-labels", verdict);
@@ -375,6 +432,11 @@ const VERIFY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis
 fn apply_labels(pr: u64, repo: &str, kind: VerdictKind, root: &Path) -> Result<(), Vec<String>> {
     let (add, remove) = gate::transition(kind);
     let base = format!("repos/{repo}/issues/{pr}/labels");
+    let before = if has_ambient_context() {
+        read_labels_uncached(repo, pr, root)
+    } else {
+        None
+    };
     // Add first: a failure after this point leaves the verdict label on,
     // never a verdict with no label (#10605).
     let mut args: Vec<String> = vec!["api".into(), "-X".into(), "POST".into(), base.clone()];
@@ -409,7 +471,25 @@ fn apply_labels(pr: u64, repo: &str, kind: VerdictKind, root: &Path) -> Result<(
     let mut problems = Vec::new();
     for attempt in 0..VERIFY_ATTEMPTS {
         problems = match read_labels_uncached(repo, pr, root) {
-            Some(labels) => gate::label_problems(kind, &labels),
+            Some(labels) => {
+                if let Some(before) = &before {
+                    let has = |state: &[String], l: &str| state.iter().any(|name| name == l);
+                    let added = add
+                        .iter()
+                        .copied()
+                        .filter(|l| !has(before, l) && has(&labels, l))
+                        .map(str::to_owned)
+                        .collect();
+                    let removed = remove
+                        .iter()
+                        .copied()
+                        .filter(|l| has(before, l) && !has(&labels, l))
+                        .map(str::to_owned)
+                        .collect();
+                    record_labels(pr, added, removed);
+                }
+                gate::label_problems(kind, &labels)
+            }
             None => vec!["the labels could not be re-read to verify the transition".to_string()],
         };
         if problems.is_empty() {
@@ -448,6 +528,7 @@ struct GhHandback<'a> {
     repo: String,
     pr: u64,
     labels: String,
+    observed_labels: Option<Vec<String>>,
     pull: String,
     root: &'a Path,
     held_gh: std::path::PathBuf,
@@ -467,6 +548,20 @@ struct GhHandback<'a> {
 pub(crate) mod held_review;
 
 impl GhHandback<'_> {
+    fn label_applied(&mut self, label: &str, added: bool) {
+        let Some(labels) = &mut self.observed_labels else {
+            return;
+        };
+        let present = labels.iter().any(|l| l == label);
+        if added && !present {
+            labels.push(label.to_owned());
+            record_labels(self.pr, vec![label.to_owned()], vec![]);
+        } else if !added && present {
+            labels.retain(|l| l != label);
+            record_labels(self.pr, vec![], vec![label.to_owned()]);
+        }
+    }
+
     /// Record a named forge-call failure (#14165).
     fn note(&mut self, call: &str, out: &crate::cmd_out::CmdOutcome) {
         let mut why = out.failure_reason(call);
@@ -503,7 +598,10 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
             }
         };
         match crate::doctor_handback::snapshot_from_pull(&doc) {
-            Some(s) => Some(s),
+            Some(s) => {
+                self.observed_labels = Some(s.labels.clone());
+                Some(s)
+            }
             None => {
                 self.failure = Some(
                     "pull read (labels+head): the head SHA or labels were absent from the body"
@@ -520,7 +618,9 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
         let field = format!("labels[]={label}");
         let argv = ["api", "-X", "POST", &self.labels, "-f", &field];
         let out = crate::script_helpers::gh_write("verdict.handback_add", &argv, self.root, false);
-        if !out.succeeded() {
+        if out.succeeded() {
+            self.label_applied(label, true);
+        } else {
             self.note(&format!("label add {label}"), &out);
         }
         out.succeeded()
@@ -533,7 +633,9 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
             self.root,
             false,
         );
-        if !out.succeeded() {
+        if out.succeeded() {
+            self.label_applied(label, false);
+        } else {
             self.note(&format!("label remove {label}"), &out);
         }
         out.succeeded()

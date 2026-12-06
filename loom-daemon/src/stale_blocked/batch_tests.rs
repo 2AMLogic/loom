@@ -263,6 +263,53 @@ fn named_pr_resweep_reads_only_exact_park_dependencies() {
 }
 
 #[test]
+fn pr_resweep_gathers_dated_role_reason_only_parks_and_skips_ineligible_unnamed_parks() {
+    let mut fake = Fake {
+        rows: vec![
+            row(
+                77,
+                "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"Actions logs 401\" -->",
+                0,
+                true,
+                &["loom:blocked", "loom:review-requested"],
+            ),
+            row(
+                78,
+                "<!-- loom:park Blocked by: (unstated) by=human at=2026-10-29T22:50:42Z reason=\"wait\" -->",
+                1,
+                true,
+                &["loom:blocked", "loom:review-requested"],
+            ),
+            row(
+                79,
+                "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"ci-gate\" -->",
+                1,
+                true,
+                &["loom:blocked"],
+            ),
+        ],
+        resweep: HashMap::from([(77, PrResweepState::Conflict("DIRTY".into()))]),
+        ..Fake::default()
+    };
+    let report = gather_pr_resweep(
+        &mut fake,
+        &fleet(),
+        Options {
+            limit: 1000,
+            no_prs: false,
+            floor: Floor::default(),
+        },
+    );
+    let ev77 = find(&report.items, 77)
+        .evidence
+        .as_ref()
+        .expect("77 gathered");
+    assert_eq!(ev77.pr_resweep_state, Some(PrResweepState::Conflict("DIRTY".into())));
+    assert_eq!(fake.resweep_calls, vec![77]);
+    assert!(fake.comment_calls.is_empty());
+}
+
+#[test]
 fn named_pr_resweep_requires_bound_current_state_labels_and_formal_review() {
     use serde_json::json;
     let body = "<!-- loom:park Blocked by: #1 by=judge -->";

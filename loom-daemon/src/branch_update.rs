@@ -273,15 +273,9 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let raw = git_out(dir, &["rev-parse", "--git-common-dir"])?;
-    let p = PathBuf::from(raw);
-    Some(if p.is_absolute() { p } else { dir.join(p) })
-}
-
 /// `owner/repo` from `origin`'s URL — offline, no API call.
 fn origin_nwo(dir: &Path) -> Option<String> {
-    let url = git_out(dir, &["remote", "get-url", "origin"])?;
+    let url = crate::git_utils::origin_url(dir)?;
     crate::forge_cmd::parse_nwo_from_remote_url(&url)
 }
 
@@ -323,7 +317,7 @@ fn probe_forge(dir: &Path, nwo_arg: Option<&str>, use_cache: bool) -> Probe {
     let Some(nwo) = nwo_arg.map(str::to_string).or_else(|| origin_nwo(dir)) else {
         return Probe::Unknown("no owner/repo resolvable from origin".to_string());
     };
-    let cache = git_common_dir(dir).map(|d| d.join(CACHE_FILE));
+    let cache = crate::git_utils::git_common_dir(dir).map(|d| d.join(CACHE_FILE));
     let now = now_epoch_secs();
     if use_cache {
         if let Some(settings) = cache

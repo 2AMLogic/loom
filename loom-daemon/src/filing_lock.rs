@@ -149,18 +149,13 @@ pub const DEFAULT_POLL: Duration = Duration::from_millis(250);
 /// not set to a falsey value).
 #[must_use]
 pub fn is_enabled() -> bool {
-    match std::env::var(FILING_LOCK_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(FILING_LOCK_ENABLED_ENV)
 }
 
 /// Whether this process is already inside a filing lock held by an ancestor.
 #[must_use]
 pub fn is_held_here() -> bool {
-    std::env::var(FILING_LOCK_HELD_ENV).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    crate::env_flag::env_flag(FILING_LOCK_HELD_ENV).unwrap_or(false)
 }
 
 /// Resolve a positive-seconds env knob, falling back to `default`.

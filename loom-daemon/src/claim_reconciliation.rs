@@ -289,10 +289,8 @@ use crate::sweep_journal::{self, JournalEntry, SweepJournal};
 
 /// Env var to disable the startup reconciliation pass entirely (kill switch,
 /// not a feature gate — this is corrective crash recovery in the same spirit
-/// as the daemon's existing unconditional stale-claim release in
-/// `activity::release_stale_claims` and `SweepRegistry::reconstruct`, so it
-/// defaults to ON). `0`/`false`/`no`/`off` disables; anything else (including
-/// unset) leaves it enabled.
+/// as `SweepRegistry::reconstruct`, so it defaults to ON). `0`/`false`/`no`/
+/// `off` disables; anything else (including unset) leaves it enabled.
 pub const RECONCILE_ENABLED_ENV: &str = "LOOM_STALE_CLAIM_RECONCILE";
 
 /// Env var overriding the no-record staleness threshold, in hours.
@@ -391,10 +389,7 @@ pub fn resolve_reconcile_interval_for(root: &Path) -> Duration {
 /// Resolve whether the startup reconciliation pass is enabled.
 #[must_use]
 pub fn reconciliation_enabled() -> bool {
-    match std::env::var(RECONCILE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(RECONCILE_ENABLED_ENV)
 }
 
 /// Resolve the no-record staleness threshold (hours) from
@@ -1299,20 +1294,14 @@ pub const VERDICT_MARKER_PREFIX: &str = "<!-- loom:verdict-sha sha=";
 /// Is the stale-verdict backstop enabled? See [`VERDICT_STALENESS_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_staleness_enabled() -> bool {
-    match std::env::var(VERDICT_STALENESS_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_STALENESS_ENABLED_ENV)
 }
 
 /// Is the unmarked-verdict anchoring remediation enabled? See
 /// [`VERDICT_ANCHOR_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_anchoring_enabled() -> bool {
-    match std::env::var(VERDICT_ANCHOR_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_ANCHOR_ENABLED_ENV)
 }
 
 /// Which terminal review verdict a [`VerdictPr`] carries.
@@ -1860,9 +1849,7 @@ pub fn run_reconciliation_pass(fallback_root: &Path, is_startup: bool) {
         );
         return;
     }
-    let workspace_registry =
-        crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     let pass_kind = if is_startup { "startup" } else { "periodic" };
     let pass_loop::ReconciliationPassStats {
@@ -2164,24 +2151,48 @@ pub mod forge {
     /// manufacturing a false failure — consistent with this module's
     /// existing best-effort convention (mirrors `reclaim_pr`'s own
     /// best-effort label re-fetch).
-    pub(crate) fn reclaim(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
-        reclaim_edit(gh_bin, root, issue)?;
-        verify_reclaim_labels(gh_bin, root, issue)
+    /// Issue #16162: the `body` is what the caller's release read already
+    /// carried. When it marks the issue a tracker, the edit is claim-only —
+    /// `loom:issue` is not re-added — and there is no second half to confirm.
+    pub(crate) fn reclaim(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
+        if reclaim_edit(gh_bin, root, issue, body)? {
+            verify_reclaim_labels(gh_bin, root, issue, body)
+        } else {
+            Ok(())
+        }
     }
 
-    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    /// `Ok(true)` when the edit re-added `loom:issue`; `Ok(false)` when the
+    /// tracker guard (Issue #16162) kept it claim-only.
+    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32, body: Option<&str>) -> Result<bool> {
         let n = issue.to_string();
-        let out = gh_call::output(
-            gh_call::write("claim.issue_reclaim", gh_bin, root)
-                .args(["issue", "edit", &n, "--remove-label", "loom:building"])
-                .args(["--add-label", "loom:issue"])
-                .args(gh_call::loom_repo_flag()),
-        )?;
+        let readd = !crate::step_dispatch::gather::tracker_restore_veto(
+            "claim_reconciliation: reclaim",
+            root,
+            issue,
+            body,
+        );
+        let mut cmd = gh_call::write("claim.issue_reclaim", gh_bin, root).args([
+            "issue",
+            "edit",
+            &n,
+            "--remove-label",
+            "loom:building",
+        ]);
+        if readd {
+            cmd = cmd.args(["--add-label", "loom:issue"]);
+        }
+        let out = gh_call::output(cmd.args(gh_call::loom_repo_flag()))?;
         if !out.status.success() {
             let (root, err) = (root.display(), gh_call::stderr(&out));
             return Err(anyhow!("gh issue edit failed for #{issue} in {root}: {err}"));
         }
-        Ok(())
+        Ok(readd)
     }
 
     /// Fetch `issue`'s current label names (best-effort). Mirrors
@@ -2226,7 +2237,12 @@ pub mod forge {
 
     /// Post-mutation verification for [`reclaim`] (#6263) — see its doc
     /// comment for the full rationale. Bounded to exactly one retry.
-    fn verify_reclaim_labels(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    fn verify_reclaim_labels(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
         match reclaim_labels_confirmed(gh_bin, root, issue) {
             Ok(true) => return Ok(()),
             Ok(false) => {
@@ -2249,7 +2265,7 @@ pub mod forge {
 
         // Bounded retry: exactly one. Re-issuing --remove-label/--add-label
         // is idempotent for whichever half already landed.
-        reclaim_edit(gh_bin, root, issue).with_context(|| {
+        reclaim_edit(gh_bin, root, issue, body).with_context(|| {
             format!("retry of partial reclaim for #{issue} in {} failed", root.display())
         })?;
 
@@ -2721,6 +2737,64 @@ pub mod forge {
                     .map(|dt| dt.with_timezone(&chrono::Utc))
             })
             .max()
+    }
+
+    /// One `labeled` / `unlabeled` event of a claim label on an item's
+    /// timeline, oldest first.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ClaimLabelEvent {
+        /// `true` for a `labeled` event, `false` for `unlabeled`.
+        pub labeled: bool,
+        pub at: DateTime<Utc>,
+    }
+
+    /// Every `labeled` / `unlabeled` event of `label` on `number`'s timeline,
+    /// oldest first (Issue #16614). [`fetch_claim_labeled_at`] keeps only the
+    /// applications, so two claims can share one `labeled_at`; the removals
+    /// between them are what tells a current claim from an earlier one.
+    /// `None` when the read failed or an event's kind or time is unreadable —
+    /// callers keep the claim.
+    pub(crate) fn fetch_claim_label_history(
+        gh_bin: &Path,
+        root: &Path,
+        number: u32,
+        label: &str,
+    ) -> Option<Vec<ClaimLabelEvent>> {
+        let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/timeline?per_page=100");
+        let jq = format!(
+            r#".[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "{label}") | {{event, created_at}}"#
+        );
+        let out = gh_call::ok_stdout(gh_call::read("claim.pr_timeline", gh_bin, root).args([
+            "api",
+            &path,
+            "--paginate",
+            "--jq",
+            &jq,
+        ]))?;
+        parse_claim_label_history(&out)
+    }
+
+    /// Parse the history read (one record per event; `--paginate` re-runs the
+    /// filter per page, Issue #4637). `None` on a malformed record or an
+    /// event whose kind or time cannot be read: an incomplete history is not
+    /// evidence.
+    pub(crate) fn parse_claim_label_history(stdout: &[u8]) -> Option<Vec<ClaimLabelEvent>> {
+        crate::comment_trust::records::parse_records(stdout)?
+            .iter()
+            .map(|e| {
+                let labeled = match e.get("event").and_then(serde_json::Value::as_str) {
+                    Some("labeled") => true,
+                    Some("unlabeled") => false,
+                    _ => return None,
+                };
+                Some(ClaimLabelEvent {
+                    labeled,
+                    at: DateTime::parse_from_rfc3339(e.get("created_at")?.as_str()?)
+                        .ok()?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
     }
 
     /// Outcome of probing the forge for a claim's lease-record freshness

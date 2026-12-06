@@ -1023,6 +1023,14 @@ fn capabilities_list_the_served_forge_verbs() {
 mod workflow;
 
 #[cfg(unix)]
+#[path = "loom_tools_slice/forge_output.rs"]
+mod forge_output;
+
+#[cfg(unix)]
+#[path = "support/traced_attempt.rs"]
+mod traced_attempt;
+
+#[cfg(unix)]
 #[path = "loom_tools_slice/fleet_route.rs"]
 mod fleet_route;
 
@@ -1437,6 +1445,83 @@ fn operator_decision_confirmation_refuses_a_dispatched_run_before_reading() {
         assert!(e.contains("LOOM_SWEEP_ID is set"), "{e}");
         assert!(!e.contains("No such file"), "{e}");
     }
+}
+
+/// #16032: an `--attended-session` run refuses under a dispatched run before
+/// it reads the slate, in both roots and on every marker — the session path
+/// replaces the terminal, never the dispatched-run check.
+#[test]
+fn operator_decision_attended_session_refuses_a_dispatched_run_before_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    for marker in [
+        "LOOM_SWEEP_ID",
+        "LOOM_AGENT_SESSION_PID",
+        "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
+    ] {
+        for bin in [TOOLS, DAEMON] {
+            let mut c = base(bin, tmp.path(), tmp.path());
+            c.args([
+                "operator-decision",
+                "resolve",
+                "--attended-session",
+                "--round",
+                "20261126-r21",
+                "--question",
+                "r21-od1",
+                "--from",
+                "/nonexistent/slate.txt",
+            ])
+            .env(marker, "x");
+            let o = run(c, None);
+            assert_eq!(o.status.code(), Some(5), "{marker} {bin}");
+            let e = String::from_utf8_lossy(&o.stderr);
+            assert!(e.contains(&format!("{marker} is set")), "{e}");
+            assert!(!e.contains("No such file"), "{e}");
+        }
+    }
+}
+
+/// #16032: a missing or unmarkable round is a usage error (2) in both roots,
+/// before any forge call.
+#[test]
+fn operator_decision_attended_session_usage_errors_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = parity(
+        &[
+            "operator-decision",
+            "resolve",
+            "7",
+            "--option",
+            "a",
+            "--attended-session",
+            "--round",
+            "r",
+        ],
+        None,
+        tmp.path(),
+        tmp.path(),
+    );
+    assert_eq!(missing.status.code(), Some(2));
+    let bad = parity(
+        &[
+            "operator-decision",
+            "resolve",
+            "7",
+            "--option",
+            "a",
+            "--attended-session",
+            "--round",
+            "r21 od1",
+            "--question",
+            "q",
+        ],
+        None,
+        tmp.path(),
+        tmp.path(),
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    let e = String::from_utf8_lossy(&bad.stderr);
+    assert!(e.contains("not a valid round id"), "{e}");
 }
 
 /// #15384: with no trusted client key configured the attested path is

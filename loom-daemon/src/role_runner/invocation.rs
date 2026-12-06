@@ -102,6 +102,8 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     role,
                     admission_result.as_ref(),
                     &mut containment,
+                    // #16802: only a Builder step escalates; a role tick never.
+                    None,
                 ) {
                     // #8554: a configured `runtimes.preference` /
                     // `rolePreference.<role>` list decided this tick's tap —
@@ -308,10 +310,10 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
         self.unlaunched_failure = unlaunched;
         self.last_output = read_log_since(&log_path, log_start);
         if let Some(launch) = &mut self.resolved_launch {
-            launch.codex_session_id = self
-                .last_output
-                .as_deref()
-                .and_then(crate::usage_source::role_tick_codex_session_id);
+            // #14664/#16148: the session ids and the evidence of a session at
+            // all, read once off this invocation's own output.
+            launch.output =
+                crate::role_tick_telemetry::LaunchOutput::read(self.last_output.as_deref());
         }
         outcome
     }

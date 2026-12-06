@@ -539,7 +539,8 @@ fn parse_run(args: &[&str]) -> Run {
                 run.labels.insert(k.into(), v.into());
                 i += 2;
             }
-            "--tmpfs" | "--env" | "--network" | "--cap-add" | "--restart" => i += 2,
+            "--tmpfs" | "--env" | "--network" | "--cap-add" | "--restart" | "--memory"
+            | "--memory-swap" => i += 2,
             "--entrypoint" => {
                 run.entrypoint = args[i + 1].into();
                 i += 2;
@@ -2860,6 +2861,35 @@ fn a_failed_replacement_restores_the_original_running_seat_before_returning() {
     }
 }
 
+/// The private-clone seat is the session container live on fleet hosts, and it
+/// lives for days: it is created with the same `--memory`/`--memory-swap` pair
+/// as every other session container (#16274), from the one containment rule.
+#[test]
+#[serial]
+fn the_private_clone_seat_is_created_with_the_session_memory_cap() {
+    let env = setup();
+    env.seed_volume();
+    docker::create(&env.config, IMAGE).unwrap();
+    let run = env
+        .engine()
+        .calls
+        .iter()
+        .find(|c| c[0] == "run" && !c.contains(&"--rm".to_owned()))
+        .cloned()
+        .unwrap();
+    let expected = super::super::session_lifecycle::session_memory_limit(&env.config.profile)
+        .expect("a session is always capped");
+    let at = run
+        .iter()
+        .position(|a| a == "--memory")
+        .expect("the seat carries a memory cap");
+    assert_eq!(run[at + 1], expected);
+    assert_eq!(run[at + 2], "--memory-swap", "swap pinned to the cap: {run:?}");
+    assert_eq!(run[at + 3], expected);
+    let image_at = run.iter().position(|a| a == IMAGE).unwrap();
+    assert!(at < image_at, "the cap precedes the image: {run:?}");
+}
+
 #[test]
 #[serial]
 fn a_roll_can_only_share_mounts_with_its_exact_stopped_original() {
@@ -3079,6 +3109,8 @@ fn idle_refusal_uses_the_draw_snapshot_when_inventory_changes() {
             None,
             "fixture",
             "curator",
+            dispatch::ForgeNeed::Writer,
+            None,
         );
         assert_eq!(std::fs::read(file).unwrap(), changed, "snapshot must have run");
         let error = result.err().expect("the matching account is not healthy");
@@ -3131,12 +3163,7 @@ fn legacy_sweep_prepares_one_target_and_hands_its_selection_to_launch() {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults");
     std::fs::copy(shipped.join("runtimes/claude.json"), root.join(".loom/runtimes/claude.json"))
         .unwrap();
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let mut config = SweepRegistryConfig::new(root.to_owned());
     config.gh_bin = Some(scope.gh.clone());
     config.journal_path = Some(root.join("test-sweeps-journal.json"));
@@ -3307,6 +3334,8 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
             Some(issue),
             owner,
             "curator",
+            dispatch::ForgeNeed::Writer,
+            None,
         )
         .unwrap()
         .unwrap()
@@ -3356,6 +3385,143 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
     drop(busy);
 }
 
+/// Give the fixture's disposable workspace what a role draw reads: a Git
+/// origin, the shipped manifest for `role` plus both runtime manifests,
+/// executable launcher stubs, and a first-attempt draw table weighted
+/// `codex` 1000 : `claude` 1.
+fn install_role_draw_fixture(env: &Env, role: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = env.workspace.path();
+    crate::test_git_helpers::run(root, &["init", "-q"]);
+    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    for file in [
+        format!("roles/{role}.json"),
+        "runtimes/codex.json".to_owned(),
+        "runtimes/claude.json".to_owned(),
+    ] {
+        let dest = root.join(".loom").join(&file);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(shipped.join(&file), dest).unwrap();
+    }
+    for runtime in ["codex", "claude"] {
+        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    save(
+        &root.join(".loom/config.json"),
+        &json!({"runtimes":{"roleDraw":{role:{"1":{"codex":1000,"claude":1}}}}}),
+    )
+    .unwrap();
+}
+
+/// Champion has no worktreeIsolation requirement. Its ordinary admission
+/// reserves a Codex seat, including on the static (pinned runtime) path.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_broker_required_champion_reserves_only_host_seats() {
+    use crate::env_test_support::EnvGuard;
+    use crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+    use crate::step_role::StepRole;
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+    use crate::tokens_pool::codex_hooks::test_support::guard_ready_in_workspace;
+
+    let _home = crate::tokens_pool::codex_home_env::lock();
+    let _runtime = builder_runtime_env();
+    let env = setup();
+    let root = env.workspace.path();
+    let _config = EnvGuard::clear(&["LOOM_RUNTIME_CHAMPION", "LOOM_MERGE_MODE"])
+        .and_set("GH_HOST", Some("forge.example".as_ref()))
+        .and_set("LOOM_CODEX_SESSION_PROBE", Some("0".as_ref()))
+        .and_set("LOOM_CONFIG_DEFAULTS_FILE", Some(root.join("defaults.json").as_os_str()))
+        .and_set(
+            crate::workspace_registry::REGISTRY_PATH_ENV,
+            Some(root.join("registry.json").as_os_str()),
+        );
+    install_role_draw_fixture(&env, "champion");
+    super::super::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let controls = tempfile::tempdir().unwrap();
+    let recorded = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(recorded.join(file), env.config.profile.join(file)).unwrap();
+    }
+    let (tokens, _pool) = token_pool();
+    let config = SweepRegistryConfig::new(root.to_owned());
+    let role = StepRole::ChampionMerge;
+    let launch = |mode: &str, order: &[&str]| {
+        save(
+            &root.join(".loom/config.json"),
+            &json!({
+                "champion": {"mergeMode": mode},
+                "forge": {"mergeQueue": {"statusCommand": ["true"]}},
+                "runtimes": {"rolePreference": {"champion": order}}
+            }),
+        )
+        .unwrap();
+        SweepRegistry::resolve_step_launch(
+            &config,
+            role,
+            &crate::types::SweepKind::Step { item: 7, role },
+            None,
+        )
+    };
+    // The same healthy private seat can serve this role in direct mode.
+    let direct = launch("direct", &["codex"]).unwrap();
+    assert!(direct.selection.unwrap().lease().is_some());
+    let before = env.engine().calls.len();
+
+    let fallback = launch("queue", &["codex", "claude"]).unwrap();
+    assert_eq!(fallback.admission.admitted.unwrap().runtime, "claude");
+    assert!(fallback.selection.is_none());
+
+    // An unlisted, unprovisioned static Claude default must not mask why
+    // the only listed runtime was refused.
+    std::fs::remove_file(tokens.path().join("fixture.token")).unwrap();
+    let check_refused = || {
+        let refusal = launch("queue", &["codex"])
+            .err()
+            .expect("only a private seat");
+        assert_eq!(refusal.reason, BROKER_UNAVAILABLE_REASON, "{refusal}");
+        assert!(!refusal.seat_unavailable);
+    };
+    check_refused();
+    {
+        let _pin = EnvGuard::set("LOOM_RUNTIME_CHAMPION", "codex");
+        let _profile = EnvGuard::set("LOOM_CODEX_HOME", &env.config.profile);
+        check_refused();
+    }
+    {
+        let _skip = EnvGuard::set("LOOM_SPAWN_NO_EXPORT", "1");
+        check_refused();
+    }
+
+    // A mixed inventory can keep Codex and pin its actual shared profile.
+    let service = AccountLifecycle::new(root, ProcessCodexRunner).unwrap();
+    service
+        .import_with_email("host", &env.config.profile.join("auth.json"), None)
+        .unwrap();
+    let profile = env.config.profile.parent().unwrap().join("host");
+    guard_ready_in_workspace(root, &profile);
+    let host = launch("queue", &["codex"]).unwrap();
+    assert_eq!(host.admission.admitted.unwrap().runtime, "codex");
+    let selection = host.selection.expect("a host profile pinned through spawn");
+    assert_eq!(selection.name, "host");
+    assert!(selection.lease().is_none());
+    assert_eq!(env.engine().calls.len(), before, "broker-bound launches never prepared a clone");
+}
+
 #[test]
 #[serial]
 fn concurrent_judge_draws_share_one_idle_seat() {
@@ -3388,39 +3554,8 @@ fn concurrent_judge_draws_share_one_idle_seat() {
     env.seed_container(CONTAINER_ID, true);
     env.seed_volume();
     let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/judge.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
-
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
+    install_role_draw_fixture(&env, "judge");
+    let (_tokens_dir, _tokens) = token_pool();
 
     let draw = |owner: String| {
         let mut preparer =
@@ -3434,6 +3569,7 @@ fn concurrent_judge_draws_share_one_idle_seat() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -3734,34 +3870,7 @@ fn builder_draw_env(env: &Env, trusted: bool) -> Seat {
         std::fs::copy(recorded.join(file), env.config.profile.join(file)).unwrap();
     }
     let bob = seed_seat(env, "bob", OTHER_ID, trusted);
-    let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/builder.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"builder":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
+    install_role_draw_fixture(env, "builder");
     bob
 }
 
@@ -3789,6 +3898,7 @@ fn builder_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -3839,12 +3949,7 @@ fn a_builder_draw_admits_the_idle_seat_while_another_seat_is_busy() {
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
     let env = setup();
     let bob = builder_draw_env(&env, true);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
 
     // Alice's seat is exclusively held by another step; Bob's is idle.
@@ -3906,12 +4011,7 @@ fn a_contained_admission_proves_the_winning_seat_once() {
     let env = setup();
     let root = env.workspace.path();
     let bob = builder_draw_env(&env, true);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     env.with(|engine| engine.calls.clear());
 
     let mut draw = builder_draw(root);
@@ -3974,12 +4074,7 @@ fn a_builder_draw_names_every_tried_seat_when_all_are_busy() {
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
     let env = setup();
     let bob = builder_draw_env(&env, true);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
     let held_a = lease::Lease::acquire(&env.dir).unwrap();
     let held_b = lease::Lease::acquire(&bob.dir).unwrap();
@@ -4064,7 +4159,7 @@ fn builder_pool_recovery_backs_off_busy_seats_and_excludes_exhausted_accounts() 
     let role = StepRole::Builder;
     let item = 8715;
     let kind = crate::types::SweepKind::Step { item, role };
-    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind)
+    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind, None)
         .err()
         .unwrap();
     assert_eq!(refusal.reason, "pool_exhausted", "{refusal}");
@@ -4122,12 +4217,7 @@ fn an_explicit_profile_pin_keeps_binding_while_its_seat_is_busy() {
     let _pin = crate::env_test_support::EnvGuard::set("LOOM_CODEX_PROFILE", "alice");
     let env = setup();
     let bob = builder_draw_env(&env, true);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
     let held = lease::Lease::acquire(&env.dir).unwrap();
 
@@ -4182,12 +4272,7 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
     env.with(|e| {
         e.sealed_trust.insert(container_name("bob"), false);
     });
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
     let held = lease::Lease::acquire(&env.dir).unwrap();
 
@@ -4276,12 +4361,7 @@ fn a_builder_walk_skips_a_stale_image_seat_and_admits_the_recorded_one() {
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
     seal_alice_on_a_stale_image(&env);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
 
     let mut draw = builder_draw(root);
@@ -4312,34 +4392,7 @@ fn judge_draw_env(env: &Env) {
     .unwrap();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
-    let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/judge.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
+    install_role_draw_fixture(env, "judge");
 }
 
 /// One Judge draw over [`judge_draw_env`]'s table, reporting the runtime it
@@ -4367,6 +4420,7 @@ fn judge_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -4409,12 +4463,7 @@ fn a_judge_draw_skips_a_stale_image_seat_and_reserves_the_recorded_one() {
     judge_draw_env(&env);
     let bob = seed_seat(&env, "bob", OTHER_ID, true);
     seal_alice_on_a_stale_image(&env);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
 
     let mut draw = judge_draw(root);
@@ -4454,12 +4503,7 @@ fn a_judge_draw_with_only_stale_image_seats_names_each_refusal() {
     let env = setup();
     judge_draw_env(&env);
     seal_alice_on_a_stale_image(&env);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
 
     // The walk itself: a NoEligibleSeat naming the stale image, never the
@@ -4471,6 +4515,8 @@ fn a_judge_draw_with_only_stale_image_seats_names_each_refusal() {
         None,
         "judge-13",
         "judge",
+        dispatch::ForgeNeed::of_role("judge"),
+        None,
     ) {
         Ok(_) => panic!("a walk with only stale-image seats must refuse"),
         Err(error) => error,
@@ -4532,12 +4578,7 @@ fn a_blocking_exec_is_named_by_the_admission_refusal_and_the_explain_view() {
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
     let bob = builder_draw_env(&env, true);
-    let tokens = tempfile::tempdir().unwrap();
-    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
-    let _tokens_env = crate::env_test_support::EnvGuard::set(
-        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
-        tokens.path(),
-    );
+    let (_tokens_dir, _tokens) = token_pool();
     let root = env.workspace.path();
 
     // Both seats carry the incident's shape (#14943): a stale job plus a
@@ -4606,6 +4647,354 @@ fn a_blocking_exec_is_named_by_the_admission_refusal_and_the_explain_view() {
     assert!(!reason.contains(&stranded), "{reason}");
     assert!(!reason.contains(&bob_stranded), "{reason}");
     assert!(!reason.contains("arguments"), "{reason}");
+}
+
+// ---------------------------------------------------------------------------
+// #14936: a GitHub job that needs a writer is refused before the lease when
+// the writer is missing or expired.
+// ---------------------------------------------------------------------------
+
+const GITHUB_REPO: &str = "https://github.com/acme-14936/widget";
+const MISSING_WRITER: &str =
+    "no GitHub write credential for https://github.com/acme-14936/widget: \
+                              no writer was published for the repository owner and no GH_TOKEN is \
+                              in the environment; the seat was not leased";
+const EXPIRED_WRITER: &str = "private workspace forge credential for \
+                              https://github.com/acme-14936/widget is expired and no fresher one \
+                              is published; the credential refresh has not renewed it";
+
+/// The Builder-draw fixture over a GitHub repository: both seats clone it and
+/// the workspace origin names it, so a seat's forge credential is looked up.
+fn github_builder_env(env: &mut Env) -> Seat {
+    env.config.repository = GITHUB_REPO.into();
+    save(&env.dir.join("workspace.json"), &env.config).unwrap();
+    builder_draw_env(env, true)
+}
+
+/// The environment a daemon-dispatched Builder step runs in: the daemon's
+/// primary root pinned into the child's env, and no ambient token.
+fn writer_env(primary: &Path) -> crate::env_test_support::EnvGuard {
+    crate::env_test_support::EnvGuard::set("LOOM_MACHINE_CHECKOUT", primary)
+        .and_set("GH_HOST", Some("github.com".as_ref()))
+        .and_set("GH_TOKEN", None)
+        .and_set("GITHUB_TOKEN", None)
+}
+
+fn builder_runtime_env() -> crate::env_test_support::EnvGuard {
+    crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_BUILDER",
+        "LOOM_SPAWN_NO_EXEC",
+        "LOOM_SPAWN_NO_EXPORT",
+    ])
+}
+
+/// The codex credential pool the draw's fallback runtime draws from. The
+/// directory is returned too: it must outlive the guard that names it.
+fn token_pool() -> (tempfile::TempDir, crate::env_test_support::EnvGuard) {
+    let tokens = tempfile::tempdir().unwrap();
+    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
+    let guard = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
+        tokens.path(),
+    );
+    (tokens, guard)
+}
+
+/// Publish a writer for the fixture owner under `root`, with `expires_at`.
+fn publish_writer(root: &Path, expires_at: &str) -> PathBuf {
+    let dir = crate::credential_preflight::github_app_gh_config_dir_for_owner(root, "acme-14936");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hosts.yml"), "github.com: {}\n").unwrap();
+    std::fs::write(
+        dir.join("identity.json"),
+        format!(
+            r#"{{"appId":"1","slug":null,"installationId":"2","owner":"acme-14936","role":"writer","expiresAt":"{expires_at}"}}"#
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn walk_report(record: &crate::runtime_preference::role_draw::RoleDrawRecord) -> String {
+    record
+        .passed_over
+        .iter()
+        .find(|reason| reason.contains("no eligible seat could be prepared"))
+        .expect("the codex refusal names the walk")
+        .to_string()
+}
+
+/// #14936: a Builder draw on a GitHub repository with no writer published
+/// anywhere. Before, only a provably expired credential stopped here, so
+/// this draw leased a seat, began its job and failed on a credential-less
+/// `git fetch` — the 2026-11-21 loom-crew-7 report.
+#[test]
+#[serial]
+fn a_builder_draw_with_no_published_writer_is_refused_before_the_lease() {
+    use crate::runtime_preference::role_draw;
+    let _runtime_env = builder_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let mut env = setup();
+    let bob = github_builder_env(&mut env);
+    let (_tokens_dir, _tokens) = token_pool();
+    let primary = tempfile::tempdir().unwrap();
+    let _writer = writer_env(primary.path());
+    let root = env.workspace.path();
+
+    let mut draw = builder_draw(root);
+    let (runtime, record, selection, seat_unavailable) = draw("builder-writer-1".into());
+    assert_eq!(runtime, "claude", "the draw falls through to a runtime that can serve it");
+    assert!(selection.is_none());
+    assert!(!seat_unavailable, "a missing writer is not a busy pool");
+    // The walk's record is capped by design (resolve.rs `SUMMARY_DETAIL_MAX`),
+    // so it carries only the refusal's own opening words; the explain row
+    // below carries all of it.
+    let passed = walk_report(&record);
+    assert!(passed.contains("2 of 2 eligible seats idle"), "{passed}");
+    assert!(passed.contains("alice failed: no GitHub write"), "{passed}");
+    // Before the lease and before any Docker work: both seats are free and
+    // nothing was prepared on either.
+    assert!(
+        env.engine()
+            .calls
+            .iter()
+            .all(|call| !call.iter().any(|a| a == "exec")),
+        "{:?}",
+        env.engine().calls
+    );
+    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(lease::Lease::acquire(&bob.dir).unwrap());
+    assert!(!env.dir.join("job.json").exists());
+    assert!(!bob.dir.join("job.json").exists());
+
+    // `roles draw --explain` reads the same refusal and names the workspace's
+    // writer state: no writer for the owner, under the root it looked in.
+    let doc = role_draw::explain::explain_json(root);
+    let codex = &builder_stage_of(&doc)["roleDraw"][0]["candidates"][0];
+    assert_eq!(codex["candidate"], "codex");
+    assert_eq!(codex["admitted"], false);
+    let reason = codex["reason"].as_str().unwrap();
+    assert!(reason.contains(&format!("alice failed: {MISSING_WRITER}")), "{reason}");
+    assert!(reason.contains(&format!("bob failed: {MISSING_WRITER}")), "{reason}");
+    let writer = &doc["writer"];
+    assert_eq!(writer["state"], "missing");
+    assert_eq!(writer["admitted"], false);
+    assert_eq!(writer["owner"], "acme-14936");
+    assert_eq!(writer["repository"], GITHUB_REPO);
+    assert_eq!(writer["primaryRoot"], primary.path().display().to_string());
+    assert_eq!(writer["primaryRootSource"], "LOOM_MACHINE_CHECKOUT");
+    let text = role_draw::explain::explain_text(root);
+    assert!(
+        text.contains(&format!(
+            "writer for {GITHUB_REPO} (owner acme-14936): no writer was published for owner \
+             acme-14936 under the primary root or this workspace, and no GH_TOKEN is in this \
+             process; primary root {} (from LOOM_MACHINE_CHECKOUT)",
+            primary.path().display()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("a Builder or Doctor seat cannot be admitted until this is resolved"),
+        "{text}"
+    );
+    drop(super::tests::reacquire(&env.dir));
+    drop(super::tests::reacquire(&bob.dir));
+}
+
+/// #14936: an expired-only writer is refused as expired, apart from a missing
+/// one, and just as early.
+#[test]
+#[serial]
+fn a_builder_draw_with_only_an_expired_writer_is_refused_as_expired() {
+    use crate::runtime_preference::role_draw;
+    let _runtime_env = builder_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let mut env = setup();
+    let bob = github_builder_env(&mut env);
+    let (_tokens_dir, _tokens) = token_pool();
+    let primary = tempfile::tempdir().unwrap();
+    let expired = publish_writer(primary.path(), "2020-01-01T00:00:00Z");
+    let _writer = writer_env(primary.path());
+    let root = env.workspace.path();
+
+    let mut draw = builder_draw(root);
+    let (runtime, record, selection, seat_unavailable) = draw("builder-writer-2".into());
+    assert_eq!(runtime, "claude");
+    assert!(selection.is_none());
+    assert!(!seat_unavailable);
+    let passed = walk_report(&record);
+    assert!(passed.contains("2 of 2 eligible seats idle"), "{passed}");
+    assert!(passed.contains("alice failed: private workspace forge"), "{passed}");
+    assert!(!passed.contains("no GitHub write"), "{passed}");
+    assert!(
+        env.engine()
+            .calls
+            .iter()
+            .all(|call| !call.iter().any(|a| a == "exec")),
+        "{:?}",
+        env.engine().calls
+    );
+    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(lease::Lease::acquire(&bob.dir).unwrap());
+
+    let doc = role_draw::explain::explain_json(root);
+    let reason = builder_stage_of(&doc)["roleDraw"][0]["candidates"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(reason.contains(&format!("bob failed: {EXPIRED_WRITER}")), "{reason}");
+    assert!(!reason.contains("no GitHub write credential"), "{reason}");
+    let writer = &doc["writer"];
+    assert_eq!(writer["state"], "expired");
+    assert_eq!(writer["admitted"], false);
+    assert_eq!(writer["passedOver"][0]["dir"], expired.display().to_string());
+    assert!(
+        writer["passedOver"][0]["credential"]["lifetime"]["expiredSecondsAgo"]
+            .as_u64()
+            .is_some(),
+        "{writer}"
+    );
+    let text = role_draw::explain::explain_text(root);
+    assert!(
+        text.contains(&format!("every published writer is expired ({})", expired.display())),
+        "{text}"
+    );
+    drop(super::tests::reacquire(&env.dir));
+    drop(super::tests::reacquire(&bob.dir));
+}
+
+/// #14936: a valid ambient writer keeps admitting the draw exactly as before.
+#[test]
+#[serial]
+fn a_builder_draw_with_an_ambient_writer_admits_the_idle_seat() {
+    use crate::runtime_preference::role_draw;
+    let _runtime_env = builder_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let mut env = setup();
+    let bob = github_builder_env(&mut env);
+    let (_tokens_dir, _tokens) = token_pool();
+    let primary = tempfile::tempdir().unwrap();
+    let _writer = writer_env(primary.path());
+    let _token = crate::env_test_support::EnvGuard::set("GH_TOKEN", "ghs_TESTONLY_14936");
+    let root = env.workspace.path();
+    let held = lease::Lease::acquire(&env.dir).unwrap();
+
+    let mut draw = builder_draw(root);
+    let (runtime, _, selection, seat_unavailable) = draw("builder-writer-3".into());
+    assert_eq!(runtime, "codex");
+    assert_eq!(selection.as_ref().unwrap().name, "bob");
+    assert!(!seat_unavailable);
+    drop(selection);
+    drop(super::tests::reacquire(&bob.dir));
+
+    let doc = role_draw::explain::explain_json(root);
+    let codex = &builder_stage_of(&doc)["roleDraw"][0]["candidates"][0];
+    assert_eq!(codex["admitted"], true, "{codex}");
+    assert_eq!(doc["writer"]["state"], "ambient");
+    assert_eq!(doc["writer"]["admitted"], true);
+    assert!(role_draw::explain::explain_text(root).contains("a writer job can be admitted"),);
+    drop(super::tests::reacquire(&bob.dir));
+    drop(held);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// #14936: a launch with no push of its own keeps its earlier path — a Judge
+/// draw on the same credential-less workspace still reserves the seat, only
+/// a provably expired credential refusing it.
+#[test]
+#[serial]
+fn a_judge_draw_on_a_workspace_without_a_writer_keeps_its_earlier_path() {
+    use crate::runtime_preference::{
+        resolve_runtime_contained, role_draw, Decision, DispatchContext, Intent,
+    };
+    let _runtime_env = builder_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let mut env = setup();
+    let bob = github_builder_env(&mut env);
+    let (_tokens_dir, _tokens) = token_pool();
+    let primary = tempfile::tempdir().unwrap();
+    let _writer = writer_env(primary.path());
+    let root = env.workspace.path();
+    crate::tokens_pool::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_container(CONTAINER_ID, true);
+    env.seed_volume();
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    let judge = root.join(".loom").join("roles/judge.json");
+    std::fs::copy(shipped.join("roles/judge.json"), &judge).unwrap();
+    save(
+        &root.join(".loom/config.json"),
+        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
+    )
+    .unwrap();
+
+    let draw = |owner: String| {
+        let mut preparer =
+            containment::Preparer::new(root, JobKind::Role, None, owner, Box::new(|_, _| None));
+        let result = role_draw::with_seed(1, || {
+            resolve_runtime_contained(
+                root,
+                "judge",
+                None,
+                1_800_000_000,
+                DispatchContext {
+                    intent: Intent::Dispatch,
+                    role_tick: true,
+                    escalation: None,
+                },
+                &mut preparer,
+            )
+        });
+        let Decision::Preference { resolution, .. } = result.unwrap() else {
+            panic!("expected the role draw");
+        };
+        (
+            resolution.chosen.unwrap().admitted.runtime,
+            crate::sweep_registry::private_dispatch::take_held(&mut preparer, false)
+                .unwrap()
+                .map(|(selection, _)| selection),
+        )
+    };
+
+    // No writer anywhere: the Judge draw reserves the seat as before.
+    let (runtime, reserved) = draw("judge-writer-1".into());
+    assert_eq!(runtime, "codex");
+    assert!(reserved.is_some(), "a launch with no push keeps its earlier path");
+    drop(reserved);
+    drop(super::tests::reacquire(&bob.dir));
+    drop(super::tests::reacquire(&env.dir));
+
+    // The explain view reports the same writer state for both stages, and
+    // only the stage that pushes is refused for it.
+    let doc = role_draw::explain::explain_json(root);
+    assert_eq!(doc["writer"]["state"], "missing");
+    let judge_stage = doc["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["stage"] == "judge")
+        .unwrap();
+    assert_eq!(judge_stage["roleDraw"][0]["candidates"][0]["candidate"], "codex");
+    assert_eq!(judge_stage["roleDraw"][0]["candidates"][0]["admitted"], true);
+
+    // Expired: every job is refused, as before (#14435).
+    publish_writer(primary.path(), "2020-01-01T00:00:00Z");
+    let (runtime, reserved) = draw("judge-writer-2".into());
+    assert_eq!(runtime, "claude");
+    assert!(reserved.is_none());
+    drop(super::tests::reacquire(&env.dir));
 }
 
 #[test]

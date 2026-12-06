@@ -31,7 +31,7 @@ impl SweepRegistry {
         if let Some(child) = self.children.get_mut(sweep_id) {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    crate::observability::lifecycle::child_exited(
+                    crate::observability::lifecycle::child_exited_with_log(
                         &self.config.workspace_root,
                         sweep_id,
                         if status.success() {
@@ -41,6 +41,9 @@ impl SweepRegistry {
                         } else {
                             "signal"
                         },
+                        self.entries
+                            .get(sweep_id)
+                            .map(|info| info.log_path.as_path()),
                     );
                     let code = exit_code_of(status);
                     self.children.remove(sweep_id);
@@ -108,3 +111,6 @@ mod tests {
         assert_eq!(exit_code_of(status), Some(3), "an ordinary exit is unchanged");
     }
 }
+
+#[cfg(test)]
+mod opencode_tests;

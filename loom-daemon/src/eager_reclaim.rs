@@ -222,10 +222,9 @@ pub fn read_eager_reclaim_config(repo_root: &Path) -> EagerReclaimConfig {
 /// default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &EagerReclaimConfig) -> bool {
-    if let Ok(v) = std::env::var(EAGER_RECLAIM_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(EAGER_RECLAIM_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the cooldown (seconds) — precedence **env > config > default**. A
@@ -1172,6 +1171,11 @@ mod tests {
                     trees_failed: 0,
                     tree_bytes: 1024 * u64::try_from(trees).unwrap_or(u64::MAX),
                     trees_preserved: Vec::new(),
+                    clones_scanned: 0,
+                    clones_removed: 0,
+                    clones_failed: 0,
+                    clone_bytes: 0,
+                    clones_preserved: Vec::new(),
                     removed: Vec::new(),
                     inspection_error: None,
                 }),

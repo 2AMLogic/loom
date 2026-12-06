@@ -99,13 +99,50 @@ fn an_unknown_model_gets_its_tokens_but_no_fabricated_cost() {
     assert_eq!(spans.len(), 2);
     for span in &spans {
         assert!(span.attributes.contains_key("loom.tokens.total"));
+        // #16149: the gap is on the span, not only in the log.
+        assert_eq!(span.attributes["loom.pricing.source"], "unpriced");
         for key in [
             "loom.cost.usd_estimate",
             "gen_ai.cost.usd_estimate",
             "loom.pricing.verified_on",
-            "loom.pricing.source",
         ] {
             assert!(!span.attributes.contains_key(key), "{key} on {:?}", span.attributes);
+        }
+    }
+}
+
+/// #16149: the fleet's glm-5.4 rows — the 646-span "(empty)" column in the
+/// issue — carry a non-zero plan-credit estimate and name their gap on both
+/// cards, and every key they carry survives the export allowlists whole.
+/// 1,000 uncached input + 1,000 output of glm-5.4 at 4.6 / 16:
+/// (4,600 + 16,000) / 10,000 = 2.06 credits.
+#[test]
+fn glm_5_4_usage_spans_carry_plan_credits_and_the_unpriced_marker_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        let spans = spans_for(
+            &[
+                model("glm-5.4", 1000, 1000, 0, 0, 0),
+                model("zai-coding-plan/glm-5.4", 1000, 1000, 0, 0, 0),
+            ],
+            &pricing,
+        );
+        assert_eq!(spans.len(), 2, "one span per model spelling");
+        for span in &spans {
+            assert_eq!(
+                span.attributes["loom.cost.plan_credits_estimate"], "2.0600",
+                "{:?}",
+                span.attributes["loom.model"]
+            );
+            assert_eq!(
+                span.attributes["loom.pricing.plan_credits_verified_on"],
+                crate::activity::resource_usage::PLAN_CREDITS_VERIFIED_ON
+            );
+            // No published list price, so no dollars — and the span says so
+            // rather than reading as a $0 model.
+            assert_eq!(span.attributes["loom.pricing.source"], "unpriced");
+            assert!(!span.attributes.contains_key("loom.cost.usd_estimate"));
+            assert_eq!(span.clone().bounded(), *span, "every key survives the span allowlist");
         }
     }
 }
@@ -176,7 +213,7 @@ fn glm_flash_usage_spans_carry_a_usd_estimate_on_both_cards() {
 /// publishes a write price, so a write bills at the uncached INPUT rate while
 /// a read bills at the much cheaper cached rate — equal 1k buckets must not
 /// fold into one rate. glm-5.3: 0.00026 + 0.0014 + 0.0014 = 0.00306;
-/// gemini-4-carbon: 0.0001 + 0.002 + 0.002 = 0.0041.
+/// gemini-4-carbon: 0.0002 + 0.004 + 0.004 = 0.0082.
 #[test]
 fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
     let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
@@ -187,7 +224,7 @@ fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
 
         let spans = spans_for(&[model("google/gemini-4-carbon", 0, 0, 1000, 1000, 1000)], &pricing);
         assert_eq!(spans.len(), 1);
-        assert!((usd(&spans[0]) - 0.0041).abs() < 1e-9, "{}", usd(&spans[0]));
+        assert!((usd(&spans[0]) - 0.0082).abs() < 1e-9, "{}", usd(&spans[0]));
     }
 }
 

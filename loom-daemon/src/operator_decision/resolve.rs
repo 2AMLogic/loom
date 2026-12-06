@@ -33,13 +33,27 @@
 //! ([`require_not_dispatched`]), and every invalid attestation records nothing
 //! and releases nothing. [`super::attest`] owns the slate, the nonce ledger
 //! and the signature; this file owns the order.
+//!
+//! # The attended-session path (#16032)
+//!
+//! No signing client exists, and the operator does not want one: the answer
+//! they give in an attended `/fleet:decide` session is the approval.
+//! `--attended-session --round R --question Q` reviews every item (either
+//! form, through the same `run_slate` the batch and attested paths use),
+//! asks nothing, and records through the same
+//! re-read, record, read-back and release steps; each receipt carries
+//! `via=attended-session` with the round and question. The session gate is
+//! [`require_not_dispatched`]: a dispatched run is refused, whatever it
+//! claims. What it cannot check — that the caller is really attended, that
+//! the operator really answered — is the documented residual limit
+//! (`defaults/docs/operator-decision.md`).
 
 use super::attest::{self, Attestation, Checker, NonceStore, Slate, SlateItem};
 use super::cli::exit;
 use super::render::extract_block;
 use super::resolution::{
-    candidates, current, current_with_history, digest_option, render_comment, verify, BodyEdit,
-    Current, Effect, Evidence, Resolution, Status,
+    candidates, current, current_with_history, digest_option, id_is_markable, render_comment,
+    verify, BodyEdit, Current, Effect, Evidence, Resolution, Status, Via,
 };
 use super::DECISION_LABEL;
 use crate::comment_trust::TrustPolicy;
@@ -72,6 +86,8 @@ pub trait ResolveForge {
     /// the forge's report of its editor, newest first. Only read when the
     /// body carries no decision block.
     fn body_history(&mut self, issue: u64) -> Result<Vec<BodyEdit>, String>;
+    /// Live permission on the target repository, when the forge can verify it.
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String>;
     fn post_comment(&mut self, issue: u64, body: &str) -> Result<(), String>;
     fn remove_label(&mut self, issue: u64, label: &str) -> Result<(), String>;
 }
@@ -215,16 +231,17 @@ fn read_current(
                     reason,
                 }
             })?;
-            current_with_history(repo, issue, &view.title, &view.body, &history, policy).map_err(
-                |why| {
-                    let reason = format!("cannot resolve #{issue}: {why}");
-                    let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
-                    StepError {
-                        code: exit::REFUSED,
-                        reason,
-                    }
-                },
-            )?
+            current_with_history(repo, issue, &view.title, &view.body, &history, policy, |login| {
+                forge.collaborator_permission(repo, login)
+            })
+            .map_err(|why| {
+                let reason = format!("cannot resolve #{issue}: {why}");
+                let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
+                StepError {
+                    code: exit::REFUSED,
+                    reason,
+                }
+            })?
         }
         Err(why) => {
             let reason = format!("cannot resolve #{issue}: {why}");
@@ -317,6 +334,7 @@ fn review_detailed(
         option: option_id.to_string(),
         option_digest: digest_option(opt),
         effect,
+        via: None,
     };
 
     // The review: exactly what is being approved, before anything is asked.
@@ -732,6 +750,7 @@ fn write_retry_block(
     effect: Effect,
     release: bool,
     attested: bool,
+    session: Option<&Session>,
     out: &mut dyn Write,
 ) {
     // Walk backwards through the operations as they finished. All review
@@ -751,11 +770,14 @@ fn write_retry_block(
     }
     let release_flag = if release { " --release" } else { "" };
     let prepare = if attested { "--prepare " } else { "" };
+    // A session retry must stay a session run: the terminal command it would
+    // otherwise print exits 5 where the session is.
+    let session_flags = session.map_or_else(String::new, |s| s.flags());
     let _ = writeln!(out, "{RETRY_BEGIN}");
     let _ = writeln!(out, "# Save this block as retry.txt and rerun:");
     let _ = writeln!(
         out,
-        "#   loom-daemon operator-decision resolve {prepare}--from retry.txt --effect {}{release_flag}",
+        "#   loom-daemon operator-decision resolve {prepare}--from retry.txt --effect {}{release_flag}{session_flags}",
         effect.as_str()
     );
     if attested {
@@ -771,8 +793,53 @@ fn write_retry_block(
     let _ = writeln!(out, "{RETRY_END}");
 }
 
-/// What happens once every item is reviewed: the three ways a slate is
-/// confirmed (or not recorded at all) share one recording sequence.
+/// The attended-session record (#16032): the `/fleet:decide` round and the
+/// question in it whose quoted ruling is being recorded. Both are marker
+/// values, so they carry the option-id charset (`20261126-r21`, `r21-od1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub round: String,
+    pub question: String,
+}
+
+impl Session {
+    /// Trim and validate both ids.
+    ///
+    /// # Errors
+    ///
+    /// A blank id, or one with characters the marker cannot carry.
+    pub fn new(round: &str, question: &str) -> Result<Self, String> {
+        let id = |kind: &str, v: &str| -> Result<String, String> {
+            let v = v.trim();
+            if !id_is_markable(v) {
+                return Err(format!(
+                    "{kind} `{v}` is not a valid {kind} id (use letters, digits, . _ : -)"
+                ));
+            }
+            Ok(v.to_string())
+        };
+        Ok(Self {
+            round: id("round", round)?,
+            question: id("question", question)?,
+        })
+    }
+
+    /// What every receipt of the run carries.
+    fn via(&self) -> Via {
+        Via::AttendedSession {
+            round: self.round.clone(),
+            question: self.question.clone(),
+        }
+    }
+
+    /// The flags a retry of the same session run needs.
+    fn flags(&self) -> String {
+        format!(" --attended-session --round {} --question {}", self.round, self.question)
+    }
+}
+
+/// What happens once every item is reviewed: the ways a slate is confirmed
+/// (or not recorded at all) share one recording sequence.
 enum Mode<'a> {
     /// Show the review and record nothing.
     DryRun,
@@ -783,6 +850,10 @@ enum Mode<'a> {
     Typed(&'a mut dyn FnMut(&str) -> bool),
     /// A verified attestation already covers exactly these items (#15384).
     Attested(&'a Slate),
+    /// An attended session records the ruling its operator gave in the named
+    /// round and question (#16032): nothing is asked, and every receipt
+    /// says how it was recorded.
+    Session(&'a Session),
 }
 
 /// The slate line for one reviewed item: exactly what its record will carry.
@@ -856,13 +927,15 @@ struct SlateRun<'a> {
 }
 
 /// Every multi-item resolve runs through here — the terminal batch (#15108),
-/// `--prepare` and `--confirmation` (#15384) — so the recording sequence is
-/// one code path in all three:
+/// `--prepare` and `--confirmation` (#15384), `--attended-session` (#16032) —
+/// so the recording sequence is one code path in all of them:
 ///
 /// review EVERY item first — each prints its own
 /// `REPO=`/`ISSUE=`/…/`SCOPE_DIGEST=` block under an `ITEM=i/N` header —
 /// then confirm the reviewed set as a whole (one typed `resolve <N>`, or an
-/// attestation that already covers exactly these items), then run the same
+/// attestation that already covers exactly these items; an attended session
+/// asks nothing and stamps its round and question on every receipt instead),
+/// then run the same
 /// record/re-read/verify/release steps per item. Under an attestation the
 /// re-review must match the slate item for item: a decision or proposal that
 /// changed after the operator approved it is refused for that item alone.
@@ -962,7 +1035,7 @@ fn run_slate(
         Mode::Prepare(store, now) => {
             return write_prepared(store, now, (effect, release), &reviewed, first_bad, out, err);
         }
-        Mode::Typed(_) | Mode::Attested(_) => {}
+        Mode::Typed(_) | Mode::Attested(_) | Mode::Session(_) => {}
     }
     if k == 0 {
         let _ = writeln!(
@@ -972,6 +1045,10 @@ fn run_slate(
         return first_bad.unwrap_or(exit::REFUSED);
     }
     let attested_run = matches!(mode, Mode::Attested(_));
+    let session_run = match &mode {
+        Mode::Session(s) => Some(*s),
+        _ => None,
+    };
     match mode {
         Mode::Typed(confirm) => {
             let expected = format!("{BATCH_CONFIRM_WORD} {k}");
@@ -984,6 +1061,17 @@ fn run_slate(
             }
         }
         Mode::Attested(_) => {}
+        Mode::Session(session) => {
+            // The operator's ruling in the session is the confirmation; the
+            // receipt says where it came from. The ids are namespaced under
+            // `VIA_`: the review blocks already print a per-item `QUESTION=`.
+            let _ = writeln!(out, "VIA={}", Via::ATTENDED_SESSION);
+            let _ = writeln!(out, "VIA_ROUND={}", session.round);
+            let _ = writeln!(out, "VIA_QUESTION={}", session.question);
+            for (_, r) in &mut reviewed {
+                r.resolution.via = Some(session.via());
+            }
+        }
         Mode::DryRun | Mode::Prepare(..) => return first_bad.unwrap_or(exit::OK),
     }
     for (i, r) in &reviewed {
@@ -1010,7 +1098,7 @@ fn run_slate(
     let mut input_order: Vec<_> = outcomes.iter().collect();
     input_order.sort_unstable_by_key(|o| o.input_index);
     write_batch_summary(&input_order, out);
-    write_retry_block(&outcomes, effect, release, attested_run, out);
+    write_retry_block(&outcomes, effect, release, attested_run, session_run, out);
     first_bad.unwrap_or(exit::OK)
 }
 
@@ -1120,6 +1208,43 @@ pub fn resolve_attested(
             effect,
             release,
             mode: Mode::Attested(&slate),
+        },
+        out,
+        err,
+    )
+}
+
+/// An `--attended-session` run (#16032): the reviewed items and what to
+/// record for them.
+#[derive(Debug, Clone)]
+pub struct SessionRequest {
+    pub items: Vec<ResolveItem>,
+    pub effect: Effect,
+    pub release: bool,
+}
+
+/// `--attended-session`, either resolve form (#16032): review every item, ask
+/// nothing, and record through the same re-read, record, read-back and
+/// release steps as the terminal path, each receipt carrying
+/// `via=attended-session` with the round and question of the session's
+/// ruling. The caller gates the session with [`require_not_dispatched`]
+/// before the first read; this only records. Returns the exit code.
+pub fn resolve_session(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    req: &SessionRequest,
+    session: &Session,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &req.items,
+            effect: req.effect,
+            release: req.release,
+            mode: Mode::Session(session),
         },
         out,
         err,

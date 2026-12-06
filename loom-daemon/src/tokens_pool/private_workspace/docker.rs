@@ -823,6 +823,22 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
         "ALL".into(),
         "--security-opt".into(),
         "no-new-privileges".into(),
+    ];
+    // The same cap every other session container carries (#16274): the
+    // worker-containment rule, with `--memory-swap` equal so the cap is the
+    // real ceiling. A private-clone seat lives for days, so an unbounded one
+    // can take the host with it. The profile dir holds no repo config, so the
+    // host-tier override (`LOOM_SWEEP_CONTAINER_MEMORY`, private defaults) and
+    // the computed host share are what size it.
+    if let Some(memory) = super::super::session_lifecycle::session_memory_limit(&config.profile) {
+        args.extend([
+            "--memory".into(),
+            memory.clone(),
+            "--memory-swap".into(),
+            memory,
+        ]);
+    }
+    args.extend([
         "--tmpfs".into(),
         "/tmp:rw,nosuid,nodev,size=512m".into(),
         "--mount".into(),
@@ -837,7 +853,7 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
         format!("loom.account={}", config.account),
         "--label".into(),
         format!("loom.repository={}", config.repository),
-    ];
+    ]);
     // Read-only binds over the profile's own control files. They must already
     // exist on the host: `provision_controls` below is what guarantees that,
     // and it runs before this in a container that does NOT carry these binds
@@ -1219,12 +1235,14 @@ pub(super) fn seat_reclaim(
     config: &Config,
     max_age_secs: i64,
     clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
     grace_secs: i64,
     auth: &forge_auth::ExecAuth,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
     let clone_max_age = clone_max_age_secs.to_string();
+    let clone_remove_after = clone_remove_after_secs.to_string();
     let grace = grace_secs.to_string();
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
     for name in auth.names() {
@@ -1241,6 +1259,8 @@ pub(super) fn seat_reclaim(
         &max_age,
         "--clone-max-age-secs",
         &clone_max_age,
+        "--clone-remove-after-secs",
+        &clone_remove_after,
         "--grace-secs",
         &grace,
     ]);
