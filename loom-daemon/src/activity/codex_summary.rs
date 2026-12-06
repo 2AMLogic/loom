@@ -43,7 +43,7 @@ use super::transcript_ingest::{
 };
 use super::transcript_parse::{ParsedTranscript, UsageBucket};
 use crate::codex_usage::{parse_instant, string_field, RolloutFoldState};
-use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 
 /// Runtime label stamped on Codex records (#8664's `loom.runtime` vocabulary).
 const RUNTIME: &str = "codex";
@@ -141,7 +141,7 @@ impl RolloutSummaryState {
 #[derive(Debug, Clone)]
 struct CachedSummary {
     cursor: FileCursor,
-    prefix: RangeDigest,
+    prefix: RangeSamples,
     state: RolloutSummaryState,
     trailing: Option<String>,
 }
@@ -205,7 +205,7 @@ pub fn parse_rollout(lines: &[String]) -> Option<ParsedTranscript> {
 
 /// Summarize every changed Codex rollout in the pass window, once per file
 /// version (the same size+mtime ledger the Claude pass uses). On growth the
-/// reader verifies the consumed prefix and folds new records into the summary. Codex
+/// reader checks bounded samples of the consumed prefix and folds new records into the summary. Codex
 /// rollouts count into the pass's shared `skipped_by_window` /
 /// `skipped_unchanged` / `skipped_oversize` counters.
 ///
@@ -275,7 +275,7 @@ fn ingest_codex_in(
         } else {
             let resume = prior.filter(|_| !opts.force && matches!(action, CursorAction::Append(_)));
             let offset = resume.as_ref().map_or(0, |p| p.cursor.offset);
-            let prefix = resume.as_ref().map(|p| p.prefix);
+            let prefix = resume.as_ref().map(|p| p.prefix.clone());
             let Some(chunk) = rollout.read_capped_from(offset, prefix, opts.max_transcript_bytes)
             else {
                 log::warn!(

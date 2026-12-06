@@ -1275,3 +1275,15 @@ fn growing_rollout_refreshes_a_reading_timed_by_the_file() {
         extract_usage_snapshot(&fs::read_to_string(path).unwrap(), at(epoch as i64 + 60)).unwrap()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn append_io_includes_cursor_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = rollout_line("2026-09-21T10:00:00Z", 15., 4.);
+    let path = write_rollout(tmp.path(), "rollout-sample.jsonl", &[line]);
+    let cache = Mutex::new(SnapshotCursorCache::default());
+    crate::observability::ops::quota::tail::assert_bounded_append_io(&path, || {
+        assert!(snapshot_for_rollout_in(&cache, &path, at(1_789_984_800)).is_some());
+    });
+}

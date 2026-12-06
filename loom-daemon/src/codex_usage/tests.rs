@@ -1587,3 +1587,18 @@ fn append_after_descriptor_stat_is_left_for_the_next_read() {
     let second = read_open_rollout(fd, now, offset, Some(first.prefix), u64::MAX).unwrap();
     assert_eq!(second.lines, [last]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn append_io_includes_cursor_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home =
+        seed_codex_home(tmp.path(), &[("2026/09/20", "rollout-sample.jsonl", vec!["{}".into()])]);
+    let path = home
+        .join(SESSIONS_DIR)
+        .join("2026/09/20/rollout-sample.jsonl");
+    let cache = Mutex::new(RolloutCursorCache::default());
+    crate::observability::ops::quota::tail::assert_bounded_append_io(&path, || {
+        read_cached_rollout_in(&cache, &home, &path).unwrap();
+    });
+}

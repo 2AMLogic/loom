@@ -16,6 +16,30 @@ fn append(path: &Path, text: &str) {
     file.write_all(text.as_bytes()).unwrap();
 }
 
+/// Count bytes returned by reads on this test thread (including verification
+/// and the procfs sample itself). Parallel tests run on different threads.
+#[cfg(target_os = "linux")]
+pub(crate) fn assert_bounded_append_io(path: &Path, mut read: impl FnMut()) {
+    fn rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    for padding in [16 * 1024, 64 * 1024] {
+        append(path, &format!("{}\n", " ".repeat(padding)));
+        read();
+        append(path, "{}\n");
+        let before = rchar();
+        read();
+        let bytes = rchar() - before;
+        assert!((3..=2048).contains(&bytes), "three-byte append read {bytes} bytes");
+    }
+}
+
 /// Poll `paths` and return `(state, line)` pairs, where each file's state
 /// counts the lines it has delivered since its cursor was last reset.
 fn poll(set: &mut TailSet<usize>, paths: &[PathBuf]) -> Vec<(usize, String)> {

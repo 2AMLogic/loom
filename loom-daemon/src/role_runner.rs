@@ -1169,8 +1169,8 @@ fn read_role_log_since(
             return String::new();
         }
         let section = String::from_utf8_lossy(&buf);
-        if model_resolution::role_log_section(&section, tick_anchor).is_some() {
-            return section.into_owned();
+        if let Some(invocation) = model_resolution::role_log_invocation(&section, tick_anchor) {
+            return invocation.to_owned();
         }
         // Truncation and regrowth may put this tick's header before the old EOF.
         if file.rewind().is_err() {
@@ -1181,7 +1181,9 @@ fn read_role_log_since(
     if file.read_to_end(&mut buf).is_err() {
         return String::new();
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    model_resolution::role_log_invocation(&String::from_utf8_lossy(&buf), tick_anchor)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Read the full contents of `path` (a role's own log file) for unit tests

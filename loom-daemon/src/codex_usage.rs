@@ -151,9 +151,8 @@ use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike as _, Duration, NaiveDate, Utc};
 
-use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
-use sha2::{Digest, Sha256};
 
 /// The `speed`/`service_tier` bucket every Codex row is grouped under — see
 /// the module doc's "Mapping" section for why.
@@ -530,7 +529,7 @@ pub(crate) struct RolloutRead {
     pub(crate) lines: Vec<String>,
     pub(crate) trailing: Option<String>,
     pub(crate) cursor: FileCursor,
-    pub(crate) prefix: RangeDigest,
+    pub(crate) prefix: RangeSamples,
     pub(crate) was_reset: bool,
     #[cfg(test)]
     pub(crate) bytes_parsed: u64,
@@ -551,7 +550,7 @@ fn read_rollout(
     codex_home: &Path,
     path: &Path,
     offset: u64,
-    expected_prefix: Option<RangeDigest>,
+    expected_prefix: Option<RangeSamples>,
     max_bytes: u64,
 ) -> Option<RolloutRead> {
     if !is_rollout_path(codex_home, path) {
@@ -566,23 +565,21 @@ fn read_open_rollout(
     mut file: File,
     meta: std::fs::Metadata,
     offset: u64,
-    expected_prefix: Option<RangeDigest>,
+    expected_prefix: Option<RangeSamples>,
     max_bytes: u64,
 ) -> Option<RolloutRead> {
     if meta.len() > max_bytes {
         return None;
     }
-    let verified = match expected_prefix {
-        Some(prefix) if offset > 0 && offset <= meta.len() => {
-            prefix.verify(&mut file, offset).ok()?
+    let (start_offset, mut samples) = match expected_prefix {
+        Some(samples)
+            if offset > 0 && offset <= meta.len() && samples.matches(&mut file, offset).ok()? =>
+        {
+            (offset, samples)
         }
-        _ => None,
-    };
-    let (start_offset, mut hash) = match verified {
-        Some(hash) => (offset, hash),
-        None => {
+        _ => {
             file.rewind().ok()?;
-            (0, Sha256::new())
+            (0, RangeSamples::default())
         }
     };
     let length = meta.len() - start_offset;
@@ -614,7 +611,7 @@ fn read_open_rollout(
                     Ok(line) => {
                         if ends_with_newline {
                             position += n as u64;
-                            hash.update(&buf);
+                            samples.extend(&buf);
                             lines.push(line.to_string());
                         } else {
                             trailing = Some(line.to_string());
@@ -641,7 +638,7 @@ fn read_open_rollout(
         lines,
         trailing,
         cursor: FileCursor::from_meta(position, &meta),
-        prefix: RangeDigest::new(0, hash),
+        prefix: samples,
         was_reset: start_offset == 0,
         #[cfg(test)]
         bytes_parsed: bytes_read,
@@ -684,7 +681,7 @@ impl RolloutPath {
     pub(crate) fn read_capped_from(
         &self,
         offset: u64,
-        expected_prefix: Option<RangeDigest>,
+        expected_prefix: Option<RangeSamples>,
         max_bytes: u64,
     ) -> Option<RolloutRead> {
         read_rollout(&self.home, &self.path, offset, expected_prefix, max_bytes)
@@ -904,7 +901,7 @@ const MAX_CACHED_ROLLOUTS: usize = 16_384;
 #[derive(Debug, Clone)]
 struct CachedRollout {
     cursor: FileCursor,
-    prefix: RangeDigest,
+    prefix: RangeSamples,
     state: RolloutFoldState,
     trailing: Option<String>,
 }
@@ -955,7 +952,7 @@ fn rollout_cache() -> &'static Mutex<RolloutCursorCache> {
 
 /// Read and incrementally fold one rollout through the process-global
 /// [`FileCursor`] cache: unchanged files are never opened. On growth the cached fold
-/// is reused only after verifying its prefix, then only the suffix is parsed.
+/// is reused only after checking samples at both ends of its consumed prefix, then only the suffix is parsed.
 fn read_cached_rollout(codex_home: &Path, path: &Path) -> Option<RolloutFoldState> {
     read_cached_rollout_in(rollout_cache(), codex_home, path)
 }
@@ -986,7 +983,7 @@ fn read_cached_rollout_in(
     let previous_cursor = prior.as_ref().map(|p| p.cursor);
     let resume = prior.filter(|p| matches!(p.cursor.classify(&meta), CursorAction::Append(_)));
     let offset = resume.as_ref().map_or(0, |p| p.cursor.offset);
-    let prefix = resume.as_ref().map(|p| p.prefix);
+    let prefix = resume.as_ref().map(|p| p.prefix.clone());
     let read = read_rollout(codex_home, path, offset, prefix, u64::MAX)?;
     let mut state = resume
         .filter(|_| !read.was_reset)

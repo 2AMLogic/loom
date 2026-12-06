@@ -25,46 +25,56 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use sha2::{Digest, Sha256};
 
 /// Longest line decoded. A usage record is small; a transcript line holding a
 /// huge tool result is not usage and is skipped rather than buffered.
 pub const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Digest of the bytes on which a cached result depends. A longer file with
-/// the same inode may have been rewritten anywhere before the resume offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RangeDigest {
+/// Samples at both ends of a consumed range. Rollouts and role logs normally
+/// grow by appending. A truncate-and-regrow that changes either sample resets
+/// the cursor. An in-place edit strictly between the samples can go undetected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RangeSamples {
     pub(crate) start: u64,
-    digest: [u8; 32],
+    first: Vec<u8>,
+    last: std::collections::VecDeque<u8>,
 }
 
-impl RangeDigest {
-    pub(crate) fn new(start: u64, hash: Sha256) -> Self {
+impl RangeSamples {
+    const SAMPLE_BYTES: usize = 512;
+
+    pub(crate) fn new(start: u64) -> Self {
         Self {
             start,
-            digest: hash.finalize().into(),
+            ..Self::default()
         }
     }
 
-    /// Verify the saved range against the open descriptor. On success the
-    /// descriptor is positioned at `end` and the hash can absorb a suffix.
-    pub(crate) fn verify(&self, file: &mut File, end: u64) -> std::io::Result<Option<Sha256>> {
-        let Some(len) = end.checked_sub(self.start) else {
-            return Ok(None);
-        };
+    /// Take samples from the very bytes used by the parser.
+    pub(crate) fn extend(&mut self, bytes: &[u8]) {
+        let first_len = (Self::SAMPLE_BYTES - self.first.len()).min(bytes.len());
+        self.first.extend_from_slice(&bytes[..first_len]);
+        let suffix = &bytes[bytes.len().saturating_sub(Self::SAMPLE_BYTES)..];
+        let discard = (self.last.len() + suffix.len()).saturating_sub(Self::SAMPLE_BYTES);
+        self.last.drain(..discard);
+        self.last.extend(suffix);
+    }
+
+    /// At most two sample reads. On a match, leave the descriptor at the resume offset.
+    pub(crate) fn matches(&self, file: &mut File, end: u64) -> std::io::Result<bool> {
+        let mut buf = [0; Self::SAMPLE_BYTES];
         file.seek(SeekFrom::Start(self.start))?;
-        let mut range = file.take(len);
-        let mut hash = Sha256::new();
-        let mut buf = [0; 16 * 1024];
-        while range.limit() > 0 {
-            let n = range.read(&mut buf)?;
-            if n == 0 {
-                return Ok(None);
-            }
-            hash.update(&buf[..n]);
+        file.read_exact(&mut buf[..self.first.len()])?;
+        if buf[..self.first.len()] != self.first {
+            return Ok(false);
         }
-        Ok((Self::new(self.start, hash.clone()) == *self).then_some(hash))
+        let after_first = self.start + self.first.len() as u64;
+        let tail_len = (end.saturating_sub(after_first)).min(self.last.len() as u64) as usize;
+        file.seek(SeekFrom::Start(end - tail_len as u64))?;
+        file.read_exact(&mut buf[..tail_len])?;
+        Ok(buf[..tail_len]
+            .iter()
+            .eq(self.last.iter().skip(self.last.len() - tail_len)))
     }
 }
 
@@ -290,3 +300,6 @@ fn read_lines_from(
 #[allow(clippy::unwrap_used)]
 #[path = "tail_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::assert_bounded_append_io;

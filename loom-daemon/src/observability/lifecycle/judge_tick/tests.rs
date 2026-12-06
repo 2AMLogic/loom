@@ -210,3 +210,21 @@ fn regrown_judge_log_uses_current_outcome_before_unchanged_padding() {
     assert_eq!(session_reason_for_log_in(&cache, &path), session_reason(&rewritten));
     assert_eq!(session_reason_for_log_in(&cache, &path).as_deref(), Some("new"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn append_io_includes_cursor_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("role-judge.log");
+    std::fs::write(&path, format!("{}codex\n", crate::launch_record::RUNTIME_RESOLVED_MARKER))
+        .unwrap();
+    let cache = Mutex::new(JudgeLogCursorCache::default());
+    crate::observability::ops::quota::tail::assert_bounded_append_io(&path, || {
+        assert_eq!(session_reason_for_log_in(&cache, &path), None);
+        assert!(cache
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&path.canonicalize().unwrap()));
+    });
+}

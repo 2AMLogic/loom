@@ -78,8 +78,7 @@ use super::check::{self, AccountResult, ProbeReport, EXHAUSTED_THRESHOLD};
 use super::codex_probe::SeatReading;
 use super::health::{self, AccountHealth, AvailabilityOutcome, HealthReason};
 use super::session_lifecycle::is_session_managed;
-use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
-use sha2::{Digest, Sha256};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 
 /// Provider-namespaced ranking file name, written next to the provider-aware
 /// `account-health.json` this pool already keys on. The **contents** are the
@@ -264,7 +263,7 @@ fn find_rate_limits(
 
 /// Parse one window object. Returns `None` unless a usable `used_percent` is
 /// present — a window with no utilization number is no evidence at all.
-fn parse_window(value: &serde_json::Value, observed_at: DateTime<Utc>) -> Option<RateLimitWindow> {
+fn parse_window(value: &serde_json::Value) -> Option<(RateLimitWindow, Option<chrono::Duration>)> {
     let map = value.as_object()?;
     let used_percent = map
         .get("used_percent")
@@ -275,27 +274,25 @@ fn parse_window(value: &serde_json::Value, observed_at: DateTime<Utc>) -> Option
     let window_minutes = map
         .get("window_minutes")
         .and_then(serde_json::Value::as_u64);
-    let resets_at = map
+    let reset_after = map
         .get("resets_in_seconds")
         .and_then(serde_json::Value::as_i64)
-        .and_then(|secs| chrono::Duration::try_seconds(secs).map(|d| observed_at + d))
-        .or_else(|| {
-            // Some vintages report the absolute instant instead of a
-            // countdown. Accept either; never synthesize one from the other.
-            // codex-cli 0.156 writes it as an integer epoch (seconds), older
-            // ones as an RFC 3339 string (#8963).
-            map.get("resets_at").and_then(|raw| match raw {
-                serde_json::Value::String(text) => DateTime::parse_from_rfc3339(text)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc)),
-                other => other.as_i64().and_then(epoch_to_datetime),
-            })
-        });
-    Some(RateLimitWindow {
-        used_fraction: (used_percent / 100.0).min(1.0),
-        window_minutes,
-        resets_at,
-    })
+        .and_then(chrono::Duration::try_seconds);
+    // Older producers wrote an absolute reset instead of a countdown.
+    let resets_at = map.get("resets_at").and_then(|raw| match raw {
+        serde_json::Value::String(text) => DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc)),
+        other => other.as_i64().and_then(epoch_to_datetime),
+    });
+    Some((
+        RateLimitWindow {
+            used_fraction: (used_percent / 100.0).min(1.0),
+            window_minutes,
+            resets_at,
+        },
+        reset_after,
+    ))
 }
 
 /// An epoch reset instant, in seconds — or milliseconds, which some producers
@@ -379,31 +376,51 @@ pub fn extract_usage_snapshot(
         .find_map(|line| snapshot_line(line, fallback_observed_at).map(|(s, _)| s))
 }
 
-fn snapshot_line(line: &str, fallback_observed_at: DateTime<Utc>) -> Option<(UsageSnapshot, bool)> {
+/// Preserve only the two decoded windows when the rollout uses file time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SnapshotWindows {
+    primary: Option<(RateLimitWindow, Option<chrono::Duration>)>,
+    secondary: Option<(RateLimitWindow, Option<chrono::Duration>)>,
+}
+
+impl SnapshotWindows {
+    fn at(self, observed_at: DateTime<Utc>) -> UsageSnapshot {
+        let resolve = |(mut window, after): (RateLimitWindow, Option<chrono::Duration>)| {
+            if let Some(delta) = after {
+                window.resets_at = observed_at.checked_add_signed(delta);
+            }
+            window
+        };
+        let (primary, secondary) =
+            slot_by_duration(self.primary.map(resolve), self.secondary.map(resolve));
+        UsageSnapshot {
+            observed_at,
+            primary,
+            secondary,
+        }
+    }
+}
+
+fn snapshot_line(
+    line: &str,
+    fallback_observed_at: DateTime<Utc>,
+) -> Option<(UsageSnapshot, Option<SnapshotWindows>)> {
     if !line.contains("rate_limits") {
         return None;
     }
     let value = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
     let limits = find_rate_limits(&value)?;
-    let timestamp = line_timestamp(&value);
-    let observed_at = timestamp.unwrap_or(fallback_observed_at);
-    let primary = limits
-        .get("primary")
-        .and_then(|w| parse_window(w, observed_at));
-    let secondary = limits
-        .get("secondary")
-        .and_then(|w| parse_window(w, observed_at));
-    if primary.is_none() && secondary.is_none() {
+    let windows = SnapshotWindows {
+        primary: limits.get("primary").and_then(parse_window),
+        secondary: limits.get("secondary").and_then(parse_window),
+    };
+    if windows.primary.is_none() && windows.secondary.is_none() {
         return None;
     }
-    let (primary, secondary) = slot_by_duration(primary, secondary);
+    let timestamp = line_timestamp(&value);
     Some((
-        UsageSnapshot {
-            observed_at,
-            primary,
-            secondary,
-        },
-        timestamp.is_none(),
+        windows.at(timestamp.unwrap_or(fallback_observed_at)),
+        timestamp.is_none().then_some(windows),
     ))
 }
 
@@ -473,11 +490,11 @@ const MAX_CACHED_SNAPSHOTS: usize = 4_096;
 #[derive(Debug, Clone, PartialEq)]
 struct CachedSnapshot {
     cursor: FileCursor,
-    // From the delimiter before the winning record (or the window start if
-    // none) to EOF. Changes before a surviving winner cannot supersede it.
-    range: RangeDigest,
+    // Sample the winning record and the old EOF, even with padding between them.
+    range: RangeSamples,
     ends_with_newline: bool,
-    fallback_mtime: Option<DateTime<Utc>>,
+    // Untimestamped records resolve countdowns against the current file mtime.
+    file_timed: Option<SnapshotWindows>,
     snapshot: Option<UsageSnapshot>,
 }
 
@@ -516,8 +533,8 @@ fn snapshot_cache() -> &'static Mutex<SnapshotCursorCache> {
 }
 
 /// Read the suffix first. A new winning record supersedes the entire cache.
-/// Otherwise verify the bytes that could affect the old winner, or take a
-/// fresh bounded tail when that winner expired, moved or changed.
+/// Otherwise check the saved samples, age out a winner beyond the tail
+/// window, and read a fresh tail if the samples changed.
 fn read_snapshot_range(
     path: &Path,
     previous: Option<&CachedSnapshot>,
@@ -563,48 +580,51 @@ fn read_snapshot_range(
         });
         let cursor = FileCursor::from_meta(end, &meta);
         let ends_with_newline = bytes.last() == Some(&b'\n');
-        if let Some((at, reading, fallback)) = winner {
+        if let Some((at, reading, file_timed)) = winner {
             let from = at.saturating_sub(1);
+            let mut range = RangeSamples::new(base + from as u64);
+            range.extend(&bytes[from..]);
             return Some((
                 CachedSnapshot {
                     cursor,
                     ends_with_newline,
-                    range: RangeDigest::new(
-                        base + from as u64,
-                        Sha256::new_with_prefix(&bytes[from..]),
-                    ),
-                    fallback_mtime: fallback.then_some(mtime),
+                    range,
+                    file_timed,
                     snapshot: Some(reading),
                 },
                 parsed,
             ));
         }
         if start == window {
+            let mut range = RangeSamples::new(window);
+            range.extend(&bytes);
             return Some((
                 CachedSnapshot {
                     cursor,
                     ends_with_newline,
-                    range: RangeDigest::new(window, Sha256::new_with_prefix(&bytes)),
-                    fallback_mtime: None,
+                    range,
+                    file_timed: None,
                     snapshot: None,
                 },
                 parsed,
             ));
         }
         let prior = prior?;
-        if prior.range.start >= window && prior.fallback_mtime.is_none_or(|time| time == mtime) {
-            if let Some(mut hash) = prior.range.verify(&mut file, start).ok()? {
-                hash.update(&bytes[1..]);
-                return Some((
-                    CachedSnapshot {
-                        cursor,
-                        ends_with_newline,
-                        range: RangeDigest::new(prior.range.start, hash),
-                        ..prior.clone()
-                    },
-                    parsed,
-                ));
+        if prior.range.matches(&mut file, start).ok()? {
+            let mut next = prior.clone();
+            if next.range.start < window {
+                // Every old record after the winner was already examined. None
+                // can become a winner when the old one falls outside the tail.
+                next.snapshot = None;
+                next.file_timed = None;
+                next.range = RangeSamples::new(start);
+            } else if let Some(windows) = next.file_timed {
+                next.snapshot = Some(windows.at(mtime));
             }
+            next.range.extend(&bytes[1..]);
+            next.cursor = cursor;
+            next.ends_with_newline = ends_with_newline;
+            return Some((next, parsed));
         }
         start = window;
     }

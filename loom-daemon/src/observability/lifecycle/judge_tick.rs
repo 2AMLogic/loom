@@ -13,9 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use super::super::pick_journal::{self, JournalEntry};
-use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 use crate::telemetry::JudgeVerdictRecord;
-use sha2::{Digest, Sha256};
 
 /// `loom.found_work`.
 pub const FOUND_WORK: &str = "loom.found_work";
@@ -176,7 +175,7 @@ impl JudgeLogState {
 struct CachedJudgeLog {
     cursor: FileCursor,
     state: JudgeLogState,
-    range: RangeDigest,
+    range: RangeSamples,
     trailing: Option<(u64, String)>,
 }
 
@@ -211,15 +210,13 @@ fn read_judge_log(path: &Path, prior: Option<&CachedJudgeLog>) -> Option<(Cached
     let mut file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     let mut position = 0;
-    let mut start = 0;
-    let mut hash = Sha256::new();
+    let mut samples = RangeSamples::default();
     let mut state = JudgeLogState::default();
     if let Some(old) = prior {
         if let CursorAction::Append(offset) = old.cursor.classify(&meta) {
-            if let Some(verified) = old.range.verify(&mut file, offset).ok()? {
-                start = old.range.start;
+            if old.range.matches(&mut file, offset).ok()? {
                 position = offset;
-                hash = verified;
+                samples = old.range.clone();
                 state = old.state.clone();
             }
         }
@@ -247,13 +244,12 @@ fn read_judge_log(path: &Path, prior: Option<&CachedJudgeLog>) -> Option<(Cached
         state.fold_line(position, line.trim_end_matches(['\r', '\n']));
         if state.marker_offset == Some(position) {
             // The latest runtime marker supersedes every earlier tick.
-            start = position.saturating_sub(1);
-            hash = Sha256::new();
-            if start < position {
-                hash.update(b"\n");
+            samples = RangeSamples::new(position.saturating_sub(1));
+            if position > 0 {
+                samples.extend(b"\n");
             }
         }
-        hash.update(&buf);
+        samples.extend(&buf);
         position += n as u64;
     }
     if parsed != length {
@@ -264,7 +260,7 @@ fn read_judge_log(path: &Path, prior: Option<&CachedJudgeLog>) -> Option<(Cached
             cursor: FileCursor::from_meta(position, &meta),
             state,
             trailing,
-            range: RangeDigest::new(start, hash),
+            range: samples,
         },
         parsed,
     ))

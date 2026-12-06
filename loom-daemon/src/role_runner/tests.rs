@@ -142,7 +142,7 @@ fn read_role_log_since_reads_only_appended_bytes_skips_unchanged_and_resets_on_t
         f.write_all(new_tick.as_bytes()).unwrap();
     }
     let slice = read_role_log_since(&path, &cursor, anchor);
-    assert_eq!(slice, new_tick, "must read only the newly appended bytes");
+    assert_eq!(slice, new_tick.trim_start(), "must read only the newly appended bytes");
     let full = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
         super::model_resolution::role_log_section(&slice, anchor),
@@ -162,11 +162,11 @@ fn read_role_log_since_reads_only_appended_bytes_skips_unchanged_and_resets_on_t
     );
     assert!((rotated.len() as u64) < cursor.size);
     std::fs::write(&path, &rotated).unwrap();
-    assert_eq!(read_role_log_since(&path, &cursor, anchor), rotated);
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), rotated.trim_start());
 
     let regrown = format!("{rotated}{}\n", "padding".repeat(old_tick.len()));
     std::fs::write(&path, &regrown).unwrap();
-    assert_eq!(read_role_log_since(&path, &cursor, anchor), regrown);
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), regrown.trim_start());
 }
 
 // `find_failure_sentinel` / `describe_role_failure` (#6757 AC1/AC2, #8123)

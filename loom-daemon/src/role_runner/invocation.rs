@@ -32,6 +32,7 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
         // here on; remember where the log ended before launch.
         let log_path = role_log_path(&self.logs_dir(), role);
         let log_start = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        let mut output = launch::TickOutput::default();
         self.last_output = None;
         self.resolved_launch = None;
         let (outcome, context, unlaunched) =
@@ -304,11 +305,12 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     backstop,
                     containment.take().map(|(selection, _)| selection),
                     self.roll_resume.as_ref(),
+                    &mut output,
                 )
             });
         self.trace_context = context;
         self.unlaunched_failure = unlaunched;
-        self.last_output = read_log_since(&log_path, log_start);
+        self.last_output = output.finish(&log_path, log_start);
         if let Some(launch) = &mut self.resolved_launch {
             // #14664/#16148: the session ids and the evidence of a session at
             // all, read once off this invocation's own output.
@@ -338,7 +340,7 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
 /// The log bytes appended after `start`, lossily decoded; `None` when the log
 /// is unreadable, shrank (rotated), or nothing was appended. Checks `stat`
 /// first so an unchanged log is never opened.
-fn read_log_since(path: &Path, start: u64) -> Option<String> {
+pub(super) fn read_log_since(path: &Path, start: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     if std::fs::metadata(path).ok()?.len() <= start {
         return None;
