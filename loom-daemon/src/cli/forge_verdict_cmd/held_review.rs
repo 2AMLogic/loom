@@ -16,6 +16,7 @@ impl<'a> GhHandback<'a> {
     pub(super) fn new(repo: String, pr: u64, root: &'a Path) -> Self {
         Self {
             pr,
+            observed_labels: None,
             labels: format!("repos/{repo}/issues/{pr}/labels"),
             pull: format!("repos/{repo}/pulls/{pr}"),
             repo,
@@ -98,6 +99,7 @@ impl Forge for GhHandback<'_> {
     fn observe(&mut self, mode: Mode) -> Option<Observation> {
         let doc = self.pull_document()?;
         let snapshot = hb::snapshot_from_pull(&doc)?;
+        self.observed_labels = Some(snapshot.labels.clone());
         if !held::candidate(&snapshot.labels) {
             return None;
         }
@@ -164,14 +166,25 @@ impl Forge for GhHandback<'_> {
 
     fn add(&mut self, label: &str) -> bool {
         let field = format!("labels[]={label}");
-        self.held_write("verdict.handback_add", &["api", "-X", "POST", &self.labels, "-f", &field])
+        let ok = self
+            .held_write("verdict.handback_add", &["api", "-X", "POST", &self.labels, "-f", &field]);
+        if ok {
+            self.label_applied(label, true);
+        }
+        ok
     }
     fn remove(&mut self, label: &str) -> bool {
         let path = format!("{}/{}", self.labels, label.replace(':', "%3A"));
-        self.held_write("verdict.handback_remove", &["api", "-X", "DELETE", &path])
+        let ok = self.held_write("verdict.handback_remove", &["api", "-X", "DELETE", &path]);
+        if ok {
+            self.label_applied(label, false);
+        }
+        ok
     }
     fn snapshot(&mut self) -> Option<hb::Snapshot> {
-        hb::snapshot_from_pull(&self.pull_document()?)
+        let snapshot = hb::snapshot_from_pull(&self.pull_document()?)?;
+        self.observed_labels = Some(snapshot.labels.clone());
+        Some(snapshot)
     }
     fn pushed_head(&mut self, head: &str) {
         self.confirmed_head = Some(head.to_string());
