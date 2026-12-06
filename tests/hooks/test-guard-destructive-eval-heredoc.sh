@@ -165,6 +165,62 @@ ev_deny_names 'eval-heredoc (c): env bash -c -> deny, target named' \
 cat > @MAIN@/evil.sh
 EOF
 )"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): env bash -lc (combined short-option cluster) -> deny, target named' \
+    'env bash -lc "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): bash -lc -> deny, target named' \
+    'bash -lc "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): bash -cl (c before other short flag) -> deny, target named' \
+    'bash -cl "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): bash -ec -> deny, target named' \
+    'bash -ec "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): sh -euc -> deny, target named' \
+    'sh -euc "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): zsh -fc -> deny, target named' \
+    'zsh -fc "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): bash --norc -c (long option before -c) -> deny, target named' \
+    'bash --norc -c "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): env bash -lc with backtick capture -> deny, target named' \
+    'env bash -lc "`cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+`"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (c): env bash -lc with heredoc TWO -> deny, target named' \
+    'env bash -lc "$(cat <<'"'"'A'"'"'
+echo harmless
+A
+cat <<'"'"'B'"'"'
+cat > @MAIN@/evil.sh
+B
+)"' "$EV_MAIN/evil.sh"
+assert_ask 'eval-heredoc (c): sh -euc with heredoc TWO protected git op -> ask (masker fast-path accepts -euc)' \
+    'sh -euc "$(cat <<'"'"'A'"'"'
+echo harmless
+A
+cat <<'"'"'B'"'"'
+git reset --hard origin/main
+B
+)"' "$EV_WT"
 # Already denied before the fix -- the primary scan mis-parses the nested
 # quotes into a live `>` -- pinned for the verdict, like the (d) nested case
 # in the dq-subst suite.
@@ -248,6 +304,37 @@ A
 cat <<'"'"'B'"'"'
 cat > @MAIN@/evil.sh
 B
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (d): heredoc TWO carrying a nested double-quoted substitution -> deny, target named' \
+    'eval "$(cat <<'"'"'A'"'"'
+echo harmless
+A
+cat <<'"'"'B'"'"'
+X="$(cat > @MAIN@/evil.sh)"
+B
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (d): heredoc TWO carrying a nested eval-heredoc -> deny, target named' \
+    'eval "$(cat <<'"'"'A'"'"'
+echo harmless
+A
+cat <<'"'"'B'"'"'
+eval "$(cat <<'"'"'INNER'"'"'
+cat > @MAIN@/evil.sh
+INNER
+)"
+B
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (d): comment with unbalanced quote before nested dq-subst inside eval body -> deny, target named' \
+    'eval "$(cat <<'"'"'EOF'"'"'
+# note "
+X="$(cat > @MAIN@/evil.sh)"
+EOF
+)"' "$EV_MAIN/evil.sh"
+ev_deny_names 'eval-heredoc (d): comment with unbalanced quote before direct write inside eval body -> deny, target named' \
+    'eval "$(cat <<'"'"'EOF'"'"'
+# note "
+cat > @MAIN@/evil.sh
+EOF
 )"' "$EV_MAIN/evil.sh"
 # The write scan reads COMMAND_ASK_SCAN, and the masker that builds that copy
 # used to blank a quoted body whenever its own OPENER LINE named no
@@ -391,6 +478,16 @@ ev_allow_wt 'eval-heredoc floor: a bare shell word without -c does not re-parse 
 cat > @MAIN@/evil.sh
 EOF
 )"'
+ev_allow_wt 'eval-heredoc floor: long option ending in c (--norc) without -c is not a consumer -> allow' \
+    'bash --norc "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"'
+ev_allow_wt 'eval-heredoc floor: short option without c (-l) is not a consumer -> allow' \
+    'bash -l "$(cat <<'"'"'EOF'"'"'
+cat > @MAIN@/evil.sh
+EOF
+)"'
 
 # --- the consumer word spelled INSIDE the quoted text is data
 ev_allow_wt 'eval-heredoc floor: eval inside a quoted string is text, not a consumer -> allow' \
@@ -428,13 +525,58 @@ PY
 EOF
 )"'
 
-# --- a cd inside the eval'"'"'d body does not move the cwd a LATER span is
-# resolved against (the #8035 limit: a span pass always starts from the hook cwd)
+# --- per-body isolation: neither varmap nor curcwd leaks out of a re-parsed
+# body into Pass 3's later spans or into a sibling re-parsed body
 ev_allow_wt 'eval-heredoc floor: bash -c cd in the body, then a relative write in a later capture -> allow' \
     'bash -c "$(cat <<'"'"'EOF'"'"'
 cd @MAIN@
 EOF
 )"; X="$(cat > notes.txt)"'
+ev_allow_wt 'eval-heredoc floor: bash -c cd + write in the body, then a relative write in a later capture -> allow' \
+    'bash -c "$(cat <<'"'"'EOF'"'"'
+cd @MAIN@
+echo x > /dev/null
+EOF
+)"; X="$(cat > notes.txt)"'
+assert_deny_reason_matches 'eval-heredoc isolation: PWD=/tmp in bash -c heredoc does not leak into later dq-subst span -> deny' \
+    "$(ev 'bash -c "$(
+cat <<'"'"'EOF'"'"'
+PWD=/tmp
+echo x > /dev/null
+EOF
+)"
+X="$(cat > "$PWD/../../evil.sh")"')" \
+    "write target '\\\$PWD/\\.\\./\\.\\./evil\\.sh' is an unexpanded shell variable" "$EV_WT"
+assert_deny_reason_matches 'eval-heredoc isolation: PWD=/tmp in heredoc TWO of bash -c does not leak into later dq-subst span -> deny' \
+    "$(ev 'bash -c "$(cat <<'"'"'A'"'"'
+echo ok
+A
+cat <<'"'"'B'"'"'
+PWD=/tmp
+echo x > /dev/null
+B
+)"
+X="$(cat > "$PWD/../../evil.sh")"')" \
+    "write target '\\\$PWD/\\.\\./\\.\\./evil\\.sh' is an unexpanded shell variable" "$EV_WT"
+ev_deny_main 'eval-heredoc isolation: case + cd /tmp in bash -c heredoc does not leak curcwd into later dq-subst span -> deny' \
+    'bash -c "$(cat <<'"'"'EOF'"'"'
+case a in a) ;; esac
+cd /tmp
+echo hi > /dev/null
+EOF
+)"
+X="$(cat > evil.sh)"'
+assert_deny_reason_matches 'eval-heredoc isolation: PWD=/tmp in first bash -c body does not leak into second bash -c body -> deny' \
+    "$(ev 'bash -c "$(cat <<'"'"'A'"'"'
+PWD=/tmp
+echo x > /dev/null
+A
+)"
+bash -c "$(cat <<'"'"'B'"'"'
+cat > "$PWD/../../evil.sh"
+B
+)"')" \
+    "write target '\\\$PWD/\\.\\./\\.\\./evil\\.sh' is an unexpanded shell variable" "$EV_WT"
 
 rm -rf "$EV_MAIN"
 

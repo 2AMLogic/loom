@@ -1375,10 +1375,9 @@ A heredoc body is not read as code: a quoted-delimiter body fed to a shell
 the #8035 pass or is inert, so prose that merely quotes the idiom stays
 allowed — the one exception, a body a re-parsing consumer reads, is the next
 paragraph (#16922). And the plain unquoted `$(cp …)` form is unchanged — its
-unquoted `>`
-was already seen, and its command-word idioms remain a known gap. The pass has
-the same two limits as #8035: it is purely additive, and it starts from the
-original cwd, so a *relative* target behind an outer `cd`
+unquoted `>` was already seen, and its command-word idioms remain a known gap.
+The pass has the same two limits as #8035: it is purely additive, and it starts
+from the original cwd, so a *relative* target behind an outer `cd`
 (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
 
@@ -1392,17 +1391,25 @@ masks its `>` as quoted data, and the capture's own opener names `cat`. So
 `cat > <main>/evil.sh` in that body allowed from a worktree cwd while the
 same body under `source /dev/stdin <<'EOF'` denied. The walker now checks the
 double quote each span sits in: when the word in front of it is `eval`,
-`source`, `.`, or a shell invoked with `-c`, every heredoc body that span
-captures is also scanned as the code the consumer runs — quoted or unquoted
-delimiter, the second heredoc of the capture included, whose body the shared
+`source`, `.`, or a shell invoked with `-c` (including combined single-dash
+short-option clusters such as `env bash -lc` or `sh -euc`), every heredoc body
+that span captures is scanned in its own isolated pass (separate from the
+#16823 span stream and per body, carrying only the outer command's leading
+assignments, so neither `varmap` nor `curcwd` can leak across bodies or into
+later spans) as the code the consumer runs — quoted or unquoted delimiter,
+the second heredoc of the capture and nested double-quoted substitutions or
+nested `eval`-heredocs inside the body included, whose body the shared
 ask-tier copy used to blank on its own. Prose that merely quotes the idiom is
 unaffected, because nothing re-parses it. Two limits, both deliberate. The
 consumer is recognized by adjacency, as the ask tier recognizes it for a
 captured variable: `E=eval; $E "$(cat <<'EOF' … EOF)"` and the
 capture-into-a-variable spelling (`R=$(cat <<'EOF' … EOF)` then `eval "$R"`)
-are not recognized by this pass. And the emitted body goes through the
-ordinary scanner, so an assignment in a child-fed heredoc inside it still
-resolves a later `$NAME` target there until #16890 lands.
+are not recognized by this pass, while a word that merely spells a consumer
+immediately before a double-quoted capture (`echo eval "$(cat <<'EOF' … EOF)"`
+or a bare `.` path operand such as `find . "$(cat <<'EOF' … EOF)"`) fails
+closed. And each body goes through the ordinary scanner, so an assignment in a
+child-fed heredoc inside that same body still resolves a later `$NAME` target
+there until #16890 lands.
 Regression coverage: `tests/hooks/test-guard-destructive-eval-heredoc.sh`.
 
 The guard is **on by default**. It is resolved in this order (highest precedence first):
