@@ -11951,6 +11951,28 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# cd_arg_word(tok) -- the `cd` / `pushd` argument alone, as bash delimits it
+# (#17018): the word ends at the first UNQUOTED, UNESCAPED `<` / `>`, so a
+# redirection glued to it (`cd "$MAIN">/dev/null`) is that command own
+# redirection and not a piece of the directory name. `&>` / `&>>` is one
+# operator and begins at the `&`; a quoted or backslash-escaped operator byte
+# is data and stays. Quotes are modelled as strip_cd_quoting() models them.
+function cd_arg_word(tok,    n, i, C, mode) {
+    n = split(tok, C, "")
+    mode = 0   # 0 unquoted, 1 single-quoted, 2 double-quoted
+    for (i = 1; i <= n; i++) {
+        if (mode == 1) { if (C[i] == SQ) mode = 0; continue }
+        if (C[i] == "\\") { i++; continue }
+        if (mode == 2) { if (C[i] == DQ) mode = 0; continue }
+        if (C[i] == SQ) { mode = 1; continue }
+        if (C[i] == DQ) { mode = 2; continue }
+        if (C[i] == "<" || C[i] == ">") {
+            if (C[i] == ">" && i > 1 && C[i - 1] == "&") i--
+            return substr(tok, 1, i - 1)
+        }
+    }
+    return tok
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
@@ -12176,6 +12198,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                # #17018: an argument glued to its own redirection operator is
+                # the argument alone; threading the operator into curcwd
+                # fabricated a cwd no main-root prefix could ever match.
+                cdtok = cd_arg_word(cdtok)
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical

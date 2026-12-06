@@ -3042,6 +3042,126 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #17018: a redirection operator GLUED to the `cd` / `pushd` argument is
+# the command's own redirection exactly like the spaced one -- bash changes
+# directory the same way -- but the scan read the argument from the WHOLE
+# token and threaded `"$MAIN">/dev/null` into the tracked cwd. The next
+# relative write then resolved against a path that exists nowhere and matched
+# no main-root prefix: from the builder's linked worktree
+# `cd "$MAIN">/dev/null; echo hi > defaults/hooks/f.txt` ALLOWED and landed in
+# the main checkout while its spaced twin denied.
+#
+# The argument now ends at the first unquoted, unescaped `<` / `>` of the
+# token (`&>` / `&>>` begin one byte earlier, at their `&`). A quoted or
+# backslash-escaped operator byte is argument data and does not end it.
+#
+# Fixture = the issue's: cwd is the builder's linked `.loom-managed` worktree.
+# Verdicts probed on origin/main @ 01d1a2a4e: 16 of the 32 rows fail there --
+# 14 allow where a deny is required, `cd "$WT">/dev/null; echo hi > f.txt` is
+# denied although the write stays in the worktree, and the literal-argument row
+# denies naming a path with the operator still in it. Every other row already
+# gave this verdict.
+_C17018_MAIN="\"$WT_REPO_LINKED\""   # the issue's quoted "$MAIN" argument
+_C17018_WT="\"$WT_LINKED_DIR\""      # the same for the worktree itself
+_C17018_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C17018_OUT="/tmp/loom-test-$$-17018"
+
+# 1. The issue's rows.
+assert_deny "write-confinement (#17018): CWD=linked worktree, cd \"\$MAIN\">/dev/null; relative main write denies" \
+    "cd $_C17018_MAIN>/dev/null; echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, cd \"\$MAIN\">/dev/null 2>&1; relative main write denies" \
+    "cd $_C17018_MAIN>/dev/null 2>&1; echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, cd \"\$MAIN\">/dev/null && relative main write denies" \
+    "cd $_C17018_MAIN>/dev/null && echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17018): the deny names the real target, resolved inside the main checkout" \
+    "cd $_C17018_MAIN>/dev/null; echo hi > defaults/hooks/f.txt" \
+    "write to '$_C17018_MAIN_RE/defaults/hooks/f\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, the operator on the line continued after the argument denies" \
+    "cd $_C17018_MAIN\\
+>/dev/null; echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+# Control: the spaced twins already denied.
+assert_deny "write-confinement (#17018 control): CWD=linked worktree, spaced twin cd \"\$MAIN\" >/dev/null; relative main write denies" \
+    "cd $_C17018_MAIN >/dev/null; echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018 control): CWD=linked worktree, spaced twin cd \"\$MAIN\" 2>/dev/null && relative main write denies" \
+    "cd $_C17018_MAIN 2>/dev/null && echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+
+# 2. Every other operator spelling bash accepts in that position.
+assert_deny "write-confinement (#17018): CWD=linked worktree, glued '<>' (cd \"\$MAIN\"<>/dev/null) denies" \
+    "cd $_C17018_MAIN<>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, glued '>>' (cd \"\$MAIN\">>x.log) denies" \
+    "cd $_C17018_MAIN>>x.log; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, glued dup-to-fd '>&2' (cd \"\$MAIN\">&2) denies" \
+    "cd $_C17018_MAIN>&2; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, glued '&>' (cd \"\$MAIN\"&>/dev/null) denies" \
+    "cd $_C17018_MAIN&>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, glued '&>>' (cd \"\$MAIN\"&>>x.log) denies" \
+    "cd $_C17018_MAIN&>>x.log; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, glued operator with a separated target (cd \"\$MAIN\"> /dev/null) denies" \
+    "cd $_C17018_MAIN> /dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+
+# 3. An unquoted argument cuts the same way, and a literal absolute one now
+#    names the real target instead of the operator glued onto it.
+assert_deny "write-confinement (#17018): CWD=linked worktree, unquoted cd \$MAIN>/dev/null; relative main write denies" \
+    "cd $WT_REPO_LINKED>/dev/null; echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17018): CWD=linked worktree, literal absolute argument with a glued > denies naming the REAL target" \
+    "cd $WT_REPO_LINKED/defaults>/dev/null; echo hi > hooks/f.txt" \
+    "write to '$_C17018_MAIN_RE/defaults/hooks/f\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 4. pushd reads the same argument.
+assert_deny "write-confinement (#17018): CWD=linked worktree, pushd \"\$MAIN\">/dev/null; relative main write denies" \
+    "pushd $_C17018_MAIN>/dev/null; echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+
+# 5. The cut argument threads through later segments as the real cwd.
+assert_deny "write-confinement (#17018): CWD=linked worktree, cd \"\$MAIN\">/dev/null; cd defaults; relative write denies" \
+    "cd $_C17018_MAIN>/dev/null; cd defaults; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, an absolute write after cd \"\$MAIN\">/dev/null into the main checkout denies" \
+    "cd $_C17018_MAIN>/dev/null; echo hi > $WT_REPO_LINKED/defaults/hooks/f.txt" "$WT_LINKED_DIR"
+
+# 6. Must keep allowing: the cd runs and the write lands outside the main
+#    checkout.
+assert_allow "write-confinement (#17018): CWD=linked worktree, cd /tmp/x>/dev/null; echo hi > f.txt allows" \
+    "cd /tmp/x>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17018): CWD=linked worktree, glued > with 2>&1 into /tmp allows" \
+    "cd $_C17018_OUT>/dev/null 2>&1; echo x > a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17018): CWD=linked worktree, pushd /tmp/x>/dev/null; relative write allows" \
+    "pushd $_C17018_OUT>/dev/null; echo x > a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17018): CWD=linked worktree, relative argument inside the worktree with a glued > allows" \
+    "cd src>/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17018): CWD=linked worktree, absolute target inside the worktree after cd \"\$MAIN\">/dev/null allows" \
+    "cd $_C17018_MAIN>/dev/null; echo x > $WT_LINKED_DIR/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17018): CWD=main checkout, cd /tmp/x>/dev/null; relative write allows" \
+    "cd /tmp/x>/dev/null; echo hi > f.txt" "$WT_REPO_LINKED"
+# Control: a relative argument out of the worktree already denied.
+assert_deny "write-confinement (#17018 control): CWD=linked worktree, relative argument ../.. with a glued > denies" \
+    "cd ../..>/dev/null; echo hi > defaults/hooks/f.txt" "$WT_LINKED_DIR"
+# The false DENY this also fixes: cd into the worktree itself by absolute path,
+# with the operator glued. The fabricated cwd sat under the main checkout's
+# prefix and denied a write that stays in the worktree.
+assert_allow "write-confinement (#17018): CWD=linked worktree, cd \"\$WT\">/dev/null; echo hi > f.txt allows (the write stays in the worktree)" \
+    "cd $_C17018_WT>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17018 control): CWD=linked worktree, spaced twin cd \"\$WT\" >/dev/null; echo hi > f.txt allows" \
+    "cd $_C17018_WT >/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+
+# 7. A quoted or backslash-escaped operator byte is argument DATA and never
+#    ends the argument. Cutting at the quoted `>` / `<` would leave
+#    `'<MAIN>'/sub'` -- an unbalanced quote, hence a relative path inside the
+#    worktree -- and ALLOW a write into the main checkout. Cutting at the
+#    escaped `\>` would leave `"$MAIN"\`, an unexpanded `$NAME` root, and DENY
+#    a write that stays in the worktree.
+assert_allow "write-confinement (#17018): CWD=linked worktree, escaped \\> is data (the argument is \"\$MAIN>\"): cd \"\$MAIN\"\\>/dev/null allows" \
+    "cd $_C17018_MAIN\\>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, a QUOTED '>' inside the argument is data: cd '<MAIN>'/sub'>'dir>/dev/null denies" \
+    "cd '$WT_REPO_LINKED'/sub'>'dir>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=linked worktree, a QUOTED '<' inside the argument is data: cd '<MAIN>'/sub'<'dir>/dev/null denies" \
+    "cd '$WT_REPO_LINKED'/sub'<'dir>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+
+# 8. A bare `cd` carrying only its own redirection: nothing is left of the
+#    argument, so it stays untracked exactly like a bare `cd`.
+assert_allow "write-confinement (#17018): CWD=linked worktree, bare cd with its own redirection is untracked (write stays in the worktree)" \
+    "cd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17018): CWD=main checkout, bare cd with its own redirection is untracked (relative write stays in the main checkout)" \
+    "cd >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
