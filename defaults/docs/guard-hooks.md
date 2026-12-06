@@ -2017,7 +2017,7 @@ The rm-scope guard is **repo (on) by default**. It is resolved in this order (hi
 
 The config read is best-effort: a missing, empty, or malformed `.loom/config.json` falls through to **repo** (the safe default) and never causes the hook to exit non-zero. The permissive opt-out does not weaken any other guard — the catastrophic denies stay active.
 
-**Every `rm` target is judged, up to a ceiling (issue #16878).** The rm scan extracts one target per `rm -r`/`rm -f` invocation and used to judge only the first twenty. Twenty harmless removals in front of a catastrophic one — `rm -rf /tmp/x-N;` twenty times, then `rm -rf /tmp` — hid it, in both modes. It now judges every extracted target. A command with more than **500** `rm` targets is denied outright (`rm-target-limit`) instead of being judged in part, in both modes, because the catastrophic rule it shields is not toggleable; split it into several commands.
+**Every `rm` target is judged, up to a ceiling (issue #16878).** The rm scan extracts the operands of each `rm -r`/`rm -f` invocation (an invocation with several operands counts each one, and a glob operand counts every file it matches) and used to judge only the first twenty. Twenty harmless removals in front of a catastrophic one — `rm -rf /tmp/x-N;` twenty times, then `rm -rf /tmp` — hid it, in both modes. It now judges every extracted target. A command with more than **500** `rm` targets is denied outright (`rm-target-limit`) instead of being judged in part, in both modes, because the catastrophic rule it shields is not toggleable; split it into several commands.
 
 **In-scope targets** (allowed under `repo` mode):
 

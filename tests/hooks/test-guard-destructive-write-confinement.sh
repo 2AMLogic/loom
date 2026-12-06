@@ -3087,6 +3087,23 @@ assert_deny_reason_matches "write-confinement (#16878): ${_C16878_LIMIT} harmles
 # past the ceiling is not denied for its size alone.
 assert_allow "write-confinement (#16878): no managed worktree anywhere -> a command past the ceiling still allows (fail-open)" \
     "$(_c16878_pad $((_C16878_LIMIT + 1)))" "$WT_REPO_NOWT"
+# Bounded work (#16894 review): with confinement inactive, an over-limit list
+# must not run the per-target judging loop at all. Relative, not absolute: in
+# the same fixture a list AT the ceiling runs the whole loop, so a list past
+# it (which skips the loop) must be markedly cheaper than the one at it.
+_c16878_now_ms() { date +%s%3N; }
+_c16878_t0=$(_c16878_now_ms)
+run_guard "$(_c16878_pad "$_C16878_LIMIT")" "$WT_REPO_NOWT" >/dev/null 2>&1 || true
+_c16878_at=$(( $(_c16878_now_ms) - _c16878_t0 ))
+_c16878_t0=$(_c16878_now_ms)
+run_guard "$(_c16878_pad $((_C16878_LIMIT + 250)))" "$WT_REPO_NOWT" >/dev/null 2>&1 || true
+_c16878_over=$(( $(_c16878_now_ms) - _c16878_t0 ))
+TOTAL=$((TOTAL + 1))
+if [[ "$_c16878_over" -lt "$_c16878_at" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16878): inactive confinement skips per-target work past the ceiling (${_c16878_over}ms < ${_c16878_at}ms)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16878): inactive confinement still did per-target work past the ceiling (over=${_c16878_over}ms, at-ceiling=${_c16878_at}ms)"
+fi
 # ...but a VALID SESSION PIN alone keeps the ceiling in force. The fixture is
 # a registered worktree with no `.loom-managed` sentinel, so worktree
 # isolation is not in play; the peer-worktree deny needs only the pin, so an

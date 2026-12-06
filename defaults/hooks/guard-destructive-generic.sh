@@ -12950,11 +12950,16 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
     # Past the ceiling, deny rather than judge a prefix of the list. Like the
     # protected-path rule below, this is unconditional: targets this loop has
     # not judged include ones that rule exists for.
-    if _target_list_over_limit "$RM_TARGETS"; then
+    # Count the items the loop below actually visits: the unquoted expansion
+    # word-splits AND globs, so one record can yield many items. Expanding once
+    # into an array (same expansion the loop used) lets the ceiling apply to
+    # what is judged, not to the record count.
+    _rm_items=( $RM_TARGETS )
+    if [[ "${#_rm_items[@]}" -gt "$_TARGET_JUDGE_MAX" ]]; then
         deny "BLOCKED: this command has more than ${_TARGET_JUDGE_MAX} rm targets (rm -r / rm -f), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible rm on a protected system path -- so the command is denied rather than allowed unchecked (#16878). Split it into several commands with at most ${_TARGET_JUDGE_MAX} rm targets each; every target of each part is then judged." "rm-target-limit"  # scan-reads: COMMAND_ASK_SCAN
     fi
 
-    for target in $RM_TARGETS; do
+    for target in "${_rm_items[@]}"; do
         # Strip the #8217 provenance mark (0x1E) the span pass prefixes onto
         # its tokens, recording only whether this target came from an
         # UNQUOTED-heredoc-body substitution span. Everything downstream —
@@ -13831,6 +13836,11 @@ if worktree_isolation_guard_enabled && \
     # so nothing is left unjudged that would have mattered.
     if _target_list_over_limit "$WRITE_TARGETS" && { _wt_isolation_in_play || _wt_pin_valid; }; then
         deny "BLOCKED: this Bash command has more than ${_TARGET_JUDGE_MAX} write targets (> / >> / &> / tee / sed -i / cp / mv / mkdir), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible write into the main repository checkout ('${_WT_MAIN_ROOT}') or into another session's worktree -- so the command is denied rather than allowed unchecked (#16878). Split it into several Bash commands with at most ${_TARGET_JUDGE_MAX} write targets each; every target of each part is then judged. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-target-limit"  # scan-reads: COMMAND_ASK_SCAN
+    fi
+    # Confinement inactive (no managed worktree, no valid pin): no target of
+    # the loop below could deny, so skip the per-target work entirely.
+    if _target_list_over_limit "$WRITE_TARGETS" && ! { _wt_isolation_in_play || _wt_pin_valid; }; then
+        WRITE_TARGETS=""
     fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue

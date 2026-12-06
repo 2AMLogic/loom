@@ -2101,8 +2101,8 @@ assert_deny_reason_matches "#15218: a mark byte in a target with no cd gets the 
 
 # -------------------------------------------------------------------------
 # #16878: the rm loop judged only the FIRST 20 extracted targets
-# (`RM_TARGETS | head -20`, from #4210). extract_rm_targets() emits one line
-# per `rm -r/-f` invocation, so twenty harmless removals in front hid the
+# (`RM_TARGETS | head -20`, from #4210). extract_rm_targets() emits one record
+# per invocation (each operand, and each glob match, is a judged item), so twenty harmless removals in front hid the
 # twenty-first from BOTH rules that read the list: the unconditional
 # catastrophic one (bare /tmp, /, $HOME) and the default repo-scope one
 # (reproduced on main at 4c6c33f64: 20x `rm -rf /tmp/rpad-N; rm -rf /tmp`
@@ -2164,6 +2164,13 @@ assert_deny_reason_matches "rmScope (#16878): ${_C16878_LIMIT} harmless rm targe
 _assert_deny_reason_matches_env "rmScope env-off (#16878): the ceiling denies even with the scope rule opted out" \
     "LOOM_RM_SCOPE=off" "$(_c16878_rpad $((_C16878_LIMIT + 1)))" \
     "more than ${_C16878_LIMIT} rm targets" "$REPO_ROOT"
+# The ceiling counts the items the loop visits, not the records: ONE record
+# whose glob expands past the limit must deny too (#16894 review).
+_C16878_GLOB_DIR=$(mktemp -d 2>/dev/null)
+for (( _gi = 1; _gi <= _C16878_LIMIT + 10; _gi++ )); do : > "$_C16878_GLOB_DIR/f$_gi"; done
+assert_deny_reason_matches "rmScope (#16878): a single rm operand whose glob matches more than ${_C16878_LIMIT} files denies and names the limit" \
+    "rm -rf $_C16878_GLOB_DIR/f*" "more than ${_C16878_LIMIT} rm targets" "$REPO_ROOT"
+rm -rf "$_C16878_GLOB_DIR"
 
 # ---- #16811: the rm scan hands awk the shell's newline-separated builtin list
 # ---- (compgen -b). The one-true-awk (macOS, "awk version 20200816") rejects a
