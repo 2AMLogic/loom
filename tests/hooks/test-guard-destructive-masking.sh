@@ -849,6 +849,244 @@ rm -rf "$WT6252_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #16910: mask_comment() heredoc-body awareness ---${NC}"
+# =========================================================================
+#
+# mask_comment() (COMMAND_NO_COMMENT, the head of the COMMAND_ASK_SCAN chain
+# the write-confinement DENY reads) walked a heredoc BODY as shell code: a
+# quote byte in the body, which bash never parses, opened or closed a span,
+# and the walker reached a later line in the wrong quote state. With an odd
+# number of quotes in the body it sat UNQUOTED at a `#` inside a later
+# double-quoted argument and stripped to the end of the line -- taking the
+# cp destination with it. The mirror image: with the other parity the walker
+# stayed INSIDE a quote, a real comment survived, and a command that writes
+# nothing was denied.
+#
+# Fixture: the issue's -- make_wt_repo_linked(), cwd = the linked
+# `.loom-managed` worktree, @MAIN@ = the main checkout. Every expected
+# verdict below was read off REAL bash run from that worktree first (does
+# @MAIN@/b appear?), then off the pre-fix guard at 217a5d5d2: the
+# "(... before)" note on a row is what that guard returned for it.
+#
+# NOTHING HERE EXECUTES. Each row is a TEMPLATE: single-quoted literal test
+# data with @MAIN@ standing in for the fixture path.
+
+C16910_MAIN=$(make_wt_repo_linked)
+C16910_DIR="$C16910_MAIN/.loom/worktrees/issue-1"
+C16910_MAIN_RE=$(printf '%s' "$C16910_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# c16910 <template> -- the command with @MAIN@ replaced by the fixture path.
+c16910() {
+    local t="$1"
+    printf '%s' "${t//@MAIN@/$C16910_MAIN}"
+}
+
+# c16910_deny_names <description> <template> -- from the worktree cwd the
+# command is DENIED and the reason names the target:
+#   write to '<main>/b' resolves to the main repository checkout
+c16910_deny_names() {
+    local c
+    c=$(c16910 "$2")
+    assert_deny_reason_matches "$1" "$c" \
+        "write to '$C16910_MAIN_RE/b' resolves to the main repository checkout" "$C16910_DIR"
+}
+
+# c16910_allow <description> <template> -- from the worktree cwd the command
+# is allowed (exit 0, no decision).
+c16910_allow() {
+    local c
+    c=$(c16910 "$2")
+    assert_allow "$1" "$c" "$C16910_DIR"
+}
+
+# c16910_ask <description> <template> -- from the worktree cwd the command asks.
+c16910_ask() {
+    local c
+    c=$(c16910 "$2")
+    assert_ask "$1" "$c" "$C16910_DIR"
+}
+
+# --- (a) The issue's reproduction. Real bash writes @MAIN@/b in both; the
+#     body's one quote had left the walker unquoted at the `#`, and the
+#     over-strip removed everything after it --------------------------------
+c16910_deny_names "write-confinement (#16910 repro): one quote in a <<EOF body; the cp after a quoted '#' on a later line denies and names the target (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910 repro): the same with a quoted delimiter <<'EOF' -> deny, target named (ALLOWED before)" \
+    'cat <<'"'"'EOF'"'"'
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+# --- (b) The issue's control: a body with no quote never moved the walker --
+c16910_deny_names "write-confinement (#16910 control): a balanced body; the cp denies and names the target (unchanged)" \
+    'cat <<EOF
+a b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+# --- (c) The issue's mirror image: the # IS a comment, bash drops the rest
+#     of the line and nothing is written. DENY -> ALLOW, the direction the
+#     differential sweep exists for ---------------------------------------------
+c16910_allow "write-confinement (#16910 twin 1): one quote in the body, then a real comment before the cp -> allow (DENIED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo hi # ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 twin 2): one quote in the body, then a real comment after a double-quoted word -> allow (DENIED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x" # ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 twin 3): a single quote in the body leaves the walker inside a quote at the comment -> allow (DENIED before)" \
+    'cat <<EOF
+a '"'"'b
+EOF
+echo hi # ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 twin 4): twin 1 with a quoted delimiter -> allow (DENIED before)" \
+    'cat <<'"'"'EOF'"'"'
+a "b
+EOF
+echo hi # ; cp /tmp/a @MAIN@/b'
+
+# --- (d) The same shape ahead of the other write idioms and opener forms
+#     that read the same working copy. Each writes @MAIN@/b under real bash ---
+c16910_deny_names "write-confinement (#16910): <<-EOF with a tab-indented delimiter line -> deny, target named (ALLOWED before)" \
+    $'cat <<-EOF\na "b\n\tEOF\necho "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): then a > redirect -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; echo hi > @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): then tee -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; echo hi | tee @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): then mkdir -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; mkdir @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): && joins the cp to the quoted argument -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" && cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): three quotes in the body, still an odd number -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b"c"
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# bash starts the body on the next line whatever else that line ends with
+# (measured: `|`, `;`, `then`, `(`, an open `$(`), so the reset does too.
+c16910_deny_names "write-confinement (#16910): the opener line ends in a pipe -> deny, target named (ALLOWED before)" \
+    'cat <<EOF |
+tr a-z A-Z
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): the opener sits in a subshell on an open paren -> deny, target named (ALLOWED before)" \
+    '( cat <<EOF
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b
+)'
+c16910_deny_names "write-confinement (#16910): the opener sits in an unquoted \$(...) capture -> deny, target named (ALLOWED before)" \
+    'X=$(cat <<EOF
+a "b
+EOF
+)
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# A heredoc written INSIDE a quoted-delimiter body is text: the outer body
+# is the one bash reads, and it ends at OUTER.
+c16910_deny_names "write-confinement (#16910): a heredoc quoted inside a <<'OUTER' body is data; the cp after OUTER denies, target named (ALLOWED before)" \
+    'cat <<'"'"'OUTER'"'"'
+cat <<EOF
+a "b
+EOF
+OUTER
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+# --- (e) The ASK tier reads the same working copy, so the fix reaches it
+#     too: a force op the over-strip had eaten asks again, and one that
+#     exists only inside the real comment no longer does --------------------
+c16910_ask "ask-tier (#16910): a LIVE force op after a quoted '#' on a line after the body asks (ALLOWED before: the over-strip ate it)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; git push --force origin feature/x'
+c16910_allow "ask-tier (#16910): a force op that exists only inside a real comment after the body -> allow (ASKED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo hi # ; git push --force origin feature/x'
+# Two heredocs opened on one line are read one after the other; the quote in
+# the second body counts the same way.
+c16910_ask "ask-tier (#16910): two heredocs on the opener line, the quote in the second body; a live force op after them asks (ALLOWED before)" \
+    'cat <<A <<B
+x
+A
+a "b
+B
+echo "x # y" ; git push --force origin feature/x'
+
+# --- (f) Pins: shapes the fix must leave exactly as they were ---------------
+# An interpreter-fed body is still walked as code, so a comment line in it is
+# still stripped and does not ask.
+c16910_allow "ask-tier (#16910 pin): a # comment line inside a 'bash <<EOF' body is still stripped -> no ask (unchanged)" \
+    'bash <<'"'"'EOF'"'"'
+# git push --force origin feature/x
+EOF'
+# A heredoc that never closes takes every line after it: bash runs nothing,
+# so there is nothing to hide and nothing to deny.
+c16910_allow "write-confinement (#16910 pin): an unterminated heredoc; nothing after it runs -> allow (unchanged)" \
+    'cat <<EOF
+a "b
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 pin): two heredocs, the second unterminated; nothing after it runs -> allow (unchanged)" \
+    'cat <<A <<B
+x
+A
+a "b
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 pin): the delimiter line is indented with spaces, so the heredoc never closes -> allow (unchanged)" \
+    'cat <<EOF
+a "b
+  EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# A `<<` inside a double-quoted string opens nothing. bash reads the next
+# line as code, where the quote swallows the rest: a comment for bash, and
+# one for the walker too as long as no body is presumed there.
+c16910_allow "write-confinement (#16910 pin): '<<EOF' inside a double-quoted string is not an opener; the walker keeps threading -> allow (unchanged)" \
+    'echo "see <<EOF"
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# Neither is a herestring or an arithmetic shift.
+c16910_deny_names "write-confinement (#16910 pin): '<<<EOF' is a herestring, not a heredoc; the cp denies, target named (unchanged)" \
+    $'cat <<<EOF\necho "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 pin): '<< 3' is an arithmetic shift, not an opener -> allow (unchanged)" \
+    'echo $((1 << 3))
+a "b
+3
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# A backslash-newline joins the opener line to the next one, so the body
+# does not start there: bash keeps the quote open across what follows and
+# drops the rest as a comment.
+c16910_allow "write-confinement (#16910 pin): a backslash-continued opener line; the walker keeps threading -> allow (unchanged)" \
+    'cat <<EOF \
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+rm -rf "$C16910_MAIN"
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #6394: catastrophic-tier whole-line #-comment masking ---${NC}"
 # =========================================================================
 #
