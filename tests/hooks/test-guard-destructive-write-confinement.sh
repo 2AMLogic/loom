@@ -2489,6 +2489,154 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
 
 # -------------------------------------------------------------------------
+# A process substitution as the cp/mv SOURCE (#16883).
+#
+# The stdin exclusion (#5369) takes every token that starts with `<` plus
+# one more byte for an attached redirection (`</path`). A process
+# substitution (`<(id)`) has that shape too, but it is an OPERAND -- for
+# cp/mv the SOURCE -- so the exclusion left `cp <(id) <main>/f` with ONE
+# counted operand, under the two-operand gate (`nf >= 2`) that tells a copy
+# from a one-argument no-op, and the real destination was never judged. With
+# a space inside the substitution a leftover fragment counted as a second
+# operand and the copy denied, by accident.
+#
+# `<(cmd)` is no longer matched by the stdin exclusion -- the carve-out `>(`
+# already has in the numbered-fd exclusion and in the cp/mv OUTPUT-REDIRECT
+# EXCLUSION. It is a word: it counts as an operand and is no write target
+# itself. A bare `<` still takes the token after it, so a stdin redirect
+# INTO a process substitution (`< <(id)`) is not an operand.
+#
+# Every case runs with cwd = the linked worktree and names the MAIN checkout
+# by absolute path. The assertion is on the guard verdict, so a row holds
+# on a platform where the real command would fail (mv of a pipe).
+
+_16883_MAIN="$WT_REPO_LINKED/defaults/hooks"
+
+# --- the confinement escape: false ALLOW, now denied with the REAL
+# destination named ---
+assert_deny_reason_matches "write-confinement (#16883): cp whose source is a process substitution denies naming the real destination" \
+    "cp <(id) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): mv whose source is a process substitution denies naming the real destination" \
+    "mv <(id) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(pwd) into the main checkout denies naming the real destination" \
+    "cp <(pwd) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): mv <(pwd) into the main checkout denies naming the real destination" \
+    "mv <(pwd) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(cat</dev/null) into the main checkout denies naming the real destination" \
+    "cp <(cat</dev/null) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): a nested process substitution as the source counts as operands, destination named" \
+    "cp <(echo <(id)) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- the same escape through the ordinary cp/mv shapes ---
+assert_deny_reason_matches "write-confinement (#16883): cp -r <(id) into the main checkout denies naming the real destination" \
+    "cp -r <(id) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): a file and a process substitution copied into a main-checkout DIRECTORY deny naming that directory" \
+    "cp /tmp/a <(id) $_16883_MAIN/" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): sudo cp <(id) into the main checkout denies naming the real destination" \
+    "sudo cp <(id) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cd <main root> && cp <(id) to a relative main-checkout path denies naming the real destination" \
+    "cd $WT_REPO_LINKED && cp <(id) defaults/hooks/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(id) into the main checkout with a QUOTED destination denies naming the real destination" \
+    "cp <(id) \"$_16883_MAIN/p.sh\"" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(id) into the main checkout with a trailing '> /dev/null' denies naming the real destination" \
+    "cp <(id) $_16883_MAIN/p.sh > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(id) into the main checkout with a trailing '2>/dev/null' denies naming the real destination" \
+    "cp <(id) $_16883_MAIN/p.sh 2>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(id) into the main checkout with a trailing '< /dev/null' denies naming the real destination" \
+    "cp <(id) $_16883_MAIN/p.sh < /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(id) into the main checkout with a trailing '< <(id)' denies naming the real destination" \
+    "cp <(id) $_16883_MAIN/p.sh < <(id)" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(id) into the main checkout before ';' denies naming the real destination" \
+    "cp <(id) $_16883_MAIN/p.sh; echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(id) into the main checkout before '&&' denies naming the real destination" \
+    "cp <(id) $_16883_MAIN/p.sh && echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- a space inside the substitution keeps denying ---
+assert_deny_reason_matches "write-confinement (#16883): cp <(cat /etc/hostname) into the main checkout keeps denying naming the real destination" \
+    "cp <(cat /etc/hostname) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): mv <(cat /etc/hostname) into the main checkout keeps denying naming the real destination" \
+    "mv <(cat /etc/hostname) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp <(cat f) into the main checkout keeps denying naming the real destination" \
+    "cp <(cat f) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): mv <(cat f) into the main checkout keeps denying naming the real destination" \
+    "mv <(cat f) $_16883_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- no new false positive: only the DESTINATION is a write, and a
+# destination outside the main checkout keeps allowing ---
+assert_allow "write-confinement (#16883): cp from a process substitution to /tmp allows" \
+    "cp <(id) /tmp/loom-test-$$-b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp from a process substitution with a space in it to /tmp allows" \
+    "cp <(cat f) /tmp/loom-test-$$-b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp /tmp -> /tmp with '< <(cat f)' allows (a stdin redirect into a process substitution is not an operand)" \
+    "cp /tmp/a /tmp/b < <(cat f)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp /tmp -> /tmp with '< <(id)' allows (a stdin redirect into a process substitution is not an operand)" \
+    "cp /tmp/a /tmp/b < <(id)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp /tmp -> /tmp with '0< <(cat f)' allows" \
+    "cp /tmp/a /tmp/b 0< <(cat f)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp whose SOURCE is in the main checkout and whose destination is a process substitution allows (only the destination is a write)" \
+    "cp $_16883_MAIN/p.sh <(id)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp whose SOURCE is in the main checkout and whose destination is a process substitution with a space in it allows" \
+    "cp $_16883_MAIN/p.sh <(cat f)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): a process substitution source in its own pipeline segment is not a cp operand" \
+    "cat <(id) | cp /tmp/a /tmp/b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp /tmp -> /tmp with a trailing process substitution allows (three operands: cp fails, nothing is written)" \
+    "cp /tmp/a /tmp/b <(id)" "$WT_LINKED_DIR"
+
+# --- `-t DIR <(cmd)`: the substitution is the last operand but never a write (#16883 review) ---
+assert_allow "write-confinement (#16883): primary checkout, cp -t /tmp dir <(id) allows" \
+    "cp -t /tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, cp --target-directory /tmp dir <(id) allows" \
+    "cp --target-directory /tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, cp --target-directory=/tmp dir <(id) allows" \
+    "cp --target-directory=/tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, mv -t /tmp dir <(id) allows" \
+    "mv -t /tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, cp <(id) -t /tmp dir (option after source) allows" \
+    "cp <(id) -t /tmp/loom-test-$$-d" "$WT_REPO_LINKED"
+# --- `-t DIR` with a trailing substitution: the directory is still judged (#16883 review) ---
+assert_deny_reason_matches "write-confinement (#16883): cp a -t <main dir> <(id) denies naming the directory" \
+    "cp /tmp/a -t $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): mv a -t <main dir> <(id) denies naming the directory" \
+    "mv /tmp/a -t $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp a --target-directory <main dir> <(id) denies naming the directory" \
+    "cp /tmp/a --target-directory $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp -t <main dir> <(id) denies naming the directory" \
+    "cp -t $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): cp a -t /tmp dir <(id) allows" \
+    "cp /tmp/a -t /tmp/loom-test-$$-d <(id)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883): mv a -t /tmp dir <(id) allows" \
+    "mv /tmp/a -t /tmp/loom-test-$$-d <(id)" "$WT_LINKED_DIR"
+# A process substitution is never a write destination, and the real destination
+# must still be judged when the cluster is `-S<suffix ending in t>` (not `-t`).
+assert_deny "write-confinement (#16883): mv -St <suffix> still judges the main-checkout destination" \
+    "mv -St /tmp/a $_16883_MAIN/b" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16883): cp -Sbkt <suffix> still judges the main-checkout destination" \
+    "cp -Sbkt /tmp/a $_16883_MAIN/b" "$WT_LINKED_DIR"
+
+# --- controls: the neighbors of this fix keep their verdicts ---
+assert_deny "write-confinement (#16883 control): cp into the main checkout with no process substitution still denies" \
+    "cp /tmp/a $_16883_MAIN/p.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16883 control, #5369): cp into the main checkout with a trailing '< /dev/null' still denies" \
+    "cp /tmp/a $_16883_MAIN/p.sh < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16883 control): tee into the main checkout with '< <(id)' still denies" \
+    "echo x | tee $_16883_MAIN/p.sh < <(id)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16883 control, #16830): cp into a process substitution '>(cat)' still allows" \
+    "cp /tmp/a >(cat)" "$WT_LINKED_DIR"
+# A QUOTED or backslash-escaped `<(` is a literal filename, not a process
+# substitution. It is a cp destination as before (relative here, so it
+# resolves into the main-checkout cwd used for these two rows).
+assert_deny "write-confinement (#16883 control): single-quoted literal destination '<(' is still a cp target" \
+    "cp /tmp/a '<('" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16883 control): double-quoted literal destination '<(' is still a cp target" \
+    "cp /tmp/a \"<(\"" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16883 control): backslash-escaped literal destination '<(' is still a cp target" \
+    "cp /tmp/a \\<(" "$WT_REPO_LINKED"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16883): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp <(id) into the main checkout allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp <(id) $_16883_MAIN/p.sh" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced
