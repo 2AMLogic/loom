@@ -2489,6 +2489,198 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
 
 # -------------------------------------------------------------------------
+# A trailing unquoted substitution hides the cp/mv destination (#16918).
+#
+# The cp/mv scan takes the LAST non-flag token as the destination. A QUOTED
+# span stays one token (#4934), but an unquoted `$( … )` does not, and a
+# backtick body is not masked either, so
+#
+#     cp /tmp/a <main>/defaults/hooks/p.sh $( true )
+#
+# reaches the scan as `$(`, `true`, `)` -- three tokens after the real
+# destination. None of them is `$`-led, none resolves into the main checkout,
+# and from a managed worktree the copy over a main-checkout file ALLOWED (the
+# #4178 incident shape). The unspaced `$(true)` spelling denied, because its
+# one token is `$`-led and fails closed (#4921); a backtick has no such
+# backstop, so `cp /tmp/a <main>/defaults/hooks/p.sh `true` allowed as well.
+#
+# The scan now reads the cp/mv tokens as the shell words them: an unquoted
+# `$(` that STARTS a token runs to its balancing `)`, a backtick that starts a
+# token runs to its closing backtick. When that word is the last operand, the
+# guard judges what the command text alone establishes and never runs the
+# substitution:
+#
+#   - the word may supply no field at all, so the last literal operand before
+#     it is a possible destination and is judged like any other;
+#   - unless the command body is empty (`$( )`, `` ``), the word's output is
+#     unknown, and it is judged as an unresolvable destination -- a backtick
+#     word in its `$(…)` spelling, so #4921 judges it exactly as `$(true)`.
+#
+# Several such words in a row are judged together: `$( ) $( )` is two words
+# that may each supply no field, and the first that supplies one is the
+# destination.
+#
+# A main-checkout operand before a trailing substitution therefore denies
+# naming that operand, and a harmless one allows only when nothing else can
+# be the destination. A word with a command in its body only ever adds a
+# target or replaces one by an unresolvable word, so its verdict can only
+# move allow -> deny; the one verdict that moves the other way is the
+# one-token `$()` after a harmless operand, which failed closed on itself
+# before and now allows exactly as its `$( )` spelling does.
+#
+# Every case runs with cwd = the linked worktree and names the MAIN checkout
+# by absolute path. Left to their own issues: a destination that is one shell
+# word split by a substitution GLUED to it (#16882), and a substitution body
+# cut into segments by an inner `;` or newline (#16861, #16842).
+
+_16918_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_16918_TMPD="/tmp/loom-test-$$-16918-dst"
+_16918_WTD="$WT_LINKED_DIR/src/16918-dst"
+
+# --- the confinement escape: every ALLOW row from the issue denies naming
+# the real destination, the last literal operand before the substitution ---
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with a trailing '\$( true )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( true )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with a trailing '\$( : )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( : )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with a trailing '\$( echo )' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( echo )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with a trailing backtick substitution denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \`true\`" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): mv into the main checkout with a trailing '\$( true )' denies naming the real destination" \
+    "mv /tmp/a $_16918_MAIN/p.sh \$( true )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with a trailing '\$( true )' inside a subshell group denies naming the real destination" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a $_16918_MAIN/p.sh \$( true ) )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout with a trailing '\$( true )' and '2>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( true ) 2>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): several sources copied into a main-checkout DIRECTORY with a trailing '\$( true )' deny naming that directory" \
+    "cp /tmp/a /tmp/b $_16918_MAIN/ \$( true )" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a main-checkout destination followed by an EMPTY '\$( )' still denies naming it (no field, so it is the destination)" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- the output is unknown: the spelling of the command inside the
+# substitution is no proof of a nonempty, safe destination ---
+assert_deny_reason_matches "write-confinement (#16918): cp into the main checkout followed by '\$( echo x )' denies naming the real destination (the output is unknown)" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( echo x )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a body carrying its own redirect still hides the destination -> denies naming it" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( echo x > /dev/null )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a nested substitution still hides the destination -> denies naming it" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( echo \$( true ) )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- controls: the four DENY rows from the issue keep denying ---
+assert_deny_reason_matches "write-confinement (#16918 control): cp into the main checkout with no substitution still denies naming the real destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16918 control): cp into the main checkout with a trailing unexpanded '\$(true)' still denies" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$(true)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16918 control): cp into the main checkout with a quoted trailing substitution still denies" \
+    "cp /tmp/a $_16918_MAIN/p.sh \"\$( true )\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918 control): cp with the substitution among its SOURCES still denies naming the real destination" \
+    "cp \$( true ) /tmp/a $_16918_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- no new false positive: the destination is FIXED and safe ---
+# A substitution among the source operands; the destination is the last
+# operand, a literal directory under /tmp or inside the worktree.
+assert_allow "write-confinement (#16918): cp with '\$( true )' among its sources and a /tmp destination directory allows" \
+    "cp /tmp/a \$( true ) $_16918_TMPD/" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): cp with a backtick substitution among its sources and a /tmp destination directory allows" \
+    "cp /tmp/a \`true\` $_16918_TMPD/" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): cp with '\$( true )' among its sources and a worktree destination directory allows" \
+    "cp /tmp/a \$( true ) $_16918_WTD/" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): cp with a backtick substitution among its sources and a worktree destination directory allows" \
+    "cp /tmp/a \`true\` $_16918_WTD/" "$WT_LINKED_DIR"
+
+# A quoted source substitution ends before the fixed positional destination.
+assert_allow "write-confinement (#16918): literal source with a trailing empty word" \
+    'cp source.txt src/ $()' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): quoted source with a trailing empty word" \
+    'cp "$(printf source.txt)" src/ $()' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): nested quoted source with a trailing empty word" \
+    'cp "$(printf "%s" "$(printf source.txt)")" src/ $()' "$WT_LINKED_DIR"
+
+# With a named target directory, the words after -- are all sources.
+for _16918_cmd in cp mv; do
+    for _16918_opt in '-t ' '--target-directory='; do
+        assert_allow "write-confinement (#16918): $_16918_cmd ${_16918_opt}src with an expanded source" \
+            "$_16918_cmd ${_16918_opt}src -- \$( printf %s a.txt )" "$WT_LINKED_DIR"
+        assert_deny_reason_matches "write-confinement (#16918): $_16918_cmd checks the directory named by $_16918_opt" \
+            "$_16918_cmd ${_16918_opt}$_16918_MAIN -- source.txt" 'defaults/hooks' "$WT_LINKED_DIR"
+    done
+done
+assert_allow "write-confinement (#16918): a clustered target option with a quoted directory" \
+    'cp -vt"src dir/" -- $(printf source.txt)' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): a separate long-option directory after a copy flag" \
+    'cp --recursive --target-directory src/ -- $(printf source.txt)' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a tilde attached to the option names a relative directory" \
+    'cp --target-directory=~/archive -- source.txt' '/~/archive' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16918): -t after -- is a source filename" \
+    'cp -- -t src/ $(printf name)' 'unexpanded shell variable' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): -t as a backup suffix is option data" \
+    'mv -S -t src/ $(printf name)' 'unexpanded shell variable' "$WT_LINKED_DIR"
+# A trailing substitution with an EMPTY command body supplies no field, so
+# the literal operand before it is the only possible destination.
+assert_allow "write-confinement (#16918): cp to a /tmp path with a trailing empty '\$( )' allows" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): cp to a worktree path with a trailing empty '\$( )' allows" \
+    "cp /tmp/a $WT_LINKED_DIR/src/16918-b \$( )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): cp to a /tmp path with trailing empty backticks allows" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \`\`" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): cp to a worktree path with trailing empty backticks allows" \
+    "cp /tmp/a $WT_LINKED_DIR/src/16918-b \`\`" "$WT_LINKED_DIR"
+# The one-token spelling of an empty body is judged by the same rule: it
+# denied before (failed closed on the bare `$()` token) and allows now.
+assert_allow "write-confinement (#16918): cp to a /tmp path with a trailing unexpanded empty '\$()' allows, as its '\$( )' spelling does" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$()" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a main-checkout destination followed by an unexpanded empty '\$()' still denies naming it" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$()" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# `$((` opens the same word, and an arithmetic result is unknown to the guard.
+assert_deny "write-confinement (#16918): a main-checkout destination followed by a spaced arithmetic expansion denies" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$(( 1 ))" "$WT_LINKED_DIR"
+
+# --- narrows, never widens: a safe preceding operand establishes only the
+# empty-output case. With a command in the body the output is unknown, so
+# the word itself is judged and fails closed. ---
+assert_deny_reason_matches "write-confinement (#16918): cp to /tmp with a trailing '\$( true )' denies (only the empty-output case is established safe)" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( true )" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): cp to /tmp with a trailing backtick substitution denies (only the empty-output case is established safe)" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \`true\`" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+# A literal operand AFTER the substitution is still the destination.
+assert_deny_reason_matches "write-confinement (#16918): a main-checkout operand AFTER the substitution is still the destination that is judged" \
+    "cp /tmp/a \$( true ) $_16918_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): a /tmp operand AFTER the substitution is still the destination that is judged" \
+    "cp /tmp/a \$( true ) /tmp/loom-test-$$-16918-b" "$WT_LINKED_DIR"
+# A process substitution is a word of its own, never a command substitution.
+assert_allow "write-confinement (#16918 control): cp into a process substitution '>(cat)' still allows" \
+    "cp /tmp/a >(cat)" "$WT_LINKED_DIR"
+
+# --- a RUN of such words, one after the other: each may supply no field, and
+# the first that supplies one is the destination ---
+assert_deny_reason_matches "write-confinement (#16918): two trailing empty '\$( )' after a main-checkout destination deny naming it" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( ) \$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a trailing unexpanded '\$(true)' and then an empty '\$( )' after a main-checkout destination deny naming it" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$(true) \$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): two trailing empty substitutions with a '2>/dev/null' between them still deny naming the destination" \
+    "cp /tmp/a $_16918_MAIN/p.sh \$( ) 2>/dev/null \$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16918): a command in an EARLIER trailing substitution makes the destination unknown -> denies" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( echo x ) \$( )" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): two trailing empty substitutions after a /tmp operand allow (no field can follow it)" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( ) \$( )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16918): an empty '\$( )' and empty backticks after a /tmp operand allow" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( ) \`\`" "$WT_LINKED_DIR"
+# A literal operand BETWEEN two substitutions ends the run: the earlier one is
+# an ordinary source, the destination is the literal operand.
+assert_deny_reason_matches "write-confinement (#16918): a literal operand between two substitutions is still the destination that is judged" \
+    "cp /tmp/a \$( echo x ) $_16918_MAIN/p.sh \$( )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- narrows, never widens: text glued behind the closer always supplies a
+# field, so the word itself is the destination and it is unknown ---
+assert_deny_reason_matches "write-confinement (#16918): a trailing substitution with a path glued behind its closer is an unknown destination -> denies" \
+    "cp /tmp/a /tmp/loom-test-$$-16918-b \$( echo x )/out" 'unexpanded shell variable from the path root down' "$WT_LINKED_DIR"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16918): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with a trailing '\$( true )' allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16918_MAIN/p.sh \$( true )" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced

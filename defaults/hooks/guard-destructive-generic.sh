@@ -11694,7 +11694,10 @@ rm_scope_literal_same_command_resolve() {
 #     (could be an -f scriptfile with no positional file yet) and is SKIPPED
 #     rather than guessed — allow on uncertainty, never deny on uncertainty.
 #   - `cp` / `mv ... <dest>`     — the LAST non-flag argument (the common
-#     `cp/mv src... dest` shape).
+#     `cp/mv src... dest` shape). When that argument is an unquoted command
+#     substitution the tokenizer split into several tokens (`$( ... )`, a
+#     backtick body), the argument before it is judged too and the word
+#     itself fails closed -- cp_mv_tail_subst() below (#16918).
 #   - `mkdir <dir>...`            — EVERY non-flag argument is a target
 #     (ported from sky130-modexp fdced41, #7945), mirroring `tee`: unlike
 #     `cp`/`mv`, `mkdir -p dir1 dir2` genuinely creates all of them, so each
@@ -11950,6 +11953,210 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
+}
+# tok_subst_step(tok) -- advance the cp/mv SUBSTITUTION-WORD walker (#16918)
+# by ONE token of the segment held in toks[].
+#
+# An unquoted command substitution is several whitespace tokens to this
+# tokenizer: `$( true )` arrives as `$(`, `true`, `)`. The walker keeps the
+# `$(` / backtick state ACROSS tokens, so its caller can see the one shell
+# word real bash reads. State in and out:
+#   ts_dp  open `$(` levels.   ts_bt  1 while inside a backtick span.
+# Results for THIS token:
+#   ts_open   1 when it BEGINS a word: its first byte is an unquoted `$(` or
+#             backtick and neither was open. ts_kind is then "$" or "`".
+#   ts_shut   1 when the span open at the start of the token, or opened by
+#             it, closes in it.
+#   ts_clean  1 when ts_shut and the closing `)` / backtick is the LAST byte
+#             of the token: nothing is glued behind the substitution.
+#
+# A nested command substitution has its own quoting context. Keep that
+# context across tokens and resume the enclosing quote at the matching close.
+#   \x          outside single quotes both bytes are literal data.
+#   a single-quoted span: inert, nothing in it opens or closes anything.
+#   " ... "     inert, except that `$(` and a backtick stay live inside it.
+#   ` ... `     opaque to the end of the span: only a backslash and the
+#               closing backtick matter, so a `)` in it closes no level.
+#   ( and )     counted only while a `$(` level is open, so `$(( ... ))`,
+#               `$( ( ... ) )` and a nested `$( ... )` all balance. At the
+#               outer level they are a subshell or a process substitution and
+#               open nothing.
+# A `$(` / backtick that does not START its token (`x$( ... )`) raises and
+# lowers ts_dp / ts_bt the same way but is never a word: text glued in front
+# of a substitution is outside this walker (#16882).
+function tok_subst_step(tok,   n, i, c, SQC, DQC, BTC, BSL) {
+    SQC = sprintf("%c", 39); DQC = sprintf("%c", 34)
+    BTC = sprintf("%c", 96); BSL = sprintf("%c", 92)
+    n = length(tok)
+    ts_open = 0; ts_shut = 0; ts_clean = 0
+    i = 1
+    if (!ts_dp && !ts_bt && ts_quote == "") {
+        if (substr(tok, 1, 2) == "$(") { ts_open = 1; ts_kind = "$"; ts_dp = 1; i = 3 }
+        else if (substr(tok, 1, 1) == BTC) { ts_open = 1; ts_kind = "`"; ts_bt = 1; i = 2 }
+    }
+    while (i <= n) {
+        c = substr(tok, i, 1)
+        if (ts_bt) {
+            if (c == BSL) { i += 2; continue }
+            if (c == BTC) { ts_bt = 0; if (!ts_dp) { ts_shut = 1; ts_clean = (i == n) } }
+            i++
+            continue
+        }
+        if (ts_quote == SQC) { if (c == SQC) ts_quote = ""; i++; continue }
+        if (c == BSL) { i += 2; continue }
+        if (c == DQC) ts_quote = (ts_quote == DQC ? "" : DQC)
+        else if (c == BTC) ts_bt = 1
+        else if (c == "$" && substr(tok, i + 1, 1) == "(") {
+            ts_parent_quote[++ts_dp] = ts_quote
+            ts_quote = ""
+            i++
+        } else if (ts_quote == "") {
+            if (c == SQC) ts_quote = SQC
+            else if (ts_dp && c == "(") ts_parent_quote[++ts_dp] = ""
+            else if (ts_dp && c == ")") {
+                ts_quote = ts_parent_quote[ts_dp]
+                delete ts_parent_quote[ts_dp]
+                ts_dp--
+                if (!ts_dp) { ts_shut = 1; ts_clean = (i == n) }
+            }
+        }
+        i++
+    }
+}
+# cp_mv_tail_subst() -- read the LAST cp/mv operand as the shell words it
+# (#16918). Runs after the operand loop of the `cp` / `mv` branch, over the
+# same segment: toks[1..m] its raw tokens and nfidx[1..nf] the token
+# indices of the operands the loop kept. Returns 1, and sets the
+# TS_* results, when that last operand is an unquoted command substitution,
+# or a run of them.
+#
+# WHY. The branch takes the LAST operand as the destination. A trailing
+# unquoted substitution is several tokens, so that slot held the `)`: not
+# `$`-led, so #4921 did not fail closed on it the way it does on the
+# one-token `$(true)` spelling, and a relative path inside the acting
+# worktree. From a managed worktree,
+#
+#     cp /tmp/a <main>/defaults/hooks/x.sh $( true )
+#
+# therefore ALLOWED the copy over a main-checkout file, although real bash
+# drops the empty substitution and runs `cp /tmp/a <main>/defaults/hooks/x.sh`
+# (#4178). A backtick word is the same escape with no `$` backstop at all.
+#
+# WHAT. tok_subst_step() walks the tokens and finds every word that begins
+# with an unquoted substitution. The LAST of them is the destination word
+# when its first token is an operand and no operand follows it -- a bare `)`
+# that closes a subshell group is shell syntax, not an argument (#16886).
+# Substitution words directly before it, with no operand between, form one
+# RUN with it: `$( ) $( )` is two words that may each supply no field, and
+# the first that supplies one is the destination. For that run:
+#   TS_WHOLE  every word is exactly one substitution (nothing glued behind
+#             its closer), so all of them may supply no field and the last
+#             operand before the run (TS_LIDX, 0 when there is none) is a
+#             possible destination.
+#   TS_EMPTY  every command body is empty (`$( )`, `` ``): no field can
+#             follow, so the operand before the run is the ONLY possible
+#             destination.
+#   TS_TEXT   when neither holds, the first word that can supply a field,
+#             as an unresolvable target: its own spelling for `$(`, its
+#             `$(...)` spelling for a backtick, so the #4921 rule in the
+#             shell layer judges it exactly as it judges `$(true)`.
+#
+# The caller prints the operand before the run when it can be the
+# destination, then TS_TEXT unless nothing else can be. Nothing here runs a
+# substitution or trusts what the command inside it is spelled like: other
+# than an empty body, that output is unknown.
+#
+# DIRECTION. Only the cp/mv branch calls this, and only in place of its one
+# "last operand" print. A run with a command in a body replaces that operand
+# with an unresolvable target and adds at most one EARLIER operand, so such
+# a verdict can only move allow -> deny. A run of EMPTY words supplies no
+# field: there the operand before it is the only destination, and the
+# one-token `$()` spelling stops failing closed on its own (measured:
+# `cp /tmp/a /tmp/b $()` denied before and allows now, exactly as its
+# `$( )` spelling always did).
+#
+# NOT MODELLED, each judged exactly as before:
+#   * text glued in FRONT of the substitution (`<main>/f$( true )`): not a
+#     word that begins with a substitution (#16882). Text glued BEHIND the
+#     closer (`$( echo x )/y`) is such a word: it always supplies a field,
+#     so it is TS_TEXT and never a possible destination.
+#   * an UNTERMINATED `$(` / backtick: no closer in this segment. bash
+#     rejects such a command unless a later segment holds the closer, and a
+#     body cut by an inner `;` or newline is #16861 / #16842.
+# subst_word_empty(kind, text) -- true when a substitution word has no
+# command in its body (`$( )`, `$()`, `` ` ``, `` ``): it supplies no field.
+function subst_word_empty(kind, text) {
+    if (kind == "$") return text ~ /^\$\([ \t]*\)$/
+    return text ~ /^`[ \t]*`$/
+}
+# subst_word_text(kind, text) -- a substitution word as an unresolvable
+# target: a backtick word in its `$(...)` spelling, so the #4921 rule in the
+# shell layer fails closed on it as it does on `$(true)`.
+function subst_word_text(kind, text) {
+    if (kind != "`") return text
+    return "$(" substr(text, 2, length(text) - 2) ")"
+}
+# A target-directory option in the leading options fixes the destination.
+# Stop at --, an operand, or an unfamiliar option that might consume the
+# next word as its value. Never interpret the text of a source as an option.
+function cp_mv_target_dir(args, argc,   i, opt) {
+    for (i = 1; i <= argc; i++) {
+        opt = args[i]
+        if (opt == "--target-directory") return args[i + 1]
+        if (opt ~ /^--(archive|force|interactive|no-clobber|recursive|verbose)$/) continue
+        if (!sub(/^--target-directory=/, "", opt)) {
+            if (opt !~ /^-[^-]/) break
+            sub(/^-[abdfHilLnPpRrsTuvxZ]*/, "", opt)
+            if (opt == "") continue
+            if (!sub(/^t/, "", opt)) break
+            if (opt == "") return args[i + 1]
+        }
+        # An attached tilde was mid-word in the shell. Keep it relative.
+        return (opt ~ /^~/ ? "./" opt : opt)
+    }
+    return ""
+}
+function cp_mv_tail_subst(   j, k, u, t, ws, wtext, wkind, nw, wf, wl, wt, wk, wc, live, firstop, argafter, between) {
+    TS_WHOLE = 0; TS_EMPTY = 0; TS_TEXT = ""; TS_LIDX = 0
+    delete wf; delete wl; delete wt; delete wk; delete wc
+    live = 0
+    for (j = 2; j <= m; j++) if (toks[j] ~ /[$(`]/) { live = 1; break }
+    if (!live) return 0
+    ts_dp = 0; ts_bt = 0; ts_quote = ""; delete ts_parent_quote
+    ws = 0; nw = 0
+    for (j = 2; j <= m; j++) {
+        tok_subst_step(toks[j])
+        if (ts_open) { ws = j; wtext = toks[j]; wkind = ts_kind }
+        else if (ws) wtext = wtext " " toks[j]
+        if (ws && ts_shut) {
+            nw++; wf[nw] = ws; wl[nw] = j; wt[nw] = wtext; wk[nw] = wkind; wc[nw] = ts_clean
+            ws = 0
+        }
+    }
+    if (!nw) return 0
+    firstop = 0; argafter = 0
+    for (k = 1; k <= nf; k++) {
+        if (nfidx[k] == wf[nw]) firstop = 1
+        else if (nfidx[k] > wl[nw] && toks[nfidx[k]] != ")") argafter = 1
+    }
+    if (!firstop || argafter) return 0
+    # The run: earlier words count while no operand separates them.
+    t = nw
+    while (t > 1) {
+        between = 0
+        for (k = 1; k <= nf; k++) if (nfidx[k] > wl[t - 1] && nfidx[k] < wf[t]) { between = 1; break }
+        if (between) break
+        t--
+    }
+    TS_WHOLE = 1; TS_EMPTY = 1
+    for (u = t; u <= nw; u++) {
+        if (!wc[u]) TS_WHOLE = 0
+        if (subst_word_empty(wk[u], wt[u])) continue
+        TS_EMPTY = 0
+        if (TS_TEXT == "") TS_TEXT = subst_word_text(wk[u], wt[u])
+    }
+    for (k = nf; k >= 1; k--) if (nfidx[k] < wf[t]) { TS_LIDX = nfidx[k]; break }
+    return 1
 }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -12534,11 +12741,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
-                delete nfargs
+                cp_argc = 0
+                delete cp_args
+                delete nfidx
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
-                    if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
                     # attached to the command is a REDIRECTION OPERATOR (plus, in
@@ -12604,10 +12812,31 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
-                    nf++
-                    nfargs[nf] = toks[j]
+                    cp_args[++cp_argc] = toks[j]
+                    if (toks[j] !~ /^-/) nfidx[++nf] = j
                 }
-                if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                cp_dir = cp_mv_target_dir(cp_args, cp_argc)
+                if (cp_dir != "") print curcwd SEP resolve_var_q(cp_dir)
+                # TRAILING SUBSTITUTION (#16918) -- an unquoted `$( ... )` or
+                # backtick substitution after the last literal operand is
+                # several tokens, and its `)` / last fragment took the
+                # destination slot: `cp src <main>/f $( true )` ALLOWED the
+                # copy (see the cp_mv_tail_subst() header). When the last operand
+                # IS such a word, or a run of them, judge the literal operand
+                # before the run -- every word may supply no field -- and then
+                # the first word that can supply one, unless every command
+                # body is empty. The #4921 rule in the shell layer fails
+                # closed on that word; the caller judges in order and stops at
+                # the first deny, so a main-checkout operand before the run is
+                # the path the deny names.
+                # Keep the positional check unless the option names one
+                # literal directory. A dynamic value can expand to no field.
+                if (cp_dir == "" || cp_dir ~ /[<>()]/ || cmdword_static(cp_dir) == "") {
+                    if (cp_mv_tail_subst()) {
+                        if (TS_WHOLE && TS_LIDX) print curcwd SEP resolve_var_q(toks[TS_LIDX])
+                        if (!(TS_WHOLE && TS_EMPTY)) print curcwd SEP TS_TEXT
+                    } else if (nf >= 2) print curcwd SEP resolve_var_q(toks[nfidx[nf]])
+                }
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
