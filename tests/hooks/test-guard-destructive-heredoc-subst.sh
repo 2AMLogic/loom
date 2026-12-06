@@ -401,6 +401,130 @@ rm -rf "$BADAWK9870"
 
 echo ""
 
+echo -e "${YELLOW}--- Interpreter-fed heredoc behind grouping punctuation (#17067) ---${NC}"
+# =========================================================================
+# #17067 — `(bash <<'EOF'`, `{ bash <<'EOF'` and a pipeline's closing `bash)`
+# =========================================================================
+#
+# interpreter_opener_kind() matched the interpreter against the bare command
+# word. Grouping punctuation glued to that word hid it: `(bash` and `bash)` are
+# not `bash`, and a leading `{` is a word that is neither a shell nor
+# unresolvable. The opener answered "not interpreter-fed",
+# mask_heredoc_bodies_selective() blanked the quoted body as inert data, and a
+# write inside it was never scanned. Real bash (5.2.21) runs the body of every
+# opener in the FIX and CONTROL rows below; the INERT rows it does not run.
+#
+# Same fixture as #8035: a linked `.loom-managed` worktree, the guard run with
+# cwd = LOOM_WORKTREE_PATH = that worktree. The write targets the main
+# checkout. Reproduction (c) of the issue (the consumer written after the
+# delimiter line) is #17061's shape and is asserted there, not here.
+WT17067_REPO=$(make_wt_repo_linked)
+WT17067_DIR="$WT17067_REPO/.loom/worktrees/issue-1"
+
+# cmd17067 <opener line> <body> <terminator and closing lines> -> one command.
+cmd17067() { printf '%s\n%s\n%s' "$1" "$2" "$3"; }
+# deny17067 <description> <opener line> <terminator and closing lines> [body] [reason regex]
+# -> the write inside the body denies AND the reason names its target.
+# An omitted or empty body is the default write line, `cp /tmp/a <main>/b`.
+deny17067() {
+    LOOM_WORKTREE_PATH="$WT17067_DIR" assert_deny_reason_matches "$1" \
+        "$(cmd17067 "$2" "${4:-cp /tmp/a $WT17067_REPO/b}" "$3")" "${5:-write to '.*/b'}" "$WT17067_DIR"
+}
+# allow17067 <description> <opener line> [body] <terminator and closing lines>
+# -> the same command allows from the worktree.
+allow17067() {
+    assert_allow_in_worktree "$1" "$(cmd17067 "$2" "${3:-cp /tmp/a $WT17067_REPO/b}" "$4")" "$WT17067_DIR"
+}
+
+# --- FIX: the opener no longer hides the interpreter ------------------------
+deny17067 "write-confinement (#17067): reproduction (a) -- a SUBSHELL opener '(bash <<EOF' no longer masks its body; the write denies" \
+    "(bash <<'EOF'" "EOF
+)"
+deny17067 "write-confinement (#17067): reproduction (b) -- a BRACE-GROUP opener '{ bash <<EOF' no longer masks its body; the write denies" \
+    "{ bash <<'EOF'" "EOF
+}"
+deny17067 "write-confinement (#17067): a spaced subshell opener '( bash <<EOF' denies" \
+    "( bash <<'EOF'" "EOF
+)"
+deny17067 "write-confinement (#17067): a brace group inside a subshell '( { bash <<EOF' denies" \
+    "( { bash <<'EOF'" "EOF
+}
+)"
+deny17067 "write-confinement (#17067): a subshell inside a brace group '{ ( bash <<EOF' denies" \
+    "{ ( bash <<'EOF'" "EOF
+)}"
+deny17067 "write-confinement (#17067): an assignment behind a subshell opener '( LC_ALL=C bash <<EOF' denies" \
+    "( LC_ALL=C bash <<'EOF'" "EOF
+)"
+deny17067 "write-confinement (#17067): a wrapper behind a subshell opener '(sudo bash <<EOF' denies" \
+    "(sudo bash <<'EOF'" "EOF
+)"
+deny17067 "write-confinement (#17067): a path-qualified interpreter behind a subshell opener '( /bin/bash <<EOF' denies" \
+    "( /bin/bash <<'EOF'" "EOF
+)"
+deny17067 "write-confinement (#17067): a subshell opener with an UNQUOTED delimiter '(bash <<EOF' denies" \
+    "(bash <<EOF" "EOF
+)"
+deny17067 "write-confinement (#17067): '(sh <<EOF' denies" \
+    "(sh <<'EOF'" "EOF
+)"
+deny17067 "write-confinement (#17067): a CLOSING PAREN glued to the consumer -- '(cat <<EOF | bash)' denies" \
+    "(cat <<'EOF' | bash)" "EOF"
+deny17067 "write-confinement (#17067): a closing paren glued to a wrapped consumer -- '(cat <<EOF | sudo bash)' denies" \
+    "(cat <<'EOF' | sudo bash)" "EOF"
+deny17067 "write-confinement (#17067): a redirect inside the body of a subshell opener denies, its target named" \
+    "(bash <<'EOF'" "EOF
+)" "echo x > $WT17067_REPO/f.sh" "write to '.*/f\.sh'"
+
+# --- CONTROL: shapes the guard already read keep their verdict ---------------
+# A closing brace can only follow `;` / `&` / `|`, and the segment split
+# already cuts there, so `bash }` needs no change of its own.
+deny17067 "write-confinement (#17067 control): the bare 'bash <<EOF' opener still denies, target named" \
+    "bash <<'EOF'" "EOF"
+deny17067 "write-confinement (#17067 control): a closing brace -- '{ cat <<EOF | bash; }' -- still denies" \
+    "{ cat <<'EOF' | bash; }" "EOF"
+deny17067 "write-confinement (#17067 control): a spaced closing paren -- '( cat <<EOF | bash )' -- still denies" \
+    "( cat <<'EOF' | bash )" "EOF"
+
+# --- Narrows, never widens: an inert grouped body is still data --------------
+allow17067 "write-confinement (#17067 x #4914/#5181): the same write line inside an INERT '(cat <<EOF' body stays data -> allow" \
+    "(cat <<'EOF'" "" "EOF
+)"
+allow17067 "write-confinement (#17067 x #4914/#5181): the same write line inside an INERT '{ cat <<EOF' body stays data -> allow" \
+    "{ cat <<'EOF'" "" "EOF
+}"
+allow17067 "write-confinement (#17067): a write INSIDE the worktree from a subshell opener allows" \
+    "(bash <<'EOF'" "cp /tmp/a $WT17067_DIR/src/ok.txt" "EOF
+)"
+# #6353 stays fixed through a brace group: `>` in python source is a comparison.
+assert_allow_in_worktree "write-confinement (#17067 x #6353): a python heredoc behind a brace group with a '>' comparison allows" \
+    "{ python3 - <<'EOF'
+affected = []
+if len(affected) > 20:
+    print(\"many\")
+EOF
+}" "$WT17067_DIR"
+# The opener strip routes a grouped assignment-only segment -- `( T=x && cat >
+# f <<EOF` -- through the same assignment walk as #17068's ungrouped `T=x &&
+# cat > f <<EOF`, where a trailing-space empty token is read as a command word
+# resolving to no name and the INERT body is left visible. The grouped twin
+# must not inherit that false deny: both tiers here, as in #17068.
+assert_allow_in_worktree "write-confinement (#17067 x #17068): an inert body after a grouped assignment-only segment -- '( T=x && cat > f <<EOF)' -- stays data -> allow" \
+    "( T=/tmp/x && cat > /tmp/loom-17067-note.sh <<'EOF'
+mkdir -p \"\$X/y\"
+EOF
+)" "$WT17067_DIR"
+assert_allow_in_worktree "catastrophic (#17067 x #17068): the #5181 phrase quoted in an inert body after a grouped assignment-only segment allows" \
+    "( T=/tmp/x && cat > /tmp/loom-17067-note.sh <<'EOF'
+Example of the anti-pattern:
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+EOF
+)" "$WT17067_DIR"
+
+rm -rf "$WT17067_REPO"
+
+echo ""
+
 # =========================================================================
 
 print_summary

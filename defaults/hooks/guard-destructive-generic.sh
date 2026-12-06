@@ -4115,7 +4115,9 @@ function _interp_basename(tok,   base, SQ, DQ) {
     # `"/bin/bash"` -> `bash`; a bare `bash` or `.` is unchanged. Stripping
     # quotes/backslashes ANYWHERE in the word (not just at its edges) also
     # collapses the `b"a"sh` / `b\ash` splitting idioms, which the shell
-    # resolves to that same command.
+    # resolves to that same command. A trailing `)` is dropped too (#17067):
+    # the shell lexes it as an operator even when glued to the word, so the
+    # `bash)` that closes `(cat <<EOF | bash)` is `bash`.
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     base = tok
@@ -4123,6 +4125,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     gsub(DQ, "", base)
     gsub(/\\/, "", base)
     sub(/^.*\//, "", base)
+    sub(/\)+$/, "", base)
     return base
 }
 function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
@@ -4139,9 +4142,30 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
+        # Trailing whitespace splits into an empty last token that the walks
+        # below read as a command word resolving to no name (#17068):
+        # `T=/tmp/x && cat <<EOF` answered "unresolvable" and its inert body
+        # stayed visible. The opener strip in (0) sends the grouped
+        # `( T=/tmp/x && cat <<EOF` down the same walks, so it is dropped here.
+        sub(/[ \t]+$/, "", seg)
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
         j = 1
+        # (0) GROUPING PUNCTUATION BEFORE THE COMMAND WORD (#17067). The shell
+        # lexes `(` as an operator even when glued to a word, and `{` opens a
+        # brace group only as a word of its own, so the command word of
+        # `(bash <<EOF`, `( bash <<EOF` and `{ bash <<EOF` is `bash`. Read
+        # raw, none of the three matched: the opener answered "not
+        # interpreter-fed", mask_heredoc_bodies_selective() blanked the quoted
+        # body as inert data, and a write inside it was never scanned. Only
+        # structure BEFORE the command word is consumed, so this can only turn
+        # a masked body into a scanned one, never the reverse. `((` is
+        # arithmetic, never a subshell opener.
+        while (j <= m) {
+            if (toks[j] == "(" || toks[j] == "{") { j++; continue }
+            if (toks[j] ~ /^\(/ && toks[j] !~ /^\(\(/) { sub(/^\(/, "", toks[j]); continue }
+            break
+        }
         # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
         # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
         # most common prefix in practice; before #5226 it fell straight
