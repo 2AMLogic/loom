@@ -19,11 +19,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-06
 
+- **PR #16953**: test: assert resync link fixtures directly in the installed suite
 - **PR #16931**: test(verify-install): clean up newline-path suite fixtures on exit
 - **PR #16946**: refactor: remove senderless CheckSessionHealth terminal IPC request
 - **PR #16658**: feat(fleet-dispatch): exchange scoped API-key marks and recoveries through the captain
 - **Issue #16985** (closed): [title redacted]
-- **Issue #16921** (closed): Clean up temporary directories after the verify-install newline-path suite
 - **PR #16926**: refactor: remove uncalled fleet dispatch-plan merge, keep rule in prose
 - **PR #16916**: fix(verify-install): pass large JSON findings to jq on stdin
 - **PR #16908**: fix: exempt bare out-of-band:none AC and dedupe AC-hold notices
