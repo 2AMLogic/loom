@@ -5525,25 +5525,99 @@ dq_subst_span_text() {
 # so a quoted argument that itself spans multiple lines is tracked
 # correctly too, unlike sed'"'"'s original per-physical-line pattern space.
 #
-# Deliberately does NOT model backslash-escaped quotes -- same accepted
-# simplification qsplit()/mask_gt()/strip_target_quoting() already make for
-# this file'"'"'s other quote-tracking scans (see mask_gt()'"'"'s header for the
-# detailed rationale). An unterminated quote just runs to the end of the
-# buffer in that quote state -- never crashes, never mis-indexes, and only
-# ever risks UNDER-stripping (leaving more text visible to the ASK/DDL tier
-# and the write-confinement scan), never over-stripping into a missed DENY.
+# BACKSLASH ESCAPES (#16892). Until then this walker toggled its quote state
+# on every bare quote byte and saw a word boundary before every `#` that
+# followed whitespace. An UNQUOTED `\'` / `\"` therefore opened a span bash
+# never opens, `\ ` stayed a boundary although bash had made the space
+# literal, and a `\` + newline was read as ending a logical line. Each error
+# put the walker in the wrong quote state or at a false word boundary,
+# where -- unlike an unterminated quote -- it OVER-strips: it drops a `#`
+# that bash does not read as a comment start, and the rest of the line with
+# it. Measured fail-OPEN from a managed worktree; each row writes the main
+# checkout under real bash and ALLOWED, the cp destination gone from
+# COMMAND_ASK_SCAN:
+#   echo ok\ # ; cp /tmp/a "<main>/b"
+#   echo "a\" # x" ; cp /tmp/a "<main>/b"
+#   echo a\'`x' # y'` ; cp /tmp/a "<main>/b"
+# and the mirror image, a false DENY of a command that writes nothing:
+#   echo it\'s done # ; cp /tmp/a "<main>/b"
+# The paragraph this replaces called the missing escape modelling an
+# accepted simplification that "only ever risks UNDER-stripping". That holds
+# for an unterminated quote, not for an escaped one.
+#
+# Outside single quotes -- unquoted AND double-quoted text, since bash lets
+# a backslash escape the closing `"` there; inside single quotes a backslash
+# is an ordinary byte -- a `\` now consumes the byte after it: that byte
+# cannot toggle the quote state, and the pair leaves `prev` on the
+# backslash, a word byte, so a `#` directly after `\ `, an escaped tab,
+# `\'` or `\"` is mid-word exactly as bash reads it. This is the rule
+# mask_ws() and mask_gt() have kept since #6472/#8025 (`esc`); this walker
+# was the odd one out. One pair is different: `\` + newline is a line
+# continuation, which bash deletes, so both bytes are emitted and `prev` is
+# left what it was before the backslash -- `echo a \` + newline + `# x` is
+# a comment, and `echo a\` + newline + `# x` is the word `a#`.
+#
+# DIRECTION, STATED (reachable both ways, so measured): rows one to three
+# above go allow -> deny, the fourth goes deny -> allow. Over the 27-suite
+# differential corpus (the pre-fix guard at 39bf516d3 against this one via
+# LOOM_GUARD_OVERRIDE, 3,753 assertions) the per-assertion verdicts differ
+# in 16 assertions only, all in the new #16892 block of
+# tests/hooks/test-guard-destructive-masking.sh: 12 allow -> deny, 2 deny ->
+# allow (the fourth row and its double-quoted twin; real bash writes
+# nothing in either), 1 ask -> allow (a force op that exists only inside the
+# real comment) and 1 allow -> ask (a live force op the over-strip had
+# eaten). No other assertion moved in either direction.
+#
+# NOT CHANGED HERE. qsplit() tracks a backslash only before a backslash
+# (#7978), a newline (#7945), an unquoted quote (#8025) and a double-quoted
+# closing quote (#8166); mask_gt()/mask_ws() through `esc`;
+# strip_target_quoting()/_scan_token_quoting() apply escapes in full. Each
+# of those already modelled the escaped quote this walker was missing, and
+# none of them decides where a comment starts, so the over-strip was this
+# function's alone. Still not modelled HERE:
+#   * a `#` straight after an operator (`echo a;# x`) is not a comment
+#     start for this walker, although bash drops the rest of the line
+#     there. Under-stripping: the text stays visible to every scan.
+#   * a backtick is an ordinary byte, so a `#` inside an unquoted `...`
+#     body is read as outer text (#16862).
+#   * a heredoc body is walked as shell code, so a quote in it can leave
+#     the walker unquoted at a `#` in a later argument (#16910).
+# mask_catastrophic_comment_lines(), the catastrophic tier's own whole-line
+# masker further down, has no escape modelling at all and is untouched: a
+# `#` line glued on by a line continuation is live shell text that pass
+# still masks (#16909).
+#
+# An unterminated quote still just runs to the end of the buffer in that
+# quote state -- never crashes, never mis-indexes, and under-strips.
 # =============================================================================
 _MASKCOMMENT_AWK='
-function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
+function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
     n = length(s)
     i = 1
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-    prev = ""    # previous character, for the start-of-line/whitespace test
+    prev = ""    # the byte before the next one, for the start-of-line/whitespace test
     while (i <= n) {
         c = substr(s, i, 1)
+        # BACKSLASH ESCAPE (#16892 -- see the header above this awk source).
+        # Outside single quotes a backslash makes the NEXT byte literal data:
+        # it cannot toggle the quote state and it is not a word boundary.
+        # Both bytes are emitted. A backslash-newline pair is a line
+        # continuation, which bash deletes, so the byte after the pair is
+        # preceded by whatever preceded the BACKSLASH: prev is left alone.
+        # After every other pair prev is the backslash, a word byte, so a #
+        # directly after an escaped space, tab or quote is mid-word and never
+        # a comment start. A trailing backslash falls through to the branches
+        # below.
+        if (c == "\\" && mode != 1 && i < n) {
+            nx = substr(s, i + 1, 1)
+            out = out c nx
+            if (nx != "\n") prev = c
+            i += 2
+            continue
+        }
         if (mode == 0) {
             if (c == SQ) { mode = 1; out = out c; prev = c; i++; continue }
             if (c == DQ) { mode = 2; out = out c; prev = c; i++; continue }
@@ -8479,9 +8553,14 @@ mask_catastrophic_forloop_wordlist() {
 #      `#` that merely LOOKS like a line-start because it sits on its own
 #      physical line, but is actually still inside an unterminated quoted
 #      span from a PRIOR line, is never treated as a comment — it stays
-#      fully visible to the raw scan and still denies. Same accepted
-#      simplification as mask_comment()/mask_gt(): no backslash-escaped-quote
-#      modeling.
+#      fully visible to the raw scan and still denies.
+#      NOT escape-aware, unlike mask_comment()/mask_gt()/mask_ws() since
+#      #16892/#6472/#8025: there is no backslash branch here, so an escaped
+#      quote still toggles this scan's quote state and a `\` + newline
+#      still ends a line for it. The second is a measured fail-OPEN: bash
+#      deletes the pair, so a `#` line glued on by a line continuation is
+#      live shell text that gets masked here (#16909). The
+#      first was not measured for this pass.
 #   3. HEREDOC-CONSERVATIVE: fails closed (does nothing) for the WHOLE buffer
 #      whenever a `<<` heredoc redirect appears anywhere in it, rather than
 #      attempting to reason about heredoc body boundaries or interpreter-fed
@@ -9458,6 +9537,14 @@ fi
 # position false positive"); regression coverage in
 # tests/hooks/test-guard-destructive.sh. The awk only runs when a `#` is
 # actually present, keeping it off the hot path (#3553).
+#
+# ESCAPE-AWARE as of #16892 (mask_comment(), header above): a `\` outside
+# single quotes makes the next byte literal here as well, so `\'` and `\"`
+# open no span and a `#` right after an escaped space, tab or quote is not
+# a comment start. Until then such a `#` was stripped together with the rest
+# of the line and a cp after it vanished from this copy: a silent ALLOW of a
+# write into the main checkout, the shape #6252 closed for a quoted `#`.
+# Direction and measurement: mask_comment()'s header.
 # =============================================================================
 # scan-contract: COMMAND_NO_COMMENT=deny-safe from=COMMAND
 if [[ "$COMMAND" == *"#"* ]]; then

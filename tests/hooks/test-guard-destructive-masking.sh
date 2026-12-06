@@ -849,6 +849,154 @@ rm -rf "$WT6252_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #16892: mask_comment() backslash-escape awareness ---${NC}"
+# =========================================================================
+#
+# mask_comment() (COMMAND_NO_COMMENT, the head of the COMMAND_ASK_SCAN chain
+# the write-confinement DENY reads) toggled its quote state on every bare
+# quote byte and saw a word boundary before every `#` that followed
+# whitespace. An UNQUOTED `\'` / `\"` opened a span bash never opens, and
+# `\ ` stayed a boundary although bash had made the space literal, so the
+# walker sat UNQUOTED at a `#` bash does not read as a comment start and
+# stripped to the end of the line -- taking the cp destination with it. The
+# mirror image: `\'` left the walker INSIDE a quote it never should have
+# opened, a real comment survived, and a command that writes nothing was
+# denied.
+#
+# Fixture: the issue's -- make_wt_repo_linked(), cwd = the linked
+# `.loom-managed` worktree, @MAIN@ = the main checkout. Every expected
+# verdict below was read off REAL bash run from that worktree first (does
+# @MAIN@/b appear?), then off the pre-fix guard at 39bf516d3: the
+# "(... before)" note on a row is what that guard returned for it.
+#
+# NOTHING HERE EXECUTES. Each row is a TEMPLATE: single-quoted literal test
+# data with @MAIN@ standing in for the fixture path.
+
+C16892_MAIN=$(make_wt_repo_linked)
+C16892_DIR="$C16892_MAIN/.loom/worktrees/issue-1"
+C16892_MAIN_RE=$(printf '%s' "$C16892_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# c16892 <template> -- the command with @MAIN@ replaced by the fixture path.
+c16892() {
+    local t="$1"
+    printf '%s' "${t//@MAIN@/$C16892_MAIN}"
+}
+
+# c16892_deny_names <description> <template> -- from the worktree cwd the
+# command is DENIED and the reason names the target:
+#   write to '<main>/b' resolves to the main repository checkout
+c16892_deny_names() {
+    local c
+    c=$(c16892 "$2")
+    assert_deny_reason_matches "$1" "$c" \
+        "write to '$C16892_MAIN_RE/b' resolves to the main repository checkout" "$C16892_DIR"
+}
+
+# c16892_allow <description> <template> -- from the worktree cwd the command
+# is allowed (exit 0, no decision).
+c16892_allow() {
+    local c
+    c=$(c16892 "$2")
+    assert_allow "$1" "$c" "$C16892_DIR"
+}
+
+# --- (a) The issue's three ALLOW rows. Real bash writes @MAIN@/b in each;
+#     the over-strip had removed everything after the `#` --------------------
+c16892_deny_names "write-confinement (#16892 row 1): an escaped space is literal, so the # after it is mid-word; the cp after it denies and names the target (ALLOWED before)" \
+    'echo ok\ # ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892 row 2): an escaped double quote inside \"...\" closes nothing; the cp after the real closer denies and names the target (ALLOWED before)" \
+    'echo "a\" # x" ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892 row 3): an escaped single quote opens nothing, so the # is inside a quoted span; the cp after it denies and names the target (ALLOWED before)" \
+    'echo a\'"'"'`x'"'"' # y'"'"'` ; cp /tmp/a @MAIN@/b'
+
+# --- (b) The issue's mirror image: bash drops the comment, so nothing runs.
+#     This one is DENY -> ALLOW, the direction the differential sweep exists
+#     for -------------------------------------------------------------------------
+c16892_allow "write-confinement (#16892 row 4): an escaped single quote opens nothing, the # IS a comment and the cp never runs -> allow (DENIED before)" \
+    'echo it\'"'"'s done # ; cp /tmp/a @MAIN@/b'
+
+# --- (c) The issue's control row ------------------------------------------------
+c16892_deny_names "write-confinement (#16892 control): two escaped double quotes inside \"...\" keep the span open to its real closer; the cp denies and names the target (unchanged)" \
+    'echo "say \"hi\"" ; cp /tmp/a @MAIN@/b'
+
+# --- (d) The same shapes ahead of the other write idioms that read the same
+#     working copy. Each writes @MAIN@/b under real bash -------------------
+c16892_deny_names "write-confinement (#16892): escaped space before #, then mv -> deny, target named (ALLOWED before)" \
+    'echo ok\ # ; mv /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped space before #, then a > redirect -> deny, target named (ALLOWED before)" \
+    'echo ok\ # ; echo hi > @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped space before #, then tee -> deny, target named (ALLOWED before)" \
+    'echo ok\ # ; echo hi | tee @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped double quote before #, then mkdir -> deny, target named (ALLOWED before)" \
+    'echo "a\" # x" ; mkdir @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped double quote before #, joined with && to the cp -> deny, target named (ALLOWED before)" \
+    'echo "a\" # x" && cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped single quote before #, then tee -> deny, target named (ALLOWED before)" \
+    'echo a\'"'"'`x'"'"' # y'"'"'` ; tee @MAIN@/b'
+# A TAB a backslash made literal is the same case as the escaped space.
+c16892_deny_names "write-confinement (#16892): an escaped TAB is literal, so the # after it is mid-word; the cp denies and names the target (ALLOWED before)" \
+    $'echo a\\\t# x ; cp /tmp/a @MAIN@/b'
+# An escaped # is data wherever it stands: bash never starts a comment at
+# `\#`. Denied before as well -- the walker already required whitespace in
+# front of the `#` -- so this row pins, it does not flip.
+c16892_deny_names "write-confinement (#16892): an escaped # is data; the cp after it denies and names the target (unchanged)" \
+    'echo \# x ; cp /tmp/a @MAIN@/b'
+
+# --- (e) A backslash-newline pair is a line continuation. bash deletes both,
+#     so what precedes the next byte is what preceded the BACKSLASH: the
+#     walker must not treat the next physical line as a new logical line --
+#     and must not treat it as glued when a space came before the backslash --
+c16892_deny_names "write-confinement (#16892): echo a\\<newline># ... is ONE word (a#), not a comment; the cp denies and names the target (ALLOWED before)" \
+    'echo a\
+# x ; cp /tmp/a @MAIN@/b'
+c16892_allow "write-confinement (#16892): echo a \\ + newline + # ... is a comment once the continuation is deleted -> allow (unchanged)" \
+    'echo a \
+# x ; cp /tmp/a @MAIN@/b'
+
+# --- (f) Inside single quotes a backslash is an ordinary byte: it must not
+#     consume the quote that really closes the span -----------------------------
+c16892_allow "write-confinement (#16892): 'a\\' closes at its quote, so the # that follows IS a comment -> allow (unchanged)" \
+    'echo '"'"'a\'"'"' # x ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): 'a\\' closes at its quote; the cp after it denies and names the target (unchanged)" \
+    'echo '"'"'a\'"'"' ; cp /tmp/a @MAIN@/b'
+
+# --- (g) Backslash parity inside \"...\": \"a\\\\\" is one literal backslash,
+#     so the NEXT quote is the real closer --------------------------------------
+c16892_allow "write-confinement (#16892): \"a\\\\\" ends at its quote, so the # that follows IS a comment -> allow (unchanged)" \
+    'echo "a\\" # x ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): \"a\\\\\" ends at its quote; the cp after it denies and names the target (unchanged)" \
+    'echo "a\\" ; cp /tmp/a @MAIN@/b'
+# Odd run outside quotes: a\\\ + space is a literal backslash and an escaped
+# space, still one word, so the # is mid-word.
+c16892_deny_names "write-confinement (#16892): a\\\\\\ + space keeps the word going; the # after it is mid-word and the cp denies, target named (ALLOWED before)" \
+    'echo a\\\ # ; cp /tmp/a @MAIN@/b'
+# Even run: a\\ + space is a literal backslash, then a REAL word boundary.
+c16892_allow "write-confinement (#16892): a\\\\ + space is a word boundary, so the # starts a comment -> allow (unchanged)" \
+    'echo a\\ # ; cp /tmp/a @MAIN@/b'
+
+# --- (h) Row 4 through double quotes: the escaped quote keeps the span open
+#     to its real closer, and the # after THAT closer is a real comment ------
+c16892_allow "write-confinement (#16892): \"a\\\" b\" closes at its real quote and the # after it is a comment -> allow (DENIED before)" \
+    'echo "a\" b" # ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): \"a\\\" b\" closes at its real quote; the cp after it denies and names the target (unchanged)" \
+    'echo "a\" b" ; cp /tmp/a @MAIN@/b'
+
+# --- (i) The ASK tier reads the same working copy, so the fix reaches it too.
+#     A force op that exists only inside a real comment no longer asks, and
+#     a live one after an escaped quote asks -- also one the over-strip had
+#     eaten --------------------------------------------------------------------
+c16892_allow "ask-tier (#16892): a force op inside a real comment after an escaped single quote -> allow (ASKED before)" \
+    'echo it\'"'"'s done # ; git push --force origin feature/x'
+assert_ask "ask-tier (#16892): a LIVE force op after a double-quoted span that carries an escaped quote asks (ALLOWED before: the over-strip ate the force op)" \
+    "$(c16892 'echo "a\" # x" ; git push --force origin feature/x')" "$C16892_DIR"
+assert_ask "ask-tier (#16892 control): a LIVE force op after an escaped single quote still asks (unchanged)" \
+    "$(c16892 'echo it\'"'"'s done ; git push --force origin feature/x')" "$C16892_DIR"
+
+rm -rf "$C16892_MAIN"
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #6394: catastrophic-tier whole-line #-comment masking ---${NC}"
 # =========================================================================
 #
