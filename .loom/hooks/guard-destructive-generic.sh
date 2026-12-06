@@ -60,6 +60,11 @@
 #               this copy has no cd-chain proof to harden, and its
 #               subst_heads() prerequisite is absent. The tmpfs cargo-hint
 #               consumer upstream patched does not exist in this copy.
+#               Loom-side (#16990): cd_argidx() / cd_redir_word() /
+#               cd_home_arg() find the DIRECTORY OPERAND of a cd, so a cd
+#               with none is run to the HOME the builtin reads and `cd -` to
+#               an unknown cwd; the three trackers used to keep the previous
+#               cwd for both.
 #
 #   Integration adaptations are listed at each port site; the load-bearing
 #   one is that the structured-heredoc branch applies only to the
@@ -2442,8 +2447,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
 # not appended to it).
 #
 # Left DELIBERATELY UNEXPANDED (returned unchanged, so the caller joins it
-# repo-relative — the fail-CLOSED direction this file always biases toward, and
-# the same convention already used for `cd -` / a bare `cd`):
+# repo-relative — the fail-CLOSED direction this file always biases toward):
 #   ~user, ~user/rest   awk cannot safely resolve another user's home (no
 #                       getent/dscl without a shell-injection surface); leaving
 #                       it repo-relative keeps a genuinely-out-of-tree write
@@ -2557,7 +2561,11 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #     (#16267: a substr-per-character walk is O(n^2) on the one-true-awk, and
 #     skip_assign_words() walks a whole segment);
 #   - cmd_has_unproven_cwd_change() / wt_write_mktemp_cd_chain_ok() (repo#597)
-#     are not ported: this copy has no cd-chain proof for them to harden.
+#     are not ported: this copy has no cd-chain proof for them to harden;
+#   - the directory operand of a cd is NOT toks[CDW_IDX + 1]: bash takes its
+#     options (-L, -P, -e, -@, --) before the operand and accepts redirections
+#     anywhere in the simple command, so cd_argidx() below finds it and
+#     cd_seg_class() publishes its index as CDW_ARGIDX (#16990).
 #
 # Every cwd tracker in this file (extract_write_targets, parse_force_ops,
 # resolve_stash_cwd) used to recognise a directory change only when the command
@@ -2582,8 +2590,9 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #
 #   cd_word_class(toks, m, start) -- classifies the COMMAND POSITION of one
 #       segment, starting at toks[start] (leading NAME=value words skipped):
-#         "cd"       a straight-line cd; CDW_IDX is the index of the cd word,
-#                    so the caller reads its argument from toks[CDW_IDX + 1].
+#         "cd"       a straight-line cd; CDW_IDX is the index of the cd word.
+#                    Its directory operand is NOT toks[CDW_IDX + 1] -- see
+#                    cd_argidx() below.
 #         "unknown"  the cwd after this segment cannot be known statically:
 #                    the command word itself is ambiguous (see above), or a
 #                    cd sits behind a grouping / conditional / wrapper prefix
@@ -2607,7 +2616,9 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
 # modelled by these trackers (repo#601). extract_write_targets() keeps its own
 # #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
-# calls this recognizer, so a grouped cd it already tracks stays tracked.
+# calls this recognizer, so a grouped cd it already tracks stays tracked. A cd
+# BEHIND a redirection (`> /dev/null cd <dir>`) hands the operator to
+# cd_word_class() as the command word and is not recognised either (#16912).
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -2903,19 +2914,141 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
     }
     return buf
 }
+# cd_redir_word(tok) -- how one word of a cd command takes part in a
+# REDIRECTION (#16990). bash accepts a redirection anywhere in a simple
+# command, so the words after cd are not necessarily its directory operand:
+# cd 2>/dev/null, cd > /dev/null, cd >> log, cd < in, cd MAIN 2>&1. Decided on
+# the RAW, quote-preserved token, so an operator is seen only when its first
+# byte is unquoted: a quoted word that merely looks like one (cd ">" -- a
+# directory named >) stays the operand. Returns
+#   0  not a redirection
+#   1  a redirection operator standing alone (> 2> >> << {x}>): the word
+#      AFTER it is its operand, never the one of the cd
+#   2  the operator with its operand glued on (2>/dev/null, >>log, <<<word,
+#      2>&1): self-contained
+# <( and >( open a process substitution, which is a word, never a redirection.
+function cd_redir_word(tok,   op, rest, r1, r2, x) {
+    if (!match(tok, /^(&>>|&>|[0-9]*[<>]|[{][A-Za-z_][A-Za-z0-9_]*[}][<>])/)) return 0
+    op = substr(tok, 1, RLENGTH)
+    rest = substr(tok, RLENGTH + 1)
+    if (substr(rest, 1, 1) == "(") return 0
+    sub(/^([0-9]+|[{][A-Za-z_][A-Za-z0-9_]*[}])/, "", op)
+    r2 = substr(rest, 1, 2)
+    r1 = substr(rest, 1, 1)
+    x = 0
+    if (op == "<") {
+        if (r2 == "<<" || r2 == "<-") x = 2
+        else if (r1 == "<" || r1 == "&" || r1 == ">") x = 1
+    } else if (op == ">") {
+        if (r1 == ">" || r1 == "&" || r1 == "|") x = 1
+    }
+    return (x >= length(rest)) ? 1 : 2
+}
+# cd_argidx(toks, m, cdw) -- index in toks[] of the DIRECTORY OPERAND of the cd
+# word at toks[cdw], or 0 when the cd has none. Bash runs `cd [-L|-P] [-e]
+# [-@] [--] [dir]` through its own getopt, which never permutes, and accepts a
+# redirection anywhere in the simple command, so the word right after cd is
+# the operand only by coincidence:
+#   - a redirection (cd_redir_word) is stepped over together with its own
+#     operand word;
+#   - every word that starts with `-` but a lone `-` (OLDPWD) is an option up
+#     to `--`; after `--` the next word is the operand even if it looks like
+#     an option (#16940).
+# Only an option this scan can PROVE is stepped over: cmdword_static() must
+# resolve the whole word (a bare, quoted or backslash-escaped -P) without
+# runtime expansion. A word it cannot resolve may be an option or the
+# operand. It is the operand when nothing that could be the operand follows
+# it -- nothing at all (`cd "$DIR"`: the callers keep resolving it exactly as
+# before), or only redirections and provable options (`cd "$DIR"
+# 2>/dev/null`). When a later word could be the operand instead the real one
+# may be either of the two (`cd $OPTS dir` is `cd -P dir` when OPTS is set and
+# `cd dir` when it is not), so CDW_ARG_UNK is set and the caller makes the
+# cwd unknown. CDW_ARG_UNK is set as well when a redirection operator stands
+# without its operand word: qsplit() cuts the command inside `2>&1` / `>|`
+# (#16846, #16835), so `cd 2>&1 dir` arrives as `cd 2>` and `1 dir` and the
+# rest of the cd command is not visible here.
+# The letter after `-` is not checked: bash rejects an unknown option and
+# leaves the cwd where it was, so stepping over `cd -Q dir` only ever denies
+# a write the shell never runs.
+function cd_argidx(toks, m, cdw,   j, k, w, noopt, non, last, r) {
+    CDW_ARG_UNK = 0
+    noopt = 0
+    # A trailing separator leaves an empty last word in toks[].
+    for (last = m; last > cdw && toks[last] == ""; last--);
+    for (j = cdw + 1; j <= last; j++) {
+        if (toks[j] == "") continue
+        r = cd_redir_word(toks[j])
+        if (r == 2) continue
+        if (r == 1) {
+            if (j == last) { CDW_ARG_UNK = 1; return 0 }
+            j++
+            continue
+        }
+        w = cmdword_static(toks[j])
+        if (CMDW_UNKNOWN) {
+            # Could be an option or the operand: the operand unless a LATER
+            # word could be the operand too (a redirection never is, a
+            # provable option is not before `--`, anything is after it).
+            non = noopt
+            for (k = j + 1; k <= last; k++) {
+                if (toks[k] == "") continue
+                r = cd_redir_word(toks[k])
+                if (r == 2) continue
+                if (r == 1) { k++; continue }
+                w = cmdword_static(toks[k])
+                if (CMDW_UNKNOWN || non) { CDW_ARG_UNK = 1; return 0 }
+                if (w == "--") { non = 1; continue }
+                if (length(w) > 1 && substr(w, 1, 1) == "-") continue
+                CDW_ARG_UNK = 1; return 0
+            }
+            return j
+        }
+        if (noopt) return j
+        if (w == "--") { noopt = 1; continue }
+        if (length(w) > 1 && substr(w, 1, 1) == "-") continue
+        return j
+    }
+    return 0
+}
+# cd_home_arg(home) -- the directory bash runs an operand-less cd to: the HOME
+# the cd builtin READS when it runs (#16990). A HOME assigned earlier in the
+# SAME command wins over the one the hook runs with ($1): `HOME=/x cd`, `HOME=/x; cd`
+# and `export HOME=/x && cd` all land in /x, because the builtin looks HOME up
+# at run time, in the environment those assignments left. Every tracker
+# records such assignments into varmap (record_assign(), _VARRESOLVE_AWK)
+# before it dispatches a segment, so only assignments BEFORE the cd are seen.
+# Returns "" when that value cannot be proven -- an ambiguous, empty or
+# still-unexpanded assignment, or no $HOME at all -- and the caller makes the
+# cwd UNKNOWN rather than keeping the stale one.
+function cd_home_arg(home,   h) {
+    if (!("HOME" in varmap)) return home
+    h = varmap["HOME"]
+    if (h == "" || h == AMBIG || substr(h, 1, 1) == "$") return ""
+    return h
+}
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
 # caller has it, raw otherwise). Same result as cd_word_class(); the words
-# from the command word on are left in the global CT[] (unmasked), so for "cd"
-# the argument is CT[CDW_IDX + 1].
-function cd_seg_class(mseg,   off, cm, j) {
+# from the command word on are left in the global CT[] (unmasked). For "cd"
+# the directory operand is CT[CDW_ARGIDX] (cd_argidx(): options and
+# redirections skipped; the empty string when the cd has none), never
+# CT[CDW_IDX + 1], which is an option or a redirection operator in `cd -P
+# <dir>` and `cd 2>/dev/null`. A cd whose operand cd_argidx() cannot place
+# comes back "unknown" (CDW_ARG_UNK), exactly like an unresolvable command
+# word.
+function cd_seg_class(mseg,   off, cm, j, cls) {
     split("", CT)
+    CDW_ARGIDX = 0
     off = skip_assign_words(mseg)
     if (off > length(mseg)) return ""
     cm = split(substr(mseg, off), CT, /[ \t]+/)
     if (cm < 1) return ""
     for (j = 1; j <= cm; j++) CT[j] = cmdw_unmask(CT[j])
-    return cd_word_class(CT, cm, 1)
+    cls = cd_word_class(CT, cm, 1)
+    if (cls != "cd") return cls
+    CDW_ARGIDX = cd_argidx(CT, cm, CDW_IDX)
+    if (CDW_ARG_UNK) return "unknown"
+    return cls
 }
 function cmdw_unmask(s) {
     gsub(sprintf("%c", 2), " ", s)
@@ -6222,8 +6355,10 @@ parse_force_ops() {
             if (m == 0) continue
             # Thread a `cd <dir>` prefix through LATER segments of this same
             # compound command (mirrors extract_write_targets, #4933/#4881).
-            # `cd -` and a bare `cd` are left unresolved (matches the same
-            # known limitation there) rather than guessed. Classification
+            # A cd with NO directory word is tracked too (#16990): bash runs
+            # it to the HOME the builtin reads (cd_home_arg()), so it is
+            # followed like `cd ~`; `cd -` runs to the runtime value of
+            # $OLDPWD and makes the cwd UNKNOWN. Classification
             # uses strip_cd_quoting() (#5363/#5372) so a fully or partially
             # quoted absolute argument (e.g. '"'"'<dir>'"'"'/sub) is not
             # misclassified as relative; curcwd is still built from the RAW
@@ -6239,7 +6374,11 @@ parse_force_ops() {
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(mask_ws(seg))
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
-                ci = CDW_IDX; cdtok = CT[ci + 1]
+                cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
+                if (cdtok == "") cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
+                # `cd -` goes to $OLDPWD and an operand-less cd to a HOME this
+                # scan cannot prove (#16990): the cwd is UNKNOWN, never stale.
+                if (cdtok == "" || cdtok == "-") curcwd = UNK
                 if (cdtok != "" && cdtok != "-") {
                     cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
@@ -6379,16 +6518,18 @@ parse_force_ops() {
 # pop/drop/clear` segment is reached; if no such segment is found (should not
 # happen — callers only invoke this after the same grep match already
 # succeeded), returns the fully cd-threaded cwd after the LAST segment as a
-# deterministic fallback. `cd -` and a bare `cd` leave curcwd UNCHANGED —
-# same known limitation parse_force_ops documents, left unresolved rather
-# than guessed.
+# deterministic fallback. A cd with NO directory word is tracked like any
+# other (#16990): bash runs it to the HOME the builtin reads, so a same-command
+# `HOME=<dir>` assignment is honoured (cd_home_arg(), for which the leading
+# `NAME=value` words of each segment are recorded into varmap first) and `cd -`
+# leaves the cwd UNKNOWN, because $OLDPWD is runtime state.
 #
 # A `git -C <path> stash ...` prefix is NOT threaded here (matches this
 # block's pre-existing KNOWN LIMITATION comment above the caller, a distinct
 # false-NEGATIVE direction out of this issue's scope) — only a `cd <dir>`
 # prefix is.
 resolve_stash_cwd() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
     BEGIN { curcwd = startcwd; UNK = unknown_cwd() }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
@@ -6401,6 +6542,24 @@ resolve_stash_cwd() {
             sub(/^sudo[ \t]+/, "", wseg)
             sub(/^[ \t]+/, "", wseg)
             if (wseg == "") continue
+            # #16990: record the leading `NAME=value` words of the segment
+            # (record_assign(), shared _VARRESOLVE_AWK) so that an operand-less
+            # cd below runs to the HOME this command assigned, not to the
+            # hook runs with (cd_home_arg()). A COPY is consumed: toks[] below
+            # keeps every word, exactly as before.
+            _saseg = wseg
+            if (_saseg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+                sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", _saseg)
+                while (_saseg ~ /^-/) {
+                    if (!sub(/^-[^ \t]*[ \t]*/, "", _saseg)) break
+                }
+            }
+            while ((_salen = match_assignword(_saseg)) > 0) {
+                _saword = substr(_saseg, 1, _salen)
+                _saseg = substr(_saseg, _salen + 1)
+                sub(/[ \t]+$/, "", _saword)
+                record_assign(unmask_ws(_saword))
+            }
             # Quote-aware whitespace masking (#6552, same technique as
             # extract_write_targets()'"'"'s #4934/mask_ws() fix): mask a
             # space/tab INSIDE a quoted span with a non-whitespace
@@ -6430,10 +6589,19 @@ resolve_stash_cwd() {
             # --git-dir is prefixed with the sentinel, which the caller
             # detects. wseg (whitespace in quotes masked) is passed so a
             # quoted cd argument with a space stays ONE word (#6552).
+            #
+            # A cd with NO directory word is tracked too (#16990): bash runs
+            # it to the HOME the builtin reads (cd_home_arg()), so it is
+            # followed like `cd ~`; `cd -` runs to the runtime value of
+            # $OLDPWD and makes the cwd UNKNOWN.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(wseg)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
-                ci = CDW_IDX; cdtok = CT[ci + 1]
+                cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
+                if (cdtok == "") cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
+                # `cd -` goes to $OLDPWD and an operand-less cd to a HOME this
+                # scan cannot prove (#16990): the cwd is UNKNOWN, never stale.
+                if (cdtok == "" || cdtok == "-") curcwd = UNK
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     cdclass = strip_cd_quoting(cdarg)   # #5372
@@ -11782,7 +11950,7 @@ rm_scope_literal_same_command_resolve() {
 #      as a non-eval'd argv element; the cd-argument side runs inside awk and
 #      cannot. Leaving it repo-relative is the fail-CLOSED direction (a
 #      genuinely out-of-tree `cd ~alice && …` write stays denied, never
-#      silently allowed), matching this file's `cd -` / bare-`cd` convention.
+#      silently allowed).
 #      The overwhelmingly-common current-user forms (`~`, `~/rest`, `$HOME`,
 #      `$HOME/rest` — the actual #5315 report) ARE expanded.
 #
@@ -12094,7 +12262,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # skip_assign_words() does not.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
-            cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
+            # The cd DIRECTORY OPERAND (cd_argidx(), options and redirections
+            # skipped, #16990): the empty string when the cd has none. CT[] is
+            # read here, before the strip below, because it is what
+            # cd_seg_class() just filled.
+            cdtok = (cdk == "cd") ? CT[CDW_ARGIDX] : ""
 
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
@@ -12168,14 +12340,25 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
             # replaces the old literal `toks[1] == "cd"` test. A statically
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
-            # exactly like the literal word, reading its argument from the
-            # token after it (cdtok, computed above). pushd keeps its own
+            # exactly like the literal word, by its DIRECTORY OPERAND (cdtok,
+            # computed above: the word after the options and redirections, or
+            # the HOME an operand-less cd runs to, #16990). pushd keeps its own
             # literal-word arm. An unprovable command word sets pend_unknown,
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                else {
+                    # A cd with NO directory word (#16990): bash runs it to the
+                    # HOME the builtin reads (cd_home_arg()), so it is followed
+                    # like `cd ~`. `cd -` runs to the runtime value of $OLDPWD,
+                    # and an operand-less cd to a HOME this scan cannot prove:
+                    # both leave the cwd UNKNOWN, never the stale one. varmap
+                    # already holds the assignments recorded just above.
+                    if (cdtok == "") cdtok = cd_home_arg(home)
+                    if (cdtok == "" || cdtok == "-") curcwd = UNK
+                }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
@@ -13813,14 +13996,16 @@ if worktree_isolation_guard_enabled && \
         # -------------------------------------------------------------
         # Unknown cwd (repo#600). extract_write_targets() emits the
         # _LOOM_UNKNOWN_CWD sentinel as the cwd once a segment ran a command
-        # word it cannot resolve statically (c$()d, ${C:-c}d, $X, a glob) or
-        # a cd behind a conditional prefix: bash may have changed directory
-        # there, so a RELATIVE write after it lands somewhere this guard
-        # cannot name -- possibly the main checkout, even when the previous
-        # tracked cwd was /tmp or a proven mktemp directory. Fail closed for a
-        # relative target; an absolute one, a `$NAME`-rooted one (judged by
-        # the root-unknown rules below), and the no-isolation case keep their
-        # existing treatment.
+        # word it cannot resolve statically (c$()d, ${C:-c}d, $X, a glob), a
+        # cd behind a conditional prefix, or a cd whose directory it cannot
+        # place (#16990: `cd -` goes to the runtime value of $OLDPWD; `cd
+        # $OPTS dir` may be `cd -P dir` or `cd dir`): bash may have changed
+        # directory there, so a RELATIVE write after it lands somewhere this
+        # guard cannot name -- possibly the main checkout, even when the
+        # previous tracked cwd was /tmp or a proven mktemp directory. Fail
+        # closed for a relative target; an absolute one, a `$NAME`-rooted one
+        # (judged by the root-unknown rules below), and the no-isolation case
+        # keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
             mark_expandable_dollars "$_wtarget"
@@ -13829,7 +14014,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a cd whose directory it cannot place — \`cd -\` goes to the runtime value of \$OLDPWD), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Name the directory instead of \`cd -\`, spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
@@ -14259,11 +14444,11 @@ if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
                 [[ -z "$_fcwd" ]] && _fcwd="$CWD"
                 # repo#600: a command word parse_force_ops() could not resolve
                 # statically (a disguised/expanded cd spelling, a cd inside a
-                # conditional) left the cwd UNKNOWN, so neither the branch
-                # identity nor the out-of-tree exemption can be judged -- ask,
-                # never silently allow.
+                # conditional, or -- #16990 -- `cd -`) left the cwd UNKNOWN, so
+                # neither the branch identity nor the out-of-tree exemption
+                # can be judged -- ask, never silently allow.
                 if [[ "$_fcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
-                    ask "Command requires confirmation: $COMMAND (force operation after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the branch it acts on is unknown)" "force-op:unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN
+                    ask "Command requires confirmation: $COMMAND (force operation after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd, or \`cd -\` — so the branch it acts on is unknown)" "force-op:unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN
                 fi
                 # Shell-accurate quote removal for cwd RESOLUTION (#5372,
                 # mirrors write-confinement's _wcwdclassify split at
@@ -16180,13 +16365,14 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
     fi
     # repo#600: resolve_stash_cwd() reports the _LOOM_UNKNOWN_CWD sentinel
     # once a command word it cannot resolve statically -- a disguised/expanded
-    # spelling of cd, a cd inside a conditional -- may have moved the cwd.
+    # spelling of cd, a cd inside a conditional, or -- #16990 -- `cd -` -- may
+    # have moved the cwd.
     # Scope is then unknowable: a recovery asks; a create stays allowed,
     # exactly like a create anywhere the redirect cannot name a lossless
     # per-issue replacement.
     if [[ "$_stash_effective_cwd" == "$_LOOM_UNKNOWN_CWD"* ]]; then
         if [[ "$_stash_is_recover" == true ]]; then
-            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the checkout whose stash stack it touches is unknown)" "stash-scope:unknown-cwd"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd, or \`cd -\` — so the checkout whose stash stack it touches is unknown)" "stash-scope:unknown-cwd"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN
         fi
         _stash_effective_cwd=""
     fi

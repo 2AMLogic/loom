@@ -1826,6 +1826,147 @@ assert_deny_env "write-confinement (#5315): 'cd ~user && > relative' (~user left
     "cd ~${CURRENT_UNIX_USER} && echo x > f.sh" "$WT_REPO"
 
 # -------------------------------------------------------------------------
+# A cd with NO directory word (#16990). bash runs a bare `cd` to $HOME, and
+# `cd -P`, `cd --`, `cd 2>/dev/null` and `cd > /dev/null` exactly like it,
+# because options and redirections are not the operand; `cd -` runs to
+# $OLDPWD. Every cwd tracker used to act on a cd only when a word followed
+# it, so each of those left curcwd on the worktree and a later relative write
+# was judged in-tree and ALLOWED while it really landed in $HOME -- the layout
+# of this repo's own hosts, where the main checkout sits under $HOME.
+# Distinct from #5315 above: there the word is `~`; here there is no word.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree and HOME is the main checkout. Verdicts probed on origin/main @
+# e41da97a1: every deny row below that names the target or the unknown cwd
+# ALLOWED there (the target was judged inside the worktree); every allow row
+# already allowed.
+_C16990_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. Each cd of the issue's table runs to $HOME: the write denies and names
+#    the target it really has.
+for _c16990_cd in 'cd' 'cd 2>/dev/null' 'cd > /dev/null' 'cd 2>>/dev/null' \
+    'cd >> log' 'cd < /dev/null' 'cd -P' 'cd --' 'cd -L -P' "c''d"; do
+    assert_deny_reason_matches_env "write-confinement (#16990): '$_c16990_cd && echo hi > defaults/evil.sh' (HOME=main checkout) denies, naming the target" \
+        "HOME=$WT_REPO_LINKED" "$_c16990_cd && echo hi > defaults/evil.sh" \
+        "write to '$_C16990_MAIN_RE/defaults/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
+# The same cd inside a subshell, a brace group and a newline list.
+assert_deny_reason_matches_env "write-confinement (#16990): '(cd && echo hi > defaults/evil.sh)' (HOME=main checkout) denies, naming the target" \
+    "HOME=$WT_REPO_LINKED" "(cd && echo hi > defaults/evil.sh)" \
+    "write to '$_C16990_MAIN_RE/defaults/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches_env "write-confinement (#16990): '{ cd; echo hi > defaults/evil.sh; }' (HOME=main checkout) denies, naming the target" \
+    "HOME=$WT_REPO_LINKED" "{ cd; echo hi > defaults/evil.sh; }" \
+    "write to '$_C16990_MAIN_RE/defaults/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches_env "write-confinement (#16990): newline list 'cd; echo hi > defaults/evil.sh' (HOME=main checkout) denies, naming the target" \
+    "HOME=$WT_REPO_LINKED" "cd
+echo hi > defaults/evil.sh" \
+    "write to '$_C16990_MAIN_RE/defaults/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 2. `cd -` runs to the runtime value of $OLDPWD, which no static scan can
+#    know: the cwd is UNKNOWN and a relative write fails closed. An assignment
+#    to OLDPWD in the command text does not make it known -- the value is not
+#    read -- and an ABSOLUTE write is still judged on its own.
+assert_deny_reason_matches "write-confinement (#16990): 'cd - && echo hi > defaults/evil.sh' denies as unknown-cwd" \
+    "cd - && echo hi > defaults/evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16990): 'OLDPWD=<main checkout> cd - && echo hi > defaults/evil.sh' denies as unknown-cwd (the value is not read)" \
+    "OLDPWD=$WT_REPO_LINKED cd - && echo hi > defaults/evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16990): 'cd - 2>/dev/null && echo hi > defaults/evil.sh' denies as unknown-cwd (the redirection leaves '-' the operand)" \
+    "cd - 2>/dev/null && echo hi > defaults/evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16990): 'cd - && echo hi > /tmp/...' allows (an unknown cwd only judges relative targets)" \
+    "cd - && echo hi > /tmp/loom-test-$$-16990-a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16990): an ABSOLUTE cd after 'cd -' replaces the unknown cwd" \
+    "cd - && cd /tmp && echo hi > /tmp/loom-test-$$-16990-b.txt" "$WT_LINKED_DIR"
+
+# 3. No new false positive, and the destination is really $HOME rather than
+#    a blanket deny: with $HOME outside every checkout the same commands allow
+#    (the write lands there), and so does a write that stays in a worktree
+#    that is itself $HOME.
+assert_allow_env "write-confinement (#16990): 'cd && echo hi > f.sh' with \$HOME outside every checkout allows" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" "cd && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16990): 'cd > /dev/null && echo hi > f.sh' with \$HOME outside every checkout allows" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" "cd > /dev/null && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16990): 'cd -P && echo hi > f.sh' with \$HOME outside every checkout allows" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" "cd -P && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16990): 'cd && echo hi > src/f.sh' with \$HOME = the own worktree allows" \
+    "HOME=$WT_LINKED_DIR" "cd && echo hi > src/f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16990 control): 'cd /tmp && echo hi > /tmp/x' keeps allowing" \
+    "cd /tmp && echo hi > /tmp/loom-test-$$-16990-c.txt" "$WT_LINKED_DIR"
+
+# 4. The controls keep denying exactly as before. `cd ~`, the bare `cd $HOME`
+#    and a literal main-checkout path resolve to the main root and name the
+#    target; the DOUBLE-QUOTED `cd "$HOME"` is denied one step earlier, by the
+#    unresolved-`$` backstop (#4921): expand_cd_arg() widens only the bare
+#    `$HOME` word, so the quoted one stays an unexpanded variable in curcwd.
+assert_deny_reason_matches_env "write-confinement (#16990 control): 'cd ~ && echo hi > defaults/evil.sh' (HOME=main checkout) keeps denying, naming the target" \
+    "HOME=$WT_REPO_LINKED" "cd ~ && echo hi > defaults/evil.sh" \
+    "write to '$_C16990_MAIN_RE/defaults/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches_env "write-confinement (#16990 control): 'cd \$HOME && echo hi > defaults/evil.sh' (HOME=main checkout) keeps denying, naming the target" \
+    "HOME=$WT_REPO_LINKED" 'cd $HOME && echo hi > defaults/evil.sh' \
+    "write to '$_C16990_MAIN_RE/defaults/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches_env "write-confinement (#16990 control): 'cd \"\$HOME\" && echo hi > defaults/evil.sh' (HOME=main checkout) keeps denying (unresolved-\$ backstop)" \
+    "HOME=$WT_REPO_LINKED" 'cd "$HOME" && echo hi > defaults/evil.sh' \
+    "Unresolvable write targets fail closed \(#4921\)" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16990 control): 'cd <main checkout> && echo hi > defaults/evil.sh' keeps denying, naming the target" \
+    "cd $WT_REPO_LINKED && echo hi > defaults/evil.sh" \
+    "write to '$_C16990_MAIN_RE/defaults/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 5. $HOME means the one the cd builtin READS when it runs, so an assignment
+#    earlier in the same command moves the cd (`HOME=/x cd`, `HOME=/x; cd`,
+#    `export HOME=/x && cd` all land in /x). The write is judged there, not
+#    against the guard's own $HOME; an assignment whose value is runtime
+#    state leaves the cwd unknown.
+assert_deny_env "write-confinement (#16990): 'HOME=<main checkout> cd && echo hi > defaults/evil.sh' denies (the cd runs to the assigned HOME)" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" "HOME=$WT_REPO_LINKED cd && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16990): 'HOME=<main checkout>; cd && echo hi > defaults/evil.sh' denies" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" "HOME=$WT_REPO_LINKED; cd && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16990): 'export HOME=<main checkout> && cd && echo hi > defaults/evil.sh' denies" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" "export HOME=$WT_REPO_LINKED && cd && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16990): 'HOME=<outside> cd && echo hi > f.sh' allows (the assigned HOME is outside every checkout)" \
+    "HOME=$WT_REPO_LINKED" "HOME=$HOME_FIXTURE_OUTSIDE cd && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16990): 'HOME=\$(mktemp -d) cd && echo hi > f.sh' denies as unknown-cwd (the assigned value is runtime state)" \
+    'HOME=$(mktemp -d) cd && echo hi > f.sh' 'repo#600' "$WT_LINKED_DIR"
+
+# 6. A directory word is still the operand; the options and redirections
+#    around it are not. Reading "no directory word" is what places the
+#    operand, so the two sides are pinned together (#16940 and #16912 carry
+#    the full matrices).
+assert_deny "write-confinement (#16990 control): 'cd -P <main checkout> && echo hi > evil.sh' denies (an option is not the operand)" \
+    "cd -P $WT_REPO_LINKED && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16990 control): 'cd 2>/dev/null <main checkout> && echo hi > evil.sh' denies (a redirection is not the operand)" \
+    "cd 2>/dev/null $WT_REPO_LINKED && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16990 control): 'cd > /dev/null <main checkout> && echo hi > evil.sh' denies (an operator and its word are not the operand)" \
+    "cd > /dev/null $WT_REPO_LINKED && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16990 control): 'cd -P <own worktree> && echo hi > src/f.sh' allows" \
+    "cd -P $WT_LINKED_DIR && echo hi > src/f.sh" "$WT_LINKED_DIR"
+# A word that merely looks like an operator is the operand: quoting makes it
+# a word, so the cd is tracked as the (nonexistent, relative) directory it
+# names and the next write stays in the worktree. Read as a redirection it
+# would leave no operand, run the cd to $HOME = the main checkout and deny.
+assert_allow_env "write-confinement (#16990): 'cd \">\" 2>/dev/null; echo hi > src/f.sh' allows (a quoted word is not a redirection)" \
+    "HOME=$WT_REPO_LINKED" "cd \">\" 2>/dev/null; echo hi > src/f.sh" "$WT_LINKED_DIR"
+
+# 7. A directory word the scan cannot prove is STILL the operand when only
+#    redirections or options follow it, and is resolved exactly as before:
+#    through the same-command assignment resolver when one exists (#4881),
+#    otherwise left unexpanded and denied by the unresolved-`$` backstop
+#    (#4921). Only a later word that could itself be the operand leaves a cd
+#    the scan cannot place.
+assert_deny_reason_matches_env "write-confinement (#16990): 'cd \"\$HOME\" 2>/dev/null && echo hi > rel.txt' denies by the unresolved-\$ backstop, exactly as without the redirection" \
+    "HOME=$WT_REPO_LINKED" 'cd "$HOME" 2>/dev/null && echo hi > rel.txt' \
+    "Unresolvable write targets fail closed \(#4921\)" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16990): 'D=<outside>; cd \"\$D\" 2>/dev/null && echo hi > rel.txt' allows (the assignment still resolves the operand)" \
+    "HOME=$WT_REPO_LINKED" "D=$HOME_FIXTURE_OUTSIDE; cd \"\$D\" 2>/dev/null && echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches_env "write-confinement (#16990): 'D=<main checkout>; cd \"\$D\" 2>/dev/null && echo hi > rel.txt' denies, naming the target" \
+    "HOME=$WT_REPO_LINKED" "D=$WT_REPO_LINKED; cd \"\$D\" 2>/dev/null && echo hi > rel.txt" \
+    "write to '$_C16990_MAIN_RE/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16990): 'D=<outside>; cd \"\$D\" 2>&1 && echo hi > rel.txt' allows (a redirection qsplit cuts is no obstacle)" \
+    "HOME=$WT_REPO_LINKED" "D=$HOME_FIXTURE_OUTSIDE; cd \"\$D\" 2>&1 && echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16990): 'cd \$OPTS /tmp && echo hi > rel.txt' denies as unknown-cwd (either word may be the operand)" \
+    'cd $OPTS /tmp && echo hi > rel.txt' 'repo#600' "$WT_LINKED_DIR"
+
+unset _c16990_cd _C16990_MAIN_RE
+
+# -------------------------------------------------------------------------
 # Quoted write targets are still classified as ABSOLUTE (#4926).
 #
 # extract_write_targets() emits a token with its quote characters preserved

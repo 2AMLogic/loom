@@ -245,6 +245,45 @@ assert_ask_env "forceScope protected (#5315): 'cd ~' (HOME=main root) then reset
 assert_ask_env "forceScope protected (#5315): 'cd '\''~/.loom/worktrees/issue-1'\''' (quoted tilde stays literal) still asks (ambiguous)" \
     "HOME=$FORCE_CD_REPO" "cd '~/.loom/worktrees/issue-1' && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
 
+# #16990: a cd with NO directory word. bash runs a bare `cd` -- and `cd -P`,
+# `cd --`, `cd 2>/dev/null`, `cd > /dev/null`, which are options and
+# redirections rather than the operand -- to $HOME. With HOME set to the main
+# repo root the force op below therefore acts on the protected branch and
+# must ASK exactly like the `cd ~` row above. The tracker used to act on a cd
+# only when a directory word followed it, so it kept the worktree cwd and
+# ALLOWED the op as if the worktree reset its own branch.
+for _c16990_cd in 'cd' 'cd 2>/dev/null' 'cd > /dev/null' 'cd -P' 'cd --'; do
+    assert_ask_reason_matches_env "forceScope protected (#16990): '$_c16990_cd && git reset --hard' (HOME=main root) asks like 'cd ~'" \
+        "HOME=$FORCE_CD_REPO" "$_c16990_cd && git reset --hard HEAD~1" "force operation targets protected branch" "$FORCE_CD_WT"
+done
+unset _c16990_cd
+# `cd -` runs to $OLDPWD, which no static scan can know: the cwd is UNKNOWN
+# and the op asks instead of being judged against the worktree it left.
+assert_ask_reason_matches "forceScope protected (#16990): 'cd - && git reset --hard' asks as unknown-cwd" \
+    "cd - && git reset --hard HEAD~1" "may change the working directory in a way this guard cannot resolve statically" "$FORCE_CD_WT"
+# The cd is really resolved to $HOME, not turned into a blanket ask: with HOME
+# set to the worktree the same cd leaves the op on its own branch and allows,
+# like `cd ~/.loom/worktrees/issue-1` above; an ABSOLUTE cd after `cd -`
+# makes the cwd known again.
+assert_allow_env "forceScope protected (#16990): 'cd && git reset --hard own branch' (HOME=the worktree) allows" \
+    "HOME=$FORCE_CD_WT" "cd && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#16990): an ABSOLUTE cd into the worktree after 'cd -' allows" \
+    "cd - && cd $FORCE_CD_WT && git reset --hard origin/feature/issue-1" "$FORCE_CD_WT"
+# An option or a redirection before the directory word does not hide it.
+assert_ask "forceScope protected (#16990 control): 'cd -P <main root> && git reset --hard' asks like the plain cd" \
+    "cd -P $FORCE_CD_REPO && git reset --hard HEAD~1" "$FORCE_CD_WT"
+assert_ask "forceScope protected (#16990 control): 'cd 2>/dev/null <main root> && git reset --hard' asks like the plain cd" \
+    "cd 2>/dev/null $FORCE_CD_REPO && git reset --hard HEAD~1" "$FORCE_CD_WT"
+# The directory word is still resolved exactly as before: a quoted variable
+# the scan cannot prove is the operand when only a redirection follows it, and
+# the same-command assignment behind it still resolves (#6152).
+assert_allow "forceScope protected (#16990 control): 'cd \"<worktree>\" 2>/dev/null && git reset --hard own branch' allows" \
+    "cd \"$FORCE_CD_WT\" 2>/dev/null && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#16990 control): 'W=<worktree>; cd \"\$W\" 2>/dev/null && git reset --hard own branch' allows" \
+    "W=$FORCE_CD_WT; cd \"\$W\" 2>/dev/null && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#16990 control): 'W=<worktree>; cd \"\$W\" 2>&1 && git reset --hard own branch' allows (a redirection qsplit cuts)" \
+    "W=$FORCE_CD_WT; cd \"\$W\" 2>&1 && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+
 # #5372: parse_force_ops()'s `cd`-argument classification now reuses
 # strip_cd_quoting() (#5363), mirroring extract_write_targets(). A FULLY
 # quoted absolute `cd` argument ('<worktree>' / "<worktree>") starts with a

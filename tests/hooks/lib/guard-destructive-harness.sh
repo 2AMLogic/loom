@@ -427,6 +427,47 @@ assert_deny_reason_matches() {
     fi
 }
 
+# The env-taking twins of the two reason-matching assertions above, for rows
+# whose verdict depends on an exported variable (#16990: a bare `cd` runs to
+# $HOME, so a fixture sets HOME=<dir> and still needs the deny/ask reason).
+assert_ask_reason_matches_env() {
+    local description="$1"; local env_kv="$2"; local cmd="$3"; local pattern="$4"; local cwd="${5:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
+        echo -e "       Expected: ask with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
+assert_deny_reason_matches_env() {
+    local description="$1"; local env_kv="$2"; local cmd="$3"; local pattern="$4"; local cwd="${5:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
+        echo -e "       Expected: deny with reason matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
 assert_allow() {
     local description="$1"
     local cmd="$2"
