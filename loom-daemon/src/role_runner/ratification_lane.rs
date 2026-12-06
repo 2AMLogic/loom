@@ -851,15 +851,69 @@ fn is_wrapper_line(line: &str) -> bool {
 }
 
 /// The runtime adapter's terminal record (`# LOOM_TERMINAL_RESULT v=4
-/// provider=codex …`): the marker the daemon's own terminal-result reader
-/// keys on, followed at once by the record's version field — so a heading
-/// that merely starts with those words is not one.
+/// provider=codex account=… category=… exit_code=…`): the marker the
+/// daemon's own terminal-result reader keys on, followed solely by
+/// `key=value` fields carrying every record version's core fields (`v`,
+/// `provider`, `account`, `category`, `exit_code`) — so a Markdown heading
+/// such as `# LOOM_TERMINAL_RESULT v=4 compatibility` is still review prose.
 fn is_terminal_record(line: &str) -> bool {
     use crate::sweep_registry::crash_signals::TERMINAL_RESULT_MARKER;
-    line.strip_prefix(TERMINAL_RESULT_MARKER)
-        .is_some_and(|rest| {
-            rest.starts_with("v=") && rest[2..].starts_with(|c: char| c.is_ascii_digit())
-        })
+    let Some(rest) = line.strip_prefix(TERMINAL_RESULT_MARKER) else {
+        return false;
+    };
+    let (mut has_v, mut has_provider, mut has_account, mut has_category, mut has_exit_code) =
+        (false, false, false, false, false);
+    for token in rest.split_ascii_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            return false;
+        };
+        if key.is_empty()
+            || value.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return false;
+        }
+        match key {
+            "v" => {
+                if has_v || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                has_v = true;
+            }
+            "provider" => {
+                if has_provider {
+                    return false;
+                }
+                has_provider = true;
+            }
+            "account" => {
+                if has_account {
+                    return false;
+                }
+                has_account = true;
+            }
+            "category" => {
+                if has_category
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return false;
+                }
+                has_category = true;
+            }
+            "exit_code" => {
+                if has_exit_code || value.parse::<i32>().is_err() {
+                    return false;
+                }
+                has_exit_code = true;
+            }
+            _ => {}
+        }
+    }
+    has_v && has_provider && has_account && has_category && has_exit_code
 }
 
 /// A `spawn-*.sh` launcher's own diagnostic after a log timestamp —
@@ -873,12 +927,27 @@ fn is_launcher_diag(after: &str) -> bool {
 
 /// A line the launcher's own shell wrote about the launcher: bash's
 /// diagnostic form for a script, `…/spawn-codex.sh: line 1477: warning: …`.
-/// It names the script by its path, as a dispatch always invokes it.
+/// It names the script by its path, as a dispatch always invokes it —
+/// including checkout paths that contain spaces (`customer
+/// worktree/spawn-codex.sh: line …`).
 fn is_launcher_shell_line(line: &str) -> bool {
     static SHELL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    SHELL
-        .get_or_init(|| Regex::new(r"^\S*/spawn-[\w-]+\.sh: line \d+: ").expect("static"))
-        .is_match(line)
+    let Some(m) = SHELL
+        .get_or_init(|| Regex::new(r"/spawn-[\w-]+\.sh: line \d+: ").expect("static"))
+        .find(line)
+    else {
+        return false;
+    };
+    let dir = &line[..m.start()];
+    if dir.is_empty() {
+        return true;
+    }
+    let first = dir.as_bytes()[0];
+    !matches!(first, b'`' | b'"' | b'\'' | b'>' | b'#' | b'*' | b'-' | b'(' | b'[')
+        && !dir.contains(['`', '"', '\''])
+        && !dir.contains(": ")
+        && !dir.contains(" /")
+        && !dir.contains(" ./")
 }
 
 /// `line` without its ANSI color codes, in either form a captured log
