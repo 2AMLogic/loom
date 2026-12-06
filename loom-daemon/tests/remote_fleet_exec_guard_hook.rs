@@ -9,6 +9,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
@@ -71,6 +72,11 @@ impl Fixture {
 
     /// Run the hook; returns (decision, reason, additionalContext).
     fn run(&self, command: &str, env: &[(&str, &str)]) -> (String, String, String) {
+        self.run_in(&self.repo(), command, env)
+    }
+
+    /// [`Self::run`] with the hook's incoming `cwd` set to `cwd`.
+    fn run_in(&self, cwd: &Path, command: &str, env: &[(&str, &str)]) -> (String, String, String) {
         let mut cmd = Command::new("bash");
         cmd.arg(HOOK)
             .env("LOOM_DAEMON_SELF_BIN", env!("CARGO_BIN_EXE_loom-daemon"))
@@ -92,8 +98,7 @@ impl Fixture {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn().unwrap();
-        let input =
-            json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo()});
+        let input = json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd});
         child
             .stdin
             .take()
@@ -160,6 +165,51 @@ fn remote_fleet_exec_ask_names_the_configured_store() {
 
     let (_, reason, _) = f.run(cmd, &[("LOOM_FLEET_REPO", "Org/env-store")]);
     assert!(reason.contains("open a PR on `Org/env-store`"), "env beats config: {reason}");
+}
+
+/// #17045: the configured store is resolved from the enclosing workspace, so
+/// a command run from a subdirectory names the same store as one run at the
+/// root, with and without a stale snapshot.
+#[test]
+fn remote_fleet_exec_ask_resolves_the_store_from_a_subdirectory() {
+    let cmd = "ssh loom-worker-1 'git reset --hard'";
+    let f = Fixture::new();
+    std::fs::write(f.repo().join(".loom/config.json"), r#"{"fleet": {"repo": "Org/new-store"}}"#)
+        .unwrap();
+    let sub = f.repo().join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let (_, reason, _) = f.run_in(&sub, cmd, &[]);
+    assert!(reason.contains("open a PR on `Org/new-store`"), "{reason}");
+
+    f.snapshot("Org/old-store");
+    let (_, reason, _) = f.run_in(&sub, cmd, &[]);
+    assert!(reason.contains("open a PR on `Org/new-store`"), "{reason}");
+    assert!(!reason.contains("Org/old-store"), "{reason}");
+}
+
+/// #17045: a rejected setting is never echoed into the prompt, and the hint
+/// names the setting that is wrong rather than `fleet.repo`.
+#[test]
+fn remote_fleet_exec_ask_does_not_echo_a_rejected_setting() {
+    let cmd = "ssh loom-worker-1 'git reset --hard'";
+    let f = Fixture::new();
+    let (d, reason, ctx) = f.run(
+        cmd,
+        &[
+            ("LOOM_FLEET_REPO", "Org/store"),
+            ("LOOM_FLEET_REF", "branch..typo"),
+        ],
+    );
+    assert_eq!(d, "ask", "{reason}");
+    for text in [&reason, &ctx] {
+        assert!(!text.contains("branch..typo"), "{text}");
+        assert!(text.contains("fleet.ref") && text.contains("LOOM_FLEET_REF"), "{text}");
+    }
+
+    let (_, reason, _) = f.run(cmd, &[("LOOM_FLEET_REPO", "https://user:secret@host/x")]);
+    assert!(!reason.contains("secret"), "{reason}");
+    assert!(reason.contains("fleet.repo"), "{reason}");
 }
 
 /// #17045: with nothing configured a snapshot is only ever *last synced

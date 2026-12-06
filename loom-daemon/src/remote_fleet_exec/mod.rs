@@ -1082,7 +1082,7 @@ fn store_clause(store: &RecordStore) -> (String, String) {
             String::new(),
             format!(
                 " This host's configured fleet store cannot be used ({why}), so none is named \
-                 here; {how}."
+                 here."
             ),
         ),
     }
@@ -1149,8 +1149,14 @@ pub fn check_process(command: &str, cwd: &Path) -> Option<String> {
     };
     let roster = roster::ProcessRoster::new(cwd);
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    // Config tiers are read relative to the workspace root, so a command run
+    // from a subdirectory must resolve against the enclosing workspace, not
+    // the raw command directory (#17045). `cwd` stays the base for relative
+    // script paths (`ctx`, roster).
+    let config_root = crate::tokens_pool::account_scope::enclosing_loom_workspace(cwd)
+        .unwrap_or_else(|| cwd.to_path_buf());
     let effective =
-        std::cell::LazyCell::new(|| crate::config_resolver::resolve_effective_config(cwd));
+        std::cell::LazyCell::new(|| crate::config_resolver::resolve_effective_config(&config_root));
     check(
         command,
         &ctx,
