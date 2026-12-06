@@ -11484,16 +11484,29 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # quotes: "-t$DEST") closes right after it and, should it run on past that,
 # encloses the remainder again, so the result is the balanced token bash would
 # treat the same way ("$DEST"). "" = the argument is the NEXT token.
-function cp_mv_tdir_rest(tok, n, i, in_s, in_d,    k, SQ, DQ) {
+function cp_mv_tdir_rest(tok, n, i, in_s, in_d,    k, SQ, DQ, r, s, d, c) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     k = i + 1
     if (in_s && k <= n && substr(tok, k, 1) == SQ) { in_s = 0; k++ }
     if (in_d && k <= n && substr(tok, k, 1) == DQ) { in_d = 0; k++ }
     if (k > n) return ""
-    if (in_d) return DQ substr(tok, k)
-    if (in_s) return SQ substr(tok, k)
-    return substr(tok, k)
+    if (in_d) r = DQ substr(tok, k)
+    else if (in_s) r = SQ substr(tok, k)
+    else r = substr(tok, k)
+    # Decide attached-vs-separate on the remainder AFTER quote removal: one
+    # that is only empty quote pairs (`-t""`, `-t''`, `-vt""''`) is an empty
+    # argument for getopt, i.e. the SEPARATE form (the next word is the dir).
+    s = 0; d = 0
+    for (k = 1; k <= length(r); k++) {
+        c = substr(r, k, 1)
+        if (s) { if (c == SQ) { s = 0; continue } return r }
+        if (d) { if (c == DQ) { d = 0; continue } return r }
+        if (c == SQ) { s = 1; continue }
+        if (c == DQ) { d = 1; continue }
+        return r
+    }
+    return ""
 }
 # cp_mv_tdir_opt(tok) -- classify one word of a `cp`/`mv` argument list for the
 # TARGET-DIRECTORY scan (#16837). GNU cp and mv accept `-t DIR`, `-tDIR`,

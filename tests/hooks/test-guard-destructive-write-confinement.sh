@@ -619,6 +619,24 @@ assert_deny "write-confinement (#16837): cp -backslash-t <main>/dir src denies (
 assert_deny "write-confinement (#16837): cp \"-t\"<main>/dir src denies (quoted flag, attached directory)" \
     "cp \"-t\"$TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
 
+# --- an empty quoted remainder (-t"") is the SEPARATE form: the next word is the directory.
+assert_deny "write-confinement (#16837): cp -t\"\" <main> src denies (empty quoted -t argument)" \
+    "cp -t\"\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t'' <main> src denies (empty quoted -t argument)" \
+    "cp -t'' $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -vt\"\" <main> src denies (empty quoted -t argument)" \
+    "cp -vt\"\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t\"\"'' <main> src denies (empty quoted -t argument)" \
+    "cp -t\"\"'' $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): mv -t\"\" <main> src denies (empty quoted -t argument)" \
+    "mv -t\"\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t\"\" <main>/a <main>/b denies (regression: dir is <main>/a)" \
+    "cp -t\"\" $TD_MAIN/a $TD_MAIN/b" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): mv -t\"\" <main>/a <main>/b denies (regression: dir is <main>/a)" \
+    "mv -t\"\" $TD_MAIN/a $TD_MAIN/b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -t\"\" /tmp/d <main>/src allows (dir is /tmp/d)" \
+    "cp -t\"\" /tmp/d $TD_MAIN/src" "$WT_LINKED_DIR"
+
 # --- the directory reaches the ordinary write-target path, so a quoted token
 # and the same-command $VAR resolution behave exactly as for a plain
 # destination (#4881 / #6444), and an unresolvable one fails closed (#4921).
