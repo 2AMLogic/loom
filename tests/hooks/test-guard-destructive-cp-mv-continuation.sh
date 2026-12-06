@@ -11,6 +11,12 @@
 # cp / mv / sed -i / mkdir branch of extract_write_targets()), so they share
 # one suite rather than drifting apart in two.
 #
+# The #16861 block at the end is a fourth member with the opposite fault: a
+# boundary qsplit() CREATES in the wrong place (a `;` inside an unquoted
+# `$( … )` body). Its fix lives in extract_write_targets(), not in qsplit()
+# -- a fourth pass over an outer view -- so that block pins both the deny the
+# pass adds and the allow it must leave alone.
+#
 # Ported from `2AMLogic/sky130-modexp` commit `fdced41` (PR #123, closes
 # #121), adapted to the shared tests/hooks/lib/guard-destructive-harness.sh
 # fixtures/assertions used by every sibling test-guard-destructive-*.sh suite
@@ -510,6 +516,264 @@ assert_deny "cp-mv-continuation (av) PIN: quoted write target containing a space
 # this pins the one thing the mask_gt() half must NOT do -> deny.
 assert_deny "cp-mv-continuation (aw) PIN: a > inside a \`…\` span is still a live redirect -> deny" \
     "echo ${BTC}cat /tmp/a > $WT_REPO/pwned-aw.txt${BTC}" "$WT_DIR"
+
+echo ""
+echo -e "${YELLOW}--- qsplit() CUT INSIDE AN UNQUOTED \$( … ) BODY displaces the cp/mv destination (#16861) ---${NC}"
+# =========================================================================
+#
+# Fourth sibling, and the mirror image of the three above: (p)-(aw) each pin
+# a statement boundary qsplit() DELETED. This one is about a boundary it
+# creates in the wrong place. qsplit() has no `$(` branch, so a `;` / `&` /
+# `|` / newline inside an unquoted `$( … )` command substitution is emitted
+# as a statement boundary. That cut is load-bearing -- `echo $(x; cp a b)` is
+# judged only because the cut hands `cp a b` to the scanners as its own
+# segment (#16827) -- but it takes the OUTER command with it:
+#
+#     cp /tmp/a $(echo x; :) MAIN/oos/
+#
+# is cut into `cp /tmp/a $(echo x` and ` :) MAIN/oos/`. The cp/mv scan takes
+# its destination from the LAST non-flag argument of a segment, which in
+# segment 1 is now `x` -- a relative path inside the worktree -- and
+# `MAIN/oos/` sits in segment 2, whose command word is `:)`. Fail-OPEN,
+# measured: from a `.loom-managed` worktree the copy into the main checkout
+# was ALLOWED, no ask, no telemetry, while real bash runs it as ONE command
+# writing into `MAIN/oos/`.
+#
+# The #4921 floor (a `$`-led target fails closed) reached only the spellings
+# whose FIRST inner command is one word: `$(true; echo)` leaves `$(true` in
+# the destination slot. With `echo x; :` that slot holds `x`.
+#
+# THE FIX IS AN OUTER-VIEW PASS, NOT A SMARTER CUT (the cut cannot be removed,
+# see above): extract_write_targets() runs the same scanner over an OUTER VIEW
+# of the command -- dollarparen_outer_view() in the guard, every outermost
+# `$( … )` body collapsed to `$(_)` when any body holds a separator -- so the
+# row above reaches the cp/mv scan as `cp /tmp/a $(_) MAIN/oos/` (one command,
+# internal operands opaque), and `MAIN/oos/` is judged and named. The
+# first pass is unchanged, so the inner commands the cut exposes still reach
+# the scanners: (cj)/(ck) pin that. (bq)/(br) are the same cut behind a
+# `case` construct in the body, bare or behind the head of a compound command.
+#
+# DIRECTION (why these cases are not optional): the fourth pass only ADDS
+# targets, so it can only turn an allow into a deny. The false DENY is
+# therefore the edge to pin: (cl)-(cq) allowed before #16861 and must keep
+# allowing. Each of (cl)-(co) would gain a phantom target if the walker
+# masked a separator that is really OUTSIDE the body -- a level that never
+# closes, a `$(` inside single quotes, an escaped `\$(`, the `;` of a
+# subshell -- and (cp)/(cq) are the ordinary in-worktree / read-from-main
+# shapes the pass must leave alone.
+
+# CWD is the worktree itself, on the issue's fixture: a LINKED worktree, so
+# the main checkout it belongs to is the one the confinement rule names.
+WT16861_MAIN=$(make_wt_repo_linked)
+WT16861_DIR="$WT16861_MAIN/.loom/worktrees/issue-1"
+mkdir -p "$WT16861_MAIN/oos"
+# What the deny has to say: the REAL destination, under the MAIN checkout.
+_16861_NAMED="${WT16861_MAIN}/oos' resolves to the main repository checkout"
+
+# --- CONTROL (ax): the issue's first row. No substitution at all -- the plain
+# escaping cp. Denied before #16861 and must keep denying.
+assert_deny "cp-mv-continuation (ax) CONTROL: plain cp into the main checkout -> deny (unchanged baseline)" \
+    "cp /tmp/a $WT16861_MAIN/oos/a" "$WT16861_DIR"
+
+# --- SAFETY (ay): the issue's second row, the reported shape. Allowed before
+# #16861; now denied, and the deny names the directory rather than a fragment
+# of the substitution.
+assert_deny_reason_matches "cp-mv-continuation (ay) SAFETY: ';' inside an unquoted \$( … ) ahead of the destination denies, naming it" \
+    'cp /tmp/a $(echo x; :) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+
+# --- SAFETY (az): the issue's third row. A path INSIDE the body is not the
+# destination; the directory operand after the substitution is what is judged.
+assert_deny_reason_matches "cp-mv-continuation (az) SAFETY: an absolute path INSIDE the \$( … ) is not judged; the directory after it is named" \
+    'cp /tmp/a $(echo /etc/hosts; :) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+
+# --- CONTROL (ba)-(bc): the issue's three DENY controls. Each denies through
+# the #4921 floor in the FIRST pass; the third pass must not un-deny any.
+assert_deny "cp-mv-continuation (ba) CONTROL: double-quoted \$( … ) ahead of the destination still denies" \
+    'cp /tmp/a "$(echo x; :)" '"$WT16861_MAIN"'/oos/' "$WT16861_DIR"
+assert_deny "cp-mv-continuation (bb) CONTROL: a one-word first inner command (\$(true; echo)) still denies (#4921)" \
+    'cp /tmp/a $(true; echo) '"$WT16861_MAIN"'/oos/' "$WT16861_DIR"
+assert_deny "cp-mv-continuation (bc) CONTROL: '> \$( … )' operand ahead of the destination still denies (#4921)" \
+    'cp /tmp/a > $(echo /tmp/log; :) '"$WT16861_MAIN"'/b' "$WT16861_DIR"
+
+# --- CONTROL (bd): the issue's ALLOW row. The destination is outside the
+# main checkout and outside the worktree: allowed before, allowed after.
+assert_allow "cp-mv-continuation (bd) CONTROL: destination after a \$( … ) that lands outside the main checkout -> allow" \
+    'cp /tmp/a $(echo /tmp/x) /tmp/outside-16861/' "$WT16861_DIR"
+
+# --- SAFETY (be)-(bj): every other separator qsplit() cuts on, each inside
+# the body, each displacing the destination the same way.
+assert_deny_reason_matches "cp-mv-continuation (be) SAFETY: '|' inside an unquoted \$( … ) denies, naming the destination" \
+    'cp /tmp/a $(echo x | cat) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bf) SAFETY: '&&' inside an unquoted \$( … ) denies, naming the destination" \
+    'cp /tmp/a $(echo x && echo y) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bg) SAFETY: '&' (background) inside an unquoted \$( … ) denies, naming the destination" \
+    'cp /tmp/a $(sleep 1 & echo x) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+# (bh) is a CONTROL: its first fragment, `"$(echo x`, is `$`-led, so the
+# first pass already fails closed on it (#4921) and keeps the reason.
+assert_deny "cp-mv-continuation (bh) CONTROL: '|' inside a double-quoted \$( … ) still denies (#4921)" \
+    'cp /tmp/a "$(echo x | cat)" '"$WT16861_MAIN"'/oos/' "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bi) SAFETY: a newline inside an unquoted \$( … ) denies, naming the destination" \
+    "cp /tmp/a \$(echo x${NL}:) $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bj) SAFETY: mv twin of (ay) denies, naming the destination" \
+    'mv /tmp/a $(echo x; :) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+
+# --- SAFETY (bk): a RELATIVE destination after the cut, resolved through a
+# tracked `cd` into the main checkout. The first pass sees a ONE-argument cp
+# (`cp $(x` -- nothing but the command word and one fragment), so it emits
+# nothing for it and this deny can only come from the third pass. It also
+# proves that pass threads the cwd the way the first one does.
+assert_deny_reason_matches "cp-mv-continuation (bk) SAFETY: relative destination after the cut under a cd into the main checkout -> deny" \
+    'cd '"$WT16861_MAIN"'/oos && cp $(x; q) b' "${WT16861_MAIN}/oos/b' resolves to the main repository checkout" "$WT16861_DIR"
+
+# --- SAFETY (bl)-(bo): the body closes on ITS paren. In each row the paren
+# that would close it early sits inside quotes, arithmetic or a nested
+# backtick, and the real closer comes after a `;`. Closing early leaves that
+# `;` live and the destination stranded in the next segment -- the (ay) bug
+# again -- so each of these allowed before #16861 too.
+assert_deny_reason_matches "cp-mv-continuation (bl) SAFETY: ')' inside double quotes in the body does not close it -> deny" \
+    'cp /tmp/a $(echo ")"; echo x) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bm) SAFETY: ')' inside single quotes in the body does not close it -> deny" \
+    "cp /tmp/a \$(echo ')'; echo x) $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bn) SAFETY: a nested \$( … ) with its own ';' does not close the outer body -> deny" \
+    'cp /tmp/a $(echo x $(echo p q; r); echo z) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bo) SAFETY: '\$(( … ))' arithmetic in the body balances; the ';' after it does not cut -> deny" \
+    'cp /tmp/a $(echo $((1 + 1)); echo x) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+
+# --- SAFETY (bp): a backtick inside the body hides a ')'. Parsed lazily, it
+# is opaque to the next backtick, so that paren cannot close the body early.
+assert_deny_reason_matches "cp-mv-continuation (bp) SAFETY: ')' inside a backtick span in the body does not close it -> deny" \
+    'cp /tmp/a $(echo `)`; echo x) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+
+# --- SAFETY (bq): a `case` construct in the body. bash does not read the `)`
+# after `in` as the end of the substitution, so neither may the walker: read
+# that way the body closed at `x)`, the `;;` stayed a live boundary and the
+# destination was stranded after `esac)`. Allowed before #16861.
+assert_deny_reason_matches "cp-mv-continuation (bq) SAFETY: the ')' after 'in' of a case in the body ends a pattern, not the body -> deny" \
+    'cp /tmp/a $(case x in x) echo n;; esac) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+# --- SAFETY (br): several branches, a glob pattern, and a quoted word after
+# `case` -- one body, closed by its own paren.
+assert_deny_reason_matches "cp-mv-continuation (br) SAFETY: a case with a '*' branch in the body -> deny" \
+    'cp /tmp/a $(case "$OSTYPE" in darwin*) echo n;; *) echo m;; esac) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+
+# --- SAFETY (bu)/(bv): the same `case` behind the head of a compound command,
+# or `!`. Those words keep the NEXT word in command position, so the `case`
+# is still recognised as one. Each allowed before #16861.
+assert_deny_reason_matches "cp-mv-continuation (bu) SAFETY: a case after 'then' inside the body -> deny" \
+    'cp /tmp/a $(if true; then case x in x) echo n;; esac; fi) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bv) SAFETY: a case after 'do' and after '!' inside the body -> deny" \
+    'cp /tmp/a $(for i in 1; do ! case $i in 1) echo n;; esac; done) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+
+# --- SAFETY (bs)/(bt): allowed before #16861, must keep allowing.
+# (bs) `case`, `in` and `esac` are three ORDINARY WORDS here -- `case` is not
+#      a command word -- so no pattern list opens. If one did, the `)` after
+#      `:` would end a "pattern" instead of the body, the body would never
+#      close, and the `;` before `echo "<main>/oos/y"` would be masked into
+#      the cp: a phantom destination, a false deny.
+assert_allow "cp-mv-continuation (bs) SAFETY: case / in / esac as plain words open no pattern list -> allow" \
+    'cp /tmp/a $(echo case in esac; :) /tmp/outside-16861/; echo "'"$WT16861_MAIN"'/oos/y"' "$WT16861_DIR"
+# (bt) the ordinary legitimate shape: a destination computed by a case, under
+#      a literal directory outside the main checkout.
+assert_allow "cp-mv-continuation (bt) SAFETY: a destination computed by a case in the body, under a literal /tmp directory -> allow" \
+    'cp /tmp/a /tmp/outside-16861/$(case $OSTYPE in darwin*) echo mac;; *) echo linux;; esac)' "$WT16861_DIR"
+
+# --- SAFETY (cj): the cut still EXPOSES the inner command (#16827 -- the
+# constraint the fix lives under). A write idiom after the first separator in
+# the body reaches the scanners as its own segment, before and after #16861.
+assert_deny "cp-mv-continuation (cj) PIN: a cp INSIDE the body, after its first ';', is still judged -> deny" \
+    'echo $(x; cp /tmp/a '"$WT16861_MAIN"'/oos/inner")' "$WT16861_DIR"
+assert_deny "cp-mv-continuation (ck) PIN: a sed -i INSIDE the body, after its first ';', is still judged -> deny" \
+    'echo $(x; sed -i s/a/b/ '"$WT16861_MAIN"'/oos/f)' "$WT16861_DIR"
+
+# --- SAFETY (cl)-(co): allowed before #16861, must keep allowing. Each of
+# (cl)-(cn) is a command whose `$( … )` holds a separator, so the third pass
+# runs -- and would manufacture a phantom cp/tee target out of the text that
+# follows if the walker masked a separator that is really outside the body.
+# (cl) the body closes on its `)`: the `;` after it is a real boundary, so
+#     `echo "<main>/oos/y"` is a second statement, not a cp destination.
+assert_allow "cp-mv-continuation (cl) SAFETY: ';' after the closing ')' still splits -> allow" \
+    'cp /tmp/a $(echo x; :) /tmp/outside-16861/; echo "'"$WT16861_MAIN"'/oos/y"' "$WT16861_DIR"
+# (cm) a `$(` inside single quotes is text: it opens nothing, so nothing after
+#      it is inside a body.
+assert_allow "cp-mv-continuation (cm) SAFETY: \$( inside single quotes opens no body -> allow" \
+    'echo '\''$(foo; bar'\''; cp /tmp/a /tmp/outside-16861/; echo "'"$WT16861_MAIN"'/oos/y"' "$WT16861_DIR"
+# (cn) an escaped `\$(` is text.
+assert_allow "cp-mv-continuation (cn) SAFETY: escaped \$( opens no body -> allow" \
+    'echo \$(foo; bar; cp /tmp/a /tmp/outside-16861/; echo "'"$WT16861_MAIN"'/oos/y"' "$WT16861_DIR"
+# (co) a subshell's own `;` is a statement boundary: a bare `(` is not a body.
+assert_allow "cp-mv-continuation (co) SAFETY: ';' inside a subshell after the body still splits -> allow" \
+    'echo $(echo p; q); ( tee /tmp/outside-16861/f ; echo "'"$WT16861_MAIN"'/oos/y" )' "$WT16861_DIR"
+# (cp) the ordinary in-worktree destination after the cut.
+assert_allow "cp-mv-continuation (cp) SAFETY: destination after the cut, inside the worktree -> allow" \
+    'cp /tmp/a $(echo x; :) src/' "$WT16861_DIR"
+# (cq) a SOURCE in the main checkout is a read, not a write.
+assert_allow "cp-mv-continuation (cq) SAFETY: a main-checkout SOURCE before the body, destination outside -> allow" \
+    'cp '"$WT16861_MAIN"'/oos/a $(echo x; :) /tmp/outside-16861/' "$WT16861_DIR"
+
+# --- (cs)-(cw) a file READ inside the substitution is not an outer write
+# target (review of #16895). `src/` is the literal prefix; the fallback reads
+# the main checkout's VERSION. Allowed on base, must stay allowed.
+_16861_RD='$(cat local-version 2>/dev/null || cat '"$WT16861_MAIN"'/VERSION)'
+assert_allow "cp-mv-continuation (cs) cp: read inside a destination substitution -> allow" \
+    "cp source src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (ct) mv twin of (cs) -> allow" \
+    "mv source src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cu) mkdir -p twin of (cs) -> allow" \
+    "mkdir -p src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cv) tee twin of (cs) -> allow" \
+    "echo x | tee src/$_16861_RD" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cw) sed -i twin of (cs) -> allow" \
+    "sed -i s/a/b/ src/$_16861_RD" "$WT16861_DIR"
+
+# --- (cx)-(dn) GNU `-t` / `--target-directory`: the option names the
+# destination directory, so a `$( … )` source list (`$(_)` in the outer view)
+# is never judged as `nfargs[nf]` (second review of #16895), while a main-
+# checkout directory named by `-t` / `--target-directory` denies.
+_16861_SRC='$(cat files.local 2>/dev/null || cat files.default)'
+assert_allow "cp-mv-continuation (cx) cp -t src/ with \$( … ) source list -> allow" \
+    "cp -t src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cy) mv -t src/ with \$( … ) source list -> allow" \
+    "mv -t src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (cz) cp --target-directory src/ with \$( … ) source list -> allow" \
+    "cp --target-directory src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (da) mv --target-directory src/ with \$( … ) source list -> allow" \
+    "mv --target-directory src/ $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (db) cp -tsrc/ with literal source + \$( … ) source -> allow" \
+    "cp -tsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dc) mv -tsrc/ with literal source + \$( … ) source -> allow" \
+    "mv -tsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dd) cp --target-directory=src/ with literal source + \$( … ) source -> allow" \
+    "cp --target-directory=src/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (de) mv --target-directory=src/ with literal source + \$( … ) source -> allow" \
+    "mv --target-directory=src/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (df) cp -rt src/ and -rtsrc/ clustered short flags -> allow" \
+    "cp -rt src/ $_16861_SRC && cp -rtsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dg) mv -t src/ -- with \$( … ) source list -> allow" \
+    "mv -t src/ -- $_16861_SRC" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dh) SAFETY: cp -t MAIN/oos/ with \$( … ) source denies, naming MAIN/oos" \
+    "cp -t $WT16861_MAIN/oos/ $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (di) SAFETY: mv -t MAIN/oos/ with \$( … ) source denies, naming MAIN/oos" \
+    "mv -t $WT16861_MAIN/oos/ $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dj) SAFETY: cp -tMAIN/oos/ attached form denies, naming MAIN/oos" \
+    "cp -t$WT16861_MAIN/oos/ report.txt $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dk) SAFETY: cp --target-directory MAIN/oos/ denies, naming MAIN/oos" \
+    "cp --target-directory $WT16861_MAIN/oos/ $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dl) SAFETY: mv --target-directory=MAIN/oos/ attached form denies, naming MAIN/oos" \
+    "mv --target-directory=$WT16861_MAIN/oos/ report.txt $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dm) SAFETY: cp \$( … ) -t MAIN/oos/ (option after source) denies, naming MAIN/oos" \
+    'cp $(echo x; :) -t '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dn) SAFETY: '--' ends options so a later '-t' does not spoof target-directory -> deny" \
+    "cp /tmp/a -- -t /tmp/outside-16861/ $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+
+# --- (do)-(dp) assignment-position `X=$(a; b) cmd` (#16861 Builder note): the
+# outer view collapses `X=$(a; b) tee ...` into one segment, exposing `tee`.
+assert_deny_reason_matches "cp-mv-continuation (do) SAFETY: ';' inside an assignment \$( … ) before tee into MAIN/oos -> deny" \
+    'X=$(echo hi; :) tee "'"$WT16861_MAIN"'/oos/evil.sh"' "${WT16861_MAIN}/oos/evil.sh' resolves to the main repository checkout" "$WT16861_DIR"
+assert_allow "cp-mv-continuation (dp) SAFETY: ';' inside an assignment \$( … ) before in-worktree tee -> allow" \
+    'X=$(echo hi; :) tee src/ok.txt' "$WT16861_DIR"
+
+# --- (cr) the worktree-isolation opt-out still turns the new deny off.
+assert_allow_env "cp-mv-continuation (cr) PIN: LOOM_GUARD_WORKTREE_ISOLATION=0 still allows (ay)" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" 'cp /tmp/a $(echo x; :) '"$WT16861_MAIN"'/oos/' "$WT16861_DIR"
 
 echo ""
 

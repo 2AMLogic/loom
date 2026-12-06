@@ -2143,6 +2143,15 @@ function has_live_subst(str,    i, c, bs, n, C) {
 #     command words to check -- fail-closed, at worst a false positive.
 # Do not restate this as "harmless": state the direction.
 #
+# A SEPARATOR INSIDE AN UNQUOTED `$( … )` BODY IS CUT ON TOO (#16861) -- on
+# purpose, and that one is NOT merely a false positive. The inner commands
+# reach the scanners only through that cut (`echo $(x; cp a b)`, #16827), but
+# the cut takes the OUTER command with it: `cp a $(x; :) <dest>` leaves
+# `<dest>` in the next segment, where no write idiom looks at it. Measured
+# fail-OPEN. qsplit() does not repair this; extract_write_targets() recovers
+# the outer destination with a fourth pass over dollarparen_outer_view() (see
+# its own header for the walker and what it leaves unmodelled).
+#
 # Shared as a single awk source string so the three parsers cannot drift.
 #
 # SEPARATOR SIDE-CHANNEL (#9405): every `\n` emitted for a `;`/`&&`/`&`/`||`/`|`
@@ -11849,24 +11858,28 @@ rm_scope_literal_same_command_resolve() {
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
 # UNQUOTED-HEREDOC-BODY SUBSTITUTION SPANS ARE SCANNED AS A SECOND PASS (#8035)
 #
-# extract_write_targets() is the public entry point and is now THREE scans of
-# the same scanner over three texts: the command itself; the inner text of
+# extract_write_targets() is the public entry point and is now FOUR scans of
+# the same scanner over four texts: the command itself; the inner text of
 # every live `$( … )`/backtick span found in an UNQUOTED-delimiter heredoc
 # body (heredoc_unquoted_subst_spans(), see its full header beside
 # _hd_collect_subst_spans() above for why bash executes that text, why a quoted
 # delimiter is excluded, and why this is a separate pass rather than a buffer
-# append); and, as of #16823, the inner text of every live substitution that
-# hides behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED
-# COMMAND SUBSTITUTION" block comment above). The passes never share awk
-# process state, so the later ones can only ever ADD write targets to the
-# caller's list; every pre-#8035 verdict reachable without such a span is
-# byte-for-byte unchanged.
+# append); as of #16823, the inner text of every live substitution that hides
+# behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED COMMAND
+# SUBSTITUTION" block comment above); and, as of #16861, the OUTER VIEW of the
+# command (dollarparen_outer_view() just below, the command with every
+# outermost `$( … )` body collapsed to `$(_)` whenever any `$( … )` body holds
+# a statement separator). The passes
+# never share awk process state, so the later ones can only ever ADD write
+# targets to the caller's list; every pre-#8035 verdict reachable without such
+# a span is byte-for-byte unchanged.
 #
 # HOT PATH: each extra awk fork is gated inside its wrapper behind pure-bash
 # substring tests for the constructs it handles — a `<<` AND a `$(`/backtick
 # for heredoc_subst_span_text(), a double quote AND a `$(`/backtick for
-# dq_subst_span_text(); see each wrapper's own header. A command with none of
-# them pays nothing at all.
+# dq_subst_span_text(), and a `$(` AND a separator (`;`/`&`/`|`/`\n`) for
+# dollarparen_outer_view_text(); see each wrapper's own header. A command with
+# none of them pays nothing at all.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11885,7 +11898,306 @@ extract_write_targets() {
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
+    # Fourth pass (#16861), appended AFTER the three above on purpose: the caller
+    # judges targets in order and stops at the first deny, so a command that
+    # denies today keeps its exact reason, and this pass only ever adds one.
+    dollarparen_outer_view_text "$1" || _wt_rc=$?
+    if [[ -n "$_DP_OUTER_TEXT" ]]; then
+        _extract_write_targets_scan "$_DP_OUTER_TEXT" "$2" || _wt_rc=$?
+    fi
     return "$_wt_rc"
+}
+
+# =============================================================================
+# OUTER VIEW OF A COMMAND: SEPARATORS INSIDE A `$( … )` BODY (#16861)
+#
+# qsplit() cuts a command at every unquoted `;` / `&` / `|` / newline,
+# including one that sits INSIDE an unquoted `$( … )` command substitution --
+# it treats `$(` / `)` as ordinary characters. That cut is load-bearing and
+# STAYS: the inner commands only reach the scanners because the cut exposes
+# them (`echo $(x; cp a b)` -- uncut, `echo` is toks[1] of the one segment and
+# the cp is never judged, #16827), so it cannot simply be removed.
+#
+# MEASURED FAIL-OPEN. The same cut takes the OUTER command with it. With cwd
+# inside a managed worktree and MAIN the main checkout (`main` at f826e04c4,
+# Linux, gawk 5.2.1, fixture make_wt_repo_linked):
+#
+#     cp /tmp/a MAIN/oos/a                          -> DENY   (control)
+#     cp /tmp/a $(echo x; :) MAIN/oos/              -> ALLOW
+#     cp /tmp/a $(echo /etc/hosts; :) MAIN/oos/     -> ALLOW
+#
+# Real bash runs each ALLOW row as ONE command whose destination is the
+# directory operand AFTER the substitution, i.e. a copy into the main
+# checkout. qsplit() cut it at the `;`: segment 1 is `cp /tmp/a $(echo x`,
+# where the cp/mv branch of _extract_write_targets_scan() takes its
+# destination from the LAST non-flag argument -- now `x`, a relative path
+# inside the worktree -- and `MAIN/oos/` is stranded in segment 2
+# (` :) MAIN/oos/`, command word `:)`), where no write idiom looks at it.
+#
+# The #4921 backstop (a `$`-led write target fails closed) does not reach
+# these rows. It fires only while the FIRST inner command is one word:
+# `cp /tmp/a $(true; echo) MAIN/oos/` leaves `$(true` as the last argument of
+# segment 1, which denies. `echo x; :` puts `x` in that slot instead.
+#
+# THE FIX. When any `$( … )` body contains a statement separator,
+# dollarparen_outer_view() returns the command with every outermost `$( … )`
+# body collapsed to `$(_)`: the command as the OUTER shell words see it, the
+# substitution opaque so its internal operands (such as a file read in
+# `src/$(cat a || cat MAIN/VERSION)`) are never judged as outer write targets.
+# In that view the row above is `cp /tmp/a $(_) MAIN/oos/` -- one segment --
+# and the cp/mv branch judges `MAIN/oos/`, the real destination, which the deny
+# then names. extract_write_targets() runs the SAME scanner over this view as a
+# fourth pass; the first pass still scans the inner commands unmasked.
+#
+# WHY ADDITIVE, NOT A SMARTER CUT (the shape of the #8035 pass): the first
+# pass is byte-for-byte unchanged, so (a) every inner command the cut exposes
+# still reaches every scanner exactly as before, and (b) a command with no
+# separator inside any `$( … )` body gets NO fourth pass -- this function
+# returns empty and the caller skips the scan -- so every such verdict is
+# unchanged. Direction, stated: a fourth-pass target can only turn an allow
+# into a deny, never the reverse. It is appended after the earlier passes, so
+# a command that denies today keeps its reason.
+#
+# WHAT THE WALKER MODELS. bash parses a `$( … )` body as a fresh command, even
+# inside double quotes, so state is kept PER NESTING LEVEL:
+#   `$(`          opens a level (at the outer level, emits `$(_` and suppresses
+#                 body bytes until the matching `)`). It closes on the `)` that
+#                 balances it, counting every `(` / `)` in that level, so
+#                 `$(( … ))` arithmetic and `$( ( x; y ) )` balance too.
+#   ' … '         inert at every level: no `$(` opens, no `)` closes.
+#   " … "         inert, except that `$(` stays live inside it.
+#   \x            outside single quotes the next byte is literal data: `\$(`
+#                 opens nothing and `\)` closes nothing.
+#   ` … `         a backtick INSIDE a level opens an opaque span to the next
+#                 backtick, so a `)` in it cannot close the level early.
+#   ; & | \n      inside any level marks the command as having a masked
+#                 separator without splitting the outer command. `&>` / `&>>`
+#                 is left alone, exactly as qsplit() leaves it (#16203): a
+#                 redirection.
+#   case … esac   a `case` in command position in the body: the `)` after
+#                 `in` and after each `;;` / `;&` ends a PATTERN, not the
+#                 body. Without this branch `$(case $x in a) echo n;; esac)`
+#                 closed at `a)` and `cp a $(case $x in a) echo n;; esac)
+#                 MAIN/oos/` allowed. Command position is the start of the
+#                 body and the text after a separator, `(`, `{`, `!`, or the
+#                 head of a compound command (`if` `then` `elif` `else`
+#                 `while` `until` `do` `time`). `case` / `in` / `esac` count
+#                 only as whole words: `echo case in` is three words.
+# A bare `(` at the OUTER level opens nothing: a subshell or a group is not a
+# substitution and its separators are real statement boundaries.
+#
+# NOT MODELLED, with the direction of each:
+#   * A `case` the positions above do not put in command position (after
+#     `time -p`, say). Its pattern `)` closes the level early, the rest of the
+#     body is what the first pass sees, and an outer destination after it is
+#     NOT recovered. Not a regression: it allowed before.
+#   * An UNTERMINATED `$(` keeps its level open to the end of the command, so
+#     every later separator is masked. bash rejects that command (nothing
+#     runs), and the first pass still scans the text unmasked.
+#   * `<(` / `>(` process substitution opens no level: `tee >(sed s/a/b/; cat)
+#     MAIN/x` is cut by qsplit() as before and an outer destination after it
+#     is still unjudged here.
+#   * A backtick at the OUTER level opens no level: #16842 owns that spelling.
+# =============================================================================
+_SUBSTOUTER_AWK="$_HASLIVESUBST_AWK"'
+# dp_kw(C, i, n, kw) -- is kw the WHOLE word at C[i]? A word ends at
+# whitespace, a separator, a paren or the end of the text, and it must start
+# after whitespace, a separator, a paren or `{`. Anything else is a longer
+# word (`esac-x`, `cases`) or a fragment of an expansion (`${x:-case}`).
+function dp_kw(C, i, n, kw,   l, j, e) {
+    l = length(kw)
+    if (i + l - 1 > n) return 0
+    for (j = 1; j <= l; j++) if (C[i + j - 1] != substr(kw, j, 1)) return 0
+    e = (i + l <= n) ? C[i + l] : " "
+    if (e != " " && e != "\t" && e != "\n" && e != ";" && e != "&" && e != "|" && e != "(" && e != ")") return 0
+    if (i > 1) {
+        e = C[i - 1]
+        if (e != " " && e != "\t" && e != "\n" && e != ";" && e != "&" && e != "|" && e != "(" && e != "{") return 0
+    }
+    return 1
+}
+# dp_cpos_kw(C, i, n, c) -- the length of the word at C[i] when it is a word
+# that keeps the NEXT word in command position: the head of a compound
+# command, or `time`. 0 for any other word. Called only in command position,
+# where -- and only where -- bash reads them as reserved words.
+function dp_cpos_kw(C, i, n, c,   l) {
+    l = 0
+    if (c == "i") { if (dp_kw(C, i, n, "if")) l = 2 }
+    else if (c == "t") {
+        if (dp_kw(C, i, n, "then")) l = 4
+        else if (dp_kw(C, i, n, "time")) l = 4
+    }
+    else if (c == "e") {
+        if (dp_kw(C, i, n, "else")) l = 4
+        else if (dp_kw(C, i, n, "elif")) l = 4
+    }
+    else if (c == "d") { if (dp_kw(C, i, n, "do")) l = 2 }
+    else if (c == "w") { if (dp_kw(C, i, n, "while")) l = 5 }
+    else if (c == "u") { if (dp_kw(C, i, n, "until")) l = 5 }
+    return l
+}
+# State per level, indexed by lvl. q: quote open at that level. par: parens
+# open in it. kind: P = a dollar-paren body, B = a backtick body. cpos: the
+# next word would be the command word. cdep / cpat / cwait / cpp: the case
+# constructs open in the body, whether a pattern list is being read, whether
+# the `in` of a `case` is awaited, and the parens open inside a pattern.
+function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cdep, cpat, cwait, cpp, esc, masked, k, SQ, DQ, BQ, run) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    n = split(s, C, "")
+    ob_reset()
+    run = 1
+    i = 1
+    lvl = 0
+    esc = 0
+    masked = 0
+    q[0] = ""; par[0] = 0; kind[0] = ""
+    while (i <= n) {
+        c = C[i]
+        nx = (i < n) ? C[i + 1] : ""
+        # Single quotes at this level: only the matching quote ends them.
+        if (q[lvl] == SQ) {
+            if (c == SQ) q[lvl] = ""
+            i++
+            continue
+        }
+        # The byte after an escaping backslash is literal data.
+        if (esc) { esc = 0; i++; continue }
+        if (c == "\\") { esc = 1; i++; continue }
+        # A backtick body is opaque to the next backtick (parsed lazily), and
+        # a quote in it is data.
+        if (lvl > 0 && kind[lvl] == "B") {
+            if (c == BQ) { lvl--; i++; continue }
+        } else {
+            if (c == "$" && nx == "(") {
+                # The OUTERMOST body is opaque in this view (#16861 review):
+                # emit `$(_` and resume at its closing `)`, so a file read or
+                # operand inside the body is never an outer argument.
+                if (lvl == 0) { ob_run(s, C, run, i + 2); ob_lit("_"); run = n + 1 }
+                lvl++
+                q[lvl] = ""; par[lvl] = 0; kind[lvl] = "P"
+                cpos[lvl] = 1; cdep[lvl] = 0; cpat[lvl] = 0; cwait[lvl] = 0; cpp[lvl] = 0
+                i += 2
+                continue
+            }
+            # Only INSIDE a level: it can hide the closing paren of that level.
+            if (c == BQ && lvl > 0) {
+                lvl++
+                q[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
+                i++
+                continue
+            }
+            # Double quotes at this level: only the matching quote ends them
+            # (a `$(` in them was already taken above, it stays live).
+            if (q[lvl] == DQ) {
+                if (c == DQ) q[lvl] = ""
+                i++
+                continue
+            }
+            if (lvl > 0) {
+                if (cpat[lvl]) {
+                    # A pattern list of a case construct: the paren that
+                    # follows a pattern ends the PATTERN, not the body, and
+                    # esac ends the construct.
+                    if (c == "e" && cdep[lvl] > 0 && dp_kw(C, i, n, "esac")) {
+                        cdep[lvl]--; cpat[lvl] = 0; cpos[lvl] = 0
+                        i += 4
+                        continue
+                    }
+                    if (c == "(") { cpp[lvl]++; i++; continue }
+                    if (c == ")") {
+                        if (cpp[lvl] > 0) cpp[lvl]--
+                        else { cpat[lvl] = 0; cpos[lvl] = 1 }
+                        i++
+                        continue
+                    }
+                } else {
+                    # `case` and `esac` are keywords only in command position.
+                    if (c == "c" && cpos[lvl] && dp_kw(C, i, n, "case")) {
+                        cdep[lvl]++; cwait[lvl] = 1; cpos[lvl] = 0
+                        i += 4
+                        continue
+                    }
+                    if (c == "e" && cpos[lvl] && cdep[lvl] > 0 && dp_kw(C, i, n, "esac")) {
+                        cdep[lvl]--; cpos[lvl] = 0
+                        i += 4
+                        continue
+                    }
+                    if (c == "i" && cwait[lvl] && dp_kw(C, i, n, "in")) {
+                        cpat[lvl] = 1; cwait[lvl] = 0; cpp[lvl] = 0
+                        i += 2
+                        continue
+                    }
+                    # The head of a compound command (`if`, `then`, `do`, ...)
+                    # and `!` leave the next word in command position.
+                    if (cpos[lvl] && (k = dp_cpos_kw(C, i, n, c)) > 0) { i += k; continue }
+                    if (cpos[lvl] && c == "!" && nx != "=") { i++; continue }
+                    if (c == "(") { par[lvl]++; cpos[lvl] = 1; i++; continue }
+                    if (c == ")") {
+                        if (par[lvl] > 0) par[lvl]--
+                        else { lvl--; if (lvl == 0) run = i }
+                        i++
+                        continue
+                    }
+                    # A brace group is the word `{` (bash needs the space).
+                    if (c == "{" && (nx == " " || nx == "\t" || nx == "\n")) { cpos[lvl] = 1; i++; continue }
+                }
+            }
+            if (c == SQ) { q[lvl] = SQ; i++; continue }
+            if (c == DQ) { q[lvl] = DQ; i++; continue }
+        }
+        # A statement separator inside a level is not a boundary of the outer
+        # command. `&` before `>` is the `&>` / `&>>` redirection: left alone.
+        if (lvl > 0 && (c == ";" || c == "\n" || c == "|" || (c == "&" && nx != ">"))) {
+            if ((c == "&" || c == "|") && nx == c) i += 2
+            else i++
+            if (kind[lvl] == "P") {
+                cpos[lvl] = 1
+                # `;;` (and `;&`) ends a branch of a case construct: a
+                # pattern list follows it.
+                if (!cpat[lvl] && cdep[lvl] > 0 && c == ";" && nx == ";") { cpat[lvl] = 1; cpp[lvl] = 0 }
+                if (!cpat[lvl] && cdep[lvl] > 0 && c == ";" && nx == "&") { cpat[lvl] = 1; cpp[lvl] = 0 }
+            }
+            masked = 1
+            continue
+        }
+        # Any other byte of a word: the command word, if it was next, is read.
+        if (lvl > 0 && kind[lvl] == "P" && q[lvl] == "" && c != " " && c != "\t" && c != "\n") cpos[lvl] = 0
+        i++
+    }
+    if (!masked) return ""
+    ob_run(s, C, run, n + 1)
+    return ob_done()
+}
+'
+
+# dollarparen_outer_view_text <command-text>
+#
+# Set $_DP_OUTER_TEXT to the outer view of <command-text> (dollarparen_outer_view()
+# above), or EMPTY when no separator inside a `$( … )` body was masked.
+# Global rather than stdout, same convention and reason as
+# heredoc_subst_span_text()/_HD_SPAN_TEXT: no command-substitution subshell on
+# the hot path just to learn there is nothing to do.
+#
+# HOT PATH: the awk fork is gated behind two pure-bash substring tests -- a
+# `$(` AND one of `;` `&` `|` newline in the same command. Both are cheap
+# necessary conditions for a mask; the walker makes the real decision.
+_DP_OUTER_TEXT=""
+dollarparen_outer_view_text() {
+    _DP_OUTER_TEXT=""
+    case "$1" in
+        *'$('*) ;;
+        *) return 0 ;;
+    esac
+    case "$1" in
+        *';'*|*'&'*|*'|'*|*'
+'*) ;;
+        *) return 0 ;;
+    esac
+    _DP_OUTER_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_SUBSTOUTER_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", dollarparen_outer_view(buf) }')
 }
 
 _extract_write_targets_scan() {
@@ -12534,11 +12846,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
+                end_opts = 0
+                has_tdir = 0
+                want_tdir = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
-                    if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
                     # attached to the command is a REDIRECTION OPERATOR (plus, in
@@ -12604,10 +12918,46 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
+                    # GNU `-t DIR` / `--target-directory=DIR` (#16895 review):
+                    # when `-t` or `--target-directory` names the destination
+                    # directory, every positional operand is a SOURCE (read),
+                    # never the destination -- otherwise `cp -t src/ $(...)`
+                    # judges the `$(_)` source placeholder from the outer view
+                    # as `nfargs[nf]` and falsely denies, while `cp -t MAIN/oos/
+                    # wt-file` judged `wt-file` instead of `MAIN/oos/`. `--`
+                    # ends option parsing so a later `-t` is a file operand.
+                    if (want_tdir) {
+                        print curcwd SEP resolve_var_q(toks[j])
+                        want_tdir = 0
+                        continue
+                    }
+                    if (!end_opts) {
+                        if (toks[j] == "--") { end_opts = 1; continue }
+                        if (toks[j] == "--target-directory" || toks[j] ~ /^-[^-St]*t$/) {
+                            has_tdir = 1
+                            want_tdir = 1
+                            continue
+                        }
+                        if (toks[j] ~ /^--target-directory=/) {
+                            has_tdir = 1
+                            tdir = toks[j]
+                            sub(/^--target-directory=/, "", tdir)
+                            if (tdir != "") print curcwd SEP resolve_var_q(tdir)
+                            continue
+                        }
+                        if (toks[j] ~ /^-[^-St]*t./) {
+                            has_tdir = 1
+                            tdir = toks[j]
+                            sub(/^-[^-St]*t/, "", tdir)
+                            if (tdir != "") print curcwd SEP resolve_var_q(tdir)
+                            continue
+                        }
+                        if (toks[j] ~ /^-/) continue
+                    }
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                if (!has_tdir && nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
