@@ -19,6 +19,12 @@
 //! A push of files onto a fleet host (`scp`/`rsync` with a remote
 //! destination) is an outward change and asks too.
 //!
+//! The ask carries the approval rule and names the **break-glass record** to
+//! leave once the operator says yes: a PR on the fleet store that adds
+//! `break-glass/<date>-<host>.md`. That store is the one this host is
+//! configured to read ([`RecordStore`]); a fleet-sync snapshot is never passed
+//! off as it (#17045).
+//!
 //! The hook turns exit 1 + [`ASK_PREFIX`] into a real permission prompt (an
 //! `ask` decision), never a model judgment. Exit 0 allows. A daemon too old to
 //! have the verb exits 2, which the hook treats as allow.
@@ -1008,12 +1014,87 @@ fn slug(t: &Target) -> String {
     }
 }
 
-/// The ask text: what, where, the approval rule, and the break-glass record.
+/// The fleet store the break-glass record goes to, and on what grounds the
+/// ask names it ([`resolve_record_store`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordStore {
+    /// The store this host is configured to read: `fleet.repo` /
+    /// `LOOM_FLEET_REPO`. The record lands as a PR on it.
+    Configured(String),
+    /// A store is configured but is not a usable location; the string says
+    /// why. It is never named as the destination.
+    Unusable(String),
+    /// Nothing is configured. The string is only what the last sync pass
+    /// read — not evidence that the host still reads it.
+    LastSynced(String),
+    /// Neither a configured store nor a snapshot.
+    Unknown,
+}
+
+/// Which store the break-glass record's PR goes to (#17045): the store this
+/// host is configured to read, through the same `fleet.repo` / `LOOM_FLEET_REPO`
+/// lookup the sync pass uses ([`crate::fleet_store::resolve_location`]), and
+/// only when nothing usable is configured whatever the last sync pass
+/// recorded.
+///
+/// A snapshot is never the answer on its own: nothing rewrites
+/// `<loom_dir>/fleet-sync-status.json` once the daemon stops, so after a
+/// rename or a changed `fleet.repo` it goes on naming a store this host no
+/// longer reads. `env` is a lookup, so tests need not touch the process
+/// environment.
+#[must_use]
+pub fn resolve_record_store(
+    effective_config: &Value,
+    env: &dyn Fn(&str) -> Option<String>,
+    last_synced: Option<String>,
+) -> RecordStore {
+    match crate::fleet_store::resolve_location(effective_config, env) {
+        Ok(Some(location)) => RecordStore::Configured(location.repo),
+        Ok(None) => last_synced.map_or(RecordStore::Unknown, RecordStore::LastSynced),
+        Err(e) => RecordStore::Unusable(format!("{e:#}")),
+    }
+}
+
+/// How the ask names the store the record's PR goes to: the words after
+/// "open a PR" (` on `<repo>``, or nothing when there is no store to name),
+/// and the sentence that follows the record's — empty when a store is
+/// configured.
+fn store_clause(store: &RecordStore) -> (String, String) {
+    let how = format!(
+        "set config key `{}` or env `{}`",
+        crate::fleet_store::FLEET_REPO_KEY,
+        crate::fleet_store::FLEET_REPO_ENV
+    );
+    match store {
+        RecordStore::Configured(repo) => (format!(" on `{repo}`"), String::new()),
+        RecordStore::LastSynced(repo) => (
+            String::new(),
+            format!(
+                " No fleet store is configured for this host ({how}); it last synced from \
+                 `{repo}`, so that is where the record goes only if it is still the store."
+            ),
+        ),
+        RecordStore::Unknown => (
+            String::new(),
+            format!(" No fleet store is configured for this host ({how}), so none is named here."),
+        ),
+        RecordStore::Unusable(why) => (
+            String::new(),
+            format!(
+                " This host's configured fleet store cannot be used ({why}), so none is named \
+                 here; {how}."
+            ),
+        ),
+    }
+}
+
+/// The ask text: what, where, the approval rule, and the break-glass record
+/// as a PR on the store ([`RecordStore`]).
 #[must_use]
 pub fn ask_reason(
     f: &Finding,
     why: Option<&FleetMatch>,
-    fleet_repo: Option<&str>,
+    store: &RecordStore,
     date: &str,
 ) -> String {
     let what = match &f.payload {
@@ -1023,14 +1104,14 @@ pub fn ask_reason(
         }
         Payload::Push => "copies files onto it".into(),
     };
-    let store = fleet_repo.map_or_else(|| "the fleet store repo".to_string(), |r| format!("`{r}`"));
+    let (pr_on, caveat) = store_clause(store);
     format!(
         "{ASK_PREFIX}: this {} command {what} on {}. A destructive or outward change to a \
          fleet host needs the operator's explicit yes to THIS action — \"continue\", \"go on\" \
          or silence is not approval; if you have not had that yes, deny this and re-ask once \
          with the action spelled out. If approved, the change must leave a break-glass record \
-         (FLEET.md §\"Changing the fleet\"): write `break-glass/{date}-{}.md` in {store} saying \
-         what ran, on which hosts, why, and who approved it. Opt-out: guards.remoteFleetExec=false \
+         (#11568): open a PR{pr_on} that adds `break-glass/{date}-{}.md` saying what ran, on \
+         which hosts, why, and who approved it.{caveat} Opt-out: guards.remoteFleetExec=false \
          or LOOM_GUARD_REMOTE_FLEET_EXEC=0 (#11568).",
         f.transport,
         describe_target(&f.target, why),
@@ -1038,23 +1119,28 @@ pub fn ask_reason(
     )
 }
 
-/// The whole verb for one command: `Some(reason)` to ask.
+/// The whole verb for one command: `Some(reason)` to ask. `toggle` and
+/// `store` run only once a finding on a fleet host needs them, so a read-only
+/// command resolves neither.
 #[must_use]
 pub fn check(
     command: &str,
     ctx: &Context<'_>,
     roster: &dyn Roster,
     toggle: impl FnOnce() -> bool,
-    fleet_repo: impl FnOnce() -> Option<String>,
+    store: impl FnOnce() -> RecordStore,
     date: &str,
 ) -> Option<String> {
     let (found, why) = findings(command, ctx)
         .into_iter()
         .find_map(|f| fleet_match(&f, roster).map(|why| (f, why)))?;
-    toggle().then(|| ask_reason(&found, why.as_ref(), fleet_repo().as_deref(), date))
+    toggle().then(|| ask_reason(&found, why.as_ref(), &store(), date))
 }
 
-/// [`check`] against the process's own environment, config and roster.
+/// [`check`] against the process's own environment, config and roster. The
+/// store is the one configured in the command's directory — the config the
+/// toggle reads — and failing that whatever the host's fleet-sync snapshot
+/// recorded ([`resolve_record_store`]).
 #[must_use]
 pub fn check_process(command: &str, cwd: &Path) -> Option<String> {
     let ctx = Context {
@@ -1063,16 +1149,23 @@ pub fn check_process(command: &str, cwd: &Path) -> Option<String> {
     };
     let roster = roster::ProcessRoster::new(cwd);
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let effective =
+        std::cell::LazyCell::new(|| crate::config_resolver::resolve_effective_config(cwd));
     check(
         command,
         &ctx,
         &roster,
         || {
             let env = std::env::var(TOGGLE_ENV).ok();
-            let config = crate::config_resolver::resolve_effective_config(cwd);
-            toggle_enabled(env.as_deref(), crate::config_resolver::get_path(&config, TOGGLE_KEY))
+            toggle_enabled(env.as_deref(), crate::config_resolver::get_path(&effective, TOGGLE_KEY))
         },
-        || crate::fleet_sync::probe_status().map(|s| s.repo),
+        || {
+            resolve_record_store(
+                &effective,
+                &|k| std::env::var(k).ok(),
+                crate::fleet_sync::probe_status().map(|s| s.repo),
+            )
+        },
         &date,
     )
 }
