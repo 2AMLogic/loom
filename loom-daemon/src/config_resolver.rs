@@ -390,7 +390,7 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
     let (mut watched, index) = resolution_stamp(repo_root, &tiers);
     SAW_HEAD_DIFFER.with(|c| c.set(false));
     SAW_INPUT_FAILURE.with(|c| c.set(false));
-    let value = Arc::new(resolve_effective_config_uncached(repo_root));
+    let value = Arc::new(resolve_effective_config_uncached(repo_root, |_, _| {}));
     if SAW_HEAD_DIFFER.with(std::cell::Cell::get) {
         watched.extend(index);
     }
@@ -632,22 +632,41 @@ fn git_dirs(dot_git: &Path, repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((git_dir, common_dir))
 }
 
-fn resolve_effective_config_uncached(repo_root: &Path) -> Value {
+fn resolve_effective_config_uncached(
+    repo_root: &Path,
+    mut observe_tier: impl FnMut(&Path, &Value),
+) -> Value {
     let mut effective = Value::Object(Map::new());
-
+    let mut merge = |path: &Path, tier: Value| {
+        observe_tier(path, &tier);
+        effective = deep_merge(&effective, &tier);
+    };
     if let Some(defaults_path) = private_defaults_path() {
-        effective = deep_merge(&effective, &soft_read_json_object(&defaults_path));
+        merge(&defaults_path, soft_read_json_object(&defaults_path));
     }
-
-    effective = deep_merge(&effective, &soft_read_tracked_tier(repo_root, LEGACY_CONFIG_REL));
-    effective = deep_merge(&effective, &soft_read_tracked_tier(repo_root, PROJECT_CONFIG_REL));
-    effective =
-        deep_merge(&effective, &soft_read_json_object(&repo_root.join(FLEET_REPO_CONFIG_REL)));
-    effective = deep_merge(&effective, &soft_read_json_object(&repo_root.join(LOCAL_CONFIG_REL)));
+    for rel in [LEGACY_CONFIG_REL, PROJECT_CONFIG_REL] {
+        merge(&repo_root.join(rel), soft_read_tracked_tier(repo_root, rel));
+    }
+    for rel in [FLEET_REPO_CONFIG_REL, LOCAL_CONFIG_REL] {
+        let path = repo_root.join(rel);
+        merge(&path, soft_read_json_object(&path));
+    }
 
     warn_retired_curator_backlog_target(&effective);
     warn_retired_idle_gate(&effective);
     effective
+}
+
+/// Resolve a key and its supplying file together. A clean tracked tier can
+/// come from origin/HEAD even when the file on disk does not contain the key.
+pub(crate) fn resolve_key_with_source(repo_root: &Path, dotted: &str) -> Option<(Value, PathBuf)> {
+    let mut source = None;
+    let effective = resolve_effective_config_uncached(repo_root, |path, tier| {
+        if get_path(tier, dotted).is_some() {
+            source = Some(path.to_owned());
+        }
+    });
+    Some((get_path(&effective, dotted)?.clone(), source?))
 }
 
 /// Resolve the same tiers for decisions that must preserve a hold when policy
