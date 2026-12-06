@@ -587,7 +587,7 @@ assert_deny_reason_matches "cp-mv-continuation (az) SAFETY: an absolute path INS
     'cp /tmp/a $(echo /etc/hosts; :) '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
 
 # --- CONTROL (ba)-(bc): the issue's three DENY controls. Each denies through
-# the #4921 floor in the FIRST pass; the third pass must not un-deny any.
+# the #4921 floor in the first pass, before the outer-view scan.
 assert_deny "cp-mv-continuation (ba) CONTROL: double-quoted \$( … ) ahead of the destination still denies" \
     'cp /tmp/a "$(echo x; :)" '"$WT16861_MAIN"'/oos/' "$WT16861_DIR"
 assert_deny "cp-mv-continuation (bb) CONTROL: a one-word first inner command (\$(true; echo)) still denies (#4921)" \
@@ -620,7 +620,7 @@ assert_deny_reason_matches "cp-mv-continuation (bj) SAFETY: mv twin of (ay) deni
 # --- SAFETY (bk): a RELATIVE destination after the cut, resolved through a
 # tracked `cd` into the main checkout. The first pass sees a ONE-argument cp
 # (`cp $(x` -- nothing but the command word and one fragment), so it emits
-# nothing for it and this deny can only come from the third pass. It also
+# nothing for it and this deny can only come from the outer-view scan. It also
 # proves that pass threads the cwd the way the first one does.
 assert_deny_reason_matches "cp-mv-continuation (bk) SAFETY: relative destination after the cut under a cd into the main checkout -> deny" \
     'cd '"$WT16861_MAIN"'/oos && cp $(x; q) b' "${WT16861_MAIN}/oos/b' resolves to the main repository checkout" "$WT16861_DIR"
@@ -685,9 +685,8 @@ assert_deny "cp-mv-continuation (ck) PIN: a sed -i INSIDE the body, after its fi
     'echo $(x; sed -i s/a/b/ '"$WT16861_MAIN"'/oos/f)' "$WT16861_DIR"
 
 # --- SAFETY (cl)-(co): allowed before #16861, must keep allowing. Each of
-# (cl)-(cn) is a command whose `$( … )` holds a separator, so the third pass
-# runs -- and would manufacture a phantom cp/tee target out of the text that
-# follows if the walker masked a separator that is really outside the body.
+# (cl) and (co) run the outer-view scan. The other two keep a quoted or
+# escaped dollar sign literal. All four preserve the outer statement boundary.
 # (cl) the body closes on its `)`: the `;` after it is a real boundary, so
 #     `echo "<main>/oos/y"` is a second statement, not a cp destination.
 assert_allow "cp-mv-continuation (cl) SAFETY: ';' after the closing ')' still splits -> allow" \
@@ -763,6 +762,51 @@ assert_deny_reason_matches "cp-mv-continuation (dm) SAFETY: cp \$( … ) -t MAIN
     'cp $(echo x; :) -t '"$WT16861_MAIN"'/oos/' "$_16861_NAMED" "$WT16861_DIR"
 assert_deny_reason_matches "cp-mv-continuation (dn) SAFETY: '--' ends options so a later '-t' does not spoof target-directory -> deny" \
     "cp /tmp/a -- -t /tmp/outside-16861/ $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+
+# Copy a fixture from the main checkout into the worktree. A suffix
+# resembling a directory option must leave the source in its read role.
+for flag in -S -bS --su --suf --suff --suffi --suffix; do
+    assert_allow "cp $flag consumes an option-looking backup suffix" \
+        "cp $flag -t $WT16861_MAIN/reference.txt src/" "$WT16861_DIR"
+done
+assert_allow "cp consumes a quoted suffix flag across a redirection" \
+    "cp '-S' 2>/dev/null --target-directory $WT16861_MAIN/reference.txt src/" "$WT16861_DIR"
+assert_allow "cp consumes -- as a suffix before a real directory option" \
+    "cp -S -- -t src/ $WT16861_MAIN/reference.txt" "$WT16861_DIR"
+assert_allow "cp attached suffix leaves the next directory option active" \
+    "cp --suffix=.bak -t src/ $WT16861_MAIN/reference.txt" "$WT16861_DIR"
+for tool in cp mv; do
+    for suffix in "-t$WT16861_MAIN/metadata" "--target-directory=$WT16861_MAIN/metadata"; do
+        assert_allow "$tool treats a directory-looking attached spelling as suffix data" \
+            "$tool -S $suffix report.txt src/" "$WT16861_DIR"
+    done
+done
+# These rows are input to the guard only. The source cannot exist, and the
+# expected reason identifies the directory the parser selected.
+for args in '-S -t' '-bS -t' '--suffix -t' '-S -tfoo' '-S --target-directory=foo'; do
+    assert_deny_reason_matches "cp selects the final fixture directory with $args" \
+        "cp $args /dev/null/fixture $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+done
+assert_deny_reason_matches "mv selects the final fixture directory with a spaced suffix" \
+    "mv -S -t /dev/null/fixture $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp selects the explicit fixture directory following a suffix" \
+    "cp -S -- -t $WT16861_MAIN/oos/ /dev/null/fixture" "$_16861_NAMED" "$WT16861_DIR"
+assert_deny_reason_matches "cp preserves the final operand in POSIX option order" \
+    "POSIXLY_CORRECT=1 cp /dev/null/fixture -S $WT16861_MAIN/oos/" "$_16861_NAMED" "$WT16861_DIR"
+for option in '--sparse auto' '--sp auto' '--no-preserve mode' '--no-p mode'; do
+    assert_deny_reason_matches "cp keeps the fixture destination before trailing $option" \
+        "cp /dev/null/fixture $WT16861_MAIN/oos/ $option" "$_16861_NAMED" "$WT16861_DIR"
+done
+
+# A leading parenthesis opens a case arm. Parentheses inside an extended
+# pattern still balance, and a nested case can start in the arm body.
+assert_allow "case arm with an optional opener and esac as a data word" \
+    'cp report.txt $(case x in (x) echo esac;; y);; esac) src/' "$WT16861_DIR"
+assert_allow "case fall-through and extended pattern with an optional opener" \
+    'cp report.txt $(case x in (x) echo esac;;& (@(y|z)) echo y;; esac) src/' "$WT16861_DIR"
+assert_deny_reason_matches "nested case with an optional opener preserves the final destination word" \
+    'cp report.txt $(case x in (x) case y in y) echo x;; esac;; a) echo x;; esac) $fixture_destination' \
+    'write target .*fixture_destination' "$WT16861_DIR"
 
 # --- (do)-(dp) assignment-position `X=$(a; b) cmd` (#16861 Builder note): the
 # outer view collapses `X=$(a; b) tee ...` into one segment, exposing `tee`.

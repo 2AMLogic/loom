@@ -12056,6 +12056,19 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
     while (i <= n) {
         c = C[i]
         nx = (i < n) ? C[i + 1] : ""
+        # At the start of a case arm, bash accepts one optional opening
+        # paren. It uses the same pattern terminator with or without it.
+        # Mark the first pattern byte before quotes, escapes or expansions
+        # consume it, so parens later in the pattern still balance.
+        if (cpat[lvl] == 1 && kind[lvl] == "P" && c !~ /^[ \t\n]$/) {
+            if (c == "e" && dp_kw(C, i, n, "esac")) {
+                cdep[lvl]--; cpat[lvl] = 0; cpos[lvl] = 0
+                i += 4
+                continue
+            }
+            cpat[lvl] = 2
+            if (c == "(") { i++; continue }
+        }
         # Single quotes at this level: only the matching quote ends them.
         if (q[lvl] == SQ) {
             if (c == SQ) q[lvl] = ""
@@ -12097,14 +12110,7 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
             }
             if (lvl > 0) {
                 if (cpat[lvl]) {
-                    # A pattern list of a case construct: the paren that
-                    # follows a pattern ends the PATTERN, not the body, and
-                    # esac ends the construct.
-                    if (c == "e" && cdep[lvl] > 0 && dp_kw(C, i, n, "esac")) {
-                        cdep[lvl]--; cpat[lvl] = 0; cpos[lvl] = 0
-                        i += 4
-                        continue
-                    }
+                    # Balance extended patterns before opening the arm body.
                     if (c == "(") { cpp[lvl]++; i++; continue }
                     if (c == ")") {
                         if (cpp[lvl] > 0) cpp[lvl]--
@@ -12150,15 +12156,14 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
         # A statement separator inside a level is not a boundary of the outer
         # command. `&` before `>` is the `&>` / `&>>` redirection: left alone.
         if (lvl > 0 && (c == ";" || c == "\n" || c == "|" || (c == "&" && nx != ">"))) {
-            if ((c == "&" || c == "|") && nx == c) i += 2
+            if (kind[lvl] == "P" && cdep[lvl] > 0 && !cpat[lvl] && c == ";" && (nx == ";" || nx == "&")) {
+                # Consume the entire arm terminator (;;, ;& or ;;&) before
+                # looking for the first byte of the next pattern.
+                i += (nx == ";" && C[i + 2] == "&") ? 3 : 2
+                cpat[lvl] = 1; cpp[lvl] = 0
+            } else if ((c == "&" || c == "|") && nx == c) i += 2
             else i++
-            if (kind[lvl] == "P") {
-                cpos[lvl] = 1
-                # `;;` (and `;&`) ends a branch of a case construct: a
-                # pattern list follows it.
-                if (!cpat[lvl] && cdep[lvl] > 0 && c == ";" && nx == ";") { cpat[lvl] = 1; cpp[lvl] = 0 }
-                if (!cpat[lvl] && cdep[lvl] > 0 && c == ";" && nx == "&") { cpat[lvl] = 1; cpp[lvl] = 0 }
-            }
+            if (kind[lvl] == "P") cpos[lvl] = 1
             masked = 1
             continue
         }
@@ -12848,7 +12853,8 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 nf = 0
                 end_opts = 0
                 has_tdir = 0
-                want_tdir = 0
+                pending_arg = ""
+                trailing_value = ""
                 delete nfargs
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
@@ -12926,16 +12932,35 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # as `nfargs[nf]` and falsely denies, while `cp -t MAIN/oos/
                     # wt-file` judged `wt-file` instead of `MAIN/oos/`. `--`
                     # ends option parsing so a later `-t` is a file operand.
-                    if (want_tdir) {
-                        print curcwd SEP resolve_var_q(toks[j])
-                        want_tdir = 0
+                    trailing_value = ""
+                    if (pending_arg != "") {
+                        if (pending_arg == "directory") print curcwd SEP resolve_var_q(toks[j])
+                        # POSIX option parsing stops at the first operand. In
+                        # that order a trailing option value can be the actual
+                        # destination. Keep both interpretations until another
+                        # argv word rules out this one.
+                        else if (nf > 0 && !has_tdir) trailing_value = toks[j]
+                        pending_arg = ""
                         continue
                     }
                     if (!end_opts) {
+                        # A required option value occupies the next argv slot,
+                        # including when it looks like another option or --.
+                        # GNU accepts unique long prefixes; only cp takes
+                        # --sparse and --no-preserve. An attached value is
+                        # already part of this word and consumes no next word.
+                        opt = toks[j]
+                        if (opt ~ /[\\"\047]/) opt = cmdword_static(opt)
+                        if (opt ~ /^-[^-St]*S$/ || (opt ~ /^--su/ && index("--suffix", opt) == 1) ||
+                            (toks[1] == "cp" && ((opt ~ /^--sp/ && index("--sparse", opt) == 1) ||
+                                                 (opt ~ /^--no-p/ && index("--no-preserve", opt) == 1)))) {
+                            pending_arg = "value"
+                            continue
+                        }
                         if (toks[j] == "--") { end_opts = 1; continue }
                         if (toks[j] == "--target-directory" || toks[j] ~ /^-[^-St]*t$/) {
                             has_tdir = 1
-                            want_tdir = 1
+                            pending_arg = "directory"
                             continue
                         }
                         if (toks[j] ~ /^--target-directory=/) {
@@ -12958,6 +12983,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     nfargs[nf] = toks[j]
                 }
                 if (!has_tdir && nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                if (trailing_value != "") print curcwd SEP resolve_var_q(trailing_value)
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
