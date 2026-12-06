@@ -2347,6 +2347,149 @@ assert_deny "write-confinement (#6326): a relative filename ending in a digit be
     "tee file9 > /tmp/loom-test-$$-out.log" "$WT_REPO"
 
 # -------------------------------------------------------------------------
+# A trailing OUTPUT redirect hides the cp/mv destination (#16830).
+#
+# The cp/mv scan takes the LAST non-flag token as the destination. The stdin
+# exclusion (#5369) and the numbered-fd exclusion above (#6326) keep their
+# operator and operand out of that list, but an output redirect with NO
+# leading fd digit -- `>`, `>>`, or the combined `&>` / `&>>` -- was never
+# excluded. A trailing `> /dev/null` therefore put `/dev/null` in the
+# destination slot and the real destination was never judged: from a managed
+# worktree, `cp src <main>/defaults/hooks/x.sh > /dev/null` ALLOWED a copy
+# over a guard hook in the main checkout (#4178), while the same cp without
+# the redirect denied.
+#
+# The cp/mv scan now skips an output-redirect operator in every spelling --
+# attached (`>/dev/null`), or bare and consuming its ONE operand -- which is
+# the rule the rm scan already applied. The tee / sed -i / mkdir scans are
+# unchanged: they emit every operand, so the redirect target was already
+# judged there as an extra target, and those idioms stay the controls below.
+#
+# Every case runs with cwd = the linked worktree and names the MAIN checkout
+# by absolute path. Whether the `&>` / `&>>` TARGET itself is judged belongs
+# to the `>` scan (#16826), not to this one: here only the cp/mv destination
+# is at issue.
+
+_16830_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_16830_LOG="/tmp/loom-test-$$-16830.log"
+
+# --- the confinement escape: false ALLOW, now denied with the REAL
+# destination named (not the redirect target) ---
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with an attached '>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '>> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '&> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh &> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '&>> <log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh &>> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with an attached '&><log>' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh &>$_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): mv into the main checkout with a trailing '> /dev/null' denies naming the real destination" \
+    "mv /tmp/a $_16830_MAIN/p.sh > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): mv into the main checkout with a trailing '>> <log>' denies naming the real destination" \
+    "mv /tmp/a $_16830_MAIN/p.sh >> $_16830_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- other operator spellings that reach the scan as an output redirect ---
+# Dup-to-fd: qsplit() cuts the segment at the `&` of `>&2`, which reaches the
+# cp/mv scan as a lone `>` -- it must consume nothing and hide nothing. The
+# clobber bar reached it the same way until #16835; qsplit() now keeps `>|`
+# whole and numfd_redir takes it with its operand (see the #16835 block).
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '>&2' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >&2" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '>| /dev/null' (clobber) denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh >| /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# The `{varname}` fd form bash accepts in place of digits.
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '{o}> /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh {o}> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with an attached '{o}>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh {o}>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# Composed with the exclusions that already existed.
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '2>&1 >/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh 2>&1 >/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '> /dev/null 2>/dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null 2>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '> /dev/null < /dev/null' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null < /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a single-quoted redirect operand still denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > '/dev/null'" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- the same escape through the ordinary cp/mv shapes ---
+assert_deny_reason_matches "write-confinement (#16830): cd <main root> && cp to a relative main-checkout path with a trailing '> /dev/null' denies naming the real destination" \
+    "cd $WT_REPO_LINKED && cp /tmp/a defaults/hooks/p.sh > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): several sources copied into a main-checkout DIRECTORY with a trailing '> /dev/null' deny naming that directory" \
+    "cp /tmp/a /tmp/b $_16830_MAIN/ > /dev/null" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830): sudo cp into the main checkout with a trailing '> /dev/null' denies" \
+    "sudo cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830): cp -r of a directory tree into the main checkout with a trailing '> /dev/null' denies" \
+    "cp -r /tmp/loom-test-$$-src $_16830_MAIN/ > /dev/null" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp with a QUOTED main-checkout destination and a trailing '> /dev/null' denies naming the real destination" \
+    "cp /tmp/a \"$_16830_MAIN/p.sh\" > /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' and a heredoc denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null <<EOF
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' before ';' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null; echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with a trailing '> /dev/null' before '&&' denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > /dev/null && echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- no new false positive: only the DESTINATION is a write, and a harmless
+# destination keeps allowing with the very redirects that used to hide it ---
+assert_allow "write-confinement (#16830): cp to /tmp with a trailing '> /dev/null' allows" \
+    "cp /tmp/a /tmp/b > /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp to /tmp with an attached '>/dev/null' allows" \
+    "cp /tmp/a /tmp/b >/dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp to /tmp with a trailing '>> <log>' allows" \
+    "cp /tmp/a /tmp/b >> $_16830_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp to /tmp with a trailing '&> <log>' allows" \
+    "cp /tmp/a /tmp/b &> $_16830_LOG" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): mv within /tmp with a trailing '> /dev/null' allows" \
+    "mv /tmp/a /tmp/b > /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16830): cp whose SOURCE is in the main checkout with a trailing '> /dev/null' allows (only the destination is a write)" \
+    "cp $_16830_MAIN/p.sh /tmp/b > /dev/null" "$WT_LINKED_DIR"
+
+# --- controls: the neighbors of this fix keep denying exactly as before ---
+assert_deny "write-confinement (#16830 control, #6326): cp into the main checkout with a trailing '2>/dev/null' still denies" \
+    "cp /tmp/a $_16830_MAIN/p.sh 2>/dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control, #5369): cp into the main checkout with a trailing '< /dev/null' still denies" \
+    "cp /tmp/a $_16830_MAIN/p.sh < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): cp into the main checkout piped into 'cat > /dev/null' still denies (separate segment)" \
+    "cp /tmp/a $_16830_MAIN/p.sh | cat > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): sed -i on a main-checkout file with a trailing '> /dev/null' still denies" \
+    "sed -i 's/a/b/' $WT_REPO_LINKED/README.md > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): tee into the main checkout with a trailing '> /dev/null' still denies" \
+    "echo x | tee $WT_REPO_LINKED/README.md > /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16830 control): cp into the main checkout with no redirect still denies" \
+    "cp /tmp/a $_16830_MAIN/p.sh" "$WT_LINKED_DIR"
+
+# --- narrows, never widens: the exclusion drops the redirect, nothing else ---
+# A redirect target of its own (a harmless worktree file) does not take over.
+assert_deny_reason_matches "write-confinement (#16830): cp into the main checkout with '> out.log' still denies naming the real destination" \
+    "cp /tmp/a $_16830_MAIN/p.sh > out.log" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+# Only ONE word is consumed: an operand AFTER the consumed one is still scanned.
+assert_deny "write-confinement (#16830): a main-checkout operand AFTER a bare '> /dev/null' is still scanned as the destination" \
+    "cp /tmp/a /tmp/c > /dev/null $_16830_MAIN/p.sh" "$WT_LINKED_DIR"
+# A QUOTED literal `>` is a filename, not the operator, and stays a cp target
+# (it is relative, so it resolves into the main-checkout cwd used here).
+assert_deny "write-confinement (#16830): single-quoted literal destination '>' is still a cp target" \
+    "cp /tmp/a '>'" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16830): double-quoted literal destination '>' is still a cp target" \
+    "cp /tmp/a \">\"" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16830): backslash-escaped literal destination '>' is still a cp target" \
+    "cp /tmp/a \\>" "$WT_REPO_LINKED"
+# `>(` is a process substitution -- a WORD (the cp destination pipe), never
+# the operator -- so it is not skipped and its verdict is unchanged.
+assert_allow "write-confinement (#16830 control): cp into a process substitution '>(cat)' still allows" \
+    "cp /tmp/a >(cat)" "$WT_LINKED_DIR"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with a trailing '> /dev/null' allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # `>|` -- bash's clobber-override OUTPUT REDIRECTION -- is a write target,
 # not a pipe (#16835).
 #
