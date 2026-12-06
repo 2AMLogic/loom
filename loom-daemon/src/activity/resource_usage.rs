@@ -268,7 +268,7 @@ impl ModelPricing {
     /// | `glm-5.3-flash` | 0.00015 | 0.0005 | 0.00003 | *(= input)* |
     /// | `gemini-3.5-flash` / `gemini-3.6-flash` | 0.00075 | 0.00375 | 0.000075 | *(= input)* |
     /// | `gemini-4-carbon` | 0.004 | 0.02 | 0.0002 | *(= input)* |
-    /// | `gemini-4-neon` | 0.003 | 0.015 | 0.00015 | *(= input)* |
+    /// | `gemini-4-neon` and its thinking levels (#16165) | 0.003 | 0.015 | 0.00015 | *(= input)* |
     ///
     /// # Matching
     ///
@@ -443,8 +443,9 @@ impl ModelPricing {
         // `gemini-3.5-flash` of `gemini-3.5-flash-lite`, so a substring row
         // hands a near-miss the nearest listed rate (#14842's curator
         // reproduced exactly that with the deployed v0.20.8 parser). Only the
-        // bare id and the shipped provider-qualified spellings match; any
-        // other variant stays unpriced — deliberately NO family catch-all,
+        // bare id, the shipped provider-qualified spellings and — for
+        // `gemini-4-neon` — its thinking-level spellings match; any other
+        // variant stays unpriced — deliberately NO family catch-all,
         // for the same reason the gpt-6 block has none. The shipped asset
         // expresses the same exactness through alias-selected `#` rows (see
         // defaults/pricing.json notes) because the deployed parser cannot
@@ -484,7 +485,23 @@ impl ModelPricing {
         if ["gemini-4-carbon", "google/gemini-4-carbon"].contains(&m) {
             return Some(Self::glm_gemini(0.004, 0.02, 0.000_2));
         }
-        if ["gemini-4-neon", "google/gemini-4-neon"].contains(&m) {
+        // `gemini-4-neon-low/-medium/-high/-xhigh` are the thinking LEVELS of
+        // that one SKU (#16165): the `agy` CLI records the level it resolved
+        // (#15474), and Google publishes one Standard price for all of them.
+        if [
+            "gemini-4-neon",
+            "google/gemini-4-neon",
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
+        ]
+        .contains(&m)
+        {
             return Some(Self::glm_gemini(0.003, 0.015, 0.000_15));
         }
 
@@ -872,9 +889,12 @@ mod tests {
 
     /// Z.AI GLM and Google Gemini ids (Issue #14842): the bundled profile
     /// models, their provider-qualified OpenCode/Pi spellings, and the
-    /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route. These rows
-    /// match EXACTLY (see the lookup block), so every spelling has to be
-    /// listed; a near-miss staying unpriced is covered by
+    /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route — plus, since
+    /// #16165, the `agy` effort spellings of `gemini-4-neon` (`-low`,
+    /// `-medium`, `-high`, `-xhigh`: thinking levels of that one SKU, so they
+    /// share its row and rate). These rows match EXACTLY (see the lookup
+    /// block), so every spelling has to be listed; a near-miss staying
+    /// unpriced is covered by
     /// `glm_and_gemini_rows_carry_their_published_rates_on_both_cards`.
     const GLM_GEMINI_MODEL_IDS: &[&str] = &[
         "glm-5.3",
@@ -891,6 +911,14 @@ mod tests {
         "google/gemini-4-carbon",
         "gemini-4-neon",
         "google/gemini-4-neon",
+        "gemini-4-neon-low",
+        "google/gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "google/gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "google/gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "google/gemini-4-neon-xhigh",
     ];
 
     #[test]
@@ -982,6 +1010,8 @@ mod tests {
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
+            "google/gemini-4-neon-foo",
         ] {
             assert!(ModelPricing::lookup(id).is_none(), "{id} must stay unpriced (compiled)");
             assert!(card.lookup(id).is_none(), "{id} must stay unpriced (asset)");
@@ -1569,6 +1599,7 @@ mod tests {
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
         ]) {
             let from_asset = ModelPricing::for_model_with(Some(&card), id);
             let from_compiled = ModelPricing::for_model_with(None, id);
