@@ -575,6 +575,14 @@ pub(crate) enum ScriptPortCommand {
     /// shell-language policy.
     HooksHome(super::hooks_home_cmd::HooksHomeArgs),
 
+    /// Linked install mode (#16399): install this release once per machine
+    /// under `<link-root>/loom/versions/<version>/` and point `stable` /
+    /// `canary` channels at it (`install`, `activate`, `list`, `prune`). The
+    /// consumer side is `loom-daemon init --link`. Not a port: brand-new
+    /// logic, native per the shell-language policy.
+    #[command(subcommand)]
+    LinkedInstall(super::linked_install::LinkedCommand),
+
     /// Print this host's identity (#11530): `fleet.hostId` > `LOOM_HOST_ID` >
     /// the persisted `~/.loom/host-id`, never the hostname. One line on
     /// stdout, exit 0; exits non-zero (nothing on stdout) on `unknown-host`.
@@ -623,6 +631,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::DaemonWatchdog(args) => args.run(),
             ScriptPortCommand::DaemonStart(args) => args.run(),
             ScriptPortCommand::Host(cmd) => cmd.run(),
+            ScriptPortCommand::LinkedInstall(args) => args.run(),
             ScriptPortCommand::DaemonUpdate(args) => args.run(),
             ScriptPortCommand::InstallBinary(cmd) => cmd.run(),
             ScriptPortCommand::FleetSend(args) => args.run(),

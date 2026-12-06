@@ -942,6 +942,14 @@ fn daemon_write_paths_are_scoped() {
             NotAWrite("classifies an agent gh argv for pick.decision, runs none"),
         ),
         (
+            "forge_cmd/passthrough_output.rs",
+            NotAWrite("reads issue/PR state with gh view and records the observed changes in the local trace journal"),
+        ),
+        (
+            "telemetry/trace/journal/forge_output.rs",
+            NotAWrite("parses gh arguments and records forge outputs in the local trace journal"),
+        ),
+        (
             "cli/forge_read.rs",
             NotAWrite(
                 "the `verb()` diagnostic table names the `comment` verb as a string; \
