@@ -11214,6 +11214,20 @@ is likewise WARNed once per referencing account, naming the set entry path.
   the next pass and never interrupted. A held (`session stop`) or disabled
   account is skipped; a binding never lifts a hold.
 - A repository already registered with that base costs no `docker` call.
+  During a first start, `first-start.json` records the chosen image alongside
+  `workspace.json`. If provisioning or the control check fails, the next
+  eligible pass finishes the batch and its mirror work before reporting the
+  repositories as present.
+- Every missing binding of an idle account converges in **one leased batch per
+  pass** (#16550): one lease, one `workspace.json` write, one container start
+  and primary `prepare`/`setup`/`control`, no matter how many repositories are
+  added. An unattended registration refreshes the host origin mirror
+  (`~/.loom/mirrors/<slug>/`) only for the repositories it just added — never a
+  sweep over those registered before — and a repository a sibling seat already
+  refreshed in the same pass is not fetched again. A bad binding fails alone;
+  an absent account fails every due binding and keeps its early retry. The
+  daemon log's `registered N repositories in one batch` line splits
+  container/primary-prepare time from host-mirror time. No budget knob exists.
 - Removing a binding **deletes nothing**. While the account still has at least
   one binding, any registered repository no binding declares is WARNed once per
   distinct set as drift and retained.
