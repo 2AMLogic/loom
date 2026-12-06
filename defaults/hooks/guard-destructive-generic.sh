@@ -2227,7 +2227,7 @@ function qsplit(s, join_lines_only, multiline_ops,   out) {
         out = qsplit_walk(s, join_lines_only, multiline_ops, 0)
     return out
 }
-function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, ansic) {
+function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, ansic, ansic_all) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
@@ -2254,6 +2254,7 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
             qc = c
             ci = 0
             scanfrom = i + 1
+            ansic_all = 1   # stays 1 only if EVERY chained pass was a dollar-quoted span (#16885)
             while (1) {
                 # ANSI-C (#16844): the span opening at scanfrom - 1 is
                 # dollar-quoted when the byte before its quote is an UNESCAPED
@@ -2265,6 +2266,7 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
                     for (bk = scanfrom - 3; bk >= 1 && C[bk] == "\\"; bk--) bs++
                     if (bs % 2 == 0) ansic = 1
                 }
+                if (!ansic) ansic_all = 0
                 ci = 0
                 for (j = scanfrom; j <= n; j++) {
                     if (C[j] != qc) continue
@@ -2337,7 +2339,9 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
-            if (join_lines_only || !has_live_subst(inner)) {
+            # A recognised ANSI-C span is inert to bash: `$(`, backticks and `;` inside
+            # it are literal data (#16885), so it never needs the live-subst test.
+            if (join_lines_only || ansic_all || !has_live_subst(inner)) {
                 # Joining lines preserves the entire span. During segmentation,
                 # only an inert span keeps its separators literal. Either way
                 # the span is one verbatim run.
@@ -3231,13 +3235,34 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # returns the pre-fix length. A quote left open AFTER a closed value is not
 # detected here; the remainder then simply reaches the caller'"'"'s command
 # scan, which can only add a decision, never remove one.
-function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq) {
+# ma_open_at_end(seg, from) -- 1 when a quote opened at or after `from` is
+# still open at the end of `seg` (plain, double or dollar-quoted), else 0.
+function ma_open_at_end(seg, from,   n, i, c, mode) {
+    n = length(seg); mode = 0; i = from
+    while (i <= n) {
+        c = substr(seg, i, 1)
+        if (mode == 0) {
+            if (c == "\\") { i += 2; continue }
+            if (c == SQ) mode = 1
+            else if (c == DQ) mode = 2
+            else if (c == "$" && substr(seg, i + 1, 1) == SQ) { mode = 3; i++ }
+        } else if (mode == 1) { if (c == SQ) mode = 0 }
+        else if (mode == 3) {
+            if (c == "\\") { i += 2; continue }
+            if (c == SQ) mode = 0
+        } else { if (c == "\\") { i += 2; continue } if (c == DQ) mode = 0 }
+        i++
+    }
+    return mode != 0
+}
+function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq, used3) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
     valeq = RSTART + RLENGTH   # first byte of the value
     # Two passes, ANSI-C model on then (only if needed) off; see above.
     for (ansic = 1; ansic >= 0; ansic--) {
         i = valeq
+        used3 = 0
         mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C $'"'"'…'"'"'
         while (i <= n) {
             c = substr(seg, i, 1)
@@ -3253,7 +3278,7 @@ function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq) {
                 if (ansic && c == "$" && i < n && substr(seg, i + 1, 1) == SQ) {
                     bs = 0
                     for (bk = i - 1; bk >= 1 && substr(seg, bk, 1) == "\\"; bk--) bs++
-                    if (bs % 2 == 0) { mode = 3; i += 2; continue }
+                    if (bs % 2 == 0) { mode = 3; used3 = 1; i += 2; continue }
                 }
                 if (c == " " || c == "\t") break
                 i++
@@ -3277,7 +3302,13 @@ function match_assignword(seg,   n, i, c, mode, bk, bs, ansic, valeq) {
         }
         # Still in mode 3 at the end of `seg`: the dollar-quoted value never
         # closed -- repeat with the model off. Anything else is final.
-        if (mode != 3 || !ansic) break
+        if (mode == 3 && ansic) continue
+        # A closed dollar-quoted value followed by a LATER argument that leaves
+        # a quote open (#16885): bash reads an unfinished command and runs
+        # nothing, and the pre-fix walk consumed the whole segment. Keep that
+        # length by repeating with the model off.
+        if (ansic && used3 && i <= n && ma_open_at_end(seg, i)) continue
+        break
     }
     while (i <= n && (substr(seg, i, 1) == " " || substr(seg, i, 1) == "\t")) i++
     return i - 1

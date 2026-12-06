@@ -584,6 +584,14 @@ assert_deny "cp-mv-continuation (bc) CONTROL: an ANSI-C span with NO escaped quo
 assert_allow "cp-mv-continuation (bd) SAFETY: a ; and a catastrophic phrase that are DATA inside one \$'…' span -> allow" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b; psql -c ${BS1}${SQC}DROP TABLE t${BS1}${SQC}${SQC}" "$TEST_REPO"
 
+# --- (bg)/(bh) FALSE POSITIVE REMOVED (#16885): a recognised ANSI-C span is
+# inert to bash, so a `$(...)` or backtick inside it is literal data and must
+# not make the `;` separators inside the span live. Both spellings.
+assert_allow "cp-mv-continuation (bg) SAFETY: literal ; and \$(…) inside one \$'…' span (escaped quote) stay inert -> allow" \
+    "printf ${SQC}%s${BS1}n${SQC} ${DOL}${SQC}Docs; psql -c DROP TABLE t; don${BS1}${SQC}t expand ${DOL}(example)${SQC}" "$TEST_REPO"
+assert_allow "cp-mv-continuation (bh) SAFETY: literal ; and backtick text inside one \$'…' span (escaped quote) stay inert -> allow" \
+    "printf ${SQC}%s${BS1}n${SQC} ${DOL}${SQC}Docs; psql -c DROP TABLE t; don${BS1}${SQC}t expand \`example\`${SQC}" "$TEST_REPO"
+
 # --- (be) UNCHANGED-VERDICT PIN, genuinely unterminated: no `'` ever closes
 # the ANSI-C span (bash reports "unexpected EOF" and runs NOTHING). The
 # closer scan must not borrow a later quote to end the span and then go on to

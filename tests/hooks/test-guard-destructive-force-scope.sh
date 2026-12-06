@@ -1071,6 +1071,14 @@ assert_ask_reason_matches "force-op ANSI-C (k) PIN: unterminated \$'…\\' value
     "targets protected branch" \
     "$FS_WT"
 
+# --- (l) UNCHANGED-VERDICT PIN (#16885): the ANSI-C value closes normally, but
+# a LATER argument leaves a quote open, so bash runs nothing. Pre-fix verdict
+# (the whole segment taken as one assignment) was allow; match_assignword()
+# must repeat its walk with the ANSI-C model off rather than ask.
+assert_allow "force-op ANSI-C (l) PIN: closed \$'…\\'…' value then a later unfinished quote -- unrunnable by bash, verdict unchanged -> allow" \
+    "X=${FS_DOL}${FS_SQC}a${FS_BS1}${FS_SQC}b${FS_SQC} git -C \"$FORCE_6077_REPO\" reset --hard HEAD~1 \"unfinished" \
+    "$FS_WT"
+
 rm -rf "$FORCE_6077_REPO"
 
 # Clean up force-scope temp repos.
