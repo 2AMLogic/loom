@@ -1,43 +1,16 @@
-//! Bound Codex per-profile session history (#12966).
+//! Measure Codex rollout history across machine-level profiles (#12966).
 //!
-//! Codex appends one rollout JSONL per session under
-//! `<profile>/sessions/<YYYY>/<MM>/<DD>/` and never expires it, so registered,
-//! session-managed profiles under the machine-level Codex profile root grow
-//! without bound (7.7 GB over 7 profiles, 71% of it `sessions/`). Codex has no
-//! native retention setting (`codex --help` offers only `archive`/`delete` of
-//! individual sessions), so this pass deletes rollout files older than a
-//! retention floor and then the date directories it emptied.
+//! The reaper tick counts old `rollout-*.jsonl` files in `sessions/` and
+//! `archived_sessions/`. Shared history trees count once. The walker skips
+//! hidden directories, symlinks inside a tree, and history targets outside
+//! the profile root and the default Codex home.
 //!
-//! Deliberately narrow:
+//! The enable switch defaults to off. An explicit opt-in reports a refusal
+//! until the daemon can verify an S3 archive copy for each rollout. Both
+//! settings preserve all files and directories.
 //!
-//! * Only `rollout-*.jsonl` files inside `sessions/` and `archived_sessions/`
-//!   are ever deleted. `auth.json`, `config.toml`, `hooks.json`,
-//!   `.loom-profile.json`, `.session-managed.json`, `thread_history_1.sqlite`
-//!   and every dot-dir are never visited (compacting the thread-history db is
-//!   a product decision, out of scope).
-//! * Pooled profiles symlink `sessions/` to the default profile's tree. Each
-//!   history dir is resolved to its real target and pruned once; a target
-//!   outside the profile root and the default Codex home is skipped, and a
-//!   symlink met *inside* a tree is never followed.
-//! * Age floor (default 30 days) is far above the longest sweep, so a live
-//!   sweep or `--resume` keeps its rollout.
-//!
-//! **Opt-in** (operator ruling 2026-11-16): a deleted rollout cannot be
-//! restored by a revert, so nothing is deleted until a host turns the pass on.
-//! While it is off, the pass only *measures* — at most once per reaper tick it
-//! logs how many rollout files are older than the floor and how many bytes
-//! they hold, so an operator can see what enabling it would remove.
-//!
-//! Config precedence **env > config > default**, and the config tier is
-//! **host-scoped only**: the private defaults file, the per-repo fleet tier
-//! (`.loom-local/fleet-repo.json`) and the host-local override
-//! (`.loom-local/local.json`), never the repo-committed
-//! `.loom/config.json` / `.loom-project/project.json` — the pass is
-//! machine-level (one profile root shared by every registered repo), so a
-//! repo-committed key must not switch host-wide deletion on. Keys:
-//! `LOOM_CODEX_SESSION_REAPER` / `autonomous.codexSessionReaper.enabled`
-//! (default **off**) and `LOOM_CODEX_SESSION_RETENTION_DAYS` /
-//! `autonomous.codexSessionReaper.retentionDays` (default 30).
+//! Environment variables override host-scoped configuration for both the
+//! enable switch and the measurement age (default 30 days).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -57,7 +30,7 @@ const HISTORY_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
 /// [`read_config`]) consumed here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexSessionReaperConfig {
-    /// `autonomous.codexSessionReaper.enabled` (default **false**: opt-in).
+    /// Whether the host has requested deletion (default false).
     pub enabled: Option<bool>,
     /// `autonomous.codexSessionReaper.retentionDays` (default 30, must be > 0).
     pub retention_days: Option<u64>,
@@ -67,8 +40,7 @@ pub struct CodexSessionReaperConfig {
 /// defaults file, the per-repo fleet tier (`.loom-local/fleet-repo.json`)
 /// and the host-local override (`.loom-local/local.json`) — never the
 /// repo-committed `.loom/config.json` / `.loom-project/project.json`. The
-/// pass is machine-level, so a repo-committed key must not turn host-wide
-/// deletion on. Soft-fails every field to `None`.
+/// measurement covers machine-level profiles. Missing fields resolve to `None`.
 #[must_use]
 pub fn read_config(repo_root: &Path) -> CodexSessionReaperConfig {
     let effective = read_host_scoped_config(repo_root);
@@ -89,8 +61,7 @@ pub fn read_config(repo_root: &Path) -> CodexSessionReaperConfig {
 /// [`config_resolver::resolve_effective_config`]: private defaults <
 /// per-repo fleet tier < host-local override, with the repo-committed tiers
 /// (`.loom/config.json`, `.loom-project/project.json`) deliberately absent —
-/// the delete decision this feeds is machine-level, and a tracked repo
-/// config must not make it for every host that registers the repo.
+/// these settings apply to history shared by all registered repositories.
 #[must_use]
 fn read_host_scoped_config(repo_root: &Path) -> serde_json::Value {
     use crate::config_resolver::{
@@ -107,7 +78,7 @@ fn read_host_scoped_config(repo_root: &Path) -> serde_json::Value {
     effective
 }
 
-/// Resolve whether the pass deletes — env > config > default(**false**).
+/// Resolve whether the host requested deletion (default off).
 #[must_use]
 pub fn resolve_enabled(config: &CodexSessionReaperConfig) -> bool {
     let env = std::env::var(CODEX_SESSION_REAPER_ENABLE_ENV).ok();
@@ -136,20 +107,13 @@ pub fn resolve_retention_days(config: &CodexSessionReaperConfig) -> u64 {
         .unwrap_or(DEFAULT_RETENTION_DAYS)
 }
 
-/// What one pass did.
+/// Rollout history observed in one measurement pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CodexSessionReapOutcome {
-    /// Rollout files deleted.
-    pub files_removed: usize,
-    /// Bytes those files held.
-    pub bytes_reclaimed: u64,
-    /// Rollout files older than the floor that were found and left in place
-    /// (a measure-only pass, or a delete that failed).
+    /// Rollout files older than the measurement floor.
     pub files_eligible: usize,
-    /// Bytes those left-in-place files hold.
+    /// Bytes held by those files.
     pub bytes_eligible: u64,
-    /// Emptied date directories removed.
-    pub dirs_removed: usize,
     /// History dirs skipped because their real target is outside the allowed roots.
     pub skipped_outside_root: usize,
 }
@@ -161,90 +125,34 @@ fn is_rollout(name: &str) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
 }
 
-/// Walk `dir` (a real, non-symlink directory); returns true when it is left
-/// empty. With `delete` false nothing on disk is changed: old rollouts are
-/// only counted into `files_eligible` / `bytes_eligible`.
-fn prune_tree(
-    dir: &Path,
-    cutoff: SystemTime,
-    delete: bool,
-    out: &mut CodexSessionReapOutcome,
-) -> bool {
+/// Count old rollouts without following symlinks inside the history tree.
+fn measure_tree(dir: &Path, cutoff: SystemTime, out: &mut CodexSessionReapOutcome) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+        return;
     };
-    let mut empty = true;
     for entry in entries.flatten() {
-        let path = entry.path();
-        // `DirEntry::file_type` does not follow symlinks: a symlink is neither
-        // a dir nor a file here, so it is left alone and keeps `dir` non-empty.
-        let Ok(ft) = entry.file_type() else {
-            empty = false;
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
-            if prune_tree(&path, cutoff, delete, out)
-                && delete
-                && std::fs::remove_dir(&path).is_ok()
-            {
-                out.dirs_removed += 1;
-            } else if path.exists() {
-                empty = false;
+        let name = entry.file_name();
+        if kind.is_dir() && !name.to_string_lossy().starts_with('.') {
+            measure_tree(&entry.path(), cutoff, out);
+        } else if kind.is_file() && is_rollout(&name.to_string_lossy()) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.modified().is_ok_and(|t| t < cutoff) {
+                out.files_eligible += 1;
+                out.bytes_eligible += meta.len();
             }
-        } else if ft.is_file() && is_rollout(&entry.file_name().to_string_lossy()) {
-            let meta = entry.metadata().ok();
-            let old = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .is_some_and(|t| t < cutoff);
-            let len = meta.map_or(0, |m| m.len());
-            if old && delete && std::fs::remove_file(&path).is_ok() {
-                out.files_removed += 1;
-                out.bytes_reclaimed += len;
-            } else {
-                if old {
-                    out.files_eligible += 1;
-                    out.bytes_eligible += len;
-                }
-                empty = false;
-            }
-        } else {
-            empty = false;
         }
     }
-    empty
 }
 
-/// Prune rollout history older than `cutoff` across every profile under
-/// `profile_root`. `default_home` is the default Codex home that pooled
-/// profiles symlink their history to; real targets must live under it or
-/// under `profile_root`.
-#[must_use]
-pub fn prune_profiles(
-    profile_root: &Path,
-    default_home: Option<&Path>,
-    cutoff: SystemTime,
-) -> CodexSessionReapOutcome {
-    scan_profiles(profile_root, default_home, cutoff, true)
-}
-
-/// Measure-only twin of [`prune_profiles`]: the same walk, the same symlink
-/// and allowed-roots rules, but nothing is deleted. The rollouts a real pass
-/// would remove are reported in `files_eligible` / `bytes_eligible`.
+/// Measure each distinct history tree under the profile root or default Codex home.
 #[must_use]
 pub fn measure_profiles(
     profile_root: &Path,
     default_home: Option<&Path>,
     cutoff: SystemTime,
-) -> CodexSessionReapOutcome {
-    scan_profiles(profile_root, default_home, cutoff, false)
-}
-
-fn scan_profiles(
-    profile_root: &Path,
-    default_home: Option<&Path>,
-    cutoff: SystemTime,
-    delete: bool,
 ) -> CodexSessionReapOutcome {
     let mut out = CodexSessionReapOutcome::default();
     let Ok(root) = profile_root.canonicalize() else {
@@ -269,13 +177,23 @@ fn scan_profiles(
             if !real.is_dir() {
                 continue;
             }
-            if !allowed.iter().any(|a| real.starts_with(a)) {
+            let mut relative_paths = allowed
+                .iter()
+                .filter_map(|a| real.strip_prefix(a).ok())
+                .peekable();
+            if relative_paths.peek().is_none() {
                 out.skipped_outside_root += 1;
                 continue;
             }
-            if seen.insert(real.clone()) {
-                // The tree root itself is kept, even when emptied.
-                prune_tree(&real, cutoff, delete, &mut out);
+            // A top-level history symlink can also point into a hidden directory.
+            // Check below the allowed root, since the default Codex home is itself hidden.
+            let visible = relative_paths.any(|relative| {
+                relative
+                    .iter()
+                    .all(|part| !part.to_string_lossy().starts_with('.'))
+            });
+            if visible && seen.insert(real.clone()) {
+                measure_tree(&real, cutoff, &mut out);
             }
         }
     }
@@ -289,28 +207,24 @@ fn default_codex_home() -> Option<PathBuf> {
     }
 }
 
-/// Cutoff `days` in the past, or `None` when that cannot be represented:
-/// `days * 86_400` wraps for values from ~2.1e14 (release builds carry no
-/// overflow checks, wrapping the cutoff to just before **now**, which would
-/// delete recent rollouts), and from ~1.1e14 the `SystemTime` subtraction
-/// itself panics. A floor that overflows fails closed — the caller skips
-/// the pass.
+/// Skip measurement when the age floor cannot be represented.
 fn cutoff_from_days(now: SystemTime, days: u64) -> Option<SystemTime> {
     let secs = days.checked_mul(86_400)?;
     now.checked_sub(Duration::from_secs(secs))
 }
 
-/// Run one pass for the tick of `root`, gated by that repo's config. The
-/// profile root is machine-level, so the pass is idempotent across roots.
-///
-/// Enabled: delete rollouts older than the floor. Disabled (the default):
-/// delete nothing, and report what enabling it would remove. `reported` is the
-/// caller's per-tick flag: the disabled report is machine-level too, so it is
-/// made at most once per tick however many registered roots there are.
+/// Report old rollout counts and bytes once per tick across registered roots.
+/// An explicit deletion request is refused until archive verification exists.
 pub async fn reap_codex_sessions_for(root: &Path, reported: &mut bool) {
     let config = read_config(root);
-    let enabled = resolve_enabled(&config);
-    if !enabled && *reported {
+    if resolve_enabled(&config) {
+        log::warn!(
+            "codex_session_reaper: deletion requested for {}. Refusing deletion until an S3 \
+             archive copy can be verified for each rollout.",
+            root.display()
+        );
+    }
+    if *reported {
         return;
     }
     let Some(profile_root) = crate::tokens_pool::paths::codex_profile_root() else {
@@ -327,35 +241,21 @@ pub async fn reap_codex_sessions_for(root: &Path, reported: &mut bool) {
     };
     let default_home = default_codex_home();
     let joined = tokio::task::spawn_blocking(move || {
-        scan_profiles(&profile_root, default_home.as_deref(), cutoff, enabled)
+        measure_profiles(&profile_root, default_home.as_deref(), cutoff)
     })
     .await;
-    // A tick that pruned or measured has nothing more to report.
-    *reported = true;
     match joined {
-        Ok(o) if enabled && (o.files_removed > 0 || o.skipped_outside_root > 0) => log::info!(
-            "codex_session_reaper: removed {} rollout(s) ({} bytes), {} empty dir(s); \
-             skipped {} history dir(s) outside the profile root (retention {days}d)",
-            o.files_removed,
-            o.bytes_reclaimed,
-            o.dirs_removed,
-            o.skipped_outside_root
-        ),
-        Ok(_) if enabled => log::debug!("codex_session_reaper: nothing to prune"),
-        Ok(o) if o.files_eligible > 0 => log::info!(
-            "codex_session_reaper: disabled, nothing deleted; enabling it would remove {} \
-             rollout(s) ({} bytes) older than {days}d ({} history dir(s) outside the profile \
-             root would be skipped). Opt in with {CODEX_SESSION_REAPER_ENABLE_ENV}=1 or \
-             autonomous.codexSessionReaper.enabled=true in a host-scoped tier \
-             (.loom-local/local.json, .loom-local/fleet-repo.json or the private defaults)",
-            o.files_eligible,
-            o.bytes_eligible,
-            o.skipped_outside_root
-        ),
-        Ok(_) => log::debug!(
-            "codex_session_reaper: disabled, nothing deleted; no rollout older than {days}d"
-        ),
-        Err(e) => log::error!("codex_session_reaper: pass panicked ({e}); continuing"),
+        Ok(out) => {
+            *reported = true;
+            log::info!(
+                "codex_session_reaper: measured {} rollout(s) ({} bytes) older than {days}d. \
+                 Skipped {} history dir(s) outside the allowed roots.",
+                out.files_eligible,
+                out.bytes_eligible,
+                out.skipped_outside_root
+            );
+        }
+        Err(e) => log::error!("codex_session_reaper: pass failed ({e})"),
     }
 }
 
@@ -389,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn prunes_old_keeps_new_and_protected_files() {
+    fn counts_only_old_rollouts_and_preserves_protected_files() {
         let tmp = tempfile::tempdir().unwrap();
         let prof = tmp.path().join("alice");
         let day = prof.join("sessions/2026/01/02");
@@ -413,10 +313,10 @@ mod tests {
         let dotfile = rollout(&dot, "rollout-c.jsonl", 365);
         let other = rollout(&prof.join("sessions"), "notes.txt", 365);
 
-        let out = prune_profiles(tmp.path(), None, cutoff());
-        assert_eq!(out.files_removed, 1);
-        assert!(!old.exists());
-        assert!(!prof.join("sessions/2026/01").exists(), "emptied date dirs removed");
+        let out = measure_profiles(tmp.path(), None, cutoff());
+        assert_eq!(out.files_eligible, 1);
+        assert!(old.exists());
+        assert!(day.is_dir());
         assert!(new.exists() && dotfile.exists() && other.exists());
         for (p, f) in protected {
             assert_eq!(fs::read_to_string(p).unwrap(), f);
@@ -426,19 +326,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_sessions_pruned_once_at_real_target() {
+    fn symlinked_sessions_measured_once_at_real_target() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("profiles");
-        let default_home = tmp.path().join("dot-codex");
+        let default_home = tmp.path().join(".codex");
         let old = rollout(&default_home.join("sessions/2026/01/01"), "rollout-x.jsonl", 90);
         for p in ["alice", "bob"] {
             fs::create_dir_all(root.join(p)).unwrap();
             symlink(default_home.join("sessions"), root.join(p).join("sessions")).unwrap();
         }
-        let out = prune_profiles(&root, Some(&default_home), cutoff());
-        assert_eq!(out.files_removed, 1);
-        assert!(!old.exists());
+        let out = measure_profiles(&root, Some(&default_home), cutoff());
+        assert_eq!(out.files_eligible, 1);
+        assert!(old.exists());
     }
 
     #[cfg(unix)]
@@ -451,8 +351,8 @@ mod tests {
         let old = rollout(&elsewhere.join("sessions"), "rollout-x.jsonl", 90);
         fs::create_dir_all(root.join("alice")).unwrap();
         symlink(elsewhere.join("sessions"), root.join("alice/sessions")).unwrap();
-        let out = prune_profiles(&root, None, cutoff());
-        assert_eq!(out.files_removed, 0);
+        let out = measure_profiles(&root, None, cutoff());
+        assert_eq!(out.files_eligible, 0);
         assert_eq!(out.skipped_outside_root, 1);
         assert!(old.exists());
     }
@@ -467,14 +367,15 @@ mod tests {
         let victim = rollout(&outside, "rollout-v.jsonl", 90);
         fs::create_dir_all(root.join("alice/sessions")).unwrap();
         symlink(&outside, root.join("alice/sessions/link")).unwrap();
-        let _ = prune_profiles(&root, None, cutoff());
+        let out = measure_profiles(&root, None, cutoff());
+        assert_eq!(out.files_eligible, 0);
         assert!(victim.exists());
     }
 
     #[test]
-    fn missing_root_prunes_nothing() {
+    fn missing_root_measures_nothing() {
         let tmp = tempfile::tempdir().unwrap();
-        let out = prune_profiles(&tmp.path().join("nope"), None, cutoff());
+        let out = measure_profiles(&tmp.path().join("nope"), None, cutoff());
         assert_eq!(out, CodexSessionReapOutcome::default());
     }
 
@@ -522,21 +423,32 @@ mod tests {
         out
     }
 
-    #[test]
-    fn default_configuration_deletes_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let prof = tmp.path().join("alice");
-        rollout(&prof.join("sessions/2026/01/02"), "rollout-a.jsonl", 90);
-        rollout(&prof.join("archived_sessions/2025/12/31"), "rollout-b.jsonl", 400);
-        let before = listing(tmp.path());
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tick_preserves_rollouts_and_directories_even_with_explicit_opt_in() {
+        use crate::env_test_support::EnvGuard;
+        use crate::tokens_pool::profile_root_env::ProfileRootEnv;
 
-        // The pass exactly as `reap_codex_sessions_for` runs it with nothing
-        // configured: no env var, no config key.
-        let delete = resolve_enabled_from(None, &CodexSessionReaperConfig::default());
-        let out = scan_profiles(tmp.path(), None, cutoff(), delete);
-
-        assert_eq!(listing(tmp.path()), before, "nothing on disk changed");
-        assert_eq!((out.files_removed, out.bytes_reclaimed, out.dirs_removed), (0, 0, 0));
+        let repo = tempfile::tempdir().unwrap();
+        let profiles = tempfile::tempdir().unwrap();
+        let _profiles = ProfileRootEnv::set(profiles.path());
+        let _days = EnvGuard::set(CODEX_SESSION_RETENTION_DAYS_ENV, "30");
+        for history in HISTORY_DIRS {
+            let tree = profiles.path().join("alice").join(history);
+            rollout(&tree.join("2026/01/02"), "rollout-unarchived.jsonl", 90);
+            fs::create_dir_all(tree.join("2026/01/03")).unwrap();
+        }
+        let before = listing(profiles.path());
+        for enabled in [None, Some("1")] {
+            let _setting = match enabled {
+                Some(value) => EnvGuard::set(CODEX_SESSION_REAPER_ENABLE_ENV, value),
+                None => EnvGuard::clear(&[CODEX_SESSION_REAPER_ENABLE_ENV]),
+            };
+            let mut reported = false;
+            reap_codex_sessions_for(repo.path(), &mut reported).await;
+            assert!(reported);
+            assert_eq!(listing(profiles.path()), before, "enable switch {enabled:?}");
+        }
     }
 
     #[test]
@@ -545,6 +457,8 @@ mod tests {
         let prof = tmp.path().join("alice");
         let old_a = rollout(&prof.join("sessions/2026/01/02"), "rollout-a.jsonl", 90);
         let old_b = rollout(&prof.join("archived_sessions/2025/12/31"), "rollout-b.jsonl", 400);
+        rollout(&prof.join("sessions/.hold"), "rollout-hidden.jsonl", 90);
+        rollout(&prof.join("archived_sessions/2025/.hold/01"), "rollout-hidden.jsonl", 400);
         fs::write(&old_b, b"0123456789").unwrap();
         age(&old_b, 400);
         rollout(&prof.join("sessions/2026/10/20"), "rollout-new.jsonl", 1);
@@ -554,18 +468,10 @@ mod tests {
         let out = measure_profiles(tmp.path(), None, cutoff());
 
         assert_eq!(listing(tmp.path()), before, "nothing on disk changed");
-        assert_eq!((out.files_removed, out.bytes_reclaimed, out.dirs_removed), (0, 0, 0));
-        // Only the two old rollouts are reported: not the new one, not notes.txt.
+        // The two visible old rollouts account for the entire report.
         assert_eq!(out.files_eligible, 2);
         let expect = fs::metadata(&old_a).unwrap().len() + fs::metadata(&old_b).unwrap().len();
         assert_eq!(out.bytes_eligible, expect);
-
-        // The report matches what enabling it then removes.
-        let pruned = prune_profiles(tmp.path(), None, cutoff());
-        assert_eq!(pruned.files_removed, out.files_eligible);
-        assert_eq!(pruned.bytes_reclaimed, out.bytes_eligible);
-        assert_eq!(pruned.files_eligible, 0);
-        assert!(!old_a.exists() && !old_b.exists());
     }
 
     #[cfg(unix)]
@@ -574,7 +480,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("profiles");
-        let default_home = tmp.path().join("dot-codex");
+        let default_home = tmp.path().join(".codex");
         let elsewhere = tmp.path().join("elsewhere");
         let shared = rollout(&default_home.join("sessions/2026/01/01"), "rollout-x.jsonl", 90);
         let outside = rollout(&elsewhere.join("sessions"), "rollout-y.jsonl", 90);
@@ -582,6 +488,9 @@ mod tests {
             fs::create_dir_all(root.join(p)).unwrap();
             symlink(default_home.join("sessions"), root.join(p).join("sessions")).unwrap();
         }
+        let hidden = default_home.join(".hold");
+        rollout(&hidden, "rollout-hidden.jsonl", 90);
+        symlink(&hidden, root.join("alice/archived_sessions")).unwrap();
         fs::create_dir_all(root.join("carol")).unwrap();
         symlink(elsewhere.join("sessions"), root.join("carol/sessions")).unwrap();
 
@@ -593,36 +502,36 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn retention_defaults() {
         let cfg = CodexSessionReaperConfig::default();
-        if std::env::var(CODEX_SESSION_RETENTION_DAYS_ENV).is_err() {
-            assert_eq!(resolve_retention_days(&cfg), DEFAULT_RETENTION_DAYS);
-            let cfg = CodexSessionReaperConfig {
-                enabled: None,
-                retention_days: Some(7),
-            };
-            assert_eq!(resolve_retention_days(&cfg), 7);
-        }
+        let _env = crate::env_test_support::EnvGuard::clear(&[CODEX_SESSION_RETENTION_DAYS_ENV]);
+        assert_eq!(resolve_retention_days(&cfg), DEFAULT_RETENTION_DAYS);
+        let cfg = CodexSessionReaperConfig {
+            retention_days: Some(7),
+            ..cfg
+        };
+        assert_eq!(resolve_retention_days(&cfg), 7);
     }
 
-    /// A retention floor that cannot be represented fails closed: no cutoff,
-    /// so the pass is skipped instead of wrapping to "delete everything
-    /// recent" (release builds have no overflow checks).
+    /// Unrepresentable age floors skip the report.
     #[test]
     fn retention_overflow_fails_closed() {
         let now = SystemTime::now();
         assert_eq!(cutoff_from_days(now, 30), now.checked_sub(Duration::from_secs(30 * 86_400)));
         // `days * 86_400` overflows u64.
         assert_eq!(cutoff_from_days(now, u64::MAX), None);
-        // The product fits u64 but lands before the UNIX epoch.
-        assert_eq!(cutoff_from_days(now, 10_u64.pow(15)), None);
+        // Subtraction can also overflow on platforms with a narrower time range.
+        let days = u64::MAX / 86_400;
+        assert_eq!(
+            cutoff_from_days(now, days),
+            now.checked_sub(Duration::from_secs(days * 86_400))
+        );
     }
 
-    /// Repo-committed tiers must not steer a machine-level delete: only the
-    /// host-scoped tiers (private defaults, fleet tier, `.loom-local`) are
-    /// consulted for this block.
+    /// Only host-scoped tiers supply settings for shared rollout history.
     #[test]
-    fn repo_committed_config_cannot_enable_host_wide_deletion() {
+    fn repo_committed_config_is_ignored_for_shared_history() {
         let tmp = tempfile::tempdir().unwrap();
         for rel in [".loom/config.json", ".loom-project/project.json"] {
             let p = tmp.path().join(rel);
