@@ -2589,7 +2589,12 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #                    cd sits behind a grouping / conditional / wrapper prefix
 #                    (`(`, `{`, `!`, if/then/elif/else, while/until/do, time,
 #                    builtin, command) whose scope or execution this
-#                    control-flow-insensitive scan cannot follow.
+#                    control-flow-insensitive scan cannot follow -- or a
+#                    pushd / popd sits behind one of those prefixes other
+#                    than builtin / command (#16989). CDW_STACK is then 1:
+#                    the shell DIRECTORY STACK may have changed as well, so
+#                    a tracker that keeps its own copy of the stack must
+#                    stop trusting it.
 #         ""         not a directory change.
 #
 # Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
@@ -2607,7 +2612,10 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
 # modelled by these trackers (repo#601). extract_write_targets() keeps its own
 # #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
-# calls this recognizer, so a grouped cd it already tracks stays tracked.
+# calls this recognizer, so a grouped cd it already tracks stays tracked. A
+# pushd / popd that is the first word of a segment is tracked by that scan
+# alone; one behind a prefix word is followed by none of them and answers
+# "unknown" here (#16989), exactly like the cd behind it.
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -2663,9 +2671,11 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
     return out
 }
-function cd_word_class(toks, m, start,   j, w, pre, cls) {
+function cd_word_class(toks, m, start,   j, w, pre, ctl, cls) {
     CDW_IDX = 0
+    CDW_STACK = 0
     pre = 0
+    ctl = 0
     j = start
     while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
     while (j <= m) {
@@ -2676,6 +2686,10 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
             w == "else" || w == "do" || w == "while" || w == "until" || \
             w == "time" || w == "builtin" || w == "command") {
             pre = 1
+            # ctl: a prefix that may skip or repeat the command, or hide it
+            # from this scan (#16989). builtin / command run the NAMED
+            # builtin unconditionally (#16962).
+            if (w != "builtin" && w != "command") ctl = 1
             j++
             if (w == "time" && j <= m && toks[j] == "-p") j++
             if (w == "command") {
@@ -2695,6 +2709,17 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
     cls = cmdword_static(w)
     if (CMDW_UNKNOWN) return "unknown"
+    # A pushd / popd behind a control-flow prefix word (#16989): bash runs
+    # the builtin and moves the shell where this scan cannot follow, and it
+    # edits the directory stack on the way. The cwd is unknown from here,
+    # and a tracker keeping its own copy of the stack can no longer trust
+    # it (CDW_STACK). At the command position with no such prefix the word
+    # is no cd: "" as before, leaving it to the #12082 pushd / popd arms of
+    # _extract_write_targets_scan.
+    if (cls == "pushd" || cls == "popd") {
+        if (ctl) { CDW_STACK = 1; return "unknown" }
+        return ""
+    }
     if (cls != "cd") return ""
     if (pre) return "unknown"
     CDW_IDX = j
@@ -2907,9 +2932,12 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
 # already stripped; whitespace inside quotes masked by mask_ws() when the
 # caller has it, raw otherwise). Same result as cd_word_class(); the words
 # from the command word on are left in the global CT[] (unmasked), so for "cd"
-# the argument is CT[CDW_IDX + 1].
+# the argument is CT[CDW_IDX + 1]. CDW_STACK is reset here too: the early
+# returns below never reach cd_word_class(), and a caller must not read a
+# stale value from an earlier segment (#16989).
 function cd_seg_class(mseg,   off, cm, j) {
     split("", CT)
+    CDW_STACK = 0
     off = skip_assign_words(mseg)
     if (off > length(mseg)) return ""
     cm = split(substr(mseg, off), CT, /[ \t]+/)
@@ -11955,6 +11983,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        pd_poisoned = 0                              # #16989: pd_stack no longer mirrors the shell own
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12094,6 +12123,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # skip_assign_words() does not.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
+            # A pushd / popd behind a prefix word may have edited the real
+            # directory stack too (#16989): pd_stack no longer mirrors it, so
+            # a later popd of this command can return anywhere. Not trusted
+            # again for the rest of the command (see the popd arm below).
+            if (pend_unknown && CDW_STACK) pd_poisoned = 1
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
             # `NAME=value` assignments in any ordinary shell assignment
@@ -12161,8 +12195,15 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mm = split(mseg, mtoks, /[ \t]+/)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
+            # Only while pd_stack is still the shell own: after a pushd / popd
+            # this scan could not follow (#16989, pd_poisoned) the entry a
+            # popd returns to cannot be known -- restoring a saved one would
+            # judge the next relative write against a directory the shell is
+            # not in -- so the cwd is unknown from the next segment on, for
+            # every later popd of this command, tracked pushds included.
             if (!testseg[i] && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                if (pd_poisoned) pend_unknown = 1
+                else if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -12170,7 +12211,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
             # token after it (cdtok, computed above). pushd keeps its own
-            # literal-word arm. An unprovable command word sets pend_unknown,
+            # literal-word arm; a pushd / popd behind a prefix word never
+            # reaches either arm, so the recognizer answers unknown for it
+            # (#16989). An unprovable command word sets pend_unknown,
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
@@ -13813,9 +13856,10 @@ if worktree_isolation_guard_enabled && \
         # -------------------------------------------------------------
         # Unknown cwd (repo#600). extract_write_targets() emits the
         # _LOOM_UNKNOWN_CWD sentinel as the cwd once a segment ran a command
-        # word it cannot resolve statically (c$()d, ${C:-c}d, $X, a glob) or
-        # a cd behind a conditional prefix: bash may have changed directory
-        # there, so a RELATIVE write after it lands somewhere this guard
+        # word it cannot resolve statically (c$()d, ${C:-c}d, $X, a glob), a
+        # cd behind a conditional prefix, or a pushd / popd behind a prefix
+        # word such as !, time, then or do (#16989): bash may have changed
+        # directory there, so a RELATIVE write after it lands somewhere this guard
         # cannot name -- possibly the main checkout, even when the previous
         # tracked cwd was /tmp or a proven mktemp directory. Fail closed for a
         # relative target; an absolute one, a `$NAME`-rooted one (judged by
@@ -13829,7 +13873,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a pushd / popd behind !, time or a control-flow keyword), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
