@@ -33,7 +33,7 @@ echo -e "${YELLOW}--- Process substitution body vs. write confinement (#16913) -
 # Measured from a `.loom-managed` worktree: `echo <(cp /tmp/src.txt <main>/f)`
 # ALLOWED while real bash wrote the file. extract_write_targets() now scans
 # one more text, the INNER VIEW: the command with every process substitution
-# body spliced out as a statement of its own, in place (`echo ; cp … ;`), so
+# body scanned as a subshell before its containing command, so
 # the body's first command becomes the command word of its own segment and is
 # judged exactly as the bare form is -- same cwd tracking, same same-command
 # variable resolution.
@@ -390,6 +390,21 @@ ps_allow_wt 'an assignment in a child leaves the caller variable available for a
     'D="@WT@"; cat <(D=/tmp; pwd); mkdir "$D/reports"'
 ps_allow_wt 'a sibling substitution inherits the caller variable' \
     'D="@WT@"; diff <(D=/tmp; pwd) <(mkdir "$D/reports")'
+
+ps_allow_wt 'a multi-source copy keeps its worktree destination after a substitution' \
+    'cp "@MAIN@/a" "@MAIN@/b" <(printf C) "@WT@/out/"'
+ps_allow_wt 'a target-directory copy keeps its final process substitution source' \
+    'cp -t "@WT@/out-t" "@MAIN@/a" <(printf C)'
+ps_allow_wt 'a nested copy keeps its destination after two process substitution sources' \
+    'cat <(cp "@MAIN@/a" "@MAIN@/b" <(printf C) <(printf D) "@WT@/out/")'
+ps_deny_names 'a copy checks its explicit target directory with a final descriptor source' \
+    'cp -t "@MAIN@/out-t" "@MAIN@/a" <(printf C)' "$PS_MAIN/out-t"
+ps_deny_names 'a nested copy checks its positional destination after a descriptor source' \
+    'cat <(cp "@WT@/a" <(printf C) "@MAIN@/out/")' "$PS_MAIN/out"
+ps_allow_wt 'an option-like backup suffix leaves the explicit target directory in effect' \
+    'cat <(cp -S -t --target-directory="@WT@/out" <(printf C) "@MAIN@/b")'
+ps_allow_wt 'after the option terminator a target-directory flag is an ordinary source' \
+    'cat <(cp "--" -t "@MAIN@/a" <(printf C) "@WT@/out/")'
 
 rm -rf "$PS_MAIN"
 

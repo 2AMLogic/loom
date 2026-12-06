@@ -5515,8 +5515,8 @@ dq_subst_span_text() {
 # text and handed `cp` a segment of its own.
 #
 # WHAT THIS DOES. procsub_inner_view() (below) returns the INNER VIEW: the same
-# text with every process substitution body spliced out as a statement of its
-# own, IN PLACE -- `echo <(cp a MAIN/f)` becomes `echo ; ( cp a MAIN/f ; ) ; :` -- and
+# text with each process substitution evaluated before its containing command.
+# For example, `cp a <(sort b) out/` becomes `( sort b ; ) ; cp a /dev/fd/0 out/`, and
 # extract_write_targets() scans it in an independent pass. The body's first
 # command is then the command word of its own segment and is judged exactly as
 # the bare form is. Because the body stays where bash runs it, it inherits
@@ -5524,8 +5524,7 @@ dq_subst_span_text() {
 # same command (`cd MAIN && echo <(cp a f)` is judged in MAIN) and
 # same-command variable resolution in source order (`D=MAIN; echo <(cp a
 # "$D/f")` resolves D). The #8035 / #16823 span passes extract a body and scan
-# it standalone, so neither reaches those; this pass does, by not extracting
-# anything.
+# it standalone, without that preceding command context.
 #
 # THE FIRST SCAN IS UNCHANGED. qsplit()'s output stays byte-for-byte what it
 # was: the default cut is also what surfaces an inner command that FOLLOWS an
@@ -5607,11 +5606,17 @@ function psb_keyword(C, i,    j, w) {
     for (j = i; j < i + 5 && C[j] ~ /^[a-z!{]$/; j++) w = w C[j]
     return (C[j] == "" || C[j] ~ /^[ \t\n;|&()<>]$/) ? w : ""
 }
+# Finish one output chunk, including the pending input run and any separator.
+function psb_chunk(s, C, a, b, suffix,   chunk) {
+    ob_run(s, C, a, b); ob_lit(suffix)
+    chunk = ob_done(); ob_reset()
+    return chunk
+}
 # psb_view(s, depth) -- the INNER VIEW of s (the shell-comment block above):
 # s with every `<( … )` / `>( … )` body spliced out as a statement of its own.
-# The body becomes a subshell group followed by a no-op for any remaining
-# arguments of the outer command. The first command in the body thus starts
-# its own segment. Keeping line breaks in place preserves heredoc boundaries.
+# Each body becomes a subshell group before its containing command. Keep one
+# descriptor path in the argument at the expansion site so the parent sees
+# its complete operand list, including attached text and sibling substitutions.
 # A heredoc body that is data for its sink comes back BLANKED (psb_blank)
 # and one fed to a shell is walked as its own program. Returns s UNCHANGED
 # when no body was spliced, or when a spliced body never closes; PSB_SPLITS
@@ -5624,10 +5629,10 @@ function psb_keyword(C, i,    j, w) {
 #   p  a substitution body  b  a backtick body     e  "${ … }"
 # Parens are counted in c, a and p. A `<(` / `>(` opens a substitution in
 # every code context but arithmetic, never inside single or double quotes.
-# Output goes through the ob_* buffer in input order; psb_view() saves and
-# restores that buffer around the nested walk of a heredoc body.
+# parts[] holds completed commands and groups. The ob_* buffer holds the
+# unfinished command; suspend it while walking a child or a heredoc body.
 # Per-character access is by ARRAY, never substr(str, i, 1) (#16267).
-function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx, sp, st, dep, hdn, hdd, hdsh, k, j, cur, to, trimmed, delim, closeat, body, run, popen, SQ, DQ, BT, so, sb, son, r, cases, phase, pattern_depth, cmdpos, newword, key, word) {
+function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx, sp, st, dep, hdn, hdd, hdsh, k, j, cur, to, trimmed, delim, closeat, body, run, popen, SQ, DQ, BT, so, sb, son, r, cases, phase, pattern_depth, cmdpos, newword, key, word, parts, np, prefix, pending) {
     if (depth > 8) return s
     n = split(s, C, "")
     if (n == 0) return s
@@ -5650,6 +5655,14 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
     while (i <= n) {
         c = C[i]
         ctx = st[sp]
+        # Commit completed commands. The output buffer then holds just the
+        # current command prefix, which can be suspended at a body opener.
+        if (ctx ~ /^[ucpb]$/ && (c == ";" ||
+            (c == "|" && C[i-1] != ">") ||
+            (c == "&" && C[i-1] !~ /^[<>]$/ && C[i+1] != ">"))) {
+            parts[++np] = psb_chunk(s, C, run, i + 1)
+            run = i + 1
+        }
         if (c == "\n") {
             if (ctx == "c" || ctx == "p") { cmdpos[sp] = 1; newword[sp] = 1 }
             # End of a line: the heredoc blocks opened on it start HERE, one
@@ -5657,7 +5670,6 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             cur = ln
             ln++
             i++
-            if (hdn == 0) continue
             for (k = 1; k <= hdn; k++) {
                 closeat = 0
                 for (j = cur + 1; j <= nl; j++) {
@@ -5690,6 +5702,10 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             to = cur + 1
             if (to <= nlt) { i = loff[to]; ln = to } else { i = n + 1 }
             hdn = 0
+            if (ctx ~ /^[ucpb]$/) {
+                parts[++np] = psb_chunk(s, C, run, i)
+                run = i
+            }
             continue
         }
         nx = (i < n) ? C[i + 1] : ""
@@ -5739,7 +5755,10 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             } else if ((phase[key] == "pattern" || phase[key] == "pattern-start") &&
                        c == ")" && dep[sp] == pattern_depth[key]) {
                 phase[key] = "arm"
-                if (ctx == "p") { ob_run(s, C, run, i); ob_lit(" ; "); run = i + 1 }
+                if (ctx == "p") {
+                    parts[++np] = psb_chunk(s, C, run, i, " ; ")
+                    run = i + 1
+                }
                 cmdpos[sp] = 1; newword[sp] = 1
                 i++; continue
             } else if (phase[key] == "arm" && c == ";" && (nx == ";" || nx == "&")) {
@@ -5815,7 +5834,12 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
         if ((ctx == "c" || ctx == "a" || ctx == "p") && c == "(") { dep[sp]++; i++; continue }
         if (c == ")" && (ctx == "c" || ctx == "a" || ctx == "p")) {
             if (dep[sp] > 0) { dep[sp]--; i++; continue }
-            if (ctx == "p") { ob_run(s, C, run, i); ob_lit(" ; ) ; : "); i++; run = i; sp--; popen--; continue }
+            if (ctx == "p") {
+                parts[++np] = psb_chunk(s, C, run, i, " ; ) ; ")
+                _oo = prefix[popen]; _ob = pending[popen]; _obn = length(_ob)
+                ob_lit("/dev/fd/0")
+                i++; run = i; sp--; popen--; continue
+            }
             if (ctx == "a") { sp--; i += (nx == ")") ? 2 : 1; continue }
             sp--; i++
             continue
@@ -5827,7 +5851,11 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
         if (ctx != "a" && nx == "(" && (c == "<" || c == ">")) {
             pv = (i > 1) ? C[i - 1] : ""
             if (pv != "<" && (c == "<" || (pv != ">" && pv != "&"))) {
-                ob_run(s, C, run, i); ob_lit("; ( "); i += 2; run = i
+                ob_run(s, C, run, i)
+                prefix[popen + 1] = _oo; pending[popen + 1] = _ob
+                ob_reset()
+                parts[++np] = " ( "
+                i += 2; run = i
                 sp++; st[sp] = "p"; dep[sp] = 0
                 cases[sp] = 0
                 cmdpos[sp] = newword[sp] = 1
@@ -5840,7 +5868,8 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
     # A body that never closed: no view (never a statement invented from the
     # rest of the text).
     if (popen > 0) { _oo = so; _ob = sb; _obn = son; return s }
-    ob_run(s, C, run, n + 1)
+    parts[++np] = psb_chunk(s, C, run, n + 1)
+    for (j = 1; j <= np; j++) ob_lit(parts[j])
     r = ob_done()
     _oo = so; _ob = sb; _obn = son
     return r
@@ -12952,11 +12981,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
+                target_dir = optarg = ""
+                scan_options = inner_view
                 delete nfargs
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
-                    if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
                     # attached to the command is a REDIRECTION OPERATOR (plus, in
@@ -13022,10 +13052,39 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
+                    # In the complete process-substitution view the last source
+                    # may be the descriptor itself. GNU cp/mv with -t writes
+                    # to its option argument. Consume -S arguments too: a
+                    # backup suffix can itself look like an option.
+                    if (scan_options) {
+                        opt = toks[j]
+                        if (optarg != "") {
+                            if (optarg == "t") target_dir = opt
+                            optarg = ""
+                            continue
+                        }
+                        flag = strip_cd_quoting(opt)
+                        if (flag == "--") { scan_options = 0; continue }
+                        if (flag == "--target-directory" || flag == "-t") { optarg = "t"; continue }
+                        if (sub(/^--target-directory=/, "", opt)) { target_dir = opt; continue }
+                        if (flag == "-S" || (flag ~ /^--s/ && index("--suffix", flag) == 1)) {
+                            optarg = "S"; continue
+                        }
+                        if (match(opt, /^-[^-St]*[St]/)) {
+                            optarg = substr(opt, RLENGTH, 1)
+                            if (length(opt) > RLENGTH) {
+                                if (optarg == "t") target_dir = substr(opt, RLENGTH + 1)
+                                optarg = ""
+                            }
+                            continue
+                        }
+                    }
+                    if (toks[j] ~ /^-/ && (!inner_view || scan_options)) continue
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                if (target_dir != "") print curcwd SEP resolve_var_q(target_dir)
+                else if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
