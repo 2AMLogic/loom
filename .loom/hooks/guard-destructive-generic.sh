@@ -12038,7 +12038,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
+            # Remember whether THIS segment wore a `sudo ` prefix: the popd
+            # arm below must not take the word the strip hands it (#16978).
+            seg_sudo = sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
 
             # repo#600: the PREVIOUS segment ran a command word this scan
@@ -12093,6 +12095,21 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # below splits `X=$(basename $F) cmd` inside the substitution;
             # skip_assign_words() does not.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            # A cd that the sudo strip above uncovered is not the builtin
+            # (#16998). sudo runs an EXTERNAL command and cd is not one, so
+            # the shell stays in the directory it is really in and a relative
+            # write after it lands there. Threading the argument as the new
+            # cwd judged that write against a directory the shell never
+            # entered: `cd <main> >/dev/null; sudo cd /tmp; echo hi > f`
+            # allowed while f landed in the main checkout. The segment now
+            # keeps the cwd it started with and falls through to the ordinary
+            # scan below, which reads its own redirections there. Only the
+            # word the recognizer PROVES to be cd is released: that is the
+            # one word sudo cannot run as the builtin. A word it cannot
+            # resolve still makes the cwd unknown, as before (fail closed).
+            # pushd is deliberately NOT released: `sudo pushd` keeps its
+            # tracked cwd, a verdict that fails closed and stays (#16978).
+            if (seg_sudo && cdk == "cd") cdk = ""
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
