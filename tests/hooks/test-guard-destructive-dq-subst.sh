@@ -687,6 +687,71 @@ dq_deny_wt 'bt-subst (i6): cp with a ; inside a double-quoted source inside back
 dq_deny_wt 'bt-subst (i7): cp &> /dev/null ... inside backticks (&> is a redirection) -> deny' \
     'echo `cp &> /dev/null /tmp/src.txt "@MAIN@/evil.sh"`'
 
+# --- backtick unescaping, arithmetic and multiline quotes (Judge #16932) -------
+dq_allow_main 'bt-subst (j1): escaped inner double quotes in double-quoted backticks keep "<(mkdir sample)" literal -> allow' \
+    'echo "`printf \"%s\" \"<(mkdir sample)\"`"'
+dq_deny_names 'bt-subst (j1 control): unquoted backticks leave \" literal so <(mkdir <main>/evil-dir) stays live -> deny' \
+    'echo `printf %s \"<(mkdir @MAIN@/evil-dir)\"`' "$DQ_MAIN/evil-dir"
+dq_allow_main 'bt-subst (j2): arithmetic $((cp > 0)) inside unquoted backticks is not a redirection -> allow' \
+    'echo `echo $((cp > 0))`'
+dq_allow_main 'bt-subst (j2b): arithmetic $((cp > 0)) inside double-quoted backticks -> allow' \
+    'echo "`echo $((cp > 0))`"'
+dq_deny_names 'bt-subst (j2 control): command substitution nested in backtick arithmetic still denies -> deny' \
+    'echo `echo $(( $(cp /tmp/src.txt "@MAIN@/evil.sh") + 1 ))`' "$DQ_MAIN/evil.sh"
+dq_allow_main 'bt-subst (j3 control): cd <wt> && echo `cat <<EOF ... EOF then tee notes.txt`, main cwd -> allow' \
+    'cd "@WT@" && echo `cat <<'"'"'EOF'"'"'
+hi
+EOF
+tee notes.txt`'
+dq_deny_wt 'bt-subst (j3 control): echo `tee <main>/evil.sh <<EOF ... EOF` -> deny (opener line kept)' \
+    'echo `tee "@MAIN@/evil.sh" <<'"'"'EOF'"'"'
+hi
+EOF
+`'
+
+# Finding 3: a newline inside a double-quoted argument of a backtick span must
+# not cut the first command; test the production dq_subst_spans() directly so
+# truncation is caught even when the command itself is read-only.
+BT_J3_PROG=$(mktemp 2>/dev/null || mktemp -t loom-16827-j3)
+{
+    awk "/^_MASKHEREDOC_AWK='$/{f=1;next} f&&/^'$/{f=0;next} f" "$GUARD"
+    awk "/^_DQSUBST_AWK='$/{f=1;next} f&&/^'$/{f=0;next} f" "$GUARD"
+    printf '%s\n' '{ buf = buf (NR > 1 ? "\n" : "") $0 } END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }'
+} > "$BT_J3_PROG"
+BT_J3_DQ=$(awk -f "$BT_J3_PROG" <<'EOF'
+echo `printf %s "sed
+example" tail`
+EOF
+)
+BT_J3_SQ=$(awk -f "$BT_J3_PROG" <<'EOF'
+echo `printf %s 'sed
+example' tail`
+EOF
+)
+rm -f "$BT_J3_PROG"
+BT_J3_DQ_EXP=$'\nprintf %s "sed\nexample" tail'
+BT_J3_SQ_EXP=$'\nprintf %s \'sed\nexample\' tail'
+TOTAL=$((TOTAL + 1))
+if [[ "$BT_J3_DQ" == "$BT_J3_DQ_EXP" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: bt-subst (j3): newline inside a double-quoted backtick arg preserves the rest of the command"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: bt-subst (j3): newline inside a double-quoted backtick arg truncated the span"
+    echo "       Expected: $(printf '%q' "$BT_J3_DQ_EXP")"
+    echo "       Got:      $(printf '%q' "$BT_J3_DQ")"
+fi
+TOTAL=$((TOTAL + 1))
+if [[ "$BT_J3_SQ" == "$BT_J3_SQ_EXP" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: bt-subst (j3 control): single-quoted multiline backtick arg preserves the rest of the command"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: bt-subst (j3 control): single-quoted multiline backtick arg truncated the span"
+    echo "       Expected: $(printf '%q' "$BT_J3_SQ_EXP")"
+    echo "       Got:      $(printf '%q' "$BT_J3_SQ")"
+fi
+
 # --- a command after a heredoc body is its own command (Judge #16932) ----------
 dq_allow_main 'uq-subst floor: cd <wt> && echo $(cat <<EOF ... EOF then tee notes.txt), main cwd -> allow' \
     'cd "@WT@" && echo $(cat <<'"'"'EOF'"'"'
