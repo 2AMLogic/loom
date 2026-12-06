@@ -336,3 +336,331 @@ fn normalize_model_class_lowercases_trims_and_drops_the_effort_suffix() {
     assert_eq!(normalize_model_class("has space"), None);
     assert_eq!(normalize_model_class("tab\tsep"), None);
 }
+
+// ---------------------------------------------------------------------------
+// Releases (#16597): what lets an automatic mark go, and what keeps it gone.
+// ---------------------------------------------------------------------------
+
+const T0: u64 = 1_800_000_000;
+
+/// An automatic mark on `name`, seen at `seen`, as the launch-log ingest
+/// writes it: an exhaustion held for an hour.
+fn automatic(root: &Path, name: &str, class: Option<&str>, seen: u64) -> BadMark {
+    let _clock = test_clock::pin(seen);
+    match escalate_bad_for_class(
+        root,
+        "zai",
+        name,
+        "exhausted (classified from the launch log; default cooldown)",
+        Some(3600),
+        class,
+        seen,
+    )
+    .unwrap()
+    {
+        MarkWrite::Written(mark) => mark,
+        other => panic!("a fresh signal must be written, got {other:?}"),
+    }
+}
+
+fn released(root: &Path) -> Vec<Release> {
+    read_releases(root, "zai").unwrap()
+}
+
+#[test]
+fn a_failure_holds_like_a_mark_and_a_success_speaks_for_its_class_and_the_account() {
+    // A failure: an account-wide one holds every class, a class-scoped one
+    // holds its own class and still answers the account-wide question.
+    assert!(failure_covers(None, Some("glm-5.3-flash")));
+    assert!(failure_covers(None, None));
+    assert!(failure_covers(Some("glm-5.3-flash"), Some("glm-5.3-flash")));
+    assert!(failure_covers(Some("glm-5.3-flash"), None));
+    assert!(!failure_covers(Some("glm-5.3-flash"), Some("glm-5")));
+
+    // A success: on its own class, on the account as a whole when it ran on
+    // a known class — and never on another class, or on a named class when
+    // the launch names none.
+    assert!(recovery_covers(None, None));
+    assert!(!recovery_covers(None, Some("glm-5.3-flash")));
+    assert!(recovery_covers(Some("glm-5.3-flash"), None));
+    assert!(recovery_covers(Some("glm-5.3-flash"), Some("glm-5.3-flash")));
+    assert!(!recovery_covers(Some("glm-5.3-flash"), Some("glm-5")));
+}
+
+#[test]
+fn a_success_releases_the_automatic_marks_it_proves_over_and_records_the_release() {
+    let clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    // An account-wide mark covers every later class-scoped signal, so the
+    // class marks are written first.
+    let flash = automatic(root, "alpha", Some("glm-5.3-flash"), T0);
+    clock.set(T0 + 20);
+    let pro = automatic(root, "alpha", Some("glm-5"), T0 + 20);
+    clock.set(T0 + 30);
+    let wide = automatic(root, "alpha", None, T0 + 30);
+    // An operator's hold is not evidence, and is never proved over.
+    let hold =
+        mark_bad_for_class(root, "zai", "alpha", "operator hold", Some(3600), Some("glm-5.4"))
+            .unwrap();
+    assert!(!releases_path(root, "zai").exists());
+
+    // A request on `glm-5.3-flash` admitted at T0+35: it proves over its own
+    // class's mark and the account-wide one, both seen before it. The other
+    // class's mark is another class's, and the operator's hold is not the
+    // provider's to clear.
+    clock.set(T0 + 40);
+    assert_eq!(
+        release_for_class(root, "zai", "alpha", Some("glm-5.3-flash"), T0 + 35),
+        Ok(ReleaseOutcome::Cleared(vec![wide, flash]))
+    );
+    assert_eq!(
+        read_marks(root, "zai").unwrap(),
+        vec![pro.clone(), hold.clone()],
+        "only the marks the success proves over are gone"
+    );
+    assert_eq!(
+        released(root),
+        vec![Release {
+            name: "alpha".into(),
+            model_class: Some("glm-5.3-flash".into()),
+            released_at: T0 + 35,
+        }]
+    );
+}
+
+#[test]
+fn a_success_the_provider_admitted_before_the_mark_proves_nothing() {
+    let _clock = test_clock::pin(T0 + 100);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    let mark = automatic(root, "alpha", None, T0);
+    let release = |at| release_for_class(root, "zai", "alpha", None, at);
+
+    // An already-running request, admitted before the refusal and finishing
+    // after it, is not recovery evidence.
+    assert_eq!(release(T0 - 5), Ok(ReleaseOutcome::Outlived));
+    // Nor is one admitted in the same second: the refusal wins, as it does on
+    // the fleet's exchange.
+    assert_eq!(release(T0), Ok(ReleaseOutcome::Outlived));
+    assert_eq!(active_for(root, "zai", "alpha", None, T0 + 100), Some(mark.clone()));
+    assert!(!releases_path(root, "zai").exists(), "nothing was written");
+
+    assert_eq!(release(T0 + 1), Ok(ReleaseOutcome::Cleared(vec![mark])));
+    // With nothing left to prove over, a release finds nothing.
+    assert_eq!(release(T0 + 2), Ok(ReleaseOutcome::Unmarked));
+}
+
+#[test]
+fn an_unknown_class_releases_only_the_account_and_another_class_nothing() {
+    let _clock = test_clock::pin(T0 + 100);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    let flash = automatic(root, "alpha", Some("glm-5.3-flash"), T0);
+    let pro = automatic(root, "alpha", Some("glm-5"), T0);
+
+    // An unrelated success, on another class of the same account.
+    assert_eq!(
+        release_for_class(root, "zai", "alpha", Some("glm-5.4"), T0 + 1),
+        Ok(ReleaseOutcome::Unmarked)
+    );
+    assert!(!releases_path(root, "zai").exists());
+    assert_eq!(read_marks(root, "zai").unwrap(), vec![pro.clone(), flash.clone()]);
+
+    // A success with no known class cannot vouch for a named one.
+    assert_eq!(
+        release_for_class(root, "zai", "alpha", None, T0 + 1),
+        Ok(ReleaseOutcome::Unmarked)
+    );
+
+    // Its own class can.
+    assert_eq!(
+        release_for_class(root, "zai", "alpha", Some("Glm-5.3-Flash#high"), T0 + 1),
+        Ok(ReleaseOutcome::Cleared(vec![flash])),
+        "the class is normalized the way a mark's is"
+    );
+    assert_eq!(read_marks(root, "zai").unwrap(), vec![pro]);
+}
+
+#[test]
+fn evidence_seen_before_a_release_is_refused_and_newer_evidence_is_written() {
+    let clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    let class = Some("glm-5.3-flash");
+    automatic(root, "alpha", class, T0);
+    clock.set(T0 + 30);
+    release_for_class(root, "zai", "alpha", class, T0 + 30).unwrap();
+
+    // #16597's delayed failure: the exit-time pass re-reads the same launch
+    // log after the key was released. The evidence keeps its original place.
+    clock.set(T0 + 40);
+    let replay = escalate_bad_until_for_class(root, "zai", "alpha", "x", T0 + 3600, class, T0);
+    assert!(
+        matches!(
+            replay,
+            Ok(MarkWrite::Superseded(ref release)) if release.released_at == T0 + 30
+        ),
+        "{replay:?}"
+    );
+    assert!(active_for(root, "zai", "alpha", class, T0 + 40).is_none());
+
+    // A refusal the provider gives after the release is fresh evidence.
+    let fresh =
+        escalate_bad_until_for_class(root, "zai", "alpha", "x", T0 + 640, class, T0 + 40).unwrap();
+    assert!(matches!(fresh, MarkWrite::Written(ref mark) if mark.observed_at == Some(T0 + 40)));
+    assert_eq!(
+        active_for(root, "zai", "alpha", class, T0 + 40).map(|m| m.resets_at),
+        Some(Some(T0 + 640))
+    );
+}
+
+#[test]
+fn only_an_automatic_mark_carries_when_it_was_seen() {
+    let _clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha", "beta"]);
+    let root = tmp.path();
+    let hold = mark_bad_for_class(root, "zai", "alpha", "hold", Some(3600), None).unwrap();
+    assert_eq!(hold.observed_at, None);
+    assert!(!hold.is_automatic());
+    let body = std::fs::read_to_string(marks_path(root, "zai")).unwrap();
+    assert!(!body.contains("observedAt"), "an operator's mark is unchanged: {body}");
+
+    let mark = automatic(root, "beta", None, T0);
+    assert_eq!(mark.observed_at, Some(T0));
+    assert!(mark.is_automatic());
+    // A file from before the field existed still reads, as operator marks.
+    std::fs::write(
+        marks_path(root, "zai"),
+        format!("[{{\"name\":\"alpha\",\"reason\":\"old\",\"markedAt\":{T0},\"resetsAt\":null}}]"),
+    )
+    .unwrap();
+    assert_eq!(read_marks(root, "zai").unwrap()[0].observed_at, None);
+}
+
+#[test]
+fn unblock_records_a_release_so_stale_evidence_cannot_bring_the_mark_back() {
+    let clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    automatic(root, "alpha", Some("glm-5.3-flash"), T0);
+    automatic(root, "alpha", None, T0);
+
+    // Unblocking one class releases that class only.
+    clock.set(T0 + 5);
+    unmark_for_class(root, "zai", "alpha", Some("glm-5.3-flash")).unwrap();
+    assert_eq!(
+        released(root),
+        vec![Release {
+            name: "alpha".into(),
+            model_class: Some("glm-5.3-flash".into()),
+            released_at: T0 + 5,
+        }]
+    );
+    let stale = |class| escalate_bad_for_class(root, "zai", "alpha", "x", Some(600), class, T0);
+    assert!(matches!(stale(Some("glm-5.3-flash")), Ok(MarkWrite::Superseded(_))));
+    // The class speaks for the account (a class working is the account
+    // working), so the account-wide evidence seen before the unblock is
+    // refused as well. The account-wide mark itself was not unblocked.
+    assert!(matches!(stale(None), Ok(MarkWrite::Superseded(_))));
+    assert!(active_for(root, "zai", "alpha", None, T0 + 5).is_some());
+
+    // An unqualified unblock releases every scope it cleared and the account.
+    clock.set(T0 + 6);
+    unmark(root, "zai", "alpha").unwrap();
+    assert_eq!(
+        released(root),
+        vec![
+            Release {
+                name: "alpha".into(),
+                model_class: None,
+                released_at: T0 + 6,
+            },
+            Release {
+                name: "alpha".into(),
+                model_class: Some("glm-5.3-flash".into()),
+                released_at: T0 + 5,
+            },
+        ]
+    );
+    assert!(matches!(stale(None), Ok(MarkWrite::Superseded(_))));
+    assert!(matches!(stale(Some("glm-5.3-flash")), Ok(MarkWrite::Superseded(_))));
+    // What the provider says after the unblock is still marked.
+    clock.set(T0 + 7);
+    assert!(matches!(
+        escalate_bad_for_class(root, "zai", "alpha", "x", Some(600), None, T0 + 7),
+        Ok(MarkWrite::Written(_))
+    ));
+}
+
+#[test]
+fn removing_an_account_forgets_its_releases_too() {
+    let _clock = test_clock::pin(T0 + 10);
+    let tmp = pool(&["alpha", "beta"]);
+    let root = tmp.path();
+    automatic(root, "alpha", None, T0);
+    release_for_class(root, "zai", "alpha", None, T0 + 10).unwrap();
+    automatic(root, "beta", None, T0);
+    release_for_class(root, "zai", "beta", None, T0 + 10).unwrap();
+    assert_eq!(released(root).len(), 2);
+
+    crate::api_keys_pool::registry::remove(root, "zai", "alpha").unwrap();
+    assert_eq!(released(root).len(), 1);
+    assert_eq!(released(root)[0].name, "beta");
+}
+
+#[test]
+fn an_unusable_releases_file_never_frees_anything_and_is_never_clobbered() {
+    let clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha", "beta"]);
+    let root = tmp.path();
+    automatic(root, "alpha", Some("glm-5.3-flash"), T0);
+    clock.set(T0 + 1);
+    automatic(root, "alpha", None, T0 + 1);
+    // One release, so there is a file to damage.
+    clock.set(T0 + 50);
+    release_for_class(root, "zai", "alpha", Some("glm-5.3-flash"), T0 + 10).unwrap();
+    assert_eq!(released(root).len(), 1);
+    // A fresh account-wide refusal.
+    clock.set(T0 + 60);
+    let mark = automatic(root, "alpha", None, T0 + 60);
+    clock.set(T0 + 200);
+
+    for torn in ["", "[{\"name\":\"alpha\",", "{}"] {
+        std::fs::write(releases_path(root, "zai"), torn).unwrap();
+        let err = read_releases(root, "zai").unwrap_err();
+        assert!(err.contains("releases"), "{err}");
+
+        // A writer that would rewrite it refuses, and releases nothing.
+        assert!(release_for_class(root, "zai", "alpha", None, T0 + 150).is_err());
+        assert!(unmark(root, "zai", "alpha").is_err());
+        assert_eq!(read_marks(root, "zai").unwrap(), vec![mark.clone()]);
+        // Unknown releases never let evidence go: a mark is still written.
+        assert!(matches!(
+            escalate_bad_for_class(root, "zai", "beta", "x", Some(600), None, T0 + 200),
+            Ok(MarkWrite::Written(_))
+        ));
+        assert!(active_for(root, "zai", "beta", None, T0 + 200).is_some());
+        // Back to the one account-wide mark for the next body.
+        std::fs::write(
+            marks_path(root, "zai"),
+            serde_json::to_string(&vec![mark.clone()]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(releases_path(root, "zai")).unwrap(),
+            torn,
+            "file was clobbered"
+        );
+    }
+}
+
+#[test]
+fn an_absent_releases_file_is_simply_no_releases() {
+    let tmp = pool(&["alpha"]);
+    assert_eq!(read_releases(tmp.path(), "zai").unwrap(), Vec::new());
+    assert_eq!(
+        release_for_class(tmp.path(), "zai", "alpha", None, T0),
+        Ok(ReleaseOutcome::Unmarked)
+    );
+}

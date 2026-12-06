@@ -241,18 +241,32 @@ fn escalate_respects_mark_scope() {
     let tmp = workspace(&["alpha"]);
     let root = pool_root(tmp.path());
     let wide = bad_marks::mark_bad(&root, PROVIDER, "alpha", "wide", Some(6 * 3600)).unwrap();
-    let covered =
-        bad_marks::escalate_bad_for_class(&root, PROVIDER, "alpha", "x", Some(60), Some("glm-5.3"))
-            .unwrap();
+    let covered = bad_marks::escalate_bad_for_class(
+        &root,
+        PROVIDER,
+        "alpha",
+        "x",
+        Some(60),
+        Some("glm-5.3"),
+        bad_marks::epoch_now(),
+    )
+    .unwrap();
     assert_eq!(covered, bad_marks::MarkWrite::AlreadyCovered(wide));
 
     let tmp = workspace(&["alpha"]);
     let root = pool_root(tmp.path());
     bad_marks::mark_bad_for_class(&root, PROVIDER, "alpha", "cls", Some(6 * 3600), Some("glm-5.3"))
         .unwrap();
-    let written =
-        bad_marks::escalate_bad_for_class(&root, PROVIDER, "alpha", "wide", Some(60), None)
-            .unwrap();
+    let written = bad_marks::escalate_bad_for_class(
+        &root,
+        PROVIDER,
+        "alpha",
+        "wide",
+        Some(60),
+        None,
+        bad_marks::epoch_now(),
+    )
+    .unwrap();
     assert!(matches!(written, bad_marks::MarkWrite::Written(_)), "{written:?}");
 }
 
@@ -981,4 +995,66 @@ fn a_provider_reported_reset_sets_the_horizon_and_the_agents_quote_never_does() 
     let mark = feedback.mark.expect("marked");
     assert_eq!(mark.resets_at, Some(reset));
     assert!(mark.reason.contains("provider-reported reset"), "{}", mark.reason);
+}
+
+/// #16597: a proxied launch's usage marker carries the instant its proxy saw
+/// the provider refuse a request, and the exit-time pass orders its own
+/// evidence by it. A release between that refusal and the run's exit is
+/// therefore not undone by the pass. A launch that names no such instant —
+/// not proxied, or proxied without a refusal — is marked as before, its
+/// evidence timed at the pass.
+#[test]
+fn the_exit_pass_orders_a_proxied_launchs_evidence_by_the_proxy_observation() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = workspace(&["alpha"]);
+    let site = super::super::fleet::Site::resolve(tmp.path(), PROVIDER).unwrap();
+    let class = Some("glm-5.3-flash");
+    let proxy = bad_marks::escalate_bad_for_class(
+        &pool_root(tmp.path()),
+        PROVIDER,
+        "alpha",
+        "rate-limited (classified at the egress proxy; default cooldown)",
+        Some(60),
+        class,
+        T0,
+    )
+    .unwrap();
+    assert!(matches!(proxy, bad_marks::MarkWrite::Written(_)));
+    // The harness retried, and the provider took it.
+    clock.set(T0 + 5);
+    super::super::fleet::recovered(&site, PROVIDER, "alpha", class, T0 + 5).unwrap();
+    assert!(active(tmp.path(), "alpha", class).is_none());
+
+    // The run later exits non-zero; its log still quotes the refusal, and
+    // its usage line says when the proxy saw it.
+    clock.set(T0 + 40);
+    let marker = format!(
+        "# LOOM_EGRESS_USAGE launch=x provider=zai-coding-plan account=alpha request_bytes=13 \
+         response_bytes=72 bad_marked=true bad_marked_at={T0} x-ratelimit-remaining=0"
+    );
+    let contents = log(
+        "pool",
+        Some("alpha"),
+        "glm-5.3-flash",
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{marker}"),
+    );
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert_eq!(feedback.classification, Classification::RateLimited);
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(feedback.detail.contains("NOT re-marked"), "{}", feedback.detail);
+    assert!(active(tmp.path(), "alpha", class).is_none(), "the release stands");
+
+    // The in-run watcher's instant is used the same way when there is no marker.
+    let feedback =
+        ingest_launch_log_since(tmp.path(), &contents, ANCHOR, Some(1), Some(T0)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+
+    // A launch whose proxy marked nothing: as before.
+    let unmarked = contents.replace(&format!("bad_marked_at={T0}"), "bad_marked_at=0");
+    let feedback = ingest_launch_log(tmp.path(), &unmarked, ANCHOR, Some(1)).unwrap();
+    let mark = feedback
+        .mark
+        .expect("evidence with no earlier instant is timed at the pass");
+    assert_eq!(mark.observed_at, Some(T0 + 40));
 }
