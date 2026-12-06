@@ -1088,6 +1088,11 @@ assert_guard_parse "a later unfinished argument after a balanced substitution ke
     "X=\$'a\\'b' printf '%s\\n' \"\$(printf \"%s\" \"it's ok\")\" \"unfinished" '0 45'
 assert_guard_parse "unfinished plain quote attached to a dollar-quoted value keeps the legacy length" \
     "X=\$'a\\'b'' printf hello" '0 11'
+assert_guard_parse "a comment with a quote preserves the assignment boundary" \
+    "X=\$'a\\'b' printf hello # don't" '0 10'
+assert_guard_parse "a comment inside a quoted substitution ends at its newline" \
+    "X=\$'a\\'b' printf \"%s\" \"\$(echo ok # don't
+)\"" '0 10'
 
 rm -rf "$FORCE_6077_REPO"
 

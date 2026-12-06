@@ -604,6 +604,19 @@ assert_guard_parse "balanced nested quotes after literal text keep its separator
     "printf '%s\\n' \$'one; two; \$(example)' \"\$(printf \"%s\" \"it's ok\")\"" '0 0'
 assert_guard_parse "unfinished argument restores both legacy splits even without an escaped quote" \
     "printf '%s\\n' \$'one; two; \$(example)' \"unfinished" '2 0'
+assert_guard_parse "unfinished quote inside a quoted substitution restores both legacy splits" \
+    "printf '%s\\n' \$'one; two; \$(example)' \"\$(echo 'unfinished)\"" '2 0'
+assert_guard_parse "a trailing comment with an apostrophe preserves the statement separator" \
+    "echo \$'a\\'b'; echo 'two' # don't" '1 0'
+assert_guard_parse "a quote in a comment ends at the newline, so the next line is checked" \
+    "echo \$'one; two; \$(example)' # don't
+echo 'unfinished" '2 0'
+assert_guard_parse "a comment immediately after an operator preserves the ANSI-C span" \
+    "echo \$'one; two; \$(example)';# don't" '1 0'
+assert_guard_parse "a hash following an escaped space is inside a word" \
+    "echo \$'one; two; \$(example)' word\\ #don't" '2 0'
+assert_guard_parse "a hash attached to a substitution is inside the same word" \
+    "echo \$'one; two; \$(example)' \$(echo ok)#don't" '2 0'
 
 # --- (be) UNCHANGED-VERDICT PIN, genuinely unterminated: no `'` ever closes
 # the ANSI-C span (bash reports "unexpected EOF" and runs NOTHING). The

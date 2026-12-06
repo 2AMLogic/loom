@@ -2216,12 +2216,13 @@ function has_live_subst(str,    i, c, bs, n, C) {
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
 # Each command substitution starts a fresh quoting context, even inside
 # double quotes. Keep the enclosing context until its substitution closes.
-function has_open_quote(seg, from,   C, n, i, c, ctx, stack, depth, SQ, DQ) {
+function has_open_quote(seg, from,   C, n, i, c, ctx, stack, depth, word_start, SQ, DQ) {
     if (from > length(seg)) return 0
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     n = split(seg, C, "")
     depth = 0
+    word_start = (from == 1)
     for (i = from; i <= n; i++) {
         c = C[i]
         ctx = stack[depth]
@@ -2230,31 +2231,50 @@ function has_open_quote(seg, from,   C, n, i, c, ctx, stack, depth, SQ, DQ) {
             else if (c == SQ) depth--
             continue
         }
-        if (c == "\\") { i++; continue }
+        if (c == "\\") {
+            i++
+            if (C[i] != "\n") word_start = 0
+            continue
+        }
         if (ctx == "`") {
             if (c == "`") depth--
             continue
         }
-        if (c == "`") { stack[++depth] = "`"; continue }
-        if (c == "$" && C[i + 1] == "(") { stack[++depth] = ")"; i++; continue }
+        if (c == "`") { stack[++depth] = "`"; word_start = 0; continue }
+        if (c == "$" && C[i + 1] == "(") {
+            stack[++depth] = "$("
+            word_start = 1
+            i++
+            continue
+        }
         if (ctx == DQ) {
             if (c == DQ) depth--
             continue
         }
+        # An unquoted hash starts a comment only at the start of a word.
+        # Escaped spaces stay in the word and a line continuation disappears.
+        if (c == "#" && word_start) {
+            while (i <= n && C[i] != "\n") i++
+            continue
+        }
+        word_start = index(" \t\n;&|()<>", c) != 0
         if (c == "$" && C[i + 1] == SQ) { stack[++depth] = "ansi"; i++ }
         else if (c == SQ || c == DQ) stack[++depth] = c
-        else if (ctx == ")" && c == "(") stack[++depth] = ")"
-        else if (ctx == ")" && c == ")") depth--
+        else if (c == "(") stack[++depth] = "("
+        else if (c == ")" && (ctx == "$(" || ctx == "(")) {
+            depth--
+            word_start = (ctx == "(")   # a substitution close is part of its word
+        }
     }
     # An unmatched parenthesis alone is outside this quote check.
-    while (depth && stack[depth] == ")") depth--
+    while (depth && (stack[depth] == "$(" || stack[depth] == "(")) depth--
     return depth != 0
 }
-# A flat span scan can see a stray quote in a balanced nested substitution.
-# Confirm it before reverting the ANSI-C spans in the rest of the command.
+# Flat spans can also look balanced around an unfinished nested quote.
+# Use the shell contexts above whenever ANSI-C handling could change the split.
 function qsplit(s, join_lines_only, multiline_ops,   out) {
     out = qsplit_walk(s, join_lines_only, multiline_ops, 1)
-    if (qsplit_unterminated && qsplit_saw_ansic && has_open_quote(s, 1))
+    if (qsplit_saw_ansic && has_open_quote(s, 1))
         out = qsplit_walk(s, join_lines_only, multiline_ops, 0)
     return out
 }
@@ -2263,7 +2283,6 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
     qsplit_nops = 0
-    qsplit_unterminated = 0
     qsplit_saw_ansic = 0
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
@@ -2329,7 +2348,7 @@ function qsplit_walk(s, join_lines_only, multiline_ops, ansic_aware,   n, i, c, 
                     }
                     ci = j; break
                 }
-                if (ci == 0) { qsplit_unterminated = 1; break }
+                if (ci == 0) break
                 # Single-quote embedded-apostrophe idiom (#6968): closing
                 # quote, backslash-escaped literal apostrophe, reopening
                 # quote (the standard way to embed a literal apostrophe in

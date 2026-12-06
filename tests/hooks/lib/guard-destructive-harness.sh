@@ -103,9 +103,13 @@ assert_guard_parse() {
         # shellcheck disable=SC1090
         source <(sed -n "/^_HASLIVESUBST_AWK=/,/^'$/p; /^_QSPLIT_AWK=/,/^'$/p; /^_VARRESOLVE_AWK=/,/^'$/p" "$GUARD")
         # shellcheck disable=SC2154
-        awk "$_QSPLIT_AWK$_VARRESOLVE_AWK"'
-            { qsplit($0, 0, 0); print qsplit_nops, match_assignword($0) }
-        ' <<< "$input"
+        GUARD_PARSE_INPUT="$input" awk "$_QSPLIT_AWK$_VARRESOLVE_AWK"'
+            BEGIN {
+                cmd = ENVIRON["GUARD_PARSE_INPUT"]
+                qsplit(cmd, 0, 0)
+                print qsplit_nops, match_assignword(cmd)
+            }
+        '
     ) || actual="parser failed"
     if [[ "$actual" == "$expected" ]]; then
         PASS=$((PASS + 1))
