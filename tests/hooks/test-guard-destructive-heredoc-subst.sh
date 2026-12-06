@@ -152,6 +152,202 @@ assert_allow_in_worktree "write-confinement (#8035): an UNBALANCED '\$(' in an U
 use \$( to open a command substitution
 EOF" "$WT8035_DIR"
 
+# #16891: send the same unreachable redirect to each consumer as hook input.
+# The denial should identify the target even when the shell output is captured.
+capture_body="false && : > \"$WT8035_REPO/capture-marker\""
+for opener in 'result=$(bash' 'prefix=1 result=$(env LC_ALL=C /bin/bash'; do
+    LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+        "captured interpreter names the protected target ($opener)" \
+        "$opener <<'DATA'
+$capture_body
+DATA
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
+done
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches "double-quoted shell capture names the protected target" \
+    "result=\"\$(bash <<'DATA'
+$capture_body
+DATA
+)\"" "write to '.*/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches "captured interpreter resolves a relative target" \
+    "result=\$(bash <<'DATA'
+false && : > ../../../capture-marker
+DATA
+)" "write to '$WT8035_REPO/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches "uncaptured interpreter names the same target" \
+    "bash <<'DATA'
+$capture_body
+DATA" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "captured cat keeps quoted heredoc text inert" \
+    "result=\$(cat <<'DATA'
+$capture_body
+DATA
+)" "$WT8035_DIR"
+assert_allow_in_worktree "double-quoted cat capture keeps the same text inert" \
+    "result=\"\$(cat <<'DATA'
+$capture_body
+DATA
+)\"" "$WT8035_DIR"
+for prefix in \
+    'result=$(bash --version)' \
+    "result=\$(bash -c 'echo \"<<\"')" \
+    "result=\$(bash -c 'echo \"<<DATA\"')" \
+    "result=\$(bash -s <<< 'echo version')" \
+    "result=\"\$(bash -s <<< 'echo version')\""; do
+    assert_allow_in_worktree "completed substitution before cat keeps the body inert ($prefix)" \
+        "$prefix cat <<'DATA'
+$capture_body
+DATA" "$WT8035_DIR"
+done
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "completed substitution before bash still names the protected target" \
+    "result=\$(bash -s <<< 'echo version') bash <<'DATA'
+$capture_body
+DATA" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "quoted cat heredoc inside captured bash script keeps its data boundary" \
+    "result=\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)
+printf '%s\n' \"\$result\"" "$WT8035_DIR"
+assert_allow_in_worktree "quoted cat heredoc inside double-quoted bash capture keeps its data boundary" \
+    "result=\"\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)\"
+printf '%s\n' \"\$result\"" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "write after nested cat heredoc inside captured bash script still denies" \
+    "result=\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body
+SCRIPT
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "write after nested cat heredoc inside double-quoted bash capture still denies" \
+    "result=\"\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body
+SCRIPT
+)\"" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "multiline single-quoted assignment before cat heredoc keeps its data boundary" \
+    "title='release
+notes' cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+assert_allow_in_worktree "multiline double-quoted printf piped to cat heredoc keeps its data boundary" \
+    "printf '%s' \"release
+notes\" | cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "multiline quoted argument before a real redirect after the document still denies" \
+    "title='release
+notes' cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "unquoted outer bash heredoc with a plain body keeps the inner quoted document literal" \
+    "result=\$(bash <<SCRIPT
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)
+printf '%s\n' \"\$result\"" "$WT8035_DIR"
+assert_allow_in_worktree "a literal backslash in the printf header preserves the inner document" \
+    "result=\$(bash <<SCRIPT
+printf 'header\n'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)" "$WT8035_DIR"
+for literal in 'C:\docs' 'currency $' 'a $ sign'; do
+    assert_allow_in_worktree "literal text in the inner document stays data ($literal)" \
+        "result=\$(bash <<SCRIPT
+cat <<'DOC'
+$literal
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)" "$WT8035_DIR"
+done
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "write after nested cat heredoc inside unquoted bash script still denies" \
+    "result=\$(bash <<SCRIPT
+printf 'header\n'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body
+SCRIPT
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "nested bash heredoc inside captured bash script still denies" \
+    "result=\$(bash <<'SCRIPT'
+bash <<'INNER'
+$capture_body
+INNER
+SCRIPT
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
+for prior_line in \
+    "x=\$'a\\'b'" \
+    'x="$(printf '\''"'\'')"' \
+    'x="$(printf "'"'"'")"' \
+    'x="${y:-"'"'"'"}"' \
+    'x=`printf "'"'"'"`'; do
+    LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+        "prior line keeps bash heredoc confinement intact ($prior_line)" \
+        "$prior_line
+bash -s \\' <<'INNER'
+$capture_body
+INNER" "write to '.*/capture-marker'" "$WT8035_DIR"
+    assert_allow_in_worktree \
+        "prior line keeps cat heredoc data inert ($prior_line)" \
+        "$prior_line
+cat <<'DOC'
+don't overwrite
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+done
+assert_allow_in_worktree \
+    "multiline double-quoted capture wrapping cat heredoc with quote stays inert" \
+    "result=\"\$(
+cat <<'DOC'
+say \"hello
+Documentation > $WT8035_REPO/manual.txt
+DOC
+)\"" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "multiline double-quoted capture wrapping bash heredoc still denies" \
+    "result=\"\$(
+bash -s \\' <<'INNER'
+$capture_body
+INNER
+)\"" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree \
+    "separate bash command on prior line does not make later cat heredoc a shell opener" \
+    "bash -c 'echo hi'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+assert_allow_in_worktree \
+    "multiline arithmetic shift before cat heredoc keeps its data boundary" \
+    "x=\$((
+1 << 2
+))
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+
 rm -rf "$WT8035_REPO"
 
 echo ""
