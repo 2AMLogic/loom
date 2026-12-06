@@ -430,7 +430,10 @@ impl SweepRegistry {
                 crate::step_dispatch::session_ledger::note_session(
                     &self.config.workspace_root,
                     sweep_id,
-                    crate::step_dispatch::session_ledger::NotedSession { session_id },
+                    crate::step_dispatch::session_ledger::NotedSession {
+                        session_id,
+                        resumed: session.resume.is_some(),
+                    },
                 );
             }
         }
