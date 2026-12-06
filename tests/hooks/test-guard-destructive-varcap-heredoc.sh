@@ -408,6 +408,30 @@ cat > @MAIN@/evil.sh
 EOF
 ); echo eval \"\$R\"" "$VC_MAIN/evil.sh"
 
+# --- (j) review-fix regressions (#16997) -------------------------------------
+vc_deny_wt 'varcap (j1): chained double-quoted $(...) captures sharing a closing/opening line still deny' \
+    "R1=\"\$(cat <<'EOF'
+echo safe
+EOF
+)\"; R2=\"\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)\"; eval \"\$R1\"; eval \"\$R2\""
+vc_deny_wt 'varcap (j2): chained double-quoted backtick captures sharing a line still deny' \
+    "R1=\"\`cat <<'EOF'
+echo safe
+EOF
+\`\"; R2=\"\`cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+\`\"; eval \"\$R1\"; eval \"\$R2\""
+VC_TAB=$(printf '\t')
+vc_deny_wt 'varcap (j3): a TAB-separated dot-source of a capture with a non-sh target still denies' \
+    "R=\$(cat <<'EOF'
+cat > @MAIN@/evil.txt
+EOF
+);.${VC_TAB}\"\$R\""
+
 echo ""
 
 # =========================================================================

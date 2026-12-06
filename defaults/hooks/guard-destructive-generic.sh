@@ -4441,7 +4441,7 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # too (#7970 closed that spelling for the ask tier; this is its sibling for
 # every scan that masks with an unmasked command). An `orig`-less caller never
 # sets livecap, so it is byte-for-byte unchanged.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, livecap, live, capinfo) {
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, livecap, live) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -5701,7 +5701,7 @@ function varcap_rescan_text(s,   lines, nl, i, j, k, line, trimmed, delim, close
         }
     }
     if (!has) return ""
-    for (k = 1; k <= ndrop; k++)
+    for (k = ndrop; k >= 1; k--)
         lines[dline[k]] = substr(lines[dline[k]], 1, dpos[k] - 1) substr(lines[dline[k]], dpos[k] + 1)
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
@@ -5734,7 +5734,7 @@ varcap_rescan_text() {
         *) return 0 ;;
     esac
     case "$1" in
-        *sh*|*eval*|*source*|*'. '*) ;;
+        *sh*|*eval*|*source*|*.[[:blank:]]*) ;;
         *) return 0 ;;
     esac
     case "$1" in
