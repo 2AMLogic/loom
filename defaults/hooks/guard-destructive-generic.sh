@@ -12868,12 +12868,13 @@ expand_leading_tilde() {
 # =============================================================================
 _TARGET_JUDGE_MAX=500
 
-# True when $1 -- a newline-separated target list from extract_rm_targets()
-# or extract_write_targets() -- carries more entries than _TARGET_JUDGE_MAX.
-# Both extractors print one target per line, so counting lines counts
-# targets. The count can only run OVER (never under) the number of targets,
-# which errs toward the deny. Forks nothing; the walk stops at the ceiling
-# plus one entry.
+# True when $1 -- a newline-separated target list from extract_write_targets()
+# -- carries more entries than _TARGET_JUDGE_MAX. The extractor prints one
+# target per line, so counting lines counts targets. The count can only run
+# OVER (never under) the number of targets, which errs toward the deny. Forks
+# nothing; the walk stops at the ceiling plus one entry. (The RM_TARGETS path
+# counts expanded items directly via ${#_rm_items[@]} against _TARGET_JUDGE_MAX
+# because its unquoted expansion also word-splits and globs.)
 _target_list_over_limit() {
     local _list="$1" _seen=0 _entry
     while IFS= read -r _entry; do
@@ -12945,7 +12946,7 @@ fi
 if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
     # #16331 split this off the old `| head -20` pipe so a failed awk pass
     # inside extract_rm_targets propagates; #16878 removed the cut itself
-    # (see _target_list_over_limit()).
+    # and enforces _TARGET_JUDGE_MAX on the expanded items below.
     RM_TARGETS=$(extract_rm_targets "$COMMAND_RM_SCAN") || _mask_failed extract_rm_targets "$?"
     # Past the ceiling, deny rather than judge a prefix of the list. Like the
     # protected-path rule below, this is unconditional: targets this loop has
@@ -13835,12 +13836,12 @@ if worktree_isolation_guard_enabled && \
     # which keeps the block's fail-open contract intact: with no managed
     # worktree and no valid session pin, no target of this loop could deny,
     # so nothing is left unjudged that would have mattered.
-    if _target_list_over_limit "$WRITE_TARGETS" && { _wt_isolation_in_play || _wt_pin_valid; }; then
-        deny "BLOCKED: this Bash command has more than ${_TARGET_JUDGE_MAX} write targets (> / >> / &> / tee / sed -i / cp / mv / mkdir), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible write into the main repository checkout ('${_WT_MAIN_ROOT}') or into another session's worktree -- so the command is denied rather than allowed unchecked (#16878). Split it into several Bash commands with at most ${_TARGET_JUDGE_MAX} write targets each; every target of each part is then judged. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-target-limit"  # scan-reads: COMMAND_ASK_SCAN
-    fi
-    # Confinement inactive (no managed worktree, no valid pin): no target of
-    # the loop below could deny, so skip the per-target work entirely.
-    if _target_list_over_limit "$WRITE_TARGETS" && ! { _wt_isolation_in_play || _wt_pin_valid; }; then
+    if _target_list_over_limit "$WRITE_TARGETS"; then
+        if _wt_isolation_in_play || _wt_pin_valid; then
+            deny "BLOCKED: this Bash command has more than ${_TARGET_JUDGE_MAX} write targets (> / >> / &> / tee / sed -i / cp / mv / mkdir), which is the most this guard judges in one pass. The ones past that limit would go unjudged -- among them a possible write into the main repository checkout ('${_WT_MAIN_ROOT}') or into another session's worktree -- so the command is denied rather than allowed unchecked (#16878). Split it into several Bash commands with at most ${_TARGET_JUDGE_MAX} write targets each; every target of each part is then judged. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-target-limit"  # scan-reads: COMMAND_ASK_SCAN
+        fi
+        # Confinement inactive (no managed worktree, no valid pin): no target of
+        # the loop below could deny, so skip the per-target work entirely.
         WRITE_TARGETS=""
     fi
     while IFS=$'\037' read -r _wcwd _wtarget; do

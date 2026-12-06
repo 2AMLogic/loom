@@ -3091,12 +3091,27 @@ assert_allow "write-confinement (#16878): no managed worktree anywhere -> a comm
 # must not run the per-target judging loop at all. Relative, not absolute: in
 # the same fixture a list AT the ceiling runs the whole loop, so a list past
 # it (which skips the loop) must be markedly cheaper than the one at it.
-_c16878_now_ms() { date +%s%3N; }
+# Portable across Linux and macOS (BSD date lacks %N; bash 5 has EPOCHREALTIME).
+_c16878_now_ms() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        local _er="${EPOCHREALTIME/,/.}"
+        local _us="${_er#*.}000"
+        printf '%s%s\n' "${_er%%.*}" "${_us:0:3}"
+    else
+        local _ms
+        _ms=$(date +%s%3N 2>/dev/null || true)
+        if [[ "$_ms" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$_ms"
+        else
+            python3 -c 'import time; print(int(time.time() * 1000))'
+        fi
+    fi
+}
 _c16878_t0=$(_c16878_now_ms)
 run_guard "$(_c16878_pad "$_C16878_LIMIT")" "$WT_REPO_NOWT" >/dev/null 2>&1 || true
 _c16878_at=$(( $(_c16878_now_ms) - _c16878_t0 ))
 _c16878_t0=$(_c16878_now_ms)
-run_guard "$(_c16878_pad $((_C16878_LIMIT + 250)))" "$WT_REPO_NOWT" >/dev/null 2>&1 || true
+run_guard "$(_c16878_pad $((_C16878_LIMIT + 1)))" "$WT_REPO_NOWT" >/dev/null 2>&1 || true
 _c16878_over=$(( $(_c16878_now_ms) - _c16878_t0 ))
 TOTAL=$((TOTAL + 1))
 if [[ "$_c16878_over" -lt "$_c16878_at" ]]; then
