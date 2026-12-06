@@ -536,6 +536,13 @@ assert_allow "stash-scope (#5173): cd into worktree (redundant) then stash pop a
 assert_ask_reason_matches "stash-scope (#5173): cd into main root then stash pop still asks (hook cwd=worktree)" \
     "cd $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
 
+# #16986: the same cd behind an array assignment prefix. Until #16986 the cwd
+# recognizer cut `X=(a b)` at its first space and read `b)` as the command
+# word, so the cd was never tracked and the stash op was judged against the
+# worktree cwd, where it would have been allowed.
+assert_ask_reason_matches "stash-scope (#16986, was ALLOW): a cd into the main root behind an array assignment prefix, X=(a b) cd MAIN && git stash pop, asks (hook cwd=worktree)" \
+    "X=(a b) cd $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+
 # Control: cd into a directory that does not exist / is not a git checkout
 # must stay ambiguous -> ASK, never silently allow ("never widen a deny/ask
 # into an allow").

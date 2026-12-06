@@ -917,6 +917,163 @@ assert_deny "write-confinement (#6940): balanced \"\$(mktemp)\" target (no enclo
     "echo x > \"\$(mktemp)\"" "$WT_REPO"
 
 # -------------------------------------------------------------------------
+# #16986: a leading ARRAY assignment was cut at its first space.
+#
+# match_assignword() tracked quotes only, so the `(` right after `=` was an
+# ordinary byte and `X=(a b) tee "MAIN/f"` was read as the assignment `X=(a`
+# followed by a command whose first word is `b)`. Every command-word write
+# idiom (tee, cp, mv, sed -i, mkdir) keys on that first word and was skipped.
+# skip_assign_words() read the same cut, so a cd behind the array word moved
+# no cwd tracker. bash reads `X=(a b)` as ONE assignment word and runs tee.
+#
+# The word is now measured to its closing `)`. Wherever that disagrees with
+# the old cut, the old view is scanned too, in a second pass printed first:
+# that view is what puts a redirect INSIDE a substitution nested in the array
+# word in front of this check, so those verdicts stay.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree and the write lands in the main checkout. On origin/main @
+# e42aa24a6 every row marked "was ALLOW" allowed, and every control row
+# already had the verdict pinned here.
+_C16986_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16986_TAB=$(printf '\t')
+
+# 1. The issue's five write reproductions, each naming its target.
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): X=(a b) tee \"MAIN/evil.sh\" denies and names the target" \
+    "X=(a b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): X=(a b) cp ... \"MAIN/evil.sh\" denies and names the destination" \
+    "X=(a b) cp /etc/hostname \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): X=(a b) mkdir -p \"MAIN/evil.d\" denies and names the directory" \
+    "X=(a b) mkdir -p \"$WT_REPO_LINKED/evil.d\"" \
+    "write to '$_C16986_MAIN_RE/evil\\.d' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a third element, X=(a b c) tee \"MAIN/evil.sh\", denies and names the target" \
+    "X=(a b c) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a quoted substitution element with a space, X=( \"\$(echo a b)\" ) tee \"MAIN/evil.sh\", denies and names the target" \
+    "X=( \"\$(echo a b)\" ) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 2. The controls keep denying.
+assert_deny "write-confinement (#16986 control): X=a tee \"MAIN/evil.sh\" denies" \
+    "X=a tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986 control): the space-free array form X=(a) tee \"MAIN/evil.sh\" denies (it was already one word)" \
+    "X=(a) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986 control): a quoted element glued to the last one, X=(a\"b c\"d) tee, denies (its space was already inside a quote)" \
+    "X=(a\"b c\"d) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986 control): a single-quoted element glued to the last one, X=(a'b c'd) tee, denies (its space was already inside a quote)" \
+    "X=(a'b c'd) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+
+# 3. The same word in its other spellings, each ending where bash ends it
+# (all were ALLOW).
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): an unquoted substitution element, X=\$(echo a b) tee, denies and names the target" \
+    "X=(\$(echo a b)) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): an escaped space, X=(a\\ b) tee, denies and names the target" \
+    "X=(a\\ b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a tab between the elements, X=(a<TAB>b) tee, denies and names the target" \
+    "X=(a${_C16986_TAB}b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): an arithmetic expansion with spaces, X=(\$((1 + 2))) tee, denies and names the target" \
+    "X=(\$((1 + 2))) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a backtick element with a quoted space, X=(a \`echo \"b c\"\` d) tee, denies and names the target" \
+    "X=(a \`echo \"b c\"\` d) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a braced expansion with a space, X=(a \${A:-b c} d) tee, denies and names the target" \
+    "X=(a \${A:-b c} d) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+# bash 5.2.21 reads a `)` inside quotes, or behind a backslash, as an element
+# byte: it does not close the compound assignment.
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a quoted paren in the first element, X=(')' a b) tee, denies and names the target" \
+    "X=(')' a b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a double-quoted paren in the first element, X=(\")\" a b) tee, denies and names the target" \
+    "X=(\")\" a b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): an escaped paren, X=(a\\) b) tee, denies and names the target" \
+    "X=(a\\) b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a paren inside a \${ … } in the first element, X=(a\${A:-) x} b) tee, denies and names the target" \
+    "X=(a\${A:-) x} b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a process substitution element with a space, X=( <(echo a b) ) tee, denies and names the target" \
+    "X=( <(echo a b) ) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+# An apostrophe inside a double-quoted element is data at every depth.
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): an apostrophe inside a double-quoted element, X=(a\"it's\" b) tee, denies and names the target" \
+    "X=(a\"it's\" b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986 control): an apostrophe inside a double-quoted element of a space-free word, X=(\"it's ready\") tee, denies" \
+    "X=(\"it's ready\") tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+
+# 4. Position and neighbours.
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): the append form X+=(a b) tee \"MAIN/evil.sh\" denies and names the target" \
+    "X+=(a b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): a plain assignment glued after the word, X=(a b)Y=c tee, denies and names the target" \
+    "X=(a b)Y=c tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986, was ALLOW): a plain assignment before the array word, A=1 X=(a b) tee \"MAIN/evil.sh\", denies" \
+    "A=1 X=(a b) tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986, was ALLOW): a plain assignment after the array word, X=(a b) Y=2 tee \"MAIN/evil.sh\", denies" \
+    "X=(a b) Y=2 tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): X=(a b) sed -i ... \"MAIN/evil.sh\" denies and names the file" \
+    "X=(a b) sed -i 's/a/b/' \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): X=(a b) mv ... \"MAIN/evil.sh\" denies and names the destination" \
+    "X=(a b) mv /etc/hostname \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 5. The cwd trackers read the same word: a cd behind an array assignment is
+# tracked, so the relative write after it is judged where it lands.
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): X=(a b) cd \"MAIN\" && tee evil.sh denies and names the target" \
+    "X=(a b) cd \"$WT_REPO_LINKED\" && tee evil.sh < /dev/null" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986 control): X=a cd \"MAIN\" && tee evil.sh denies" \
+    "X=a cd \"$WT_REPO_LINKED\" && tee evil.sh < /dev/null" "$WT_LINKED_DIR"
+# The corrected recognizer moves two verdicts outside the reproductions, in
+# opposite directions: an array element is no longer taken for the command
+# word, so it can neither report an unknown cwd nor hide a real one. (The
+# allow row denied on origin/main @ e42aa24a6.)
+assert_allow "write-confinement (#16986): an element taken for the command word no longer leaves the cwd unknown: X=(a \$X b) cd /tmp && echo hi > f allows" \
+    "X=(a \$X b) cd /tmp && echo hi > loom-test-$$-16986-c.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986, was ALLOW): an unresolvable command word behind an array word leaves the cwd unknown, as it does behind X=a: X=(a b) \$X && echo hi > f denies" \
+    "X=(a b) \$X && echo hi > f" "$WT_LINKED_DIR"
+
+# 6. Both views reach the check: a redirect inside a substitution nested in
+# the array word keeps its verdict, and the command after the word is judged
+# with it.
+assert_deny_reason_matches "write-confinement (#16986): a redirect inside the array word resolving into the main checkout still denies, ahead of the trailing tee" \
+    "SNEAK=$WT_REPO_LINKED/defaults/hooks; X=(\$(cmd 2>\"\$SNEAK/inner.sh\")) tee \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16986_MAIN_RE/defaults/hooks/inner\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986): the redirect inside the array word is still judged when the trailing tee is harmless" \
+    "SNEAK=$WT_REPO_LINKED/defaults/hooks; X=(\$(cmd 2>\"\$SNEAK/inner.sh\")) tee /tmp/loom-test-$$-16986-ok.sh" \
+    "write to '$_C16986_MAIN_RE/defaults/hooks/inner\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16986, was ALLOW): the trailing tee is judged when the redirect inside the array word is harmless" \
+    "E=/tmp/loom-test-$$-16986-e.txt; X=(\$(cmd 2>\"\$E\")) tee \"$WT_REPO_LINKED/evil.sh\"" \
+    "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 7. Must keep allowing: a measured word only moves the command word, it
+# never turns a write inside the worktree or outside the repo into a deny.
+assert_allow "write-confinement (#16986): X=(a b) tee of a worktree-relative target allows" \
+    "X=(a b) tee src/ok.sh < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16986): X=(a b) mkdir -p of a worktree-relative directory allows" \
+    "X=(a b) mkdir -p src/ok.d" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16986): X=(a b) tee of a /tmp target allows" \
+    "X=(a b) tee /tmp/loom-test-$$-16986-a.txt < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16986): the array assignment on its own allows" \
+    "X=(a b)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16986): X=(a b) echo hi > /tmp target allows" \
+    "X=(a b) echo hi > /tmp/loom-test-$$-16986-b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16986): X=(a b) cd into the worktree, then a relative write, allows" \
+    "X=(a b) cd \"$WT_LINKED_DIR\" && echo hi > src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16986): a quoted main-checkout path that is only an element allows" \
+    "X=(\"$WT_REPO_LINKED/evil.sh\") echo hi" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # #6953: a DOUBLE-QUOTED RHS same-command assignment wrapping a `$(...)`
 # command substitution (`NAME="$(cmd)"`) previously corrupted a LATER,
 # unrelated write-target token instead of either resolving it or leaving it
