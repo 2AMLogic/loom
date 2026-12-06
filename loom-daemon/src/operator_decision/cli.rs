@@ -23,6 +23,7 @@ use super::{Decision, DECISION_LABEL, MALFORMED_LABEL};
 use crate::cmd_out::{run_command, CmdOutcome};
 use crate::fleet_curation_broker::{Broker, Transport};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::label_registry::is_loom_label;
 use crate::telemetry::trace::journal::forge_output::record_labels;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -181,10 +182,6 @@ fn edit_through_broker<T: Transport>(
         labels_added: outcome.labels_added,
         labels_removed: outcome.labels_removed,
     })
-}
-
-fn is_loom_label(label: &str) -> bool {
-    label.starts_with("loom:")
 }
 
 /// The forge operations `apply` needs. Errors carry a message for stderr.
