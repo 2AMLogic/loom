@@ -74,17 +74,21 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// where the installed shell leaves them (#16935). `resync-installed.sh`
 /// moves a custom role to `.loom-project/roles/` (#16396), and only a daemon
 /// of 0.20.93 or later reads that directory for the role's prompt and its
-/// `suggestedModel`. Both shipped in 0.20.93, but this value stayed at
-/// 0.20.92: on that daemon a resynced role resolved to no model and to no
+/// `suggestedModel`. Both shipped in 0.20.93, so the floor must never drop
+/// below it (0.20.97 already covers it); on a 0.20.92 daemon a resynced role resolved to no model and to no
 /// prompt, each behind the same failure exit as any other refusal. No verb
 /// or marker probe can see that, so the CI harness runs the real migration
 /// and asks the floor daemon for the role before and after
 /// (`install_compat_harness/role_migration.rs`).
+/// The Builder, Doctor, Judge, Sweep and cargo-target-isolation prompts call
+/// `scratch dir` (#16718). Its floor is 0.20.97 (`VERSION` + 1): versions
+/// 0.20.85 through 0.20.96 were cut before #16735 merged and lack the
+/// subcommand. Recheck it if main bumps again before merge.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.93";
+pub const REQUIRES_DAEMON: &str = "0.20.97";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
