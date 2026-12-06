@@ -1086,6 +1086,30 @@ assert_allow "write-confinement (#16866): the escaped-space assignment before a 
 assert_allow "write-confinement (#16866): the escaped-space assignment with only a redirect into the acting worktree allows" \
     'X=a\ cat > "'"$WT_LINKED_DIR"'/src/f.sh"' "$WT_LINKED_DIR"
 
+# The same one-line fix restores three neighbouring shapes the six
+# reproductions do not exercise. Each was ALLOWED before it and each is a real
+# write for real bash (the target file lands), so each is pinned here.
+# (1) A DECLARATION keyword: the scan strips `export`/`declare`/`readonly`
+# and then runs the same assignment loop, and a redirect on a declaration-only
+# command really does create or truncate its target.
+assert_deny "write-confinement (#16866): an escaped-quote assignment behind export, the redirect on the declaration -- write to a main-checkout path denies" \
+    "export $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same behind declare, appending to a main-checkout path, denies" \
+    "declare $_16866_ASSIGN >> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same behind readonly denies" \
+    "readonly $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+# (2) TABS as the separators around the assignment word.
+_16866_TAB=$'\t'
+assert_deny "write-confinement (#16866): the escaped-quote assignment separated from the command by tabs -- cat > main-checkout path denies" \
+    "$_16866_ASSIGN${_16866_TAB}cat${_16866_TAB}>${_16866_TAB}\"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+# (3) The assignment as the first word of a group or a subshell. (`X=… (cat >
+# f)` is NOT a valid shell shape -- an assignment needs a command -- so the
+# assignment sits INSIDE the parentheses here.)
+assert_deny "write-confinement (#16866): the escaped-quote assignment opening a brace group -- cat > main-checkout path denies" \
+    "{ $_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\"; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the escaped-quote assignment opening a subshell -- cat > main-checkout path denies" \
+    "( $_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\" )" "$WT_LINKED_DIR"
+
 # -------------------------------------------------------------------------
 # #7356: Curator-revised diagnosis for the highest-volume guard-decision
 # telemetry pattern -- a real log line (`.loom/logs/guard-decisions.log`,
