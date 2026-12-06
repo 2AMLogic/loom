@@ -11925,15 +11925,19 @@ _extract_write_targets_scan() {
 # only ADD a target -- `)>f` matched nothing before -- and without it the
 # cp/mv SUBSHELL-CLOSE EXCLUSION would drop exactly the redirect that used to
 # be judged by accident, as the displaced "destination".
-function emit_redirs(cwd,   j, k, mt, tk, op, closed, after, oc, c) {
+function emit_redirs(cwd,   j, k, mt, tk, op, closed, after, oc, c, nclosed, crun) {
     # A redirect that FOLLOWS a group closer belongs to the group, which bash
     # opens in the directory the group STARTED in -- not the current cwd of the body
     # (`( cd <main> && pwd )>f` writes `f` where the group began, #16886
-    # review). sw_pending closers end in this segment, so the outermost of them
-    # was entered with sw_stack[sw_depth - sw_pending + 1] as its cwd. Redirects
-    # before the closer stay with the body (`cwd`).
+    # review). The closers are counted as they are consumed: a redirect belongs
+    # to the INNERMOST group still open behind the closers seen so far, so after
+    # nclosed closers it was entered with sw_stack[sw_depth - nclosed + 1] as its
+    # cwd (`( cd <main> && ( pwd ) > f )` writes under <main>, while
+    # `( ( cd <main> && pwd ) > f )` writes in the outer group start dir).
+    # Redirects before the first closer stay with the body (`cwd`). A miscount
+    # only ever restores an OLDER cwd, preserving the fail-closed direction.
     oc = cwd
-    if (sw_pending > 0 && sw_depth >= sw_pending) oc = sw_stack[sw_depth - sw_pending + 1]
+    nclosed = 0
     after = 0
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
@@ -11942,9 +11946,13 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed, after, oc, c) {
         c = after ? oc : cwd
         if (mt ~ /^\)/) {
             after = 1
-            c = oc
+            crun = length(mt)
             sub(/^\)+/, "", mt)
             sub(/^\)+/, "", tk)
+            crun = crun - length(mt)
+            nclosed += crun
+            oc = (sw_depth >= nclosed) ? sw_stack[sw_depth - nclosed + 1] : cwd
+            c = oc
             if (mt == "") continue
         }
         if (mt ~ /^([0-9]*|&)>>?$/) {

@@ -2651,6 +2651,25 @@ assert_deny "write-confinement (#16886 control): a relative redirect INSIDE the 
 assert_deny "write-confinement (#16886 control): a group redirect after an outer 'cd <main root>' still denies" \
     "cd $WT_REPO_LINKED && ( pwd )>listing.txt" "$WT_LINKED_DIR"
 
+# --- review: a redirect behind an INNER closer belongs to the innermost group
+# closing there, not the outermost one in the segment ---
+assert_deny "write-confinement (#16886): '( cd <main root> && ( pwd ) > f )' writes f under the main checkout -> denies" \
+    "( cd $WT_REPO_LINKED && ( pwd ) > listing.txt )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886): the same appending ('>>') denies" \
+    "( cd $WT_REPO_LINKED && ( pwd ) >> listing.txt )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886): the same with a numbered stderr ('2>') denies" \
+    "( cd $WT_REPO_LINKED && ( pwd ) 2> listing.txt )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886): the same with the combined '&>' denies" \
+    "( cd $WT_REPO_LINKED && ( pwd ) &> listing.txt )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886): the same with the redirect glued behind the inner closer denies" \
+    "( cd $WT_REPO_LINKED && ( pwd )>listing.txt )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886): a redirect inside the outer group after an inner group denies" \
+    "( cd $WT_REPO_LINKED && ( ( pwd ) > listing.txt ) )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): '( ( cd <main root> && pwd ) > f )' writes f in the outer group's start dir (worktree) -> allows" \
+    "( ( cd $WT_REPO_LINKED && pwd ) > listing.txt )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): the same with the redirect glued behind the closer allows" \
+    "( ( cd $WT_REPO_LINKED && pwd )>listing.txt )" "$WT_LINKED_DIR"
+
 # --- review: an assignment inside a subshell (or a one-line function body)
 # never reaches the caller's variable table ---
 assert_allow "write-confinement (#16886): an outer binding survives a 'f() ( out=... )' definition -> allows" \
