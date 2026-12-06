@@ -11872,6 +11872,19 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # heredoc machinery above (mask_heredoc_bodies_selective) and by
             # #5232/#5233; the `[^<]` guard below keeps this fix strictly
             # disjoint from that one.
+            #
+            # A PROCESS SUBSTITUTION is not matched either (#16883): `<(cmd)`
+            # starts like an attached redirection, but it is a WORD -- an
+            # operand of the command, for cp/mv the SOURCE -- so it gets the
+            # carve-out `>(` already has in the numbered-fd exclusion below
+            # and in the cp/mv OUTPUT-REDIRECT EXCLUSION. Excluded here,
+            # `cp <(id) <main>/f` had ONE counted operand, under the
+            # two-operand gate that tells a copy from a one-argument no-op,
+            # and the copy was never judged; with a space inside the
+            # substitution a leftover fragment counted as a second operand
+            # and the copy denied, by accident. The bare form above still
+            # takes the one token after it, which is what a stdin redirect
+            # INTO a process substitution (`< <(id)`) is.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -11882,7 +11895,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (mtoks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (mtoks[j] ~ /^[0-9]*<[^<(]/) {
                     stdin_redir[j] = 1
                 }
             }
