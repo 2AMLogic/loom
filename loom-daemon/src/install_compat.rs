@@ -76,11 +76,15 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// #16999).
 /// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
 /// floor (0.20.92) the same constant already covers.
+/// The Champion merge-digest prompt calls `merge-pr aged-holds` (#17035).
+/// 0.20.102 is the first release that can carry it: it is set provisionally to
+/// `VERSION` + 1 (#14985), and 0.20.101 was cut before #17086 merged, so it
+/// lacks the verb.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.99";
+pub const REQUIRES_DAEMON: &str = "0.20.102";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
