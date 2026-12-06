@@ -20,6 +20,12 @@
 //! on-disk entry so short-lived `loom-daemon forge may-write` invocations from
 //! shell share one probe); an `Unknown` is kept for a minute only.
 //!
+//! **The on-disk entry outlives the process.** It lives at the one temp root
+//! every loom process of this user on the host shares, never under a
+//! session's private `TMPDIR` ([`cache_dir`]): that is reclaimed with the
+//! session, and a WRITE remembered only there could not carry the
+//! stale-while-unverifiable grace into the next dispatch (#17002).
+//!
 //! **The two TTLs stack.** The installation leg is answered from the writer's
 //! installation snapshot ([`crate::forge_repo_facts::installation`], W8),
 //! which is itself up to an hour old when this probe reads it, and the
@@ -639,11 +645,60 @@ struct DiskEntry {
     cred: String,
 }
 
+/// Where the on-disk entry lives: `LOOM_WRITE_SCOPE_CACHE_DIR`, else
+/// `<host-wide temp root>/loom-write-scope`.
+///
+/// The default is the one directory every loom process of this user on the
+/// host shares, whatever `TMPDIR` this process was launched with. Both
+/// spawners hand a session a private `TMPDIR` ([`crate::agent_session::isolation`],
+/// [`crate::native_tools::provision::state`]) that is reclaimed with the
+/// session, so an entry kept under it died with the dispatch that verified
+/// it and the stale-WRITE grace was empty for exactly the next dispatch that
+/// needed it: a `create-pr.sh` that reached `forge may-write` during a REST
+/// quota outage was refused on a host that had verified the same WRITE an
+/// hour earlier (#17002). An entry is already bound to one credential and one
+/// repository by its key, so processes sharing the directory is the same
+/// trust as a daemon restart.
 pub(crate) fn cache_dir() -> PathBuf {
     match std::env::var("LOOM_WRITE_SCOPE_CACHE_DIR") {
         Ok(d) if !d.is_empty() => PathBuf::from(d),
-        _ => crate::forge_etag_store::host_tmp_base().join("loom-write-scope"),
+        _ => shared_tmp_root().join("loom-write-scope"),
     }
+}
+
+/// The temp root [`cache_dir`] is shared under: what a process with no
+/// `TMPDIR` resolves to ([`crate::forge_etag_store::host_tmp_base_from`]),
+/// never this process's own.
+///
+/// Test builds keep the `TMPDIR`-following base for a thread that pins no
+/// root, so no existing test moves and none reaches the host's real cache
+/// directory; a test of the default itself pins one with
+/// `set_test_cache_root`.
+fn shared_tmp_root() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        crate::forge_etag_store::host_tmp_base_from(None)
+    }
+    #[cfg(test)]
+    {
+        TEST_CACHE_ROOT
+            .with(|root| root.borrow().clone())
+            .unwrap_or_else(crate::forge_etag_store::host_tmp_base)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CACHE_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Pin THIS test thread's stand-in for the host-wide temp root (`None` = the
+/// base every other test already uses), so a test can drive the default
+/// [`cache_dir`] without touching the host's real cache directory.
+#[cfg(test)]
+pub(super) fn set_test_cache_root(root: Option<PathBuf>) {
+    TEST_CACHE_ROOT.with(|slot| *slot.borrow_mut() = root);
 }
 
 /// One remembered answer, and when WRITE was last actually verified.
