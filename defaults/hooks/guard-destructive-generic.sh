@@ -11460,10 +11460,25 @@ _extract_write_targets_scan() {
 # file), so each test takes the same alternative. It can only ADD a target --
 # those tokens matched nothing before -- so no pre-existing verdict flips
 # from deny to allow.
-function emit_redirs(cwd,   j, k, mt, op, closed) {
+#
+# A GROUP CLOSER GLUED IN FRONT OF THE OPERATOR (#16886): bash lets the
+# redirection of a subshell follow its `)` with no space -- `( cmd )>f`,
+# `( cmd ) 2>err` -- so a token `)>f` is the operator with a leading run of
+# closers, not a word. mt / tk are the token with that run removed, and the
+# three operator tests below read them; a bare closer matches nothing. It can
+# only ADD a target -- `)>f` matched nothing before -- and without it the
+# cp/mv SUBSHELL-CLOSE EXCLUSION would drop exactly the redirect that used to
+# be judged by accident, as the displaced "destination".
+function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
+        tk = toks[j]
+        if (mt ~ /^\)/) {
+            sub(/^\)+/, "", mt)
+            sub(/^\)+/, "", tk)
+            if (mt == "") continue
+        }
         if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
@@ -11489,7 +11504,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         if (mt ~ /^([0-9]*|&)>>?[^ \t&(>]/) {
             # Attached form (`>file`, `2>file`, `>>file`, `&>file`). `>(` is
             # process substitution, not an attached target (#13814).
-            op = toks[j]
+            op = tk
             sub(/^([0-9]*|&)>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
@@ -11613,6 +11628,17 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
+            # A FUNCTION HEADER IN FRONT OF A SUBSHELL BODY (#16886): `f() ( cp
+            # ... )` defines a function whose body is the group on the same line.
+            # The header is not a command, but it is not a grouping opener
+            # either -- the `(` of the body was the SECOND token, never the
+            # LEADING one the loop below strips, so toks[1] was `f()` and the
+            # body was never scanned, unlike the same body written across lines
+            # (where every statement is its own segment and already denies).
+            # Stripped only for this spelling: `stripped` below re-derives the
+            # byte offset from seg itself, so the masked copies stay aligned.
+            if (!testseg[i] && seg ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)[ \t]*\(/)
+                sub(/^[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)[ \t]*/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
@@ -12084,6 +12110,61 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     if (j in numfd_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
+                    # SUBSHELL-CLOSE EXCLUSION (#16886) -- the `)` that closes a
+                    # `( ... )` group is SHELL SYNTAX, never a cp/mv operand.
+                    # qsplit() cuts a command at `;` / `&&` / `||` / `|` / `&` /
+                    # a newline, so the closer stays in the LAST segment of its
+                    # group, and the #12082 tracker above strips only a LEADING
+                    # `(`. Spaced from the destination it was the last operand,
+                    # so it WAS the destination: resolve_var_q() peeled that
+                    # unbalanced paren (#6940) and printed an EMPTY target,
+                    # which the shell layer skips -- so `( cd <worktree> && cp
+                    # src <main>/defaults/hooks/x.sh )` ALLOWED the copy over a
+                    # main-checkout file the same cp without the group denies
+                    # (#4178). Glued (`... x.sh)`) only the paren was peeled
+                    # and the real destination was left in the slot and denied
+                    # -- only the spaced spelling escaped.
+                    #
+                    # mt / tk are this token with an unquoted leading run of
+                    # closers removed, so every operator test below and the
+                    # operand itself read one token in. A bare closer is
+                    # skipped, and a COMMENT glued behind it (`)# ...`) ends
+                    # the operand list: mask_comment() strips a `#` only after
+                    # a space or a newline, so the rest of that token and
+                    # every word after it are comment text, not operands. A
+                    # REDIRECTION glued behind the closer is judged by the
+                    # #16830 tests, a heredoc or herestring by #5232 -- each
+                    # taking the ONE word it consumes, so that word cannot
+                    # take over as the destination. An INPUT redirect glued
+                    # behind it (`)< /dev/null`) needs a pair of its own after
+                    # those: the stdin_redir marks above are keyed on a token
+                    # that STARTS with `<`, which `)<` does not. Reachable
+                    # only for a closer-prefixed token -- stdin_redir already
+                    # excluded every other -- so no pre-existing operand is
+                    # dropped.
+                    #
+                    # QUOTE AWARENESS COMES FREE, as for stdin_redir: qsplit()
+                    # preserves quote characters in toks[] and the match runs on
+                    # mtoks[], so a QUOTED or backslash-escaped `)` destination
+                    # starts with the quote/backslash byte, never matches, and
+                    # is still judged.
+                    #
+                    # Direction: this only REMOVES closer tokens from the
+                    # operand list. The destination it uncovers was never
+                    # judged before; the redirect target behind the closer is
+                    # still emitted by emit_redirs(), which learned the same
+                    # prefix. tee / sed -i / mkdir are untouched: they emit
+                    # every operand, so the real target was always judged there.
+                    mt = mtoks[j]
+                    tk = toks[j]
+                    closer = 0
+                    if (mt ~ /^\)/) {
+                        sub(/^\)+/, "", mt)
+                        sub(/^\)+/, "", tk)
+                        if (mt == "") continue
+                        if (mt ~ /^#/) break
+                        closer = 1
+                    }
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
                     # attached to the command is a REDIRECTION OPERATOR (plus, in
                     # the spaced form, its own operand), never a cp/mv operand:
@@ -12128,28 +12209,36 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # cp/mv, the destination /dev/fd/N pipe), not an operator --
                     # the carve-out emit_redirs() makes (#13814).
                     #
-                    # The MATCH test reads mtoks[] (quote-masked, #4245), so a `>`
+                    # The MATCH test reads mt (mtoks[] -- quote-masked, #4245
+                    # -- with the closer run above removed), so a `>`
                     # that is only quoted DATA is never taken for the operator.
                     # Skipping only REMOVES tokens from the operand list, so the
                     # real destination is what gets judged, and the redirect
                     # target itself is still emitted by emit_redirs().
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
+                    if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
                         if (j + 1 <= m && toks[j+1] != "") j++
                         continue
                     }
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
+                    if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
                     # Same heredoc/herestring exclusion as the `tee` branch
                     # above (#5232) -- without it a trailing `<<EOF` (or
                     # `<<< word`) after the real cp/mv operands was misread as
                     # the LAST non-flag token (the field this branch treats as
                     # the destination), so it would win over the real
                     # destination entirely.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
+                    if (tk ~ /^<<-?/) {
+                        if (tk == "<<" || tk == "<<-" || tk == "<<<") j++
                         continue
                     }
+                    if (closer) {
+                        if (mt ~ /^[0-9]*<$/) {
+                            if (j + 1 <= m && toks[j+1] != "") j++
+                            continue
+                        }
+                        if (mt ~ /^[0-9]*</) continue
+                    }
                     nf++
-                    nfargs[nf] = toks[j]
+                    nfargs[nf] = tk
                 }
                 if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
             } else if (toks[1] == "mkdir") {

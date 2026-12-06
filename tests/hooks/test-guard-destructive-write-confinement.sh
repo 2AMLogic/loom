@@ -2489,6 +2489,156 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
 
 # -------------------------------------------------------------------------
+# A `)` closing a subshell group displaces the cp/mv destination (#16886).
+#
+# The cp/mv scan takes the LAST non-flag token as the destination. qsplit()
+# cuts a command at `;` / `&&` / `||` / `|` / `&` / a newline, so the `)` that
+# closes a `( ... )` group stays inside the LAST segment of that group -- and
+# the #12082 tracker strips only a LEADING `(`. With a space before the closer
+# (`... <main>/p.sh )`) that `)` was the last operand: a relative path, judged
+# against the worktree cwd, so the copy was ALLOWED and the real destination
+# was never judged. From a managed worktree, `( cd <worktree> && cp src
+# <main>/defaults/hooks/x.sh )` copied over a guard hook in the main checkout
+# (#4178) while the same copy without the group denied. Glued to the
+# destination (`... <main>/p.sh)`) the judged path still carried the `)`,
+# which is why only the spaced spelling escaped.
+#
+# The cp/mv scan now looks past an unquoted closer: it, and a redirection or
+# comment glued behind it, is never an operand. emit_redirs() learned the same
+# prefix, so a redirect glued behind the closer (`( ... )> <main>/f`) is still
+# judged as a write. A function header in front of a subshell body
+# (`f() ( cp ... )`) is skipped like the grouping openers, so that one-line
+# body is judged exactly like its multi-line spelling already was.
+#
+# Every case runs with cwd = the linked worktree and names the MAIN checkout
+# by absolute path unless stated otherwise.
+
+_16886_MAIN="$WT_REPO_LINKED/defaults/hooks"
+
+# --- the confinement escape: false ALLOW, now denied with the REAL
+# destination named (not the closer) ---
+assert_deny_reason_matches "write-confinement (#16886): cp into the main checkout inside '( ... )' denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): mv into the main checkout inside '( ... )' denies naming the real destination" \
+    "( mv /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): 'cd <worktree> && cp' into the main checkout inside '( ... )' denies naming the real destination" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a relative destination after 'cd <main root>' inside '( ... )' denies naming the real destination" \
+    "( cd $WT_REPO_LINKED && cp /tmp/a defaults/hooks/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): several sources copied into a main-checkout DIRECTORY inside '( ... )' deny naming that directory" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a /tmp/b $_16886_MAIN/ )" 'defaults/hooks' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): cp -r of a directory tree into the main checkout inside '( ... )' denies" \
+    "( cd $WT_LINKED_DIR && cp -r /tmp/loom-test-$$-16886-src $_16886_MAIN/ )" 'defaults/hooks' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): cp with a QUOTED main-checkout destination inside '( ... )' denies naming the real destination" \
+    "( cp /tmp/a \"$_16886_MAIN/p.sh\" )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- what follows the closer in the text must not bring it back ---
+assert_deny_reason_matches "write-confinement (#16886): the group piped into 'cat' denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh ) | cat" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886): the group run in the background denies" \
+    "( cp /tmp/a $_16886_MAIN/p.sh ) &" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): the group before '; echo done' denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh ); echo done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a nested subshell '( ( cp ... ))' denies naming the real destination" \
+    "( ( cp /tmp/a $_16886_MAIN/p.sh ))" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a subshell group inside the subshell denies naming the real destination" \
+    "( cd $WT_LINKED_DIR && ( cp /tmp/a $_16886_MAIN/p.sh ) )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a trailing '2>/dev/null' INSIDE the group denies naming the real destination" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a $_16886_MAIN/p.sh 2>/dev/null )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a trailing '< /dev/null' INSIDE the group denies naming the real destination" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a $_16886_MAIN/p.sh < /dev/null )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): an output redirect glued behind the closer (')> /dev/null') denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh )> /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): an output redirect attached behind the closer (')>/dev/null') denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh )>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): an input redirect glued behind the closer (')< /dev/null') denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh )< /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a comment glued behind the closer (')# done') denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh )# done" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a herestring glued behind the closer (')<<< word') denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh )<<< ignored" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a heredoc glued behind the closer (')<<EOF') denies naming the real destination" \
+    "( cp /tmp/a $_16886_MAIN/p.sh )<<EOF
+body
+EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): 'sudo cp' inside the group denies naming the real destination" \
+    "( cd $WT_LINKED_DIR && sudo cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- a redirect glued behind the closer is a write of the group itself and is
+# still judged (emit_redirs), not dropped along with the closer ---
+assert_deny_reason_matches "write-confinement (#16886): a cp to /tmp whose group redirect targets the main checkout (')> <main>/p.sh') denies naming the redirect target" \
+    "( cp /tmp/a /tmp/b )> $_16886_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): an output redirect attached behind the closer (')><main>/p.sh') denies naming the redirect target" \
+    "( echo x )>$_16886_MAIN/p.sh" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- the same escape behind a function header whose body is a subshell ---
+assert_deny_reason_matches "write-confinement (#16886): 'f() ( cp ... )' denies naming the real destination" \
+    "f() ( cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): 'f() ( cd <worktree> && cp ... )' denies naming the real destination" \
+    "f() ( cd $WT_LINKED_DIR && cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): 'f ()' with a space before the parens denies naming the real destination" \
+    "f () ( cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a body glued to the header ('f() (cp ...)') denies naming the real destination" \
+    "f() (cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886): a header glued to the body ('f()( cp ...)') denies naming the real destination" \
+    "f()( cp /tmp/a $_16886_MAIN/p.sh )" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+
+# --- controls: the neighbors of this fix keep their verdict ---
+assert_deny "write-confinement (#16886 control): the ')' glued to the destination still denies" \
+    "( cp /tmp/a $_16886_MAIN/p.sh)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): '&& echo done' inside the group still denies" \
+    "( cp /tmp/a $_16886_MAIN/p.sh && echo done )" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16886 control): the closer on its own line keeps denying naming the real destination" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a $_16886_MAIN/p.sh
+)" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): sed -i on a main-checkout file inside the group still denies" \
+    "( cd $WT_LINKED_DIR && sed -i s/a/b/ $WT_REPO_LINKED/README.md )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): mkdir into the main checkout inside the group still denies" \
+    "( cd $WT_LINKED_DIR && mkdir -p $_16886_MAIN/d )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16886 control): tee into the main checkout inside the group still denies" \
+    "( cd $WT_LINKED_DIR && echo x | tee $WT_REPO_LINKED/README.md > /dev/null )" "$WT_LINKED_DIR"
+# A QUOTED literal `)` is a filename, not the closer: the match runs on the
+# quote-masked token, so it is never skipped and stays the cp target (it is
+# relative, so it resolves into the main-checkout cwd used here).
+assert_deny "write-confinement (#16886): single-quoted literal destination ')' is still the cp target" \
+    "( cp /tmp/a ')' )" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16886): double-quoted literal destination ')' is still the cp target" \
+    "( cp /tmp/a \")\" )" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16886): backslash-escaped literal destination ')' is still the cp target" \
+    "( cp /tmp/a \\) )" "$WT_REPO_LINKED"
+
+# --- no new false positive: only the DESTINATION is a write, and a harmless
+# destination keeps allowing with the group around it ---
+assert_allow "write-confinement (#16886): cp to /tmp inside '( ... )' allows" \
+    "( cp /tmp/a /tmp/loom-test-$$-16886-b )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): mv within /tmp inside '( ... )' allows" \
+    "( mv /tmp/a /tmp/loom-test-$$-16886-c )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): cp to a worktree file inside '( ... )' allows" \
+    "( cp /tmp/a $WT_LINKED_DIR/x )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): 'cd <worktree> && cp' to /tmp inside '( ... )' allows" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a /tmp/loom-test-$$-16886-x )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): 'cd <worktree> && cp' to a relative worktree file inside '( ... )' allows" \
+    "( cd $WT_LINKED_DIR && cp /tmp/a x )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): 'f() ( cd <worktree> && cp' to /tmp ')' allows" \
+    "f() ( cd $WT_LINKED_DIR && cp /tmp/a /tmp/loom-test-$$-16886-y )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886 control): cp into a process substitution '>(cat)' inside '( ... )' still allows" \
+    "( cp /tmp/a >(cat) )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): a group redirect glued behind the closer and pointing at /tmp allows" \
+    "( cp /tmp/a /tmp/b )> /tmp/loom-test-$$-16886.log" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): a group redirect glued behind the closer and pointing at a worktree file allows" \
+    "( echo x )> $WT_LINKED_DIR/o.log" "$WT_LINKED_DIR"
+# From the MAIN checkout cwd (a managed worktree exists, so a main-checkout
+# write denies there too) an out-of-tree destination is still not a write.
+assert_allow "write-confinement (#16886): 'cd <main root> && cp' to /tmp inside '( ... )' allows from the main cwd" \
+    "( cd $WT_REPO_LINKED && cp /tmp/a /tmp/loom-test-$$-16886-d )" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16886): a group redirect glued behind the closer and pointing at /tmp allows from the main cwd" \
+    "( echo x )> /tmp/loom-test-$$-16886-e.log" "$WT_REPO_LINKED"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16886): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout inside '( ... )' allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "( cp /tmp/a $_16886_MAIN/p.sh )" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced
