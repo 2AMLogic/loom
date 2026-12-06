@@ -2726,10 +2726,12 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
     BQ = sprintf("%c", 96)
     n = split(s, C, "")
     i = 1
+    CDW_HOME_PREFIX = 0
     while (1) {
         while (i <= n && (C[i] == " " || C[i] == "\t")) i++
         if (i > n) return n + 1
         if (substr(s, i) !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return i
+        if (substr(s, i, 5) == "HOME=") CDW_HOME_PREFIX = 1
         lvl = 0
         split("", qs)
         split("", par)
@@ -2951,9 +2953,10 @@ function cd_redir_word(tok,   op, rest, r1, r2, x) {
 # the operand only by coincidence:
 #   - a redirection (cd_redir_word) is stepped over together with its own
 #     operand word;
-#   - every word that starts with `-` but a lone `-` (OLDPWD) is an option up
-#     to `--`; after `--` the next word is the operand even if it looks like
-#     an option (#16940).
+#   - supported option clusters are consumed until `--`. A statically
+#     rejected option leaves the incoming cwd intact. Extended attributes
+#     (-@) are platform-specific and -e requires Bash 4.2 or later. Their
+#     effect, like the previous-directory operand, is unknown to this scan.
 # Only an option this scan can PROVE is stepped over: cmdword_static() must
 # resolve the whole word (a bare, quoted or backslash-escaped -P) without
 # runtime expansion. A word it cannot resolve may be an option or the
@@ -2961,17 +2964,11 @@ function cd_redir_word(tok,   op, rest, r1, r2, x) {
 # it -- nothing at all (`cd "$DIR"`: the callers keep resolving it exactly as
 # before), or only redirections and provable options (`cd "$DIR"
 # 2>/dev/null`). When a later word could be the operand instead the real one
-# may be either of the two (`cd $OPTS dir` is `cd -P dir` when OPTS is set and
-# `cd dir` when it is not), so CDW_ARG_UNK is set and the caller makes the
-# cwd unknown. CDW_ARG_UNK is set as well when a redirection operator stands
-# without its operand word: qsplit() cuts the command inside `2>&1` / `>|`
-# (#16846, #16835), so `cd 2>&1 dir` arrives as `cd 2>` and `1 dir` and the
-# rest of the cd command is not visible here.
-# The letter after `-` is not checked: bash rejects an unknown option and
-# leaves the cwd where it was, so stepping over `cd -Q dir` only ever denies
-# a write the shell never runs.
+# may be either of the two, so the caller makes the cwd unknown. An
+# incomplete redirection also gives unknown: qsplit can cut the command
+# before its operand. Return -1 for unknown and -2 when the cd
+# is known to fail before it can change directories.
 function cd_argidx(toks, m, cdw,   j, k, w, noopt, non, last, r) {
-    CDW_ARG_UNK = 0
     noopt = 0
     # A trailing separator leaves an empty last word in toks[].
     for (last = m; last > cdw && toks[last] == ""; last--);
@@ -2980,7 +2977,7 @@ function cd_argidx(toks, m, cdw,   j, k, w, noopt, non, last, r) {
         r = cd_redir_word(toks[j])
         if (r == 2) continue
         if (r == 1) {
-            if (j == last) { CDW_ARG_UNK = 1; return 0 }
+            if (j == last) return -1
             j++
             continue
         }
@@ -2996,33 +2993,57 @@ function cd_argidx(toks, m, cdw,   j, k, w, noopt, non, last, r) {
                 if (r == 2) continue
                 if (r == 1) { k++; continue }
                 w = cmdword_static(toks[k])
-                if (CMDW_UNKNOWN || non) { CDW_ARG_UNK = 1; return 0 }
+                if (CMDW_UNKNOWN || non) return -1
                 if (w == "--") { non = 1; continue }
-                if (length(w) > 1 && substr(w, 1, 1) == "-") continue
-                CDW_ARG_UNK = 1; return 0
+                if (w ~ /^-[LP]+$/) continue
+                return -1
             }
             return j
         }
+        if (w == "-") return -1
         if (noopt) return j
         if (w == "--") { noopt = 1; continue }
-        if (length(w) > 1 && substr(w, 1, 1) == "-") continue
+        if (w ~ /^-[LP]+$/) continue
+        if (w ~ /^-[LPe@]+$/) return -1
+        if (w ~ /^-/) return -2
         return j
     }
     return 0
+}
+# A HOME assignment before a command is visible to the cd builtin, while
+# shell word expansion and later commands still use the persistent binding.
+# Standalone assignments (including redirections) and declarations such as
+# export continue through the normal variable map.
+function scope_command_home(seg,   off, words, n, j, r) {
+    HOME_LOCAL = 0
+    HOME_VALUE = ""
+    if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !index(seg, "HOME=")) return
+    off = skip_assign_words(seg)
+    if (!CDW_HOME_PREFIX || off > length(seg)) return
+    n = split(mask_ws(substr(seg, off)), words, /[ \t]+/)
+    for (j = 1; j <= n; j++) {
+        if (words[j] == "" || words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/) continue
+        r = cd_redir_word(words[j])
+        if (r == 1) { j++; continue }
+        if (r == 2) continue
+        HOME_LOCAL = 1
+        return
+    }
 }
 # cd_home_arg(home) -- the directory bash runs an operand-less cd to: the HOME
 # the cd builtin READS when it runs (#16990). A HOME assigned earlier in the
 # SAME command wins over the one the hook runs with ($1): `HOME=/x cd`, `HOME=/x; cd`
 # and `export HOME=/x && cd` all land in /x, because the builtin looks HOME up
 # at run time, in the environment those assignments left. Every tracker
-# records such assignments into varmap (record_assign(), _VARRESOLVE_AWK)
-# before it dispatches a segment, so only assignments BEFORE the cd are seen.
+# records assignments before dispatching the segment. HOME_VALUE is local
+# to this command. varmap holds standalone assignments and declarations.
 # Returns "" when that value cannot be proven -- an ambiguous, empty or
 # still-unexpanded assignment, or no $HOME at all -- and the caller makes the
 # cwd UNKNOWN rather than keeping the stale one.
 function cd_home_arg(home,   h) {
-    if (!("HOME" in varmap)) return home
-    h = varmap["HOME"]
+    if (HOME_LOCAL) h = HOME_VALUE
+    else if ("HOME" in varmap) h = varmap["HOME"]
+    else return home
     if (h == "" || h == AMBIG || substr(h, 1, 1) == "$") return ""
     return h
 }
@@ -3034,8 +3055,8 @@ function cd_home_arg(home,   h) {
 # redirections skipped; the empty string when the cd has none), never
 # CT[CDW_IDX + 1], which is an option or a redirection operator in `cd -P
 # <dir>` and `cd 2>/dev/null`. A cd whose operand cd_argidx() cannot place
-# comes back "unknown" (CDW_ARG_UNK), exactly like an unresolvable command
-# word.
+# comes back "unknown", exactly like an unresolvable command word.
+# A rejected option leaves the cwd unchanged.
 function cd_seg_class(mseg,   off, cm, j, cls) {
     split("", CT)
     CDW_ARGIDX = 0
@@ -3047,7 +3068,8 @@ function cd_seg_class(mseg,   off, cm, j, cls) {
     cls = cd_word_class(CT, cm, 1)
     if (cls != "cd") return cls
     CDW_ARGIDX = cd_argidx(CT, cm, CDW_IDX)
-    if (CDW_ARG_UNK) return "unknown"
+    if (CDW_ARGIDX == -1) return "unknown"
+    if (CDW_ARGIDX == -2) return ""
     return cls
 }
 function cmdw_unmask(s) {
@@ -3202,6 +3224,11 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     # a single substitution pass runs.
     return prefix vv rest
 }
+# Store a proven assignment in the scope where the shell applies it.
+function store_assignment(name, value) {
+    if (name == "HOME" && HOME_LOCAL) HOME_VALUE = value
+    else varmap[name] = value
+}
 function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
     eqpos = index(word, "=")
     if (eqpos < 2) return
@@ -3215,11 +3242,8 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
             vval = substr(vval, 2, vlen - 2)
         }
     }
-    if ((vname in varmap) && varmap[vname] != vval) {
-        varmap[vname] = AMBIG
-        return
-    }
-    varmap[vname] = vval
+    if (!(vname == "HOME" && HOME_LOCAL) && (vname in varmap) && varmap[vname] != vval) vval = AMBIG
+    store_assignment(vname, vval)
 }
 # match_assignword() -- quote-aware measurement of ONE leading `NAME=value`
 # assignment word at the front of `seg`, used by the two same-command
@@ -6228,6 +6252,7 @@ parse_force_ops() {
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
+            scope_command_home(seg)
             # #9312: if the PREVIOUS segment left an open `NAME=$(cd <path>`
             # capture pending, this segment MUST be its `pwd)`/`` pwd` ``
             # close (qsplit()'"'"'s live-substitution split always produces
@@ -6305,7 +6330,7 @@ parse_force_ops() {
                 pwdname = substr(assignword, 1, pwdeq - 1)
                 pwdval = substr(assignword, pwdeq + 1)
                 if (curcwd != "" && (pwdval == "$(pwd)" || pwdval == "\"$(pwd)\"" || pwdval == "`pwd`" || pwdval == "\"`pwd`\"")) {
-                    varmap[pwdname] = curcwd
+                    store_assignment(pwdname, curcwd)
                 } else if (cd_proven && curcwd != "" && (catfile = extract_cat_file(pwdval)) != "" && catfile ~ /^\// && read_cwd_capture_file(catfile) == curcwd) {
                     # #7532: NAME=$(cat <file>) / NAME=`cat <file>` -- <file>
                     # is read off disk RIGHT NOW and its (first-line) content
@@ -6313,7 +6338,7 @@ parse_force_ops() {
                     # curcwd; only an EXACT match resolves varmap[NAME] =
                     # curcwd, see the header comment above parse_force_ops()
                     # for the full rationale and narrow scope.
-                    varmap[pwdname] = curcwd
+                    store_assignment(pwdname, curcwd)
                 } else if ((cdpwdpath = extract_realpath_path(pwdval)) != "") {
                     # #9312: NAME=$(realpath <literal-path>) -- SELF-CONTAINED
                     # cwd capture (no internal shell separator, so qsplit()
@@ -6328,7 +6353,7 @@ parse_force_ops() {
                     # everywhere else in this scan.
                     cdpwdresolved = resolve_cdpwd_literal(cdpwdpath, curcwd, home)
                     if (cdpwdresolved != "") {
-                        varmap[pwdname] = cdpwdresolved
+                        store_assignment(pwdname, cdpwdresolved)
                     } else {
                         record_assign(assignword)
                     }
@@ -6376,10 +6401,8 @@ parse_force_ops() {
             if (cdk == "cd") {
                 cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
                 if (cdtok == "") cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
-                # `cd -` goes to $OLDPWD and an operand-less cd to a HOME this
-                # scan cannot prove (#16990): the cwd is UNKNOWN, never stale.
-                if (cdtok == "" || cdtok == "-") curcwd = UNK
-                if (cdtok != "" && cdtok != "-") {
+                if (cdtok == "") curcwd = UNK
+                else {
                     cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
                     if (cdresolved != cdunq) {
@@ -6542,6 +6565,7 @@ resolve_stash_cwd() {
             sub(/^sudo[ \t]+/, "", wseg)
             sub(/^[ \t]+/, "", wseg)
             if (wseg == "") continue
+            scope_command_home(wseg)
             # #16990: record the leading `NAME=value` words of the segment
             # (record_assign(), shared _VARRESOLVE_AWK) so that an operand-less
             # cd below runs to the HOME this command assigned, not to the
@@ -6599,10 +6623,8 @@ resolve_stash_cwd() {
             if (cdk == "cd") {
                 cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
                 if (cdtok == "") cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
-                # `cd -` goes to $OLDPWD and an operand-less cd to a HOME this
-                # scan cannot prove (#16990): the cwd is UNKNOWN, never stale.
-                if (cdtok == "" || cdtok == "-") curcwd = UNK
-                if (cdtok != "" && cdtok != "-") {
+                if (cdtok == "") curcwd = UNK
+                else {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     cdclass = strip_cd_quoting(cdarg)   # #5372
                     if (cdclass ~ /^\//) {
@@ -12252,6 +12274,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             }
             if (seg == "") continue
 
+            scope_command_home(seg)
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
             # recognizer (_CDWORD_AWK). The leading `(` / `{ ` of a group was
@@ -12354,12 +12377,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # HOME the builtin reads (cd_home_arg()), so it is followed
                     # like `cd ~`. `cd -` runs to the runtime value of $OLDPWD,
                     # and an operand-less cd to a HOME this scan cannot prove:
-                    # both leave the cwd UNKNOWN, never the stale one. varmap
-                    # already holds the assignments recorded just above.
+                    # both leave the cwd UNKNOWN, never the stale one.
                     if (cdtok == "") cdtok = cd_home_arg(home)
-                    if (cdtok == "" || cdtok == "-") curcwd = UNK
+                    if (cdtok == "") curcwd = UNK
                 }
-                if (cdtok != "" && cdtok != "-") {
+                if (cdtok != "") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
                     # #6152 fix for its own `-C`/`cd` capture points): try
