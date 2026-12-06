@@ -482,6 +482,8 @@ fn github_remotes_parse_and_everything_else_does_not() {
         "https://github.com/team/./project",
         "https://github.com/team/project/.",
         "ssh://git@github.com/team/./project",
+        // WHATWG special schemes also end the authority at `\`.
+        r"https://github.com\@evil.example/o/r",
         "https://github.com/acme/-upload-pack",
         "https://github.com/acme/wi ki",
         "http://github.com/acme/wiki.git",

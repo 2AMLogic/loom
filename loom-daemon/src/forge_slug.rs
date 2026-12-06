@@ -74,11 +74,13 @@ pub fn github_slug_from_url(url: &str, gh_host: &str) -> Option<String> {
 }
 
 /// The path of a URL as written: what follows the `/` that ends its authority,
-/// ahead of any normalization. Empty when the authority is followed by a
-/// query, a fragment or nothing.
+/// ahead of any normalization. Empty when the authority is ended by `\`, `?`,
+/// `#`, or end of string (WHATWG special schemes also terminate the authority
+/// at `\`, so leaving `\` out would let `https://github.com\@evil.example/o/r`
+/// read past the authority into the path).
 fn written_path(after_scheme: &str) -> &str {
     let end = after_scheme
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .unwrap_or(after_scheme.len());
     after_scheme[end..].strip_prefix('/').unwrap_or("")
 }
@@ -216,6 +218,11 @@ mod tests {
             "https://github.com/acme/%2e%2e/etc",
             "https://github.com/team/./project.git",
             "ssh://git@github.com/team/./project",
+            // WHATWG special schemes also end the authority at `\`: the
+            // parser sees host `github.com` while git resolves `evil.example`.
+            r"https://github.com\@evil.example/o/r",
+            r"https://github.com\team\project",
+            r"ssh://git@github.com\@evil.example/o/r",
         ] {
             assert_eq!(github_slug_from_url(url, "github.com"), None, "{url}");
         }
