@@ -25,6 +25,8 @@ fn ctx(config: Option<Configured>) -> Context {
         main_root: Some(PathBuf::from("/work/repo")),
         owned: Vec::new(),
         configured: config,
+        session_id: None,
+        scratch_root_env: None,
     }
 }
 
