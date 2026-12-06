@@ -990,6 +990,15 @@ assert_allow "write-confinement (#16862 control): a body closed inside double qu
     "echo \"v\`git rev-parse HEAD\`\" # ; cp /tmp/a $WT16862_DST" "$WT16862_DIR"
 assert_allow "write-confinement (#16862 control): a body's own quotes leave the outer state intact -- the trailing '#' is an outer comment" \
     "echo \`echo \"it's fine\"\` && echo ok # ; cp /tmp/a $WT16862_DST" "$WT16862_DIR"
+#    The two controls above have EVEN quote parity inside the body, so they
+#    pass identically on the pre-fix guard. This one has an ODD-parity body:
+#    the old tracker leaked its quote into the outer mode and left the whole
+#    line visible (a deny); the opaque body returns to the outer mode and the
+#    trailing '#' is stripped, which is what bash does too (the body is
+#    closed by the next backtick, so the '#' starts an outer comment). Pins
+#    the strips-more direction the mask_comment() header states.
+assert_allow "write-confinement (#16862): a terminated body with an odd-parity quote leaves the outer state intact -- the trailing '#' is an outer comment" \
+    "echo \`echo it's\` # ; cp /tmp/a $WT16862_DST" "$WT16862_DIR"
 assert_deny_reason_matches "write-confinement (#16862 control): a backtick inside single quotes is literal, so the quoted '#' before a real '>' is not a comment" \
     "echo '\`x # y\`' > $WT16862_DST" \
     "$WT16862_NAMED" "$WT16862_DIR"

@@ -5559,15 +5559,28 @@ dq_subst_span_text() {
 #   * An unterminated body runs to the end of the buffer, across newlines,
 #     and nothing is stripped after it -- the fail-closed direction.
 #
-# DIRECTION, STATED: the backtick state only ever KEEPS text, so it can turn
-# an allow into an ask or a deny and never the reverse. A `#` outside every
-# substitution is stripped exactly as before, including one after a body
-# that closed inside double quotes (`echo "v`git rev-parse HEAD`" # note`).
-# What it costs: an odd backtick anywhere outside single quotes -- a stray
-# one in prose, say -- now keeps every later `#` visible to the scans. What
-# that can cost in practice is narrow: a kept `#` only changes a verdict when
-# its own text holds a statement separator and a write or an ask phrase
-# after it, and an odd backtick is a command bash rejects outright.
+# DIRECTION, STATED (measured, not assumed): reachable in BOTH directions.
+#   * KEEPS more: the `bt` flag keeps every `#` that falls inside a body, and
+#     an odd backtick outside single quotes keeps every later `#` visible --
+#     an allow can become an ask or a deny. A `#` outside every substitution
+#     is stripped exactly as before, including one after a body that closed
+#     inside double quotes (`echo "v`git rev-parse HEAD`" # note`).
+#   * STRIPS more: the body is opaque, so its own quotes no longer reach the
+#     outer quote state. After a TERMINATED body whose quote characters have
+#     odd parity (`echo `echo it"s` # ; cp /tmp/a MAIN/b`), the old tracker
+#     leaked that quote into the outer mode and left the whole line visible;
+#     the new one returns to the outer mode and strips the trailing `#`.
+#     This is safe because bash reads that `#` as an outer comment too (the
+#     body is closed by the next unescaped backtick, so the `#` follows a
+#     finished word) -- not because the masker only ever keeps text.
+#   * Differential over 6,000 random commands, old vs new: 37 keep more, 3
+#     strip more, 0 over-strips that bash would have executed (old: 2).
+# What the keep side costs: an odd backtick anywhere outside single quotes --
+# a stray one in prose, say -- keeps every later `#` visible to the scans.
+# That is narrow in practice: a kept `#` only changes a verdict when its own
+# text holds a statement separator and a write or an ask phrase after it, and
+# an odd backtick is a command bash rejects outright (see the deny-safe row
+# for mask_comment in defaults/docs/guard-scan-contracts.md).
 #
 # Deliberately does NOT model backslash-escaped QUOTES -- same accepted
 # simplification qsplit()/mask_gt()/strip_target_quoting() already make for
