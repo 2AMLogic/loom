@@ -237,6 +237,40 @@ DOC
 $capture_body
 SCRIPT
 )\"" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "multiline single-quoted assignment before cat heredoc keeps its data boundary" \
+    "title='release
+notes' cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+assert_allow_in_worktree "multiline double-quoted printf piped to cat heredoc keeps its data boundary" \
+    "printf '%s' \"release
+notes\" | cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "multiline quoted argument before a real redirect after the document still denies" \
+    "title='release
+notes' cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "unquoted outer bash heredoc with a plain body keeps the inner quoted document literal" \
+    "result=\$(bash <<SCRIPT
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)
+printf '%s\n' \"\$result\"" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "write after nested cat heredoc inside unquoted bash script still denies" \
+    "result=\$(bash <<SCRIPT
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body
+SCRIPT
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
 LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
     "nested bash heredoc inside captured bash script still denies" \
     "result=\$(bash <<'SCRIPT'

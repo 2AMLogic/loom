@@ -4344,6 +4344,35 @@ function _heredoc_walk_prefix(line, hdpos, st, fbuf,   n, C, k, c, ctx, sp, dep,
     }
     return sp
 }
+# Quote state left open at the end of physical `line` when it starts in
+# `carry` ("" unquoted, "s" inside single quotes, "d" inside double quotes). Lets a heredoc
+# opener on a continuation line of a multi-line quoted argument be located
+# with the quote state the shell actually has there (#16891). Only plain
+# top-level quotes, backslashes and `#` comments are tracked.
+function _heredoc_line_quote_carry(line, carry,   n, k, c, st, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    st = carry
+    n = length(line)
+    for (k = 1; k <= n; k++) {
+        c = substr(line, k, 1)
+        if (st == "s") {
+            if (c == SQ) st = ""
+        } else if (st == "d") {
+            if (c == "\\") k++
+            else if (c == DQ) st = ""
+        } else if (c == "\\") {
+            k++
+        } else if (c == SQ) {
+            st = "s"
+        } else if (c == DQ) {
+            st = "d"
+        } else if (c == "#" && (k == 1 || substr(line, k - 1, 1) ~ /[ \t;&|(]/)) {
+            break
+        }
+    }
+    return st
+}
 # True when byte offset `hdpos` on `line` sits in an active shell-code context
 # (top-level code, an open command substitution, or a backtick span) rather
 # than inside quotes, an arithmetic expansion, or a `#` comment.
@@ -4614,19 +4643,28 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, kind, is_interp, ninner, innerlines) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines, nl, i, j, line, wline, wpos, carry, lcarry, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, kind, is_interp, ninner, innerlines) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    carry = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
+        # A line that starts inside a multi-line quoted argument is walked
+        # with a synthetic opening quote so the walker sees the true state.
+        lcarry = carry
+        carry = _heredoc_line_quote_carry(line, carry)
+        wline = line
+        wpos = 0
+        if (lcarry == "s") { wline = "'"'"'" line; wpos = 1 }
+        else if (lcarry == "d") { wline = "\"" line; wpos = 1 }
         off = 1
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
             p = off + p - 1
             off = p + 2
-            if (!_heredoc_op_in_code(line, p)) continue
+            if (!_heredoc_op_in_code(wline, p + wpos)) continue
             delim = heredoc_delim_at(line, p)
             delim_quoted = HEREDOC_DELIM_QUOTED
             if (delim == "") continue
@@ -4637,7 +4675,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines,
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            kind = interpreter_opener_kind(line, p)
+            kind = interpreter_opener_kind(wline, p + wpos)
             is_interp = shell_only ? (kind == "shell" || kind == "unresolvable") : (kind != "")
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
             # sentinel; forward-ported for Loom #16442). Scoped to the
@@ -4716,8 +4754,11 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, depth,   out, lines,
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
-            } else if (shell_only && delim_quoted && kind == "shell" && closeat > i + 1 && (depth + 0) < 5) {
-                # A quoted-delimiter shell script body runs verbatim in the
+            } else if (shell_only && kind == "shell" && closeat > i + 1 && (depth + 0) < 5 &&
+                (delim_quoted || _heredoc_body_plain_literal(lines, i + 1, closeat))) {
+                # A quoted-delimiter shell script body (or an UNQUOTED one the
+                # outer shell expands to itself: no `$`, backtick or backslash)
+                # runs verbatim in the
                 # inner shell, so an inert nested heredoc inside it (e.g.
                 # `cat <<...`) keeps its own data boundary (#16891). Recurse
                 # strictly within [i + 1, closeat) so an inner delimiter can
@@ -4845,6 +4886,15 @@ function _heredoc_body_expansion_free(lines, from, to,   j, line, k, n, c, BTC) 
             if (c == "$" && substr(line, k + 1, 1) == "(") return 0
         }
     }
+    return 1
+}
+# True when an UNQUOTED-delimiter heredoc body is unchanged by the outer
+# shell expansion pass: no `$`, backtick or backslash anywhere, so the inner
+# shell receives exactly the text written (#16891).
+function _heredoc_body_plain_literal(lines, from, to,   j, BTC) {
+    BTC = sprintf("%c", 96)
+    for (j = from; j < to; j++)
+        if (index(lines[j], "$") > 0 || index(lines[j], BTC) > 0 || index(lines[j], "\\") > 0) return 0
     return 1
 }
 # Line-granular sibling of _heredoc_body_expansion_free() above (#7421).
