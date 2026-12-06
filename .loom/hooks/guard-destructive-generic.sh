@@ -3125,17 +3125,46 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
-function match_assignword(seg,   n, i, c, mode) {
+#
+# ENDS AT AN UNQUOTED TOP-LEVEL `>` TOO (#16887). bash ends an assignment word
+# at a redirection operator exactly as at whitespace: in `X=a>FILE cat` the
+# value is `a`, `>FILE` redirects the whole command, and `cat` is the command.
+# Stopping only at a space/tab took `a>FILE` for the value, and both callers
+# then saw a segment of nothing but assignments -- the write to FILE, and any
+# idiom, cd or force op behind it, was never scanned. The cut is taken only
+# OUTSIDE a `$( ... )` / backtick substitution in the value, where a `>`
+# belongs to the inner command; inside one the walk is unchanged and still
+# ends at its first unquoted space.
+#
+# A backslash in the unquoted value escapes the next byte, as in bash: an
+# escaped `>` is data and never the cut, while an escaped backslash followed
+# by a live `>` still cuts. The same rule keeps an escaped quote from opening
+# a phantom quoted span and an escaped space from ending the word. The quoted
+# modes are untouched (#16866 owns the double-quoted one): a `>` inside single
+# or double quotes is data.
+function match_assignword(seg,   n, i, c, mode, depth, bt) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
     i = RSTART + RLENGTH
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    depth = 0  # open unquoted $( ... ) substitutions
+    bt = 0     # inside an unquoted ` ... ` substitution
     while (i <= n) {
         c = substr(seg, i, 1)
         if (mode == 0) {
+            if (c == "\\") { i += 2; continue }
             if (c == SQ) { mode = 1; i++; continue }
             if (c == DQ) { mode = 2; i++; continue }
             if (c == " " || c == "\t") break
+            if (c == ">" && depth == 0 && !bt) break
+            if (c == "$" && substr(seg, i + 1, 1) == "(") {
+                depth++
+                if (substr(seg, i + 2, 1) == "(") depth++
+                i += 2
+                continue
+            }
+            if (c == ")" && depth > 0) depth--
+            if (c == "`") bt = !bt
             i++
             continue
         }
@@ -3150,6 +3179,58 @@ function match_assignword(seg,   n, i, c, mode) {
     }
     while (i <= n && (substr(seg, i, 1) == " " || substr(seg, i, 1) == "\t")) i++
     return i - 1
+}
+# lead_outredir_len(seg) -- byte length of the OUTPUT redirection that stands at
+# the very front of `seg`, or 0 when none does (#16887).
+#
+# match_assignword() ends an unquoted value at a `>`, so a redirect glued to
+# the value (`X=a>FILE cat`) now starts the remainder both assignment-scanning
+# loops hand to their command scan -- and bash allows a redirection BEFORE the
+# command word, between the assignment words (`X=a >FILE Y=b cmd`). Every
+# command-word test in those scans reads the FIRST token, so a redirect left
+# in front hid the command behind it: `X=a>/dev/null tee MAIN/f` lost its
+# `tee`, `>/dev/null git -C MAIN reset --hard` its force op. Consuming it here
+# lets the loops go on to the real command word. DIRECTION: the redirect is
+# never dropped -- its target is handed back in LEAD_REDIR_TARGET for the
+# write-target scan to emit, so this only ADDS judged targets.
+#
+# Reads the operators emit_redirs() reads, so the two cannot drift: `>`, `>>`,
+# the fd-prefixed spellings and the combined `&>` / `&>>` (#16826), attached
+# (`>FILE`) or bare (`> FILE`, operand = the next word), plus the whitespace
+# after, mirroring match_assignword() own trailing-whitespace contract.
+# LEAD_REDIR_TARGET is the operand exactly as written (quotes included), ""
+# when there is none or it duplicates an fd (`> &1`). `>(` is NOT an operator:
+# that is a process substitution, a WORD, and extract_write_targets() already
+# reads the write inside it.
+#
+# Quote-aware through mask_ws(), like the tokenizer around it: a space inside
+# a quoted operand is one word. An unquoted space the shell keeps inside the
+# word (after a backslash, or inside `$(...)`) ends the measurement there,
+# where that tokenizer splits too -- never a narrower read than before.
+function lead_outredir_len(seg,   ms, n, rest) {
+    LEAD_REDIR_TARGET = ""
+    if (seg !~ /^([0-9]*|&)>>?/) return 0
+    ms = mask_ws(seg)
+    if (!match(ms, /^([0-9]*|&)>>?/)) return 0
+    if (substr(ms, RSTART + RLENGTH, 1) == "(") return 0
+    n = RLENGTH
+    rest = substr(ms, n + 1)
+    if (rest ~ /^[ \t]/) {
+        match(rest, /^[ \t]+/)
+        n += RLENGTH
+        rest = substr(rest, RLENGTH + 1)
+    }
+    if (rest != "") {
+        match(rest, /^[^ \t]*/)
+        n += RLENGTH
+    }
+    rest = substr(seg, n + 1)
+    if (match(rest, /^[ \t]+/)) n += RLENGTH
+    LEAD_REDIR_TARGET = substr(seg, 1, n)
+    sub(/^([0-9]*|&)>>?[ \t]*/, "", LEAD_REDIR_TARGET)
+    sub(/[ \t]+$/, "", LEAD_REDIR_TARGET)
+    if (substr(LEAD_REDIR_TARGET, 1, 1) == "&") LEAD_REDIR_TARGET = ""
+    return n
 }
 # strip_subst_close_parens() -- drop the closing paren(s) of an ENCLOSING
 # `$(...)` command substitution that whitespace tokenization left glued onto a
@@ -6062,6 +6143,16 @@ parse_force_ops() {
         if (l == 0) l = match_assignword(seg)
         return l
     }
+    # #16887: next_assignword_len(), or when no assignment word leads, the
+    # length of an OUTPUT redirection standing in front of the command word
+    # (lead_outredir_len(), shared). The caller steps over that redirect
+    # without recording it, so this scan still finds the git command behind.
+    function next_lead_word_len(seg,   l) {
+        LEAD_IS_REDIR = 0
+        l = next_assignword_len(seg)
+        if (l == 0 && (l = lead_outredir_len(seg)) > 0) LEAD_IS_REDIR = 1
+        return l
+    }
     BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd() }
                                        # SEP is non-whitespace so bash read
                                        # does not trim an empty cpath.
@@ -6150,7 +6241,11 @@ parse_force_ops() {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = next_assignword_len(seg)) > 0) {
+            # Assignment words and, between them, output redirections (#16887):
+            # neither is the command, and both are consumed here, so whatever
+            # follows keeps flowing into the dispatch below.
+            while ((_alen = next_lead_word_len(seg)) > 0) {
+                if (LEAD_IS_REDIR) { seg = substr(seg, _alen + 1); continue }
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
@@ -11951,6 +12046,16 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# next_lead_word_len(seg) -- match_assignword(), or when no assignment word
+# leads, the length of an OUTPUT redirection standing in front of the command
+# word (lead_outredir_len(), shared), for the assignment-scanning loop below
+# (#16887).
+function next_lead_word_len(seg,   l) {
+    LEAD_IS_REDIR = 0
+    l = match_assignword(seg)
+    if (l == 0 && (l = lead_outredir_len(seg)) > 0) LEAD_IS_REDIR = 1
+    return l
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
@@ -12105,14 +12210,22 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # consumed. Whatever remains is the real command for the segment,
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
-            # command in the same segment to be skipped.
+            # command in the same segment to be skipped. An OUTPUT redirection
+            # between those words and the command is consumed the same way
+            # (#16887) and its target emitted here, so it is judged even when
+            # nothing else remains in the segment (`export FOO > f`).
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = match_assignword(seg)) > 0) {
+            while ((_alen = next_lead_word_len(seg)) > 0) {
+                if (LEAD_IS_REDIR) {
+                    if (LEAD_REDIR_TARGET != "") print curcwd SEP resolve_var_q(LEAD_REDIR_TARGET)
+                    seg = substr(seg, _alen + 1)
+                    continue
+                }
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
