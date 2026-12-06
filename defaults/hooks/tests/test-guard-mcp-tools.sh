@@ -35,8 +35,8 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-HOOKS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_ROOT="$(cd "$HOOKS_DIR/../.." && pwd)"
+HOOKS_DIR="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$HOOKS_DIR/../.." && pwd)"
 HELPERS_DIR="$(cd "$REPO_ROOT/defaults/scripts" && pwd)"
 DEFAULTS_HOOK="$HOOKS_DIR/guard-mcp-tools.sh"
 INSTALLED_HOOK="$REPO_ROOT/.loom/hooks/guard-mcp-tools.sh"
