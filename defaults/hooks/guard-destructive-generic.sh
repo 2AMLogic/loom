@@ -12161,7 +12161,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mm = split(mseg, mtoks, /[ \t]+/)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
+            # Its own redirections are write targets too, emitted in the
+            # INCOMING cwd BEFORE the stack is popped (#16943): bash opens them
+            # there before the builtin runs (a popd that fails on an empty
+            # stack still creates or truncates the file), and the `continue`
+            # used to skip the emit_redirs() every other segment ends with.
             if (!testseg[i] && toks[1] == "popd") {
+                emit_redirs(curcwd)
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }

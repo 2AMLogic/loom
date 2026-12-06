@@ -3042,6 +3042,93 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16943: an output redirection on a `popd` segment is a write target.
+#
+# The `popd` arm of _extract_write_targets_scan() updated its pushd stack and
+# then `continue`d past the rest of the segment scan -- including the
+# emit_redirs() call every other segment ends with -- so no redirection on a
+# popd segment ever became a write target. bash opens a command own
+# redirections BEFORE the builtin runs (a popd that fails on an empty
+# directory stack still creates or truncates the file), so from a managed
+# worktree `popd > <main>/f` wrote into the main checkout while the
+# `true > <main>/f` twin denied.
+#
+# The arm now calls emit_redirs() on the INCOMING cwd first, exactly like the
+# cd/pushd arm: that is the directory the redirection really opens in (after
+# `pushd d`, `popd > f` writes `d/f`; the directory popd returns to is never
+# involved).
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree. Verdicts probed on origin/main @ 7caf30cb8: every deny row below
+# ALLOWED there; every allow row already allowed.
+_C16943_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16943_NAMED="write to '$_C16943_MAIN_RE/evil-popd\\.sh' resolves to the main repository checkout"
+
+# 1. The issue's three reproductions, each deny naming the target.
+assert_deny_reason_matches "write-confinement (#16943): CWD=linked worktree, popd > \"MAIN/evil-popd.sh\" denies and names the target" \
+    "popd > \"$WT_REPO_LINKED/evil-popd.sh\"" \
+    "$_C16943_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16943): CWD=linked worktree, popd >> \"MAIN/evil-popd.sh\" denies and names the target" \
+    "popd >> \"$WT_REPO_LINKED/evil-popd.sh\"" \
+    "$_C16943_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16943): CWD=linked worktree, pushd src >/dev/null; popd > \"MAIN/evil-popd.sh\" denies and names the target" \
+    "pushd src >/dev/null; popd > \"$WT_REPO_LINKED/evil-popd.sh\"" \
+    "$_C16943_NAMED" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16943): CWD=linked worktree, popd > \"MAIN/evil-popd.sh\" denies with LOOM_WORKTREE_PATH pinned to the worktree" \
+    "popd > \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+
+# 2. From the main checkout too, exactly like the `true >` twin.
+assert_deny "write-confinement (#16943): CWD=main checkout, popd > \"MAIN/evil-popd.sh\" denies" \
+    "popd > \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16943 control): CWD=main checkout, true > \"MAIN/evil-popd.sh\" denies" \
+    "true > \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16943 control): CWD=linked worktree, true > \"MAIN/evil-popd.sh\" denies" \
+    "true > \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+
+# 3. Every operator shape emit_redirs() reads, on a popd segment. The
+#    redirection opens before the builtin runs, so `-n` denies too.
+assert_deny "write-confinement (#16943): CWD=linked worktree, attached popd >\"MAIN/evil-popd.sh\" denies" \
+    "popd >\"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16943): CWD=linked worktree, fd-numbered popd 2> \"MAIN/evil-popd.sh\" denies" \
+    "popd 2> \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16943): CWD=linked worktree, popd &> \"MAIN/evil-popd.sh\" denies" \
+    "popd &> \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16943): CWD=linked worktree, attached popd &>>\"MAIN/evil-popd.sh\" denies" \
+    "popd &>>\"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16943): CWD=linked worktree, popd -n > \"MAIN/evil-popd.sh\" denies (the redirection opens before popd runs)" \
+    "popd -n > \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+
+# 4. Judged in the INCOMING cwd: after a pushd the relative target opens in
+#    the pushed directory (named in the deny), not the one popd returns to.
+assert_deny_reason_matches "write-confinement (#16943): CWD=linked worktree, pushd MAIN >/dev/null; popd > evil-popd.sh (relative) is judged against MAIN and names that target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd > evil-popd.sh" \
+    "$_C16943_NAMED" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943): CWD=linked worktree, pushd <worktree>/src >/dev/null; popd > f.txt (relative) is judged against the worktree and allows" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd > f.txt" "$WT_LINKED_DIR"
+
+# 5. Must keep allowing: the issue's controls, a popd segment with no output
+#    redirection, and redirections that are not file writes.
+assert_allow "write-confinement (#16943 control): CWD=linked worktree, pushd src >/dev/null; popd > evil-in-wt.sh allows" \
+    "pushd src >/dev/null; popd > evil-in-wt.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943 control): CWD=linked worktree, bare popd (no redirection) allows" \
+    "popd" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943 control): CWD=linked worktree, pushd src >/dev/null; popd (no redirection) allows" \
+    "pushd src >/dev/null; popd" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943 control): CWD=linked worktree, popd still restores the pre-pushd cwd for a LATER relative write" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943): CWD=linked worktree, popd >/dev/null allows" \
+    "popd >/dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943): CWD=linked worktree, popd > /tmp target allows" \
+    "popd > /tmp/loom-test-$$-16943-a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943): CWD=linked worktree, popd > target inside the worktree allows" \
+    "popd > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943): CWD=linked worktree, popd 2>&1 (dup-to-fd, no file) allows" \
+    "popd 2>&1" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943): CWD=linked worktree, popd < \"MAIN/evil-popd.sh\" (input redirection is not a write) allows" \
+    "popd < \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16943): CWD=linked worktree, a QUOTED 'popd > MAIN/…' is data, not a popd segment" \
+    "echo \"popd > $WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
