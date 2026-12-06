@@ -1082,6 +1082,24 @@ a "b
 EOF
 echo "x # y" ; cp /tmp/a @MAIN@/b'
 
+# Judge round 1: a delimiter that merely PREFIXES a body line is not the close.
+# `END` ends nothing for `<<'"'"'END-DOC'"'"'`; bash reads through `END-DOC`, so the
+# force op after the real comment is inert (the pre-fix walker ASKED).
+c16910_allow "ask-tier (#16910): quoted delimiter END-DOC is not closed by a body line END; force op in the trailing comment -> allow" \
+    'cat <<'"'"'END-DOC'"'"'
+first "line
+END
+last "line
+END-DOC
+printf '"'"'done\n'"'"' # ; git push --force origin feature/example'
+# A shift operand (`<< width`) inside `$(( ))` is no opener (pre-fix: ASK).
+c16910_allow "ask-tier (#16910): '<< width' inside \$(( )) is an arithmetic shift, not an opener; force op in the trailing comment -> allow" \
+    'width=1
+value=$((1 << width))
+printf '"'"'%s\n'"'"' '"'"'first line
+width
+last line'"'"' # ; git push --force origin feature/example'
+
 rm -rf "$C16910_MAIN"
 
 echo ""

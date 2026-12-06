@@ -5605,6 +5605,34 @@ function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdn,   k, j, trimmed, 
     }
     return start - 1
 }
+# A `<<` that really opens a heredoc (#16910, Judge round 1). heredoc_delim_at()
+# returns only the leading [A-Za-z0-9_] run, so `<<'"'"'END-DOC'"'"'` yields `END`;
+# a body line `END` would then close the body early. Require the COMPLETE
+# delimiter word (the closing quote when quoted, then a blank, end of line or a
+# shell metacharacter) and a redirection context: a `<<` after an unclosed
+# `((` on its line is an arithmetic shift (`$((1 << width))`), not an opener.
+function heredoc_opener_ok(line, p, hd,   start, c, q, e, pre, t, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    start = p + 2
+    if (substr(line, start, 1) == "-") start++
+    while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
+    c = substr(line, start, 1)
+    q = ""
+    if (c == SQ || c == DQ) { q = c; start++ }
+    e = start + length(hd)
+    c = substr(line, e, 1)
+    if (q != "") {
+        if (c != q) return 0
+        e++
+        c = substr(line, e, 1)
+    }
+    if (c != "" && c !~ /[ \t;&|<>()]/) return 0
+    pre = substr(line, 1, p - 1)
+    t = pre
+    if (gsub(/\(\(/, "", t) > gsub(/\)\)/, "", pre)) return 0
+    return 1
+}
 function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
                       lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, inbody, bend) {
     SQ = sprintf("%c", 39)    # single quote
@@ -5642,7 +5670,8 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
                 # a body, and shaped like a heredoc (`<<<` and a digit
                 # operand are not: heredoc_delim_at()), it is remembered
                 # until the end of its line.
-                if (!inbody && (hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "") {
+                if (!inbody && (hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "" &&
+                    heredoc_opener_ok(lines[ln], i - lstart[ln] + 1, hd)) {
                     hdn++
                     hdd[hdn] = hd
                     hddash[hdn] = (substr(lines[ln], i - lstart[ln] + 3, 1) == "-")
