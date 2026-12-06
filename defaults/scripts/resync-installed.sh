@@ -3066,9 +3066,19 @@ migration_source_complete() {
 # Find repo-owned layout that won't be moved with the regular files. A staged
 # resync must also preserve helpers present only in a checkout receiving it.
 migration_layout_hold() {
-    local dir="$1" inventory="$2" root path name reason legacy="$WRITE_ROOT/.loom/$1"
+    local dir="$1" inventory="$2" root path name reason hooks_path legacy="$WRITE_ROOT/.loom/$1"
     shift 2
     for root in "$@"; do
+        if [[ "$dir" == hooks ]]; then
+            if ! hooks_path="$(git -C "$root" rev-parse --path-format=absolute --git-path hooks)"; then
+                printf 'could not resolve the Git hooks directory in %s' "$root"
+                return
+            fi
+            if [[ "$hooks_path" -ef "$root/.loom/hooks" ]]; then
+                printf 'Git uses .loom/hooks as its hooks directory in %s' "$root"
+                return
+            fi
+        fi
         while IFS= read -r -d '' path; do
             name="${path##*/}"
             if [[ -L "$path" ]]; then
