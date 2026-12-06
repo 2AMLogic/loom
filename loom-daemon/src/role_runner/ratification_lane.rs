@@ -942,9 +942,22 @@ fn is_launcher_shell_line(line: &str) -> bool {
     if dir.is_empty() {
         return true;
     }
+    // A list marker (`1. `, `2) `) opens a prose line, never a script path.
+    let digits = dir.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && matches!(dir.as_bytes().get(digits..digits + 2), Some(b". " | b") ")) {
+        return false;
+    }
     let first = dir.as_bytes()[0];
+    // An apostrophe is a legal path character (`Pat's workspace`), so an
+    // absolute path may hold one; a relative prefix may not, because there
+    // it is as likely the opening quote of a prose citation.
+    let quotes: &[char] = if first == b'/' {
+        &['`', '"']
+    } else {
+        &['`', '"', '\'']
+    };
     !matches!(first, b'`' | b'"' | b'\'' | b'>' | b'#' | b'*' | b'-' | b'(' | b'[')
-        && !dir.contains(['`', '"', '\''])
+        && !dir.contains(quotes)
         && !dir.contains(": ")
         && !dir.contains(" /")
         && !dir.contains(" ./")

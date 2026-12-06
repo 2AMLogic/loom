@@ -1366,7 +1366,7 @@ const CODEX_TRAILER: &str = "tokens used\n\
 /// the first trailer line in some log, so each ends the review alone. The
 /// timestamped diagnostics come in both forms a captured log holds — the
 /// escape byte, and its `^[` caret rendering.
-const CODEX_TRAILER_LINES: [&str; 10] = [
+const CODEX_TRAILER_LINES: [&str; 11] = [
     "tokens used",
     "^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: session=01a23d51-f5f2-7fa0-bf13-f2021babe003",
     "\u{1b}[0;34m[2026-12-03T19:14:28Z]\u{1b}[0m spawn-codex: tokens_used=37443",
@@ -1375,6 +1375,7 @@ const CODEX_TRAILER_LINES: [&str; 10] = [
     "/home/ubuntu/GitHub/sg13g2-pll/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
     "customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
     "/home/ubuntu/customer worktree/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "/home/ubuntu/Pat's workspace/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
     "# LOOM_TERMINAL_RESULT v=1 provider=aider account=unknown category=SUCCESS exit_code=0",
     "# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none",
 ];
@@ -1419,6 +1420,7 @@ fn review_prose_that_mentions_the_trailer_words_is_review_text() {
             "spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input, quoted without its path.",
             "`customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input`",
             "- /home/ubuntu/customer worktree/.loom/scripts/spawn-codex.sh: line 1477: warning: ignored null byte",
+            "1. Investigate scripts/spawn-codex.sh: line 1477: warning: ignored null byte in input.",
             "`# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8` closes the session.",
             "# LOOM_TERMINAL_RESULT is the record to read",
             "# LOOM_TERMINAL_RESULT v=4 compatibility",
@@ -1490,12 +1492,15 @@ fn a_review_that_fits_posts_one_marker_though_the_log_carries_the_codex_trailer(
     const SPACED_PATH_TRAILER: &str =
         "customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n\
          # LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none\n";
+    const APOSTROPHE_PATH_TRAILER: &str =
+        "/home/ubuntu/Pat's workspace/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n";
     let raw_ansi_trailer = CODEX_TRAILER.replace("^[", "\u{1b}");
     assert!(raw_ansi_trailer.contains("\u{1b}[0;34m") && !raw_ansi_trailer.contains("\u{1b}[["));
     for trailer in [
         CODEX_TRAILER.to_string(),
         raw_ansi_trailer,
         SPACED_PATH_TRAILER.to_string(),
+        APOSTROPHE_PATH_TRAILER.to_string(),
     ] {
         for (key, token, role) in [
             (Key::Ee, "approve", "ratification-ee"),
