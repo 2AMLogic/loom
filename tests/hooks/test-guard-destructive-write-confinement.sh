@@ -2643,6 +2643,158 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
+# change as the bare word. The write-target scan read that word off the first
+# whitespace token of the segment, so in `> /dev/null pushd MAIN` the operator
+# was the first token: the pushd was never recorded, and `> /dev/null popd`
+# never restored the saved cwd. A relative write after it was then judged
+# against a directory the shell had already left. Same fixture and cwds as
+# #12082: P = the main checkout, wt = the linked `.loom-managed` worktree.
+# Probed on origin/main @ 7caf30cb8. The rows whose verdict changed are the
+# ones a group marks "was ALLOW" -- twenty-two: groups 1, 2 and 2b from the
+# worktree cwd, groups 5 and 6 from the main cwd, and the last row of group 5
+# -- plus two false denies removed (groups 2b and 4: a pushd out of the tree,
+# judged against the main checkout before). Every other row already had the
+# verdict pinned here.
+_C16942_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16942_EVIL="write to '$_C16942_MAIN_RE/evil\\.sh' resolves to the main repository checkout"
+_C16942_REL="write to '$_C16942_MAIN_RE/rel\\.txt' resolves to the main repository checkout"
+
+for _c16942 in "wt:$WT_LINKED_DIR" "main:$WT_REPO_LINKED"; do
+    _l16942="${_c16942%%:*}"; _d16942="${_c16942#*:}"
+
+    # 1. The issue's first two reproductions (was ALLOW from the worktree).
+    assert_deny_reason_matches "write-confinement (#16942 repro 1, cwd=$_l16942): '> /dev/null pushd \"P\"' is tracked, the relative redirect denies naming the target" \
+        "> /dev/null pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942 repro 2, cwd=$_l16942): '> /dev/null pushd \"P\"' is tracked, the relative cp denies naming the target" \
+        "> /dev/null pushd \"$WT_REPO_LINKED\" >/dev/null && cp /tmp/a.sh rel.txt" "$_C16942_REL" "$_d16942"
+
+    # 2. Every operator spelling that can stand in front of the word (was
+    #    ALLOW from the worktree). `2>&1` and `>&2` reach the scan as two
+    #    segments, the operator and then its operand.
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '2>/dev/null pushd \"P\"' denies naming the target" \
+        "2>/dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): attached '>/dev/null pushd \"P\"' denies naming the target" \
+        ">/dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '&>/dev/null pushd \"P\"' denies naming the target" \
+        "&>/dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): input redirection '< /dev/null pushd \"P\"' denies naming the target" \
+        "< /dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '2>&1 pushd \"P\"' (cut at the &) denies naming the target" \
+        "2>&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '>&2 pushd \"P\"' (cut at the &) denies naming the target" \
+        ">&2 pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+
+    # 2b. The operator head that ends the cut segment may stand behind an
+    #     earlier redirection of the same command (`> /dev/null 2>&1 pushd`),
+    #     and it may be an input dup (`2<&1`, `<&0`, `0<&1`) or the clobber
+    #     operator (`>|`) (was ALLOW from the worktree). The last row pins
+    #     that a tracked pushd out of the tree keeps allowing from either cwd.
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '> /dev/null 2>&1 pushd \"P\"' (cut inside the second redirection) denies naming the target" \
+        "> /dev/null 2>&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '2<&1 pushd \"P\"' (cut at the &) denies naming the target" \
+        "2<&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '<&0 pushd \"P\"' (cut at the &) denies naming the target" \
+        "<&0 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '0<&1 pushd \"P\"' (cut at the &) denies naming the target" \
+        "0<&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '>|/dev/null pushd \"P\"' (cut at the |) denies naming the target" \
+        ">|/dev/null pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_allow "write-confinement (#16942, cwd=$_l16942): '> /dev/null 2>&1 pushd /tmp' is tracked, the relative write lands in /tmp and allows" \
+        "> /dev/null 2>&1 pushd /tmp >/dev/null && echo hi > a16942g.txt" "$_d16942"
+
+    # 3. Control: the bare word keeps its verdict.
+    assert_deny_reason_matches "write-confinement (#16942 control, cwd=$_l16942): 'pushd \"P\"' denies naming the target" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+
+    # 4. A pushd out of the tree is tracked, and the relative write is no
+    #    longer read as a main-checkout write. The row was DENIED from the
+    #    main cwd before (the #12082 false deny), because the pushd behind a
+    #    redirection was not tracked.
+    assert_allow "write-confinement (#16942, cwd=$_l16942): '> /dev/null pushd /tmp' is tracked, the relative write lands in /tmp and allows" \
+        "> /dev/null pushd /tmp >/dev/null && echo hi > a16942.txt" "$_d16942"
+done
+# `pushd -n DIR` changes no directory, so the bare verdict of the write is
+# kept from either cwd: allowed inside the worktree, denied at the main cwd.
+assert_allow "write-confinement (#16942 control): 'pushd -n DIR' changes no directory and allows from the worktree" \
+    "pushd -n /tmp >/dev/null && echo hi > in-tree-$$-16942a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd -n DIR' changes no directory and allows from the worktree" \
+    "> /dev/null pushd -n /tmp && echo hi > in-tree-$$-16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '2>&1 pushd -n DIR' changes no directory and allows from the worktree" \
+    "2>&1 pushd -n /tmp && echo hi > in-tree-$$-16942c.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16942 control): 'pushd -n DIR' changes no directory, so the write from the main cwd still denies" \
+    "pushd -n /tmp >/dev/null && echo hi > in-tree-$$-16942d.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): '> /dev/null pushd -n DIR' changes no directory, so the write from the main cwd still denies" \
+    "> /dev/null pushd -n /tmp && echo hi > in-tree-$$-16942e.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): '2>&1 pushd -n DIR' changes no directory, so the write from the main cwd still denies" \
+    "2>&1 pushd -n /tmp && echo hi > in-tree-$$-16942f.txt" "$WT_REPO_LINKED"
+
+# 5. The issue's third reproduction: `> /dev/null popd` restores the pre-pushd
+#    cwd (was ALLOW from the main cwd). From the worktree cwd the same command
+#    lands back inside the worktree, which is the verdict of its #12082
+#    control; the last row is the worktree-side proof that the popd ran
+#    (it was ALLOW there too: judged against /tmp).
+assert_deny_reason_matches "write-confinement (#16942 repro 3, cwd=main): '> /dev/null popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942 repro 3, cwd=wt): '> /dev/null popd' restores the worktree cwd, so the relative cp lands in the worktree and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd; cp /tmp/a.sh rel.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942 repro 3, cwd=wt): after '> /dev/null popd' a relative cp that walks out of the worktree denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null popd; cp /tmp/a.sh ../../../defaults/hooks/rel.txt" \
+    "write to '$_C16942_MAIN_RE/defaults/hooks/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 6. The other operator spellings in front of popd, and the #12082 popd
+#    control with a leading redirection (all were ALLOW from the main cwd).
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '2>/dev/null popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; 2>/dev/null popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '2>&1 popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; 2>&1 popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '</dev/null popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; </dev/null popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942 / #12082 control, cwd=main): '> /dev/null popd' restores the pre-pushd cwd, the relative redirect denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null popd >/dev/null; echo x > b16942.txt" \
+    "write to '$_C16942_MAIN_RE/b16942\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+# The combined and the input-dup spellings of the same popd (were ALLOW from
+# the main cwd), and the worktree-side control that keeps allowing.
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '> /dev/null 2>&1 popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null 2>&1 popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '2<&1 popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; 2<&1 popd >/dev/null; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '>|/dev/null popd' (cut at the |) restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; >|/dev/null popd >/dev/null; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942 control, cwd=wt): '> /dev/null 2>&1 popd' restores the worktree cwd, so the relative cp lands in the worktree and allows" \
+    "pushd /tmp >/dev/null; > /dev/null 2>&1 popd; cp /tmp/a.sh rel.txt" "$WT_LINKED_DIR"
+
+# 7. The redirection that was stepped over is still judged, in the cwd the
+#    command starts in (pins: each already denied before the fix). A target
+#    that follows the popd word is the popd segment own redirection (#16943,
+#    filed separately) and is not pinned here.
+assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target of the leading redirection itself denies naming it" \
+    "> \"$WT_REPO_LINKED/lead.sh\" pushd /tmp >/dev/null" \
+    "write to '$_C16942_MAIN_RE/lead\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target in front of popd denies naming it" \
+    "pushd /tmp >/dev/null; > \"$WT_REPO_LINKED/lead-popd.sh\" popd" \
+    "write to '$_C16942_MAIN_RE/lead-popd\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target ahead of a cut operator ('> \"P/f\" 2>&1 pushd /tmp') denies naming it" \
+    "> \"$WT_REPO_LINKED/lead-glued.sh\" 2>&1 pushd /tmp >/dev/null" \
+    "write to '$_C16942_MAIN_RE/lead-glued\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 8. A pushd that is only an ARGUMENT of an earlier command changes nothing:
+#    `echo hi 2>&1 pushd "P"` runs echo. The relative cp after it lands in the
+#    worktree and must keep allowing there.
+assert_allow "write-confinement (#16942 control): a pushd behind another command and '2>&1' is an argument, not a directory change" \
+    "echo hi 2>&1 pushd \"$WT_REPO_LINKED\"; cp /tmp/a.sh arg16942.txt" "$WT_LINKED_DIR"
+
+# 8b. The same once the command before the word carries a redirection of its
+#     own, and once qsplit() has cut it twice: the command word (echo) is
+#     still the one in the FIRST segment, so the pushd word stays an argument
+#     and the relative write keeps allowing from the worktree.
+assert_allow "write-confinement (#16942 control): a pushd behind 'echo hi > /dev/null 2>&1' is an argument, not a directory change" \
+    "echo hi > /dev/null 2>&1 pushd \"$WT_REPO_LINKED\" >/dev/null; cp /tmp/a.sh arg16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942 control): a pushd behind a command cut twice ('echo a 2>&1 3>&1') is an argument, not a directory change" \
+    "echo a 2>&1 3>&1 pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > arg16942c.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942 control): a pushd behind 'echo hi >|/dev/null' is an argument, not a directory change" \
+    "echo hi >|/dev/null pushd \"$WT_REPO_LINKED\" >/dev/null; cp /tmp/a.sh arg16942d.txt" "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
