@@ -316,14 +316,19 @@ pub fn ingest_launch_log_since(
     if exit_code == Some(0) && record.provider.as_deref() != Some("zai") {
         return None;
     }
-    let evidence_at = evidence_at.unwrap_or_else(bad_marks::epoch_now);
+    let observed_ms = evidence_at.map_or_else(bad_marks::epoch_now_ms, |s| s.saturating_mul(1000));
+    let evidence_at = observed_ms / 1000;
     let provider_text = provider_lines(output);
     let classification = (exit_code != Some(0))
         .then(|| super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1)))
         .flatten();
-    let zai_mark = if record.provider.as_deref() == Some("zai") {
+    // At the proxy, rate limits have already been observed for the actual key.
+    // Keep exit-time escalation when a proxied log supplies richer exhaustion evidence.
+    let zai_mark = if record.provider.as_deref() == Some("zai")
+        && (!record.credential_proxied || classification == Some(Classification::RateLimited))
+    {
         let result =
-            observe_zai_log(workspace, &record, body, anchor, output, evidence_at, classification);
+            observe_zai_log(workspace, &record, body, anchor, output, observed_ms, classification);
         if let Err(error) = &result {
             log::warn!("api-keys pool: could not record Z.ai launch observations: {error}");
         }
@@ -358,7 +363,7 @@ fn observe_zai_log(
     body: &str,
     anchor: &str,
     output: &str,
-    evidence_at: u64,
+    observed_ms: u64,
     classification: Option<Classification>,
 ) -> Result<Option<BadMark>, String> {
     use sha2::{Digest, Sha256};
@@ -382,7 +387,7 @@ fn observe_zai_log(
                 let first_event = output
                     .lines()
                     .find(|line| {
-                        super::classify::is_model_output(line)
+                        is_zai_success(record.runtime.as_deref(), line)
                             || super::classify::classify_launch_region(line, 1).is_some()
                     })
                     .unwrap_or("");
@@ -390,43 +395,82 @@ fn observe_zai_log(
                 &legacy_id
             }
         };
+        let window = if classification == Some(Classification::Exhausted) {
+            reset::configured_window(
+                &root,
+                "zai",
+                name,
+                &super::limits::ConfiguredLimits::from_workspace(workspace),
+            )
+        } else {
+            None
+        };
         let observations =
-            zai_log_events(output, record.runtime.as_deref(), classification, evidence_at);
+            zai_log_events(output, record.runtime.as_deref(), classification, observed_ms, window);
         bad_marks::observe_zai_launch(&root, name, class.as_deref(), launch, &observations)?;
     }
     bad_marks::active_mark_for_class(&root, "zai", name, class.as_deref(), bad_marks::epoch_now())
 }
 
-/// A harness may print the refusal and its Retry-After on separate lines.
+/// A completed assistant message is Pi's response boundary. Its user, tool,
+/// aborted and error messages can all appear in the same retained stream.
+fn is_zai_success(runtime: Option<&str>, line: &str) -> bool {
+    match runtime {
+        Some("opencode") => super::classify::is_model_output(line),
+        Some("pi") => serde_json::from_str::<Value>(line).is_ok_and(|event| {
+            let message = &event["message"];
+            event["type"] == "message_end"
+                && message["role"] == "assistant"
+                && matches!(message["stopReason"].as_str(), Some("stop" | "length" | "toolUse"))
+        }),
+        _ => false,
+    }
+}
+
+/// Native event timestamps are epoch milliseconds. Plain stderr and older
+/// records use the caller's evidence time (the live watcher's when supplied).
+fn response_time_ms(line: &str, runtime: Option<&str>, observed_ms: u64) -> u64 {
+    let timestamp = serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|event| match runtime {
+            Some("opencode") => event["timestamp"].as_u64(),
+            Some("pi") => event["message"]["timestamp"].as_u64(),
+            _ => None,
+        });
+    timestamp
+        .filter(|&t| t > 0 && t <= bad_marks::epoch_now_ms())
+        .unwrap_or(observed_ms)
+}
+
+/// Resolve each response with its own continuation lines before moving its
+/// launch cursor. A later response cannot inherit an earlier Retry-After.
 fn zai_log_events(
     output: &str,
     runtime: Option<&str>,
     classification: Option<Classification>,
-    evidence_at: u64,
+    observed_ms: u64,
+    window: Option<u64>,
 ) -> Vec<(usize, bad_marks::ZaiObservation)> {
     use bad_marks::ZaiObservation;
-    let allow_refusal =
-        matches!(classification, Some(Classification::RateLimited | Classification::Exhausted));
+    let allow_refusal = classification.is_some_and(|c| c.marks_bad());
     let mut events = Vec::new();
     let mut lines = output.lines().enumerate().peekable();
     while let Some((index, line)) = lines.next() {
-        if runtime == Some("opencode") && super::classify::is_model_output(line) {
-            // Adjacent streamed events reset the streak once.
-            if let Some((last, ZaiObservation::Success)) = events.last_mut() {
-                *last = index + 1;
-            } else {
-                events.push((index + 1, ZaiObservation::Success));
-            }
+        if is_zai_success(runtime, line) {
+            let at_ms = response_time_ms(line, runtime, observed_ms);
+            events.push((index + 1, ZaiObservation::Success { at_ms }));
             continue;
         }
-        if !allow_refusal
-            || super::classify::classify_launch_region(line, 1) != Some(Classification::RateLimited)
-        {
+        if !allow_refusal {
             continue;
         }
+        let Some(class) = super::classify::classify_launch_region(line, 1) else {
+            continue;
+        };
+        let at_ms = response_time_ms(line, runtime, observed_ms);
         let mut evidence = line.to_owned();
         while let Some((_, next)) = lines.peek() {
-            if super::classify::is_model_output(next)
+            if is_zai_success(runtime, next)
                 || super::classify::classify_launch_region(next, 1).is_some()
             {
                 break;
@@ -435,15 +479,21 @@ fn zai_log_events(
             evidence.push_str(&provider_lines(next));
             lines.next();
         }
-        let observation =
-            if reset::resolve_cooldown(Classification::RateLimited, &evidence, evidence_at, None)
-                .is_some_and(|(_, source)| source == reset::CooldownSource::Default)
-            {
-                ZaiObservation::Refusal { evidence_at }
+        let at = at_ms / 1000;
+        if let Some((cooldown, source)) = reset::resolve_cooldown(class, &evidence, at, window) {
+            let observation = if source.uses_zai_backoff("zai", class) {
+                ZaiObservation::Refusal { at_ms }
             } else {
-                ZaiObservation::ProviderDeadline
+                ZaiObservation::Cooldown {
+                    until: at.saturating_add(cooldown),
+                    classification: class,
+                    source,
+                    account_wide: class == Classification::Exhausted
+                        && super::classify::exhaustion_is_account_wide(&evidence),
+                }
             };
-        events.push((index + 1, observation));
+            events.push((index + 1, observation));
+        }
     }
     events
 }
@@ -528,6 +578,32 @@ fn apply_resolved_mark(
         });
     }
 
+    if let Some(result) = zai_mark {
+        let (detail, mark) = match result {
+            Ok(Some(mark)) => (
+                format!("api-keys pool: {provider}/{account} ({scope}) held after {origin}: {}", mark.reason),
+                Some(mark),
+            ),
+            Ok(None) => (
+                format!("api-keys pool: {provider}/{account} ({scope}) has no active hold after {origin}"),
+                None,
+            ),
+            Err(error) => (
+                format!("api-keys pool: could not bad-mark {provider}/{account}: {error}"),
+                None,
+            ),
+        };
+        return Some(LaunchFeedback {
+            provider,
+            account,
+            model_class,
+            classification,
+            terminal_rate_limit: false,
+            mark,
+            detail,
+        });
+    }
+
     let root = match super::paths::resolve_provider_root(workspace, &provider)
         .map_err(|e| e.to_string())
     {
@@ -555,27 +631,6 @@ fn apply_resolved_mark(
     );
     let (cooldown, source) =
         reset::resolve_cooldown(classification, provider_text, evidence_at, window)?;
-    if source.uses_zai_backoff(&provider, classification) {
-        if let Some(result) = zai_mark {
-            let (detail, mark) = match result {
-                Ok(Some(mark)) => (
-                    format!("api-keys pool: {provider}/{account} ({scope}) held after a transient refusal from {origin}: {}", mark.reason),
-                    Some(mark),
-                ),
-                Ok(None) => (format!("api-keys pool: {provider}/{account} ({scope}) has no active hold after {origin}"), None),
-                Err(error) => (format!("api-keys pool: could not bad-mark {provider}/{account}: {error}"), None),
-            };
-            return Some(LaunchFeedback {
-                provider,
-                account,
-                model_class,
-                classification,
-                terminal_rate_limit: false,
-                mark,
-                detail,
-            });
-        }
-    }
     let resets_at = evidence_at.saturating_add(cooldown);
     if resets_at <= bad_marks::epoch_now() {
         return Some(LaunchFeedback {

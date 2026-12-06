@@ -392,6 +392,7 @@ async fn forward(
         }
     };
     let status = response.status();
+    let response_at_ms = bad_marks::epoch_now_ms();
     // Evidence for a later rotation request (#8818): what the upstream said
     // about THIS credential generation, observed here, never reported by the
     // container.
@@ -414,7 +415,7 @@ async fn forward(
     }
 
     if status.is_success() && record.provider == "zai" {
-        reset_zai_streak(record).await;
+        reset_zai_streak(record, response_at_ms).await;
     }
     if !status.is_success() {
         // Buffered, not streamed: an error body is small JSON, never a token
@@ -445,8 +446,8 @@ async fn forward(
         });
         // Serialize Z.ai bookkeeping before returning the refusal: a retry or
         // success triggered by this reply must see its predecessor's update.
-        let mut mark =
-            classification.map(|class| bad_mark_at_proxy(record.clone(), class, reset_text));
+        let mut mark = classification
+            .map(|class| bad_mark_at_proxy(record.clone(), class, reset_text, response_at_ms));
         if record.provider == "zai" {
             if let Some(mark) = mark.take() {
                 mark.await;
@@ -531,7 +532,7 @@ async fn forward(
     streamed
 }
 
-async fn reset_zai_streak(record: &Record) {
+async fn reset_zai_streak(record: &Record, at_ms: u64) {
     let (Some(workspace), Some(account)) = (record.workspace_root(), record.pool_account()) else {
         return;
     };
@@ -540,7 +541,7 @@ async fn reset_zai_streak(record: &Record) {
     let result = tokio::task::spawn_blocking(move || {
         let root = crate::api_keys_pool::paths::resolve_provider_root(&workspace, "zai")
             .map_err(|e| e.to_string())?;
-        bad_marks::observe_zai(&root, &account, None, bad_marks::ZaiObservation::Success)
+        bad_marks::observe_zai(&root, &account, None, bad_marks::ZaiObservation::Success { at_ms })
     })
     .await;
     match result {
@@ -670,7 +671,12 @@ fn reset_evidence(
 /// `mkdir` lock that can retry for seconds under
 /// contention, which must never stall this listener's async reactor (it runs
 /// on a two-worker-thread runtime, see [`super::run_with_proxy`]).
-async fn bad_mark_at_proxy(record: Record, classification: Classification, reset_text: String) {
+async fn bad_mark_at_proxy(
+    record: Record,
+    classification: Classification,
+    reset_text: String,
+    response_at_ms: u64,
+) {
     use crate::api_keys_pool::reset;
     let (Some(root), Some(account)) = (
         record.workspace_root().map(std::path::Path::to_path_buf),
@@ -710,7 +716,9 @@ async fn bad_mark_at_proxy(record: Record, classification: Classification, reset
                 &provider_root,
                 &account,
                 model_class.as_deref(),
-                bad_marks::ZaiObservation::Refusal { evidence_at: now },
+                bad_marks::ZaiObservation::Refusal {
+                    at_ms: response_at_ms,
+                },
             )?;
             return Ok(write.map(|write| (provider, account, write)));
         }

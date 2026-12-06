@@ -4,17 +4,57 @@ use super::*;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Streak {
+    // Keep the count readable for stores that predate event timestamps.
     failures: u8,
+    #[serde(default)]
+    last_success_ms: u64,
+    // Six refusals reach the cap. Keep the newest six in time order, so a
+    // late success can discard precisely the refusals preceding it.
+    #[serde(default)]
+    recent_refusals_ms: Vec<u64>,
     // The last processed event in each retained launch, including successes.
     cursors: BTreeMap<String, usize>,
 }
 
+impl Streak {
+    fn success(&mut self, at_ms: u64) {
+        if at_ms >= self.last_success_ms {
+            self.last_success_ms = at_ms;
+            self.recent_refusals_ms.retain(|&refusal| refusal > at_ms);
+            self.failures = self.recent_refusals_ms.len() as u8;
+        }
+    }
+
+    fn refusal(&mut self, at_ms: u64) -> Option<u8> {
+        if at_ms < self.last_success_ms {
+            return None;
+        }
+        let recent = &mut self.recent_refusals_ms;
+        let index = recent.partition_point(|&time| time <= at_ms);
+        let preceding = self.failures.saturating_sub((recent.len() - index) as u8);
+        recent.insert(index, at_ms);
+        if recent.len() > 6 {
+            recent.remove(0);
+        }
+        self.failures = self.failures.saturating_add(1).min(6);
+        Some(preceding)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ZaiObservation {
-    Success,
-    // Remember the log cursor even after this provider deadline expires.
-    ProviderDeadline,
-    Refusal { evidence_at: u64 },
+    Success {
+        at_ms: u64,
+    },
+    Refusal {
+        at_ms: u64,
+    },
+    Cooldown {
+        until: u64,
+        classification: crate::api_keys_pool::classify::Classification,
+        source: crate::api_keys_pool::reset::CooldownSource,
+        account_wide: bool,
+    },
 }
 
 fn delay(failures: u8, jitter_percent: i32) -> u64 {
@@ -73,30 +113,49 @@ fn observe(
             }
             *last = index;
         }
-        match observation {
-            ZaiObservation::ProviderDeadline => changed = true,
-            ZaiObservation::Success => {
-                changed |= streak.failures != 0 || launch.is_some();
-                streak.failures = 0;
+        changed = true;
+        let (until, reason, class) = match observation {
+            ZaiObservation::Success { at_ms } => {
+                streak.success(at_ms);
+                continue;
             }
-            ZaiObservation::Refusal { evidence_at } => {
-                let until = evidence_at.saturating_add(delay(streak.failures, jitter()));
-                streak.failures = streak.failures.saturating_add(1).min(6);
-                changed = true;
-                if until > now {
-                    write = Some(update_mark(
-                        &mut store.marks,
-                        BadMark {
-                            name: name.to_owned(),
-                            reason: "rate-limited (local Z.ai exponential backoff)".into(),
-                            marked_at: now,
-                            resets_at: Some(until),
-                            model_class: model_class.and_then(normalize_model_class),
-                        },
-                        MarkPolicy::Escalate,
-                    ));
-                }
+            ZaiObservation::Refusal { at_ms } => {
+                let Some(preceding) = streak.refusal(at_ms) else {
+                    continue;
+                };
+                (
+                    (at_ms / 1000).saturating_add(delay(preceding, jitter())),
+                    "rate-limited (local Z.ai exponential backoff)".to_owned(),
+                    model_class,
+                )
             }
+            ZaiObservation::Cooldown {
+                until,
+                classification,
+                source,
+                account_wide,
+            } => (
+                until,
+                format!(
+                    "{} (classified from the launch log; {})",
+                    classification.label(),
+                    source.label()
+                ),
+                if account_wide { None } else { model_class },
+            ),
+        };
+        if until > now {
+            write = Some(update_mark(
+                &mut store.marks,
+                BadMark {
+                    name: name.to_owned(),
+                    reason,
+                    marked_at: now,
+                    resets_at: Some(until),
+                    model_class: class.and_then(normalize_model_class),
+                },
+                MarkPolicy::Escalate,
+            ));
         }
     }
     if changed {
@@ -124,7 +183,7 @@ mod tests {
             account,
             Some("glm-5"),
             None,
-            &[(0, ZaiObservation::Refusal { evidence_at: now })],
+            &[(0, ZaiObservation::Refusal { at_ms: now * 1000 })],
             || 0,
         )
         .unwrap()
@@ -139,15 +198,20 @@ mod tests {
             clock.set(now);
         }
         assert_eq!(refusal("beta", now), 30);
-        observe_zai(root, "alpha", None, ZaiObservation::Success).unwrap();
+        observe_zai(root, "alpha", None, ZaiObservation::Success { at_ms: now * 1000 }).unwrap();
         now += 31;
         clock.set(now);
         assert_eq!(refusal("alpha", now), 30);
         assert_eq!(refusal("beta", now), 60);
         let strong = mark_bad(root, "zai", "alpha", "weekly exhaustion", Some(86400)).unwrap();
         assert_eq!(
-            observe_zai(root, "alpha", Some("glm-5"), ZaiObservation::Refusal { evidence_at: now })
-                .unwrap(),
+            observe_zai(
+                root,
+                "alpha",
+                Some("glm-5"),
+                ZaiObservation::Refusal { at_ms: now * 1000 }
+            )
+            .unwrap(),
             Some(MarkWrite::AlreadyCovered(strong))
         );
     }
@@ -169,7 +233,7 @@ mod tests {
                         root,
                         "alpha",
                         Some("glm-5"),
-                        ZaiObservation::Refusal { evidence_at: NOW },
+                        ZaiObservation::Refusal { at_ms: NOW * 1000 },
                     )
                     .unwrap();
                 });
@@ -188,7 +252,7 @@ mod tests {
             "alpha",
             Some("glm-5"),
             None,
-            &[(0, ZaiObservation::Refusal { evidence_at: now })],
+            &[(0, ZaiObservation::Refusal { at_ms: now * 1000 })],
             || 0,
         )
         .unwrap();

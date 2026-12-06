@@ -149,13 +149,18 @@ pub fn normalize_model_class(raw: &str) -> Option<String> {
 
 #[must_use]
 pub fn epoch_now() -> u64 {
+    epoch_now_ms() / 1000
+}
+
+/// Milliseconds retain the response order when concurrent launches share a key.
+pub(crate) fn epoch_now_ms() -> u64 {
     #[cfg(test)]
     if let Some(pinned) = test_clock::pinned() {
-        return pinned;
+        return pinned.saturating_mul(1000);
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 

@@ -983,12 +983,17 @@ fn a_provider_reported_reset_sets_the_horizon_and_the_agents_quote_never_does() 
     assert!(mark.reason.contains("provider-reported reset"), "{}", mark.reason);
 }
 
+fn zai_workspace() -> tempfile::TempDir {
+    let tmp = workspace(&[]);
+    registry::add(&pool_root(tmp.path()), "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+    tmp
+}
+
 #[test]
 fn zai_transient_refusal_then_log_replay_after_expiry() {
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
     let clock = bad_marks::test_clock::pin(T0);
-    let tmp = workspace(&[]);
-    registry::add(&pool_root(tmp.path()), "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+    let tmp = zai_workspace();
     let contents =
         log("pool", Some("alpha"), "glm-5", CAPTURED_ZAI_RATE_LIMIT_EVENT).replace(PROVIDER, "zai");
     let first = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
@@ -1007,8 +1012,7 @@ fn zai_transient_refusal_then_log_replay_after_expiry() {
 fn zai_identical_log_refusals_count_separately_and_success_resets_once() {
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT as REFUSAL;
     let clock = bad_marks::test_clock::pin(T0);
-    let tmp = workspace(&[]);
-    registry::add(&pool_root(tmp.path()), "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+    let tmp = zai_workspace();
     let log = log("pool", Some("alpha"), "glm-5", REFUSAL).replace(PROVIDER, "zai");
     let two = format!("{log}{REFUSAL}\n");
     let ingest = |log| {
@@ -1051,9 +1055,7 @@ fn zai_provider_deadlines_take_precedence_over_local_backoff() {
             false,
         ),
     ] {
-        let tmp = workspace(&[]);
-        registry::add(&pool_root(tmp.path()), "zai", "alpha", "TEST_KEY", "fake-key", false)
-            .unwrap();
+        let tmp = zai_workspace();
         let contents = log("pool", Some("alpha"), "glm-5", event).replace(PROVIDER, "zai");
         let mark = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
             .unwrap()
@@ -1065,11 +1067,10 @@ fn zai_provider_deadlines_take_precedence_over_local_backoff() {
 }
 
 #[test]
-fn zai_retry_after_on_a_separate_line_does_not_advance_the_streak() {
+fn zai_retry_after_on_a_separate_line_is_applied_only_to_its_response() {
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT as REFUSAL;
     let clock = bad_marks::test_clock::pin(T0);
-    let tmp = workspace(&[]);
-    registry::add(&pool_root(tmp.path()), "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+    let tmp = zai_workspace();
     let contents =
         log("pool", Some("alpha"), "glm-5", "Error: rate limit reached\nRetry-After: 1800")
             .replace(PROVIDER, "zai");
@@ -1078,11 +1079,127 @@ fn zai_retry_after_on_a_separate_line_does_not_advance_the_streak() {
         .mark
         .unwrap();
     assert_eq!(directed.resets_at, Some(T0 + 1800));
-    clock.set(T0 + 1801);
-    let next = log("pool", Some("alpha"), "glm-5", REFUSAL).replace(PROVIDER, "zai");
+    // A distinct response with the same header starts its own 1,800 seconds.
+    clock.set(T0 + 10);
+    let contents = format!("{contents}Error: rate limit reached\nRetry-After: 1800\n");
+    let next_deadline = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(next_deadline.resets_at, Some(T0 + 1810));
+    clock.set(T0 + 1811);
+    assert!(ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .is_none());
+    let next = format!("{contents}{REFUSAL}\n");
     let mark = ingest_launch_log(tmp.path(), &next, ANCHOR, Some(1))
         .unwrap()
         .mark
         .unwrap();
-    assert!((24..=36).contains(&(mark.resets_at.unwrap() - (T0 + 1801))));
+    assert!((24..=36).contains(&(mark.resets_at.unwrap() - (T0 + 1811))));
+}
+
+fn zai_launch(id: &str, runtime: &str, event: &str) -> String {
+    let record = serde_json::json!({
+        "credentialSource": "pool", "credentialProvider": "zai", "credentialAccount": "alpha",
+        "model": "glm-5", "runtime": runtime, "launchId": id,
+    });
+    format!("{LAUNCH_RECORD_PREFIX}{record}\n{event}\n")
+}
+
+#[test]
+fn zai_pi_completed_assistant_response_resets_the_key() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let refuse = |id| {
+        ingest_launch_log(
+            tmp.path(),
+            &zai_launch(id, "pi", "Error: rate limit reached"),
+            "",
+            Some(1),
+        )
+        .unwrap()
+        .mark
+        .unwrap()
+        .resets_at
+        .unwrap()
+            - bad_marks::epoch_now()
+    };
+    assert!((24..=36).contains(&refuse("first")));
+    clock.set(T0 + 40);
+    for (role, reason) in [
+        ("user", "stop"),
+        ("assistant", "error"),
+        ("assistant", "aborted"),
+    ] {
+        let event = serde_json::json!({"type":"message_end","message":{"role":role,"stopReason":reason,"usage":{"input":1,"output":0}}});
+        assert!(ingest_launch_log(
+            tmp.path(),
+            &zai_launch(reason, "pi", &event.to_string()),
+            "",
+            Some(0)
+        )
+        .is_none());
+    }
+    assert!((48..=72).contains(&refuse("second")));
+    clock.set(T0 + 120);
+    let success = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":3,"output":2}}}"#;
+    assert!(ingest_launch_log(tmp.path(), &zai_launch("ok", "pi", success), "", Some(0)).is_none());
+    assert!((24..=36).contains(&refuse("third")));
+}
+
+#[test]
+fn zai_late_success_preserves_only_the_refusals_that_followed_it() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let refuse = |id, at| {
+        ingest_launch_log_since(
+            tmp.path(),
+            &zai_launch(id, "opencode", "Error: rate limit reached"),
+            "",
+            Some(1),
+            Some(at),
+        )
+        .unwrap()
+        .mark
+    };
+    assert!(refuse("before-success", T0).is_some());
+    clock.set(T0 + 100);
+    assert!(refuse("after-success", T0 + 100).is_some());
+    clock.set(T0 + 200);
+    let success = zai_launch("ok", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log_since(tmp.path(), &success, "", Some(0), Some(T0 + 50)).is_none());
+    let second = refuse("next", T0 + 200).unwrap();
+    assert!((48..=72).contains(&(second.resets_at.unwrap() - (T0 + 200))), "{second:?}");
+    clock.set(T0 + 300);
+    assert!(refuse("late-pre-success-refusal", T0 + 2).is_none());
+    let third = refuse("last", T0 + 300).unwrap();
+    assert!((96..=144).contains(&(third.resets_at.unwrap() - (T0 + 300))), "{third:?}");
+}
+
+#[test]
+fn zai_delayed_native_events_use_the_response_timestamp() {
+    let clock = bad_marks::test_clock::pin(T0 + 10);
+    let tmp = zai_workspace();
+    let event = serde_json::json!({"type":"error", "timestamp":T0 * 1000 + 900,
+        "error":{"status":429, "message":"rate limit"}});
+    let contents = zai_launch("later", "opencode", &event.to_string());
+    let first = ingest_launch_log(tmp.path(), &contents, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()), "{first:?}");
+
+    clock.set(T0 + 50);
+    let event = serde_json::json!({"type":"message_end","message":{"role":"assistant",
+        "stopReason":"stop","timestamp":T0 * 1000 + 100,"usage":{"output":1}}});
+    let success = zai_launch("earlier", "pi", &event.to_string());
+    assert!(ingest_launch_log(tmp.path(), &success, "", Some(0)).is_none());
+    let next = zai_launch("next", "opencode", "Error: rate limit reached");
+    let second = ingest_launch_log(tmp.path(), &next, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((48..=72).contains(&(second.resets_at.unwrap() - (T0 + 50))), "{second:?}");
 }
