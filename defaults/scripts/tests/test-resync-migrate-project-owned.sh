@@ -602,10 +602,14 @@ chmod +x "$REPO/.loom/hooks/post-worktree.sh"
 git -C "$REPO" add -A
 git -C "$REPO" commit -qm 'Use the shipped canonical path helper from a consumer hook'
 stage="$WORKDIR/parent-helper-stage"
+# The hook prints the CANONICAL path of its working directory. $TMPDIR can be
+# reached through a symlink (macOS keeps its temp dirs under /var, which is
+# /private/var), so the logical $REPO and $stage text is not what a correct
+# hook prints there: expect `pwd -P` (#16817).
 before="$(cd "$REPO" && run_project_hook "$REPO")"
-if [[ "$before" == "$REPO" ]] &&
+if [[ "$before" == "$(cd "$REPO" && pwd -P)" ]] &&
    (cd "$REPO" && bash "$SCRIPT" --output "$stage") >/dev/null &&
-   [[ "$(cd "$stage" && run_project_hook "$stage")" == "$stage" ]] &&
+   [[ "$(cd "$stage" && run_project_hook "$stage")" == "$(cd "$stage" && pwd -P)" ]] &&
    run_resync "$REPO" >/dev/null && [[ "$(cd "$REPO" && run_project_hook "$REPO")" == "$before" ]]; then
     pass "the hook resolves its shipped helper before migration, in staged output and after in-place resync"
 else
