@@ -68,14 +68,23 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// which the Judge prompt's independent second review reads (#16709). It was
 /// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
 /// from the commit before #16723 merged, so it lacks the verb.
-/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851).
-/// The published v0.20.91 daemon lacks the verb. The provisional floor is
-/// 0.20.92 (`VERSION` + 1). Recheck it if main bumps again before merge.
+/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), which
+/// the published v0.20.91 daemon lacks.
+/// It is also the oldest daemon that still finds a consumer's own files
+/// where the installed shell leaves them (#16935). `resync-installed.sh`
+/// moves a custom role to `.loom-project/roles/` (#16396), and only a daemon
+/// of 0.20.93 or later reads that directory for the role's prompt and its
+/// `suggestedModel`. Both shipped in 0.20.93, but this value stayed at
+/// 0.20.92: on that daemon a resynced role resolved to no model and to no
+/// prompt, each behind the same failure exit as any other refusal. No verb
+/// or marker probe can see that, so the CI harness runs the real migration
+/// and asks the floor daemon for the role before and after
+/// (`install_compat_harness/role_migration.rs`).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.92";
+pub const REQUIRES_DAEMON: &str = "0.20.93";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
