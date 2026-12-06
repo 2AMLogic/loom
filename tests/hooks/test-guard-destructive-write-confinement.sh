@@ -1034,6 +1034,14 @@ assert_deny_reason_matches "write-confinement (#16986, was ALLOW): X=(a b) cd \"
     "write to '$_C16986_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16986 control): X=a cd \"MAIN\" && tee evil.sh denies" \
     "X=a cd \"$WT_REPO_LINKED\" && tee evil.sh < /dev/null" "$WT_LINKED_DIR"
+# The corrected recognizer moves two verdicts outside the reproductions, in
+# opposite directions: an array element is no longer taken for the command
+# word, so it can neither report an unknown cwd nor hide a real one. (The
+# allow row denied on origin/main @ e42aa24a6.)
+assert_allow "write-confinement (#16986): an element taken for the command word no longer leaves the cwd unknown: X=(a \$X b) cd /tmp && echo hi > f allows" \
+    "X=(a \$X b) cd /tmp && echo hi > loom-test-$$-16986-c.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16986, was ALLOW): an unresolvable command word behind an array word leaves the cwd unknown, as it does behind X=a: X=(a b) \$X && echo hi > f denies" \
+    "X=(a b) \$X && echo hi > f" "$WT_LINKED_DIR"
 
 # 6. Both views reach the check: a redirect inside a substitution nested in
 # the array word keeps its verdict, and the command after the word is judged
