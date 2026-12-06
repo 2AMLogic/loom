@@ -498,7 +498,8 @@ failure, run still in progress, unreadable read, no group commit, retry spent).
 ## Pilot cutover (2AMLogic/loom)
 
 The operator owns publisher enrollment, ruleset changes and activation. Keep
-`champion.mergeMode` in direct mode through the final live check in step 6.
+`champion.mergeMode` in direct mode through the final live check in step 6
+and the publisher check in step 7.
 
 1. **Baseline (direct mode, one week or 20 merges).** Record: approval-to-merge
    time (median/p90, `loom:pr` label to merge), CI runs and runner-minutes per
@@ -589,8 +590,48 @@ The operator owns publisher enrollment, ruleset changes and activation. Keep
    the App ID on the authorization entry. Re-run the live step 3 commands from
    the daemon host. Require `eligibility` to exit 0 and report the independently
    verified step 4 ID in both `facts.writer_app_id` and `authorization_source`.
-   Only then set `champion.mergeMode: queue`.
-7. **Pilot week** compared to the step 1 baseline.
+7. **Automatic publisher (host-side, required before queue mode).** Both
+   workflow publishers are retired (#16590), so the only thing that posts
+   `loom/merge-authorization` for a live group is the daemon's periodic
+   reconciliation pass (`daemon_tick` → `tick_groups`). `eligibility` does not
+   exercise that pass: it exits 0 even where the daemon would never evaluate a
+   group. A group on a host that never publishes waits until
+   `check_response_timeout_minutes` and is dropped. On the daemon host that
+   will run queue mode, verify all three, and record the evidence:
+   1. **The pass is enabled.** `LOOM_STALE_CLAIM_RECONCILE` is not `0` in the
+      daemon's environment (`tr '\0' '\n' < /proc/<daemon pid>/environ | grep
+      LOOM_STALE_CLAIM_RECONCILE`; no output means enabled), and `daemon.log`
+      does not carry `claim_reconciliation: pass disabled`. At `0` the pass
+      returns before visiting any workspace.
+   2. **A pass has completed that covers the target.** After the daemon was
+      last (re)started in the cutover configuration, `daemon.log` shows
+      `claim_reconciliation: periodic pass enabled (interval=<N>s ...)`,
+      followed by at least one pass that did not log `pass skipped` or `pass
+      stopping early` (rate-limit exhaustion), and no `merge-queue: group pass
+      skipped` warning for 2AMLogic/loom. The checkout the daemon walks must
+      be the pilot repository's own workspace; confirm it is among the
+      daemon's workspace roots (a pass over other workspaces does not cover
+      the target). Expected evidence: the `periodic pass enabled` line, then
+      a later timestamp with no skip or early-stop line.
+   3. **The interval leaves time to publish.** The published status needs a
+      pass *after* group CI goes green, so the worst case is CI duration plus
+      one full interval. That sum must stay below the ruleset's
+      `check_response_timeout_minutes` (40 in `docs/merge-queue-pilot/desired-state.json`)
+      with margin. With the step 1 baseline (CI push p90 13.9 min) the
+      interval must be under about 26 minutes; use at most 10 minutes
+      (`LOOM_CLAIM_RECONCILE_INTERVAL_SECS=600`, or
+      `safehouse.claimReconcileIntervalSecs` in `.loom/config.json`; the env
+      var wins, the floor is 60 s). The Safehouse default of 30 minutes does
+      **not** qualify: a pass at minute 12 and CI green at minute 14 puts the
+      next pass at minute 42, past the 40-minute timeout. This is a timing
+      calculation from the settings, not a measured pilot result; re-check it
+      against the pilot week's measured CI time. Read the effective value
+      from the `interval=<N>s` field in item 2 and require it to meet this
+      bound.
+
+   Only when all three hold, and `eligibility` still exits 0, set
+   `champion.mergeMode: queue`.
+8. **Pilot week** compared to the step 1 baseline.
 
 ## Rollback to direct mode
 
