@@ -187,10 +187,64 @@ assert_allow_in_worktree "double-quoted cat capture keeps the same text inert" \
 $capture_body
 DATA
 )\"" "$WT8035_DIR"
-assert_allow_in_worktree "completed substitution before cat keeps the body inert" \
-    "result=\$(bash --version) cat <<'DATA'
+for prefix in \
+    'result=$(bash --version)' \
+    "result=\$(bash -c 'echo \"<<\"')" \
+    "result=\$(bash -c 'echo \"<<DATA\"')" \
+    "result=\$(bash -s <<< 'echo version')" \
+    "result=\"\$(bash -s <<< 'echo version')\""; do
+    assert_allow_in_worktree "completed substitution before cat keeps the body inert ($prefix)" \
+        "$prefix cat <<'DATA'
 $capture_body
 DATA" "$WT8035_DIR"
+done
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "completed substitution before bash still names the protected target" \
+    "result=\$(bash -s <<< 'echo version') bash <<'DATA'
+$capture_body
+DATA" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "quoted cat heredoc inside captured bash script keeps its data boundary" \
+    "result=\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)
+printf '%s\n' \"\$result\"" "$WT8035_DIR"
+assert_allow_in_worktree "quoted cat heredoc inside double-quoted bash capture keeps its data boundary" \
+    "result=\"\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+SCRIPT
+)\"
+printf '%s\n' \"\$result\"" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "write after nested cat heredoc inside captured bash script still denies" \
+    "result=\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body
+SCRIPT
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "write after nested cat heredoc inside double-quoted bash capture still denies" \
+    "result=\"\$(bash <<'SCRIPT'
+cat <<'DOC'
+Documentation > $WT8035_REPO/manual.txt
+DOC
+$capture_body
+SCRIPT
+)\"" "write to '.*/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "nested bash heredoc inside captured bash script still denies" \
+    "result=\$(bash <<'SCRIPT'
+bash <<'INNER'
+$capture_body
+INNER
+SCRIPT
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
 
 rm -rf "$WT8035_REPO"
 
