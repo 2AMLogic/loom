@@ -11,6 +11,12 @@
 # cp / mv / sed -i / mkdir branch of extract_write_targets()), so they share
 # one suite rather than drifting apart in two.
 #
+# Later blocks extended the same segmenter without touching the two above:
+# the escaped CLOSING quote (#8166), the backtick span in mask_ws()/mask_gt()
+# (#8211), and the backtick SUBSTITUTION whose inner separator must not end
+# the outer statement (#16842). That last one is the only block that leaves
+# qsplit()'s default output byte-for-byte unchanged; its header says why.
+#
 # Ported from `2AMLogic/sky130-modexp` commit `fdced41` (PR #123, closes
 # #121), adapted to the shared tests/hooks/lib/guard-destructive-harness.sh
 # fixtures/assertions used by every sibling test-guard-destructive-*.sh suite
@@ -510,6 +516,223 @@ assert_deny "cp-mv-continuation (av) PIN: quoted write target containing a space
 # this pins the one thing the mask_gt() half must NOT do -> deny.
 assert_deny "cp-mv-continuation (aw) PIN: a > inside a \`…\` span is still a live redirect -> deny" \
     "echo ${BTC}cat /tmp/a > $WT_REPO/pwned-aw.txt${BTC}" "$WT_DIR"
+
+echo ""
+echo -e "${YELLOW}--- qsplit() BACKTICK SUBSTITUTION: ; | & or a newline inside \`…\` does not end the statement (#16842) ---${NC}"
+# =========================================================================
+#
+# Fourth sibling, and the one that goes the OTHER way. (p)-(aw) each removed a
+# boundary that should not have existed; this one is about a boundary that
+# exists only by accident. qsplit() has no backtick branch, so a `;` / `|` /
+# `&&` / newline INSIDE an unquoted `…` substitution is emitted as a statement
+# boundary and ONE simple command is cut in the middle of an operand:
+#   cp /tmp/a > `echo /tmp/log; :` MAIN/b
+# reached the scanner as `cp /tmp/a > `echo /tmp/log` + ` :` MAIN/b`. The
+# cp/mv branch takes its destination from the LAST non-flag argument, which was
+# now `/tmp/log`; the `>` scan saw `` `echo `` as its operand; nothing named
+# MAIN/b. Real bash runs ONE cp into the main checkout. Measured fail-OPEN:
+# allowed from a managed worktree, no ask, no telemetry.
+#
+# NOT FIXED BY MAKING THE SPAN OPAQUE. The accidental cut is also what lets an
+# inner command after an inner separator reach the toks[1]-keyed scanners at
+# all: `echo `a; cp /tmp/x "<main>/f`;`` denies today ONLY because of it. An
+# opaque default span trades the fail-open above for deny -> allow flips on
+# those -- MEASURED on a prototype that forces the default path into outer-view
+# mode: (bu), (bv), (bw), (bx) below and the #8211 redirect case (aw) all went
+# allow. So qsplit()'s default output is unchanged and it gained a 4th
+# argument that returns the OUTER view -- the same walk with every live
+# backtick body dropped -- which extract_write_targets() scans as an
+# independent third pass. (bu)-(bx) pin the cut that has to stay.
+#
+# DIRECTION: the third pass can only ADD write targets, so a verdict can only
+# move allow -> deny. The rows below are the ones that did (each names the real
+# destination) plus the ones that must not.
+#
+# CWD is the worktree itself, as in (j)-(aw): a Builder acting from inside its
+# own managed worktree and writing out into the main checkout.
+
+# --- SAFETY (ax): the issue's third row. The `;` is inside the substitution,
+# so the cp is ONE statement and its out-of-worktree destination -- after the
+# span -- is the last argument again -> deny, naming that destination. Allowed
+# before #16842.
+assert_deny_reason_matches "cp-mv-continuation (ax) SAFETY: \`…; …\` redirect operand; cp destination after the span -> deny, destination named" \
+    "cp /tmp/a > ${BTC}echo /tmp/log; :${BTC} $WT_REPO/pwned-ax.txt" \
+    "pwned-ax\.txt" "$WT_DIR"
+
+# --- SAFETY (ay): the issue's fourth row -- a NEWLINE inside the span cuts
+# the same way (it is a boundary for the substituted command, not for the cp).
+assert_deny_reason_matches "cp-mv-continuation (ay) SAFETY: a newline inside \`…\`; cp destination on the far side -> deny, destination named" \
+    "cp /tmp/a > ${BTC}echo /tmp/log${NL}:${BTC} $WT_REPO/pwned-ay.txt" \
+    "pwned-ay\.txt" "$WT_DIR"
+
+# --- SAFETY (az): same via mv (the issue names the mv twin) ------------------
+assert_deny_reason_matches "cp-mv-continuation (az) SAFETY: \`…; …\` redirect operand, escaping mv -> deny" \
+    "mv /tmp/a > ${BTC}echo /tmp/log; :${BTC} $WT_REPO/pwned-az.txt" \
+    "pwned-az\.txt" "$WT_DIR"
+
+# --- SAFETY (ba)/(bb): the other separators named in the issue ---------------
+assert_deny "cp-mv-continuation (ba) SAFETY: a | inside \`…\`; cp destination after the span -> deny" \
+    "cp /tmp/a > ${BTC}echo a | b; :${BTC} $WT_REPO/pwned-ba.txt" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bb) SAFETY: && inside \`…\`; cp destination after the span -> deny" \
+    "cp /tmp/a > ${BTC}echo a && b${BTC} $WT_REPO/pwned-bb.txt" "$WT_DIR"
+
+# --- SAFETY (bc): the substitution does not have to be the redirect operand.
+# As a plain operand between source and destination it cut the command just the
+# same; its output is unknown to the guard (empty here), so the last argument
+# is the destination exactly as in `cp /tmp/a x MAIN/f`.
+assert_deny_reason_matches "cp-mv-continuation (bc) SAFETY: \`…; …\` as a plain cp operand, destination after it -> deny, destination named" \
+    "cp /tmp/a ${BTC}true; :${BTC} $WT_REPO/pwned-bc.txt" \
+    "pwned-bc\.txt" "$WT_DIR"
+
+# --- SAFETY (bd)/(be)/(bf): the same span ahead of the other three toks[1]-
+# keyed write idioms, so the third pass is proven at the gate they all share.
+assert_deny "cp-mv-continuation (bd) SAFETY: \`…; …\` then a tee target outside the worktree -> deny" \
+    "tee ${BTC}echo x; :${BTC} $WT_REPO/pwned-bd.txt" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (be) SAFETY: \`…; …\` then a mkdir target outside the worktree -> deny" \
+    "mkdir -p ${BTC}echo x; :${BTC} $WT_REPO/pwned-be-dir" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bf) SAFETY: \`…; …\` then a sed -i file outside the worktree -> deny" \
+    "sed -i ${SQC}${SQC} ${SQC}s/a/b/${SQC} ${BTC}echo x; :${BTC} $WT_REPO/pwned-bf.txt" "$WT_DIR"
+
+# --- SAFETY (bg): the destination GLUED to the closing backtick, and the span
+# sitting inside double quotes (a backtick is live there too): real bash
+# copies to MAIN/pwned-bg.txt<output>, which is inside the main checkout
+# whatever the output is.
+assert_deny_reason_matches "cp-mv-continuation (bg) SAFETY: destination glued to a quoted \`…; …\` span -> deny, destination named" \
+    "cp /tmp/a ${DQC}$WT_REPO/pwned-bg.txt${BTC}echo x; :${BTC}${DQC}" \
+    "pwned-bg\.txt" "$WT_DIR"
+
+# --- SAFETY (bh): the operator glued to the opening backtick -----------------
+assert_deny "cp-mv-continuation (bh) SAFETY: > glued to \`…; …\`; cp destination after the span -> deny" \
+    "cp /tmp/a >${BTC}echo /tmp/log; :${BTC} $WT_REPO/pwned-bh.txt" "$WT_DIR"
+
+# --- SAFETY (bi): a quoted destination containing a space. The span ahead of
+# it used to leave the fragment after the cut as its own segment; with the
+# command whole again mask_ws() sees the quoted target (#4934) as ONE token.
+assert_deny_reason_matches "cp-mv-continuation (bi) SAFETY: \`…; …\` then a quoted destination with a space -> deny, destination named" \
+    "cp /tmp/a > ${BTC}echo /tmp/log; :${BTC} ${DQC}$WT_REPO/pwned bi.txt${DQC}" \
+    "pwned bi\.txt" "$WT_DIR"
+
+# --- SAFETY (bj): a RELATIVE destination after the span, behind a cd, that
+# climbs out of the worktree. Proves the third pass threads the outer cwd and
+# starts from the hook's: `../../../../pwned-bj.txt` from <worktree>/src
+# resolves to the main checkout root. Allowed before #16842 -- the fragment
+# the cut left behind (`l`) resolves INSIDE the worktree, so nothing denied.
+assert_deny_reason_matches "cp-mv-continuation (bj) SAFETY: cd, then a relative cp destination after the span climbs into the main checkout -> deny, destination named" \
+    "cd $WT_DIR/src && cp /tmp/a > ${BTC}echo l; :${BTC} ../../../../pwned-bj.txt" \
+    "pwned-bj\.txt" "$WT_DIR"
+
+# --- SAFETY (bk): the realistic shape -- a markdown code span in a --body
+# value (escaped backticks, literal) in the same command as a real
+# substitution. Only the real one is a span.
+assert_deny_reason_matches "cp-mv-continuation (bk) SAFETY: escaped code span in --body + a real \`…; …\` redirect operand -> deny, destination named" \
+    "gh pr comment 1 --body ${DQC}see ${BS1}${BTC}klt sim; ok${BS1}${BTC}${DQC} && cp /tmp/a > ${BTC}echo l; :${BTC} $WT_REPO/pwned-bk.txt" \
+    "pwned-bk\.txt" "$WT_DIR"
+
+# --- CONTROL (bl): the issue's first row. It denied before #16842 and must
+# keep denying after -- the row that proves the fix adds a judgment rather
+# than denying every cp near a backtick. (The issue's own control row.)
+assert_deny "cp-mv-continuation (bl) CONTROL: no substitution at all -> deny (unchanged baseline)" \
+    "cp /tmp/a $WT_REPO/pwned-bl.txt" "$WT_DIR"
+
+# --- CONTROL (bm): the issue's fifth row. `$( … )` is cut the same way, but
+# its first fragment starts with `$` and #4921 already fails closed on it.
+# Unchanged baseline: denied before, denied after, for the same reason.
+assert_deny "cp-mv-continuation (bm) CONTROL: the \$( … ) form of (ax) -> deny (unchanged baseline, #4921)" \
+    "cp /tmp/a > \$(echo /tmp/log; :) $WT_REPO/pwned-bm.txt" "$WT_DIR"
+
+# --- SAFETY (bn): the issue's sixth row. The destination is /tmp/b -- outside
+# the main checkout -- so allow is the CORRECT verdict: (ax) denies because of
+# where the destination is, not because a backtick is present.
+assert_allow "cp-mv-continuation (bn) SAFETY: \`…; …\` redirect operand, destination /tmp/b -> allow (correct destination)" \
+    "cp /tmp/a > ${BTC}echo /tmp/log; :${BTC} /tmp/b" "$WT_DIR"
+
+# --- SAFETY (bo): same span, destination legitimately INSIDE the worktree --
+# guards against the fix manufacturing a phantom write target.
+assert_allow "cp-mv-continuation (bo) SAFETY: \`…; …\` redirect operand, IN-worktree destination -> allow" \
+    "cp /tmp/a > ${BTC}echo /tmp/log; :${BTC} $WT_DIR/src/" "$WT_DIR"
+
+# --- SAFETY (bp): an in-worktree RELATIVE destination behind a cd -- the
+# allowing twin of (bj), so (bj) is about the destination and not the cd.
+assert_allow "cp-mv-continuation (bp) SAFETY: cd inside the worktree, relative destination after the span -> allow" \
+    "cd $WT_DIR/src && cp /tmp/a > ${BTC}echo l; :${BTC} b" "$WT_DIR"
+
+# --- TWIN (bq)-(bs): a destination that PRECEDES the substitution is judged
+# exactly as it is with the substitution's output written out literally. Each
+# pair asserts the two spellings AGREE -- not what either verdict is, so a
+# later change to the redirect rule moves both rows together.
+#
+# (bq) the issue's second row. #16830 (#16840) taught the cp/mv branch to skip
+#      a trailing `>` and its ONE operand, so the literal spelling denies. On
+#      main at f826e04c4 the substituted spelling still allowed: the cut
+#      leaves the last fragment of the body (`/tmp/log`) as one more operand
+#      after the skipped redirect. Here the span is one token, the exclusion
+#      skips it, and the real destination is last -> both deny.
+# (br) `2>` form, same mechanism: the numbered-fd exclusion skips the span as
+#      ONE operand, so the real destination is last on both sides -> both
+#      deny. The substituted spelling ALLOWED before #16842 while its literal
+#      twin denied: the substitution was an exemption.
+# (bs) in-worktree destination: both allow.
+assert_same_verdict "cp-mv-continuation (bq) TWIN: destination before a trailing \`…; …\` > operand is judged as its literal spelling" \
+    "cp /tmp/a $WT_REPO/pwned-bq.txt > ${BTC}echo /tmp/log; :${BTC}" \
+    "cp /tmp/a $WT_REPO/pwned-bq.txt > /tmp/log" "$WT_DIR"
+
+assert_same_verdict "cp-mv-continuation (br) TWIN: destination before a \`…; …\` 2> operand is judged as its literal spelling" \
+    "cp /tmp/a $WT_REPO/pwned-br.txt 2> ${BTC}echo /tmp/log; :${BTC}" \
+    "cp /tmp/a $WT_REPO/pwned-br.txt 2> /tmp/log" "$WT_DIR"
+
+assert_same_verdict "cp-mv-continuation (bs) TWIN: in-worktree destination before a trailing \`…; …\` > operand is judged as its literal spelling" \
+    "cp /tmp/a $WT_DIR/src/pwned-bs.txt > ${BTC}echo /tmp/log; :${BTC}" \
+    "cp /tmp/a $WT_DIR/src/pwned-bs.txt > /tmp/log" "$WT_DIR"
+
+# --- PIN (bu)-(bx): THE DEFAULT CUT STAYS. These deny today only because
+# qsplit() still emits the inner separator as a boundary, which is what puts
+# the inner command first in its own segment. An opaque default span (the
+# obvious "fix") turned all four allow when measured; (aw) above is a fifth.
+assert_deny_reason_matches "cp-mv-continuation (bu) PIN: inner cp after an inner ; is still seen through the default cut -> deny" \
+    "echo ${BTC}a; cp /tmp/src.txt $WT_REPO/pwned-bu.txt;${BTC}" \
+    "pwned-bu\.txt" "$WT_DIR"
+
+assert_deny_reason_matches "cp-mv-continuation (bv) PIN: inner cp on its own line of a multi-line span is still seen -> deny" \
+    "echo ${BTC}a${NL}cp /tmp/src.txt $WT_REPO/pwned-bv.txt${NL}${BTC}" \
+    "pwned-bv\.txt" "$WT_DIR"
+
+assert_deny_reason_matches "cp-mv-continuation (bw) PIN: inner redirect after an inner ; is still seen -> deny" \
+    "echo ${BTC}cat /tmp/a; cat b > $WT_REPO/pwned-bw.txt${BTC}" \
+    "pwned-bw\.txt" "$WT_DIR"
+
+# (bx) is the same pin for a scanner that is NOT the write-target one: the
+# `halt` reaches toks[1] only as the segment the cut produced. If the default
+# span is ever made opaque it must re-surface this, not drop it.
+assert_deny_reason_matches "cp-mv-continuation (bx) PIN: inner halt after an inner ; still reaches the lifecycle scan -> deny" \
+    "echo ${BTC}a; halt; b${BTC}" \
+    "system lifecycle command: halt" "$WT_DIR"
+
+# --- PIN (by)-(ca): which backticks open a span is bash's rule. An ESCAPED
+# backtick and one inside single quotes are literal, so the `;` after them is
+# a live separator and the cp is its own statement -> deny, exactly as before
+# (the twin of (as)/(at) for qsplit()'s own state machine).
+assert_deny "cp-mv-continuation (by) PIN: escaped backticks open no span; the ; between them stays live -> deny" \
+    "echo ${BS1}${BTC}a; b${BS1}${BTC}; cp /tmp/src.txt $WT_REPO/pwned-by.txt" "$WT_DIR"
+
+assert_deny "cp-mv-continuation (bz) PIN: single-quoted backticks open no span; the ; between them stays live -> deny" \
+    "echo ${SQC}${BTC}a; b${BTC}${SQC}; cp /tmp/src.txt $WT_REPO/pwned-bz.txt" "$WT_DIR"
+
+# --- PIN (cb): a span with NO inner separator is not a cut and needs no outer
+# view. Verdicts on both sides of the worktree line are unchanged.
+assert_deny "cp-mv-continuation (cb) PIN: \`…\` with no inner separator, escaping cp after the ; -> deny (unchanged)" \
+    "echo ${BTC}git status${BTC}; cp /tmp/src.txt $WT_REPO/pwned-cb.txt" "$WT_DIR"
+
+assert_allow "cp-mv-continuation (cc) PIN: \`…\` with no inner separator, in-worktree cp after the ; -> allow (unchanged)" \
+    "echo ${BTC}git status${BTC}; cp /tmp/src.txt $WT_DIR/src/" "$WT_DIR"
+
+# --- PIN (cd): a separator genuinely OUTSIDE the span still splits (the
+# issue's third criterion, next to (j)-(aw) staying green): a pipe after the
+# closing backtick ends the echo; the cp is its own statement -> deny.
+assert_deny "cp-mv-continuation (cd) PIN: a | AFTER the closing backtick is still a boundary -> deny" \
+    "echo ${BTC}a; b${BTC} | tee /dev/null; cp /tmp/src.txt $WT_REPO/pwned-cd.txt" "$WT_DIR"
 
 echo ""
 

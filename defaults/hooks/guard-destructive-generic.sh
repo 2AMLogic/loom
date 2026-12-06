@@ -2167,9 +2167,53 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # lists the redirections allowed after a subshell close, and without `&>>?`
 # there the `)` leaked in as a phantom operand and falsely denied an ephemeral
 # target under a cd'd directory.
+#
+# THE OUTER VIEW (#16842) -- a 4th argument, not a change to the default path.
+# qsplit() has no backtick branch, so a `;`/`&`/`|`/newline INSIDE an unquoted
+# `…` substitution is emitted as a statement boundary and ONE simple command is
+# cut in the middle of an operand. Measured fail-OPEN from a managed worktree:
+# `cp /tmp/a > `echo /tmp/log; :` MAIN/b` (real bash: ONE cp into the main
+# checkout) segmented as `cp /tmp/a > `echo /tmp/log` + ` :` MAIN/b`, so the
+# cp/mv branch's "last non-flag argument" was `/tmp/log`, the `>` scan's
+# operand was `` `echo ``, and nothing named `MAIN/b`. The `$( … )` form is cut
+# the same way, but its first fragment starts with `$`, which #4921 fails
+# closed on; a backtick has no such backstop.
+#
+# THE DEFAULT PATH STILL CUTS, ON PURPOSE. That cut is also what surfaces an
+# inner command to every toks[1]-keyed scanner once it follows an inner
+# separator: `echo `a; halt; b`` denies "system lifecycle command: halt", and
+# `echo `a; cp /tmp/x "<main>/f`;`` denies worktree-write-confinement, today
+# ONLY because of it (the idiom glued to the OPENING backtick is not seen at
+# all -- #16827). Making the default span opaque would trade the fail-OPEN
+# above for deny -> allow flips on those -- measured on a prototype that
+# forces the default path into outer-view mode: both rows above, the multi-
+# line form, and the #8211 redirect case (`echo `cat /tmp/a > <main>/f``,
+# case (aw) of tests/hooks/test-guard-destructive-cp-mv-continuation.sh) all
+# went allow. So the default output is byte-for-byte unchanged and the missing
+# view is produced SEPARATELY:
+# qsplit(s, 0, 0, 1) returns the OUTER view, the same walk in which the body
+# of every live backtick span is dropped. Both backticks stay, so the
+# substitution is still one inert token for the maskers downstream and never
+# merges with its neighbours. extract_write_targets() scans it in an
+# independent third pass (backtick_outer_view() below), which can only ADD
+# write targets to the caller's list.
+#
+# Which backticks open a span is bash's own rule, the one mask_ws()/mask_gt()
+# already track (#8211): one reached OUTSIDE single quotes with EVEN backslash
+# parity -- an escaped `\`` is literal data and is consumed as one pair, which
+# is why that branch sits below the `\\`-pair branch -- and the span ends at
+# the first backtick not preceded by a backslash (a quote inside the body does
+# not protect it, a backslash-escaped backtick inside the body does). An
+# UNTERMINATED span leaves the byte verbatim and the rest is walked exactly as
+# the default path walks it: never a new allow, and `bash -n` rejects the
+# input anyway. A backtick inside a "…" span that carries live substitution is
+# live too and gets the same treatment inside that span's own walk.
+#
+# NOT MODELLED on either path: `$(` / `)` as a span (#16861), and a `"` inside
+# a backtick body that sits inside a "…" span (it still ends that span early).
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
+function qsplit(s, join_lines_only, multiline_ops, outer,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, bt, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
@@ -2304,6 +2348,21 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             k = i + 1
             while (k < ci) {
                 ch = C[k]
+                if (outer && (ch == "\\" || ch == "`")) {
+                    # OUTER VIEW (#16842, header above): a backtick inside a
+                    # live "…" span opens a substitution too. A backslash makes
+                    # the next byte literal; the body of a live span is dropped
+                    # up to its closing backtick, bounded by ci. No closer
+                    # before ci: verbatim, and the walk goes on as on the
+                    # default path. The closing backtick OPENS the next run.
+                    if (ch == "\\") { k += 2; continue }
+                    bt = 0
+                    for (j = k + 1; j < ci; j++) {
+                        if (C[j] == "\\") { j++; continue }
+                        if (C[j] == "`") { bt = j; break }
+                    }
+                    if (bt > 0) { ob_run(s, C, run, k + 1); k = bt + 1; run = bt; continue }
+                }
                 if (multiline_ops && ch == "\n") qsplit_op[++qsplit_nops] = "\n"
                 if (ch == ";") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; k++; run = k; continue }
                 if (ch == "&") {
@@ -2406,6 +2465,26 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
         if (c == "|") {
             if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
+        }
+        if (outer) {
+            # OUTER VIEW (#16842, header above). A backtick or a backslash
+            # reaching this point is OUTSIDE every quoted span and has EVEN
+            # backslash parity (the escape branches above consumed each `\\`
+            # pair, `\` + quote and `\` + newline), so `\`` is literal data
+            # (both bytes, never re-examined) and a bare backtick opens a live
+            # span whose body -- to the first backtick not preceded by a
+            # backslash -- is dropped. The closing backtick OPENS the next run
+            # (run = bt), so the pair stays one inert token. Unterminated: the
+            # byte is verbatim and the rest is walked as on the default path.
+            if (c == "\\" && C[i + 1] == "`") { i += 2; continue }
+            if (c == "`") {
+                bt = 0
+                for (j = i + 1; j <= n; j++) {
+                    if (C[j] == "\\") { j++; continue }
+                    if (C[j] == "`") { bt = j; break }
+                }
+                if (bt > 0) { ob_run(s, C, run, i + 1); i = bt + 1; run = bt; continue }
+            }
         }
         i++
     }
@@ -5046,6 +5125,49 @@ heredoc_subst_span_text() {
         END { printf "%s", heredoc_unquoted_subst_spans(buf) }')
 }
 
+# backtick_outer_view <command-text>
+#
+# Set $_BT_OUTER_VIEW to the OUTER view of <command-text> -- the same text with
+# the body of every live backtick substitution dropped (qsplit()'s 4th
+# argument; see "THE OUTER VIEW (#16842)" in the qsplit() header) -- or leave
+# it EMPTY when the command has none, so the caller skips its extra scan.
+#
+# DIRECTION: this is the view the default segmentation LOSES. qsplit() emits a
+# `;`/`&`/`|`/newline inside `…` as a statement boundary, which cuts ONE simple
+# command in the middle of an operand: from a managed worktree,
+# `cp /tmp/a > `echo /tmp/log; :` MAIN/b` reached the cp/mv branch as
+# `cp /tmp/a > `echo /tmp/log`, so its "last non-flag argument" was /tmp/log
+# and nothing named MAIN/b -- a silent ALLOW of a copy into the main
+# checkout. In the outer view the same command is `cp /tmp/a > `` MAIN/b`:
+# one segment, the substitution one inert token, MAIN/b the last argument.
+#
+# The default cut is NOT replaced (why this is a second text and not a change
+# to qsplit()'s output): it is also what surfaces an inner command such as the
+# `halt` in `echo `a; halt; b`` to the toks[1]-keyed scanners, and the first
+# pass keeps scanning exactly that text. A consumer that scans both texts can
+# only ever ADD findings.
+#
+# What a substitution OUTPUTS is unknowable here, so the dropped body is not a
+# resolved target: a span that is itself a write operand (`> `…``) reaches the
+# scanner as the relative token ``` and is allowed exactly as its first
+# fragment was before. Whether a backtick-led operand should fail closed the
+# way a `$`-led one does (#4921) is #16863, not this pass.
+#
+# Global-not-stdout for the same hot-path reason as heredoc_subst_span_text().
+# The awk fork is gated on the command containing a backtick at all, and an
+# escaped (`\`code\``) or single-quoted backtick never opens a span, so for
+# those the view equals the input and awk prints nothing.
+_BT_OUTER_VIEW=""
+backtick_outer_view() {
+    _BT_OUTER_VIEW=""
+    case "$1" in
+        *'`'*) ;;
+        *) return 0 ;;
+    esac
+    _BT_OUTER_VIEW=$(printf '%s' "$1" | _run_awk_prog -- "$_QSPLIT_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { out = qsplit(buf, 0, 0, 1); if (out != buf) printf "%s", out }')
+}
 
 # =============================================================================
 # QUOTE-AWARE COMMENT STRIPPING (#6252) -- mask_comment()
@@ -11391,8 +11513,9 @@ rm_scope_literal_same_command_resolve() {
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
 # UNQUOTED-HEREDOC-BODY SUBSTITUTION SPANS ARE SCANNED AS A SECOND PASS (#8035)
 #
-# extract_write_targets() is the public entry point and is now TWO scans of the
-# same scanner over two texts: the command itself, then the inner text of every
+# extract_write_targets() is the public entry point and runs TWO scans of the
+# same scanner over two texts (#8035; a third pass was added by #16842,
+# below): the command itself, then the inner text of every
 # live `$( … )`/backtick span found in an UNQUOTED-delimiter heredoc body
 # (heredoc_unquoted_subst_spans(), see its full header beside
 # _hd_collect_subst_spans() above for why bash executes that text, why a quoted
@@ -11401,11 +11524,26 @@ rm_scope_literal_same_command_resolve() {
 # only ever ADD write targets to the caller's list; every pre-#8035 verdict
 # reachable without such a span is byte-for-byte unchanged.
 #
-# HOT PATH: the extra awk fork is gated inside heredoc_subst_span_text() behind
-# a pure-bash substring test for a `<<` AND a `$(`/backtick in the same command
-# — see that wrapper's own header. A command with no heredoc, or a plain prose
-# heredoc with no substitution anywhere in it (the overwhelmingly common Loom
-# shape), pays nothing at all.
+# THE OUTER VIEW IS A THIRD PASS (#16842). qsplit() emits a `;` / `&` / `|` /
+# newline INSIDE an unquoted `…` substitution as a statement boundary, so the
+# first scan sees `cp /tmp/a > `echo /tmp/log; :` MAIN/b` as
+# `cp /tmp/a > `echo /tmp/log` + ` :` MAIN/b` and never judges MAIN/b
+# (measured fail-OPEN from a managed worktree). backtick_outer_view() hands
+# this scanner the same command as the outer shell reads it -- the body of
+# every live backtick span dropped, so the simple command stays one segment --
+# and it is scanned as one more independent pass: separate awk state, so it
+# can only ADD write targets, and every verdict reachable without a live
+# backtick span is byte-for-byte unchanged. The first scan still runs on the
+# unmodified text on purpose: its cut is what makes an inner command after an
+# inner separator (`echo `a; cp /tmp/x "<main>/f`;``) reach this scanner at
+# all (see "THE OUTER VIEW" in the qsplit() header). NOT covered: the `$( … )`
+# form, which qsplit() does not treat as a span on either path (#16861).
+#
+# HOT PATH: each extra awk fork is gated inside its own wrapper behind a
+# pure-bash substring test -- see heredoc_subst_span_text() and
+# backtick_outer_view(). A command with no heredoc, or a plain prose heredoc
+# with no substitution anywhere in it (the overwhelmingly common Loom shape),
+# pays nothing at all.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11417,6 +11555,13 @@ extract_write_targets() {
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
+    fi
+    # Third pass (#16842): the same command as the OUTER shell reads it, only
+    # when a live backtick substitution actually hid something (see
+    # backtick_outer_view()). Same fail-closed contract as the two above.
+    backtick_outer_view "$1" || _wt_rc=$?
+    if [[ -n "$_BT_OUTER_VIEW" ]]; then
+        _extract_write_targets_scan "$_BT_OUTER_VIEW" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }

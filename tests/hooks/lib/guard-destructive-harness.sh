@@ -427,6 +427,51 @@ assert_deny_reason_matches() {
     fi
 }
 
+# Assert two spellings of one command get the SAME decision (#16842). The
+# contract of a parsing fix in this family is often "shape X is judged exactly
+# as its plain spelling is" -- a construct must not change the verdict of the
+# command around it -- and this pins that WITHOUT pinning either verdict: a
+# later fix that moves both (as it must) does not break here. A run whose
+# output is not a hook decision never counts as a match on its own.
+assert_same_verdict() {
+    local description="$1"
+    local cmd_a="$2"
+    local cmd_b="$3"
+    local cwd="${4:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+
+    local decision_a decision_b
+    decision_a=$(run_guard "$cmd_a" "$cwd" | _guard_decision_of_output) || true
+    decision_b=$(run_guard "$cmd_b" "$cwd" | _guard_decision_of_output) || true
+    if [[ "$decision_a" == "$decision_b" && "$decision_a" != "unparsed" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description (both $decision_a)"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       A: $cmd_a"
+        echo -e "       B: $cmd_b (cwd: $cwd)"
+        echo -e "       Expected: same decision"
+        echo -e "       Got: A=$decision_a B=$decision_b"
+    fi
+}
+
+# Normalize one run_guard() output to a decision word: "allow" for a silent
+# run (exit 0, no decision), otherwise the hook's own permissionDecision.
+# Non-JSON output (a crashed or stubbed guard) reads "unparsed" rather than
+# silently passing for "allow".
+_guard_decision_of_output() {
+    local out
+    out=$(cat)
+    if [[ -z "$out" ]]; then
+        echo "allow"
+        return 0
+    fi
+    local d
+    d=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+    echo "${d:-unparsed}"
+}
+
 assert_allow() {
     local description="$1"
     local cmd="$2"
