@@ -12201,6 +12201,8 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
                 tdir_off = 0         # `-T` / `--no-target-directory` seen too
                 tdir_unknown = 0     # an option that may expand to `-t`
                 end_opts = 0         # `--` seen
+                tdir_pending = 0     # a separate `-t` is waiting for its directory
+                sarg_pending = 0     # a bare `-S` is waiting for its suffix
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
@@ -12259,40 +12261,6 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
                         continue
                     }
                     if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
-                    if (!end_opts) {
-                        topt = cp_mv_tdir_opt(toks[j])
-                        if (topt == 3) { end_opts = 1; continue }
-                        if (topt == -1) { tdir_unknown = 1; continue }
-                        if (topt == 1) {
-                            # SEPARATE form: the directory is the next word
-                            # that is not a redirection (bash strips those
-                            # before cp parses its options). ATTACHED: the
-                            # directory is already in CP_TDIR.
-                            tdir = CP_TDIR
-                            if (tdir == "") {
-                                for (k = j + 1; k <= m; k++) {
-                                    if (k in stdin_redir || k in numfd_redir || toks[k] == "") continue
-                                    tdir = toks[k]; j = k
-                                    break
-                                }
-                            }
-                            continue
-                        }
-                        if (topt == 0) {
-                            # An option taking the NEXT word as its own
-                            # argument (a bare `-S`): that word is not an
-                            # operand either.
-                            if (CP_TDIR_NEXT) {
-                                for (k = j + 1; k <= m; k++) {
-                                    if (k in stdin_redir || k in numfd_redir || toks[k] == "") continue
-                                    j = k
-                                    break
-                                }
-                            }
-                            if (CP_TDIR_OFF) tdir_off = 1
-                            continue
-                        }
-                    }
                     # Same heredoc/herestring exclusion as the `tee` branch
                     # above (#5232) -- without it a trailing `<<EOF` (or
                     # `<<< word`) after the real cp/mv operands was misread as
@@ -12302,6 +12270,28 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
                     if (toks[j] ~ /^<<-?/) {
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
+                    }
+                    # An option that takes the NEXT word as its own argument
+                    # (`-t DIR`, a bare `-S SUFFIX`) owns the first later word
+                    # that is not a redirection: bash strips redirections before
+                    # cp parses its options, so `cp -t >/dev/null DIR src`
+                    # really targets DIR. Taking that word HERE, past every
+                    # exclusion above, keeps the directory slot from being
+                    # filled by a redirect operator or its target.
+                    if (tdir_pending) { tdir = toks[j]; tdir_pending = 0; continue }
+                    if (sarg_pending) { sarg_pending = 0; continue }
+                    if (!end_opts) {
+                        topt = cp_mv_tdir_opt(toks[j])
+                        if (topt == 3) { end_opts = 1; continue }
+                        if (topt == -1) { tdir_unknown = 1; continue }
+                        # ATTACHED form: the directory is already in CP_TDIR.
+                        # SEPARATE form: it is the next word (tdir_pending).
+                        if (topt == 1) { tdir = CP_TDIR; if (tdir == "") tdir_pending = 1; continue }
+                        if (topt == 0) {
+                            if (CP_TDIR_NEXT) sarg_pending = 1
+                            if (CP_TDIR_OFF) tdir_off = 1
+                            continue
+                        }
                     }
                     nf++
                     nfargs[nf] = toks[j]

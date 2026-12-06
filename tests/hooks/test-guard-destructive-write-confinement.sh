@@ -640,6 +640,23 @@ assert_deny "write-confinement (#16837): cp -t 2>/dev/null <main>/dir src denies
     "cp -t 2>/dev/null $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16837): cp -t <main>/dir src </dev/null denies (stdin redirect after the operands)" \
     "cp -t $TD_MAIN /tmp/src.txt </dev/null" "$WT_LINKED_DIR"
+# The same holds with the redirect BETWEEN `-t` and its directory: a
+# redirection supplies no argument word, so the directory is the first later
+# word that is not a redirect operator or its target. The #16830 exclusion
+# and this scan meet exactly here -- with the operator taken for the
+# directory, the real one sank into the source list and was never judged.
+assert_deny "write-confinement (#16837): cp -t >/dev/null <main>/dir src denies (attached redirect between -t and DIR)" \
+    "cp -t >/dev/null $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t > /dev/null <main>/dir src denies (spaced redirect between -t and DIR)" \
+    "cp -t > /dev/null $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t &> /dev/null <main>/dir src denies (&> between -t and DIR)" \
+    "cp -t &> /dev/null $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): cp -t with a heredoc before <main>/dir denies (heredoc between -t and DIR)" \
+    "cp -t <<'EOF' $TD_MAIN /tmp/src.txt
+heredoc body
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): cp -t > /dev/null /tmp/dir <main>/src allows (DIR is /tmp/dir, the main path a source)" \
+    "cp -t > /dev/null $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
 
 # --- `--` ends the options: every later word is an operand, `-t` included.
 assert_deny "write-confinement (#16837): cp -- -p <main>/dir denies (after -- the last operand is the destination)" \
