@@ -1918,8 +1918,6 @@ pub use dispatch_plan::{
     DispatchPlanContext, PlanGate, PlanKey, PlanShard, PlanSlots, PlanState, PlanStep, RowPlan,
     PLAN_SCOPE,
 };
-mod fleet_plan;
-pub use fleet_plan::{FleetPlan, FleetPlanItem, FleetPlanObservation, HostPlan, HostPlanRow};
 pub(crate) mod work_finder_tick;
 pub use work_finder_tick::{CapView, CapacityWait, WorkFinderTickSummary};
 
