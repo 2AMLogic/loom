@@ -2192,7 +2192,7 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # command word, never saw it. `a\\>&b` (an even run) is the word `a\` and a
 # real redirect to `b`.
 #
-# MEASURED, pre-fix guard against this one over the 29 tests/hooks/test-guard-*.sh
+# MEASURED, pre-fix guard against this one over the 30 tests/hooks/test-guard-*.sh
 # suites (#8217 differential): no pre-existing assertion changed verdict. The
 # only flips are the 50 new #16846 rows in the write-confinement suite -- 45
 # allow -> deny, and 5 deny -> allow, each of those five a phantom (`tee /tmp/f

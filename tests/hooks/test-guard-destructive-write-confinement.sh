@@ -2512,14 +2512,15 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
 # too: nothing is lost where bash fails, and it is a real write where zsh
 # runs.
 #
-# Verdicts probed on origin/main @ f826e04c4, and again at a819d3fbc once
-# #16826 had landed: the same rows. Every deny row in (a) and (b) ALLOWED
-# there except the two SPACED `>(tee` rows, which denied only because the
-# orphaned operand segment began with the `>(tee` operator (the unspaced one,
-# `>&>(tee`, stayed whole: the `&>` rule of #16203 does not look behind the
-# `&`). In (d) only 'cp /tmp/a /tmp/b >&MAIN/evil.sh' allowed; the other deny
-# rows there deny through the cp / tee / sed / mkdir operand they always
-# denied through. Every allow row allowed, except the five PHANTOM rows in (c).
+# Verdicts probed on origin/main @ f826e04c4, again at a819d3fbc once #16826
+# had landed, and at 39bf516d3 after #16828: the same rows. Every deny row in
+# (a) and (b) ALLOWED there except the two SPACED `>(tee` rows, which denied
+# only because the orphaned operand segment began with the `>(tee` operator
+# (the unspaced one, `>&>(tee`, stayed whole: the `&>` rule of #16203 does not
+# look behind the `&`). In (d) only 'cp /tmp/a /tmp/b >&MAIN/evil.sh' allowed;
+# the other deny rows there deny through the cp / tee / sed / mkdir operand
+# they always denied through. Every allow row allowed, except the five PHANTOM
+# rows in (c).
 
 _16846_MAIN="$WT_REPO_LINKED/defaults/hooks"
 _16846_TARGET="$_16846_MAIN/evil.sh"
