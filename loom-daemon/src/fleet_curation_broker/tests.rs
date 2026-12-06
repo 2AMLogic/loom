@@ -158,3 +158,117 @@ fn key_resolution_env_wins_then_file_then_actionable_error() {
     let e = resolve_key(None, Some(dir.path().join("missing").to_str().unwrap())).unwrap_err();
     assert!(e.contains(KEY_ENV) && e.contains("fleetroleskey"), "{e}");
 }
+
+// ---- #14464: the park and decision marker edit ------------------------------
+
+#[test]
+fn marker_edit_request_shape_and_key_stability() {
+    let body = "prose\n<!-- loom:park Blocked by: #3 by=curator at=2026-01-01T00:00:00Z -->\n";
+    let (add, remove) = (vec!["loom:blocked".to_owned()], vec!["loom:building".to_owned()]);
+    let (a, ka) = marker_edit_request("2AMLogic/loom", 32, Some(body), &add, &remove);
+    assert_eq!(
+        a,
+        serde_json::json!({
+            "repo": "2amlogic/loom",
+            "number": 32,
+            "body": body,
+            "add_labels": ["loom:blocked"],
+            "remove_labels": ["loom:building"],
+            "idempotency_key": ka,
+        })
+    );
+    let (_, kb) = marker_edit_request("2amlogic/loom", 32, Some(body), &add, &remove);
+    assert_eq!(ka, kb, "a re-send of one edit must replay");
+    let (_, kc) = marker_edit_request("2amlogic/loom", 32, Some("another body"), &add, &remove);
+    assert_ne!(ka, kc, "a differently composed body is a new call");
+    let (_, kd) = marker_edit_request("2amlogic/loom", 32, Some(body), &add, &[]);
+    assert_ne!(ka, kd, "another label list is a new call");
+    let (_, ke) = marker_edit_request("2amlogic/other", 32, Some(body), &add, &remove);
+    assert_ne!(ka, ke, "another repository is a new call");
+}
+
+#[test]
+fn marker_edit_request_leaves_the_body_alone_as_null() {
+    let (a, _) =
+        marker_edit_request("acme/role-probe", 12, None, &["loom:blocked".to_owned()], &[]);
+    assert!(a["body"].is_null(), "{}", a);
+    assert_eq!(a["add_labels"], serde_json::json!(["loom:blocked"]));
+    assert_eq!(a["remove_labels"], serde_json::json!([]));
+}
+
+#[test]
+fn marker_edit_keys_do_not_confuse_a_comma_inside_a_label_with_a_list() {
+    let one = vec!["a,b".to_owned()];
+    let two = vec!["a".to_owned(), "b".to_owned()];
+    let (_, k1) = marker_edit_request("acme/role-probe", 12, None, &one, &[]);
+    let (_, k2) = marker_edit_request("acme/role-probe", 12, None, &two, &[]);
+    assert_ne!(k1, k2);
+}
+
+#[test]
+fn apply_marker_edit_posts_the_documented_contract_and_returns_the_read_back() {
+    let fake = Fake::new(vec![ok(
+        r#"{"number":12,"body_changed":true,"labels_added":["loom:blocked"],
+            "labels_removed":["loom:building"],"replayed":false}"#,
+    )]);
+    let broker = Broker::with_transport("http://broker.example", "k1", &fake);
+    let out = broker
+        .apply_marker_edit(
+            "2AMLogic/loom",
+            12,
+            Some("body"),
+            &["loom:blocked".to_owned()],
+            &["loom:building".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        MarkerEdit {
+            number: 12,
+            body_changed: true,
+            labels_added: vec!["loom:blocked".to_owned()],
+            labels_removed: vec!["loom:building".to_owned()],
+            replayed: false,
+        }
+    );
+    let (url, key, body) = &fake.calls()[0];
+    assert_eq!(url, "http://broker.example/v1/apply_marker_edit");
+    assert_eq!(key, "k1");
+    let v: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["repo"], "2amlogic/loom");
+    assert_eq!(v["number"], 12);
+    assert_eq!(v["body"], "body");
+    assert!(v["idempotency_key"].as_str().is_some_and(|k| !k.is_empty()));
+}
+
+#[test]
+fn apply_marker_edit_fails_closed_on_every_unusable_answer() {
+    let fake = Fake::new(vec![
+        Err("connection refused".to_owned()),
+        Ok((
+            403,
+            r#"{"error":"label_refused","message":"codex-pilot is not a loom: label"}"#.to_owned(),
+        )),
+        Ok((502, "bad gateway".to_owned())),
+        ok(r#"{"body_changed":true}"#),
+        ok(r#"{"number":13,"body_changed":true}"#),
+    ]);
+    let broker = Broker::with_transport("http://x", "k", &fake);
+    let edit = || broker.apply_marker_edit("acme/role-probe", 12, Some("b"), &[], &[]);
+    assert!(matches!(edit().unwrap_err(), BrokerError::Transport(_)));
+    assert_eq!(
+        edit().unwrap_err(),
+        BrokerError::Refused {
+            status: 403,
+            code: "label_refused".to_owned(),
+            message: "codex-pilot is not a loom: label".to_owned(),
+        }
+    );
+    assert!(matches!(edit().unwrap_err(), BrokerError::Refused { status: 502, .. }));
+    assert!(matches!(edit().unwrap_err(), BrokerError::Unreadable(_)), "no number");
+    assert!(
+        matches!(edit().unwrap_err(), BrokerError::Unreadable(_)),
+        "an answer about another issue is not this edit's result"
+    );
+    assert_eq!(fake.calls().len(), 5, "nothing retried and nothing fell back");
+}

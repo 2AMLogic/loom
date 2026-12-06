@@ -11,11 +11,17 @@
 //! — the GraphQL pool exhausts first under fleet load (#5047) — and files new
 //! issues through `.loom/scripts/create-issue.sh`, which carries the REST
 //! fallback, the duplicate backstop and the filing lock.
+//!
+//! The two handlers' write is one [`Edit`] through [`Forge::apply_edit`], so
+//! the route can differ without the handlers: the session's own `gh` writes it
+//! a step at a time, and in fleet mode (`loom-tools`) the whole edit is one
+//! scoped broker operation (loom#14464, operator ruling of 2026-12-06).
 
 use super::render::{compose_body, render_section};
 use super::validate::{parse, validate};
 use super::{Decision, DECISION_LABEL, MALFORMED_LABEL};
 use crate::cmd_out::{run_command, CmdOutcome};
+use crate::fleet_curation_broker::{Broker, Transport};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::telemetry::trace::journal::forge_output::record_labels;
 use std::io::{Read, Write};
@@ -44,6 +50,143 @@ pub struct IssueState {
     pub labels: Vec<String>,
 }
 
+/// One edit of an existing issue or PR: the body, then the label adds, then
+/// the label removals. Every route applies it in that order — a failed body
+/// write leaves no label behind — and [`Forge::apply_edit`] is the one write
+/// both the park and the decision handlers make.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Edit {
+    /// The new body; `None` leaves the body as it is.
+    pub body: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
+/// What a route applied, as the route observed it: the step-by-step route's
+/// own writes, or the scoped broker's read-back of the issue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedEdit {
+    pub body_changed: bool,
+    pub labels_added: Vec<String>,
+    pub labels_removed: Vec<String>,
+}
+
+/// The write of an [`Edit`] that failed on the step-by-step route. The writes
+/// before it are on the forge; the ones after it were never made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditStep {
+    Body,
+    AddLabels,
+    RemoveLabel(String),
+}
+
+/// Why an [`Edit`] did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditError {
+    /// The step-by-step route: `step` failed.
+    Step { step: EditStep, message: String },
+    /// The scoped broker route: the whole edit was one operation and it did
+    /// not complete — `message` is the route's or the broker's reason.
+    Scoped(String),
+}
+
+impl EditError {
+    /// The failed write's reason, without its step.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Step { message, .. } | Self::Scoped(message) => message,
+        }
+    }
+}
+
+/// One write of the step-by-step route.
+pub(crate) enum StepWrite<'a> {
+    Body(&'a str),
+    Add(&'a [String]),
+    Remove(&'a str),
+}
+
+/// [`Forge::apply_edit`]'s step-by-step route: each write its own forge call,
+/// in the contract order — body, label adds, label removals — and each label
+/// write journalled as it lands. A failed write is reported with its step;
+/// nothing after it is attempted.
+pub(crate) fn apply_in_steps(
+    mut write: impl FnMut(StepWrite<'_>) -> Result<(), String>,
+    number: u64,
+    edit: &Edit,
+) -> Result<AppliedEdit, EditError> {
+    if let Some(body) = &edit.body {
+        write(StepWrite::Body(body)).map_err(|message| EditError::Step {
+            step: EditStep::Body,
+            message,
+        })?;
+    }
+    if !edit.add.is_empty() {
+        write(StepWrite::Add(&edit.add)).map_err(|message| EditError::Step {
+            step: EditStep::AddLabels,
+            message,
+        })?;
+        record_labels(number, edit.add.clone(), vec![]);
+    }
+    for label in &edit.remove {
+        write(StepWrite::Remove(label)).map_err(|message| EditError::Step {
+            step: EditStep::RemoveLabel(label.clone()),
+            message,
+        })?;
+        record_labels(number, vec![], vec![label.clone()]);
+    }
+    Ok(AppliedEdit {
+        body_changed: edit.body.is_some(),
+        labels_added: edit.add.clone(),
+        labels_removed: edit.remove.clone(),
+    })
+}
+
+/// The fleet route of an [`Edit`] (loom#14464): the whole edit is one scoped
+/// broker operation on `repo`'s issue or PR `number`, and the result is the
+/// broker's read-back. An edit that changes nothing sends nothing. An edit the
+/// operation cannot carry — a label outside `loom:` — is refused here, before
+/// the broker is contacted; the broker checks the repository, the target and
+/// the body's marker scope itself before its first mutation. Nothing here
+/// ever falls back to a local `gh` write.
+fn edit_through_broker<T: Transport>(
+    broker: &Broker<T>,
+    repo: &str,
+    number: u64,
+    edit: &Edit,
+) -> Result<AppliedEdit, String> {
+    if edit.body.is_none() && edit.add.is_empty() && edit.remove.is_empty() {
+        return Ok(AppliedEdit::default());
+    }
+    if let Some(label) = edit
+        .add
+        .iter()
+        .chain(&edit.remove)
+        .find(|l| !is_loom_label(l))
+    {
+        return Err(format!(
+            "the scoped fleet write carries loom: labels only, not `{label}`; nothing was sent"
+        ));
+    }
+    let outcome = broker
+        .apply_marker_edit(repo, number, edit.body.as_deref(), &edit.add, &edit.remove)
+        .map_err(|e| e.to_string())?;
+    // A replay is the recorded result of an earlier call: this one wrote nothing.
+    if !outcome.replayed {
+        record_labels(number, outcome.labels_added.clone(), outcome.labels_removed.clone());
+    }
+    Ok(AppliedEdit {
+        body_changed: outcome.body_changed,
+        labels_added: outcome.labels_added,
+        labels_removed: outcome.labels_removed,
+    })
+}
+
+fn is_loom_label(label: &str) -> bool {
+    label.starts_with("loom:")
+}
+
 /// The forge operations `apply` needs. Errors carry a message for stderr.
 pub trait Forge {
     fn view(&mut self, issue: u64) -> Result<IssueState, String>;
@@ -57,6 +200,20 @@ pub trait Forge {
         body: &str,
         labels: &[String],
     ) -> Result<String, (i32, String)>;
+    /// Apply `edit` to the existing `issue` in contract order. The default is
+    /// the step-by-step route over the three writes above, so a fake that
+    /// implements them is already on it; [`GhForge`] adds the fleet route.
+    fn apply_edit(&mut self, issue: u64, edit: &Edit) -> Result<AppliedEdit, EditError> {
+        apply_in_steps(
+            |write| match write {
+                StepWrite::Body(body) => self.set_body(issue, body),
+                StepWrite::Add(labels) => self.add_labels(issue, labels),
+                StepWrite::Remove(label) => self.remove_label(issue, label),
+            },
+            issue,
+            edit,
+        )
+    }
 }
 
 /// Where `apply` writes.
@@ -209,41 +366,54 @@ pub fn apply(
                 let _ = writeln!(out, "BODY<<EOF\n{body}EOF");
                 return exit::OK;
             }
-            if body_changed {
-                if let Err(e) = forge.set_body(issue, &body) {
+            let edit = Edit {
+                body: body_changed.then_some(body),
+                add,
+                remove,
+            };
+            let applied = match forge.apply_edit(issue, &edit) {
+                Ok(applied) => applied,
+                Err(EditError::Step { step, message }) => {
+                    match step {
+                        EditStep::Body => {
+                            let _ = writeln!(
+                                err,
+                                "operator-decision: body write to #{issue} failed, no label \
+                                 applied: {message}"
+                            );
+                        }
+                        EditStep::AddLabels => {
+                            let _ = writeln!(
+                                err,
+                                "operator-decision: labeling #{issue} failed: {message}\n\
+                                 operator-decision: the decision record is in the body but the hold \
+                                 label is not on the issue; if the label is missing on the forge, \
+                                 run ./.loom/scripts/sync-labels.sh --check (then without \
+                                 --check) and re-apply"
+                            );
+                        }
+                        EditStep::RemoveLabel(label) => {
+                            let _ = writeln!(
+                                err,
+                                "operator-decision: removing {label} from #{issue} failed: {message}"
+                            );
+                        }
+                    }
+                    return exit::FORGE;
+                }
+                Err(EditError::Scoped(message)) => {
                     let _ = writeln!(
                         err,
-                        "operator-decision: body write to #{issue} failed, no label applied: {e}"
+                        "operator-decision: the fleet write to #{issue} failed: {message}"
                     );
                     return exit::FORGE;
                 }
-            }
-            if !add.is_empty() {
-                if let Err(e) = forge.add_labels(issue, &add) {
-                    let _ = writeln!(
-                        err,
-                        "operator-decision: labeling #{issue} failed: {e}\n\
-                         operator-decision: the decision record is in the body but the hold label \
-                         is not on the issue; if the label is missing on the forge, run \
-                         ./.loom/scripts/sync-labels.sh --check (then without --check) and re-apply"
-                    );
-                    return exit::FORGE;
-                }
-                record_labels(issue, add.clone(), vec![]);
-            }
-            for l in &remove {
-                if let Err(e) = forge.remove_label(issue, l) {
-                    let _ =
-                        writeln!(err, "operator-decision: removing {l} from #{issue} failed: {e}");
-                    return exit::FORGE;
-                }
-                record_labels(issue, vec![], vec![l.clone()]);
-            }
+            };
             let _ = writeln!(out, "APPLIED=true");
             let _ = writeln!(out, "ISSUE={issue}");
-            let _ = writeln!(out, "BODY_CHANGED={body_changed}");
-            let _ = writeln!(out, "LABELS_ADD={}", add.join(","));
-            let _ = writeln!(out, "LABELS_REMOVE={}", remove.join(","));
+            let _ = writeln!(out, "BODY_CHANGED={}", applied.body_changed);
+            let _ = writeln!(out, "LABELS_ADD={}", applied.labels_added.join(","));
+            let _ = writeln!(out, "LABELS_REMOVE={}", applied.labels_removed.join(","));
             exit::OK
         }
     }
@@ -283,6 +453,12 @@ pub fn read_input(path: &Path) -> Result<String, String> {
 /// accepts any repository, so a write must target a managed repo the
 /// credential can write. The verdict is computed once per `GhForge`. Filing
 /// (`create`) is vetted by `create-issue.sh` itself (`loom_write_repo`).
+///
+/// On the fleet route (the tools binary's fleet mode) reads still go through
+/// the fleet reader, but no write ever reaches a `gh` credential: an [`Edit`]
+/// is one scoped broker operation, and every other write refuses. There is no
+/// write-scope probe on that route — it would consult the reader for a
+/// credential that never carries the write.
 pub struct GhForge {
     repo_root: PathBuf,
     /// `owner/repo`; `None` lets `gh` resolve `{owner}/{repo}` from the
@@ -296,41 +472,63 @@ pub struct GhForge {
     root_credential_gh: Option<PathBuf>,
     /// The call site a refusal's `write_scope.refused` record names.
     call_site: &'static str,
+    /// Set on the fleet route (loom#14464): no write reaches a `gh`
+    /// credential. An [`Edit`] is one scoped broker operation; every other
+    /// write refuses.
+    fleet: bool,
+    /// The scoped write broker an [`Edit`] goes to on the fleet route. `None`
+    /// off it, and for a fleet invocation that only previews. Never printed —
+    /// it carries the caller key.
+    broker: Option<Broker>,
 }
 
-/// Writer available to the shared park and decision handlers. The tools
-/// fleet route can read through the gateway, but the scoped write broker
-/// has no operation for editing an existing issue body.
-#[derive(Clone, Copy)]
+/// Writer available to the shared park and decision handlers. Session and
+/// local-daemon modes write through the session's own `gh`. In fleet mode the
+/// reads go through the fleet reader, and a park or decision body-and-label
+/// edit is one scoped broker operation (loom#14464); every other write — a
+/// resolution comment, a nested filing — has no fleet route and refuses
+/// before its first side effect.
+#[derive(Clone)]
 pub(crate) enum WorkflowWriter {
     Gh,
-    FleetBrokerUnavailable,
+    /// `broker` is resolved for an invocation that edits a marker record, and
+    /// is `None` for a preview, which needs only the reader.
+    Fleet {
+        broker: Option<Broker>,
+    },
 }
 
 impl WorkflowWriter {
-    pub(crate) fn for_tools(reaches_forge: bool) -> anyhow::Result<Self> {
+    pub(crate) fn for_tools(reaches_forge: bool, edits: bool) -> anyhow::Result<Self> {
         if reaches_forge {
             let mode = crate::tools_mode::configure_forge_read_route(&default_repo_root())
                 .map_err(anyhow::Error::msg)?;
             if mode == "fleet" {
                 crate::forge_gateway::require_cli_read_route();
-                return Ok(Self::FleetBrokerUnavailable);
+                // The caller key resolves here, before any forge read: an
+                // edit that cannot reach the broker fails with the actionable
+                // error and nothing else runs.
+                let broker = if edits {
+                    Some(Broker::resolve_from_env().map_err(anyhow::Error::msg)?)
+                } else {
+                    None
+                };
+                return Ok(Self::Fleet { broker });
             }
         }
         Ok(Self::Gh)
     }
 
     pub(crate) fn forge(self, root: PathBuf, repo: Option<String>) -> GhForge {
-        let mut forge = GhForge::new(root, repo);
-        if matches!(self, Self::FleetBrokerUnavailable) {
-            // Every mutation, including create-issue.sh, consults check_write
-            // before its first side effect. Previews and no-ops can still run.
-            forge.write_ok = Some(Err(
-                "the scoped fleet write broker has no route for this park or decision write"
-                    .to_owned(),
-            ));
+        let (fleet, broker) = match self {
+            Self::Gh => (false, None),
+            Self::Fleet { broker } => (true, broker),
+        };
+        GhForge {
+            fleet,
+            broker,
+            ..GhForge::new(root, repo)
         }
-        forge
     }
 }
 
@@ -379,6 +577,8 @@ impl GhForge {
             write_ok: None,
             root_credential_gh: None,
             call_site: "operator_decision.forge",
+            fleet: false,
+            broker: None,
         }
     }
 
@@ -392,6 +592,16 @@ impl GhForge {
 
     /// Refuse a forge write the write scope denies (#9548).
     fn check_write(&mut self) -> Result<(), String> {
+        if self.fleet {
+            // Every other mutation on the fleet route — a resolution comment,
+            // `create-issue.sh`, a bare write step — stops here, before its
+            // first side effect. Previews and no-ops never ask.
+            return Err(
+                "the scoped fleet write broker carries only a park or decision body-and-label \
+                 edit; this write has no fleet route"
+                    .to_owned(),
+            );
+        }
         let (root, repo) = (&self.repo_root, self.repo.as_deref());
         let gh = self.root_credential_gh.as_deref();
         let what = self.call_site;
@@ -403,6 +613,45 @@ impl GhForge {
                 }
             })
             .clone()
+    }
+
+    /// Apply `edit` on this forge's route: the step-by-step `gh` writes, or
+    /// on the fleet route one scoped broker operation naming the same
+    /// repository an unqualified read of this checkout lands on.
+    pub(crate) fn edit(&mut self, number: u64, edit: &Edit) -> Result<AppliedEdit, EditError> {
+        if !self.fleet {
+            return apply_in_steps(
+                |write| match write {
+                    StepWrite::Body(body) => Forge::set_body(self, number, body),
+                    StepWrite::Add(labels) => Forge::add_labels(self, number, labels),
+                    StepWrite::Remove(label) => Forge::remove_label(self, number, label),
+                },
+                number,
+                edit,
+            );
+        }
+        let Some(broker) = &self.broker else {
+            return Err(EditError::Scoped(
+                "the fleet route has no scoped broker for this edit".to_owned(),
+            ));
+        };
+        let repo = self.write_target().ok_or_else(|| {
+            EditError::Scoped(
+                "could not determine the target repository for the fleet write; pass --repo \
+                 OWNER/REPO"
+                    .to_owned(),
+            )
+        })?;
+        edit_through_broker(broker, &repo, number, edit).map_err(EditError::Scoped)
+    }
+
+    /// The repository a scoped write names: the invocation's own `--repo`,
+    /// else the one its unqualified read lands on.
+    fn write_target(&self) -> Option<String> {
+        self.repo
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+            .or_else(|| crate::write_scope::read_target(&self.repo_root))
     }
 
     fn issue_path(&self, issue: u64) -> String {
@@ -471,6 +720,10 @@ impl GhForge {
 }
 
 impl Forge for GhForge {
+    fn apply_edit(&mut self, issue: u64, edit: &Edit) -> Result<AppliedEdit, EditError> {
+        self.edit(issue, edit)
+    }
+
     fn view(&mut self, issue: u64) -> Result<IssueState, String> {
         #[derive(serde::Deserialize)]
         struct Raw {
@@ -710,5 +963,162 @@ mod journal_tests {
             ..req
         };
         assert!(journaled(&new, exit::OK).is_empty(), "a new filing is no verdict");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod broker_route_tests {
+    use super::*;
+    use crate::fleet_curation_broker::{Broker, Transport};
+    use std::cell::RefCell;
+
+    /// Answers from a script and records every request body.
+    struct Fake {
+        seen: RefCell<Vec<serde_json::Value>>,
+        answers: RefCell<std::collections::VecDeque<Result<(u16, String), String>>>,
+    }
+
+    impl Fake {
+        fn new(answers: Vec<Result<(u16, String), String>>) -> Self {
+            Self {
+                seen: RefCell::new(Vec::new()),
+                answers: RefCell::new(answers.into()),
+            }
+        }
+
+        fn broker(&self) -> Broker<&Self> {
+            Broker::with_transport("http://broker.test", "test-key", self)
+        }
+
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.seen.borrow().clone()
+        }
+    }
+
+    impl Transport for &Fake {
+        fn post_json(&self, _url: &str, _key: &str, body: &str) -> Result<(u16, String), String> {
+            self.seen
+                .borrow_mut()
+                .push(serde_json::from_str(body).unwrap());
+            self.answers
+                .borrow_mut()
+                .pop_front()
+                .expect("one answer per call")
+        }
+    }
+
+    fn labels(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    fn read_back(
+        body_changed: bool,
+        added: &[&str],
+        removed: &[&str],
+    ) -> Result<(u16, String), String> {
+        Ok((
+            200,
+            serde_json::json!({
+                "number": 7,
+                "body_changed": body_changed,
+                "labels_added": added,
+                "labels_removed": removed,
+                "replayed": false,
+            })
+            .to_string(),
+        ))
+    }
+
+    #[test]
+    fn a_fleet_edit_is_one_scoped_call_and_reports_the_read_back() {
+        let fake = Fake::new(vec![read_back(true, &["loom:blocked"], &["loom:building"])]);
+        let edit = Edit {
+            body: Some(
+                "prose\n<!-- loom:park Blocked by: #5 by=builder at=2026-01-01T00:00:00Z -->\n"
+                    .into(),
+            ),
+            add: labels(&["loom:blocked"]),
+            remove: labels(&["loom:building"]),
+        };
+        let applied = edit_through_broker(&fake.broker(), "Acme/Widgets", 7, &edit).unwrap();
+        assert_eq!(
+            applied,
+            AppliedEdit {
+                body_changed: true,
+                labels_added: labels(&["loom:blocked"]),
+                labels_removed: labels(&["loom:building"]),
+            }
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1, "one operation carries the whole edit");
+        assert_eq!(requests[0]["repo"], "acme/widgets", "lowercased, as every op sends it");
+        assert_eq!(requests[0]["number"], 7);
+        assert_eq!(requests[0]["body"], edit.body.as_deref().unwrap());
+        assert_eq!(requests[0]["add_labels"], serde_json::json!(["loom:blocked"]));
+        assert_eq!(requests[0]["remove_labels"], serde_json::json!(["loom:building"]));
+    }
+
+    #[test]
+    fn a_fleet_edit_that_changes_nothing_contacts_nobody() {
+        let fake = Fake::new(vec![]);
+        let empty = Edit::default();
+        assert_eq!(
+            edit_through_broker(&fake.broker(), "acme/widgets", 7, &empty).unwrap(),
+            AppliedEdit::default()
+        );
+        assert!(fake.requests().is_empty());
+    }
+
+    #[test]
+    fn a_label_outside_loom_is_refused_before_the_broker_is_contacted() {
+        let fake = Fake::new(vec![]);
+        let edit = Edit {
+            body: None,
+            add: labels(&["loom:blocked"]),
+            remove: labels(&["codex-pilot"]),
+        };
+        let err = edit_through_broker(&fake.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(err.contains("loom: labels only") && err.contains("codex-pilot"), "{err}");
+        assert!(fake.requests().is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn a_broker_refusal_or_outage_is_the_edit_failure_with_no_retry() {
+        let refused = Fake::new(vec![Ok((
+            403,
+            r#"{"error":"repo_not_allowed","message":"acme/widgets is not in the list"}"#
+                .to_owned(),
+        ))]);
+        let edit = Edit {
+            body: Some("b".into()),
+            ..Edit::default()
+        };
+        let err = edit_through_broker(&refused.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(err.contains("fleet broker refused (403 repo_not_allowed)"), "{err}");
+        assert_eq!(refused.requests().len(), 1);
+
+        let outage = Fake::new(vec![Err("connection refused".to_owned())]);
+        let err = edit_through_broker(&outage.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(err.contains("fleet broker unreachable"), "{err}");
+        assert_eq!(outage.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_replayed_edit_reports_the_recorded_result() {
+        let replayed = Fake::new(vec![Ok((
+            200,
+            r#"{"number":7,"body_changed":false,"labels_added":["loom:blocked"],
+                "labels_removed":[],"replayed":true}"#
+                .to_owned(),
+        ))]);
+        let edit = Edit {
+            body: None,
+            add: labels(&["loom:blocked"]),
+            remove: Vec::new(),
+        };
+        let applied = edit_through_broker(&replayed.broker(), "acme/widgets", 7, &edit).unwrap();
+        assert!(!applied.body_changed);
+        assert_eq!(applied.labels_added, labels(&["loom:blocked"]));
     }
 }
