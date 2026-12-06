@@ -944,6 +944,45 @@ assert_ask_reason_matches "#6077: cd back into the main (protected) root and res
 
 rm -rf "$FORCE_6077_REPO"
 
+# ---- #16887: an output redirect glued to an UNQUOTED assignment value must ----
+# ---- not hide the git command behind it from the force-op scan.             ----
+#
+# parse_force_ops() reads the command word from the first token left after the
+# assignment words. match_assignword() now ends the value at an unquoted `>`
+# and the scan steps over that redirect, so the force op behind it is judged
+# instead of skipped. forceScope is the default ("all"): every force op asks.
+FORCE_16887_REPO=$(make_sql_repo '{}')
+
+assert_ask "force-op (#16887): git reset --hard behind X=a>/dev/null asks" \
+    "X=a>/dev/null git -C \"$FORCE_16887_REPO\" reset --hard HEAD" "$FORCE_16887_REPO"
+assert_ask "force-op (#16887): git reset --hard behind X=a><file> asks" \
+    "X=a>\"$FORCE_16887_REPO/out.log\" git -C \"$FORCE_16887_REPO\" reset --hard HEAD" "$FORCE_16887_REPO"
+assert_ask "force-op (#16887): force-push behind X=a>/dev/null asks" \
+    "X=a>/dev/null git push --force origin feature/my-branch" "$FORCE_16887_REPO"
+assert_ask "force-op (#16887): -C resolved from an assignment AFTER the glued redirect asks" \
+    "X=a>/dev/null Y=\"$FORCE_16887_REPO\" git -C \"\$Y\" reset --hard HEAD" "$FORCE_16887_REPO"
+assert_ask "force-op (#16887 leading redirect): >/dev/null git reset --hard asks" \
+    ">/dev/null git -C \"$FORCE_16887_REPO\" reset --hard HEAD" "$FORCE_16887_REPO"
+assert_ask "force-op (#16887 control): git reset --hard behind a plain assignment asks" \
+    "X=a git -C \"$FORCE_16887_REPO\" reset --hard HEAD" "$FORCE_16887_REPO"
+assert_allow "force-op (#16887 allow): a non-force git command behind X=a>/dev/null allows" \
+    "X=a>/dev/null git -C \"$FORCE_16887_REPO\" status" "$FORCE_16887_REPO"
+assert_allow "force-op (#16887 allow): git status behind X=\"a>b\" allows" \
+    "X=\"a>b\" git -C \"$FORCE_16887_REPO\" status" "$FORCE_16887_REPO"
+
+# A dry run against a fixture feature branch is allowed only when the
+# force-scope scanner records the second assignment and resolves its -C;
+# pairing with git reset --hard pins the ASK side against fail-open.
+for prefix in 'JSON="{\"k\":\"v\"}"' 'MSG="say \"hi\""' 'X=a>(cat)' 'X=>(cat)' 'X=$((1+(2)+(3)>0))'; do
+    assert_allow "force-scope assignment boundary (#16887): resolve the word after $prefix" \
+        "$prefix DEST=\"$FORCE_PROT_FEATURE\"; git -C \"\$DEST\" push --dry-run --force origin HEAD" \
+        "$FORCE_PROT_DEFAULT"
+    assert_ask "force-scope assignment boundary (#16887): git reset --hard behind $prefix asks" \
+        "$prefix git -C \"$FORCE_16887_REPO\" reset --hard HEAD" "$FORCE_16887_REPO"
+done
+
+rm -rf "$FORCE_16887_REPO"
+
 # Clean up force-scope temp repos.
 for _force_dir in "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
     "$FORCE_PROT_DETACHED" "$FORCE_OFF_REPO" "$FORCE_BAD_REPO" "$FORCE_BOGUS_REPO"; do

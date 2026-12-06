@@ -2842,6 +2842,198 @@ assert_deny "write-confinement (#13814 control): plain > MAIN path still denies"
 assert_allow "write-confinement (#13814 control): read-only <(cmd) allows" \
     "cat <(printf x)" "$WT_REPO"
 
+# --- #16887: an output redirect glued to an UNQUOTED assignment value
+# (X=a>MAIN/f cat) was swallowed into the assignment word, so the write scan
+# saw a segment of nothing but assignments and never reached the redirect.
+# match_assignword() now ends the value at an unquoted top-level `>`, and both
+# assignment-scanning loops step over the redirect that is then left in front
+# of the command word. Every case runs from the linked worktree; _P16887 names a
+# main-checkout target, _W16887 an in-tree one.
+_P16887="$WT_REPO_LINKED/evil.sh"
+_W16887="$WT_LINKED_DIR/ok.sh"
+
+assert_deny_reason_matches "write-confinement (#16887): X=a>MAIN/f cat denies, naming the target" \
+    "X=a>\"$_P16887\" cat < /dev/null" "write to '.*evil\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16887): X=a>>MAIN/f cat denies, naming the target" \
+    "X=a>>\"$_P16887\" cat < /dev/null" "write to '.*evil\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16887): X=a> MAIN/f cat denies, naming the target" \
+    "X=a> \"$_P16887\" cat < /dev/null" "write to '.*evil\.sh'" "$WT_LINKED_DIR"
+
+# Controls from the issue keep denying.
+assert_deny "write-confinement (#16887 control): cat < /dev/null > MAIN/f denies" \
+    "cat < /dev/null > \"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 control): X=a cat > MAIN/f denies" \
+    "X=a cat > \"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 control): X=a tee MAIN/f denies" \
+    "X=a tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+
+# Neighbouring spellings of the same glued redirect.
+assert_deny "write-confinement (#16887): X=a>MAIN/f with no command word denies (the redirect still truncates)" \
+    "X=a>\"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): export X=a>MAIN/f denies" \
+    "export X=a>\"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): X=a>> MAIN/f cat denies (spaced append)" \
+    "X=a>> \"$_P16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): a digit before the glued > is part of the value, not an fd (X=a2>MAIN/f) -- denies" \
+    "X=a2>\"$_P16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): quoted operand with a space denies (X=a>\"MAIN/evil file.sh\")" \
+    "X=a>\"$WT_REPO_LINKED/evil file.sh\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): spaced quoted operand with a space denies (X=a> \"MAIN/evil file.sh\")" \
+    "X=a> \"$WT_REPO_LINKED/evil file.sh\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): an escaped backslash before the glued > leaves a REAL redirect (X=a\\\\>MAIN/f) -- denies" \
+    "X=a\\\\>\"$_P16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): &> glued to the value is a redirect too (X=a&>MAIN/f) -- denies" \
+    "X=a&>\"$_P16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887): a process substitution glued to the value is still scanned (X=a>(tee MAIN/f)) -- denies" \
+    "X=a>(tee \"$_P16887\") cat < /dev/null" "$WT_LINKED_DIR"
+
+# A `>` that is DATA keeps its verdict.
+assert_allow "write-confinement (#16887 data): X=\"a>b\" cat allows" \
+    "X=\"a>b\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 data): X='a>b' cat allows" \
+    "X='a>b' cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 data): X=\"a>b\" followed by an in-tree write allows" \
+    "X=\"a>b\" cat > \"$_W16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 data): X=\"a>b\" followed by a main-checkout write denies" \
+    "X=\"a>b\" cat > \"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 data): X='a>b' followed by tee into the main checkout denies" \
+    "X='a>b' tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 data): a backslash-escaped > is data (X=a\\>b cat) -- allows" \
+    "X=a\\>b cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 data): an escaped > stays data even when the text names a main-checkout path (X=a\\>MAIN/f runs a command, writes nothing)" \
+    "X=a\\>\"$_P16887\" cat < /dev/null" "$WT_LINKED_DIR"
+# A `>` inside a substitution in the value is not a top-level redirect: the
+# word is still consumed whole and the idiom behind it is still found.
+assert_deny "write-confinement (#16887 data): X=\$(a>b) tee MAIN/f denies (unchanged)" \
+    "X=\$(a>b) tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 data): X=\`a>b\` tee MAIN/f denies (unchanged)" \
+    "X=\`a>b\` tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 data): X=\$((a>b)) tee MAIN/f denies (unchanged)" \
+    "X=\$((a>b)) tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+
+# The command BEHIND the glued redirect is still found. Before the fix the
+# assignment swallowed `X=a><in-tree file>` whole and the idiom that followed
+# was scanned; stepping over the redirect must not lose it again.
+assert_deny "write-confinement (#16887 command word): tee into the main checkout behind X=a><in-tree file> denies" \
+    "X=a>\"$_W16887\" tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 command word): cp into the main checkout behind X=a><in-tree file> denies" \
+    "X=a>\"$_W16887\" cp /etc/hostname \"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 command word): sed -i in the main checkout behind X=a><in-tree file> denies" \
+    "X=a>\"$_W16887\" sed -i s/a/b/ \"$WT_REPO_LINKED/config.json\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 command word): mkdir in the main checkout behind X=a><in-tree file> denies" \
+    "X=a>\"$_W16887\" mkdir -p \"$WT_REPO_LINKED/evil-dir\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 command word): tee into the main checkout behind X=a>/dev/null denies" \
+    "X=a>/dev/null tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 command word): pushd into the main checkout behind X=a>/dev/null is still tracked -- relative write denies" \
+    "X=a>/dev/null pushd \"$WT_REPO_LINKED\" > /dev/null; echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 command word): cd into the main checkout behind X=a>/dev/null is still tracked -- relative write denies" \
+    "X=a>/dev/null cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+
+# An assignment AFTER the glued redirect is still read, so $VAR resolution
+# across the redirect neither widens nor narrows.
+assert_allow "write-confinement (#16887 later assignment): X=a>/dev/null Y=<worktree> then > \"\$Y/ok.sh\" allows" \
+    "X=a>/dev/null Y=\"$WT_LINKED_DIR\" cat > \"\$Y/ok.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 later assignment): X=a>/dev/null Y=<main> then > \"\$Y/evil.sh\" denies" \
+    "X=a>/dev/null Y=\"$WT_REPO_LINKED\" cat > \"\$Y/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 later assignment): the glued target itself is judged even when the later write is in-tree" \
+    "X=a>\"$_P16887\" Y=\"$WT_LINKED_DIR\" cat > \"\$Y/ok.sh\"" "$WT_LINKED_DIR"
+
+# No new false positives: an in-tree or harmless glued target allows.
+assert_allow "write-confinement (#16887 allow): X=a><in-tree file> cat allows" \
+    "X=a>\"$_W16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 allow): X=a>/dev/null cat allows" \
+    "X=a>/dev/null cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 allow): X=a>relative-file cat allows" \
+    "X=a>ok.sh cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 allow): X=a> <in-tree file> cat allows (spaced)" \
+    "X=a> \"$_W16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 allow): X=a><in-tree file> tee <in-tree file> allows" \
+    "X=a>\"$_W16887\" tee \"$_W16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 allow): X=a>(tee <in-tree file>) cat allows" \
+    "X=a>(tee \"$_W16887\") cat < /dev/null" "$WT_LINKED_DIR"
+
+# An escaped byte anywhere in the unquoted value is data too: the walk that
+# honours `\>` no longer lets `\'` open a phantom quote or `\ ` end the word,
+# both of which hid the write after them.
+assert_deny "write-confinement (#16887 escape): X=a\\' cat > MAIN/f denies" \
+    "X=a\\' cat > \"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 escape): X=a\\ b tee MAIN/f denies" \
+    "X=a\\ b tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+
+# The unprefixed twin: a redirect that OPENED the segment always stood in
+# front of the command word too. The same step-over covers it.
+assert_deny "write-confinement (#16887 leading redirect): > /dev/null tee MAIN/f denies" \
+    "> /dev/null tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 leading redirect): >/dev/null cp into the main checkout denies" \
+    ">/dev/null cp /etc/hostname \"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 leading redirect): >/dev/null sed -i in the main checkout denies" \
+    ">/dev/null sed -i s/a/b/ \"$WT_REPO_LINKED/config.json\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 leading redirect): >/dev/null mkdir in the main checkout denies" \
+    ">/dev/null mkdir -p \"$WT_REPO_LINKED/evil-dir\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 leading redirect): 2>/dev/null tee MAIN/f denies" \
+    "2>/dev/null tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 leading redirect): &>/dev/null tee MAIN/f denies (the combined redirect is stepped over like >)" \
+    "&>/dev/null tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 leading redirect): &>/dev/null cp into the main checkout denies" \
+    "&>/dev/null cp /etc/hostname \"$_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 command word): tee into the main checkout behind X=a&>/dev/null denies" \
+    "X=a&>/dev/null tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 leading redirect): &>/dev/null cat allows" \
+    "&>/dev/null cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 leading redirect): >/dev/null cat allows" \
+    ">/dev/null cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 leading redirect): > <in-tree file> cat allows" \
+    "> \"$_W16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 leading redirect): >/dev/null ls allows" \
+    ">/dev/null ls" "$WT_LINKED_DIR"
+
+# A second assignment supplies an in-tree destination. Resolving it proves
+# the scanner reached the end of the first word, even on an allow verdict;
+# pairing with tee into the main checkout pins the DENY side against fail-open.
+for prefix in 'JSON="{\"k\":\"v\"}"' 'MSG="say \"hi\""' 'X=a>(cat)' 'X=>(cat)' \
+    'X=a>(printf "%s" ")")z' 'X=$((1+(2)+(3)>0))' 'X=[[a>b]]'; do
+    assert_allow "assignment boundary (#16887): resolve the word after $prefix" \
+        "$prefix DEST=\"$_W16887\"; printf x > \"\$DEST\"" "$WT_LINKED_DIR"
+    assert_deny "assignment boundary (#16887): tee into the main checkout behind $prefix denies" \
+        "$prefix tee \"$_P16887\" < /dev/null" "$WT_LINKED_DIR"
+done
+assert_allow "assignment boundary (#16887): a parameter default containing > is data" \
+    "X=\${A:-a>\"$_P16887\"} cat < /dev/null" "$WT_LINKED_DIR"
+
+# No destination is supplied. The unresolved-target verdict proves the
+# bracket bytes in an assignment did not mask its following redirect.
+assert_deny_reason_matches "assignment boundary (#16887): brackets cannot start a conditional inside a word" \
+    'X=[[text>"${UNSET_DEST:?}" printf x' "write target '.*UNSET_DEST.*' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "assignment boundary (#16887): a redirect after nested arithmetic is live" \
+    'X=$((((1)+2)+(3)))>"${UNSET_DEST:?}" printf x' "write target '.*UNSET_DEST.*' is an unexpanded shell variable" "$WT_LINKED_DIR"
+
+# A `>` that OPENS a continuation line of a quoted span is data, not a
+# redirect: the segment is re-entered in unquoted mode, so only the
+# whole-buffer mask knows it is quoted (#16934 review). Each of these is one
+# command whose quoted argument spans two lines; bash creates nothing.
+_NL16887=$'\n'
+assert_allow "write-confinement (#16887 quoted continuation): echo \"line1<NL>> MAIN/f\" allows" \
+    "echo \"line1${_NL16887}> $_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): echo \"line1<NL>>MAIN/f\" allows" \
+    "echo \"line1${_NL16887}>$_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): echo 'line1<NL>>MAIN/f' allows" \
+    "echo 'line1${_NL16887}>$_P16887'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): X=\"a<NL>>MAIN/f\" cat allows" \
+    "X=\"a${_NL16887}>$_P16887\" cat < /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): >> on the continuation line allows" \
+    "echo \"a${_NL16887}>>$_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): 2> on the continuation line allows" \
+    "echo \"a${_NL16887}2>$_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation): printf with > on the continuation line allows" \
+    "printf \"a${_NL16887}> $_P16887\"" "$WT_LINKED_DIR"
+# Controls: the mechanism's bounds stay as measured.
+assert_allow "write-confinement (#16887 quoted continuation control): one-line quoted > allows" \
+    "echo \"line1 > $_P16887\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16887 quoted continuation control): non-leading > in a continuation allows" \
+    "echo \"a${_NL16887}cat > $_P16887\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16887 quoted continuation control): a REAL leading redirect after the quote closes denies" \
+    "echo \"a\"${_NL16887}> $_P16887 cat < /dev/null" "$WT_LINKED_DIR"
+
 # --- #16766: awk program argv size ratchet, temp-file cleanup, and fail-closed
 # propagation when _extract_write_targets_scan loads its program via `-f`.
 #

@@ -2963,6 +2963,46 @@ function cmd_is_prefix(b) {
     return (cmd_is_keyword(b) || cmd_is_launcher(b))
 }
 '
+_SUBST_CLOSE_AWK='
+# Position of the character that ENDS a substitution whose body starts at
+# i: the ")" closing a "$(" (quotes tracked, parens nested), or the
+# backquote closing an old-style span -- there the first unescaped
+# backquote ends it and quote characters inside carry no meaning.
+# 0 = unterminated in s.
+# s is walked by index into C, the per-character array of s that the
+# caller built with split(s, C, ""), passed by reference and never
+# rebuilt here: the recursive calls below run on the same s. Not
+# substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
+function subst_close(s, i, kind, C,    n, c, st, dep, j) {
+    n = length(s); st = ""; dep = 0
+    while (i <= n) {
+        c = C[i]
+        if (st == SQ) { if (c == SQ) st = ""; i++; continue }
+        if (c == "\\") { i += 2; continue }
+        if (kind == "`") {
+            if (c == "`") return i
+            i++
+            continue
+        }
+        if (st == DQ) {
+            if (c == DQ) st = ""
+            else if (c == "`") { j = subst_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+            else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = subst_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+            i++
+            continue
+        }
+        if (c == SQ) { st = SQ; i++; continue }
+        if (c == DQ) { st = DQ; i++; continue }
+        if (c == "`") { j = subst_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+        if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = subst_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+        if (c == "(") { dep++; i++; continue }
+        if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+        i++
+    }
+    return 0
+}
+'
+
 # =============================================================================
 # SAME-COMMAND VARIABLE RESOLUTION (#4881, shared #6152) — resolve_var() /
 # record_assign() / varmap.
@@ -2993,7 +3033,7 @@ function cmd_is_prefix(b) {
 # resolve_var() on that same command'"'"'s later tokens — extract_write_targets()
 # and parse_force_ops() both do this per-segment, in their own main loops.
 # =============================================================================
-_VARRESOLVE_AWK='
+_VARRESOLVE_AWK="$_SUBST_CLOSE_AWK"'
 function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     if (substr(tok, 1, 1) == "$") {
         if (match(tok, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
@@ -3108,48 +3148,122 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # `"$(mktemp/out.txt`-shaped token the issue reports -- rather than either
 # resolving correctly or staying an intact, unresolved literal.
 #
-# Walks `seg` one character at a time from just after the `=`, tracking
-# single-/double-quote state exactly like qsplit()/mask_ws() above, and
-# stops at the first UNQUOTED space/tab (or end of string) -- the same
-# terminator the original regex'"'"'s `([ \t]+|$)` used, just quote-aware.
-# Returns the byte length of the assignment word PLUS any trailing
-# whitespace run (mirroring what `RLENGTH` gave callers before), or 0 if
-# `seg` does not start with a bare `NAME=` assignment at all.
+# Return the assignment length, including following blanks, or zero for a
+# non-assignment. A top-level output operator also ends the word. The write
+# scanner checks it against the same whole-buffer mask as lead_outredir_len().
+# The force scanner uses the segment alone.
+# Raw blanks inside unquoted command substitutions retain their existing
+# treatment (#16911).
 #
-# An UNQUOTED value (the overwhelming common case, and the entire
-# not-in-scope-for-this-fix `NAME=$(mktemp -d)` UNQUOTED shape #6949 owns)
-# never enters a quoted mode at all, so its first unquoted space still ends
-# the match exactly as the old regex did -- this only widens matching for a
-# value that is ACTUALLY quoted, never for one that is not, so it cannot
-# change behavior for anything #6949 covers. An unterminated quote (mode
-# still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
-# safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
-# already use elsewhere in this file.
-function match_assignword(seg,   n, i, c, mode) {
+# A process substitution is part of the word. Save its span for the write
+# scanner to judge before stripping the assignment. If a segment boundary
+# cuts the body short, leave it for the ordinary redirection scan.
+function match_assignword(seg, gseg,   n, i, c, nx, mode, depth, braces, bt, C, finish) {
+    ASSIGN_NPROC = 0
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
-    n = length(seg)
     i = RSTART + RLENGTH
-    mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    n = length(seg)
     while (i <= n) {
         c = substr(seg, i, 1)
-        if (mode == 0) {
-            if (c == SQ) { mode = 1; i++; continue }
-            if (c == DQ) { mode = 2; i++; continue }
-            if (c == " " || c == "\t") break
+        if (mode != 1 && c == "\\") {
+            i += (i < n ? 2 : 1)
+            continue
+        }
+        if (mode) {
+            if ((mode == 1 && c == SQ) || (mode == 2 && c == DQ)) mode = 0
             i++
             continue
         }
-        if (mode == 1) {
-            if (c == SQ) mode = 0
-            i++
-            continue
+        if (c == SQ || c == DQ) { mode = (c == SQ ? 1 : 2); i++; continue }
+        if (c == " " || c == "\t") break
+        nx = substr(seg, i + 1, 1)
+        if (c == "`") bt = !bt
+        if (!bt) {
+            if (c == "$" && nx == "{") { braces++; i += 2; continue }
+            if (braces && c == "}") braces--
+            if (c == "$" && nx == "(") { depth++; i += 2; continue }
+            if (depth && c == "(") depth++
+            if (depth && c == ")") depth--
+            if (!depth && !braces) {
+                if (c == "&" && nx == ">" && (gseg == "" || substr(gseg, i + 1, 1) == ">")) break
+                if (c == ">" && (gseg == "" || substr(gseg, i, 1) == ">")) {
+                    if (nx != "(") break
+                    if (!ASSIGN_NPROC) split(seg, C, "")
+                    finish = subst_close(seg, i + 2, ")", C)
+                    if (!finish) break
+                    ASSIGN_PROC_START[++ASSIGN_NPROC] = i
+                    ASSIGN_PROC_END[ASSIGN_NPROC] = finish
+                    i = finish + 1
+                    continue
+                }
+            }
         }
-        # mode == 2 (double-quoted)
-        if (c == DQ) mode = 0
         i++
     }
     while (i <= n && (substr(seg, i, 1) == " " || substr(seg, i, 1) == "\t")) i++
     return i - 1
+}
+# lead_outredir_len(seg) -- byte length of the OUTPUT redirection that stands at
+# the very front of `seg`, or 0 when none does (#16887).
+#
+# match_assignword() ends an unquoted value at a `>`, so a redirect glued to
+# the value (`X=a>FILE cat`) now starts the remainder both assignment-scanning
+# loops hand to their command scan -- and bash allows a redirection BEFORE the
+# command word, between the assignment words (`X=a >FILE Y=b cmd`). Every
+# command-word test in those scans reads the FIRST token, so a redirect left
+# in front hid the command behind it: `X=a>/dev/null tee MAIN/f` lost its
+# `tee`, `>/dev/null git -C MAIN reset --hard` its force op. Consuming it here
+# lets the loops go on to the real command word. DIRECTION: the redirect is
+# never dropped -- its target is handed back in LEAD_REDIR_TARGET for the
+# write-target scan to emit, so this only ADDS judged targets.
+#
+# Reads the operators emit_redirs() reads, so the two cannot drift: `>`, `>>`,
+# the fd-prefixed spellings and the combined `&>` / `&>>` (#16826), attached
+# (`>FILE`) or bare (`> FILE`, operand = the next word), plus the whitespace
+# after, mirroring match_assignword() own trailing-whitespace contract.
+# LEAD_REDIR_TARGET is the operand exactly as written (quotes included), ""
+# when there is none or it duplicates an fd (`> &1`). `>(` is NOT an operator:
+# that is a process substitution, a WORD, and extract_write_targets() already
+# reads the write inside it.
+#
+# Quote-aware through mask_ws(), like the tokenizer around it: a space inside
+# a quoted operand is one word. An unquoted space the shell keeps inside the
+# word (after a backslash, or inside `$(...)`) ends the measurement there,
+# where that tokenizer splits too -- never a narrower read than before.
+#
+# mask_ws() only sees THIS segment, entered in unquoted mode, so it cannot tell
+# a `>` that opens a continuation line of a quoted span (data) from a real
+# operator. A caller holding the whole-buffer `>`-masked text for the same
+# bytes (mask_gt(), which threads quote state across segments) passes it as
+# `gseg`, aligned with `seg`: the operator is then confirmed there, and a `>`
+# masked as quoted data is no operator (#16934 review). Without `gseg` (the
+# force-op scan, which does not build that text and has not been measured to
+# flip) the segment-local reading stands.
+function lead_outredir_len(seg, gseg,   ms, n, rest) {
+    LEAD_REDIR_TARGET = ""
+    if (seg !~ /^([0-9]*|&)>>?/) return 0
+    if (gseg != "" && gseg !~ /^([0-9]*|&)>>?/) return 0
+    ms = mask_ws(seg)
+    if (!match(ms, /^([0-9]*|&)>>?/)) return 0
+    if (substr(ms, RSTART + RLENGTH, 1) == "(") return 0
+    n = RLENGTH
+    rest = substr(ms, n + 1)
+    if (rest ~ /^[ \t]/) {
+        match(rest, /^[ \t]+/)
+        n += RLENGTH
+        rest = substr(rest, RLENGTH + 1)
+    }
+    if (rest != "") {
+        match(rest, /^[^ \t]*/)
+        n += RLENGTH
+    }
+    rest = substr(seg, n + 1)
+    if (match(rest, /^[ \t]+/)) n += RLENGTH
+    LEAD_REDIR_TARGET = substr(seg, 1, n)
+    sub(/^([0-9]*|&)>>?[ \t]*/, "", LEAD_REDIR_TARGET)
+    sub(/[ \t]+$/, "", LEAD_REDIR_TARGET)
+    if (substr(LEAD_REDIR_TARGET, 1, 1) == "&") LEAD_REDIR_TARGET = ""
+    return n
 }
 # strip_subst_close_parens() -- drop the closing paren(s) of an ENCLOSING
 # `$(...)` command substitution that whitespace tokenization left glued onto a
@@ -3295,14 +3409,11 @@ BEGIN {
 # mask_gt() now ALSO tracks `((`/`))` and `[[`/`]]` span depth (adepth/tdepth
 # below) the same way it tracks quote state, and masks `>`/`<` bytes found
 # while depth > 0 exactly like a quoted `>` — same MASK byte, same
-# byte-for-byte-length-identical contract. A span opens only on the LITERAL
-# adjacent two-character sequence `((`/`[[` (consumed as one step, so a
-# subsequent stray third paren/bracket is not itself misread as another open)
-# and closes on the literal adjacent `))`/`]]` while its own depth is > 0 —
-# nested single parens inside an arithmetic span (`(( (a) > 0 ))`) do not
-# perturb depth, matching the common case this fix targets. A `>` OUTSIDE any
-# such span — including one following a closed arithmetic span on the SAME
-# segment, e.g. `echo $(( x > 0 )) > file` — is untouched and still flows
+# byte-for-byte-length-identical contract. An arithmetic span opens at `((`
+# and balances individual parentheses until both opening parentheses close.
+# A test span opens at word-initial `[[` and ends at its matching `]]`.
+# A `>` outside such a span, including one following a closed arithmetic
+# expression on the same line (e.g. `echo $(( x > 0 )) > file`), is untouched and still flows
 # through as a real operator, so the genuinely dangerous cases (`cp`/`mv`/
 # `tee`/`sed -i`/actual redirection writing into the main checkout) keep
 # denying. This span tracking only ever runs in unquoted mode (mode == 0
@@ -3441,17 +3552,18 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
             }
             if (c == SQ && !btick) { mode = 1; i++; continue }
             if (c == DQ && !btick) { mode = 2; i++; continue }
-            if (c == "(" && i < n && C[i + 1] == "(") {
-                adepth++
+            if (!adepth && c == "(" && C[i + 1] == "(") {
+                adepth = 2
                 i += 2
                 continue
             }
-            if (c == ")" && i < n && C[i + 1] == ")" && adepth > 0) {
-                adepth--
-                i += 2
-                continue
-            }
-            if (c == "[" && i < n && C[i + 1] == "[") {
+            if (adepth && c == "(") adepth++
+            if (adepth && c == ")") adepth--
+            # [[ can open a conditional only as a new word. Inside an
+            # assignment value its brackets are literal and a following
+            # redirect is live. Preserve nesting within an existing test.
+            if (c == "[" && C[i + 1] == "[" &&
+                (tdepth || i == 1 || C[i - 1] ~ /[ \t\n;|&()<>]/)) {
                 tdepth++
                 i += 2
                 continue
@@ -6062,6 +6174,16 @@ parse_force_ops() {
         if (l == 0) l = match_assignword(seg)
         return l
     }
+    # #16887: next_assignword_len(), or when no assignment word leads, the
+    # length of an OUTPUT redirection standing in front of the command word
+    # (lead_outredir_len(), shared). The caller steps over that redirect
+    # without recording it, so this scan still finds the git command behind.
+    function next_lead_word_len(seg,   l) {
+        LEAD_IS_REDIR = 0
+        l = next_assignword_len(seg)
+        if (l == 0 && (l = lead_outredir_len(seg)) > 0) LEAD_IS_REDIR = 1
+        return l
+    }
     BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd() }
                                        # SEP is non-whitespace so bash read
                                        # does not trim an empty cpath.
@@ -6150,7 +6272,11 @@ parse_force_ops() {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = next_assignword_len(seg)) > 0) {
+            # Assignment words and, between them, output redirections (#16887):
+            # neither is the command, and both are consumed here, so whatever
+            # follows keeps flowing into the dispatch below.
+            while ((_alen = next_lead_word_len(seg)) > 0) {
+                if (LEAD_IS_REDIR) { seg = substr(seg, _alen + 1); continue }
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
@@ -6603,7 +6729,7 @@ resolve_primary_mutations() {
     # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
         awk -v startcwd="$2" -v home="$HOME" \
-        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
+        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_SUBST_CLOSE_AWK""$_CMDPREFIX_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -6613,44 +6739,6 @@ resolve_primary_mutations() {
     #   2  expanded by the shell with quote characters as DATA -- the body of
     #      a heredoc with an unquoted delimiter, or an arithmetic expansion
     # depth counts substitution nesting and is bounded by PCM_MAXD.
-
-    # Position of the character that ENDS a substitution whose body starts at
-    # i: the ")" closing a "$(" (quotes tracked, parens nested), or the
-    # backquote closing an old-style span -- there the first unescaped
-    # backquote ends it and quote characters inside carry no meaning.
-    # 0 = unterminated in s.
-    # s is walked by index into C, the per-character array of s that the
-    # caller built with split(s, C, ""), passed by reference and never
-    # rebuilt here: the recursive calls below run on the same s. Not
-    # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
-    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
-        n = length(s); st = ""; dep = 0
-        while (i <= n) {
-            c = C[i]
-            if (st == SQ) { if (c == SQ) st = ""; i++; continue }
-            if (c == "\\") { i += 2; continue }
-            if (kind == "`") {
-                if (c == "`") return i
-                i++
-                continue
-            }
-            if (st == DQ) {
-                if (c == DQ) st = ""
-                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-                i++
-                continue
-            }
-            if (c == SQ) { st = SQ; i++; continue }
-            if (c == DQ) { st = DQ; i++; continue }
-            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "(") { dep++; i++; continue }
-            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
-            i++
-        }
-        return 0
-    }
 
     # Queue, for the lines that follow, the heredoc whose opener starts at the
     # head of t (`<<` or `<<-`). The delimiter is the whole shell word: any
@@ -6704,7 +6792,7 @@ resolve_primary_mutations() {
     #   B[k, "t"]  the body (all that is left of s when it is unterminated)
     # A process substitution (`<( ... )`, `>( ... )`) runs its body exactly as
     # a command substitution does, so it is collected with them (#15523).
-    # pcm_close finds each end. Entries are appended from index base (a
+    # subst_close finds each end. Entries are appended from index base (a
     # recursive call for an arithmetic expansion must not overwrite the
     # entries already found). Returns the number of entries.
     function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
@@ -6736,7 +6824,7 @@ resolve_primary_mutations() {
                 }
             }
             if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((" \
-               && (ac = pcm_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
+               && (ac = subst_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
                 # An arithmetic expansion is not a command; a substitution
                 # nested in one is, and runs in the same cwd.
                 k0 = ne + 1
@@ -6750,7 +6838,7 @@ resolve_primary_mutations() {
             else if (c == "`") { kind = "`"; pfrom = i + 1 }
             else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
             if (kind == "") { i++; continue }
-            j = pcm_close(s, pfrom, kind, C)
+            j = subst_close(s, pfrom, kind, C)
             ne++
             B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
             B[ne, "e"] = (j == 0) ? n + 1 : j
@@ -6851,16 +6939,16 @@ resolve_primary_mutations() {
                 continue
             }
             if (c == "\\") { i += 2; continue }
-            if (c == "`") { j = pcm_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
-            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = pcm_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
+            if (c == "`") { j = subst_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = subst_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = subst_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (mode != 2) {
                 if (st == DQ) { if (c == DQ) st = ""; continue }
                 if (c == SQ) { st = SQ; continue }
                 if (c == DQ) { st = DQ; continue }
                 if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
             }
-            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
+            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = subst_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (c == "(") PCM_PO++
             else if (c == ")") PCM_PC++
         }
@@ -7266,8 +7354,8 @@ resolve_primary_mutations() {
     function pcm_frame(line,    f, j, fmode, C) {
         while (PCM_CUR > 0 && line != "") {
             f = PCM_CUR
-            split(line, C, "")   # pcm_close indexes C (#16267)
-            j = pcm_close(line, 1, PCM_FK[f], C)
+            split(line, C, "")   # subst_close indexes C (#16267)
+            j = subst_close(line, 1, PCM_FK[f], C)
             # A frame inside an unquoted heredoc body holds shell code: live
             # text, quotes and all. Any other frame may hold a heredoc of its
             # own, whose body lines keep the mode of their delimiter.
@@ -11899,7 +11987,7 @@ _extract_write_targets_scan() {
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
-# the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
+# the segment tokenised in toks[] / mtoks[] / m, resolved against
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
@@ -11916,7 +12004,7 @@ _extract_write_targets_scan() {
 # file), so each test takes the same alternative. It can only ADD a target --
 # those tokens matched nothing before -- so no pre-existing verdict flips
 # from deny to allow.
-function emit_redirs(cwd,   j, k, mt, op, closed) {
+function emit_redirs(cwd, toks, mtoks, m,   j, k, mt, op, closed) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
@@ -11950,6 +12038,29 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
+}
+# Reuse the ordinary redirect and >(tee ...) scan for each complete process
+# substitution in the assignment. Both token streams come from the same
+# whole-buffer masks as the outer command. Exclude the closing delimiter.
+function emit_assign_proc_redirs(cwd, ws, gs, off,   k, start, len, m, j, words, masked) {
+    for (k = 1; k <= ASSIGN_NPROC; k++) {
+        start = ASSIGN_PROC_START[k]
+        len = ASSIGN_PROC_END[k] - start
+        m = split(substr(ws, off + start, len), words, /[ \t]+/)
+        split(substr(gs, off + start, len), masked, /[ \t]+/)
+        for (j = 1; j <= m; j++) words[j] = unmask_ws(words[j])
+        emit_redirs(cwd, words, masked, m)
+    }
+}
+# next_lead_word_len(seg) -- match_assignword(), or when no assignment word
+# leads, the length of an OUTPUT redirection standing in front of the command
+# word (lead_outredir_len(), shared), for the assignment-scanning loop below
+# (#16887).
+function next_lead_word_len(seg, gseg,   l) {
+    LEAD_IS_REDIR = 0
+    l = match_assignword(seg, gseg)
+    if (l == 0 && (l = lead_outredir_len(seg, gseg)) > 0) LEAD_IS_REDIR = 1
+    return l
 }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -12105,14 +12216,23 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # consumed. Whatever remains is the real command for the segment,
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
-            # command in the same segment to be skipped.
+            # command in the same segment to be skipped. An OUTPUT redirection
+            # between those words and the command is consumed the same way
+            # (#16887) and its target emitted here, so it is judged even when
+            # nothing else remains in the segment (`export FOO > f`).
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = match_assignword(seg)) > 0) {
+            while ((_alen = next_lead_word_len(seg, substr(gsegs[i], origlen - length(seg) + 1))) > 0) {
+                if (LEAD_IS_REDIR) {
+                    if (LEAD_REDIR_TARGET != "") print curcwd SEP resolve_var_q(LEAD_REDIR_TARGET)
+                    seg = substr(seg, _alen + 1)
+                    continue
+                }
+                if (ASSIGN_NPROC) emit_assign_proc_redirs(curcwd, wsegs[i], gsegs[i], origlen - length(seg))
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
@@ -12174,7 +12294,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
-                emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                emit_redirs(curcwd, toks, mtoks, m)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
@@ -12666,7 +12786,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # can never match as an operator; the actual target text is still
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
             # confirmed.
-            emit_redirs(curcwd)
+            emit_redirs(curcwd, toks, mtoks, m)
         }
     }'
 }
