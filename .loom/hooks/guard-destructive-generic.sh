@@ -12629,9 +12629,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     #
                     # tail_redir_op() reads the operator glued to a word, and
                     # its ONE operand word is skipped exactly as the delimiter
-                    # of a bare `<<` is. The operand of an OUTPUT operator IS
-                    # still printed as a write target here: it is a real write,
-                    # and emit_redirs() reads an operator at a token START only
+                    # of a bare `<<` is. Output redirects and read/write `<>`
+                    # both open their operand for writing, so emit it here.
+                    # emit_redirs() reads an operator at a token START only
                     # (#16829 covers that side). `cp /tmp/a /tmp/b <<<x>
                     # <main>/f` denied until now only because <main>/f stood in
                     # the destination slot, and that deny must not depend on
@@ -12680,7 +12680,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                             hd_nop = tail_redir_op(mtoks[j+1])
                             hd_word = toks[j+1]
                             if (hd_nop != "") hd_word = substr(hd_word, 1, length(hd_word) - length(hd_nop))
-                            if (substr(hd_gop, 1, 1) == ">" || substr(hd_gop, 1, 1) == "&") {
+                            if (hd_gop ~ /^[>&]/ || hd_gop == "<>") {
                                 if (mtoks[j+1] !~ /^&/ && hd_word != "") print curcwd SEP resolve_var_q(hd_word)
                             }
                             j++

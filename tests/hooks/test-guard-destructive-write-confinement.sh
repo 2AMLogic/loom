@@ -2560,8 +2560,8 @@ assert_deny_reason_matches "write-confinement (#16901): cp into the main checkou
     "cp /tmp/a $_16901_MAIN/p.sh <<<x&>> $_16901_LOG" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying an ATTACHED '>/dev/null' denies naming the real destination" \
     "cp /tmp/a $_16901_MAIN/p.sh <<<x>/dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
-# The stdin-side operators write nothing, but the word after them is their
-# operand all the same and used to take the destination slot.
+# Both stdin redirects consume their own operand. Only <> opens it for
+# writing and can create a missing file.
 assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '<' denies naming the real destination" \
     "cp /tmp/a $_16901_MAIN/p.sh <<<x< /dev/null" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a herestring carrying a glued '<>' denies naming the real destination" \
@@ -2570,6 +2570,12 @@ assert_deny_reason_matches "write-confinement (#16901): cp into the main checkou
     "cp /tmp/a $_16901_MAIN/p.sh <<EOF< /dev/null
 body
 EOF" 'defaults/hooks/p\.sh' "$WT_LINKED_DIR"
+for _16901_cmd in cp mv; do
+    assert_deny_reason_matches "write-confinement (#16901): $_16901_cmd names the protected read/write redirect target" \
+        "$_16901_cmd /tmp/a /tmp/b <<<x<> $_16901_MAIN/redirect.txt" 'defaults/hooks/redirect\.txt' "$WT_LINKED_DIR"
+    assert_allow "write-confinement (#16901): $_16901_cmd allows read-only input from the same path" \
+        "$_16901_cmd /tmp/a /tmp/b <<<x< $_16901_MAIN/redirect.txt" "$WT_LINKED_DIR"
+done
 # The same operator glued to the DELIMITER word that a bare `<<` / `<<<`
 # consumes: that word is skipped too, and its end was not read either.
 assert_deny_reason_matches "write-confinement (#16901): cp into the main checkout with a spaced-delimiter heredoc whose delimiter word carries a glued '>' denies naming the real destination" \
