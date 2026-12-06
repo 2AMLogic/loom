@@ -11954,7 +11954,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        sw_depth = 0; sw_pending = 0; pd_top = 0   # #12082 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12058,11 +12058,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # (the main checkout) and was denied although it lands in /tmp/x.
             #   * A subshell `(` saves curcwd on a stack and its matching `)`
             #     restores it, because a cd inside a subshell never leaks out.
-            #     The pushd stack depth is saved and restored with it (#17038):
-            #     a subshell edits a COPY of the directory stack, so a pushd /
-            #     popd inside `( ... )` must not survive the closing paren --
-            #     otherwise a later popd restores a directory the shell was
-            #     never in outside the group.
+            #     Save the directory stack with the cwd (#17038). Each pushd
+            #     creates an immutable entry linked to the previous top, so
+            #     restoring the saved top restores every parent entry even
+            #     when the subshell popped entries and pushed new ones.
             #     Restoring on an unmatched `)` can only RESTORE the pre-group
             #     cwd, so a miscount errs toward more denials, not fewer.
             #   * A brace group `{ ` runs in the current shell, so it is only
@@ -12070,14 +12069,19 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; pd_depth = sw_pd[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) {
+                    curcwd = sw_stack[sw_depth]
+                    pd_top = sw_pd_top[sw_depth]
+                    sw_depth--
+                    sw_pending--
+                }
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
-                sw_pd[sw_depth] = pd_depth
+                sw_pd_top[sw_depth] = pd_top
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
@@ -12168,7 +12172,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             if (!testseg[i] && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                if (pd_top > 0) {
+                    curcwd = pd_cwd[pd_top]
+                    pd_top = pd_prev[pd_top]
+                }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -12181,7 +12188,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                if (toks[1] == "pushd") {
+                    # Each segment is visited once, so i is a fresh entry.
+                    pd_cwd[i] = curcwd
+                    pd_prev[i] = pd_top
+                    pd_top = i
+                    cdtok = toks[2]
+                }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical

@@ -2648,7 +2648,7 @@ assert_deny "write-confinement (#12082 control): main-checkout target still deni
 # curcwd across a subshell group but not its own pushd stack, so the popd after
 # `)` restored the subshell's directory instead of the one before the outer
 # pushd, and a relative write was judged against /tmp while the real shell was
-# back in the main checkout. cwd is the main checkout throughout.
+# back in the main checkout.
 WT17038_REPO=$(make_wt_repo_linked)
 OUT17038="/tmp/loom-test-$$-17038"
 assert_deny_reason_matches "write-confinement (#17038): pushd inside a subshell group does not survive its closing paren -- the later popd returns to the main checkout and the relative write denies naming the target" \
@@ -2674,6 +2674,29 @@ assert_allow "write-confinement (#17038): a popd inside the subshell does not mo
     "pushd \"$OUT17038/x\" >/dev/null; ( popd >/dev/null ); echo x > a.txt" "$WT17038_REPO"
 assert_allow "write-confinement (#17038): a brace group is not a subshell -- its pushd persists and the popd after it stays outside the repo" \
     "pushd \"$OUT17038/x\" >/dev/null; { pushd \"$OUT17038/y\" >/dev/null; }; popd >/dev/null; echo x > a.txt" "$WT17038_REPO"
+
+# All candidate directories here are in the same fixture checkout. Match the
+# resolved path so restoring the wrong stack entry cannot pass on a deny alone.
+WT17038_START="$WT17038_REPO/defaults/hooks"
+assert_deny_reason_matches "write-confinement (#17038): replacing the top entry in a subshell preserves the parent entry" \
+    "pushd '$WT17038_REPO/defaults'
+     ( popd; cd '$WT17038_REPO'; pushd '$WT17038_REPO/defaults' )
+     popd; echo x > one.txt" \
+    '/defaults/hooks/one\.txt' "$WT17038_START"
+
+assert_deny_reason_matches "write-confinement (#17038): replacing two entries in a subshell preserves the bottom entry" \
+    "pushd '$WT17038_REPO/defaults'; pushd '$WT17038_REPO'
+     ( popd; popd; cd '$WT17038_REPO'; pushd '$WT17038_START'; pushd '$WT17038_REPO' )
+     popd; popd; echo x > two.txt" \
+    '/defaults/hooks/two\.txt' "$WT17038_START"
+
+assert_deny_reason_matches "write-confinement (#17038): leaving an inner group restores the enclosing group's replacement entry" \
+    "pushd '$WT17038_REPO'
+     ( popd; cd '$WT17038_REPO/defaults'; pushd '$WT17038_REPO'
+       ( popd; cd '$WT17038_START'; pushd '$WT17038_REPO' )
+       popd; echo x > inner.txt
+     )" \
+    '/defaults/inner\.txt' "$WT17038_START"
 
 rm -rf "$WT17038_REPO"
 
