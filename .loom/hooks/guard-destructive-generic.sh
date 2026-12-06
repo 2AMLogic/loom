@@ -11951,10 +11951,192 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# builtin_redirs_stall(i) -- bash performs the command own redirections
+# BEFORE it runs the command and skips the command when one of them fails with
+# a non-fatal error, so the shell stays in the directory it started that
+# command in (#16979): `pushd MAIN >/dev/null; popd > "$LOG"` leaves it in
+# MAIN when the directory of $LOG does not exist, and `cd /tmp/x >
+# /nonexistent/f` never leaves the starting directory. The cd / pushd / popd
+# arms below used to thread the tracked cwd through such a segment regardless,
+# judging the NEXT relative write against a directory the shell is not in --
+# from a linked worktree the popd row judged the write against the worktree
+# while it landed in the pushed main checkout.
+#
+# Walks every redirection of the tokenised segment i (toks[] / mtoks[] / m,
+# qsplit_op[i]) and returns 1 when one of them can fail. Only three operand
+# forms are provably safe; anything else -- any other file, a heredoc or
+# here-string, a process substitution, an operator this walk cannot read --
+# stalls:
+#   * closing a descriptor                 `2>&-`, `0<&-`
+#   * the null device, spelled exactly     `>/dev/null`, `2>> /dev/null`,
+#     (quotes aside)                        `<> /dev/null`; `/dev/./null` stalls
+#   * duplicating a KNOWN-OPEN descriptor  `2>&1`, `1>&2`
+# bash opens 0, 1 and 2 at startup even when its parent closed them, so those
+# three are known open -- unless an earlier `exec` of this command closed one
+# (the exec half of this walk records that in rd_closed[]; a redirection on an
+# ordinary builtin is temporary, only `exec` makes it permanent). A dup of any
+# other descriptor can fail, so it stalls too: `popd 2>&5` does not run. An
+# `exec` that OPENED a descriptor is deliberately not modelled, so a later dup
+# of it still stalls -- fail closed.
+#
+# Token shapes after qsplit(): a bare operator with its operand in the same
+# segment (`> /dev/null`), an attached one (`>/dev/null`, `2>"$LOG"`), one
+# glued to a word (`cd "$d">"$LOG"`), and a bare operator ENDING the segment
+# with its operand at the head of the NEXT one -- qsplit reads the `&` of
+# `2>&1` as an operator, so the segment ends in `2>` and `1` starts the next.
+# For that last shape a bare number or `-` names a descriptor only when the
+# split operator was that `&`; after a newline, or the `|` of `>|`, the operand
+# is a file on the next line or a clobber target. Whatever follows the operand
+# in that next segment still belongs to the same simple command (`popd 2>&1
+# >"$LOG"` is one popd), so the walk continues there: it reads the operand
+# from segment i + 1 and then the remaining tokens of that segment.
+#
+# A segment that stalls does not always make the cwd unknown at once: when it
+# is followed by `&&`, the next command runs only after a builtin that DID
+# take effect, so the tracked cwd holds for the rest of that chain (the arms
+# set rd_provisional) and turns unknown past it -- the top of the scan loop
+# resolves that. A `||` RHS is conditional: it runs only when the builtin did
+# not take effect and may be skipped when it did, so nothing it does to the
+# cwd is trusted past it (rd_cond), except an `exit` there, which stops the
+# shell and leaves the builtin confirmed. rd_resolve() carries both.
+function fd_known_open(fd) { return (fd != "" && fd + 0 < 3 && !rd_closed[fd + 0]) }
+# redir_target_class(tgt, dup) -- classify one redirection OPERAND as "close",
+# "dup", "null" or "file". dup = 1: the operand sits right behind `&`, so a
+# bare number or `-` names a descriptor instead of a file. rd_fd_src receives
+# the source descriptor of a "dup".
+function redir_target_class(tgt, dup) {
+    if (tgt ~ /^&-$/) return "close"
+    if (tgt ~ /^&[0-9]+$/) { rd_fd_src = substr(tgt, 2); return "dup" }
+    if (tgt == "" || tgt ~ /^&/) return "file"
+    if (dup) {
+        if (tgt == "-") return "close"
+        if (tgt ~ /^[0-9]+$/) { rd_fd_src = tgt; return "dup" }
+    }
+    return (strip_cd_quoting(tgt) == "/dev/null") ? "null" : "file"
+}
+# redir_peek(i) -- the first word of segment i + 1, or "" when there is none.
+function redir_peek(i,   t, a) {
+    if (i + 1 > nw) return ""
+    t = wsegs[i + 1]
+    sub(/^[ \t]+/, "", t)
+    if (t == "") return ""
+    split(t, a, /[ \t]+/)
+    return unmask_ws(a[1])
+}
+# redirs_walk(tk, mk, km, from, i) -- the tokens `from`..km of one segment
+# (tk = toks, mk = their mask_gt twins) for segment i. Adds to rd_stall,
+# rd_words and rd_closes, and leaves rd_trailing = 1 when the segment ends in
+# a bare operator, i.e. its operand opens the next segment.
+function redirs_walk(tk, mk, km, from, i,    j, mt, p, q, s, fd, rest, tgt, cls) {
+    rd_trailing = 0
+    for (j = from; j <= km; j++) {
+        mt = mk[j]
+        # First unquoted operator byte: quoted ones are masked in mk[].
+        p = index(mt, ">"); q = index(mt, "<")
+        if (q == 0 || (p > 0 && p < q)) q = p
+        if (q == 0) { if (j > 1) rd_words++; continue }
+        # The bytes before the operator are an fd prefix only when they are
+        # all digits (bash reads `2>` as fd 2 wherever it stands); otherwise
+        # they start a word the operator is glued to.
+        fd = substr(mt, 1, q - 1)
+        if (fd !~ /^[0-9]*$/) { fd = ""; rd_words++ }
+        s = substr(mt, q)
+        if (s ~ /^<</ || s ~ /^[<>]\(/) { rd_stall = 1; continue }
+        rest = s
+        if (substr(rest, 1, 2) == "<>") sub(/^<>/, "", rest)
+        else if (substr(rest, 1, 1) == ">") sub(/^>>?/, "", rest)
+        else sub(/^</, "", rest)
+        if (substr(rest, 1, 1) == "&") {
+            cls = redir_target_class(rest, 1)
+        } else if (rest != "") {
+            cls = redir_target_class(rest, 0)
+        } else if (j + 1 <= km) {
+            j++; tgt = tk[j]
+            cls = redir_target_class(tgt, (substr(tgt, 1, 1) == "&"))
+        } else {
+            rd_trailing = 1
+            tgt = redir_peek(i)
+            cls = redir_target_class(tgt, (qsplit_op[i] == "&"))
+        }
+        if (cls == "file" || (cls == "dup" && !fd_known_open(rd_fd_src))) rd_stall = 1
+        if (cls == "close") rd_closes = rd_closes " " ((fd != "") ? fd : ((substr(s, 1, 1) == ">") ? "1" : "0"))
+    }
+}
+# redirs_cont_tokens(k, ct, cmk) -- tokenise segment k the way the main loop
+# tokenises the current one (wsegs[] split on whitespace, gsegs[] in lockstep
+# for the operator bytes), into ct[] / cmk[]. Returns the token count.
+function redirs_cont_tokens(k, ct, cmk,    t, u, n, j) {
+    t = wsegs[k]; u = gsegs[k]
+    sub(/^[ \t]+/, "", t); sub(/^[ \t]+/, "", u)
+    split(u, cmk, /[ \t]+/)
+    n = split(t, ct, /[ \t]+/)
+    for (j = 1; j <= n; j++) ct[j] = unmask_ws(ct[j])
+    return n
+}
+# builtin_redirs_stall(i) -- 1 when a redirection of the tokenised segment i
+# can keep its builtin from running; records the standard descriptors an
+# `exec` of this segment closes (rd_closed[], read by fd_known_open()).
+function builtin_redirs_stall(i,    k, cm, ct, cmk, nc, j, ca) {
+    rd_stall = 0; rd_words = 0; rd_closes = ""
+    redirs_walk(toks, mtoks, m, 1, i)
+    # A segment that ends in a bare operator was cut at that operator: its
+    # operand opens the next segment and the rest of that segment still
+    # belongs to this same simple command (`popd 2>&1 >"$LOG"` is one popd).
+    k = i
+    while (rd_trailing && k + 1 <= nw) {
+        k++
+        cm = redirs_cont_tokens(k, ct, cmk)
+        if (cm < 2) break
+        redirs_walk(ct, cmk, cm, 2, k)   # token 1 is the operand already read
+    }
+    # `exec` with no command word makes its redirections permanent: a closed
+    # 0 / 1 / 2 stays closed for the rest of this command, so a later dup of
+    # it can fail. With a command word the shell is replaced, nothing later
+    # runs in it, and there is nothing to remember.
+    if (toks[1] == "exec" && rd_words == 0 && rd_closes != "") {
+        nc = split(rd_closes, ca, /[ \t]+/)
+        for (j = 1; j <= nc; j++) if (ca[j] != "") rd_closed[ca[j] + 0] = 1
+    }
+    return rd_stall
+}
+# rd_chain_keeps(i) -- true when the next command runs only after the builtin
+# of segment i took effect: an `&&` continuation, or a `||` RHS of `exit`,
+# which stops the shell before anything else runs.
+function rd_chain_keeps(i) {
+    return (qsplit_op[i] == "&&" || (qsplit_op[i] == "||" && redir_peek(i) == "exit"))
+}
+# rd_resolve(i, keep) -- what a possibly skipped cd / pushd / popd of segment
+# i leaves behind. The cwd it threaded in is provisional where the next command
+# runs only after a builtin that took effect (rd_provisional; the top of the
+# scan loop ends that at the first boundary that is not such a continuation)
+# and unknown otherwise -- unless `keep` says the cwd itself is certain
+# either way (a popd with no tracked pushd to undo). A `||` RHS is a
+# conditional context of its own either way (rd_cond, armed through
+# rd_cond_next for the next iteration).
+function rd_resolve(i, keep,   was) {
+    was = rd_provisional
+    if (rd_chain_keeps(i)) {
+        rd_provisional = 1
+        # A chain that itself sits in a conditional context (rd_cond), or
+        # continues one that does, stays conditional: its `|| exit` proves
+        # only the cd of that RHS.
+        if (rd_cond) rd_prov_cond = 1
+        # A pushd whose own stall is the ONLY open cause can be resolved: a
+        # later popd that runs puts the shell back in the pre-pushd cwd
+        # whether or not the pushd did. One pushed inside the chain of an
+        # earlier cause cannot (pd_uncertain, set at the push).
+        if (toks[1] == "pushd") pd_prov[pd_depth] = was ? 0 : 1
+    } else {
+        if (!keep) curcwd = UNK
+        if (qsplit_op[i] == "||") rd_cond_next = 1
+    }
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        rd_provisional = 0; rd_prov_cond = 0      # #16979 possibly skipped builtin behind `&&`
+        rd_cond = 0; rd_cond_next = 0               # #16979 `||` RHS of a possibly skipped builtin
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12051,6 +12233,27 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # still replace it with the pre-group cwd (a real restore).
             if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
 
+            # #16979: the cwd a POSSIBLY SKIPPED cd / pushd / popd threaded in
+            # (rd_provisional, set in the arms below) holds only for the
+            # commands its success lets run, the rest of the `&&` chain. Past
+            # the chain the shell may still be in the earlier directory, so
+            # the cwd turns unknown -- except past `|| exit`, which stops the
+            # shell before anything else runs (unless the chain itself sits in
+            # a conditional context, rd_prov_cond: the exit then only proves
+            # the conditional cd). A `||` RHS runs only when the builtin did
+            # NOT take effect and may be skipped when it did, so it is a
+            # conditional context of its own (rd_cond): a popd there may never
+            # have run and a cd there holds for that RHS alone.
+            rd_cond = rd_cond_next; rd_cond_next = 0
+            if (rd_provisional && !(i > 1 && qsplit_op[i-1] == "&&")) {
+                if (!rd_prov_cond && i > 1 && qsplit_op[i-1] == "||" && redir_peek(i - 1) == "exit") {
+                    rd_provisional = 0; rd_prov_cond = 0
+                } else {
+                    curcwd = UNK; rd_provisional = 0; rd_prov_cond = 0
+                    if (i > 1 && qsplit_op[i-1] == "||") rd_cond = 1
+                }
+            }
+
             # GROUPING OPENERS AND CLOSERS AROUND A `cd` (#12082). The cd
             # tracker below only fires when the segment WORD is `cd`, so
             # `( cd /tmp/x && echo hi > a.txt )` and `{ cd /tmp/x; ...; }` were
@@ -12065,13 +12268,22 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) {
+                    # #16979: a cwd that was saved while a possibly skipped
+                    # builtin was still unresolved (sw_prov) is no answer --
+                    # the shell may be in that directory or in the earlier
+                    # one. Either way the subshell own uncertainty ends here.
+                    curcwd = (sw_prov[sw_depth]) ? UNK : sw_stack[sw_depth]
+                    sw_depth--; sw_pending--
+                }
                 sw_pending = 0
+                rd_provisional = 0; rd_prov_cond = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_prov[sw_depth] = rd_provisional   # #16979: saved cwd may be a provisional one
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
@@ -12159,10 +12371,44 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
+            # #16979: an own redirection that can fail keeps a cd / pushd / popd
+            # from running, so the arms below must not take it at face value.
+            rd_stall = builtin_redirs_stall(i)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             if (!testseg[i] && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                # #16979: a popd whose own redirection can fail may have been
+                # skipped, and so may one in the `||` RHS of an earlier
+                # possibly skipped builtin -- the shell is then still in the
+                # pushed directory. Only where the next command runs after a
+                # popd that DID run (`&&`, or a `||` RHS of `exit`) is the
+                # pre-pushd cwd what it sees: restored here, provisional like
+                # any possibly skipped builtin. Otherwise a stalled popd with
+                # a tracked pushd to undo leaves the cwd unknown, and a
+                # conditional popd that feeds no such continuation restores
+                # nothing. With no tracked pushd to undo the builtin changes
+                # the cwd nothing either way -- but its failure still gates
+                # what follows, so the chain semantics apply with the cwd kept.
+                if (rd_stall || rd_cond) {
+                    if (rd_chain_keeps(i) && pd_depth > 0) {
+                        curcwd = pd_stack[pd_depth]; pd_depth--
+                        rd_provisional = 1
+                        if (rd_cond) rd_prov_cond = 1
+                    }
+                    else if (pd_depth == 0) rd_resolve(i, 1)
+                    else if (rd_stall) rd_resolve(i, 0)
+                    else curcwd = UNK
+                } else if (pd_depth > 0) {
+                    # An entry pushed inside the chain of an earlier,
+                    # unresolved possibly skipped builtin may never have been
+                    # pushed at all: restoring it proves nothing.
+                    if (pd_uncertain[pd_depth]) curcwd = UNK
+                    else {
+                        curcwd = pd_stack[pd_depth]
+                        if (pd_prov[pd_depth]) { rd_provisional = 0; rd_prov_cond = 0 }
+                    }
+                    pd_depth--
+                }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -12175,7 +12421,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                # #16979: remember whether this entry was pushed inside the
+                # chain of an earlier, unresolved possibly skipped builtin.
+                if (toks[1] == "pushd") {
+                    pd_depth++; pd_stack[pd_depth] = curcwd
+                    pd_uncertain[pd_depth] = rd_provisional; pd_prov[pd_depth] = 0
+                    cdtok = toks[2]
+                }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
@@ -12287,6 +12539,16 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         curcwd = curcwd "/" cdarg
                     }
                 }
+                # #16979: bash does not run the cd / pushd when one of its own
+                # redirections fails, so the shell may still be in the incoming
+                # directory. Fail closed. A stalled pushd keeps its stack
+                # entry: a later popd that runs restores the pre-pushd cwd
+                # whether or not the pushd did. A cd inside the `||` RHS of a
+                # possibly skipped builtin (rd_cond) holds for that RHS alone
+                # for the same reason. In both cases the tracked cwd stands
+                # only for the commands the builtin success lets run
+                # (rd_resolve: provisional behind `&&`, unknown otherwise).
+                if (rd_stall || rd_cond) rd_resolve(i, 0)
                 continue
             }
 
@@ -13817,10 +14079,13 @@ if worktree_isolation_guard_enabled && \
         # a cd behind a conditional prefix: bash may have changed directory
         # there, so a RELATIVE write after it lands somewhere this guard
         # cannot name -- possibly the main checkout, even when the previous
-        # tracked cwd was /tmp or a proven mktemp directory. Fail closed for a
-        # relative target; an absolute one, a `$NAME`-rooted one (judged by
-        # the root-unknown rules below), and the no-isolation case keep their
-        # existing treatment.
+        # tracked cwd was /tmp or a proven mktemp directory. The same sentinel
+        # follows a cd / pushd / popd whose own redirection can fail
+        # (#16979): bash skips the builtin when one of them fails, so the
+        # shell may still be in the directory it started that command in.
+        # Fail closed for a relative target; an absolute one, a `$NAME`-rooted
+        # one (judged by the root-unknown rules below), and the no-isolation
+        # case keep their existing treatment.
         # -------------------------------------------------------------
         if [[ "$_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
             mark_expandable_dollars "$_wtarget"
@@ -13829,7 +14094,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a cd / pushd / popd whose own redirection can fail -- bash does not run the builtin then and the shell stays where it was), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, keep its own redirections to forms that cannot fail (/dev/null, 2>&1, 2>&-), or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi

@@ -2643,6 +2643,199 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #16979: bash performs the command own redirections BEFORE it runs the
+# command and skips the command when one of them fails with a non-fatal
+# error, so a cd / pushd / popd with a failing redirection of its own never
+# changes directory. The cwd tracker applied it anyway: from a linked
+# worktree the popd rows judged the next relative write against the worktree
+# while it landed in the pushed main checkout, and the cd / pushd rows judged
+# it against the argument directory while the shell never left the main
+# checkout. Such a segment is now POSSIBLY SKIPPED: the cwd it threads in is
+# unknown (the repo#600 fail-closed sentinel) except where the shell's own
+# control flow proves the builtin ran -- the rest of an `&&` chain, or past
+# `|| exit`. Only a redirection that cannot fail keeps the form outright:
+# closing a descriptor, the null device, duplicating one of the descriptors
+# bash guarantees open.
+#
+# cwd = the linked worktree; the pushd target is the main checkout the popd
+# would leave the shell in.
+assert_deny_reason_matches "write-confinement (#16979): popd with an output redirection that cannot open does not run -- the write lands in the pushed main checkout, denies as unknown-cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd > /nonexistent/dir/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): popd 2> <missing directory> does not run, relative write denies as unknown-cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd 2> /nonexistent/dir/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): popd with an INPUT redirection that cannot open does not run either, relative write denies" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd < /nonexistent/file; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): a harmless dup does not cover a second, failing redirection on the same popd (2>&1 >missing)" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd 2>&1 > /nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+# Duplication is safe only from a descriptor that is KNOWN to be open: bash
+# guarantees 0, 1 and 2 and nothing else. `popd 2>&5` reports "Bad file
+# descriptor" and does not run.
+assert_deny_reason_matches "write-confinement (#16979): popd duplicating a descriptor that is not known to be open (2>&5) does not run, relative write denies" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd 2>&5; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): popd with an input dup from a descriptor that is not known to be open (0<&3) does not run, relative write denies" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd 0<&3; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+# Controls: a redirection that cannot fail keeps the form. The popd runs, the
+# cwd is the worktree again, and the relative write is allowed there.
+assert_allow "write-confinement (#16979 control): popd >/dev/null still restores the pre-pushd cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd >/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979 control): popd >/dev/null 2>&1 still restores the pre-pushd cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd >/dev/null 2>&1; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979 control): popd 2>&1 (dup of the guaranteed-open stdout) still restores the pre-pushd cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd 2>&1; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979 control): popd 2>&- (closing a descriptor) still restores the pre-pushd cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd 2>&-; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979 control): popd &>/dev/null still restores the pre-pushd cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd &>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979 control): popd < /dev/null still restores the pre-pushd cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd < /dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979 control): popd > \"/dev/null\" (quoted null device) still restores the pre-pushd cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd > \"/dev/null\"; echo hi > f.txt" "$WT_LINKED_DIR"
+# The third control of the issue. #16955 owns the directory-stack option
+# behaviour; either fix alone must deny it, so only the verdict is asserted.
+assert_deny "write-confinement (#16979 control): popd -n with a failing redirection denies (verdict shared with #16955)" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd -n > /nonexistent/dir/f; echo hi > f.txt" "$WT_LINKED_DIR"
+# A stalled pushd keeps its stack entry: a popd that then runs restores the
+# pre-pushd cwd whether or not the pushd did.
+assert_allow "write-confinement (#16979): pushd whose own redirection may fail, then popd >/dev/null -- the pre-pushd cwd (the worktree) is back either way, allows" \
+    "pushd /tmp/x > /nonexistent/f; popd >/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): pushd whose own redirection may fail leaves the cwd unknown, relative write denies" \
+    "pushd /tmp/x > /nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979): an unknown cwd judges only RELATIVE targets -- absolute /tmp write after a stalled pushd allows" \
+    "pushd /tmp/x > /nonexistent/f; echo hi > /tmp/loom-test-$$-16979-abs.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979): a popd with nothing to undo changes nothing whether or not it runs, allows" \
+    "popd > /nonexistent/f; echo hi > f.txt" "$WT_LINKED_DIR"
+# From the worktree a stalled cd leaves the shell in the worktree, where the
+# write is harmless -- but the guard cannot tell whether the cd ran, so it
+# fails closed exactly as it does from the main checkout.
+assert_deny_reason_matches "write-confinement (#16979): cd with a failing redirection from the linked worktree denies as unknown-cwd (the guard cannot tell whether the cd ran)" \
+    "cd /tmp/x > /nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979 control): cd /tmp/x >/dev/null from the linked worktree is tracked, relative write allows" \
+    "cd /tmp/x >/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+
+# cwd = the main checkout: the shell never leaves it, so the relative write
+# lands in the main checkout.
+assert_deny_reason_matches "write-confinement (#16979): cd with an output redirection that cannot open does not run -- the write lands in the main checkout, denies as unknown-cwd" \
+    "cd /tmp/x > /nonexistent/dir/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): pushd with an output redirection that cannot open does not run, relative write denies as unknown-cwd" \
+    "pushd /tmp/x > /nonexistent/dir/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): cd 2> <missing directory> does not run, relative write denies" \
+    "cd /tmp/x 2> /nonexistent/dir/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): cd with an INPUT redirection that cannot open does not run, relative write denies" \
+    "cd /tmp/x < /nonexistent/file; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): a cd inside a brace group with a failing redirection leaves the cwd unknown (the group runs in this shell)" \
+    "{ cd /tmp/x > /nonexistent/f; }; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): a harmless dup does not cover a second, failing redirection on the same cd (2>&1 >missing)" \
+    "cd /tmp/x 2>&1 > /nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): a harmless close does not cover a second, failing redirection on the same cd (2>&- 2>missing)" \
+    "cd /tmp/x 2>&- 2>/nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+# The operator glued to the argument (no space) is still the cd own
+# redirection and still able to fail.
+assert_deny_reason_matches "write-confinement (#16979): an operator glued to the cd argument (cd /tmp/x>/nonexistent/f) can fail, relative write denies" \
+    "cd /tmp/x>/nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): an attached stderr redirection on the cd (2>/nonexistent/f) can fail, relative write denies" \
+    "cd /tmp/x 2>/nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): an operator glued to a QUOTED cd argument (cd \"/tmp/x\">/nonexistent/f) can fail, relative write denies" \
+    "cd \"/tmp/x\">/nonexistent/f; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+# Operators the walk cannot prove safe fail closed too, even though bash 5.2
+# runs the builtin for them unless its temporary file cannot be created.
+assert_deny_reason_matches "write-confinement (#16979): a here-string on the cd is not a provably safe redirection, relative write denies" \
+    "cd /tmp/x <<< hi; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): a heredoc on the cd is not a provably safe redirection, relative write denies" \
+    "cd /tmp/x <<EOF
+doc
+EOF
+echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+# The null device is safe only spelled exactly: with a trailing slash bash
+# really does fail to open it.
+assert_deny_reason_matches "write-confinement (#16979): 2>/dev/null/ (trailing slash) is not the null device and fails to open, relative write denies" \
+    "cd /tmp/x 2>/dev/null/; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+# Duplication is safe only from a descriptor that is KNOWN to be open.
+assert_deny_reason_matches "write-confinement (#16979): cd duplicating a descriptor that is not known to be open (2>&5) does not run, relative write denies" \
+    "cd /tmp/x 2>&5; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): cd with an input dup from a descriptor that is not known to be open (0<&3) does not run, relative write denies" \
+    "cd /tmp/x 0<&3; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+# `exec` with no command word makes its redirections permanent, so a later
+# dup of a standard descriptor it closed can fail. A close on an ordinary
+# builtin is temporary and closes nothing for later commands.
+assert_deny_reason_matches "write-confinement (#16979): exec 0<&- closes stdin, so a later cd 2>&0 does not run, relative write denies" \
+    "exec 0<&-; cd /tmp/x 2>&0; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): exec 2>&- closes stderr, so a later cd 1>&2 does not run, relative write denies" \
+    "exec 2>&-; cd /tmp/x 1>&2; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): exec 0<&- leaves stdout open, so cd 2>&1 runs, relative write allows" \
+    "exec 0<&-; cd /tmp/x 2>&1; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): exec closing a descriptor nobody duplicates (5>&-) changes nothing, cd 2>&1 allows" \
+    "exec 5>&-; cd /tmp/x 2>&1; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): exec WITH a command word replaces the shell and closes nothing for a later command, allows" \
+    "exec git status 0<&-; cd /tmp/x 2>&0; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): a close on an ordinary builtin is temporary -- cd 2>&- closes nothing for a later cd 1>&2, allows" \
+    "cd /tmp/x 2>&-; cd /tmp/y 1>&2; echo hi > f.txt" "$WT_REPO_LINKED"
+# Controls: the cd runs and the write lands in /tmp/x.
+assert_allow "write-confinement (#16979 control): plain cd /tmp/x, relative write allows" \
+    "cd /tmp/x; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x >/dev/null still tracked, relative write allows" \
+    "cd /tmp/x >/dev/null; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x 2>/dev/null still tracked, relative write allows" \
+    "cd /tmp/x 2>/dev/null; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x >/dev/null 2>&1 still tracked, relative write allows" \
+    "cd /tmp/x >/dev/null 2>&1; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x 2>&1 still tracked, relative write allows" \
+    "cd /tmp/x 2>&1; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x &>/dev/null still tracked, relative write allows" \
+    "cd /tmp/x &>/dev/null; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x 2>&- still tracked, relative write allows" \
+    "cd /tmp/x 2>&-; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x < /dev/null still tracked, relative write allows" \
+    "cd /tmp/x < /dev/null; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979 control): cd /tmp/x 3>&1 (dup FROM the guaranteed-open stdout) still tracked, relative write allows" \
+    "cd /tmp/x 3>&1; echo hi > f.txt" "$WT_REPO_LINKED"
+# The unknown cwd is sticky only until a later ABSOLUTE cd, and judges only
+# relative targets.
+assert_allow "write-confinement (#16979): an ABSOLUTE cd after a stalled one replaces the unknown cwd, relative write allows" \
+    "cd /tmp/x > /nonexistent/f; cd /tmp/y; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979): an unknown cwd judges only RELATIVE targets -- absolute /tmp write after a stalled cd allows" \
+    "cd /tmp/x > /nonexistent/f; echo hi > /tmp/loom-test-$$-16979-abs2.txt" "$WT_REPO_LINKED"
+# A stalled builtin is POSSIBLY skipped, not certainly. Followed by `&&`,
+# the next command runs only after one that did take effect, so the tracked
+# cwd holds for the rest of that chain; past the chain the shell may still be
+# in the earlier directory, so the cwd is unknown there.
+assert_allow "write-confinement (#16979): the rest of the && chain after a stalled cd runs only after a cd that took effect -- the tracked cwd holds, relative write allows" \
+    "cd /tmp/x > /nonexistent/f && echo hi > f.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): past the && chain of a stalled cd the shell may still be in the main checkout, relative write denies as unknown-cwd" \
+    "cd /tmp/x > /nonexistent/f && echo a > f.txt; echo hi > g.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16979): popd >missing && echo -- only a popd that ran lets the echo run, so the write lands in the worktree, allows" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd > /nonexistent/f && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): past the && chain of a stalled popd the shell may still be in the pushed main checkout, relative write denies as unknown-cwd" \
+    "pushd $WT_REPO_LINKED >/dev/null; popd > /nonexistent/f && echo a > f.txt; echo hi > g.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+# A `||` RHS runs only when the builtin did NOT take effect, and may be
+# skipped when it did: nothing it does to the cwd may be trusted past it.
+assert_deny_reason_matches "write-confinement (#16979): a stalled popd with no tracked pushd still gates its && chain -- the cd after it may be skipped, so the cwd is unknown, relative write denies" \
+    "popd > /nonexistent/f && cd /tmp/y; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): a || RHS of a stalled cd is followed by an unknown cwd (the RHS runs with the cd not in effect), relative write denies" \
+    "cd /tmp/x > /nonexistent/f || echo skip; echo hi > f.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): an absolute cd inside the || RHS of a possibly skipped pushd does not re-establish the cwd -- when the pushd ran the RHS is skipped and the shell is still in the pushed main checkout, relative write denies" \
+    "pushd $WT_REPO_LINKED > /nonexistent/f || cd /tmp/y; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): a popd inside the || RHS of a possibly skipped pushd may itself have been skipped and must not restore the pre-pushd cwd, relative write denies" \
+    "pushd $WT_REPO_LINKED > /nonexistent/f || popd >/dev/null; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16979): || exit stops the shell before anything else runs, so what follows saw the cd take effect, relative write allows" \
+    "cd /tmp/x > /nonexistent/f || exit 1; echo hi > f.txt" "$WT_REPO_LINKED"
+# The pre-pushd cwd is certain again once a popd has run that is reached
+# whether or not the pushd was: a skipped pushd leaves nothing to undo and
+# the cwd already the pre-pushd one, a pushd that ran gets restored.
+assert_allow "write-confinement (#16979): an unconditional popd after a stalled pushd leaves the pre-pushd cwd (the worktree) either way, allows" \
+    "pushd /tmp/x > /nonexistent/f && echo a > f.txt; popd >/dev/null; echo hi > g.txt" "$WT_LINKED_DIR"
+# A subshell never leaks its cwd: whatever happened inside one -- including a
+# stalled cd -- ends at its `)`, and the outer cwd is what the next command
+# sees. A subshell opened INSIDE the chain of a stalled cd does not make that
+# cd certain: past it the shell may still be in the earlier directory.
+assert_allow "write-confinement (#16979): a stalled cd inside a subshell ends at its paren -- the next command runs in the worktree, allows" \
+    "(cd /tmp/x > /nonexistent/f && echo a > f.txt); echo hi > g.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16979): a subshell inside the && chain of a stalled cd does not make the cd certain -- past it the write can land in the main checkout, denies as unknown-cwd" \
+    "cd /tmp/x > /nonexistent/f && (echo a > f.txt); echo hi > g.txt" 'own redirection.*repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16979): || exit inside a conditional RHS proves only the cd of that RHS -- the outer cd may have run and skipped the whole RHS, denies as unknown-cwd" \
+    "cd $WT_REPO_LINKED > /nonexistent/f || cd /tmp/y > /nonexistent/f || exit 1; echo hi > f.txt" 'own redirection.*repo#600' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16979): isolation opted out -- a stalled cd adds no deny" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" 'cd /tmp/x > /nonexistent/f; echo hi > f.txt' "$WT_REPO_LINKED"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
