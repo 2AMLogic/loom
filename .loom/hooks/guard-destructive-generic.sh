@@ -4125,7 +4125,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
+function interpreter_opener_kind(line,   n, segs, i, seg, inner, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4139,6 +4139,14 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
+        # An assignment can capture the command that owns the heredoc
+        # (#16891). Expose that command to the usual wrapper and basename
+        # checks. A capture already closed before the redirect is just an
+        # ordinary assignment prefix on the outer command.
+        if (match(seg, /^([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*[A-Za-z_][A-Za-z0-9_]*="?[$][(][ \t]*/)) {
+            inner = substr(seg, RLENGTH + 1)
+            if (inner ~ /^[^()]*<</) seg = inner
+        }
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
         j = 1
@@ -5123,7 +5131,7 @@ heredoc_subst_span_text() {
 # line with the stack it had at the end of the opener line -- which is how
 # `X="$(cat <<EOF ... EOF)"` still closes its substitution.
 #
-# A jumped body is BLANKED in the span text the walker emits: its bytes become
+# A jumped data body is BLANKED in the span text the walker emits: its bytes become
 # spaces, so the second pass sees an empty body between the opener line and
 # the delimiter line. It would otherwise read that body as top-level code:
 # the masker keeps the live line of an unquoted body visible, and an
@@ -5138,8 +5146,8 @@ heredoc_subst_span_text() {
 #   * a quoted-delimiter body fed to a SHELL (is_interpreter_opener(line, 1):
 #     bash/sh/eval/..., or a word the guard cannot resolve) is walked as its
 #     own program, depth + 1: `bash <<'EOF'` really runs its body. Its plain
-#     redirections stay visible to the primary scan; its double-quoted
-#     substitutions are what the walk collects.
+#     redirections stay visible with the opener in the emitted span. The
+#     recursive walk collects double-quoted substitutions inside the body.
 #
 # DIRECTION / LIMITS, stated rather than claimed away:
 #   * Purely ADDITIVE like #8035: the primary scan sees exactly what it saw.
@@ -5297,9 +5305,10 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                 # Unterminated: nothing is jumped over, exactly as the
                 # masker masks nothing for it (#5087).
                 if (closeat == 0) continue
-                # The body is blanked in whatever span contains it: the second
-                # pass must not read its prose as code.
-                if (closeat > cur + 1) {
+                # Blank prose in the enclosing span. Keep a shell-fed body
+                # with its opener so the second pass can inspect redirects
+                # inside a double-quoted command substitution (#16891).
+                if (closeat > cur + 1 && !hdsh[k]) {
                     nbl++
                     bstart[nbl] = loff[cur + 1]
                     bend[nbl] = loff[closeat] - 1

@@ -152,6 +152,46 @@ assert_allow_in_worktree "write-confinement (#8035): an UNBALANCED '\$(' in an U
 use \$( to open a command substitution
 EOF" "$WT8035_DIR"
 
+# #16891: send the same unreachable redirect to each consumer as hook input.
+# The denial should identify the target even when the shell output is captured.
+capture_body="false && : > \"$WT8035_REPO/capture-marker\""
+for opener in 'result=$(bash' 'prefix=1 result=$(env LC_ALL=C /bin/bash'; do
+    LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+        "captured interpreter names the protected target ($opener)" \
+        "$opener <<'DATA'
+$capture_body
+DATA
+)" "write to '.*/capture-marker'" "$WT8035_DIR"
+done
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches "double-quoted shell capture names the protected target" \
+    "result=\"\$(bash <<'DATA'
+$capture_body
+DATA
+)\"" "write to '.*/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches "captured interpreter resolves a relative target" \
+    "result=\$(bash <<'DATA'
+false && : > ../../../capture-marker
+DATA
+)" "write to '$WT8035_REPO/capture-marker'" "$WT8035_DIR"
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches "uncaptured interpreter names the same target" \
+    "bash <<'DATA'
+$capture_body
+DATA" "write to '.*/capture-marker'" "$WT8035_DIR"
+assert_allow_in_worktree "captured cat keeps quoted heredoc text inert" \
+    "result=\$(cat <<'DATA'
+$capture_body
+DATA
+)" "$WT8035_DIR"
+assert_allow_in_worktree "double-quoted cat capture keeps the same text inert" \
+    "result=\"\$(cat <<'DATA'
+$capture_body
+DATA
+)\"" "$WT8035_DIR"
+assert_allow_in_worktree "completed substitution before cat keeps the body inert" \
+    "result=\$(bash --version) cat <<'DATA'
+$capture_body
+DATA" "$WT8035_DIR"
+
 rm -rf "$WT8035_REPO"
 
 echo ""
