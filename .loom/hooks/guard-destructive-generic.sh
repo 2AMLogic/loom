@@ -4480,14 +4480,18 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                     }
                 }
             } else if (delim_quoted && !is_interpreter_opener(line, shell_only) &&
-                !_heredoc_quoted_capture_reparsed(line, p, orig)) {
+                !_heredoc_quoted_capture_reparsed(line, p, orig) &&
+                !_dq_body_reparsed(i + 1, closeat)) {
                 # A quoted delimiter means the WHOLE body is inert to the
                 # outer shell (no expansion of any kind) -- mask every line,
                 # exactly as before, UNLESS (#8156) this opener is a
                 # `NAME=$(cat <<'"'"'EOF'"'"'` capture whose variable is later fed to
                 # a re-parsing consumer in the true original command, in which
                 # case the body is masked NOT AT ALL (fail closed) -- see
-                # _heredoc_quoted_capture_reparsed() below.
+                # _heredoc_quoted_capture_reparsed() below. Or UNLESS (#16922)
+                # the body sits in a capture a re-parsing consumer reads
+                # directly, heredoc two or later of that capture included --
+                # see _dq_body_reparsed() below.
                 for (j = i + 1; j < closeat; j++) {
                     body = lines[j]
                     gsub(/./, MASKC, body)
@@ -4528,6 +4532,20 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
     return out
+}
+# _dq_body_reparsed(from, to) -- true when any line of the heredoc body span
+# [from, to) was marked as the body of a heredoc that a shell-code RE-PARSING
+# consumer runs (`eval "$(cat <<EOF ...)`, `bash -c "$(cat <<EOF ...)"`,
+# #16922). Such a body is live code exactly as an interpreter-fed one is, so
+# the masker must leave it visible for every later scan. The marks live in the
+# global array _DQRP and are written by dq_mark_reparse_bodies() (_DQSUBST_AWK,
+# defined further down), which the callers that need this rule append after
+# this snippet and run first; every other caller never populates the array, so
+# for them this is a constant 0 and nothing changes.
+function _dq_body_reparsed(from, to,   j) {
+    for (j = from; j < to; j++)
+        if (_DQRP[j]) return 1
+    return 0
 }
 # QUOTED-delimiter sibling (#8156) of the condition-2b read check #7970/PR
 # #8019 added to mask_unquoted_cat_heredoc_bodies(). True when the `<<` at
@@ -5141,6 +5159,29 @@ heredoc_subst_span_text() {
 #     redirections stay visible to the primary scan; its double-quoted
 #     substitutions are what the walk collects.
 #
+# A BODY A RE-PARSING CONSUMER READS (#16922). Blanking is right only while
+# the body is DATA for the command that captures it. `eval "$(cat <<'EOF' ...
+# EOF)"` instead runs the captured body in the current shell, and nothing
+# read it as code: the primary scan keeps the body visible (`eval` is on the
+# opener line) but its `>` sits inside the double-quoted span mask_gt()/
+# mask_ws() track; the #8035 pass skips a quoted delimiter; and this pass
+# blanked the body because its own opener names `cat`. From a .loom-managed
+# worktree cwd `cat > <main>/evil.sh` in that body was never a write target,
+# while the same body under `source /dev/stdin <<'EOF'` denied. So the walker
+# now looks at the double quote each span sits in: when the word in front of
+# it is a re-parsing consumer (dq_reparsed_quote(): `eval`, `source`, `.`, or
+# sh/bash/zsh/dash/ksh with `-c`), every heredoc body that span captures --
+# quoted or unquoted delimiter, the second heredoc of the capture included --
+# is ALSO emitted as its own span, `( body )`, and scanned as the code the
+# consumer runs. The subshell group keeps a `cd` inside the body from moving
+# the cwd a LATER span is resolved against (the #8035 limit, unchanged). The
+# same decision is recorded for the masker (dq_mark_reparse_bodies() ->
+# _dq_body_reparsed(), _MASKHEREDOC_AWK): the shared ask-tier copy is built
+# BEFORE this pass, and its masker used to blank such a body itself whenever
+# the heredoc's own opener line named no interpreter -- heredoc two or later
+# of the capture, since the `eval` sits on the first line -- which left this
+# pass nothing to emit.
+#
 # DIRECTION / LIMITS, stated rather than claimed away:
 #   * Purely ADDITIVE like #8035: the primary scan sees exactly what it saw.
 #     The pass can turn an ALLOW into a DENY, never the reverse.
@@ -5161,6 +5202,20 @@ heredoc_subst_span_text() {
 #     pass's subject only behind a double quote.
 #   * A walked heredoc program is 5 levels deep. Past that nothing more is
 #     collected -- not-covered, never newly allowed.
+#   * The consumer is recognized by ADJACENCY, the way the ask tier's
+#     _heredoc_var_reparsed() recognizes it: its word must stand right before
+#     the quote. A consumer reached without that (`E=eval; $E "$(cat <<'EOF'
+#     ... EOF)"`), and the capture-into-a-variable spelling
+#     (`R=$(cat <<'EOF' ... EOF)` then `eval "$R"`), are not recognized here.
+#     The reverse imprecision is accepted on purpose: a word that merely
+#     SPELLS a consumer right before the quote (`echo eval "$(cat <<'EOF' ...
+#     EOF)"`) is treated as one, and fails closed.
+#   * The emitted body is scanned by the ordinary scanner, with its one
+#     variable map: an assignment inside a child-fed heredoc of that body
+#     still resolves a later `$NAME` target there, exactly as it does in a
+#     top-level `bash <<'EOF'` body (#16890). The body is read ahead of the
+#     leading assignments the walk reports from the programs it descends into,
+#     so only what the scanner itself derives from the body can do that.
 # =============================================================================
 _DQSUBST_AWK='
 # Could the write-idiom scan find ANY target in span text t? Every target
@@ -5251,7 +5306,52 @@ function dq_emit_assign(t,   nm, q1, q2, tmp) {
         t = nm "=$__loom_ambig__"
     _DQSPANS = _DQSPANS "\n" t
 }
-function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, dc, hdn, hdd, hdsh, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
+# dq_reparsed_quote(s, q) -- true when the double quote at byte q of s opens
+# the OPERAND of a shell-code RE-PARSING consumer: `eval "…"`, `source "…"`,
+# `. "…"`, or a shell of the sh/bash/zsh/dash/ksh family taking `-c "…"`
+# (path-qualified allowed: `/bin/sh -c "…"`, `env bash -lc "…"`). Such a
+# consumer does not use its operand as data -- it parses it as shell code, so
+# whatever text a captured heredoc body contributes to it is code that RUNS
+# (#16922). The consumer word must stand as a word of its own (start of the
+# command, or behind whitespace, `;`, `&`, `|` or `(`): `myeval "…"`,
+# `--no-eval "…"` and `CMD=eval "…"` do not qualify. The test is deliberately
+# the same adjacency the ask tier applies in _heredoc_var_reparsed() -- a
+# consumer that re-parses the text without spelling its word right before the
+# quote (`E=eval; $E "…"`) is not recognized, which is not-covered, never safe.
+function dq_reparsed_quote(s, q,   pre) {
+    pre = substr(s, 1, q - 1)
+    if (pre ~ /(^|[^A-Za-z0-9_$=.-])(eval|source|\.)[ \t]*$/) return 1
+    return pre ~ /(^|[^A-Za-z0-9_$=.-])((\/[A-Za-z0-9_.-]+)*\/)?(sh|bash|zsh|dash|ksh)([ \t]+-[A-Za-z]+)*[ \t]+-c[ \t]*$/
+}
+# dq_enclosed_reparsed(s, sp, st, opn) -- true when ANY open double-quoted
+# context on the walker stack, innermost or further out, was opened as the
+# operand of a re-parsing consumer, i.e. when the text of the substitution
+# being walked will eventually be parsed as shell code. Every ancestor counts,
+# not only the innermost quote: `eval "$(echo "$(cat <<EOF … EOF)")"` hands
+# the body to eval through one more capture.
+function dq_enclosed_reparsed(s, sp, st, opn,   k) {
+    for (k = sp; k > 0; k--)
+        if (st[k] == "d" && dq_reparsed_quote(s, opn[k])) return 1
+    return 0
+}
+# dq_mark_reparse_bodies(s) -- mark in the global array _DQRP the 1-based line
+# number of every heredoc body that a re-parsing consumer runs in s, for
+# _dq_body_reparsed() (_MASKHEREDOC_AWK above): the masker then keeps that body
+# visible in the buffer it is handed, exactly as it keeps an interpreter-fed
+# one. The line numbers are those of the text s the walker ran on, so a caller
+# must hand the walker and the masker the SAME buffer.
+# Gated on the constructs a re-parsed heredoc needs at minimum (a double
+# quote, a `$(`/backtick, and a consumer word or `-c` in front of a quote), so
+# a command without them pays three substring tests and two regexes, no walk.
+function dq_mark_reparse_bodies(s,   BT) {
+    delete _DQRP
+    if (index(s, sprintf("%c", 34)) == 0) return
+    BT = sprintf("%c", 96)
+    if (index(s, "$(") == 0 && index(s, BT) == 0) return
+    if (s !~ /(^|[^A-Za-z0-9_$=.-])(eval|source|\.)[ \t]*["`$]/ && s !~ /[ \t]-c[ \t]*["`$]/) return
+    dq_subst_spans(s, 0)
+}
+function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, dc, hdn, hdd, hdsh, hde, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
@@ -5304,12 +5404,29 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                     bstart[nbl] = loff[cur + 1]
                     bend[nbl] = loff[closeat] - 1
                 }
-                # A body fed to a shell is walked as its own program.
-                if (hdsh[k] && closeat > cur + 1) {
+                # A body fed to a shell is walked as its own program. A body
+                # captured for a re-parsing consumer (#16922) is, on top of
+                # that, the CODE that consumer runs: its lines are marked for
+                # the masker (_dq_body_reparsed(), _MASKHEREDOC_AWK -- top
+                # level only, since the marks are line numbers of THIS text)
+                # and it is emitted as its own span, inside a subshell group
+                # so a cd in it starts from the hook cwd and stays there (the
+                # #8035 limit, unchanged). Emitted BEFORE that walk: the walk
+                # reports the leading assignments of every program it descends
+                # into, a child-fed heredoc body included, and an assignment
+                # made in a child is not one the re-parsed body ever sees --
+                # so the scan must read the body ahead of them.
+                if ((hdsh[k] || hde[k]) && closeat > cur + 1) {
                     body = ""
                     for (j = cur + 1; j < closeat; j++)
                         body = body (body == "" ? "" : "\n") lines[j]
-                    dq_subst_spans(body, depth + 1)
+                    if (hde[k] && depth == 0)
+                        for (j = cur + 1; j < closeat; j++) _DQRP[j] = 1
+                    if (hde[k] && dq_span_scanworthy(body)) {
+                        _DQSPANS = _DQSPANS "\n(\n" body "\n)"
+                        _DQHAS = 1
+                    }
+                    if (hdsh[k]) dq_subst_spans(body, depth + 1)
                 }
                 cur = closeat
             }
@@ -5348,6 +5465,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                     hdn++
                     hdd[hdn] = delim
                     hdsh[hdn] = 0
+                    hde[hdn] = dq_enclosed_reparsed(s, sp, st, opn)
                 }
                 i += 2
                 continue
@@ -5380,7 +5498,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             continue
         }
         if (c == SQ) { sp++; st[sp] = "s"; i++; continue }
-        if (c == DQ) { sp++; st[sp] = "d"; dc++; i++; continue }
+        if (c == DQ) { sp++; st[sp] = "d"; opn[sp] = i; dc++; i++; continue }
         if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; i++; continue }
         if (c == "$" && C[i + 1] == "(") {
             sp++
@@ -5401,6 +5519,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
                     hdn++
                     hdd[hdn] = delim
                     hdsh[hdn] = (HEREDOC_DELIM_QUOTED && is_interpreter_opener(lines[ln], 1))
+                    hde[hdn] = (ctx == "c" && dq_enclosed_reparsed(s, sp, st, opn))
                 }
             }
             i += 2
@@ -5465,8 +5584,10 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
 # Set $_DQ_SPAN_TEXT to the inner text of every live `$( … )`/backtick span of
 # <command-text> that sits inside a double-quoted span and could hold a write
 # target, one span per line, preceded by the command's leading assignment
-# words (one per line, THE PRELUDE above); set it EMPTY when there is no such
-# span. Thin shell wrapper around dq_subst_spans() above -- the same shape as
+# words (one per line, THE PRELUDE above) -- and, as of #16922, to every
+# heredoc body a re-parsing consumer reads out of such a span, each one inside
+# a subshell group; set it EMPTY when there is no such span. Thin shell wrapper
+# around dq_subst_spans() above -- the same shape as
 # heredoc_subst_span_text() (#8035), and it returns a GLOBAL for the same
 # reason: no command-substitution subshell on the hot path just to learn that
 # there is no such span.
@@ -9546,11 +9667,21 @@ COMMAND_ASK_SCAN="$COMMAND_NO_COMMENT"  # scan-contract: COMMAND_ASK_SCAN=deny-s
 # (the #5198 catastrophic gh-api-rawfield check and the extract_write_targets()
 # write-confinement scan, neither of which threads $COMMAND through) completely
 # unchanged -- they still call it with no `orig`, i.e. `orig == ""`.
+#
+# A BODY A RE-PARSING CONSUMER READS DIRECTLY (#16922): `eval "$(cat <<'EOF'
+# … EOF)"` runs its captured body in the current shell, and the quoted branch
+# of that masker used to blank every such body whose own OPENER LINE names no
+# interpreter -- heredoc two or later of one capture (`cat <<'A' … A` then
+# `cat <<'B' … B`), since the `eval` sits on the first line. The body is live
+# code exactly as an interpreter-fed one is, so dq_mark_reparse_bodies()
+# (_DQSUBST_AWK, appended here for that one purpose) first marks those body
+# lines for the masker, and the masker keeps them visible. The first heredoc
+# of the capture was never masked: its opener line carries the `eval`.
 if [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; then
-    COMMAND_ASK_SCAN=$(printf '%s' "$COMMAND_ASK_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" _run_awk_prog -- "$_MASKHEREDOC_AWK"'
+    COMMAND_ASK_SCAN=$(printf '%s' "$COMMAND_ASK_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
     BEGIN { origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"] }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END { printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd) }') || _mask_failed ask_scan_heredoc_mask "$?"
+    END { dq_mark_reparse_bodies(buf); printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd) }') || _mask_failed ask_scan_heredoc_mask "$?"
 fi
 
 # Stash cwd tracking needs the original directory arguments, with inert
@@ -11860,7 +11991,10 @@ rm_scope_literal_same_command_resolve() {
 # COMMAND SUBSTITUTION" block comment above). The passes never share awk
 # process state, so the later ones can only ever ADD write targets to the
 # caller's list; every pre-#8035 verdict reachable without such a span is
-# byte-for-byte unchanged.
+# byte-for-byte unchanged. As of #16922 that third text also carries, each as
+# its own span, every heredoc body a re-parsing consumer reads straight out of
+# a double-quoted substitution (`eval "$(cat <<'EOF' ... EOF)"`): the body is
+# the code eval runs, and no scan read it before.
 #
 # HOT PATH: each extra awk fork is gated inside its wrapper behind pure-bash
 # substring tests for the constructs it handles — a `<<` AND a `$(`/backtick
