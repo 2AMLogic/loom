@@ -5516,7 +5516,7 @@ dq_subst_span_text() {
 #
 # WHAT THIS DOES. procsub_inner_view() (below) returns the INNER VIEW: the same
 # text with every process substitution body spliced out as a statement of its
-# own, IN PLACE -- `echo <(cp a MAIN/f)` becomes `echo ; cp a MAIN/f ;` -- and
+# own, IN PLACE -- `echo <(cp a MAIN/f)` becomes `echo ; ( cp a MAIN/f ; ) ; :` -- and
 # extract_write_targets() scans it in an independent pass. The body's first
 # command is then the command word of its own segment and is judged exactly as
 # the bare form is. Because the body stays where bash runs it, it inherits
@@ -5626,7 +5626,7 @@ function psb_blank(C, a, b,   k, e) {
 # Output goes through the ob_* buffer in input order; psb_view() saves and
 # restores that buffer around the nested walk of a heredoc body.
 # Per-character access is by ARRAY, never substr(str, i, 1) (#16267).
-function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx, sp, st, dep, hdn, hdd, hdsh, k, j, cur, to, trimmed, delim, closeat, body, run, popen, SQ, DQ, BT, so, sb, son, r) {
+function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx, sp, st, dep, hdn, hdd, hdsh, k, j, cur, to, trimmed, delim, closeat, body, run, popen, SQ, DQ, BT, so, sb, son, r, pcs, pw) {
     if (depth > 8) return s
     n = split(s, C, "")
     if (n == 0) return s
@@ -5764,10 +5764,21 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             i += 2
             continue
         }
+        # `case`/`esac` words inside a body: a `case` pattern paren is not the
+        # body end (see "NOT MODELLED"), so a body that closes with a `case`
+        # still open is closed the way the first scan reads it.
+        if (ctx == "p" && (c == "c" || c == "e")) {
+            pv = (i > 1) ? C[i - 1] : ""
+            if (pv == " " || pv == "\t" || pv == ";" || pv == "&" || pv == "|" || pv == "(" || pv == "\n") {
+                pw = C[i] C[i + 1] C[i + 2] C[i + 3] C[i + 4]
+                if (pw == "case " || pw == "case\t") pcs[sp]++
+                else if (substr(pw, 1, 4) == "esac" && pcs[sp] > 0) pcs[sp]--
+            }
+        }
         if ((ctx == "c" || ctx == "a" || ctx == "p") && c == "(") { dep[sp]++; i++; continue }
         if (c == ")" && (ctx == "c" || ctx == "a" || ctx == "p")) {
             if (dep[sp] > 0) { dep[sp]--; i++; continue }
-            if (ctx == "p") { ob_run(s, C, run, i); ob_lit(" ;"); i++; run = i; sp--; popen--; continue }
+            if (ctx == "p") { ob_run(s, C, run, i); ob_lit(pcs[sp] > 0 ? " ;" : " ; ) ; : "); i++; run = i; sp--; popen--; continue }
             if (ctx == "a") { sp--; i += (nx == ")") ? 2 : 1; continue }
             sp--; i++
             continue
@@ -5779,8 +5790,8 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
         if (ctx != "a" && nx == "(" && (c == "<" || c == ">")) {
             pv = (i > 1) ? C[i - 1] : ""
             if (pv != "<" && (c == "<" || (pv != ">" && pv != "&"))) {
-                ob_run(s, C, run, i); ob_lit("; "); i += 2; run = i
-                sp++; st[sp] = "p"; dep[sp] = 0; popen++; PSB_SPLITS++
+                ob_run(s, C, run, i); ob_lit("; ( "); i += 2; run = i
+                sp++; st[sp] = "p"; dep[sp] = 0; pcs[sp] = 0; popen++; PSB_SPLITS++
                 continue
             }
         }

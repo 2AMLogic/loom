@@ -360,6 +360,20 @@ ps_allow_main 'ps-body floor: a write into a registered nested worktree -> allow
 ps_allow_main 'ps-body floor: an unterminated body leaves the text as it was -> allow' \
     'echo <(sort a'
 
+# --- (e) a body is its own scope; the caller's words stay the caller's -----
+# A `cd` inside the body never leaves it, and an argument after the
+# substitution is still an argument of the outer command (never a command word).
+ps_allow_wt 'ps-body (e1): cd inside the body does not move the caller write (worktree cwd)' \
+    'cat <(cd "@MAIN@" && pwd) > snapshot.txt'
+ps_allow_wt 'ps-body (e2): cd inside the body does not move a later mkdir (worktree cwd)' \
+    'cat <(cd "@MAIN@" && pwd); mkdir reports'
+ps_allow_wt 'ps-body (e3): outer words after the substitution are arguments, not a command (rg)' \
+    "rg --ignore-file <(printf '%s\\n' vendor/) mkdir \"@MAIN@/README.md\""
+ps_deny_names 'ps-body (e4) control: a write inside the body after a cd still denies' \
+    'cat <(cd "@MAIN@" && cp /tmp/src.txt f.txt)' "$PS_MAIN/f.txt"
+ps_deny_names 'ps-body (e5) control: the outer write after the substitution still denies' \
+    'cat <(echo x) > "@MAIN@/out.txt"' "$PS_MAIN/out.txt"
+
 rm -rf "$PS_MAIN"
 
 echo ""
