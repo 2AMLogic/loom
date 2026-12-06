@@ -2963,6 +2963,183 @@ function cmd_is_prefix(b) {
     return (cmd_is_keyword(b) || cmd_is_launcher(b))
 }
 '
+
+# =============================================================================
+# COMMAND POSITION FOR THE WRITE-IDIOM SCAN (#16848)
+#
+# The tee / sed / cp / mv / mkdir branches of extract_write_targets() tested
+# the LITERAL first token of a segment (`toks[1] == "cp"`), after only a
+# leading `sudo`, `(` and `{ ` had been cut from the segment text. bash runs
+# the same command for many other spellings and positions, and every one of
+# them skipped the branch altogether: no write target, verdict ALLOW. From a
+# linked worktree each of these copied into the main checkout unchallenged
+# (measured on main at f826e04c4):
+#
+#   "cp" src MAIN/f   c''p src MAIN/f   \cp src MAIN/f   /bin/cp src MAIN/f
+#   then cp src MAIN/f   do cp src MAIN/f   ! cp src MAIN/f   time cp src MAIN/f
+#   if cp src MAIN/f; then ...; fi      case x in x) cp src MAIN/f ;; esac
+#   f() { cp src MAIN/f; }              command cp src MAIN/f   env cp src MAIN/f
+#
+# wt_idiom(toks, m, legacy) names the write idiom that is the COMMAND of the
+# segment tokenised in toks[1..m] -- the first word not consumed by what may
+# PRECEDE a command -- and leaves its index in WT_CI; "" when the command is
+# none of them. It composes the two recognizers this file already has rather
+# than adding a third:
+#
+#   cmdword_static()   (_CDWORD_AWK) -- the word bash executes, by quote
+#                      removal only, so `"cp"`, c''p and \cp are all `cp`. A
+#                      word bash can only build at runtime (`$X`, `c$()p`, a
+#                      glob) stays UNKNOWN and is not an idiom.
+#   cmd_is_keyword() / cmd_is_launcher()  (_CMDPREFIX_AWK) -- the words that
+#                      run what follows as the command of this shell (`!`,
+#                      `then`, `do`, `time`, `command`) or as a child process
+#                      (`env`, `sudo`, `nohup`, `timeout`, ...).
+#
+# Consumed on the way to the command word:
+#   NAME=value             an assignment prefix, before or after a launcher
+#   (                      a subshell opener, glued to the word (`(cp`) or alone
+#   ! { if then elif      reserved words, matched UNQUOTED because bash
+#   else while until do    reserves only the bare spelling
+#   time / builtin /       matched by the static word, so \time and
+#   command [options]      /usr/bin/time count too; `command -v` describes
+#                          what follows and never runs it
+#   NAME() / function      a function-definition head. The body is scanned,
+#   NAME [()]              because the same command may call the function.
+#   case WORD in pat)      the head of a case arm. An arm is that same segment
+#                          or, after `;;`, a newline or a `|` between its
+#                          patterns, a segment of its own that starts with the
+#                          pattern and its `)`. A word glued behind that `)`
+#                          (`a)cp`, `f(){`) opens the arm or the body.
+#   launchers              with their own assignments and options (wt_zone()).
+#
+# A path-qualified command word is judged by its basename (`/bin/cp`,
+# `./bin/tee`). The SAME word is the SAME idiom wherever it sits: a prefix
+# changes who is asked to run the command, not what it writes.
+#
+# DELIBERATELY NOT MODELLED (each is what it was before this change):
+#   - a command word bash builds at runtime -- `$CP src MAIN/f`,
+#     `c$(echo p)`. Closing that needs a rule for every variable-named
+#     command, and the fail-closed one denies `"$GIT" -C "$MAIN" status`.
+#   - eval, an interpreter, a script that performs the write itself, and the
+#     body of a command substitution (#16827).
+#   - `env -S "cp src MAIN/f"` (the command is one string operand of -S) and
+#     `coproc`.
+#   - xargs, alone among cmd_is_launcher() words: it APPENDS its input after
+#     the listed operands, so the listed last operand is a source there.
+# =============================================================================
+_WTCMD_AWK='
+function wt_is_idiom(w) {
+    return (w == "tee" || w == "sed" || w == "cp" || w == "mv" || w == "mkdir")
+}
+# wt_cmd() -- the idiom whose command word is toks[k] or a later word. pos is 1
+# at the start of a segment (its first token may be a case arm head), 2 right
+# after `case WORD in` (the pattern head is next) and 0 elsewhere.
+function wt_cmd(toks, m, k, pos,    w, sw, j, n, nx) {
+    while (k <= m) {
+        if (toks[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { k++; pos = 0; continue }
+        w = toks[k]
+        nx = (k < m) ? toks[k + 1] : ""
+        # A case arm head -- the pattern list up to and including its `)` --
+        # at the start of a segment or right after `case WORD in`. A word
+        # glued behind that `)` (`a)cp`, `f(){`) opens the arm / the body.
+        if (pos > 0 && match(w, /\)[^)]*$/)) {
+            w = substr(w, RSTART + 1)
+            pos = 0
+            if (w == "") { k++; continue }
+        } else if (pos == 2) {
+            # `( x )`: an optional `(` and the pattern precede the `)`.
+            k++
+            if (++n > 4) return ""
+            continue
+        } else if (pos == 1 && nx == ")") {
+            # `x )` at the start of a segment.
+            k += 2; pos = 0; continue
+        }
+        # A function-definition head `NAME()` behind a reserved word or a
+        # launcher, alone or glued to a body that opens with a group.
+        if (match(w, /^[A-Za-z_][A-Za-z0-9_]*\(\)/) && \
+            (RLENGTH == length(w) || substr(w, RLENGTH + 1, 1) == "(" || substr(w, RLENGTH + 1, 1) == "{")) {
+            w = substr(w, RLENGTH + 1)
+            pos = 0
+            if (w == "") { k++; continue }
+        }
+        while (substr(w, 1, 1) == "(" && substr(w, 2, 1) != "(") { w = substr(w, 2); pos = 0 }
+        if (substr(w, 1, 2) == "((") return ""
+        if (w == "") { k++; pos = 0; continue }
+        # The scan cuts a leading bare `sudo` from the segment TEXT, which
+        # leaves the options of that launcher as the first tokens.
+        if (k == 1 && pos == 1 && substr(w, 1, 1) == "-") return wt_zone(toks, m, 1, 0)
+        if (w ~ /^[A-Za-z_][A-Za-z0-9_]*\($/ && nx == ")") { k += 2; pos = 0; continue }
+        if (w ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+            if (nx == "()") { k += 2; pos = 0; continue }
+            if (nx == "(" && k + 2 <= m && toks[k + 2] == ")") { k += 3; pos = 0; continue }
+        }
+        if (w == "function") { k++; if (k < m && toks[k + 1] == "()") k++; k++; pos = 0; continue }
+        if (w == "case") { k += 2; if (k <= m && toks[k] == "in") k++; pos = 2; continue }
+        if (cmd_is_keyword(w) && w != "time" && w != "command" && w != "builtin") { k++; pos = 0; continue }
+        sw = cmdword_static(w)
+        if (CMDW_UNKNOWN) return ""
+        sub(/^.*\//, "", sw)
+        if (sw == "time") { if (nx == "-p") k++; k++; pos = 0; continue }
+        if (sw == "builtin") { k++; pos = 0; continue }
+        if (sw == "command") {
+            j = k + 1
+            while (j <= m && substr(toks[j], 1, 1) == "-") {
+                if (toks[j] ~ /[vV]/) return ""
+                j++
+            }
+            k = j; pos = 0; continue
+        }
+        if (cmd_is_launcher(sw) && sw != "xargs") return wt_zone(toks, m, k + 1, (sw == "timeout"))
+        if (wt_is_idiom(sw)) { WT_CI = k; return sw }
+        return ""
+    }
+    return ""
+}
+# wt_zone() -- the options of a launcher end at k - 1; its command is toks[k]
+# or a later word. No table says which option takes a separate operand, and
+# none is needed: an option takes either none or exactly ONE following word,
+# so both readings are followed and a word is scanned as soon as SOME reading
+# makes it the command. That can only ADD scanned commands. Its cost is a
+# false deny on a launcher option followed by a command whose ARGUMENTS begin
+# with an idiom word and name a protected path (`sudo -n git mv a MAIN/b`).
+# Certain, and not branched: an assignment and `--`. For timeout (dur), whose
+# first operand is its DURATION and not the command, S0 holds the positions
+# where that DURATION is still to come and S1 those where the command is next;
+# every other launcher starts in S1.
+function wt_zone(toks, m, k, dur,    S0, S1, p, r, a0, a1) {
+    delete S0; delete S1
+    if (dur) S0[k] = 1; else S1[k] = 1
+    for (p = k; p <= m; p++) {
+        a0 = ((p) in S0); a1 = ((p) in S1)
+        if (!a0 && !a1) continue
+        if (toks[p] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/ || toks[p] == "--") {
+            if (a0) S0[p + 1] = 1
+            if (a1) S1[p + 1] = 1
+            continue
+        }
+        if (substr(toks[p], 1, 1) == "-") {
+            if (a0) { S0[p + 1] = 1; S0[p + 2] = 1 }
+            if (a1) { S1[p + 1] = 1; S1[p + 2] = 1 }
+            continue
+        }
+        if (a0) S1[p + 1] = 1
+        if (a1) { r = wt_cmd(toks, m, p, 0); if (r != "") return r }
+    }
+    return ""
+}
+# wt_idiom() -- the write idiom that is the command of toks[1..m], with its
+# index in WT_CI. legacy: the pre-#16848 literal first-token test, kept for a
+# segment that is a `[[ ]]` / `(( ))` operand or that begins inside a quoted
+# span (contseg / testseg, the two flags the cwd tracker already declines to
+# classify): no command word sits there, so those verdicts do not move.
+function wt_idiom(toks, m, legacy) {
+    WT_CI = 1
+    if (legacy) return (wt_is_idiom(toks[1])) ? toks[1] : ""
+    return wt_cmd(toks, m, 1, 1)
+}
+'
+
 # =============================================================================
 # SAME-COMMAND VARIABLE RESOLUTION (#4881, shared #6152) — resolve_var() /
 # record_assign() / varmap.
@@ -11251,6 +11428,14 @@ rm_scope_literal_same_command_resolve() {
 #     the attached `-m0755` / `--mode=0755` forms are already excluded by the
 #     leading-`-` flag test itself.
 #
+# Every idiom but `>`/`>>` is keyed on the COMMAND WORD of its segment, found
+# the way bash reads it (#16848, wt_idiom() / _WTCMD_AWK): past an assignment
+# prefix, a reserved word (`then`, `do`, `!`, `time`), a `case` arm head, a
+# function head, `command` and the process launchers with their options, and
+# by quote removal -- so `"cp"`, c''p, \cp and /bin/cp are `cp`. A prefixed
+# idiom gets the verdict of the bare one. The header above _WTCMD_AWK lists
+# what is deliberately not modelled.
+#
 # In the four idiom scans above (NOT the `>`/`>>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
 # (#5369): neither the operator token (`<`, `0<`, `</path`) nor the file a
@@ -11427,7 +11612,10 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    # _CMDPREFIX_AWK + _WTCMD_AWK (#16848) find the COMMAND WORD of each
+    # segment, past a reserved word, a case arm, a function head and the
+    # launchers; see the header above _WTCMD_AWK.
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_CMDPREFIX_AWK""$_WTCMD_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -11934,8 +12122,19 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
+            # COMMAND POSITION (#16848): the idiom branches below key on the
+            # COMMAND WORD of the segment, not on its literal first token --
+            # wt_idiom() walks past `then` / `do` / `!` / `time`, a case arm
+            # head, a function head, `command`, a launcher and its options,
+            # and reads a quoted, escaped or path-qualified word by the word
+            # bash executes. `ci` is the index of that word, so the same
+            # operand loops serve every spelling. A segment that is a
+            # `[[ ]]` / `(( ))` operand or that begins inside a quoted span
+            # keeps the literal first-token test it always had.
+            idiom = wt_idiom(toks, m, (contseg[i] || testseg[i]) ? 1 : 0)
+            ci = WT_CI
+            if (idiom == "tee") {
+                for (j = ci + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
@@ -11963,7 +12162,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     }
                     print curcwd SEP resolve_var_q(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (idiom == "sed") {
                 has_i = 0
                 # BSD `-i` SEPARATE-ARGUMENT FORM (#5674): unlike GNU sed
                 # (where the -i option optional backup suffix is always
@@ -12000,7 +12199,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 sed_skip = 1
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = ci + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     # `--` ends options (#11074): every later token -- even one
@@ -12057,10 +12256,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 if (has_i && nf > sed_skip) {
                     for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (idiom == "cp" || idiom == "mv") {
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = ci + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     if (toks[j] ~ /^-/) continue
@@ -12133,7 +12332,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
-            } else if (toks[1] == "mkdir") {
+            } else if (idiom == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
                 # was never recognized here at all (ported from sky130-modexp
@@ -12151,7 +12350,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 # idiom uses, then the same worktree-write-confinement check
                 # downstream.
                 delete mkdir_skip
-                for (j = 2; j <= m; j++) {
+                for (j = ci + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     if (toks[j] == "") continue
@@ -12857,10 +13056,23 @@ _wt_dist_scratch_path() {
     return 1
 }
 
+# The substring pre-check runs on a quote/backslash-free TWIN of the text
+# (#16848). bash runs the same command for a word spelled with quotes or
+# backslashes between its letters, and those spellings defeated the raw test:
+# `"cp" src` and `c''p src` contain no `cp `, `mk''dir` no `mkdir` -- so the
+# scan that now reads those words (#16848, _WTCMD_AWK) was never reached. On
+# the twin `cp` and `mv` are bare substrings, like tee / sed / mkdir always
+# were, which also covers a tab or newline between the word and its operand.
+# The twin only ever ADMITS more commands to the scan below, which decides; a
+# command with no live write idiom still allows.
+_WT_PRE_SCAN=$COMMAND_ASK_SCAN
+_WT_PRE_SCAN=${_WT_PRE_SCAN//\"/}
+_WT_PRE_SCAN=${_WT_PRE_SCAN//\'/}
+_WT_PRE_SCAN=${_WT_PRE_SCAN//\\/}
 if worktree_isolation_guard_enabled && \
-   { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || \
+   { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$_WT_PRE_SCAN" == *"tee"* ]] || \
+     [[ "$_WT_PRE_SCAN" == *"sed"* ]] || [[ "$_WT_PRE_SCAN" == *"cp"* ]] || \
+     [[ "$_WT_PRE_SCAN" == *"mv"* ]] || [[ "$_WT_PRE_SCAN" == *"mkdir"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; }; then
     # `<<` is ALSO in this pre-check (repo#331, forward-ported with repo#722
     # for Loom #16442): a structured-interpreter (python/perl/ruby/node)

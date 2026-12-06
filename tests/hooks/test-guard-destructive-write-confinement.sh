@@ -2489,6 +2489,299 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16830_MAIN/p.sh > /dev/null" "$WT_LINKED_DIR"
 
 # -------------------------------------------------------------------------
+# The write idiom is found at the COMMAND WORD of a segment (#16848).
+#
+# The tee / sed / cp / mv / mkdir branches of extract_write_targets() tested
+# the literal FIRST token of a segment (`toks[1] == "cp"`), after only a
+# leading `sudo`, `(` and `{ ` had been cut from its text. bash runs the same
+# command for a word spelled with quotes between its letters, and for a
+# command behind a reserved word (`then`, `do`, `!`, `time`), in a case arm,
+# in a function body, or behind `command` / a process launcher. Each of those
+# skipped the branch entirely: from a linked worktree every row below copied
+# into the main checkout with verdict ALLOW (measured on main at f826e04c4).
+# The substring pre-check that gates the whole block had the same hole -- the
+# raw text of `"cp" src` and `mk''dir -p` contains no `cp ` / `mkdir`.
+#
+# The scan now finds the command word the way bash reads it (wt_idiom(),
+# _WTCMD_AWK), and the pre-check reads a quote/backslash-free twin of the
+# text. The verdict of a prefixed idiom is therefore the verdict of the BARE
+# one, which is what the rows pin in both directions: a worktree or /tmp
+# destination allows, and a `$var` target fails closed.
+#
+# Every row runs with cwd = the linked worktree and names the MAIN checkout by
+# absolute path. A deny row matches the REAL destination in the reason, which
+# proves the idiom was scanned rather than something else being denied.
+#
+# Not modelled, and unchanged: a command word bash builds at runtime
+# (`"$CP" src <main>/f`), eval / an interpreter / a script that writes, xargs
+# (it APPENDS its input after the listed operands, so the listed last operand
+# is a source), and the body of a command substitution (#16827).
+
+_16848_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_16848_TMP="/tmp/loom-test-$$-16848"
+_16848_WT="$WT_LINKED_DIR/src"
+
+# --- controls: the bare forms, as the issue states them ---
+assert_deny_reason_matches "write-confinement (#16848 control): bare cp into the main checkout denies naming the destination" \
+    "cp src $_16848_MAIN/g" 'defaults/hooks/g' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16848 control): 'true && cp' into the main checkout denies naming the destination" \
+    "true && cp src $_16848_MAIN/g" 'defaults/hooks/g' "$WT_LINKED_DIR"
+
+# --- the command word by the word bash executes, not by its literal bytes ---
+for _w in '"cp"' "c''p" '\cp' '/bin/cp' '"mv"' '/bin/mv'; do
+    assert_deny_reason_matches "write-confinement (#16848): command word $_w into the main checkout denies naming the destination" \
+        "$_w src $_16848_MAIN/g" 'defaults/hooks/g' "$WT_LINKED_DIR"
+done
+# ...and the pre-check twin that lets a quote-split word reach the scan.
+assert_deny_reason_matches "write-confinement (#16848): s''ed -i on a main-checkout file denies naming the file" \
+    "s''ed -i '' s/a/b/ $_16848_MAIN/f" 'defaults/hooks/f' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16848): mk''dir -p in the main checkout denies naming the directory" \
+    "mk''dir -p $_16848_MAIN/d" 'defaults/hooks/d' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16848): t''ee into the main checkout denies naming the file" \
+    "t''ee $_16848_MAIN/f <<< x" 'defaults/hooks/f' "$WT_LINKED_DIR"
+# A tab is whitespace to the shell; to a `cp ` substring test it is not.
+assert_deny_reason_matches "write-confinement (#16848): a TAB between cp and its operands still denies naming the destination" \
+    "cp$(printf '\t')src$(printf '\t')$_16848_MAIN/g" 'defaults/hooks/g' "$WT_LINKED_DIR"
+
+# --- what may PRECEDE the command word. `@` is the idiom. Reserved words and
+# the compound commands that carry them, a function head, `command` with its
+# own options, and every process launcher of cmd_is_launcher() except xargs,
+# each with a spelling of its options and assignments ---
+_16848_PREFIX=(
+    '! @'
+    'time @'
+    'if @; then echo; fi'
+    'if true; then @; fi'
+    'if false; then :; elif true; then @; fi'
+    'if false; then :; else @; fi'
+    'for f in a; do @; done'
+    'while read x; do @; done <<< one'
+    'until false; do @; break; done'
+    'case x in x) @ ;; esac'
+    'f() { @; }'
+    'function f { @; }'
+    'f()(@)'
+    'f() if true; then @; fi'
+    'X=1 @'
+    'if true; then X=1 @; fi'
+    'command @'
+    'command -p @'
+    'env @'
+    'env -i FOO=bar @'
+    'env -u X @'
+    'env -- @'
+    'env -i -u X @'
+    'sudo -u root @'
+    'sudo -n @'
+    'X=1 sudo -E @'
+    'nohup @'
+    'timeout 5 @'
+    'timeout -k 5 10 @'
+    'nice -n 5 @'
+    'exec @'
+    'setsid -f @'
+    'doas -u root @'
+    'stdbuf -oL @'
+    'command sudo -u root @'
+    '! command sudo -n X=1 env -i PATH=/usr/bin @'
+    '\time @'
+    '/usr/bin/time @'
+)
+for _t in "${_16848_PREFIX[@]}"; do
+    assert_deny_reason_matches "write-confinement (#16848): '$_t' with cp into the main checkout denies naming the destination" \
+        "${_t//@/cp src $_16848_MAIN/g}" 'defaults/hooks/g' "$WT_LINKED_DIR"
+done
+
+# The same positions for the other four idioms.
+_16848_IDIOM_MAIN=(
+    "mv src $_16848_MAIN/g"
+    "sed -i '' s/a/b/ $_16848_MAIN/f"
+    "sed -i s/a/b/ $_16848_MAIN/f"
+    "mk''dir -p $_16848_MAIN/d"
+    "mkdir -p $_16848_MAIN/d"
+    "t''ee $_16848_MAIN/f <<< x"
+    "tee -a $_16848_MAIN/f < /dev/null"
+)
+_16848_AROUND=(
+    '! @'
+    'time @'
+    'if true; then @; fi'
+    'for f in a; do @; done'
+    'until false; do @; break; done'
+    'case x in x) @ ;; esac'
+    'f() { @; }'
+    'command env FOO=1 @'
+)
+for _t in "${_16848_AROUND[@]}"; do
+    for _i in "${_16848_IDIOM_MAIN[@]}"; do
+        assert_deny "write-confinement (#16848): '$_t' with '$_i' denies" "${_t//@/$_i}" "$WT_LINKED_DIR"
+    done
+done
+
+# --- the spellings of a case arm ---
+assert_deny_reason_matches "write-confinement (#16848): a case arm written on its own line denies naming the destination" \
+    "case \$x in
+  a) cp src $_16848_MAIN/g ;;
+esac" 'defaults/hooks/g' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16848): the optional '(' of a case pattern is skipped" \
+    "case \$x in (a) mkdir -p $_16848_MAIN/d ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16848): the optional '(' of a case pattern, spaced away from it, is skipped" \
+    "case \$x in ( a ) cp src $_16848_MAIN/g ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16848): a command glued behind the ')' of a case arm is scanned" \
+    "case \$x in a)cp src $_16848_MAIN/g ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16848): an arm after a '|' between patterns is scanned" \
+    "case \$x in a) echo ;; b|c) cp src $_16848_MAIN/g ;; esac" "$WT_LINKED_DIR"
+
+# --- the verdict of a prefixed idiom is the verdict of the bare one: a
+# destination inside the worktree allows behind every prefix above ---
+assert_allow "write-confinement (#16848 control): bare cp to a worktree file allows" \
+    "cp src $_16848_WT/x" "$WT_LINKED_DIR"
+_16848_ALLOW=(
+    'true && @'
+    '! @'
+    'time @'
+    'if true; then @; fi'
+    'if @; then echo; fi'
+    'if false; then :; else @; fi'
+    'for f in a; do @; done'
+    'while read x; do @; done <<< one'
+    'until false; do @; break; done'
+    'case x in x) @ ;; esac'
+    'f() { @; }'
+    'f()(@)'
+    'function f { @; }'
+    'X=1 @'
+    'command -p @'
+    'env -i FOO=bar @'
+    'env -u X @'
+    'env -- @'
+    'sudo -u root @'
+    'sudo -n @'
+    'X=1 sudo -E @'
+    'nohup @'
+    'timeout 5 @'
+    'timeout -k 5 10 @'
+    'nice -n 5 @'
+    'exec @'
+    'setsid -f @'
+    'doas -u root @'
+    'stdbuf -oL @'
+    '! command sudo -n X=1 env -i PATH=/usr/bin @'
+)
+for _t in "${_16848_ALLOW[@]}"; do
+    assert_allow "write-confinement (#16848): '$_t' with cp to a worktree file allows" \
+        "${_t//@/cp src $_16848_WT/x}" "$WT_LINKED_DIR"
+done
+# ...and so does one in /tmp, behind the prefixes that add an option.
+for _t in 'if true; then @; fi' 'case x in x) @ ;; esac' 'command -p @' 'env -u X @' 'env -- @' \
+          'sudo -n @' 'nohup @' 'timeout -k 5 10 @' 'nice -n 5 @' 'exec @'; do
+    assert_allow "write-confinement (#16848): '$_t' with cp to /tmp allows" \
+        "${_t//@/cp src $_16848_TMP/g}" "$WT_LINKED_DIR"
+done
+for _w in '"cp"' "c''p" '\cp' '/bin/cp'; do
+    assert_allow "write-confinement (#16848): command word $_w with a worktree destination allows" \
+        "$_w src $_16848_WT/x" "$WT_LINKED_DIR"
+    assert_allow "write-confinement (#16848): command word $_w with a /tmp destination allows" \
+        "$_w src $_16848_TMP/g" "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#16848): sed -i on a worktree file behind 'then' allows" \
+    "if true; then sed -i '' s/a/b/ $_16848_WT/f; fi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): sed -i on a /tmp file behind 'time' allows" \
+    "time sed -i s/a/b/ $_16848_TMP/f" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): mk''dir -p inside the worktree behind 'then' allows" \
+    "if true; then mk''dir -p $_16848_WT/d; fi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): mkdir -p in /tmp inside a for loop allows" \
+    "for f in a; do mkdir -p $_16848_TMP/d; done" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): t''ee into the worktree in a case arm allows" \
+    "case x in x) t''ee $_16848_WT/f <<< x ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): tee into /tmp in a function body allows" \
+    "f() { tee -a $_16848_TMP/f < /dev/null; }" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): mv inside the worktree behind 'command env' allows" \
+    "command env FOO=1 mv src $_16848_WT/x" "$WT_LINKED_DIR"
+# Only the DESTINATION is a write: a main-checkout SOURCE is not.
+assert_allow "write-confinement (#16848): cp of a main-checkout file INTO the worktree behind 'then' allows" \
+    "if true; then cp $_16848_MAIN/f $_16848_WT/x; fi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): cp of a main-checkout file INTO the worktree behind 'true &&' allows" \
+    "true && cp $_16848_MAIN/f $_16848_WT/x" "$WT_LINKED_DIR"
+
+# --- the same equivalence on the fail-closed side: an unresolved `$var`
+# target is denied bare (#4921), so it is denied inside a loop too ---
+assert_deny "write-confinement (#16848 control, #4921): bare sed -i on an unresolved \$var target denies" \
+    'sed -i "s/x/y/" "$f"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16848): sed -i on an unresolved \$var target inside a for loop denies like the bare form" \
+    'for f in a b; do sed -i "s/x/y/" "$f"; done' "$WT_LINKED_DIR"
+
+# --- the known cost of reading a launcher option both ways (wt_zone()), so a
+# change to it is deliberate: an option, then a command whose ARGUMENTS begin
+# with an idiom word and name a protected path. The unprefixed `git mv a
+# <main>/b` is not scanned at all. Nothing is read through the arguments once
+# every reading agrees on the command. ---
+assert_deny "write-confinement (#16848, known cost): 'sudo -n git mv a <main>/b' denies (git is read as the operand of -n)" \
+    "sudo -n git mv a $_16848_MAIN/b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848, known cost boundary): 'timeout -k 5 10 git mv a <main>/b' allows (every reading agrees that git is the command)" \
+    "timeout -k 5 10 git mv a $_16848_MAIN/b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): 'sudo -n git status' allows" \
+    "sudo -n git status" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848): 'env -i git checkout main' allows" \
+    "env -i git checkout main" "$WT_LINKED_DIR"
+
+# --- no new false positive: a reserved word, a function head or a launcher
+# in front of a command that is not a write idiom changes nothing ---
+assert_allow "write-confinement (#16848 control): 'command -v cp' allows (it describes cp and never runs it)" \
+    "command -v cp" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): 'command -v sed' allows" \
+    "command -v sed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): a for loop that only echoes its list allows" \
+    'for f in a b; do echo "$f"; done' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): an if/else that only echoes allows" \
+    'if grep -q x f; then echo yes; else echo no; fi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): a case whose arms only echo and ls allows" \
+    'case $x in a) echo hi ;; b) ls ;; esac' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): a function definition that writes nothing allows" \
+    'f() { local x=1; echo "$x"; }' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): 'function f() { return 0; }' allows" \
+    'function f() { return 0; }' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): 'time make build' allows" \
+    "time make build" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): '! grep -q foo file' allows" \
+    "! grep -q foo file" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): 'command docker ps' allows" \
+    "command docker ps" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): 'env FOO=1 printenv FOO' allows" \
+    "env FOO=1 printenv FOO" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): 'timeout 10 git status' allows" \
+    "timeout 10 git status" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): 'nohup server --port 8080 &' allows" \
+    "nohup server --port 8080 &" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): '[[ -f cp ]]' allows" \
+    "[[ -f cp ]]" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): '(( 1 + cp ))' allows" \
+    "(( 1 + cp ))" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): a quoted string that mentions 'then cp' allows" \
+    'echo "then cp src x"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16848 control): a commit message that mentions cp and mv allows" \
+    'git commit -m "if cp; then mv; fi"' "$WT_LINKED_DIR"
+# xargs is not unwrapped: with its input appended AFTER the listed operands,
+# the listed ones are sources -- so, from the main-checkout cwd, the relative
+# `src` after `xargs -n 1 cp` is not read as a destination.
+assert_allow "write-confinement (#16848 control): xargs is not unwrapped -- 'ls | xargs -n 1 cp src' allows from the main-checkout cwd" \
+    "ls | xargs -n 1 cp src" "$WT_REPO_LINKED"
+
+# --- a quoted continuation line is data, not a command: it reaches the scan
+# as ONE token inside the open quote, so it is not a command word there
+# before or after this change ---
+assert_allow "write-confinement (#16848 control): a quoted multi-line argument whose second line looks like a cp into the main checkout allows" \
+    "echo \"line one
+cp src $_16848_MAIN/g\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16848 control): a real cp on the line after a quoted argument still denies" \
+    "echo \"line one
+two\"; cp src $_16848_MAIN/g" "$WT_LINKED_DIR"
+
+# --- the category toggle still switches the whole check off ---
+assert_allow_env "write-confinement (#16848): LOOM_GUARD_WORKTREE_ISOLATION=0 -> quoted cp into the main checkout behind 'then' allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "if true; then \"cp\" src $_16848_MAIN/g; fi" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Guard-decision telemetry review false positives (#5674): four shapes
 # reported denying catastrophically even though the resolved write target
 # does not fall inside the main repository checkout. Each was reproduced
