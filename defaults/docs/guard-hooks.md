@@ -1397,6 +1397,34 @@ original cwd, so a *relative* target behind an outer `cd`
 (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
 
+**A heredoc body does not move the cwd of what follows it (issue #16850).**
+The write-target scan reads the body of a shell-fed heredoc (`bash <<'EOF'`)
+as live code, so a write inside it is judged — and it read that body with the
+same per-segment `cd` tracker it uses for the outer command. A `cd` inside the
+body therefore moved the cwd every *later* relative target was resolved
+against, although the outer shell never left its directory (the `cd` ran in
+the child). From a managed worktree, `bash <<'EOF'` / `cd /tmp` / `EOF` /
+`cat > ../../evil.sh` was judged as `/tmp/../../evil.sh` and **allowed**, while
+the bare `cat > ../../evil.sh` denied; the file lands two levels above the
+worktree, in the main checkout. `pushd`, a relative `cd a/b`,
+`cat <<'EOF' | bash` and an opener that never reads its stdin (`eval <<'EOF'`)
+moved it the same way. `extract_write_targets()` now runs the same scanner a
+second time over the **outer view** of the command — every closed heredoc body
+blanked, which is what the scan read before #5351 — whenever the first scan
+found a shell-fed heredoc with non-blank text after its delimiter. The second
+scan shares no state with the first, so it can only add targets: a write
+*inside* the body keeps its verdict from the first scan, and a write *after*
+the heredoc is judged in both directories. It is additive on purpose. The
+scan cannot prove the body ran in a child — `source`/`.`/`eval`-fed bodies, an
+unresolvable opener, or a `bash` shadowed by a shell function run it in the
+outer shell, where the `cd` is real — so the inner directory is never
+dropped, only the outer one added. One consequence stays: a body that `cd`s
+into the main checkout (or to an unresolvable `"$VAR"`) and an in-worktree
+relative write after it still deny. A command with no `<<` pays nothing; one
+with a shell-fed heredoc and nothing after it pays one output capture; one
+with text after it pays one more scan. Regression coverage:
+`tests/hooks/test-guard-destructive-heredoc-cwd-drift.sh`.
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.
