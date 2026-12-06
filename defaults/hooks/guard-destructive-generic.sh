@@ -11951,10 +11951,75 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# popd_form(i) -- which form of the popd builtin segment i is (#16955).
+# toks[1] is the word `popd`; the words after it decide whether bash changes
+# directory at all:
+#   "cd"    the bare builtin: nothing follows it but redirections. bash drops
+#           the top stack entry and changes to the one under it.
+#   "nocd"  the -n option, then nothing but redirections. bash drops the entry
+#           under the top and does NOT change directory.
+#   "other" a +N / -N count, another option or operand word, anything this
+#           scan cannot place. Which entry such a popd removes -- the top one
+#           (a cd) or one further down (no cd) -- depends on the depth of a
+#           directory stack this scan cannot see, so the caller must not
+#           guess either.
+# A redirection is recognised on the quote-masked mtoks[] only (never a `>`
+# that is quoted data, #4245) and only in the two token shapes bash lexes: a
+# BARE operator (the token is nothing but the operator) takes the ONE word
+# after it as its target, an ATTACHED one is complete in itself. Every other
+# word is "other", so an operand of the builtin is never mistaken for a
+# redirect target: a word is swallowed as a target only behind an operator
+# that is provably one. No io number is accepted in front of `&>` / `&>>`
+# (bash reads `2&>` as the word `2` plus the operator, and the word is an
+# operand), and `<(` is not an input redirect either (a process substitution
+# is a WORD of the builtin). qsplit() cuts `2>&1` at its `&` (read as the
+# background operator), which leaves the segment dangling in a bare operator:
+# that is a real dup-to-fd only when the next segment opens with the fd
+# number, and the words after it are still this popd own, so the walk
+# continues there.
+# NOT proven: that these redirections succeed. bash skips the builtin when
+# one of them fails to open, and the cwd stays where it was (#16979).
+function popd_form(i,   si, k, nk, km, nocd, tk, tm, nseg, noff, nn) {
+    si = i
+    km = m
+    for (k = 1; k <= m; k++) { tk[k] = toks[k]; tm[k] = mtoks[k] }
+    nocd = (m >= 2 && tk[2] == "-n")
+    k = nocd ? 3 : 2
+    while (1) {
+        if (k > km) return nocd ? "nocd" : "cd"
+        if (tm[k] == "") { k++; continue }
+        if (tm[k] ~ /^(&>>?|>>?|>\||<<<|<<-?|<)$/ || tm[k] ~ /^[0-9]+(>>?|>\||<<<|<<-?|<)$/) {
+            # BARE operator: its target is the next word. A trailing separator
+            # leaves empty tokens, which are not one.
+            nk = k + 1
+            while (nk <= km && tm[nk] == "") nk++
+            if (nk <= km) { k = nk + 1; continue }
+            # Dangling at the end of the segment: a dup-to-fd qsplit cut.
+            if (qsplit_op[si] != "&" || si >= n || segs[si] !~ /[^ \t]$/) return "other"
+            if (tm[k] !~ /^[0-9]*[<>]$/) return "other"
+            nseg = segs[si + 1]
+            sub(/^[ \t]+/, "", nseg)
+            noff = length(segs[si + 1]) - length(nseg) + 1
+            nn = split(substr(wsegs[si + 1], noff), tk, /[ \t]+/)
+            split(substr(gsegs[si + 1], noff), tm, /[ \t]+/)
+            if (nn < 1 || tm[1] !~ /^[0-9-]+$/) return "other"
+            si++
+            km = nn
+            k = 2
+            continue
+        }
+        # ATTACHED operator, complete in one token.
+        if (tm[k] ~ /^(&>>?|>>?|>\|)[^ \t&(>]/ || tm[k] ~ /^[0-9]+(>>?|>\|)[^ \t&(>]/ || \
+            tm[k] ~ /^[0-9]*<<<[^ \t]/ || tm[k] ~ /^[0-9]*<<-?[^ \t<]/ || \
+            tm[k] ~ /^[0-9]*<[^ \t<&<(]/ || tm[k] ~ /^[0-9]*[<>]&[0-9-]+$/) { k++; continue }
+        return "other"
+    }
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12160,9 +12225,30 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
-            # `popd` undoes the most recent `pushd` of THIS command (#12082).
+            # `popd` undoes the most recent `pushd` of THIS command (#12082) --
+            # only the BARE builtin does. The words after it decide whether
+            # bash changes directory at all (popd_form(), #16955): this arm
+            # used to restore the saved cwd for every popd, so after
+            # `pushd d >/dev/null; popd -n` -- which drops a stack entry and
+            # stays in d -- a relative write was judged against the directory
+            # pushd saved while it landed in d.
             if (!testseg[i] && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                pd_form = popd_form(i)
+                if (pd_form == "other") {
+                    # A counted popd may have removed ANY stack entry, so the
+                    # tracked stack is as unknown as the cwd: a later bare
+                    # popd of this command can return anywhere. The cwd is
+                    # unknown from the next segment on, and the stack is not
+                    # trusted again for the rest of the command.
+                    pd_poisoned = 1
+                    pend_unknown = 1
+                } else if (pd_poisoned) {
+                    pend_unknown = 1
+                } else if (pd_form == "nocd") {
+                    if (pd_depth > 0) pd_depth--
+                } else if (pd_depth > 0) {
+                    curcwd = pd_stack[pd_depth]; pd_depth--
+                }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -13829,7 +13915,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a popd with an argument this guard cannot place, such as a +N / -N stack count (#16955)), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, use a bare popd or popd -n, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
