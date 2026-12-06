@@ -862,6 +862,259 @@ assert_ask "force-op:attached + stale-W reassign then git -C \"\$W\" push --forc
 
 rm -rf "$FORCE_DETACHED_WT_REPO"
 
+# ---- #16941: a force op inside a command substitution is judged against ----
+# ---- the cwd it really runs in, not against the line it is written in.    ----
+#
+# A command substitution runs its body as a command, in a subshell that has
+# the cwd in effect where the substitution appears. parse_force_ops() read a
+# force op only where `git` was the command word of a qsplit() segment, and no
+# segment ever started with that `git`:
+#   X=$(git -C <main> reset --hard HEAD)        one assignment word (cut to
+#                                               `X=$(git`; the rest is not
+#                                               a command word either)
+#   X="$(...)" / echo "$(...)"                  one segment, commanded by
+#                                               `X=` / `echo`
+#   X=$(cd <main> && git reset --hard HEAD)     cut at the live `&&`; the tail
+#                                               `git reset --hard HEAD)` is
+#                                               judged against the cwd of the
+#                                               LINE
+# From a `.loom-managed` worktree, where `protected` allows the session's own
+# branch, each of them ran a reset / force-push against the main checkout
+# unasked.
+#
+# The live substitution bodies of the command are now found on the raw text
+# (pcm_bodies -- the lexer the primary-checkout tier already had, #15505). Each
+# body that could hold a force op is taken out of the segments and scanned as
+# command text of its own, in the cwd in effect where it appears.
+#
+# Fixture: the main checkout is on its default branch (protected); the hook
+# cwd is a linked `.loom-managed` worktree on `feature/issue-1` (own branch).
+# NO ROW BELOW IS EXECUTED -- each is handed to the guard as text only.
+FORCE_SUBST_REPO=$(mktemp -d 2>/dev/null)
+FORCE_SUBST_REPO=$(cd "$FORCE_SUBST_REPO" && pwd -P)
+git -C "$FORCE_SUBST_REPO" init -q >/dev/null 2>&1
+mkdir -p "$FORCE_SUBST_REPO/.loom"
+printf '%s' '{"guards":{"forceScope":"protected"}}' > "$FORCE_SUBST_REPO/.loom/config.json"
+# Committed, so the linked worktree's own checkout carries it too: the guard
+# reads guards.* from the repo at ITS OWN cwd (the worktree here).
+git -C "$FORCE_SUBST_REPO" add .loom/config.json >/dev/null 2>&1
+git -C "$FORCE_SUBST_REPO" -c user.email=loom@test -c user.name=loom \
+    commit -q -m init >/dev/null 2>&1
+git -C "$FORCE_SUBST_REPO" -c user.email=loom@test -c user.name=loom \
+    commit -q --allow-empty -m second >/dev/null 2>&1
+mkdir -p "$FORCE_SUBST_REPO/.loom/worktrees"
+git -C "$FORCE_SUBST_REPO" worktree add -q "$FORCE_SUBST_REPO/.loom/worktrees/issue-1" \
+    -b feature/issue-1 >/dev/null 2>&1
+FORCE_SUBST_WT="$FORCE_SUBST_REPO/.loom/worktrees/issue-1"
+# Mirrors write_loom_sentinel() in defaults/scripts/worktree.sh (#7530).
+cat > "$FORCE_SUBST_WT/.loom-managed" <<'EOF'
+# Loom-managed worktree marker
+# Created by .loom/scripts/worktree.sh
+# Issue: 1
+# Branch: feature/issue-1
+EOF
+
+# Controls: the three bare forms ask, naming the protected branch of the MAIN
+# checkout.
+assert_ask_reason_matches "#16941 control: git -C <main> reset --hard HEAD asks (bare form)" \
+    "git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 control: cd <main> && git reset --hard HEAD asks (bare form)" \
+    "cd \"$FORCE_SUBST_REPO\" && git reset --hard HEAD" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 control: git -C <main> push --force origin HEAD asks (bare form)" \
+    "git -C \"$FORCE_SUBST_REPO\" push --force origin HEAD" "targets protected branch" "$FORCE_SUBST_WT"
+
+# (1)-(8) The issue's eight rows -- every one ALLOWED before #16941. Each must
+# ask via force-op:protected, i.e. on the branch of the MAIN checkout, not on
+# an unresolved cwd that happens to fail toward asking.
+assert_ask_reason_matches "#16941 (1): X=\$(git -C <main> reset --hard HEAD) asks (the force op is the first command of the substitution)" \
+    "X=\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (2): X=\"\$(git -C <main> reset --hard HEAD)\" asks (double-quoted)" \
+    "X=\"\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)\"" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (3): echo \"\$(git -C <main> reset --hard HEAD)\" asks (an argument of another command)" \
+    "echo \"\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)\"" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (4): X=\$(cd <main> && git reset --hard HEAD) asks (the body's own cd is the cwd of the op)" \
+    "X=\$(cd \"$FORCE_SUBST_REPO\" && git reset --hard HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (5): X=\"\$(cd <main> && git reset --hard HEAD)\" asks (double-quoted)" \
+    "X=\"\$(cd \"$FORCE_SUBST_REPO\" && git reset --hard HEAD)\"" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (6): X=\`cd <main> && git reset --hard HEAD\` asks (backticks)" \
+    "X=\`cd \"$FORCE_SUBST_REPO\" && git reset --hard HEAD\`" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (7): X=\$(git -C <main> push --force origin HEAD) asks (the force op is the first command of the substitution)" \
+    "X=\$(git -C \"$FORCE_SUBST_REPO\" push --force origin HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (8): X=\$(cd <main> && git push --force origin HEAD) asks (the body's own cd is the cwd of the op)" \
+    "X=\$(cd \"$FORCE_SUBST_REPO\" && git push --force origin HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+
+# Under the default scope every force op asks. Rows (2) and (7) never produced
+# a line at all before #16941, so even force-op:all was silent for them.
+assert_ask_env "#16941: default scope (all) -- X=\"\$(git -C <main> reset --hard HEAD)\" asks" \
+    "LOOM_FORCE_SCOPE=all" "X=\"\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)\"" "$FORCE_SUBST_WT"
+assert_ask_env "#16941: default scope (all) -- X=\$(git -C <main> push --force origin HEAD) asks" \
+    "LOOM_FORCE_SCOPE=all" "X=\$(git -C \"$FORCE_SUBST_REPO\" push --force origin HEAD)" "$FORCE_SUBST_WT"
+
+# The same hole in its other spellings.
+assert_ask "#16941: echo \$(git -C <main> reset --hard HEAD) asks (unquoted, as an argument)" \
+    "echo \$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "$FORCE_SUBST_WT"
+assert_ask "#16941: X=\"before \$(git -C <main> reset --hard HEAD) after\" asks (text around the substitution)" \
+    "X=\"before \$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD) after\"" "$FORCE_SUBST_WT"
+assert_ask "#16941: X=\`git -C <main> reset --hard HEAD\` asks (backticks, no cd)" \
+    "X=\`git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD\`" "$FORCE_SUBST_WT"
+assert_ask "#16941: X=\$(git -C <main> push -f origin HEAD) asks (short -f)" \
+    "X=\$(git -C \"$FORCE_SUBST_REPO\" push -f origin HEAD)" "$FORCE_SUBST_WT"
+assert_ask "#16941: X=\$(git -C <main> push --force-with-lease origin HEAD) asks (force-with-lease)" \
+    "X=\$(git -C \"$FORCE_SUBST_REPO\" push --force-with-lease origin HEAD)" "$FORCE_SUBST_WT"
+assert_ask "#16941: X=\$(git -C <main> reset --hard origin/master) asks (explicit protected reset target)" \
+    "X=\$(git -C \"$FORCE_SUBST_REPO\" reset --hard origin/master)" "$FORCE_SUBST_WT"
+assert_ask "#16941: X=\$(echo \$(git -C <main> reset --hard HEAD)) asks (nested substitution)" \
+    "X=\$(echo \$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD))" "$FORCE_SUBST_WT"
+assert_ask "#16941: Y=\$(git -C <main> reset --hard HEAD) echo done asks (the assignment is an env prefix)" \
+    "Y=\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD) echo done" "$FORCE_SUBST_WT"
+assert_ask "#16941: gh issue comment --body \"\$(git -C <main> reset --hard HEAD)\" asks (a live substitution in a flag value runs)" \
+    "gh issue comment 1 --body \"\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)\"" "$FORCE_SUBST_WT"
+assert_ask "#16941: cat <(git -C <main> reset --hard HEAD) asks (a process substitution runs its body too)" \
+    "cat <(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "$FORCE_SUBST_WT"
+assert_ask "#16941: a force op in a LIVE heredoc body (unquoted delimiter -- the shell expands it) asks" \
+    "cat <<EOF
+X=\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)
+EOF" "$FORCE_SUBST_WT"
+# A live substitution that follows a QUOTED multi-line argument: qsplit()
+# flags the rest of that argument as a continuation, a segment the loop
+# skips, so the body has to be looked for there as well.
+assert_ask "#16941: a live substitution after a quoted multi-line argument asks (its segment is a skipped continuation)" \
+    "echo \"line one
+line two\" \"\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)\"" "$FORCE_SUBST_WT"
+
+# The cwd a body runs in: the one in effect where the substitution appears.
+# An outer `cd` is inherited by the body (hook cwd = the worktree); an absolute
+# -C inside the body is not moved by an outer cd (hook cwd = the main root).
+assert_ask "#16941: cd <main> && X=\$(git reset --hard HEAD) asks (the body inherits the outer cd)" \
+    "cd \"$FORCE_SUBST_REPO\" && X=\$(git reset --hard HEAD)" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941: cd <worktree> && X=\$(git -C <main> reset --hard HEAD) asks (an absolute -C in the body is not moved by the outer cd; hook cwd=main root)" \
+    "cd \"$FORCE_SUBST_WT\" && X=\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "targets protected branch" "$FORCE_SUBST_REPO"
+# A variable assigned BEFORE the substitution is visible inside it, as it is
+# to a real subshell; one assigned INSIDE the body resolves inside the body.
+assert_ask_reason_matches "#16941: P=<main>; X=\$(git -C \"\$P\" reset --hard HEAD) asks (an outer assignment resolves inside the body)" \
+    "P=\"$FORCE_SUBST_REPO\"
+X=\$(git -C \"\$P\" reset --hard HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941: X=\$(P=<main>; git -C \"\$P\" reset --hard HEAD) asks (an inner assignment resolves inside the body)" \
+    "X=\$(P=\"$FORCE_SUBST_REPO\"; git -C \"\$P\" reset --hard HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+# A command word the cwd trackers cannot resolve statically (repo#600) leaves
+# the cwd unknown for a body that follows it too -- ask, never silently allow.
+assert_ask_reason_matches "#16941: a disguised cd before the substitution leaves the body's cwd unknown -- asks as force-op:unknown-cwd" \
+    "c\$()d /tmp && X=\$(git reset --hard HEAD)" "cannot resolve statically" "$FORCE_SUBST_WT"
+
+# SUBSHELL SCOPE: nothing a body does comes back out. A cd or an assignment
+# inside the substitution must not set the cwd, or define a variable, that a
+# LATER force op of the OUTER command is judged against. In both rows that
+# outer op really runs in the MAIN checkout (the hook cwd); a leaked value
+# would judge it against the worktree's own branch and allow it. Both asked
+# before #16941 as well, each for an unrelated reason (the tail qsplit() left
+# behind; an unresolved \$Y): they pin that the body scan does not open them.
+assert_ask_reason_matches "#16941 (scope): a cd inside the body does not set the outer cwd -- the following bare reset still targets the protected branch (hook cwd=main root)" \
+    "X=\$(cd \"$FORCE_SUBST_WT\" && git reset --hard origin/feature/issue-1) && git reset --hard HEAD~1" \
+    "targets protected branch" "$FORCE_SUBST_REPO"
+assert_ask "#16941 (scope): an assignment inside the body is not visible outside it -- git -C \"\$Y\" (unset in the outer shell) still asks (hook cwd=main root)" \
+    "X=\$(Y=\"$FORCE_SUBST_WT\"; git -C \"\$Y\" reset --hard origin/feature/issue-1); git -C \"\$Y\" push --force origin HEAD" \
+    "$FORCE_SUBST_REPO"
+
+# A multi-line body was already seen before #16941, by accident: its middle
+# line reached the segment loop as a command of its own. It must keep asking.
+assert_ask "#16941: a multi-line substitution body (the op on its own line inside \$()) still asks" \
+    "X=\$(
+git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD
+)" "$FORCE_SUBST_WT"
+
+# The fix must not ask for an operation on the session's OWN branch, and must
+# not touch the #6724 / #7532 / #9312 cwd captures or any inert text.
+assert_allow "#16941: X=\$(git -C <worktree> reset --hard origin/feature/issue-1) allows (own branch)" \
+    "X=\$(git -C \"$FORCE_SUBST_WT\" reset --hard origin/feature/issue-1)" "$FORCE_SUBST_WT"
+# The cd form of the same own-branch operation. With the hook cwd at the MAIN
+# root this ASKED before #16941: qsplit()'s tail `git reset --hard
+# origin/feature/issue-1)` was judged against the main root (#5156's shape, in
+# substitution form). The body is now judged against the worktree it cd's
+# into, exactly like the bare `cd <worktree> && git reset --hard <own branch>`
+# the #5156 rows above allow.
+assert_allow "#16941: X=\$(cd <worktree> && git reset --hard origin/feature/issue-1) allows (own branch; hook cwd=worktree)" \
+    "X=\$(cd \"$FORCE_SUBST_WT\" && git reset --hard origin/feature/issue-1)" "$FORCE_SUBST_WT"
+assert_allow "#16941: X=\$(cd <worktree> && git reset --hard origin/feature/issue-1) allows (own branch; hook cwd=main root)" \
+    "X=\$(cd \"$FORCE_SUBST_WT\" && git reset --hard origin/feature/issue-1)" "$FORCE_SUBST_REPO"
+assert_allow "#16941: X=\"\$(cd <worktree> && git reset --hard origin/feature/issue-1)\" allows (own branch, double-quoted)" \
+    "X=\"\$(cd \"$FORCE_SUBST_WT\" && git reset --hard origin/feature/issue-1)\"" "$FORCE_SUBST_REPO"
+assert_allow "#16941: cd <worktree> && X=\$(git reset --hard origin/feature/issue-1) allows (the body inherits the outer cd; hook cwd=main root)" \
+    "cd \"$FORCE_SUBST_WT\" && X=\$(git reset --hard origin/feature/issue-1)" "$FORCE_SUBST_REPO"
+# The issue's own keep-allow control: the capture resolves the variable, and
+# the bare reset that follows runs where the hook cwd already is (the
+# worktree), so it targets the session's own branch.
+assert_allow "#16941 (capture untouched): X=\$(cd <worktree> && pwd) && git reset --hard origin/feature/issue-1 still allows (#9312; hook cwd=worktree)" \
+    "X=\$(cd \"$FORCE_SUBST_WT\" && pwd) && git reset --hard origin/feature/issue-1" "$FORCE_SUBST_WT"
+assert_allow "#16941 (capture untouched): X=\"\$(cd <worktree> && pwd)\" && git reset --hard origin/feature/issue-1 still allows (#9312; hook cwd=worktree)" \
+    "X=\"\$(cd \"$FORCE_SUBST_WT\" && pwd)\" && git reset --hard origin/feature/issue-1" "$FORCE_SUBST_WT"
+# From the MAIN root the same text is a reset of the main checkout: a capture
+# does not cd (#9317 state-leak pins above), so the bare reset still runs in
+# the hook cwd. It asked before #16941 and must keep asking.
+assert_ask_reason_matches "#16941 (capture untouched): X=\$(cd <worktree> && pwd) && git reset --hard origin/feature/issue-1 from the main root still asks -- a capture does not cd (#9312)" \
+    "X=\$(cd \"$FORCE_SUBST_WT\" && pwd) && git reset --hard origin/feature/issue-1" "targets protected branch" "$FORCE_SUBST_REPO"
+assert_allow "#16941: a read-only git capture is not a force op -- the following own-branch reset allows" \
+    "X=\$(git -C \"$FORCE_SUBST_REPO\" rev-parse HEAD); git -C \"$FORCE_SUBST_WT\" reset --hard origin/feature/issue-1" "$FORCE_SUBST_WT"
+
+# Review of #16941. Feed the hook dry-run command text only. Path operands
+# can contain the same substrings as a force operation.
+capture_dir="$FORCE_SUBST_WT/git--hardening"
+mkdir -p "$capture_dir"
+printf '%s\n' "$capture_dir" > "$capture_dir/cwd"
+dry_push='git -C "$P" push --dry-run --force-with-lease origin HEAD'
+assert_allow "realpath preserves a flag-like path operand" \
+    "P=\$(realpath \"$capture_dir\"); $dry_push" "$FORCE_SUBST_WT"
+assert_allow "quoted cd/pwd preserves a flag-like path operand" \
+    "P=\"\$(cd $capture_dir && pwd)\"; $dry_push" "$FORCE_SUBST_WT"
+assert_allow "cat preserves a flag-like filename after a proven cd" \
+    "cd $capture_dir && P=\$(cat \"$capture_dir/cwd\"); $dry_push" "$FORCE_SUBST_WT"
+assert_allow "pwd after the same cd retains its binding" \
+    "cd $capture_dir && P=\$(pwd); $dry_push" "$FORCE_SUBST_WT"
+assert_ask "a mismatched cwd file still needs confirmation" \
+    "cd $FORCE_SUBST_WT && P=\$(cat \"$capture_dir/cwd\"); $dry_push" "$FORCE_SUBST_WT"
+
+assert_allow "the RHS reads its destination's prior binding" \
+    "P=\"$FORCE_SUBST_WT\"; P=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_allow "a command argument expands before a temporary assignment" \
+    "P=\"$FORCE_SUBST_WT\"; P=\"$FORCE_SUBST_REPO\" echo \"\$($dry_push)\"" "$FORCE_SUBST_WT"
+assert_allow "a temporary assignment expires before the next command" \
+    "P=\"$FORCE_SUBST_WT\"; P=\"$FORCE_SUBST_REPO\" true; X=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_allow "a later assignment RHS sees an earlier temporary binding" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" X=\$($dry_push) true" "$FORCE_SUBST_WT"
+assert_allow "an unrelated multiword capture keeps later RHSs in the assignment list" \
+    "A=\$(printf data) P=\"$FORCE_SUBST_WT\" X=\$($dry_push) true" "$FORCE_SUBST_REPO"
+assert_allow "standalone assignment RHSs expand left to right" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" X=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_allow "declaration arguments expand before any declaration takes effect" \
+    "P=\"$FORCE_SUBST_WT\"; export P=\"$FORCE_SUBST_REPO\" X=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "a temporary binding leaves the protected path visible to command arguments" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" echo \"\$($dry_push)\"" \
+    "targets protected branch" "$FORCE_SUBST_WT"
+
+# The first substitution is harmless data for the scan. The scanner must
+# locate the actual body after joined lines and both short and long operators.
+assert_ask_reason_matches "body positions survive continuations and an identical projected spelling" \
+    "P=\"$FORCE_SUBST_REPO\" && echo '\$(x)' \\
+continued; X=\$($dry_push)" "targets protected branch" "$FORCE_SUBST_WT"
+nested_push="$dry_push"
+for ((level = 0; level < 8; level++)); do nested_push="echo \"\$($nested_push)\""; done
+assert_ask_reason_matches "a body at the scan depth limit is visited" \
+    "P=\"$FORCE_SUBST_REPO\"; $nested_push" "targets protected branch" "$FORCE_SUBST_WT"
+
+# Inert text: single quotes, a backslash-escaped `\$(`, ANSI-C quoting and a
+# quoted-delimiter heredoc body are data the shell never runs.
+assert_allow "#16941 (inert): X='\$(git -C <main> reset --hard HEAD)' (single-quoted) still allows" \
+    "X='\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)'" "$FORCE_SUBST_WT"
+assert_allow "#16941 (inert): X=\"\\\$(git -C <main> reset --hard HEAD)\" (escaped) still allows" \
+    "X=\"\\\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)\"" "$FORCE_SUBST_WT"
+assert_allow "#16941 (inert): X=\$'\$(git -C <main> reset --hard HEAD)' (ANSI-C quoted) still allows" \
+    "X=\$'\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)'" "$FORCE_SUBST_WT"
+assert_allow "#16941 (inert): a force op in a quoted-delimiter heredoc body still allows" \
+    "cat <<'EOF'
+X=\$(git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)
+EOF" "$FORCE_SUBST_WT"
+
+rm -rf "$FORCE_SUBST_REPO"
+
 # ---- #6077: guard-decision telemetry audit — reproduce the EXACT real-world ----
 # ---- command shapes cited as suspected false positives, against CURRENT    ----
 # ---- code.                                                                 ----

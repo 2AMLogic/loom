@@ -2169,7 +2169,7 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
+function qsplit(s, join_lines_only, multiline_ops, joins,   njoin, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
@@ -2388,6 +2388,9 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             # directly above consumed every `\\` pair), so this backslash is
             # genuinely the escape character and the newline is genuinely
             # elided by the shell.
+            # Source positions removed from the segmented view, for callers
+            # that associate lexer spans with words in that view.
+            joins[++njoin] = i
             ob_run(s, C, run, i)
             i += 2
             run = i
@@ -2709,7 +2712,8 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
 # way bash delimits a word. Returns length(s) + 1 when nothing follows the
 # assignments, including an unterminated construct (the rest of the segment is
 # then not a command).
-function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
+# With first_only set, stop just past the first assignment and its blanks.
+function skip_assign_words(s, first_only,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -2763,6 +2767,10 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
                 continue
             }
             i++
+        }
+        if (first_only) {
+            while (i <= n && (C[i] == " " || C[i] == "\t")) i++
+            return i > n ? n + 1 : i
         }
         if (i > n) return n + 1
     }
@@ -2828,8 +2836,8 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
 }
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
-function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
-    buf = qsplit(s, 0, 1)
+function cwd_qsplit(s, contseg, testseg, joins,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
+    buf = qsplit(s, 0, 1, joins)
     nl_cont_flags(buf, contseg)
     if (!index(s, "[[") && !index(s, "((")) return buf
     words = cwd_word_list_re()
@@ -3756,6 +3764,158 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
         if (B[i] == "\n") { k++; flags[k] = (W[i] == STX) }
     }
 }
+'
+
+# =============================================================================
+# LIVE SUBSTITUTION BODIES (shared, #16941) -- pcm_close() / pcm_bodies() /
+# pcm_blank().
+#
+# Where the command substitutions of a piece of shell text are and what each
+# body is: the one lexer every segment scanner needs that must not let qsplit()
+# cut a substitution body into the segments of the line around it. #15505
+# wrote these three inside resolve_primary_mutations()'s awk program for the
+# primary-checkout tier; the force-op parser needs the same answer (#16941: a
+# force op inside a substitution was never seen), so they are held here as ONE
+# awk source string, the same mechanism as _QSPLIT_AWK / _CMDPREFIX_AWK above,
+# and the two programs cannot drift.
+#
+#   pcm_close(s, i, kind, C)           position in s of the delimiter that
+#                                      closes a substitution whose body starts
+#                                      at i; 0 = unterminated in s
+#   pcm_bodies(s, mode, B, base, top)  every LIVE substitution body of s at the
+#                                      top level of s, appended to B from index
+#                                      base; returns the index of the last entry
+#   pcm_blank(t, from, to)             t with the characters from..to replaced
+#                                      by blanks (same length)
+#
+# mode: 1 = ordinary command text, 2 = expanded by the shell with quote
+# characters as DATA (an unquoted-delimiter heredoc body, an arithmetic
+# expansion). `top` is set only by a per-line scan, which keeps its quote state
+# across lines in PCM_ST. SQ and DQ are the caller's globals.
+#
+# This is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
+# =============================================================================
+_SUBSTBODIES_AWK='
+    # Position of the character that ENDS a substitution whose body starts at
+    # i: the ")" closing a "$(" (quotes tracked, parens nested), or the
+    # backquote closing an old-style span -- there the first unescaped
+    # backquote ends it and quote characters inside carry no meaning.
+    # 0 = unterminated in s.
+    # s is walked by index into C, the per-character array of s that the
+    # caller built with split(s, C, ""), passed by reference and never
+    # rebuilt here: the recursive calls below run on the same s. Not
+    # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
+    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
+        n = length(s); st = ""; dep = 0
+        while (i <= n) {
+            c = C[i]
+            if (st == SQ) { if (c == SQ) st = ""; i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (kind == "`") {
+                if (c == "`") return i
+                i++
+                continue
+            }
+            if (st == DQ) {
+                if (c == DQ) st = ""
+                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+                i++
+                continue
+            }
+            if (c == SQ) { st = SQ; i++; continue }
+            if (c == DQ) { st = DQ; i++; continue }
+            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "(") { dep++; i++; continue }
+            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+            i++
+        }
+        return 0
+    }
+
+    # Every LIVE substitution body of s at the top level of s, in TEXT order,
+    # with the heredoc openers of s interleaved at their positions:
+    #   B[k, "k"]  "b" for a substitution body, "h" for a heredoc opener
+    #   B[k, "o"]  the first character of its opener ("$", backquote, "<", ">")
+    #   B[k, "c"]  the character that closes it: ")" or a backquote
+    #   B[k, "p"]  the first character of its body
+    #   B[k, "e"]  the character that closes it, or one past the end of s when
+    #              it is unterminated there: it continues past a line break
+    #   B[k, "t"]  the body (all that is left of s when it is unterminated)
+    # A process substitution (`<( ... )`, `>( ... )`) runs its body exactly as
+    # a command substitution does, so it is collected with them (#15523).
+    # pcm_close finds each end. Entries are appended from index base (a
+    # recursive call for an arithmetic expansion must not overwrite the
+    # entries already found). Returns the number of entries.
+    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
+        n = split(s, C, ""); i = 1; ne = base   # C[i] is character i of s (#16267)
+        # Quote state carries across physical lines at the top level (a
+        # multi-line single-quoted argument); a nested scan starts clean.
+        st = (top ? PCM_ST : "")
+        while (i <= n) {
+            c = C[i]
+            if (mode == 1 && st == SQ) { if (c == SQ) st = ""; i++; continue }
+            if (mode == 1 && st == "A") {
+                # ANSI-C quoting: a backslash escapes the next character, even a quote.
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) st = ""
+                i++
+                continue
+            }
+            if (c == "\\") { i += 2; continue }
+            if (mode == 1) {
+                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
+                if (st == "" && c == SQ) { st = SQ; i++; continue }
+                if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
+                if (st == "" && c == "<" && i + 2 <= n && (C[i] C[i + 1] C[i + 2]) == "<<<") { i += 3; continue }
+                if (st == "" && c == "<" && i + 1 <= n && (C[i] C[i + 1]) == "<<") {
+                    ne++
+                    B[ne, "k"] = "h"; B[ne, "o"] = i
+                    i += 2
+                    continue
+                }
+            }
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((" \
+               && (ac = pcm_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
+                # An arithmetic expansion is not a command; a substitution
+                # nested in one is, and runs in the same cwd.
+                k0 = ne + 1
+                ne = pcm_bodies(substr(s, i + 3, ac - i - 3), 2, B, ne)
+                for (j = k0; j <= ne; j++) { B[j, "o"] += i + 2; B[j, "p"] += i + 2; B[j, "e"] += i + 2 }
+                i = ac + 2
+                continue
+            }
+            kind = ""
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { kind = ")"; pfrom = i + 2 }
+            else if (c == "`") { kind = "`"; pfrom = i + 1 }
+            else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
+            if (kind == "") { i++; continue }
+            j = pcm_close(s, pfrom, kind, C)
+            ne++
+            B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
+            B[ne, "e"] = (j == 0) ? n + 1 : j
+            B[ne, "t"] = (j == 0) ? substr(s, pfrom) : substr(s, pfrom, j - pfrom)
+            i = (j == 0) ? n + 1 : j + 1
+        }
+        if (top) PCM_ST = st
+        return ne
+    }
+
+    # t with the characters from..to replaced by blanks, built by doubling so
+    # a multi-KB single-line body stays O(log n) in mawk/BSD awk (#16138). The
+    # segment scan must not see inside a substitution body: pcm_text scans the
+    # body as text of its own, in the scope it runs in.
+    function pcm_blank(t, from, to,    out, chunk, n) {
+        if (to < from) return t
+        n = to - from + 1
+        out = ""; chunk = " "
+        while (length(out) < n) {
+            if (length(out) + length(chunk) <= n) { out = out chunk; chunk = chunk chunk }
+            else chunk = substr(chunk, 1, n - length(out))
+        }
+        return substr(t, 1, from - 1) out substr(t, to + 1)
+    }
 '
 
 # =============================================================================
@@ -5810,7 +5970,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
 parse_force_ops() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK""$_SUBSTBODIES_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -6053,44 +6213,174 @@ parse_force_ops() {
     # #7532: try the narrow cat-specific carve-out FIRST (it only ever matches
     # the exact unquoted `NAME=$(cat <file>)`/`` NAME=`cat <file>` `` shape);
     # then the #9312 realpath carve-out, then the #9312 open-ended cd
-    # carve-out; fall back to the shared match_assignword() for every other
-    # assignment, completely unchanged from before any of these issues.
+    # carve-out. For other assignments measure one complete shell word: a
+    # blank inside an expansion cannot end the prefix and start argv.
     function next_assignword_len(seg,   l) {
         l = match_cat_assignword(seg)
         if (l == 0) l = match_realpath_assignword(seg)
         if (l == 0) l = match_cdpwd_open_assignword(seg)
-        if (l == 0) l = match_assignword(seg)
+        if (l == 0 && seg ~ /^[A-Za-z_][A-Za-z0-9_]*=/) l = skip_assign_words(seg, 1) - 1
         return l
     }
-    BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd() }
-                                       # SEP is non-whitespace so bash read
-                                       # does not trim an empty cpath.
-                                       # cd_proven (#6724) tracks whether a
-                                       # same-command `cd <path>` has actually
-                                       # run — curcwd itself is seeded from
-                                       # startcwd (the hook'"'"'s own invocation
-                                       # cwd) even with NO cd at all. The bare
-                                       # `$(pwd)` carve-out no longer gates on
-                                       # this flag (#9885: curcwd == startcwd
-                                       # is already correct with no cd, not a
-                                       # guess); cd_proven is still required
-                                       # for the #7532 `$(cat <file>)`
-                                       # carve-out below, which trusts
-                                       # separately-written file CONTENT, a
-                                       # materially different trust question.
-                                       # pending_cdpwd_name
-                                       # (#9312) threads an OPEN `NAME=$(cd
-                                       # <path>` half (see
-                                       # extract_cdpwd_open()'"'"'s header
-                                       # comment) across to the very next
-                                       # segment, where its `pwd)`/`` pwd` ``
-                                       # close is expected.
-    { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END {
-        buf = cwd_qsplit(buf, contseg, testseg)
+    # ---- #16941: a substitution body is command text of its own ----
+    #
+    # A command substitution runs its body as a command, in a subshell that has
+    # the cwd in effect where the substitution appears -- bare, in double
+    # quotes, in an assignment, as an argument. The segment loop below reads a
+    # force op only where `git` is the command word of a segment, and it never
+    # had one for a force op inside a substitution:
+    #   X=$(git -C <main> reset --hard HEAD)   starts with an assignment word,
+    #                                          and no later word is a command
+    #   X="$(...)" / echo "$(...)"             one segment, commanded by
+    #                                          `X=` / `echo`
+    #   X=$(cd <main> && git reset --hard HEAD)
+    #                                          qsplit() splits at the live `&&`
+    #                                          and leaves a tail `git reset
+    #                                          --hard HEAD)` that the loop
+    #                                          judged against the cwd of the
+    #                                          LINE -- the session worktree,
+    #                                          where `protected` allows it
+    # From a `.loom-managed` worktree each of them was one `X=$(...)` away
+    # from a reset or a force-push against the main checkout, unasked.
+    #
+    # Each call keeps its own ordered body table. Only positions supplied by
+    # pcm_bodies can select a body. The x in the projected text occupies one
+    # ordinary character inside the original delimiters and has no identity.
+    function pfo_project(t, depth, at, bodies,    B, ne, k, n, copied, prefix, offset) {
+        if (depth >= PFO_MAXD || (index(t, "$(") == 0 && index(t, "`") == 0 && index(t, "<(") == 0 && index(t, ">(") == 0)) return t
+        ne = pcm_bodies(t, 1, B, 0, 0)
+        copied = 1
+        ob_reset()
+        for (k = 1; k <= ne; k++) {
+            if (B[k, "k"] != "b" || !index(B[k, "t"], "git") || B[k, "t"] !~ /--force|(^|[ \t\n])-f([ \t\n]|$)|--hard/) continue
+            prefix = substr(t, copied, B[k, "p"] - copied)
+            ob_lit(prefix); ob_lit("x")
+            offset += length(prefix) + 1
+            at[++n] = offset
+            bodies[n] = B[k, "t"]
+            copied = B[k, "e"]
+        }
+        if (!n) return t
+        ob_lit(substr(t, copied))
+        return ob_done()
+    }
+    # Scan one substitution body as command text of its own: the subshell
+    # scope the header above states. The cwd, cd_proven, the pending #9312
+    # capture and varmap are saved around the nested scan and restored after
+    # it, so only a COPY of varmap (the variables the subshell inherits) goes
+    # in and nothing the body does comes out.
+    function pfo_subscan(body, depth,    o_cwd, o_proven, o_pn, o_pp, o_bt, outer, name) {
+        if (depth >= PFO_MAXD) return
+        o_cwd = curcwd; o_proven = cd_proven
+        o_pn = pending_cdpwd_name; o_pp = pending_cdpwd_path; o_bt = _cdpwd_open_backtick
+        for (name in varmap) outer[name] = varmap[name]
+        pending_cdpwd_name = ""
+        pfo_scan(body, curcwd, depth + 1)
+        split("", varmap)
+        for (name in outer) varmap[name] = outer[name]
+        curcwd = o_cwd; cd_proven = o_proven
+        pending_cdpwd_name = o_pn; pending_cdpwd_path = o_pp; _cdpwd_open_backtick = o_bt
+    }
+
+    function pfo_cdpwd_close(seg, op, backtick) {
+        sub(/^[ \t]+/, "", seg)
+        if (op != "&&" && op != ";" && op != "\n") return 0
+        return backtick ? seg ~ /^pwd[ \t]*`"?$/ : seg ~ /^pwd[ \t]*\)"?$/
+    }
+    # Use the original spelling of a whole captured RHS for the existing
+    # path validators. A flag-like directory name may have triggered the cheap
+    # prefilter. Re-segment the spelling to preserve the original boundaries
+    # (particularly the operator before pwd); never trust a partial capture.
+    function pfo_assign(word, body,    eq, name, value, raw, parts, n, path, file, resolved) {
+        eq = index(word, "=")
+        name = substr(word, 1, eq - 1)
+        value = substr(word, eq + 1)
+        if (body ~ /^(cat|realpath|cd)[ \t]/ && (value ~ /^\$\(x\)$|^"\$\(x\)"$/ || value ~ /^`x`$|^"`x`"$/)) {
+            raw = substr(value, 1, index(value, "x") - 1) body substr(value, index(value, "x") + 1)
+            n = split(qsplit(name "=" raw), parts, "\n")
+            if (n == 1 && next_assignword_len(parts[1]) == length(parts[1])) {
+                value = substr(parts[1], eq + 1)
+            } else if (n == 2 && (path = extract_cdpwd_open(substr(parts[1], eq + 1))) != "" && pfo_cdpwd_close(parts[2], qsplit_op[1], _cdpwd_open_backtick)) {
+                resolved = resolve_cdpwd_literal(path, curcwd, home)
+            }
+        }
+        if (resolved != "") varmap[name] = resolved
+        else if (curcwd != "" && (value == "$(pwd)" || value == "\"$(pwd)\"" || value == "`pwd`" || value == "\"`pwd`\"")) varmap[name] = curcwd
+        else if (cd_proven && curcwd != "" && (file = extract_cat_file(value)) != "" && file ~ /^\// && read_cwd_capture_file(file) == curcwd) varmap[name] = curcwd
+        else if ((path = extract_realpath_path(value)) != "" && (resolved = resolve_cdpwd_literal(path, curcwd, home)) != "") varmap[name] = resolved
+        else if ((path = extract_cdpwd_open(value)) != "") {
+            pending_cdpwd_name = name
+            pending_cdpwd_path = path
+        } else if (body != "") {
+            # The projected word is only for segmentation. The output of
+            # an unproven substitution cannot establish a directory.
+            varmap[name] = AMBIG
+        } else record_assign(word)
+    }
+    # Bash expands command arguments (including declaration operands) in
+    # the incoming environment. Assignment RHSs then see earlier assignment
+    # words from this simple command. Only standalone assignments and
+    # declarations persist into the following command.
+    function pfo_expand(seg, endpos, at, bodies, first, limit, depth,
+                        decl, words, stops, capture, n, span, w, k, args, name, touched, saved) {
+        decl = sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
+        if (decl) sub(/^(-[^ \t]*[ \t]+)+/, "", seg)
+        k = first
+        while ((span = next_assignword_len(seg)) > 0) {
+            words[++n] = substr(seg, 1, span)
+            sub(/[ \t]+$/, "", words[n])
+            seg = substr(seg, span + 1)
+            while (k < limit && at[k] < endpos - length(seg)) k++
+            stops[n] = k
+            if (k > first && (n == 1 || k > stops[n-1])) capture[n] = bodies[k-1]
+        }
+        args = k
+        # Evaluate argv while temporary prefix bindings are still absent.
+        for (k = (decl ? first : args); k < limit; k++) pfo_subscan(bodies[k], depth)
+        if (!decl) {
+            k = first
+            # Overlay only bindings a later RHS needs. Restore them before
+            # committing persistent bindings with the usual ambiguity rules.
+            for (w = 1; k < args; w++) {
+                while (k < stops[w]) pfo_subscan(bodies[k++], depth)
+                if (k == args) break
+                name = substr(words[w], 1, index(words[w], "=") - 1)
+                if (!(name in touched) && name in varmap) saved[name] = varmap[name]
+                touched[name] = 1
+                delete varmap[name]
+                pfo_assign(words[w], capture[w])
+            }
+            for (name in touched) {
+                delete varmap[name]
+                if (name in saved) varmap[name] = saved[name]
+            }
+        }
+        if (decl || seg == "") for (w = 1; w <= n; w++) pfo_assign(words[w], capture[w])
+        return seg
+    }
+
+    function pfo_scan(text, cw, depth,    buf, contseg, testseg, ops, nops, n, segs, i, seg, at, bodies, joins, joined, start, endpos, first, cursor, resolved, m, toks, cdk, ci, cdtok, cdunq, cdresolved, cdarg, cdclass, cpath, k, t, craw, cunq, cresolved, subcmd, headcpath, force, np, pos, j, rs, p, hard, rt) {
+        buf = cwd_qsplit(pfo_project(text, depth, at, bodies), contseg, testseg, joins)
         n = split(buf, segs, "\n")
+        # Convert body offsets to the joined text, then walk them once in
+        # segment order. A continued line loses both the backslash and newline.
+        for (k = 1; k in at; k++) {
+            while (((joined + 1) in joins) && joins[joined+1] < at[k]) joined++
+            at[k] -= 2 * joined
+        }
+        nops = qsplit_nops
+        for (i = 1; i <= nops; i++) ops[i] = qsplit_op[i]
+        curcwd = cw
+        start = cursor = 1
         for (i = 1; i <= n; i++) {
-            if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
+            endpos = start + length(segs[i])
+            start = endpos + (ops[i] == "quoted-newline" ? 1 : length(ops[i]))
+            first = cursor
+            while ((cursor in at) && at[cursor] < endpos) cursor++
+            if (i > 1 && ops[i - 1] == "quoted-newline") {
+                for (k = first; k < cursor; k++) pfo_subscan(bodies[k], depth)
+                continue
+            }
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
@@ -6108,26 +6398,9 @@ parse_force_ops() {
             # (fail closed -- never guessed) and falls through to this
             # segment'"'"'s own normal processing.
             if (pending_cdpwd_name != "") {
-                _cdpwd_closed = 0
-                if (_cdpwd_open_backtick) {
-                    if (match(seg, /^pwd[ \t]*`/)) {
-                        _cdpwd_rest = substr(seg, RSTART + RLENGTH)
-                        if (_cdpwd_rest == "" || _cdpwd_rest == DQ) _cdpwd_closed = 1
-                    }
-                } else {
-                    if (match(seg, /^pwd[ \t]*\)/)) {
-                        _cdpwd_rest = substr(seg, RSTART + RLENGTH)
-                        if (_cdpwd_rest == "" || _cdpwd_rest == DQ) _cdpwd_closed = 1
-                    }
-                }
-                # #9405: only a `&&`/`;` split or a command newline runs
-                # `pwd` in the cd'"'"'d shell. `|`/`&` run each side in its own
-                # subshell and `||` skips `pwd` -- abandon unresolved (ask).
-                op = qsplit_op[i - 1]
-                if (op != "&&" && op != ";" && op != "\n") _cdpwd_closed = 0
-                if (_cdpwd_closed) {
-                    _cdpwd_resolved = resolve_cdpwd_literal(pending_cdpwd_path, curcwd, home)
-                    if (_cdpwd_resolved != "") varmap[pending_cdpwd_name] = _cdpwd_resolved
+                if (pfo_cdpwd_close(seg, ops[i - 1], _cdpwd_open_backtick)) {
+                    resolved = resolve_cdpwd_literal(pending_cdpwd_path, curcwd, home)
+                    if (resolved != "") varmap[pending_cdpwd_name] = resolved
                     pending_cdpwd_name = ""
                     continue
                 }
@@ -6135,88 +6408,7 @@ parse_force_ops() {
                 varmap[pending_cdpwd_name] = AMBIG
                 pending_cdpwd_name = ""
             }
-            # Record any `NAME=value` assignment(s) leading this segment into
-            # varmap for LATER segments'"'"' -C/cd resolve_var() lookups (#6152) —
-            # mirrors extract_write_targets()'"'"'s identical assignment scan
-            # (see its header comment for the full recognized-shape list and
-            # the conflicting-assignment poison rule). Consuming the
-            # assignment prefix never hides a real `cd`/`git` command in the
-            # same segment (the `A=1 cmd …` env-prefix shape) — whatever
-            # remains after the assignment words keeps flowing into the
-            # existing dispatch below.
-            if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
-                sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
-                while (seg ~ /^-/) {
-                    if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
-                }
-            }
-            while ((_alen = next_assignword_len(seg)) > 0) {
-                assignword = substr(seg, 1, _alen)
-                seg = substr(seg, _alen + 1)
-                sub(/[ \t]+$/, "", assignword)
-                # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
-                # NAME="`pwd`" -- trust curcwd instead of letting
-                # record_assign() store the un-evaluable substitution text
-                # (see the header comment above for the full rationale and
-                # the narrow scope: pwd only, never for a single-quoted
-                # literal). curcwd is ALWAYS correct here whether or not a
-                # same-command `cd` actually ran: it is seeded from startcwd
-                # (the hook'"'"'s own already-trusted invocation cwd, #9885) and
-                # only ever advanced by a real `cd` segment in THIS loop, so
-                # a bare, argument-less `pwd` evaluated before any such `cd`
-                # is -- by definition, not a guess -- startcwd itself; no
-                # cd_proven gate is needed (unlike #7532'"'"'s cat-file carve-out
-                # below, which trusts separately-written file CONTENT rather
-                # than curcwd itself, and so keeps requiring a proven `cd`).
-                pwdeq = index(assignword, "=")
-                pwdname = substr(assignword, 1, pwdeq - 1)
-                pwdval = substr(assignword, pwdeq + 1)
-                if (curcwd != "" && (pwdval == "$(pwd)" || pwdval == "\"$(pwd)\"" || pwdval == "`pwd`" || pwdval == "\"`pwd`\"")) {
-                    varmap[pwdname] = curcwd
-                } else if (cd_proven && curcwd != "" && (catfile = extract_cat_file(pwdval)) != "" && catfile ~ /^\// && read_cwd_capture_file(catfile) == curcwd) {
-                    # #7532: NAME=$(cat <file>) / NAME=`cat <file>` -- <file>
-                    # is read off disk RIGHT NOW and its (first-line) content
-                    # compared verbatim against the same-command proven
-                    # curcwd; only an EXACT match resolves varmap[NAME] =
-                    # curcwd, see the header comment above parse_force_ops()
-                    # for the full rationale and narrow scope.
-                    varmap[pwdname] = curcwd
-                } else if ((cdpwdpath = extract_realpath_path(pwdval)) != "") {
-                    # #9312: NAME=$(realpath <literal-path>) -- SELF-CONTAINED
-                    # cwd capture (no internal shell separator, so qsplit()
-                    # never splits it -- unlike the `cd <path> && pwd` shape
-                    # just below), no cd_proven gate needed (see the header
-                    # comment above parse_force_ops() for the full rationale).
-                    # Resolve the extracted literal against curcwd exactly
-                    # like a literal `cd <literal-path>` argument does a few
-                    # hundred lines below; an unresolvable join (relative
-                    # literal, no curcwd yet) falls through to record_assign()
-                    # unresolved, same fail-toward-asking default as
-                    # everywhere else in this scan.
-                    cdpwdresolved = resolve_cdpwd_literal(cdpwdpath, curcwd, home)
-                    if (cdpwdresolved != "") {
-                        varmap[pwdname] = cdpwdresolved
-                    } else {
-                        record_assign(assignword)
-                    }
-                } else if ((cdpwdpath = extract_cdpwd_open(pwdval)) != "") {
-                    # #9312: NAME=$(cd <literal-path> && pwd) / `` `cd
-                    # <literal-path> && pwd` `` -- this is the OPEN half only
-                    # (qsplit() has already split this segment right before
-                    # the live `&&`, see extract_cdpwd_open()'"'"'s header
-                    # comment); do not resolve yet -- thread it to the very
-                    # next segment via pending_cdpwd_name/pending_cdpwd_path,
-                    # where the matching `pwd)`/`` pwd` `` close (checked at
-                    # the top of this per-segment loop, above) actually
-                    # resolves it into varmap. If that close never arrives
-                    # (any other shape), the pending capture is simply
-                    # abandoned there -- fail closed, never guessed.
-                    pending_cdpwd_name = pwdname
-                    pending_cdpwd_path = cdpwdpath
-                } else {
-                    record_assign(assignword)
-                }
-            }
+            seg = pfo_expand(seg, endpos, at, bodies, first, cursor, depth)
             if (seg == "") continue
             m = split(seg, toks, /[ \t]+/)
             if (m == 0) continue
@@ -6299,7 +6491,7 @@ parse_force_ops() {
             if (subcmd == "push") {
                 force = 0
                 np = 0
-                # pos is a file-global awk array; clear it per segment
+                # pos is an array of one pfo_scan() call; clear it per segment
                 # (portable — split with an empty string empties the array) so
                 # refspecs from a prior segment cannot leak into this one now
                 # that we read every positional slot, not just pos[2].
@@ -6362,7 +6554,34 @@ parse_force_ops() {
                 }
             }
         }
-    }'
+    }
+
+    BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd(); PFO_MAXD = 8 }
+                                       # SEP is non-whitespace so bash read
+                                       # does not trim an empty cpath.
+                                       # cd_proven (#6724) tracks whether a
+                                       # same-command `cd <path>` has actually
+                                       # run — curcwd itself is seeded from
+                                       # startcwd (the hook'"'"'s own invocation
+                                       # cwd) even with NO cd at all. The bare
+                                       # `$(pwd)` carve-out no longer gates on
+                                       # this flag (#9885: curcwd == startcwd
+                                       # is already correct with no cd, not a
+                                       # guess); cd_proven is still required
+                                       # for the #7532 `$(cat <file>)`
+                                       # carve-out below, which trusts
+                                       # separately-written file CONTENT, a
+                                       # materially different trust question.
+                                       # pending_cdpwd_name
+                                       # (#9312) threads an OPEN `NAME=$(cd
+                                       # <path>` half (see
+                                       # extract_cdpwd_open()'"'"'s header
+                                       # comment) across to the very next
+                                       # segment, where its `pwd)`/`` pwd` ``
+                                       # close is expected.
+
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END { pfo_scan(buf, startcwd, 0) }'
 }
 
 # resolve_stash_cwd() — thread a `cd <dir> &&` prefix through $CWD resolution
@@ -6603,7 +6822,7 @@ resolve_primary_mutations() {
     # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
         awk -v startcwd="$2" -v home="$HOME" \
-        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
+        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK""$_SUBSTBODIES_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -6614,43 +6833,8 @@ resolve_primary_mutations() {
     #      a heredoc with an unquoted delimiter, or an arithmetic expansion
     # depth counts substitution nesting and is bounded by PCM_MAXD.
 
-    # Position of the character that ENDS a substitution whose body starts at
-    # i: the ")" closing a "$(" (quotes tracked, parens nested), or the
-    # backquote closing an old-style span -- there the first unescaped
-    # backquote ends it and quote characters inside carry no meaning.
-    # 0 = unterminated in s.
-    # s is walked by index into C, the per-character array of s that the
-    # caller built with split(s, C, ""), passed by reference and never
-    # rebuilt here: the recursive calls below run on the same s. Not
-    # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
-    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
-        n = length(s); st = ""; dep = 0
-        while (i <= n) {
-            c = C[i]
-            if (st == SQ) { if (c == SQ) st = ""; i++; continue }
-            if (c == "\\") { i += 2; continue }
-            if (kind == "`") {
-                if (c == "`") return i
-                i++
-                continue
-            }
-            if (st == DQ) {
-                if (c == DQ) st = ""
-                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-                i++
-                continue
-            }
-            if (c == SQ) { st = SQ; i++; continue }
-            if (c == DQ) { st = DQ; i++; continue }
-            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "(") { dep++; i++; continue }
-            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
-            i++
-        }
-        return 0
-    }
+    # pcm_close() / pcm_bodies() / pcm_blank() are the shared
+    # _SUBSTBODIES_AWK string, appended to this program since #16941.
 
     # Queue, for the lines that follow, the heredoc whose opener starts at the
     # head of t (`<<` or `<<-`). The delimiter is the whole shell word: any
@@ -6691,89 +6875,6 @@ resolve_primary_mutations() {
         PCM_HDW[PCM_HDN] = w
         PCM_HDD[PCM_HDN] = dash
         PCM_HDQ[PCM_HDN] = q
-    }
-
-    # Every LIVE substitution body of s at the top level of s, in TEXT order,
-    # with the heredoc openers of s interleaved at their positions:
-    #   B[k, "k"]  "b" for a substitution body, "h" for a heredoc opener
-    #   B[k, "o"]  the first character of its opener ("$", backquote, "<", ">")
-    #   B[k, "c"]  the character that closes it: ")" or a backquote
-    #   B[k, "p"]  the first character of its body
-    #   B[k, "e"]  the character that closes it, or one past the end of s when
-    #              it is unterminated there: it continues past a line break
-    #   B[k, "t"]  the body (all that is left of s when it is unterminated)
-    # A process substitution (`<( ... )`, `>( ... )`) runs its body exactly as
-    # a command substitution does, so it is collected with them (#15523).
-    # pcm_close finds each end. Entries are appended from index base (a
-    # recursive call for an arithmetic expansion must not overwrite the
-    # entries already found). Returns the number of entries.
-    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
-        n = split(s, C, ""); i = 1; ne = base   # C[i] is character i of s (#16267)
-        # Quote state carries across physical lines at the top level (a
-        # multi-line single-quoted argument); a nested scan starts clean.
-        st = (top ? PCM_ST : "")
-        while (i <= n) {
-            c = C[i]
-            if (mode == 1 && st == SQ) { if (c == SQ) st = ""; i++; continue }
-            if (mode == 1 && st == "A") {
-                # ANSI-C quoting: a backslash escapes the next character, even a quote.
-                if (c == "\\") { i += 2; continue }
-                if (c == SQ) st = ""
-                i++
-                continue
-            }
-            if (c == "\\") { i += 2; continue }
-            if (mode == 1) {
-                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
-                if (st == "" && c == SQ) { st = SQ; i++; continue }
-                if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
-                if (st == "" && c == "<" && i + 2 <= n && (C[i] C[i + 1] C[i + 2]) == "<<<") { i += 3; continue }
-                if (st == "" && c == "<" && i + 1 <= n && (C[i] C[i + 1]) == "<<") {
-                    ne++
-                    B[ne, "k"] = "h"; B[ne, "o"] = i
-                    i += 2
-                    continue
-                }
-            }
-            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((" \
-               && (ac = pcm_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
-                # An arithmetic expansion is not a command; a substitution
-                # nested in one is, and runs in the same cwd.
-                k0 = ne + 1
-                ne = pcm_bodies(substr(s, i + 3, ac - i - 3), 2, B, ne)
-                for (j = k0; j <= ne; j++) { B[j, "o"] += i + 2; B[j, "p"] += i + 2; B[j, "e"] += i + 2 }
-                i = ac + 2
-                continue
-            }
-            kind = ""
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { kind = ")"; pfrom = i + 2 }
-            else if (c == "`") { kind = "`"; pfrom = i + 1 }
-            else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
-            if (kind == "") { i++; continue }
-            j = pcm_close(s, pfrom, kind, C)
-            ne++
-            B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
-            B[ne, "e"] = (j == 0) ? n + 1 : j
-            B[ne, "t"] = (j == 0) ? substr(s, pfrom) : substr(s, pfrom, j - pfrom)
-            i = (j == 0) ? n + 1 : j + 1
-        }
-        if (top) PCM_ST = st
-        return ne
-    }
-
-    # t with the characters from..to replaced by blanks, built by doubling so
-    # a multi-KB single-line body stays O(log n) in mawk/BSD awk (#16138). The
-    # segment scan must not see inside a substitution body: pcm_text scans the
-    # body as text of its own, in the scope it runs in.
-    function pcm_blank(t, from, to,    out, chunk, n) {
-        if (to < from) return t
-        n = to - from + 1
-        out = ""; chunk = " "
-        while (length(out) < n) {
-            if (length(out) + length(chunk) <= n) { out = out chunk; chunk = chunk chunk }
-            else chunk = substr(chunk, 1, n - length(out))
-        }
-        return substr(t, 1, from - 1) out substr(t, to + 1)
     }
 
     # Trim leading and trailing spaces/tabs by walking from the ends. An
