@@ -275,6 +275,7 @@ test-claude-wrapper-proxy-rotation.sh
 test-sync-labels-repo-flag.sh
 test-sync-labels-write-failures.sh
 test-verdict-staleness-guard.sh
+test-verify-install-newline-paths.sh
 test-verify-install-scope.sh
 test-verify-install-scope-tmpfail.sh
 test-version-bump-notify-failure.sh
