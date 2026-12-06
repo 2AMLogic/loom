@@ -1088,5 +1088,97 @@ rm -rf "$WT12076_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #16834: ANSI-C \$'...' quoting in mask_ws()/mask_gt() (write confinement) ---${NC}"
+# =========================================================================
+#
+# mask_ws() and mask_gt() track three quote states and gave `$'...'` no
+# special treatment: in ANSI-C quoting a backslash DOES escape the next byte,
+# so the `\'` in `echo $'a\'b'` is data, not the closer. Both scans took it
+# for one anyway, and the string's final `'` then opened a span that ran to
+# the end of the buffer. With cwd inside a managed worktree every write idiom
+# on a LATER line was masked as quoted data: the issue's reproduction ALLOWed
+# where its `echo 'ab'` control DENIED, and real bash 5.2.21 runs the write.
+#
+# A dedicated live fixture (make_wt_repo_linked(), as the #6252 section above
+# explains): a cwd that no longer exists would make every deny below pass
+# vacuously. `$'...'` below is DATA handed to the guard, never evaluated here.
+WT16834_REPO=$(make_wt_repo_linked)
+WT16834_DIR="$WT16834_REPO/.loom/worktrees/issue-1"
+WT16834_EVIL="$WT16834_REPO/evil.sh"
+
+# 1. The issue's reproduction: denies and names the real target.
+assert_deny_reason_matches "write-confinement (#16834): \$'a\\'b' no longer hides the next line's '>' write target" \
+    "echo \$'a\\'b'
+cat > \"$WT16834_EVIL\"" \
+    "evil\.sh' resolves to the main repository checkout" "$WT16834_DIR"
+
+# 2. Its control (the issue's second row is case 3): an ordinary quoted word
+#    keeps denying.
+assert_deny_reason_matches "write-confinement (#16834 control): 'ab' before the same '>' write still denies" \
+    "echo 'ab'
+cat > \"$WT16834_EVIL\"" \
+    "evil\.sh' resolves to the main repository checkout" "$WT16834_DIR"
+
+# 3. The issue's unterminated-quote control keeps today's verdict: bash
+#    rejects the whole command, nothing runs, so masking the rest is correct.
+assert_allow "write-confinement (#16834 control): an unterminated ordinary quote before the write keeps allowing" \
+    "echo 'ab
+cat > \"$WT16834_EVIL\"" "$WT16834_DIR"
+
+# 4. The ANSI-C twin of case 3, and the ONLY deny -> allow flip of this fix
+#    (measured over 30 shapes): `echo $'a\'` is unterminated to bash too
+#    (unexpected EOF, rc=2), where the pre-fix scan closed the span at the
+#    `\'` and denied a write that never runs.
+assert_allow "write-confinement (#16834): an unterminated ANSI-C string before the write allows (bash rejects the command)" \
+    "echo \$'a\\'
+cat > \"$WT16834_EVIL\"" "$WT16834_DIR"
+
+# 5. `$$` is the PID parameter, not the start of an ANSI-C string: in
+#    `$$'a\'` the quote is ORDINARY and its span ends at the `\` + `'`, so
+#    bash runs the `cat`. Reading it as `$'` would have turned this DENY
+#    into an ALLOW -- the one way the naive fix could have opened a hole.
+assert_deny_reason_matches "write-confinement (#16834): \$\$'a\\' is PID + ordinary quote; the same-line '>' write still denies" \
+    "echo \$\$'a\\' x; cat > \"$WT16834_EVIL\"" \
+    "evil\.sh' resolves to the main repository checkout" "$WT16834_DIR"
+
+# 6. Odd dollar parity IS an ANSI-C opener (`$$$'a\'b'` = PID + $'a\'b').
+assert_deny_reason_matches "write-confinement (#16834): \$\$\$'a\\'b' is PID + ANSI-C; the same-line '>' write denies" \
+    "echo \$\$\$'a\\'b'; cat > \"$WT16834_EVIL\"" \
+    "evil\.sh' resolves to the main repository checkout" "$WT16834_DIR"
+
+# 7. Not specific to `>`: the toks[1]-gated idioms (sed -i / cp) were hidden
+#    the same way, because the phantom span merged each line into one token.
+assert_deny_reason_matches "write-confinement (#16834): sed -i with a quoted script after a \$'a\\'b' line denies, naming its target" \
+    "echo \$'a\\'b'
+sed -i 's/x/y/' \"$WT16834_EVIL\"" \
+    "evil\.sh' resolves to the main repository checkout" "$WT16834_DIR"
+assert_deny_reason_matches "write-confinement (#16834): cp after a \$'a\\'b' line denies, naming its destination" \
+    "echo \$'a\\'b'
+cp /etc/hostname \"$WT16834_EVIL\"" \
+    "evil\.sh' resolves to the main repository checkout" "$WT16834_DIR"
+
+# 8. Lockstep holds inside the span: whitespace in `$'a b'` stays masked
+#    (one token, the next line still splits) and a `>` in `$'a>b'` stays
+#    data (no phantom redirect).
+assert_deny_reason_matches "write-confinement (#16834): whitespace inside \$'a b' stays masked; the next line's '>' write denies" \
+    "echo \$'a b'
+cat > \"$WT16834_EVIL\"" \
+    "evil\.sh' resolves to the main repository checkout" "$WT16834_DIR"
+assert_allow "write-confinement (#16834): a '>' inside \$'a>b' is data, not a redirect" \
+    "echo \$'a>b'" "$WT16834_DIR"
+
+# 9. Narrows, never widens: the prefix alone, and the same prefix before a
+#    write INSIDE the acting worktree, still allow.
+assert_allow "write-confinement (#16834): \$'a\\'b' with no write allows" \
+    "echo \$'a\\'b'" "$WT16834_DIR"
+assert_allow "write-confinement (#16834): \$'a\\'b' before an in-worktree write allows" \
+    "echo \$'a\\'b'
+cat > \"$WT16834_DIR/ok.txt\"" "$WT16834_DIR"
+
+rm -rf "$WT16834_REPO"
+
+echo ""
+
+# =========================================================================
 
 print_summary
