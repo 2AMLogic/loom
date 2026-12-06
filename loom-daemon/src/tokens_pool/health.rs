@@ -298,15 +298,8 @@ impl AccountHealth {
         if let Some(primary) = self.primary_hold().filter(keep) {
             self.overlapping_holds.push(primary);
         }
-        if let Some(i) = self.longest_overlap().filter(|&i| {
-            let until = self.overlapping_holds[i].until;
-            until > hold.until || (until == hold.until && !prefer_new_on_tie)
-        }) {
-            let primary = std::mem::replace(&mut self.overlapping_holds[i], hold);
-            self.set_primary_hold(primary);
-        } else {
-            self.set_primary_hold(hold);
-        }
+        self.set_primary_hold(hold);
+        self.promote_longest_overlap(!prefer_new_on_tie);
         if self.provider != AccountProvider::Codex {
             self.overlapping_holds.clear();
         }
@@ -388,6 +381,20 @@ impl AccountHealth {
             .enumerate()
             .max_by_key(|(_, h)| (h.until, h.learned_at))
             .map(|(i, _)| i)
+    }
+
+    fn promote_longest_overlap(&mut self, prefer_overlap_on_tie: bool) {
+        let Some(i) = self.longest_overlap() else {
+            return;
+        };
+        let Some(primary) = self.primary_hold() else {
+            return;
+        };
+        let other = &mut self.overlapping_holds[i];
+        if other.until > primary.until || (other.until == primary.until && prefer_overlap_on_tie) {
+            let longer = std::mem::replace(other, primary);
+            self.set_primary_hold(longer);
+        }
     }
 
     fn release_plan_hold(&mut self, observed_at: u64, provenance: &str, now: u64) -> bool {
@@ -639,7 +646,7 @@ fn read_state(workspace: &Path) -> Result<HealthFile> {
     if !path.exists() {
         return Ok(HealthFile::default());
     }
-    let state: HealthFile = serde_json::from_slice(
+    let mut state: HealthFile = serde_json::from_slice(
         &fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?,
     )
     .with_context(|| format!("malformed provider health state {}", path.display()))?;
@@ -651,7 +658,9 @@ fn read_state(workspace: &Path) -> Result<HealthFile> {
         );
     }
     let mut ids = HashSet::new();
-    for account in &state.accounts {
+    for account in &mut state.accounts {
+        // Older rows may have a longer session restriction behind a shortened plan hold.
+        account.promote_longest_overlap(false);
         if account.name.is_empty() || !ids.insert(account.id()) {
             bail!("invalid or duplicate account in provider health state");
         }
@@ -988,13 +997,7 @@ pub fn record_terminal_for_class_with_reset_at(
                 }
                 // A local terminal can replace even a same-reason deadline
                 // with a shorter one. Keep the longest remaining restriction visible.
-                if let Some(i) = entry
-                    .longest_overlap()
-                    .filter(|&i| entry.overlapping_holds[i].until > new.until)
-                {
-                    let longer = std::mem::replace(&mut entry.overlapping_holds[i], new);
-                    entry.set_primary_hold(longer);
-                }
+                entry.promote_longest_overlap(false);
             } else {
                 entry.overlapping_holds.clear();
             }

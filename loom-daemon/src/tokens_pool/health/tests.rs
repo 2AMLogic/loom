@@ -2262,6 +2262,28 @@ fn a_pending_workspace_clear_cannot_extend_a_post_release_hold() {
     assert_eq!(live_codex_holds(stale.path(), 601).unwrap(), [session]);
 }
 
+/// Older versions wrote the shorter plan deadline in the primary fields.
+#[test]
+fn selection_honors_a_longer_session_limit_already_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join(".loom")).unwrap();
+    let path = state_path(root.path());
+    let bytes = br#"{"version":1,"accounts":[{
+        "provider":"codex","name":"seat","reason":"plan_exhausted","cooldown_until":600,
+        "updated_at":180,"signal_provenance":"fleet-heartbeat","quota_released_at":150,
+        "overlapping_holds":[{"reason":"session_limit","until":1200,"learned_at":110,"provenance":"dispatch"}]
+    }]}"#;
+    fs::write(&path, bytes).unwrap();
+    let entry = account_health(root.path(), &codex_id("seat"))
+        .unwrap()
+        .unwrap();
+    assert_eq!((entry.reason, entry.cooldown_until), (HealthReason::SessionLimit, Some(1200)));
+    assert_eq!((entry.updated_at, entry.signal_provenance.as_str()), (110, "dispatch"));
+    assert!(!entry.is_eligible_at(601));
+    assert!(entry.is_eligible_at(1200));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
 #[test]
 fn worker_round_trip_preserves_each_reason_through_a_plan_release() {
     let a = tempfile::tempdir().unwrap();
