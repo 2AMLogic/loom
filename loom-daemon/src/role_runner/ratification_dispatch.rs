@@ -32,7 +32,7 @@
 //! A key session is a role-runner invocation: it opens its own
 //! `loom.role_attempt` root and a `loom.runtime.run` span. The lane is no
 //! tick, so nothing closed it, and every session reached the store with no
-//! usage record of either kind. [`close_session`] closes each one right after
+//! usage record of either kind. `close_session` closes each one right after
 //! its invocation, before the next key reuses the runner: the
 //! `role_tick.outcome` record and the usage or `usage_missing` span on the
 //! session's own trace.
@@ -299,7 +299,7 @@ pub fn strip_prompt_echo(output: &str, prompt: &str) -> String {
 /// instruction repo's, decides the market constraint); `pr_ref` is the only
 /// text the two prompts share. All selected sessions run before the caller
 /// posts any marker, so one key's result is never context for the other.
-/// Each session's telemetry is closed as it ends ([`close_session`], #15911),
+/// Each session's telemetry is closed as it ends (`close_session`, #15911),
 /// before the next key reuses the runner.
 pub fn dispatch(
     ee: Option<&Pin>,
