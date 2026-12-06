@@ -377,7 +377,9 @@ fn a_new_head_is_read_again() {
     let pushed = "c".repeat(40);
     forge.open(1, &pushed, request(), vec![]);
     let pass = bench.pass(&forge, &mut r, mins(10));
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    // The comment history once for selection and once more right before
+    // each of the two markers is posted (#16859).
+    assert_eq!(forge.take_reads(), (vec![1], vec![1, 1, 1]));
     assert_eq!(pass.results.len(), 1, "the new head is selected");
     assert_eq!(bench.kept(), 1, "the old head's verdict is dropped");
 
@@ -411,7 +413,11 @@ fn a_retargeted_base_is_read_again_at_the_same_head() {
         ]),
     );
     let pass = bench.pass(&forge, &mut r, mins(10));
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]), "the same head, another base");
+    assert_eq!(
+        forge.take_reads(),
+        (vec![1], vec![1, 1, 1]),
+        "the same head, another base; the comments again before each post"
+    );
     assert_eq!(pass.results.len(), 1, "selected on the base it now targets");
     assert_eq!(bench.kept(), 1, "the `main` verdict is dropped once it is no longer listed");
 
@@ -568,7 +574,8 @@ fn posted_keys_settle_only_once_they_are_read_back() {
     let pass = bench.pass(&forge, &mut r, mins(0));
     assert_eq!(pass.results.len(), 1);
     assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    // Selection's read, then one right before each marker is posted (#16859).
+    assert_eq!(forge.take_reads(), (vec![1], vec![1, 1, 1]));
 
     // The pass that posted the markers kept nothing about them: the next
     // one reads the history and finds both keys.
