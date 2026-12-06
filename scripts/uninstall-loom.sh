@@ -418,12 +418,14 @@ fi
 
 if [[ "$USE_MANIFEST" == "true" ]]; then
   # ── Manifest-based removal (new path) ──────────────────────────────────
-  # Parse the installed_files array into one repo-relative path per line (jq,
-  # or an awk fallback). Issue #16391: the helper reads the array up to its OWN
-  # closing bracket, so a sibling "installed_links" array can never be mistaken
-  # for the file list -- the old `grep -o '\[.*\]'` was greedy to the LAST "]"
-  # and swallowed the link objects whenever both fields were present.
-  INSTALLED_LIST="$(_parse_installed_files "$METADATA_FILE")"
+  # Parse the installed_files array into exact repo-relative paths on a
+  # NUL-delimited stream (jq, python3 or a structural awk parser -- the same
+  # reader verify-install.sh uses, #16787; a path is read whole whatever
+  # brackets, quotes or newlines it contains). Issue #16391: the helper reads
+  # the array up to its OWN closing bracket, so a sibling "installed_links"
+  # array can never be mistaken for the file list -- the old `grep -o '\[.*\]'`
+  # was greedy to the LAST "]" and swallowed the link objects whenever both
+  # fields were present.
 
   # Issue #3492: compute the current Loom ownership boundary once. Every
   # manifest entry below is intersected against it; paths the previous
@@ -435,9 +437,7 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
   PRESERVED_NOT_OWNED=()
   PRESERVED_DECLARED=()
 
-  while IFS= read -r file_path; do
-    # Trim whitespace and quotes
-    file_path=$(echo "$file_path" | sed 's/^[[:space:]]*"//;s/"[[:space:]]*$//')
+  while IFS= read -r -d '' file_path; do
     [[ -z "$file_path" ]] && continue
 
     # CLAUDE.md and AGENTS.md get smart removal (step 6), not direct removal
@@ -520,7 +520,7 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
     if [[ ! -L "$TARGET_PATH/$file_path" && -f "$TARGET_PATH/$file_path" ]]; then
       REMOVE_FILES+=("$file_path")
     fi
-  done <<< "$INSTALLED_LIST"
+  done < <(_parse_installed_files "$METADATA_FILE")
 
   if (( ${#LINKED_SKIPPED[@]} > 0 )); then
     info "${#LINKED_SKIPPED[@]} installed_files entries sit behind a symlinked Loom directory (linked install); the link is unlinked instead and its target is left untouched"
@@ -528,7 +528,7 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
 
   # Linked install (#16391): every managed directory symlink the previous
   # install recorded is unlinked in Step 5 -- live or dangling.
-  while IFS=$'\t' read -r link_path _; do
+  while IFS= read -r -d '' link_path && IFS= read -r -d '' _; do
     _queue_remove_link "$link_path"
   done < <(_parse_installed_links "$METADATA_FILE")
 
