@@ -43,7 +43,7 @@
 
 use std::path::Path;
 
-use super::capture::{StepEnd, StepOutcomeClass, StepOutcomeLine};
+use super::capture::{SectionOutcome, StepEnd, StepOutcomeClass, StepOutcomeLine};
 use super::ended::ProviderRefusal;
 use crate::observability::lifecycle::{self, roll_interruption, RoleFailure};
 use crate::observability::step_verdict::Projection;
@@ -155,7 +155,9 @@ pub(crate) fn step_failure(
 /// trace-only reader recovers it; the raw line class below is unchanged, so
 /// a posted verdict that survived a missing line reads `class=none` with its
 /// verdict beside it. `None` for any other role, or a Judge step whose
-/// projection is not a verdict. Pure.
+/// projection is not a verdict. `escalation` (#16802) marks a Builder step
+/// that was escalated to Codex with `loom.role_draw.escalated*`, so a reader
+/// scores escalated runs by result from the span alone. Pure.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sweep_close(
@@ -171,6 +173,8 @@ pub(crate) fn sweep_close(
     provider_refusal: Option<ProviderRefusal>,
     post: Option<PostState>,
     verdict: Option<&Projection>,
+    champion: Option<&SectionOutcome>,
+    escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
 ) -> (String, TraceAttributes) {
     let (result, _) = crate::role_tick_telemetry::classify(outcome);
     let result = crate::role_tick_telemetry::result_label(result);
@@ -181,11 +185,21 @@ pub(crate) fn sweep_close(
             runtime.to_owned(),
         );
     }
-    let (outcome_class, outcome_reason) =
-        line.map_or(("none", ""), |l| (l.class.as_str(), l.reason.as_str()));
+    // #16720: a Champion step writes no `LOOM_STEP_OUTCOME` line; its
+    // `CHAMPION-STEP` outcome, the one its captain release folds, stands in
+    // here, with the bounded gate a `requeued` / `skipped` stop named.
+    let champion = champion.filter(|_| line.is_none());
+    let (outcome_class, outcome_reason) = match (line, champion) {
+        (Some(l), _) => (l.class.as_str(), l.reason.as_str()),
+        (None, Some(c)) => (c.outcome.class.as_str(), c.outcome.reason.as_str()),
+        (None, None) => ("none", ""),
+    };
     close.insert("loom.step.outcome.class".into(), outcome_class.to_owned());
     if !outcome_reason.is_empty() {
         close.insert("loom.step.outcome.reason".into(), outcome_reason.to_owned());
+    }
+    if let Some(gate) = champion.and_then(|c| c.gate.as_deref()) {
+        close.insert("loom.step.outcome.gate".into(), gate.to_owned());
     }
     if let (Some(l), Some(post)) = (line, post.filter(|_| provider_refusal.is_none())) {
         close.insert("loom.step.outcome.agrees".into(), outcome_agrees(l, post).to_string());
@@ -219,6 +233,9 @@ pub(crate) fn sweep_close(
         close.extend(step_failure(end, line, pr_number, provider_refusal).attributes());
     } else if let StepEnd::Exited(Some(code)) = end {
         close.insert(lifecycle::EXIT_CODE.into(), code.to_string());
+    }
+    if let Some(escalation) = escalation {
+        close.extend(lifecycle::role_draw::escalation_attributes(escalation));
     }
     (result, close)
 }

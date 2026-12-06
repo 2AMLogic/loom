@@ -408,6 +408,45 @@ fn a_ci_pending_noop_takes_the_short_window() {
     assert_eq!(rec.cooling_until, Some(now + chrono::Duration::hours(1)));
 }
 
+/// #16588: a Champion merge stop that names `reason=broker_unavailable` — on
+/// either stop word — parses to that typed token: a no-write stop (kept with
+/// no post-state to read), an external wait (the short window, never a
+/// repeat-cap run, never the no-op hour), and a spawn refused for it cools
+/// the pair the same way. Any other `reason=` on the same word is untouched.
+#[test]
+fn a_broker_unavailable_stop_is_typed_uncharged_and_short_cooled() {
+    let cfg = LedgerConfig::default();
+    let typed = out(OutcomeClass::Noop, BROKER_UNAVAILABLE);
+    for word in ["requeued", "skipped"] {
+        let line = format!("CHAMPION-STEP mode=pr item=7 outcome={word} reason=broker_unavailable");
+        let parsed = parse_outcome_line(&line, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed, typed, "{word}");
+        assert_eq!(classify(Some(&parsed), None), typed, "{word}");
+        assert_eq!(classify(Some(&parsed), Some(PostState::default())), typed, "{word}");
+    }
+    let other = parse_outcome_line(
+        "CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7",
+        StepRole::ChampionMerge,
+        7,
+    )
+    .unwrap();
+    assert_eq!(other, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(
+        effect_of(StepRole::ChampionMerge, &typed, SLOW, &cfg),
+        Effect::Cooldown(cfg.refusal_cooldown)
+    );
+    assert!(!counts_as_run(&typed));
+    let spawn_refused = out(OutcomeClass::Refused, BROKER_UNAVAILABLE);
+    assert_eq!(
+        effect_of(StepRole::ChampionMerge, &spawn_refused, Duration::ZERO, &cfg),
+        Effect::Cooldown(cfg.refusal_cooldown)
+    );
+    assert_eq!(
+        crate::step_dispatch::step_end::ledger_reason(BROKER_UNAVAILABLE),
+        Some(BROKER_UNAVAILABLE)
+    );
+}
+
 #[test]
 fn noop_cools_the_item_step_for_the_noop_window() {
     let mut l = OutcomeLedger::default();
@@ -693,6 +732,119 @@ fn a_restored_ledger_drops_the_forge_ladder_mirror() {
         after.cooling_until(4, StepRole::ChampionMerge, now + mins(1)),
         Some(now + mins(240))
     );
+}
+
+/// #16798: the mirror this host keeps of a forge rung goes with the rung. A
+/// PR whose rung was written against a head it has left is drawn, so
+/// [`OutcomeLedger::snapshot_at_heads`] drops that one window; the
+/// write-failure fallback, another PR's mirror and every other brake on the
+/// pair stay.
+#[test]
+fn a_lifted_pr_drops_its_ladder_mirror_and_nothing_else() {
+    let now = t0();
+    let mut l = OutcomeLedger::default();
+    let rung = super::super::reeval_ladder::Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 4,
+        next: now + mins(240),
+        head: Some("aaaaaaa".into()),
+    };
+    l.mirror_ladder(7943, &rung, now);
+    l.mirror_ladder(7362, &rung, now);
+    l.arm(
+        9,
+        StepRole::ChampionMerge,
+        now + mins(60),
+        CooldownCause::ForgeLadderFallback,
+        now,
+    );
+    l.arm(9, StepRole::Judge, now + mins(45), CooldownCause::Noop, now);
+    let plain = l.snapshot(now);
+    assert_eq!(plain.len(), 4);
+    assert_eq!(plain.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+    assert_eq!(
+        l.snapshot_at_heads(now, &HashMap::new()),
+        plain,
+        "nothing lifted: the plain query"
+    );
+
+    let heads = HashMap::from([
+        (7943, "bbbbbbb".into()),
+        (9, "bbbbbbb".into()),
+        (7362, "aaaaaaa".into()),
+    ]);
+    let q = l.snapshot_at_heads(now, &heads);
+    assert_eq!(q.len(), 3);
+    assert!(
+        !q.is_cooling(7943, StepRole::ChampionMerge, now),
+        "the lifted PR's mirror is gone"
+    );
+    assert!(
+        q.is_cooling(7362, StepRole::ChampionMerge, now),
+        "a PR still at its rung's head keeps its mirror"
+    );
+    assert!(
+        q.is_cooling(9, StepRole::ChampionMerge, now),
+        "a marker the forge never got stands for itself (#12516)"
+    );
+    assert!(q.is_cooling(9, StepRole::Judge, now), "another step's brake on the PR stays");
+    assert_eq!(q.cause(9, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadderFallback));
+    assert_eq!(q.cause(9, StepRole::Judge), Some(CooldownCause::Noop));
+}
+
+#[test]
+fn a_shorter_captain_hold_survives_a_mirror_lift_and_restart() {
+    let now = t0();
+    let step = StepRole::ChampionMerge;
+    let rung = super::super::reeval_ladder::Reeval {
+        step,
+        rung: 4,
+        next: now + mins(240),
+        head: Some("aaaaaaa".into()),
+    };
+    let heads = HashMap::from([(7, "bbbbbbb".into())]);
+    for mirror_first in [true, false] {
+        let mut ledger = OutcomeLedger::default();
+        if mirror_first {
+            ledger.mirror_ladder(7, &rung, now);
+        }
+        ledger.arm(7, step, now + mins(10), CooldownCause::CaptainHold, now);
+        if !mirror_first {
+            ledger.mirror_ladder(7, &rung, now);
+        }
+        let at = now + chrono::Duration::seconds(1);
+        let active = ledger.snapshot_at_heads(at, &heads);
+        assert_eq!(active.cause(7, step), Some(CooldownCause::CaptainHold));
+        assert_eq!(active.until(7, step), Some(now + mins(10)));
+        let mut restarted = OutcomeLedger::default();
+        restarted.restore(ledger.persisted(at), at);
+        assert_eq!(restarted.snapshot(at), active);
+        assert!(!ledger.snapshot_at_heads(now + mins(11), &heads).is_cooling(
+            7,
+            step,
+            now + mins(11)
+        ));
+    }
+}
+
+/// The forge ladder's windows join the draw's query by [`StepCooldowns::insert`],
+/// with no cause. One that extends or equals a ledger window replaces its
+/// cause with none, so the line naming the gate reads the rung off the body
+/// instead of a stale reason (#16798); a shorter one changes nothing.
+#[test]
+fn a_window_the_forge_ladder_extends_carries_no_ledger_cause() {
+    let now = t0();
+    let mut l = OutcomeLedger::default();
+    l.arm(7943, StepRole::ChampionMerge, now + mins(60), CooldownCause::ForgeLadder, now);
+    let mut q = l.snapshot(now);
+    q.insert(7943, StepRole::ChampionMerge, now + mins(60));
+    assert_eq!(q.cause(7943, StepRole::ChampionMerge), None, "an equal window of unknown cause");
+    q.insert(7943, StepRole::ChampionMerge, now + mins(90));
+    assert_eq!(q.cause(7943, StepRole::ChampionMerge), None);
+    let mut r = l.snapshot(now);
+    r.insert(7943, StepRole::ChampionMerge, now + mins(30));
+    assert_eq!(r.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+    assert_eq!(r.until(7943, StepRole::ChampionMerge), Some(now + mins(60)));
 }
 
 #[test]

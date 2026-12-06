@@ -122,6 +122,9 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         "ratification.pr_reviews" => ops::REVIEW_LIST_FORMAL,
         "ratification.repo_private" => ops::REPO_VIEW,
         "orphan_stack.parent_lookup" | "merged_stack.parent_lookup" => ops::PR_LIST_BY_HEAD,
+        // The Builder escalation's two reads of an issue's inputs (#16802).
+        "glm.issue_inputs" => ops::ISSUE_VIEW_STATE,
+        "glm.pr_head_inputs" => ops::PR_LIST_BY_HEAD,
         "orphan_stack.retarget" | "merged_stack.retarget" => ops::PR_EDIT_BASE,
         "park_hold.issue_view"
         | "release_veto.issue_labels"

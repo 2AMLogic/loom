@@ -128,12 +128,19 @@ const CODEX_CLEAR_ESTIMATE_CAP_SECS: i64 = 900;
 /// repository isolation be admitted on verified private-clone containment
 /// during the walk. The caller carries the selection it holds to the launch;
 /// a candidate the walk passes over releases it.
+///
+/// `escalation` (#16802) pins the walk to one tap, Codex: a Builder draw on
+/// an issue whose last two GLM-route attempts failed. Neither the role draw
+/// nor the preference list is consulted, and the statically admitted runtime's
+/// own gate does not stand in for the refusal — the launch would never run on
+/// it. An operator pin still wins, as it does over every preference.
 pub(crate) fn check(
     root: &Path,
     logs: &Path,
     role: &str,
     admission: Option<&Result<ResolvedRuntime, RuntimeRejection>>,
     containment: &mut dyn crate::runtime_preference::ContainmentPreparer,
+    escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
 ) -> Result<crate::runtime_preference::DispatchAdmission, RoleTickOutcome> {
     // `None` ⇒ the caller opted out of admission (a test `spawn_bin`), and
     // with it out of the pool gate AND out of preference resolution: there is
@@ -159,12 +166,14 @@ pub(crate) fn check(
         // so a tap that keeps failing deterministically falls through
         // `rolePreference` instead of being relaunched every interval.
         role_tick: true,
+        escalation,
     };
     let Ok(crate::runtime_preference::Decision::Preference {
         source,
         resolution,
         backstop,
         draw,
+        escalation,
     }) = crate::runtime_preference::resolve_runtime_contained(
         root,
         role,
@@ -195,6 +204,13 @@ pub(crate) fn check(
     if let Some(draw) = &draw {
         marker.push_str(&format!(" {}", draw.marker_fragment()));
     }
+    // #16802: why this launch runs on one pinned tap.
+    if let Some(escalation) = &escalation {
+        marker.push_str(&format!(
+            " escalated_from={} failures={}",
+            escalation.from, escalation.failures
+        ));
+    }
     let exhausted =
         crate::runtime_preference::exhausted_with_draw(&resolution, draw.as_deref(), role);
     // #14026: the one-line candidate rendering the refusal line carries —
@@ -208,7 +224,11 @@ pub(crate) fn check(
     let stamp = crate::runtime_preference::role_draw_stamp(
         resolution.stamp(source.as_str()),
         draw.as_deref(),
-    );
+    )
+    .map(|mut stamp| {
+        stamp.escalation = escalation.clone();
+        stamp
+    });
     let Some(chosen) = resolution.chosen else {
         // Every listed tap was skipped. Fail closed, reporting the
         // statically-admitted runtime's own gate outcome when it has one, so
@@ -217,7 +237,17 @@ pub(crate) fn check(
         // statically-admitted runtime entirely cannot borrow that runtime's
         // verdict, and launching the unlisted runtime anyway would route
         // around the operator's configuration.
-        gate(admission)?;
+        // A host-only placement failure belongs to this preference walk.
+        // The static runtime can be an unlisted Claude with no token pool.
+        // #16802: a pinned walk never launches on the static runtime, so its
+        // gate does not stand in for Codex's own refusal.
+        let broker_refused = resolution.skipped.iter().any(|skip| {
+            matches!(&skip.reason, crate::runtime_preference::resolve::SkipReason::NotAdmitted { detail, .. }
+                if detail.contains(crate::forge_merge_queue::status_route::HOST_BROKER_CONTAINMENT_NOTE))
+        });
+        if !broker_refused && escalation.is_none() {
+            gate(admission)?;
+        }
         note_pre_spawn_skip(logs, role, &exhausted);
         return Err(RoleTickOutcome::RuntimeRejected(RuntimeRejection {
             role: role.to_string(),

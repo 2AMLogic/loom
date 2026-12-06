@@ -6,6 +6,7 @@ license.workspace = true
 edition = "2021"
 
 [dependencies]
+graphql-parser = "0.4"
 # `taskdump` backs the SIGUSR1 task dump (#12079). It is enabled for Linux
 # only (see the target table below): tokio refuses to compile `taskdump` on any
 # other OS, which broke the aarch64-apple-darwin build. task_dump.rs already
@@ -91,12 +92,16 @@ zstd = "0.14.0"
 # it also needs `--cfg tokio_unstable` (.cargo/config.toml).
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["taskdump"] }
-# jemalloc as the daemon binary's global allocator on Linux (#16587). Under
-# glibc malloc the long-lived, many-threaded daemon fragmented its per-thread
-# arenas: RSS grew ~100 MB/min to 7-9 GB, while the same build under a jemalloc
-# LD_PRELOAD grew ~11 MB/min. Prefixed symbols (the crate default), so it
-# coexists with a host-level jemalloc preload. macOS keeps the system allocator.
-tikv-jemallocator = "0.6"
+# jemalloc as the daemon binary's global allocator on Linux (#16587, #16591).
+# Under glibc malloc the long-lived, many-threaded daemon fragmented its
+# per-thread arenas: RSS grew ~100 MB/min to 7-9 GB, while the same build under
+# a jemalloc LD_PRELOAD grew ~11 MB/min. Prefixed symbols (the crate default),
+# so it coexists with a host-level jemalloc preload. `stats` compiles jemalloc
+# with `--enable-stats` so `allocator::jemalloc` can read fresh `stats.*`
+# counters via `tikv_jemalloc_sys::mallctl` (#16591). macOS keeps the system
+# allocator.
+tikv-jemallocator = { version = "0.6", features = ["stats"] }
+tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

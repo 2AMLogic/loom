@@ -13,6 +13,7 @@ see "Config tiers" below); the operating-core guides (`CLAUDE.md` and
 - [The Ungated Denial Floor](#the-ungated-denial-floor)
 - [Ask-Tier Composition (#7795)](#ask-tier-composition-7795)
 - [Credential content scan on commit and push (#9133)](#credential-content-scan-on-commit-and-push-9133)
+- [Failed command masker deny (`loom:masker-failed`, #16267)](#failed-command-masker-deny-loommasker-failed-16267)
 - [Per-role tool restriction (#8256)](#per-role-tool-restriction-8256)
 - [`loom-daemon guards status` and toggle messages (#10434)](#loom-daemon-guards-status-and-toggle-messages-10434)
 - [Custom Guard Hooks](#custom-guard-hooks)
@@ -195,6 +196,16 @@ outside that array for parsing reasons:
 | Container mass destruction | `docker system prune` | `ALWAYS_BLOCK_PATTERNS` |
 | System lifecycle | `halt` / `reboot` / `poweroff` / `shutdown` / `init 0` / `init 6` as a segment's **command word** | segment-parsed `lifecycle_or_cloud_reason()` — command-word anchored so it does not fire inside prose (#3584) |
 | Literal-`@path` comment data loss | `gh pr/issue comment --body @path` or `--body @-` (stdin spelling, #9258; only `gh api -F body=@-` reads stdin), the correlated shell-variable form, and `gh api … -f body=@path`/`=@-` (#4523, #4601) | raw-`$COMMAND` checks below the array |
+| Failed command masker | any non-blank command whose masked copy comes back empty, because the hook's own `awk` failed (tag `loom:masker-failed`) | `guard-loom-workflow.sh`, the other Bash guard — not an `ALWAYS_BLOCK_PATTERNS` entry; see "Failed command masker deny" below |
+
+**The last row is a different kind of member.** It is not a command shape, and
+it is not in `guard-destructive-generic.sh`. `guard-loom-workflow.sh` masks
+every command with `awk` before its checks read it, and when the masking passes
+return nothing for a non-blank command it denies instead of letting those
+checks read an empty command and allow. It is listed here for the one property
+it shares with the rest of the floor — no config value and no env var turns it
+off. The full entry is [Failed command masker deny (`loom:masker-failed`)](#failed-command-masker-deny-loommasker-failed-16267),
+below.
 
 **What is deliberately NOT in the floor** — and why that is the right line:
 
@@ -517,6 +528,94 @@ guard allow, like every other unavailable check.
 A synthetic fixture that trips it goes in `.loom/secret-scan-allow`, one
 fingerprint per line with a reason. Never list a real credential there: remove
 it, and rotate it, since anything pushed to a public remote is disclosed.
+
+## Failed command masker deny (`loom:masker-failed`, #16267)
+
+Before it checks a command, `guard-loom-workflow.sh` builds a masked copy of
+it: five `awk` passes that blank out the parts that cannot execute (heredoc
+bodies, the values of text-carrying flags such as `--body` and `-m`, the
+quoted arguments of non-executing commands such as `grep`, `for`-loop item
+lists). The merge-redirect fallback, the secret scan and the cargo target-dir
+scan all read that copy. A pass only ever blanks data spans in a copy of the
+command, so none of them can turn non-blank text into an empty string. An
+empty copy therefore means a pass has exited without its output: the `awk`
+rejected a construct in the hook, was killed, or ran out of memory. Every
+check that reads an empty copy would allow, so the hook **denies instead** and
+names the cause:
+
+```text
+BLOCKED [masker-failed]: the command-masking passes of this hook produced no output for a non-blank command, so the masked copy every later check reads is empty and nothing here can be proven safe. Most likely the awk on this host rejected a construct in the hook (exit without output); the command is denied rather than allowed unchecked (#16267).
+```
+
+The command itself is not the problem. This is the first deny or ask the hook
+can emit, so while the `awk` is broken **every** Bash command in a Loom repo is
+denied with this one message — not only `gh`-shaped ones. A blank command is
+never denied. Before #16310 the same failure ended the hook with exit 0 and no
+decision, which reads as allow.
+
+**No toggle, on purpose.** No `guards.*` key and no `LOOM_*` environment
+variable governs this deny. An off switch would be the unchecked allow it
+exists to prevent, so the only way past it is a working `awk`. With the
+decision log on (§ "Decision Telemetry Log"), each fire is one row with
+`"pattern":"loom:masker-failed"` and `"tier":"catastrophic"`.
+
+**Identify the `awk`.** The hook calls bare `awk`, so the binary that matters
+is the first `awk` on the `PATH` of the session it guards:
+
+```bash
+command -v awk                    # the path the hook resolves
+readlink -f "$(command -v awk)"   # the binary behind an `alternatives` symlink
+awk --version 2>&1 | head -n 1    # version line, where the binary has one
+```
+
+The first two lines ask nothing of `awk`, so they work on a host whose `awk`
+rejects `--version` (busybox's does), and the resolved path already tells
+`gawk`, `mawk` and `busybox` apart. To reproduce the deny, run the following
+from the affected workspace's **main checkout root**, using the session's
+`PATH` and Loom environment. A wired project copy takes precedence. With
+user-scope wiring, the daemon's hooks directory takes precedence over the
+machine checkout when it contains the executable.
+
+```bash
+name=guard-loom-workflow.sh
+if [ -r ".loom/hooks/$name" ] && grep -Fq ".loom/hooks/$name" .claude/settings.json 2>/dev/null; then
+    hook="$PWD/.loom/hooks/$name"
+elif [ -n "${LOOM_HOOKS_HOME:-}" ] && [ -x "$LOOM_HOOKS_HOME/defaults/hooks/$name" ]; then
+    hook="$LOOM_HOOKS_HOME/defaults/hooks/$name"
+else
+    hook="${LOOM_HOME:-$HOME/.local/share/loom}/defaults/hooks/$name"
+fi
+
+printf 'Testing %s\n' "$hook"
+if grep -Fq '"loom:masker-failed"' "$hook"; then
+    printf '%s\n' '{"tool_input":{"command":"echo hi"}}' | LOOM_PROJECT_ROOT="$PWD" bash "$hook"
+else
+    printf 'Cannot verify the masker deny in %s. Check the hook path and installed version.\n' "$hook" >&2
+fi
+```
+
+A copy from before #16310 lacks the deny and cannot diagnose this failure.
+On a copy with the check, `BLOCKED [masker-failed]` confirms the failure.
+If `awk` prints an error on stderr, include it in the report. Silence after
+the path means this input did not reproduce the deny in that environment.
+
+**Repair.** Make an `awk` that parses the hook the first `awk` on that `PATH`
+— GNU awk (`gawk`) is the baseline the hook is written against — by
+installing it and reordering `PATH`, or by repointing the system's `awk`
+(`update-alternatives` on Debian/Ubuntu). A `PATH` change reaches the hook
+only through a new session: the hook is a separate process that inherits
+`PATH` from the session that launched it, so a profile change made later does
+not reach a running one. No Loom file needs editing. If the resolved binary is
+already a current `gawk` and the deny still fires, that is a Loom defect, not
+a host one: file it with the output of the three commands above and the `awk:`
+error text.
+
+**Not the same as `masker-failed`.** `guard-destructive-generic.sh` has its
+own fail-closed deny with the bracket label `[masker-failed]`, tagged
+`masker-failed` without the `loom:` prefix (#16331). Its reason starts "an awk
+pass of this hook"; this one starts "the command-masking passes". That one is
+listed in [`guard-scan-contracts.md`](guard-scan-contracts.md) ("`deny`
+tier").
 
 ## Per-role tool restriction (#8256)
 
@@ -1254,6 +1353,33 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**A double-quoted command substitution is not quoted data (issue #16823).**
+`"$( cmd )"` runs `cmd` exactly as `$( cmd )` does — the double quotes only
+join the captured output into one word — but the write-target scan read it
+with two blind spots: `mask_gt()` masks every `>` inside a double-quoted span
+(it is data *for the outer shell*), and the tee / sed -i / cp / mv / mkdir
+idioms key on the command word of a `;`/`&`/`|`-delimited segment, which
+`$(`…`)` is not. So `echo "$(cat > <main>/evil.sh)"` and
+`echo "$(cp /tmp/src.txt <main>/evil.sh)"` produced no write target at all
+from a worktree cwd, while the same bytes unquoted were denied: the double
+quotes alone turned the deny into an allow. `extract_write_targets()` now
+runs a third independent pass over the inner text of every live substitution
+that has a double-quoted ancestor (`dq_subst_spans()`), so the inner command
+is the command word of its own segment and is judged exactly as the bare form
+is — including through the outer command's same-command variable assignments,
+which the pass carries along, so `D=/tmp/out; X="$(cat > "$D/f")"` allows
+exactly as its unquoted spelling does. Three deliberate exclusions.
+Arithmetic (`"$(( x > 0 ))"`) is not a span, because its `>` is a comparison.
+A heredoc body is never read as code: a quoted-delimiter body fed to a shell
+(`bash <<'EOF'`) is walked as its own program, and every other body is left to
+the #8035 pass or is inert, so prose that merely quotes the idiom stays
+allowed. And the plain unquoted `$(cp …)` form is unchanged — its unquoted `>`
+was already seen, and its command-word idioms remain a known gap. The pass has
+the same two limits as #8035: it is purely additive, and it starts from the
+original cwd, so a *relative* target behind an outer `cd`
+(`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
+Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.
@@ -1327,11 +1453,12 @@ cannot expand what a known target is permitted to do.
 
 **Which shapes resolve same-command, and which stay genuinely ambiguous**
 (from ADR-0016's "Ambiguity behavior (fail-closed, no exceptions)" table —
-`docs/adr/0016-write-target-confinement-approach.md`):
+`docs/adr/0016-write-target-confinement-approach.md`, as amended 2026-12-02 by
+#15453):
 
 | Ambiguity | Behavior | Basis |
 |---|---|---|
-| Nested loops, loop-bound variables at all, shadowed loop names, multiple bindings via a loop construct | **Deny.** No loop-based binding inference exists in this design — never reintroduced. A bare `$VAR` write target with no same-command *literal assignment* is unresolved regardless of any surrounding loop. | Structural: the inference category that would resolve this does not exist. |
+| Nested loops, loop-bound variables at all, shadowed loop names, multiple bindings via a loop construct | **Deny** for every `$VAR`-rooted or directory-bearing path, and whenever any whole-command binding is non-literal, `/`-bearing, or a `.`/`..` component, any suffix carries `/` or `..`, or `ln` appears in the command — **except** the narrow `/tmp` scratch-loop leaf exception below (#12285, ratified by ADR-0016's 2026-12-02 amendment, #15453). Root/directory path inference and `do...done` body-boundary scanning remain permanently barred; `resolve_var()` itself never resolves loop bindings. | `wt_write_tmp_cwd_loop_var_safe()` checks bindings across the whole command. Its segment numbers establish order only within a single input line. |
 | Unresolvable reassignment: command substitution (`$(...)`, backticks), `read`, a chained unresolved `$OTHER` | **Deny.** `resolve_var()` returns the token unchanged when the mapped value itself is not a plain literal (starts with `$`, or was never captured because `read`/pipelines don't produce a `NAME=value` token at all). | Verified directly (table above); Phase 2 adds this as a *named, tested* contract rather than an implicit one. |
 | Multiple/conflicting same-name assignments in one command | **Deny.** `record_assign()` poisons to `AMBIG` on the second differing assignment to the same name. | Verified directly (table above). |
 | No assignment found for the referenced name | **Deny.** Baseline #4921 behavior, unchanged. | Verified directly (table above). |
@@ -1379,19 +1506,31 @@ directory. Everything else still fails closed — a third assignment, the
 reverse order, `${NAME}` inside the `realpath` call, a canonicalization of a
 *different* variable, or any prefix/suffix around the admitted form.
 
-**`/tmp` scratch loops (#12285)**: `wt_write_tmp_cwd_loop_var_safe()` allows
-`cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done`, i.e. a write
-target `$var`/`${var}` plus a literal suffix, when ALL hold: the tracked cwd is a
-literal `/tmp/<dir>` outside every managed worktree and the main checkout, set by
-an earlier `cd /tmp/<literal>` in the same command; the suffix has no `/`, `..`
-or expansion; every binding of `var` is a literal `for var in <words>` or
-`var=<word>` (non-absolute, `/`-free, `..`-free) and the first one precedes the
-write; and the command has no `ln` command word. Anything else (a variable
-directory component, `read`/`+=`/`eval` rebinding, no assignment, a `$`/`..` in the
-`cd` target, a write before the `cd`) still denies. **Residual gap**: a symlink
-that already exists in `/tmp/<dir>` from an *earlier* command is not seen — the
-guard is lexical and never resolves paths. No new toggle; it narrows an existing
-`worktreeIsolation` deny.
+**`/tmp` scratch loops (#12285; ratified in ADR-0016's 2026-12-02 amendment, #15453)**:
+`wt_write_tmp_cwd_loop_var_safe()` allows
+`cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done` on one line.
+ADR-0016 requires the literal `cd` and the first binding to precede the first
+target use in the whole command. The helper compares segment numbers for those
+positions, and numbering restarts at 1 on each input line. Positions on different
+lines cannot establish that order. Splitting this example after `&&` and `do`,
+with `done` on its own line, makes the guard deny the same scratch write.
+
+The tracked cwd must be a literal `/tmp/<dir>` outside every managed worktree
+and the main checkout. The helper checks bindings across the entire command
+without scanning `do...done` boundaries or matching a single loop template.
+Every binding must be a literal `for var in <words>` or `var=<word>` whose
+words match `^[A-Za-z0-9_][A-Za-z0-9._-]*$`. The rebinding check includes
+`_mktemp_is_other_rebind()`. A bound basename may contain consecutive dots
+(`foo..bar`). Any literal suffix on `$var` or `${var}` must pass a separate
+check that excludes `/`, `..` anywhere, expansions and quotes. The command must
+contain no `ln` command word. Under the ADR's rule, these conditions confine
+each possible expansion to a leaf in the established directory. The multi-word
+loop in the example has no single literal value for `resolve_var()` to substitute.
+A variable root or directory component, a nonliteral rebinding, or an unbound
+name still triggers the existing deny. **Residual gap**: a symlink that
+already exists in `/tmp/<dir>` from an *earlier* command is not seen — the guard
+is lexical and never resolves paths. No new toggle; it narrows an existing
+`worktreeIsolation` deny (owned upstream by Repo Skills per #16455).
 
 **`$(cd "$NAME" && pwd -P)` is deliberately NOT admitted**, even though it
 looks like an equally safe canonicalization of the same shape: `cd ""` is a
