@@ -3428,6 +3428,43 @@ conflict has sat unresolved*, tracked only by the digest (nothing routes on
 it). It splits "held, clean" (`$HELD_CONFLICTING_CLEAN`) from "held, rotting"
 (`$HELD_ROTTING`) in the aggregate line below.
 
+**Step 1c — aged bare sequencing holds (#17035).** A bare `loom:sequenced`
+label — the label with no trusted `<!-- loom:sequence … -->` marker — is a
+human hold ([`merge-sequencing.md`](../../../.loom/docs/merge-sequencing.md)):
+the merge-sequencing pass never releases it, and the work finder passes the
+PR over as `sequenced` before it reaches Judge. Nothing else said when such a
+hold had outlived its subject, so on one repository a stacked PR sat held for
+33 hours after the parent it named had merged.
+`loom-daemon merge-pr aged-holds` lists those holds for this digest. It is **read-only**: it
+changes no label and no review state, the hold stays a hold until a human
+lifts `loom:sequenced`, and once they do the PR is no longer listed — its row
+disappears from this digest on the next refresh. A hold qualifies once it is
+older than the sequencing stall window (`LOOM_MERGE_SEQUENCE_STALL_HOURS`,
+12 h by default), **and** either the predecessor named in the PR body
+(`Stacked on #N`) has merged or closed, **or** its base branch was
+force-pushed during the hold. A fresh hold, an unrelated `#N` mention and an
+ordinary fast-forward of the base never qualify. A failed run is `unreadable`,
+never zero.
+
+```bash
+AGED_COUNT_LINE="Aged bare sequencing holds: unreadable (loom-daemon merge-pr aged-holds failed)"
+AGED_EVAL_NOTE=""
+AGED_TABLE="| _none_ | _none_ | _none_ | _none_ |"
+if AGED_JSON=$(loom-daemon merge-pr aged-holds </dev/null 2>/dev/null) && [ -n "$AGED_JSON" ]; then
+  AGED_COUNT_LINE="Aged bare sequencing holds: $(printf '%s\n' "$AGED_JSON" | jq -r '.holds | length') open PR(s)"
+  AGED_EVAL_NOTE=$(printf '%s\n' "$AGED_JSON" | jq -r '
+    ([.unreadable[], .evidence_unreadable[]] | unique) as $n
+    | if ($n | length) == 0 then "" else "Not fully evaluated — a read failed, so this list may be short: " + ($n | map("#\(.)") | join(", ")) end')
+  AGED_ROWS=$(printf '%s\n' "$AGED_JSON" | jq -r '
+    .holds[] | "| #\(.pr) | bare `loom:sequenced` for \(.age_hours)h, since \(.since) — \([.reasons[].evidence] | join("; ")) | \(.labels | if length == 0 then "no stage label" else join(", ") end) | `\(.base)` |"')
+  if [ -n "$AGED_ROWS" ]; then AGED_TABLE="$AGED_ROWS"; fi
+fi
+echo "$AGED_COUNT_LINE"
+```
+
+A digest refresh never touches `loom:sequenced` or a review label: the verb
+makes only `GET` reads, and Step 2 writes the digest issue's body alone.
+
 **Step 2 — write the digest to a durable tracking issue, and pin it.** Champion
 edits this issue's **body** in place every pass (not a comment thread) — the
 current pile belongs at the top of the issue, not buried in a comment
@@ -3463,6 +3500,20 @@ $DIGEST_DEGRADED_NOTE
 | PR | Hold reason | Status | Base |
 |---|---|---|---|
 $DIGEST_TABLE
+**Aged bare sequencing holds**: ${AGED_COUNT_LINE#*: }
+${AGED_EVAL_NOTE:+
+$AGED_EVAL_NOTE
+}
+
+A bare \`loom:sequenced\` label is a human hold that only a human lifts. Each
+row is one older than the sequencing stall window whose named predecessor
+merged or closed, or whose base branch was force-pushed during the hold.
+Nothing here is released automatically: remove \`loom:sequenced\` yourself, or
+leave it, and the row leaves this digest with the label.
+
+| PR | Hold reason | Status | Base |
+|---|---|---|---|
+$AGED_TABLE
 $CONFLICT_SINCE_MARKERS---
 *Automated by Champion role*"
 
@@ -3501,12 +3552,17 @@ digest with a single `_none_` row; a fresh "Last updated" is itself the signal
 that the census ran. That includes the #13930 degraded case: a census read
 that failed or expired still writes the digest — with the "structural fields
 unavailable: census read stalled" markers — never a silently dropped digest.
+Step 1c's line is reported the same way, every pass: `0 open PR(s)` when none
+qualifies, `unreadable` when the scan failed — never nothing.
 
 **Never let this block a merge decision.** The digest is a read-only summary
 of state this pass already computed for other reasons (`$HELD_JSON`, plus one
 cached comment read per held PR) — it changes no label and touches no Safety
 Criterion, and Step 1b's `DIRTY` notice is its only PR comment, itself
-detection-only. If writing or pinning it fails (rate limit, transient API
+detection-only. Step 1c's `aged-holds` scan is read-only the same way: it
+makes only `GET` reads, so a refresh leaves `loom:sequenced` and every review
+label exactly as it found them. If writing or pinning it fails (rate limit,
+transient API
 error, GitHub's 3-pin cap), log and continue; it never blocks or alters
 the `judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency` and `ci-green` criteria evaluation for any PR.
 
