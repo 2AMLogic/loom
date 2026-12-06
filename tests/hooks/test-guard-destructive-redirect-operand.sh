@@ -17,18 +17,20 @@
 # cp/mv branch takes the LAST operand as the destination, so there the last
 # leftover took the destination slot, resolved against the worktree cwd and
 # ALLOWED a copy over a guard hook in the main checkout. Fail-OPEN, measured
-# on `main` at f826e04c4 (gawk 5.2.1, Linux): each of the nine rows in
-# section 1 copied `<main>/defaults/hooks/g` when run in real bash from the
-# worktree, and the guard denied only rows 1-3 and 9.
+# on `main` at f826e04c4 (gawk 5.2.1, Linux): rows 1-7 and 9 of section 1 each
+# copied `<main>/defaults/hooks/g` when run in real bash from the worktree,
+# and the guard denied only rows 1-3 and 9. (Row 8 copies only when the
+# substituted name is an existing file: bash aborts the command when its
+# stdin redirection fails.)
 #
 # The fix (word_end() / mark_word() / heredoc_skip() in the guard) makes an
 # exclusion reach the END of the operand's shell word and nothing else:
-#   * mask_ws() and the shared toks[] split are untouched, so toks[1] — the
-#     gate of every branch — can never be hidden by a merge (#8211);
+#   * mask_ws() and the shared toks[] split are untouched, so toks[1] -- the
+#     gate of every branch -- can never be hidden by a merge (#8211);
 #   * cp/mv operands are not joined;
 #   * a process substitution stays an OPERAND (its continuation tokens keep
 #     counting), because the cp/mv branch needs TWO counted operands.
-# Sections 3-8 pin each of those limits.
+# Sections 3-9 pin each of those limits.
 #
 # Method. cwd is a LINKED `.loom-managed` worktree of a throwaway main
 # checkout (make_wt_repo_linked). That is what makes the bug observable: a
