@@ -3267,6 +3267,27 @@ assert_allow "write-confinement (#17013): CWD=linked worktree, pushd . keeps the
 assert_deny "write-confinement (#17013): CWD=linked worktree, pushd .. (the worktree parent, inside MAIN) then a relative write denies" \
     "pushd .. >/dev/null && echo x > f.sh" "$WT_LINKED_DIR"
 
+# A `>|` cut leaves the operand (`X=1`) as its own segment. It must finish the
+# pushd, never be read as an assignment, and never leak the continuation into
+# the NEXT command (Judge review of #17040).
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd MAIN >|X=1; relative write denies naming the target" \
+    "pushd \"$WT_REPO_LINKED\" >|X=1; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17013): CWD=linked worktree, pushd MAIN >|X=1 && relative write denies" \
+    "pushd \"$WT_REPO_LINKED\" >|X=1 && echo hi > probe.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17013): CWD=linked worktree, pushd /tmp >|X=1; cp into MAIN denies" \
+    "pushd $_C17013_TMP >|X=1; cp $_C17013_TMP/src \"$WT_REPO_LINKED/probe.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17013): CWD=linked worktree, pushd /tmp >|X=1; tee into MAIN denies" \
+    "pushd $_C17013_TMP >|X=1; tee \"$WT_REPO_LINKED/probe.txt\" <<< hi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17013): CWD=linked worktree, pushd /tmp >|A=1; mv into MAIN denies" \
+    "pushd $_C17013_TMP >|A=1; mv $_C17013_TMP/src \"$WT_REPO_LINKED/probe.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17013): CWD=linked worktree, a >|D=/tmp operand does not poison D (env D = MAIN)" \
+    "pushd >|D=$_C17013_TMP $_C17013_TMP; echo hi > \"$WT_REPO_LINKED/probe.txt\"" "$WT_LINKED_DIR"
+# After `--` a numeric word is a directory name, not a rotation.
+assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd MAIN; pushd -- +0; popd lands in MAIN" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd -- +0 >/dev/null; popd >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

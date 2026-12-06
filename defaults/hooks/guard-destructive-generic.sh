@@ -12061,7 +12061,8 @@ function pushd_apply(   pdw, pdplain) {
         return 0
     }
     pdw = pushd_word_class(PD_WORD)
-    if (pdw ~ /^[-+][0-9]+$/) {
+    # After `--` a numeric word is a directory name (`pushd -- +0` enters ./+0).
+    if (!PD_DASHDASH && pdw ~ /^[-+][0-9]+$/) {
         if (pdw ~ /^\++0+$/) return 0
         pd_poisoned = 1
         if (!PD_NOCD) pend_unknown = 1
@@ -12167,8 +12168,13 @@ function pushd_apply(   pdw, pdplain) {
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             origlen = length(seg)
+            # A pushd argument list cut by qsplit() (#17013, see pd_from below)
+            # continues in THIS segment. It is decided first and cleared here,
+            # so nothing that skips the rest of the iteration can leak the
+            # continuation into the next, unrelated command.
+            pd_from = pd_cont; pd_cont = 0
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
+            if (!pd_from) sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
 
             # repo#600: the PREVIOUS segment ran a command word this scan
@@ -12198,8 +12204,8 @@ function pushd_apply(   pdw, pdplain) {
                 while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; pd_poisoned = sw_poisoned[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
             }
-            while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
-            while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
+            while (!pd_from && seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
+            while (!pd_from && !testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
                 # A subshell starts with a COPY of the directory stack and
@@ -12217,7 +12223,11 @@ function pushd_apply(   pdw, pdplain) {
                 _pc = gsub(/\)/, "", _pq)
                 if (_pc > _po) sw_pending = _pc - _po
             }
-            if (seg == "") continue
+            if (seg == "") {
+                # An empty continuation leaves the pushd list unread: fail closed.
+                if (pd_from) { pd_poisoned = 1; pend_unknown = 1 }
+                continue
+            }
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -12227,7 +12237,7 @@ function pushd_apply(   pdw, pdplain) {
             # command word come back "unknown". The naive `NAME=[^ \t]*` strip
             # below splits `X=$(basename $F) cmd` inside the substitution;
             # skip_assign_words() does not.
-            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            cdk = (contseg[i] || testseg[i] || pd_from) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
@@ -12241,13 +12251,13 @@ function pushd_apply(   pdw, pdplain) {
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
-            if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+            if (!pd_from && seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = match_assignword(seg)) > 0) {
+            while (!pd_from && (_alen = match_assignword(seg)) > 0) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
@@ -12310,9 +12320,7 @@ function pushd_apply(   pdw, pdplain) {
             # assignment would hand the pushd its own directory back as the
             # operand. The segment is then done: the ordinary scan below would
             # read the operand (`1`, `log`) as a command word.
-            pd_from = 0
-            if (pd_cont) {
-                pd_cont = 0; pd_from = 1
+            if (pd_from) {
                 cstrip = 0
                 if (match(segs[i], /^[ \t]+/)) cstrip = RLENGTH
                 m = split(substr(wsegs[i], cstrip + 1), toks, /[ \t]+/)
