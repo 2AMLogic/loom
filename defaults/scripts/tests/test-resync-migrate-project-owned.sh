@@ -40,6 +40,10 @@ SCRIPT="$HELPERS_DIR/resync-installed.sh"
 # shellcheck source=tests/lib/assert.sh
 source "$SCRIPT_DIR/lib/assert.sh"
 
+skip() {
+    echo -e "  SKIP: $1"
+}
+
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/test-resync-project-owned.XXXXXX")"
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below
 cleanup() { rm -rf "$WORKDIR" 2>/dev/null || true; }
@@ -602,10 +606,14 @@ chmod +x "$REPO/.loom/hooks/post-worktree.sh"
 git -C "$REPO" add -A
 git -C "$REPO" commit -qm 'Use the shipped canonical path helper from a consumer hook'
 stage="$WORKDIR/parent-helper-stage"
+# The hook prints the CANONICAL path of its working directory. $TMPDIR can be
+# reached through a symlink (macOS keeps its temp dirs under /var, which is
+# /private/var), so the logical $REPO and $stage text is not what a correct
+# hook prints there: expect `pwd -P` (#16817).
 before="$(cd "$REPO" && run_project_hook "$REPO")"
-if [[ "$before" == "$REPO" ]] &&
+if [[ "$before" == "$(cd "$REPO" && pwd -P)" ]] &&
    (cd "$REPO" && bash "$SCRIPT" --output "$stage") >/dev/null &&
-   [[ "$(cd "$stage" && run_project_hook "$stage")" == "$stage" ]] &&
+   [[ "$(cd "$stage" && run_project_hook "$stage")" == "$(cd "$stage" && pwd -P)" ]] &&
    run_resync "$REPO" >/dev/null && [[ "$(cd "$REPO" && run_project_hook "$REPO")" == "$before" ]]; then
     pass "the hook resolves its shipped helper before migration, in staged output and after in-place resync"
 else
@@ -734,7 +742,12 @@ else
 fi
 
 echo "Test group 22: Markdown links into and out of role prompts survive resync"
+checker="$HELPERS_DIR/../../scripts/check-dangling-links.sh"
 for mode in output in-place; do
+    if [[ ! -f "$checker" ]]; then
+        skip "(#16858) $mode: source-tree-only checker scripts/check-dangling-links.sh not found (not shipped into an installed repo)"
+        continue
+    fi
     REPO="$(make_fixture)"
     mkdir -p "$REPO/.loom/docs" "$REPO/guide"
     printf '[team](../.loom/roles/incoming.md#team)\n' > "$REPO/guide/README.md"
@@ -752,7 +765,6 @@ for mode in output in-place; do
         target="$WORKDIR/markdown-stage"
         args=(--output "$target")
     fi
-    checker="$HELPERS_DIR/../../scripts/check-dangling-links.sh"
     if bash "$checker" "$REPO" >/dev/null &&
        OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" &&
        recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")" && [[ -n "$recipe" ]] &&
@@ -767,7 +779,12 @@ for mode in output in-place; do
 done
 
 echo "Test group 23: repository symlinks and README links to hooks and roles survive resync"
+checker="$HELPERS_DIR/../../scripts/check-dangling-links.sh"
 for mode in output in-place; do
+    if [[ ! -f "$checker" ]]; then
+        skip "(#16858) $mode: source-tree-only checker scripts/check-dangling-links.sh not found (not shipped into an installed repo)"
+        continue
+    fi
     REPO="$(make_fixture)"
     mkdir -p "$REPO/.agents/skills/team" "$REPO/.claude/skills/team" "$REPO/.githooks"
     printf 'team prompt\n' > "$REPO/.loom/roles/team.md"
@@ -788,7 +805,6 @@ for mode in output in-place; do
         rm -rf "$target"
         args=(--output "$target")
     fi
-    checker="$HELPERS_DIR/../../scripts/check-dangling-links.sh"
     if bash "$checker" "$REPO" >/dev/null &&
        OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" &&
        recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")" && [[ -n "$recipe" ]] &&
