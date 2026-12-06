@@ -215,18 +215,12 @@ pub fn run_of(
     // where the outcome said nothing (`unclassified`); a cause already on
     // record is the more specific story and stays.
     let outcome = match step.attempt.pr_recovery {
-        Some(PrRecovery::Opened(_)) => outcome_ledger::StepOutcome::new(
-            outcome_ledger::OutcomeClass::Verdict,
-            outcome_ledger::PR_RECOVERED,
-        ),
-        Some(PrRecovery::Refused)
+        Some(recovery @ PrRecovery::Opened(_)) => recovery.ledger_outcome(),
+        Some(recovery @ PrRecovery::Refused)
             if outcome.class == outcome_ledger::OutcomeClass::Failed
                 && outcome.reason == outcome_ledger::UNCLASSIFIED =>
         {
-            outcome_ledger::StepOutcome::new(
-                outcome_ledger::OutcomeClass::Failed,
-                outcome_ledger::PUSHED_NO_PR,
-            )
+            recovery.ledger_outcome()
         }
         _ => outcome,
     };

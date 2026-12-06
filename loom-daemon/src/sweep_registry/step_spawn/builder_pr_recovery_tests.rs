@@ -237,6 +237,20 @@ fn git_reads_what_the_branch_holds() {
         }),
         "a runtime marker is not work"
     );
+
+    // Non-git directory: `git status --porcelain` fails, so `clean` fails closed.
+    let non_git = TempDir::new().unwrap();
+    assert!(!clean_worktree(non_git.path()), "failed git status must not read as clean");
+    assert_eq!(
+        branch_facts(non_git.path(), ITEM),
+        Some(BranchFacts {
+            on_issue_branch: false,
+            pushed: false,
+            ahead: false,
+            clean: false,
+        }),
+        "every branch fact fails closed when git fails"
+    );
 }
 
 /// The title is the change's own commit subject; a sync-before-push merge
@@ -476,6 +490,71 @@ fn a_refusing_adopt_path_leaves_the_work_on_the_branch() {
         reg.probe_open_linked_pr(ITEM),
         OpenPrProbe::Open(1),
         "no PR was opened, and none is claimed"
+    );
+}
+
+/// When `create-pr.sh` fails/refuses (e.g. exit 6 review-gate collision
+/// because another PR is open for the issue on a different head branch),
+/// recovery must not fall back to `probe_open_linked_pr` and misclassify that
+/// other PR as `PrRecovery::Opened`.
+#[test]
+#[serial_test::serial]
+fn a_refusing_adopt_path_does_not_misclassify_another_open_pr_as_opened() {
+    let ws = TempDir::new().unwrap();
+    pushed_worktree(ws.path(), &[("lib.rs", SUBJECT)], true);
+    let other_pr = ws.path().join("other-pr-open");
+    let gh_log = ws.path().join("gh-calls.log");
+    let fake_gh = ws.path().join("fake-gh.sh");
+    write_exec(
+        &fake_gh,
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             if [[ \"$1\" == repo ]]; then echo pr-recovery/test; exit 0; fi\n\
+             if [[ -f '{}' ]]; then\n\
+               {}\n\
+             fi\n\
+             {}\n\
+             echo\n\
+             exit 0\n",
+            gh_log.display(),
+            other_pr.display(),
+            fake_gh_graphql_arm("500", 0),
+            fake_gh_graphql_arm("", 0),
+        ),
+    );
+    let mut config = SweepRegistryConfig::new(ws.path().to_path_buf());
+    config.gh_bin = Some(fake_gh);
+    config.skip_label_flip = false;
+    config.journal_path = Some(ws.path().join("sweeps.json"));
+    config.outcomes_journal_path = Some(ws.path().join("outcomes.jsonl"));
+    config.outcome_telemetry_path = Some(ws.path().join("outcome-telemetry.jsonl"));
+    let mut reg = SweepRegistry::new(config);
+
+    // Another PR #500 opens on another branch before/during create-pr.sh,
+    // which refuses with exit 6 (EX_REVIEW_GATE_COLLISION).
+    let record = fake_create_pr(
+        ws.path(),
+        &format!(
+            "touch '{}'\necho 'create-pr.sh: issue already has open PR #500' >&2\nexit 6",
+            other_pr.display()
+        ),
+    );
+
+    assert_eq!(
+        recover(&mut reg, StepRole::Builder, clean()),
+        Some(PrRecovery::Refused),
+        "exit 6 must stay Refused even when PR #500 is open on the forge"
+    );
+    assert!(record.exists(), "the adopt path was asked");
+    let graphql_probes = std::fs::read_to_string(&gh_log)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("api graphql"))
+        .count();
+    assert_eq!(
+        graphql_probes, 1,
+        "non-zero exit from create-pr.sh must not trigger a fallback forge probe"
     );
 }
 

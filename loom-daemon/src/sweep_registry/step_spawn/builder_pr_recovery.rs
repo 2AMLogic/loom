@@ -109,11 +109,11 @@ fn branch_facts(worktree: &Path, issue: u32) -> Option<BranchFacts> {
 }
 
 /// Whether no substantive change is left uncommitted (the sweep recovery's
-/// own filter, #7810).
+/// own filter, #7810). Fails closed: an unreadable `git status` is not clean.
 fn clean_worktree(worktree: &Path) -> bool {
     let status = run_git(worktree, &["status", "--porcelain"]);
-    !status.succeeded()
-        || validate_phase::substantive_status_lines(&status.stdout_lossy()).is_empty()
+    status.succeeded()
+        && validate_phase::substantive_status_lines(&status.stdout_lossy()).is_empty()
 }
 
 /// Whether `refs/remotes/origin/<branch>` is the checked-out commit.
@@ -232,18 +232,21 @@ impl SweepRegistry {
         let stars = crate::forge_priority_labels::labels_for_body(root, &body);
         let created =
             validate_phase::create_recovery_pr(root, &worktree, &branch, &title, &body, &stars);
-        let opened = opened_pr(&created).map(PrRecovery::Opened).or_else(|| {
-            let pr = self.probe_open_linked_pr(item);
-            log::debug!(
-                "sweep_registry: Builder step {sweep_id} on #{item}: the adopt path named no PR \
-                 ({}); the forge holds {pr:?} for the issue",
-                created.failure_reason("create-pr.sh")
-            );
-            match pr {
-                OpenPrProbe::Open(pr) => Some(PrRecovery::Opened(pr)),
-                _ => None,
-            }
-        });
+        let opened = if created.succeeded() {
+            opened_pr(&created).map(PrRecovery::Opened).or_else(|| {
+                let pr = self.probe_open_linked_pr(item);
+                log::debug!(
+                    "sweep_registry: Builder step {sweep_id} on #{item}: the adopt path exited 0 \
+                     without naming a PR; the forge holds {pr:?} for the issue"
+                );
+                match pr {
+                    OpenPrProbe::Open(pr) => Some(PrRecovery::Opened(pr)),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
         Some(match opened {
             Some(recovery @ PrRecovery::Opened(pr)) => {
                 self.record_open_pr_memo(item, OpenPrProbe::Open(pr));

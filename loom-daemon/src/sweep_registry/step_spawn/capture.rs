@@ -547,14 +547,14 @@ pub(crate) fn recovered_pr_failure(failure: RoleFailure, recovery: PrRecovery) -
     use crate::observability::lifecycle::step;
     let code = failure.exit_code();
     match recovery {
-        PrRecovery::Opened(_) => step::PR_RECOVERED.failure(code),
+        PrRecovery::Opened(_) => recovery.step_site().failure(code),
         PrRecovery::Refused
             if matches!(
                 failure.class(),
                 c if c == step::NO_PR.class || c == step::NO_OUTCOME_LINE.class
             ) =>
         {
-            step::NO_PR_PUSHED_BRANCH.failure(code)
+            recovery.step_site().failure(code)
         }
         PrRecovery::Refused => failure,
     }
