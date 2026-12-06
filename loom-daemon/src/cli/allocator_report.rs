@@ -1023,7 +1023,7 @@ mod tests {
         // Keep only daemon ages 0-2 h and 6-7 h.
         capture.samples.retain(|s| {
             let age = s.epoch - T0;
-            age < 2 * 3600 || age >= 6 * 3600
+            !(2 * 3600..6 * 3600).contains(&age)
         });
         capture.meta.done = Some(capture.samples.len() as u64);
         let (report, verdict) = summarise(&capture, None, None, &opts());
