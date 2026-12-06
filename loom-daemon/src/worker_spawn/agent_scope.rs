@@ -12,11 +12,12 @@
 //!
 //! This is the shell helper's counterpart
 //! (`defaults/scripts/lib/agent-scope.sh`, which `spawn-codex.sh` and
-//! `spawn-generic.sh` use): the same properties, the same unit naming, the
-//! same probe and fallbacks, so every agent scope on a host looks alike to an
-//! operator, to `loom-daemon-quiesce.sh`, and to the peak sampler
-//! (`crate::ram_peaks`), which finds scopes by that naming and skips the
-//! probe units by theirs.
+//! `spawn-generic.sh` use): `OOMPolicy=continue` and `MemoryMax` (the shell
+//! helper additionally probes `MemorySwapMax=0` and raises `oom_score_adj`
+//! per #16271), the same unit naming, the same probe and fallbacks, so every
+//! agent scope on a host looks alike to an operator, to
+//! `loom-daemon-quiesce.sh`, and to the peak sampler (`crate::ram_peaks`),
+//! which finds scopes by that naming and skips the probe units by theirs.
 //!
 //! `systemd-run --scope` execs its command in place — same pid, process
 //! group and parent — so wrapping the harness changes nothing about
@@ -155,22 +156,45 @@ fn scope_on_host(root: &Path) -> Scope {
         Some(mb) => (props(Some(mb)), decision.description.clone()),
         None => (props(None), decision.description),
     };
-    let unit = unit_name(
-        std::env::var_os("LOOM_AGENT_SCOPE_UNIT").as_deref(),
-        std::process::id(),
-        &suffix(),
-    );
+    let pid = std::process::id();
+    let unit = unit_name(std::env::var_os("LOOM_AGENT_SCOPE_UNIT").as_deref(), pid, &suffix());
+    let probe_unit = probe_unit_name(pid, &suffix());
+    probe_scope(&props, &memory, &unit, &probe_unit, probe)
+}
+
+/// Probe what systemd accepts on this host and build the final wrap.
+///
+/// The named probe uses `probe_unit` (`loom-agent-probe-...`), NEVER the real
+/// launch `unit`: reusing `unit` races systemd's teardown of the throwaway
+/// scope so the real launch can fail with "Unit … was already loaded", and
+/// briefly exposes the probe under a real unit name that `crate::ram_peaks`
+/// would sample instead of skipping.
+fn probe_scope(
+    props: &[String],
+    memory: &str,
+    unit: &str,
+    probe_unit: &str,
+    mut run_probe: impl FnMut(&[OsString]) -> Result<(), String>,
+) -> Scope {
+    let probe_unit_flag = format!("--unit={probe_unit}");
     let unit_flag = format!("--unit={unit}");
     let slice_flag = format!("--slice={AGENTS_SLICE}");
+    let probe_head = [
+        "--user",
+        "--scope",
+        "--quiet",
+        &probe_unit_flag,
+        &slice_flag,
+    ];
     let named_head = ["--user", "--scope", "--quiet", &unit_flag, &slice_flag];
     // THREE-WAY outcome, not two (issue #6129): naming is an ergonomics
     // layer over the functional containment, so a host that rejects
     // `--unit=`/`--slice=` is re-probed with the unnamed form before giving
     // up — scope kept, enumeration degraded.
-    let named_err = match probe(&systemd_run(&named_head, &props, Some("true"))) {
+    let named_err = match run_probe(&systemd_run(&probe_head, props, Some("true"))) {
         Ok(()) => {
             return Scope {
-                prefix: Some(systemd_run(&named_head, &props, None)),
+                prefix: Some(systemd_run(&named_head, props, None)),
                 decision: Some(format!(
                     "spawn-worker: scope unit={unit} slice={AGENTS_SLICE} {memory} (issue #16272)"
                 )),
@@ -179,9 +203,9 @@ fn scope_on_host(root: &Path) -> Scope {
         Err(error) => error,
     };
     let unnamed_head = ["--user", "--scope", "--quiet"];
-    match probe(&systemd_run(&unnamed_head, &props, Some("true"))) {
+    match run_probe(&systemd_run(&unnamed_head, props, Some("true"))) {
         Ok(()) => Scope {
-            prefix: Some(systemd_run(&unnamed_head, &props, None)),
+            prefix: Some(systemd_run(&unnamed_head, props, None)),
             decision: Some(format!(
                 "spawn-worker: scope UNNAMED — this host rejected --unit=/--slice= ({named_err}); \
                  scope enumeration unavailable, use loom-daemon-quiesce.sh's process scan to \
@@ -207,6 +231,12 @@ fn unit_name(env: Option<&OsStr>, pid: u32, suffix: &str) -> String {
     }
 }
 
+/// Throwaway unit name for the scope probe: uses `loom-agent-probe-` so
+/// `crate::ram_peaks` skips it and it never collides with the real unit.
+fn probe_unit_name(pid: u32, suffix: &str) -> String {
+    format!("loom-agent-probe-{pid}-{suffix}.scope")
+}
+
 /// Distinguishes two launches whose pid was reused within a tick.
 fn suffix() -> String {
     SystemTime::now()
@@ -215,7 +245,8 @@ fn suffix() -> String {
         .to_string()
 }
 
-/// The shared properties, in the order `lib/agent-scope.sh` emits them.
+/// The core properties (`OOMPolicy=continue` and optional `MemoryMax`), in
+/// the order `lib/agent-scope.sh` emits them.
 fn props(memory_max_mb: Option<u64>) -> Vec<String> {
     let mut props = vec!["-p".to_string(), "OOMPolicy=continue".to_string()];
     if let Some(mb) = memory_max_mb {
@@ -400,6 +431,93 @@ mod tests {
         assert!(scope.prefix().is_none());
         let decision = scope.decision().expect("a disabled scope says so");
         assert!(decision.contains("LOOM_AGENT_SCOPE=0"), "{decision}");
+    }
+
+    #[test]
+    fn probe_unit_name_uses_probe_prefix_and_never_collides_with_real_unit() {
+        let real = unit_name(None, 42, "1");
+        let probe = probe_unit_name(42, "1");
+        assert_eq!(probe, "loom-agent-probe-42-1.scope");
+        assert!(probe.starts_with("loom-agent-probe-") && probe.ends_with(".scope"));
+        assert_ne!(probe, real, "probe must never share the real launch unit name");
+    }
+
+    #[test]
+    fn named_probe_uses_probe_unit_while_real_wrap_uses_launch_unit() {
+        let props = props(Some(4096));
+        let real_unit = unit_name(Some(OsStr::new("loom-agent-step-builder-7.scope")), 42, "1");
+        let probe_unit = probe_unit_name(42, "2");
+        let mut probed: Vec<Vec<String>> = Vec::new();
+        let scope = probe_scope(&props, "MemoryMax=4096M", &real_unit, &probe_unit, |argv| {
+            probed.push(strings(argv));
+            Ok(())
+        });
+
+        assert_eq!(probed.len(), 1, "a passing named probe does not run the unnamed fallback");
+        assert!(
+            probed[0]
+                .iter()
+                .any(|a| a == "--unit=loom-agent-probe-42-2.scope"),
+            "probe must carry the loom-agent-probe- unit name: {:?}",
+            probed[0]
+        );
+        assert!(
+            !probed[0].iter().any(|a| a.contains(&real_unit)),
+            "probe must never reuse the real launch unit name: {:?}",
+            probed[0]
+        );
+        assert_eq!(probed[0].last().map(String::as_str), Some("true"));
+
+        let prefix = strings(scope.prefix().expect("named probe succeeded"));
+        assert!(
+            prefix
+                .iter()
+                .any(|a| a == "--unit=loom-agent-step-builder-7.scope"),
+            "real wrap must use the launch unit: {prefix:?}"
+        );
+        assert!(
+            !prefix.iter().any(|a| a.contains("loom-agent-probe-")),
+            "real wrap must never carry the probe prefix: {prefix:?}"
+        );
+        assert!(prefix.iter().any(|a| a == "--slice=loom-agents.slice"));
+        assert_eq!(prefix.last().map(String::as_str), Some("--"));
+    }
+
+    #[test]
+    fn probe_scope_falls_back_to_unnamed_then_unscoped() {
+        let props = props(Some(4096));
+        let mut calls = 0usize;
+        let unnamed = probe_scope(
+            &props,
+            "MemoryMax=4096M",
+            "loom-agent-42-1.scope",
+            "loom-agent-probe-42-2.scope",
+            |argv| {
+                calls += 1;
+                let argv = strings(argv);
+                if argv.iter().any(|a| a.starts_with("--unit=")) {
+                    Err("named unit rejected".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        let prefix = strings(unnamed.prefix().expect("unnamed fallback succeeded"));
+        assert!(!prefix
+            .iter()
+            .any(|a| a.starts_with("--unit=") || a.starts_with("--slice=")));
+        assert!(unnamed.decision().unwrap().contains("UNNAMED"));
+
+        let unscoped = probe_scope(
+            &props,
+            "MemoryMax=4096M",
+            "loom-agent-42-1.scope",
+            "loom-agent-probe-42-2.scope",
+            |_| Err("dbus unavailable".to_string()),
+        );
+        assert!(unscoped.prefix().is_none());
+        assert!(unscoped.decision().unwrap().contains("probe failed"));
     }
 
     #[test]

@@ -241,7 +241,8 @@ if [[ "$SPAWN_ERR" == *"no reachable systemd --user manager"* ]]; then ok "…wi
 # The test hook is checked before the scope is built: no probe for an
 # argv-only run.
 reset_logs
-env -u CODEX_HOME -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_ROLE -u LOOM_RESUME_HANDLE_FILE \
+env -u CODEX_HOME -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_ROLE -u LOOM_MODEL \
+    -u LOOM_CODEX_AUTH_MODE_CHECK -u LOOM_RUNTIME -u LOOM_RESUME_HANDLE_FILE \
     -u LOOM_RESUME_SESSION_ID -u LOOM_RESUME_PROMPT "${SCRUB[@]}" LOOM_SYSTEMD_FORCE=1 \
     LOOM_SWEEP_NICE=0 LOOM_SPAWN_NO_EXPORT=1 LOOM_WORKSPACE="$WS" HOME="$T/fake-home" LOOM_CODEX_NO_EXEC=1 \
     LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \

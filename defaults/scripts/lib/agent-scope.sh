@@ -56,8 +56,6 @@
 #                            child (a `git`, a `rustc`). With `continue` only
 #                            the offending command fails and the agent reacts.
 #   <the launcher's own -p arguments>
-#   -p MemorySwapMax=0       (#16271) a scope at its MemoryMax is killed, not
-#                            swapped; probed on its own and dropped if rejected.
 #   -p MemoryMax=<n>M        (#11094) `loom-daemon ram-scope-limit` sizes it
 #                            from the per-repo peak history the daemon keeps,
 #                            so an over-budget build dies INSIDE its own
@@ -65,6 +63,8 @@
 #                            stderr is one `ram-scope-limit: …` line naming
 #                            the source that decided, so it is kept (#12246).
 #                            requires-daemon: ram-scope-limit optional   #11094 — exit 0 apply, 3 rejected by a systemd probe (memory controller not delegated?), anything else (an older binary, none found) no limit, which is the pre-#11094 behaviour.
+#   -p MemorySwapMax=0       (#16271) a scope at its MemoryMax is killed, not
+#                            swapped; probed on its own and dropped if rejected.
 #
 # Naming (issue #6129): `--unit=loom-agent-<pid>-<rand>.scope` under
 # `--slice=loom-agents.slice`, so an operator — and loom-daemon-quiesce.sh —
