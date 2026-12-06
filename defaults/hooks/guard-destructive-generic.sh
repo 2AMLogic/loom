@@ -12086,9 +12086,23 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
                 delete nfargs
+                tdir = ""
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    # EXPLICIT DESTINATION DIRECTORY (#16883 review): `-t DIR`,
+                    # `-tDIR`, a short cluster ending in `t` (`-at DIR`),
+                    # `--target-directory DIR` and `--target-directory=DIR` name
+                    # the destination, so EVERY remaining operand is a source
+                    # (a `<(cmd)` substitution included) and the last operand
+                    # is not the destination. Without this, `cp -t /tmp/d <(id)`
+                    # judged the SOURCE `<(id)` as the write target.
+                    if (toks[j] == "-t" || toks[j] == "--target-directory" || toks[j] ~ /^-[a-zA-Z]+t$/) {
+                        if (j + 1 <= m && toks[j+1] != "") { tdir = toks[j+1]; j++ }
+                        continue
+                    }
+                    if (toks[j] ~ /^--target-directory=./) { tdir = substr(toks[j], 20); continue }
+                    if (toks[j] ~ /^-t./) { tdir = substr(toks[j], 3); continue }
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
@@ -12158,7 +12172,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                if (tdir != "") {
+                    if (nf >= 1) print curcwd SEP resolve_var_q(tdir)
+                } else if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but

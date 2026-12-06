@@ -2582,6 +2582,24 @@ assert_allow "write-confinement (#16883): a process substitution source in its o
 assert_allow "write-confinement (#16883): cp /tmp -> /tmp with a trailing process substitution allows (three operands: cp fails, nothing is written)" \
     "cp /tmp/a /tmp/b <(id)" "$WT_LINKED_DIR"
 
+# --- an explicit destination directory (-t / --target-directory) makes every
+# operand a source: a process substitution is judged as a source, and the
+# directory the option names is what gets judged (#16883 review) ---
+assert_allow "write-confinement (#16883): primary checkout, cp -t /tmp dir <(id) allows" \
+    "cp -t /tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, cp --target-directory /tmp dir <(id) allows" \
+    "cp --target-directory /tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, cp --target-directory=/tmp dir <(id) allows" \
+    "cp --target-directory=/tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, mv -t /tmp dir <(id) allows" \
+    "mv -t /tmp/loom-test-$$-d <(id)" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16883): primary checkout, cp <(id) -t /tmp dir (option after source) allows" \
+    "cp <(id) -t /tmp/loom-test-$$-d" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16883): cp -t <main dir> <(id) denies naming the option's directory" \
+    "cp -t $_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16883): cp --target-directory=<main dir> <(id) denies naming the option's directory" \
+    "cp --target-directory=$_16883_MAIN <(id)" "defaults/hooks'" "$WT_LINKED_DIR"
+
 # --- controls: the neighbors of this fix keep their verdicts ---
 assert_deny "write-confinement (#16883 control): cp into the main checkout with no process substitution still denies" \
     "cp /tmp/a $_16883_MAIN/p.sh" "$WT_LINKED_DIR"
