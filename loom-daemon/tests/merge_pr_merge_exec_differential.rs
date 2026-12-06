@@ -26,6 +26,9 @@ use std::process::Command;
 
 use loom_daemon::merge_pr::merge_exec::{execute, Host, Inputs, MergeCallResult, Outcome};
 
+#[path = "support/traced_attempt.rs"]
+mod traced_attempt;
+
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -642,6 +645,7 @@ fn write_stub_forge_helpers(dir: &Path) -> PathBuf {
 forge_detect() { FORGE_TYPE="${LOOM_FORGE_TYPE:-github}"; }
 forge_merge_pr() {
   echo merge >> "$REPO_ROOT/writes"
+  echo "${LOOM_GH_BOOKED:-}" > "$REPO_ROOT/merge-booked"
   case "${TEST_MODE:-ok}" in
     ok) return 0 ;;
     head_moved)
@@ -686,18 +690,28 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     let helpers = write_stub_forge_helpers(tmp.path());
     let real = env!("CARGO_BIN_EXE_loom-daemon");
 
+    let run = |mode: &str| {
+        let (out, attrs) = traced_attempt::run_in_attempt(
+            Command::new("bash")
+                .env("LC_ALL", "C")
+                .env_remove("LOOM_GH_BOOKED")
+                .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+                .arg(merge_pr_path())
+                .arg(&helpers)
+                .arg(tmp.path())
+                .args([mode, real, "-"]),
+        );
+        assert_eq!(
+            attrs.get("loom.output.merges").map(String::as_str),
+            (mode == "ok").then_some("42"),
+            "{mode}"
+        );
+        assert_eq!(fs::read_to_string(tmp.path().join("merge-booked")).unwrap(), "1\n", "{mode}");
+        out
+    };
+
     // 1. Immediate success: exit 0, MERGED_AT populated, no fallback.
-    let out = Command::new("bash")
-        .env("LC_ALL", "C")
-        .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
-        .arg(merge_pr_path())
-        .arg(&helpers)
-        .arg(tmp.path())
-        .arg("ok")
-        .arg(real)
-        .arg("-")
-        .output()
-        .unwrap();
+    let out = run("ok");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "stdout={stdout}\nstderr={stderr}");
@@ -706,17 +720,7 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
 
     // 2. Head moved: exit 3, both SHAs printed to stderr, no fallback.
-    let out = Command::new("bash")
-        .env("LC_ALL", "C")
-        .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
-        .arg(merge_pr_path())
-        .arg(&helpers)
-        .arg(tmp.path())
-        .arg("head_moved")
-        .arg(real)
-        .arg("-")
-        .output()
-        .unwrap();
+    let out = run("head_moved");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "stdout={stdout}\nstderr={stderr}");
@@ -725,17 +729,7 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
 
     // 3. Required status check hold: exit 5, warning + stderr, no fallback.
-    let out = Command::new("bash")
-        .env("LC_ALL", "C")
-        .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
-        .arg(merge_pr_path())
-        .arg(&helpers)
-        .arg(tmp.path())
-        .arg("req_check")
-        .arg(real)
-        .arg("-")
-        .output()
-        .unwrap();
+    let out = run("req_check");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(5), "stdout={stdout}\nstderr={stderr}");
@@ -744,17 +738,7 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
 
     // 4. Multi-line failure: exit 1, all lines preserved on stderr, no fallback.
-    let out = Command::new("bash")
-        .env("LC_ALL", "C")
-        .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
-        .arg(merge_pr_path())
-        .arg(&helpers)
-        .arg(tmp.path())
-        .arg("multiline_fail")
-        .arg(real)
-        .arg("-")
-        .output()
-        .unwrap();
+    let out = run("multiline_fail");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stdout={stdout}\nstderr={stderr}");
@@ -764,17 +748,7 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
 
     // 5. Sentinel spoof inside forge response: still exit 1, never mistaken for DONE.
-    let out = Command::new("bash")
-        .env("LC_ALL", "C")
-        .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
-        .arg(merge_pr_path())
-        .arg(&helpers)
-        .arg(tmp.path())
-        .arg("spoof_done")
-        .arg(real)
-        .arg("-")
-        .output()
-        .unwrap();
+    let out = run("spoof_done");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stdout={stdout}\nstderr={stderr}");
