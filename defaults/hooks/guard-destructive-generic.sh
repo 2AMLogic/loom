@@ -11484,10 +11484,11 @@ _extract_write_targets_scan() {
 # after that backtick; the operands of the command the segment started with
 # all precede it and are still judged.
 #
-# FALLBACK, NEVER A GUESS. wend[] starts as the identity. If the re-derived
-# token count or any token length differs from what `split()` gave this awk,
-# calc_word_ends() returns early and leaves it there, so every caller keeps
-# the pre-#16838 one-token rule.
+# FALLBACK, NEVER A GUESS. wend[] starts as the identity. If the runs the
+# walk re-derives do not line up with the non-empty tokens `split()` gave
+# this awk (same count, same length each, in order), calc_word_ends()
+# returns early and leaves it there, so every caller keeps the pre-#16838
+# one-token rule.
 #
 # DELIBERATELY NOT DONE HERE:
 #   * mask_ws() and the shared toks[] split are untouched. Merging tokens
@@ -11502,7 +11503,7 @@ _extract_write_targets_scan() {
 #     tokens as operands -- the stdin_redir loop says why (the cp/mv
 #     two-operand gate).
 #   * emit_redirs() still emits the first fragment of a bare `>` target.
-function calc_word_ends(   n, C, kind, s, e, t, i, c, nx, nt, cur, mode, esc, btick, pd, SQ, DQ, cont) {
+function calc_word_ends(   n, C, kind, s, e, rtok, t, i, c, nx, k, nt, cur, mode, esc, btick, pd, SQ, DQ, cont) {
     delete wend
     wend_ready = 1
     for (t = 1; t <= m; t++) wend[t] = t
@@ -11545,12 +11546,13 @@ function calc_word_ends(   n, C, kind, s, e, t, i, c, nx, nt, cur, mode, esc, bt
         }
         if (c == DQ) mode = 0
     }
-    # Re-derive the token boundaries of `split(wseg, toks, /[ \t]+/)`: the
-    # maximal runs of non-whitespace, plus the empty field that run leaves at
-    # the front / back when wseg starts / ends with whitespace (both gawk and
-    # mawk produce it; the `toks[j] == ""` guards in the branches are for it).
+    # Token boundaries, re-derived: the maximal runs of non-whitespace, in
+    # order. The empty field a separator run at the front or back of wseg
+    # leaves in toks[] (what the `toks[j] == ""` guards in the branches are
+    # for) holds no bytes and can never be part of a word, and where this awk
+    # puts it is not something to rely on: only the NON-EMPTY tokens are
+    # matched below, so the alignment holds on every engine.
     nt = 0; cur = 0
-    if (C[1] == " " || C[1] == "\t") { nt = 1; s[1] = 1; e[1] = 0 }
     for (i = 1; i <= n; i++) {
         if (C[i] == " " || C[i] == "\t") {
             if (cur) { e[cur] = i - 1; cur = 0 }
@@ -11559,18 +11561,24 @@ function calc_word_ends(   n, C, kind, s, e, t, i, c, nx, nt, cur, mode, esc, bt
         if (!cur) { nt++; s[nt] = i; cur = nt }
     }
     if (cur) e[cur] = n
-    if (C[n] == " " || C[n] == "\t") { nt++; s[nt] = n + 1; e[nt] = n }
-    # Alignment with the real split: same count, same length for every token.
-    # Anything else leaves wend[] at the identity (the one-token rule).
-    if (nt != m) return
-    for (t = 1; t <= m; t++) if (length(toks[t]) != e[t] - s[t] + 1) return
-    # Token t-1 and token t share a word when EVERY whitespace byte between
-    # them is in-word. wend[t] is already final for t, so one right-to-left
-    # pass chains a whole word onto each of its tokens.
-    for (t = m; t > 1; t--) {
+    # Alignment with the real split: every non-empty token, in order, is one
+    # whole run (rtok[k] is the token index of run k). Anything else leaves
+    # wend[] at the identity (the one-token rule).
+    k = 0
+    for (t = 1; t <= m; t++) {
+        if (toks[t] == "") continue
+        k++
+        if (k > nt || length(toks[t]) != e[k] - s[k] + 1) return
+        rtok[k] = t
+    }
+    if (k != nt) return
+    # Two neighbouring runs share a word when EVERY whitespace byte between
+    # them is in-word. wend[] is already final for the later token, so one
+    # right-to-left pass chains a whole word onto each of its tokens.
+    for (k = nt; k > 1; k--) {
         cont = 1
-        for (i = e[t - 1] + 1; i < s[t]; i++) if (kind[i] != 1) { cont = 0; break }
-        if (cont) wend[t - 1] = wend[t]
+        for (i = e[k - 1] + 1; i < s[k]; i++) if (kind[i] != 1) { cont = 0; break }
+        if (cont) wend[rtok[k - 1]] = wend[rtok[k]]
     }
 }
 function word_end(j) {

@@ -70,12 +70,14 @@ BS='\'    # one literal backslash
 BT='`'    # one literal backtick
 DQ='"'    # one literal double-quote character
 NL=$'\n'  # one literal newline
+TB=$'\t'  # one literal tab
 
 # DENY, and the deny reason names `target`: the guard judged the REAL
 # destination. The target is regex-escaped because a mktemp path carries a
 # dot and the reason is matched as an extended regex.
 assert_bypass_denied() {   # <description> <command> <named target>
     local desc="$1" cmd="$2" target="$3" escaped
+    # shellcheck disable=SC2016 # the sed script is literal on purpose: `\\&` must reach sed, not this shell
     escaped=$(printf '%s' "$target" | sed -e 's/[][\\.*^$()+?{}|]/\\&/g')
     assert_deny_reason_matches "$desc" "$cmd" \
         "Bash-tool write to '${escaped}' resolves to the main repository checkout" "$WT"
@@ -344,6 +346,22 @@ assert_allow "redirect-operand (87) FIX: sed -i in-worktree file, < \$(cat \$HOM
     "sed -i s/a/b/ $WT/f < \$(cat \$HOME/x)" "$WT"
 assert_allow "redirect-operand (88) FIX: cp in-worktree, herestring \$(echo \$MAIN/y) is not an operand -> allow" \
     "cp /tmp/a $WT/f <<< \$(echo \$MAIN/y)" "$WT"
+
+echo ""
+echo -e "${YELLOW}--- (9) whitespace shapes: the walk must line up with the split before it can join ---${NC}"
+# =========================================================================
+# The word walk re-derives the token boundaries of the split and joins
+# nothing unless they line up. These are the shapes where a re-derivation
+# that assumed "one separator, nothing at either end" would drift.
+
+assert_bypass_denied "redirect-operand (89) FIX: doubled separators around the operator -> deny, destination named" \
+    "cp /bin/true $HOOKS  >  /tmp/lo${BS} g.txt" "$HOOKS"
+assert_bypass_denied "redirect-operand (90) FIX: a tab between operator and operand -> deny, destination named" \
+    "cp /bin/true $HOOKS >${TB}/tmp/lo${BS} g.txt" "$HOOKS"
+assert_bypass_denied "redirect-operand (91) FIX: a trailing separator after the operand (an empty last token) -> deny, destination named" \
+    "cp /bin/true $HOOKS > /tmp/lo${BS} g.txt " "$HOOKS"
+assert_bypass_denied "redirect-operand (92) FIX: an escaped TAB inside the operand word -> deny, destination named" \
+    "cp /bin/true $HOOKS > /tmp/lo${BS}${TB}g.txt" "$HOOKS"
 
 echo ""
 
