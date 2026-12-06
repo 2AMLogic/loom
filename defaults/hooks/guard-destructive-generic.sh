@@ -3125,6 +3125,18 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
+#
+# A BACKSLASH ESCAPES THE NEXT BYTE outside single quotes (#16866) -- the
+# rule qsplit()/mask_ws()/mask_gt() already apply; inside single quotes a
+# backslash is literal, as in bash. Without it `X="a\"b"` CLOSED its value
+# at the `\"`, the real closing quote of the value RE-OPENED it, and the walk
+# swallowed the WHOLE segment as one assignment word: both callers then saw
+# "nothing but assignments" and never scanned the command, so a main-checkout
+# write behind that prefix was allowed (#4178) and a prefixed
+# `git reset --hard` stopped asking. The rule must hold in BOTH unquoted and
+# double-quoted mode: applied to double-quoted mode alone, `X=\"\" cat > f`
+# regresses from deny to allow, because the unquoted `\"` still opens a span
+# that is then never closed.
 function match_assignword(seg,   n, i, c, mode) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
@@ -3132,6 +3144,9 @@ function match_assignword(seg,   n, i, c, mode) {
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     while (i <= n) {
         c = substr(seg, i, 1)
+        # A backslash escapes the next byte (see the header); one at the very
+        # end escapes nothing and is just a byte.
+        if (c == "\\" && mode != 1 && i < n) { i += 2; continue }
         if (mode == 0) {
             if (c == SQ) { mode = 1; i++; continue }
             if (c == DQ) { mode = 2; i++; continue }

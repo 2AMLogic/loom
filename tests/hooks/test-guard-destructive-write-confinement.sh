@@ -985,6 +985,132 @@ assert_deny_reason_matches "write-confinement (#6953): plain-literal-valued doub
 # failing these tests too. No separate negative assertion is needed.
 
 # -------------------------------------------------------------------------
+# #16866: match_assignword() tracked quote state with no backslash handling at
+# all -- unlike mask_gt()/mask_ws() (#6472/#8025) and qsplit() (#8166). In
+# `X="a\"b"` the `\"` CLOSED the value, the real closing quote of the value
+# RE-OPENED it, and the walk consumed the WHOLE segment as one assignment
+# word. extract_write_targets() then took its "a segment that was nothing but
+# assignments writes nothing" branch (parse_force_ops() its equivalent), so a
+# main-checkout write from a .loom-managed worktree cwd was ALLOWED -- a
+# worktree-write-confinement bypass (#4178) -- and a prefixed
+# `git reset --hard` / `push --force` was ALLOWED where the bare command asks.
+# Real bash runs every one of them (`X` is `a"b` for the command). cwd is the
+# linked worktree; every target is the MAIN checkout.
+_16866_ASSIGN='X="a\"b"'
+assert_deny "write-confinement (#16866): an escaped double quote inside a quoted assignment value no longer swallows the command -- cat > main-checkout path denies" \
+    "$_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16866): the deny is the worktree-confinement one and names the main-checkout target" \
+    "$_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\"" \
+    "Bash-tool write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same escaped-quote assignment before cp into the main checkout denies" \
+    "$_16866_ASSIGN cp /etc/hostname \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same escaped-quote assignment before tee into the main checkout denies" \
+    "$_16866_ASSIGN tee \"$WT_REPO_LINKED/evil.sh\" < /etc/hostname" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same escaped-quote assignment before sed -i on a main-checkout path denies" \
+    "$_16866_ASSIGN sed -i \"s/x/y/\" \"$WT_REPO_LINKED/config.json\"" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): the same escaped-quote assignment before git reset --hard asks again (force-op tier)" \
+    "$_16866_ASSIGN git -C \"$WT_REPO_LINKED\" reset --hard HEAD" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): the same escaped-quote assignment before git push --force asks again (force-op tier)" \
+    "$_16866_ASSIGN git -C \"$WT_REPO_LINKED\" push --force origin main" "$WT_LINKED_DIR"
+
+# Controls: the same write and the same force op behind an escaped-quote-FREE
+# quoted assignment, and the bare force op, keep their verdicts.
+assert_deny "write-confinement (#16866 control): cat > main-checkout path behind an ordinary quoted assignment still denies" \
+    "X=\"ab\" cat > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866 control): git reset --hard behind an ordinary quoted assignment still asks" \
+    "X=\"ab\" git -C \"$WT_REPO_LINKED\" reset --hard HEAD" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866 control): the bare git reset --hard still asks" \
+    "git -C \"$WT_REPO_LINKED\" reset --hard HEAD" "$WT_LINKED_DIR"
+
+# Backslash parity. `\\` is ONE escaped backslash, so the quote right after it
+# IS the closer (X is `a\`); three backslashes are `\\` followed by `\"`, an
+# escaped backslash and then an escaped quote, so the value is still open at
+# `b` and ends at its real last quote (X is `a\"b`). Both run the `cat` for
+# real bash.
+assert_deny "write-confinement (#16866): a value ending in an escaped backslash still closes at its real quote -- cat > main-checkout path denies" \
+    'X="a\\" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an escaped backslash followed by an escaped quote -- cat > main-checkout path denies" \
+    'X="a\\\"b" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+
+# The rule has to hold in UNQUOTED mode as well. An unquoted `\"` is data, and
+# a fix that taught only double-quoted mode about the backslash made these
+# three REGRESS from deny/ask to allow: the unquoted `\"` still opened a span
+# that was then never closed. They deny today only because two mistakes
+# cancel, so they are pinned. (`X` is `""` and `"a"` for real bash.)
+assert_deny "write-confinement (#16866): two escaped quotes in an UNQUOTED value still end the assignment word -- cat > main-checkout path denies" \
+    'X=\"\" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an empty quoted string followed by two unquoted escaped quotes -- cat > main-checkout path denies" \
+    'X=""\"\" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): an unquoted escaped quote before git reset --hard still asks" \
+    'X=\"a\" git -C "'"$WT_REPO_LINKED"'" reset --hard HEAD' "$WT_LINKED_DIR"
+# ...and with the rule in unquoted mode, an escaped quote or an escaped space
+# in an unquoted value no longer swallows the command word either. Each ran
+# for real bash while the guard allowed it (`X` is `a"b`, `a'b` and `a b`).
+assert_deny "write-confinement (#16866): an escaped double quote in an UNQUOTED value no longer swallows the command -- cat > main-checkout path denies" \
+    'X=a\"b cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an escaped single quote in an UNQUOTED value -- cat > main-checkout path denies" \
+    "X=a\\'b cat > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): an escaped double quote in an UNQUOTED value before git reset --hard asks" \
+    'X=a\"b git -C "'"$WT_REPO_LINKED"'" reset --hard HEAD' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an escaped space in an UNQUOTED value no longer glues the command word onto the assignment -- cp into the main checkout denies" \
+    'X=a\ b cp /etc/hostname "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): an escaped space in an UNQUOTED value before git reset --hard asks" \
+    'X=a\ b git -C "'"$WT_REPO_LINKED"'" reset --hard HEAD' "$WT_LINKED_DIR"
+
+# A GENUINELY unterminated value -- no unescaped closing quote anywhere --
+# still consumes the rest of the segment, exactly as before: nothing is left
+# to scan, and the verdict is today's (allow). Real bash rejects every one of
+# these lines outright (`unexpected EOF while looking for matching '"'`), so
+# nothing is written either way.
+assert_allow "write-confinement (#16866): a genuinely unterminated value that merely looks like a write keeps allowing (today's verdict)" \
+    'X="ab cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the repro with its closing quote moved -- the escaped quote stays inside an unterminated value -- keeps allowing" \
+    'X="a\"b cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): a value whose only closing byte is itself escaped is unterminated and keeps allowing" \
+    'X="a\"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): a trailing backslash as the last byte does not run the walk past the end" \
+    'X="abc\' "$WT_LINKED_DIR"
+
+# The fix narrows only the assignment word; the command behind it is scanned by
+# the ordinary rules, so a write INSIDE the acting worktree, a non-writing
+# command and the bare assignment all still allow -- for the unquoted escaped
+# space too (`X=a\ cat > f` is an assignment plus a redirect for real bash).
+assert_allow "write-confinement (#16866): the same escaped-quote assignment before a write inside the acting worktree allows" \
+    "$_16866_ASSIGN cat > \"$WT_LINKED_DIR/src/f.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-quote assignment before a non-writing command allows" \
+    "$_16866_ASSIGN echo hi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-quote assignment on its own allows" \
+    "$_16866_ASSIGN" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-space assignment before a non-writing command allows" \
+    'X=a\ b echo hi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-space assignment with only a redirect into the acting worktree allows" \
+    'X=a\ cat > "'"$WT_LINKED_DIR"'/src/f.sh"' "$WT_LINKED_DIR"
+
+# The same one-line fix restores three neighbouring shapes the six
+# reproductions do not exercise. Each was ALLOWED before it and each is a real
+# write for real bash (the target file lands), so each is pinned here.
+# (1) A DECLARATION keyword: the scan strips `export`/`declare`/`readonly`
+# and then runs the same assignment loop, and a redirect on a declaration-only
+# command really does create or truncate its target.
+assert_deny "write-confinement (#16866): an escaped-quote assignment behind export, the redirect on the declaration -- write to a main-checkout path denies" \
+    "export $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same behind declare, appending to a main-checkout path, denies" \
+    "declare $_16866_ASSIGN >> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same behind readonly denies" \
+    "readonly $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+# (2) TABS as the separators around the assignment word.
+_16866_TAB=$'\t'
+assert_deny "write-confinement (#16866): the escaped-quote assignment separated from the command by tabs -- cat > main-checkout path denies" \
+    "$_16866_ASSIGN${_16866_TAB}cat${_16866_TAB}>${_16866_TAB}\"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+# (3) The assignment as the first word of a group or a subshell. (`X=… (cat >
+# f)` is NOT a valid shell shape -- an assignment needs a command -- so the
+# assignment sits INSIDE the parentheses here.)
+assert_deny "write-confinement (#16866): the escaped-quote assignment opening a brace group -- cat > main-checkout path denies" \
+    "{ $_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\"; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the escaped-quote assignment opening a subshell -- cat > main-checkout path denies" \
+    "( $_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\" )" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # #7356: Curator-revised diagnosis for the highest-volume guard-decision
 # telemetry pattern -- a real log line (`.loom/logs/guard-decisions.log`,
 # ts=2026-09-08T00:50:21Z) denied `worktree-write-confinement-unresolved-var`
