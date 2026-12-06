@@ -11988,7 +11988,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # A bare operator as the LAST word returns 2: qsplit() cut the segment right
 # behind an operator head (`2>` of `2>&1`, `>` of `>|log`) at its one-byte
 # `&` / `|`, so the operand and the rest of the list sit in the next segment.
-function pushd_parse(T, MT, cnt, k, st,   w, mw) {
+function pushd_parse(T, MT, cnt, k, st,   w, mw, pw) {
     while (k <= cnt) {
         w = T[k]; mw = MT[k]
         if (w == "") { k++; continue }
@@ -12085,7 +12085,7 @@ function pushd_apply(   pdw, pdplain) {
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        sw_depth = 0; sw_pending = 0; pd_depth = 0; pd_poisoned = 0   # #12082/#17013 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12291,7 +12291,10 @@ function pushd_apply(   pdw, pdplain) {
             # downstream is unchanged.
             wseg = substr(wsegs[i], stripped + 1)
             m = split(wseg, toks, /[ \t]+/)
-            if (m < 1) continue
+            if (m < 1) {
+                if (pd_from) { pd_poisoned = 1; pend_unknown = 1 }
+                continue
+            }
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
 
             # Quote-aware parallel tokenization (#4245, threaded whole-buffer
