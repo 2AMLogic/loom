@@ -99,10 +99,14 @@ detect_sha_cmd() {
     fi
 }
 
-# Compute SHA-256 of a file, output just the hash
+# Compute SHA-256 of a file, output just the hash. The file is read through
+# standard input, never named on the command line: for a name that needs
+# escaping (it contains a newline or a backslash), shasum and sha256sum
+# prefix their output line with a backslash, which would reach the manifest
+# as an invalid JSON escape (#16865).
 compute_sha256() {
     local file="$1"
-    $SHA_CMD "$file" | awk '{print $1}'
+    $SHA_CMD < "$file" | awk '{print $1}'
 }
 
 # Show help
@@ -627,6 +631,16 @@ find_under() {
 
 # Emit NUL-delimited sorted unique strings from arguments (portable across
 # Linux and macOS without GNU-only `sort -z`).
+#
+# The shell-only branch (neither jq nor python3) must sort with `sort`, which
+# only knows newline-terminated records; passing the arguments as lines cut a
+# path at each embedded newline (#16865). It first applies an order-preserving
+# escape -- newline becomes 0x0B 0x01, 0x0B becomes 0x0B 0x02 -- so no line
+# contains a newline and a C-locale `sort -u` orders the escaped lines exactly
+# as it orders the original bytes: 0x0B is newline's successor in byte order,
+# so each escape lands where the byte it replaced would sort. Decoding goes
+# through a third marker (0x0B 0x03) so that undoing one escape cannot forge
+# the other.
 emit_sorted_unique_nul() {
     [[ $# -eq 0 ]] && return 0
     if command -v jq &>/dev/null; then
@@ -641,9 +655,26 @@ for s in sorted(set(sys.argv[1:])):
 ' "$@"
         return 0
     fi
-    printf '%s\n' "$@" | LC_ALL=C sort -u | while IFS= read -r item; do
-        printf '%s\0' "$item"
+    local nl=$'\n' esc=$'\x0b' item
+    local mark_nl="$esc"$'\x01' mark_esc="$esc"$'\x02' held="$esc"$'\x03'
+    local encoded=()
+    for item in "$@"; do
+        item=${item//"$esc"/$mark_esc}
+        encoded+=("${item//"$nl"/$mark_nl}")
     done
+    # C locale throughout: byte order for `sort`, and for `read`, which in a
+    # multibyte locale treats a truncated character ending a line as
+    # incomplete and swallows the newline after it.
+    (
+        export LC_ALL=C
+        printf '%s\n' "${encoded[@]}" | sort -u |
+            while IFS= read -r item; do
+                item=${item//"$mark_esc"/$held}
+                item=${item//"$mark_nl"/$nl}
+                item=${item//"$held"/$esc}
+                printf '%s\0' "$item"
+            done
+    )
 }
 
 # Legacy fallback: hard-coded directory walk (pre-#3450 installs, or when
