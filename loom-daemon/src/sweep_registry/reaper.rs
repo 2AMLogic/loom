@@ -21,8 +21,8 @@ pub(crate) use group_drain::{GroupDrain, PendingGroupReap};
 pub const DEFAULT_REAPER_INTERVAL_SECS: u64 = 30;
 
 /// Environment variable for overriding the reaper interval. Naming follows
-/// the existing `LOOM_*` conventions in `main.rs` (e.g., `LOOM_CLAIM_TTL_SECS`,
-/// `LOOM_WORKSPACE`, `LOOM_SOCKET_PATH`).
+/// the existing `LOOM_*` conventions in `main.rs` (e.g., `LOOM_WORKSPACE`,
+/// `LOOM_SOCKET_PATH`).
 pub const REAPER_INTERVAL_ENV: &str = "LOOM_SWEEP_REAPER_INTERVAL_SECS";
 
 /// Retention window after a sweep terminates before it is garbage-collected
@@ -67,7 +67,8 @@ pub(crate) const REAP_GH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Env var overriding [`REAP_GH_TIMEOUT`] (whole seconds; zero/invalid ignored).
 pub const REAP_GH_TIMEOUT_ENV: &str = "LOOM_REAP_GH_TIMEOUT_SECS";
 
-/// Poll cadence for [`output_with_timeout`] while waiting on a reaper `gh` call.
+/// Poll cadence for the `try_wait` loop in the detached lease-renewal launcher
+/// (`dispatch.rs`).
 pub(crate) const REAP_GH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Whether a daemon-dispatched child should route through `claude-wrapper.sh`'s
@@ -81,57 +82,16 @@ pub(crate) const REAP_GH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// (`0`/`false`/`no`/`off`, case-insensitive). Any other value — or the var
 /// being unset — keeps the wrapper on.
 pub(crate) fn wrapper_dispatch_enabled() -> bool {
-    match std::env::var("LOOM_USE_WRAPPER") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on("LOOM_USE_WRAPPER")
 }
 
 /// Resolve the per-call reaper `gh` timeout (Issue #3973): the
 /// [`REAP_GH_TIMEOUT_ENV`] override (whole seconds, must be > 0) or the
 /// [`REAP_GH_TIMEOUT`] default.
 pub(crate) fn reap_gh_timeout() -> Duration {
-    std::env::var(REAP_GH_TIMEOUT_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(REAP_GH_TIMEOUT_ENV)
         .map(Duration::from_secs)
         .unwrap_or(REAP_GH_TIMEOUT)
-}
-
-/// Run `cmd` to completion but abandon (kill) it if it exceeds `timeout`
-/// (Issue #3973).
-///
-/// Returns `Ok(Some(output))` when the child completed within the window,
-/// `Ok(None)` when it was killed for exceeding `timeout`, and `Err` when the
-/// spawn itself failed. Used to bound the best-effort `gh` calls the reaper
-/// makes on the `ListSweeps` / `GetSweepStatus` read path so a wedged `gh`/XPC
-/// cannot block the registry read indefinitely (the 2026-07-26 incident).
-///
-/// stdout/stderr are forced to `piped()` so a completed call's output is always
-/// captured (callers that parse stdout — e.g. the `loom:blocked` probe — depend
-/// on this). The reaper's `gh` invocations emit a tiny payload (a label list or
-/// an edit ack), so the `try_wait` poll loop never risks a full-pipe-buffer
-/// deadlock; the kill-on-timeout path drains the pipe via `wait()` after the
-/// signal.
-pub(crate) fn output_with_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-) -> std::io::Result<Option<std::process::Output>> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output().map(Some);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        std::thread::sleep(REAP_GH_POLL_INTERVAL);
-    }
 }
 
 /// Resolve the configured reaper interval from the environment, falling
@@ -291,69 +251,9 @@ pub fn spawn_reaper_task(registry: Arc<Mutex<SweepRegistry>>) -> tokio::task::Jo
             let changed = reap_once_releasing_poll_lock(&registry);
             match registry.lock() {
                 Ok(r) => {
-                    // Peer-claim heartbeat (#4431): re-advertise every
-                    // live claim each reaper tick so it never expires
-                    // from peers' views mid-run, now that label
-                    // reconciliation is a slow healing cadence on
-                    // safehouse-enabled hosts. Runs after `reap_once` so
-                    // a just-reaped (dead) sweep is never re-advertised.
-                    let readvertised = r.readvertise_peer_claims();
-                    if readvertised > 0 {
-                        // #5921: promoted from `debug!` — at the default
-                        // log level this heartbeat was previously
-                        // invisible, making every duplicate-dispatch
-                        // report undiagnosable ("did the re-advertise
-                        // path even run?"). The running count is also
-                        // now visible without log-scraping via
-                        // `PeerClaimStatus::advertised`
-                        // (`loom-daemon status` / `loom-daemon
-                        // peer-claims`).
-                        log::info!(
-                            "sweep_registry: re-advertised {readvertised} live peer \
-                             claim(s) (#4431)"
-                        );
-                    }
-                    // Liveness heartbeat (Issue #8736): published every tick
-                    // regardless of live-sweep count — unlike the
-                    // dispatch-claim re-advertise above, which only fires for
-                    // `Running`/`Pending` entries. Closes the converse of the
-                    // #8026 idle gate: this host busy, its peers idle. Silent
-                    // by design (no per-tick log line) — see
-                    // `heartbeat_broadcast`'s module doc for the cost/cadence
-                    // tradeoff.
-                    r.publish_peer_heartbeat();
                     // Fleet dispatch (#12450): the captain's heartbeat rides
                     // this same 30 s cadence; a no-op with the flag off.
                     r.fleet_dispatch_heartbeat();
-                    // Peer-coordination health (Issue #6157): evaluate on
-                    // this same cadence, right after re-advertising, so
-                    // the DEGRADED grace window is measured in reaper-tick
-                    // units. Only log on an actual transition — every
-                    // other tick would just repeat the same verdict.
-                    // Diagnostic-only as of Epic #6165 Phase 4 (#6317):
-                    // this verdict no longer gates stale-claim
-                    // reclamation (the lease record, #6286, is the sole
-                    // fleet-scoped gate for that) — it purely surfaces
-                    // whether the peer-claim/safehouse advertisement
-                    // channel itself looks healthy, for
-                    // `loom-daemon health`/`status`.
-                    if let Some(eval) = r.evaluate_peer_coordination() {
-                        if eval.transitioned {
-                            if eval.degraded {
-                                log::warn!(
-                                    "sweep_registry: peer coordination DEGRADED — {} \
-                                     (#6157, diagnostic-only since #6317)",
-                                    eval.reason
-                                );
-                            } else {
-                                log::info!(
-                                    "sweep_registry: peer coordination RECOVERED — {} \
-                                     (#6157)",
-                                    eval.reason
-                                );
-                            }
-                        }
-                    }
                 }
                 Err(poisoned) => {
                     log::error!("sweep_registry: mutex poisoned ({poisoned:?})");
@@ -698,7 +598,7 @@ impl SweepRegistry {
                 .entries
                 .get(sweep_id)
                 .ok_or_else(|| anyhow!("unknown sweep_id: {sweep_id}"))?;
-            let alive = matches!(info.state, SweepState::Running | SweepState::Pending);
+            let alive = matches!(info.state, SweepState::Running);
             (info.pid, info.kind.clone(), alive, info.started_at)
         };
 
@@ -1003,7 +903,11 @@ impl SweepRegistry {
             // or another hold already has the item): say so, or the captain
             // refuses the item for a park nobody will end.
             if !self.park_ordered_fast_failure(issue) && !self.is_quarantined(issue) {
-                crate::fleet_dispatch::worker::park_ended(&self.config.workspace_root, issue);
+                crate::fleet_dispatch::worker::park_ended(
+                    &self.config.workspace_root,
+                    issue,
+                    crate::fleet_dispatch::proto::ParkEndCause::Expired,
+                );
             }
         }
         self.expire_quarantine();
@@ -1046,7 +950,7 @@ impl SweepRegistry {
 
         for (sweep_id, pid, pgid, state, kind, started_at) in candidates {
             // #10831: a sweep a roll's H4 pause holds keeps its lock (`roll_pause::hold`).
-            let live = matches!(state, SweepState::Running | SweepState::Pending);
+            let live = matches!(state, SweepState::Running);
             if !live || crate::roll_pause::hold::is_held(&sweep_id) {
                 continue;
             }
@@ -1114,6 +1018,36 @@ impl SweepRegistry {
                     changes += 1;
                     let now = Utc::now();
                     let duration_sec = (now - started_at).num_seconds();
+                    // #14443: a legacy issue sweep ends here whatever its
+                    // phase, so this is the one place a model-limit kill (the
+                    // child's log tail names `hit your Fable limit`) is
+                    // recorded for the next launch's step-down — the sweep
+                    // analogue of `end_step`'s observation (#13905). Any other
+                    // end clears the memo, so a step-down never outlives the
+                    // re-dispatch it was made for. The quarantine-tally
+                    // exemption for the banner is separate and unchanged.
+                    if let Some(issue) = issue {
+                        let log_path = self.entries.get(&sweep_id).map(|i| i.log_path.clone());
+                        if let Some(log_path) = log_path {
+                            let end = if exit_code == Some(0) {
+                                super::model_limit_kill::EndKind::Clean
+                            } else {
+                                super::model_limit_kill::EndKind::Died
+                            };
+                            if super::model_limit_kill::observe_step_end(
+                                &self.config.workspace_root,
+                                issue,
+                                super::model_limit_kill::ISSUE_SWEEP_ROLE,
+                                &log_path,
+                                end,
+                            ) {
+                                log::info!(
+                                    "sweep_registry: issue sweep {sweep_id} on #{issue} died on a \
+                                     model limit; its next launch steps down a rung (#14443)"
+                                );
+                            }
+                        }
+                    }
                     // Release lock and decide between Exited vs Crashed.
                     if let Some(issue) = issue {
                         // Ownership-checked release (#4463): a reaper tick (in
@@ -1164,12 +1098,21 @@ impl SweepRegistry {
                             // alongside the phase. Best-effort: an unreadable
                             // log yields `None`, exactly like a clean exit.
                             let log_path = self.entries.get(&sweep_id).map(|i| i.log_path.clone());
+                            // #16273: a SIGKILL-shaped exit reads its scope's
+                            // memory facts first; a kill at the ceiling is
+                            // `memory-ceiling`, never `exit-137`.
+                            let scope_memory = (exit_code == Some(137))
+                                .then(|| resume_handle::scope_unit_of(&sweep_id))
+                                .flatten()
+                                .and_then(|unit| crate::ram_peaks::scope_memory_at_end(&unit));
                             let classification = log_path
                                 .as_deref()
                                 .and_then(|p| {
                                     dispatch_scoped_tail(p, EXHAUSTION_LOG_TAIL_LINES).ok()
                                 })
-                                .and_then(|tail| classify_crash(&tail, exit_code));
+                                .and_then(|tail| {
+                                    classify_crash_in_scope(&tail, exit_code, scope_memory.as_ref())
+                                });
                             // Issue #4386: whether THIS run's checkpoint write
                             // proves genuine progress (see the comment above
                             // the `if checkpoint_written_by_run` branch below)
@@ -1297,9 +1240,6 @@ impl SweepRegistry {
                             // single retry, and arming a window there would risk
                             // burning that one retry on a refusal.
                             if checkpoint_progress {
-                                // #11930: progress breaks the fleet's streak (first:
-                                // the local streak lives in the record cleared next).
-                                self.break_fleet_fast_fail_streak(issue);
                                 self.clear_dispatch_backoff(issue);
                                 // #6670: real progress is conclusive proof the
                                 // candidate is no longer a no-op — clear any
@@ -1333,10 +1273,8 @@ impl SweepRegistry {
                                 // filed this issue. Neither arm nor clear it;
                                 // arm the HOST-level pool hold instead, which
                                 // holds every issue at once.
-                                self.broadcast_pool_hold(
-                                    crate::work_finder::pool_preflight::note_pool_dead(
-                                        &self.config.workspace_root,
-                                    ),
+                                let _ = crate::work_finder::pool_preflight::note_pool_dead(
+                                    &self.config.workspace_root,
                                 );
                             } else if is_fast_failure(
                                 duration_sec,
@@ -1624,7 +1562,7 @@ impl SweepRegistry {
                                             match self.begin_issue_dispatch_with_model(
                                                 &SweepKind::Issue(issue),
                                                 None,
-                                                DispatchModel::Resolved(None),
+                                                DispatchModel::Retry(None),
                                                 None,
                                                 None,
                                                 Some(pr),
@@ -1943,6 +1881,10 @@ impl SweepRegistry {
                             // checkpoint), so compute the same best-effort
                             // classification here for the durable outcome
                             // journal's `crash_classification` field.
+                            let scope_memory = (exit_code == Some(137))
+                                .then(|| resume_handle::scope_unit_of(&sweep_id))
+                                .flatten()
+                                .and_then(|unit| crate::ram_peaks::scope_memory_at_end(&unit));
                             let classification = self
                                 .entries
                                 .get(&sweep_id)
@@ -1950,7 +1892,9 @@ impl SweepRegistry {
                                 .and_then(|p| {
                                     dispatch_scoped_tail(&p, EXHAUSTION_LOG_TAIL_LINES).ok()
                                 })
-                                .and_then(|tail| classify_crash(&tail, exit_code));
+                                .and_then(|tail| {
+                                    classify_crash_in_scope(&tail, exit_code, scope_memory.as_ref())
+                                });
                             // #7708: captured before `classification` moves
                             // into the outcome journal below — see this
                             // branch's use further down. The exit-78
@@ -2043,10 +1987,8 @@ impl SweepRegistry {
                             // host-level pool hold is armed instead; see the
                             // sibling carve-out in the crashed branch above.
                             if pool_dead {
-                                self.broadcast_pool_hold(
-                                    crate::work_finder::pool_preflight::note_pool_dead(
-                                        &self.config.workspace_root,
-                                    ),
+                                let _ = crate::work_finder::pool_preflight::note_pool_dead(
+                                    &self.config.workspace_root,
                                 );
                             } else if fast_fail || no_progress || yielded_open_pr {
                                 // #11854: an open-PR yield backs off under the
@@ -2205,10 +2147,11 @@ impl SweepRegistry {
             // `poll_liveness` already, but drop any lingering handle so a
             // GC'd sweep never leaks a `Child` (Issue #3801).
             let _ = self.children.remove(&id);
+            self.launch_rejections.remove(&id);
             // Prune the per-SweepId progress latch so it cannot grow unbounded
             // across many dispatches (Issue #4088). Safe because a GC'd entry is
             // terminal — the watchdog only ever consults the latch for
-            // Running/Pending entries it still owns a Child handle for.
+            // Running entries it still owns a Child handle for.
             self.watchdog_progressed.remove(&id);
             // Prune the per-SweepId phase-transition history for the same
             // reason (Issue #4704): its only consumer is the durable
@@ -2342,9 +2285,7 @@ pub(crate) mod test_hooks {
 )]
 mod tests;
 
-// The claim-restore / PR-produced test family lives in its own sibling module:
-// `tests` is over the file-size ratchet's 1000-line threshold and therefore
-// frozen at its current size (`.loom/docs/file-size-policy.md`).
+// The claim-restore / PR-produced test family lives in its own sibling module.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

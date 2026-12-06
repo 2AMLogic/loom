@@ -17,6 +17,7 @@ use super::validate::{parse, validate};
 use super::{Decision, DECISION_LABEL, MALFORMED_LABEL};
 use crate::cmd_out::{run_command, CmdOutcome};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::telemetry::trace::journal::forge_output::record_labels;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -228,6 +229,7 @@ pub fn apply(
                     );
                     return exit::FORGE;
                 }
+                record_labels(issue, add.clone(), vec![]);
             }
             for l in &remove {
                 if let Err(e) = forge.remove_label(issue, l) {
@@ -235,6 +237,7 @@ pub fn apply(
                         writeln!(err, "operator-decision: removing {l} from #{issue} failed: {e}");
                     return exit::FORGE;
                 }
+                record_labels(issue, vec![], vec![l.clone()]);
             }
             let _ = writeln!(out, "APPLIED=true");
             let _ = writeln!(out, "ISSUE={issue}");
@@ -293,6 +296,42 @@ pub struct GhForge {
     root_credential_gh: Option<PathBuf>,
     /// The call site a refusal's `write_scope.refused` record names.
     call_site: &'static str,
+}
+
+/// Writer available to the shared park and decision handlers. The tools
+/// fleet route can read through the gateway, but the scoped write broker
+/// has no operation for editing an existing issue body.
+#[derive(Clone, Copy)]
+pub(crate) enum WorkflowWriter {
+    Gh,
+    FleetBrokerUnavailable,
+}
+
+impl WorkflowWriter {
+    pub(crate) fn for_tools(reaches_forge: bool) -> anyhow::Result<Self> {
+        if reaches_forge {
+            let mode = crate::tools_mode::configure_forge_read_route(&default_repo_root())
+                .map_err(anyhow::Error::msg)?;
+            if mode == "fleet" {
+                crate::forge_gateway::require_cli_read_route();
+                return Ok(Self::FleetBrokerUnavailable);
+            }
+        }
+        Ok(Self::Gh)
+    }
+
+    pub(crate) fn forge(self, root: PathBuf, repo: Option<String>) -> GhForge {
+        let mut forge = GhForge::new(root, repo);
+        if matches!(self, Self::FleetBrokerUnavailable) {
+            // Every mutation, including create-issue.sh, consults check_write
+            // before its first side effect. Previews and no-ops can still run.
+            forge.write_ok = Some(Err(
+                "the scoped fleet write broker has no route for this park or decision write"
+                    .to_owned(),
+            ));
+        }
+        forge
+    }
 }
 
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -485,6 +524,10 @@ impl Forge for GhForge {
         body: &str,
         labels: &[String],
     ) -> Result<String, (i32, String)> {
+        // The target's write scope is checked here, before `create-issue.sh`
+        // runs its duplicate scan and takes the filing lock (#14464): a denied
+        // or unverifiable target is refused with no nested call at all.
+        self.check_write().map_err(|e| (exit::FORGE, e))?;
         let script = self
             .repo_root
             .join(".loom")
@@ -519,6 +562,103 @@ impl Forge for GhForge {
             }
             other => Err((exit::FORGE, other.failure_reason("create-issue.sh"))),
         }
+    }
+}
+
+impl super::resolve::ResolveForge for GhForge {
+    fn repo(&mut self) -> Result<String, String> {
+        if let Some(r) = self.repo.clone().filter(|r| !r.trim().is_empty()) {
+            return Ok(r);
+        }
+        crate::premise_check::cli::resolve_repo(&self.repo_root)
+            .ok_or_else(|| "pass --repo OWNER/REPO".to_string())
+    }
+
+    fn view(&mut self, issue: u64) -> Result<super::resolve::IssueView, String> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            body: Option<String>,
+            #[serde(default)]
+            labels: Vec<RawLabel>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RawLabel {
+            name: String,
+        }
+        let path = self.issue_path(issue);
+        let r = self.gh(AccessIntent::Read, &["api", &path]);
+        let Some(o) = r.ok_output() else {
+            return Err(r.failure_reason(&format!("gh api {path}")));
+        };
+        let raw: Raw = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
+        Ok(super::resolve::IssueView {
+            title: raw.title.unwrap_or_default(),
+            body: raw.body.unwrap_or_default(),
+            labels: raw.labels.into_iter().map(|l| l.name).collect(),
+        })
+    }
+
+    fn comments(&mut self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
+        let path = format!("{}/comments", self.issue_path(issue));
+        let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
+        let Some(o) = r.ok_output() else {
+            return Err(r.failure_reason(&format!("gh api {path}")));
+        };
+        crate::comment_trust::parse_listing(&o.stdout)
+            .ok_or_else(|| format!("gh api {path}: unparseable or empty listing"))
+    }
+
+    fn body_history(&mut self, issue: u64) -> Result<Vec<super::resolution::BodyEdit>, String> {
+        // GraphQL-only data (REST exposes no body versions), like the
+        // comments fallback (#10025). Read on the #15108 fallback path only.
+        let repo = super::resolve::ResolveForge::repo(self)?;
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| format!("repository `{repo}` is not owner/repo"))?;
+        let query = super::resolution::body_history_query();
+        let f_owner = format!("owner={owner}");
+        let f_name = format!("name={name}");
+        let f_number = format!("number={issue}");
+        let args = [
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &f_owner,
+            "-f",
+            &f_name,
+            "-F",
+            &f_number,
+        ];
+        let r = self.gh_for(Some(&repo), AccessIntent::Read, &args);
+        let Some(o) = r.ok_output() else {
+            return Err(r.failure_reason("gh api graphql userContentEdits"));
+        };
+        super::resolution::parse_body_history(&o.stdout)
+            .ok_or_else(|| "the userContentEdits response does not parse".to_string())
+    }
+
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        crate::cli::collaborator_permission(
+            "operator_decision.permission",
+            repo,
+            login,
+            &self.repo_root,
+        )
+    }
+
+    fn post_comment(&mut self, issue: u64, body: &str) -> Result<(), String> {
+        self.check_write()?;
+        let path = format!("{}/comments", self.issue_path(issue));
+        self.send_json("POST", &path, &serde_json::json!({ "body": body }))
+    }
+
+    fn remove_label(&mut self, issue: u64, label: &str) -> Result<(), String> {
+        Forge::remove_label(self, issue, label)
     }
 }
 

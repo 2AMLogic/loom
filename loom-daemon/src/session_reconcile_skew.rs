@@ -29,8 +29,17 @@
 //!    pull is retried with a doubling pass backoff
 //!    ([`PULL_RETRY_MAX_SKIP`] passes at most) until it succeeds or a version
 //!    changes (#13493).
-//! 4. **Private-clone sessions** and accounts whose mode cannot be ruled out
-//!    are never touched; the workspace registry must be readable.
+//! 4. **Private-clone sessions** are never version-probed and never recreated
+//!    host-mounted, and an account whose mode cannot be ruled out is never
+//!    touched; the host-mounted path also needs a readable workspace
+//!    registry. A running private-clone seat converges by **image identity**
+//!    instead (`reconcile_private_image`, #14112): a seat on the stock
+//!    image whose image is not the daemon's release image — a `:latest` seat
+//!    a roll left behind — is rolled onto it once idle, under the seat's
+//!    exclusive account lease (a job using it defers the roll; nothing is
+//!    ever interrupted), with the same no-downgrade, one-attempt-per-pair
+//!    and pull-backoff rules. The pass keeps recorded overrides and images
+//!    outside the stock repositories.
 //!
 //! Versions are compared numerically per component (`0.19.624 < 0.19.1151`),
 //! never as strings.
@@ -43,12 +52,18 @@ use serde_json::Value;
 use super::drift::DeferReason;
 use super::{recreate_container, AccountMemory, Outcome, PassInputs};
 use crate::tokens_pool::account_registry::AccountDescriptor;
+use crate::tokens_pool::private_workspace::{
+    backup_id, AccountBusy, ImageUnavailable, RollAttempted, Rolled,
+};
 use crate::tokens_pool::session_dispatch_lock::{self, Exclusive};
 use crate::tokens_pool::session_hold::OperatorHeld;
 use crate::tokens_pool::session_lifecycle::{
-    container_name, ContainerRunner, SessionLifecycle, UndoLock, STOP_GRACE,
+    container_name, image_reference, release_session_image, ContainerRunner, SessionLifecycle,
+    UndoLock, STOP_GRACE,
 };
-use crate::tokens_pool::session_state::{container_running, is_private_clone, workspace_label};
+use crate::tokens_pool::session_state::{
+    container_running, is_private_clone, workspace_label, Snapshot,
+};
 
 /// How long the `loom-daemon --version` probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -200,12 +215,26 @@ pub(super) struct SkewMemory {
     /// A pinned image the pass could not pull for `(container, host)`: how
     /// many pulls failed and how many passes remain to skip before the next.
     pull: Option<PullRetry>,
+    /// A private-clone seat's image roll (#14112).
+    private: PrivateImageMemory,
 }
 
-/// Backoff state for a pinned image that is not available yet (rule 3).
+/// What the pass remembers about one private-clone seat's image (#14112).
+#[derive(Debug, Default, Clone)]
+pub(super) struct PrivateImageMemory {
+    /// The `(running, expected)` images a roll was already attempted — or
+    /// declined — for: not again until one of them changes (rule 3).
+    attempted: Option<(String, String)>,
+    /// The expected image the roll could not obtain, and its pull backoff.
+    pull: Option<PullRetry>,
+}
+
+/// Backoff state for an image that is not available yet (rule 3), for
+/// whichever `(from, to)` pair — daemon versions or image references —
+/// asked for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PullRetry {
-    versions: (DaemonVersion, DaemonVersion),
+    key: (String, String),
     failures: u32,
     skip: u32,
 }
@@ -220,11 +249,11 @@ impl PullRetry {
     }
 }
 
-/// Whether this pass should pull the pinned image for `versions` or sit out
-/// the backoff. Counts the pass down when it sits out.
-fn pull_due(mem: &mut SkewMemory, versions: &(DaemonVersion, DaemonVersion)) -> bool {
-    match &mut mem.pull {
-        Some(retry) if retry.versions == *versions && retry.skip > 0 => {
+/// Whether this pass should pull the image `key` asks for or sit out the
+/// backoff. Counts the pass down when it sits out.
+fn pull_due(retry: &mut Option<PullRetry>, key: &(String, String)) -> bool {
+    match retry {
+        Some(retry) if &retry.key == key && retry.skip > 0 => {
             retry.skip -= 1;
             false
         }
@@ -232,15 +261,15 @@ fn pull_due(mem: &mut SkewMemory, versions: &(DaemonVersion, DaemonVersion)) -> 
     }
 }
 
-/// A pull of the pinned image for `versions` failed: schedule the next one.
-fn note_pull_failure(mem: &mut SkewMemory, versions: (DaemonVersion, DaemonVersion)) -> u32 {
-    let failures = match &mem.pull {
-        Some(retry) if retry.versions == versions => retry.failures + 1,
+/// A pull of the image `key` asks for failed: schedule the next one.
+fn note_pull_failure(retry: &mut Option<PullRetry>, key: (String, String)) -> u32 {
+    let failures = match retry {
+        Some(retry) if retry.key == key => retry.failures + 1,
         _ => 1,
     };
     let skip = PullRetry::skip_after(failures);
-    mem.pull = Some(PullRetry {
-        versions,
+    *retry = Some(PullRetry {
+        key,
         failures,
         skip,
     });
@@ -282,14 +311,81 @@ fn probe<R: ContainerRunner>(
     Some(version)
 }
 
-fn defer(container: &str, reason: DeferReason, detail: &str, mem: &mut SkewMemory) -> Outcome {
+/// Report a step that found something to do but may not act this pass: INFO
+/// the first time a given reason defers it, DEBUG while the same reason
+/// stands. `found` names the finding; `outcome` is the variant to report.
+fn defer(
+    container: &str,
+    reason: DeferReason,
+    found: &str,
+    detail: &str,
+    mem: &mut SkewMemory,
+    outcome: fn(DeferReason) -> Outcome,
+) -> Outcome {
     if mem.deferred == Some(reason) {
-        log::debug!("session_reconcile: {container}: version skew still deferred ({reason:?})");
+        log::debug!("session_reconcile: {container}: {found}; still deferred ({reason:?})");
     } else {
-        log::info!("session_reconcile: {container}: daemon older than the host's; {detail}");
+        log::info!("session_reconcile: {container}: {found}; {detail}");
     }
     mem.deferred = Some(reason);
+    outcome(reason)
+}
+
+const HOST_SKEW: &str = "daemon older than the host's";
+const PRIVATE_IMAGE: &str = "image is not this daemon's release image";
+
+fn skew_deferred(reason: DeferReason) -> Outcome {
     Outcome::SkewDeferred { reason }
+}
+
+fn image_deferred(reason: DeferReason) -> Outcome {
+    Outcome::PrivateImageDeferred { reason }
+}
+
+/// Whether an interrupted image roll left its original behind `container`:
+/// the pass's snapshot lists a `<container>-previous-<64hex>` backup, the one
+/// thing such a roll leaves behind. The snapshot's name filter is the session
+/// prefix, so a backup is listed without a second docker read.
+fn interrupted_roll_backup(snapshot: &Snapshot, container: &str) -> bool {
+    match snapshot {
+        Snapshot::Available(map) => map.keys().any(|name| backup_id(name, container).is_some()),
+        Snapshot::Unavailable(_) => false,
+    }
+}
+
+/// Finish or undo an interrupted image roll (#14112) for a seat whose
+/// original a roll left stopped under a backup name. The evidence is that
+/// backup in the pass's snapshot, never the `loom.roll-replaces` label: every
+/// rolled seat carries the label for good, and on it the settle ran a whole
+/// roll on every pass for every rolled seat, past the pull backoff and the
+/// one-attempt rule (#16053). `roll` settles it under the account lease
+/// before anything else and then, for a seat that is not running, on an
+/// explicit image, or newer than this daemon, changes nothing. A busy account
+/// is retried next pass; every other failure is returned for the caller to
+/// account for instead of reading the seat as healthy.
+pub(super) fn settle_interrupted_roll(
+    account: &AccountDescriptor,
+    snapshot: &Snapshot,
+    inputs: &PassInputs<'_>,
+) -> anyhow::Result<Option<Rolled>> {
+    let container = container_name(&account.id.name);
+    if !interrupted_roll_backup(snapshot, &container) {
+        return Ok(None);
+    }
+    let Some(host) = inputs.host_version.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!((inputs.is_private_clone)(account), Ok(true)) {
+        return Ok(None);
+    }
+    let name = account.id.name.as_str();
+    let release = release_session_image(&host.to_string());
+    let is_held = || inputs.index.is_held(name);
+    match (inputs.roll_private)(account, &release, &is_held) {
+        Ok(rolled) => Ok(Some(rolled)),
+        Err(error) if error.downcast_ref::<AccountBusy>().is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The version-skew step for a healthy running container. `None`: nothing to
@@ -299,19 +395,25 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
     lifecycle: &mut SessionLifecycle<R>,
     account: &AccountDescriptor,
     inspect: &Value,
+    snapshot: &Snapshot,
     inputs: &PassInputs<'_>,
     account_mem: &mut AccountMemory,
 ) -> anyhow::Result<Option<Outcome>> {
     let name = account.id.name.as_str();
     let container = container_name(name);
-    let (Some(host), Some(label), Some(_)) =
-        (inputs.host_version.as_ref(), workspace_label(inspect), inputs.registered)
-    else {
+    let Some(host) = inputs.host_version.as_ref() else {
         return Ok(None);
     };
-    if !container_running(inspect) || is_private_clone(inspect) {
+    if !container_running(inspect) {
         return Ok(None);
     }
+    // A private-clone seat converges by image identity, not by version probe.
+    if is_private_clone(inspect) {
+        return reconcile_private_image(account, inspect, snapshot, inputs, account_mem, host);
+    }
+    let (Some(label), Some(_)) = (workspace_label(inspect), inputs.registered) else {
+        return Ok(None);
+    };
     let id = inspect["Id"].as_str().unwrap_or_default();
     let image = inspect["Config"]["Image"].as_str().map(str::to_string);
     let mem = &mut account_mem.skew;
@@ -329,7 +431,27 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
         log::debug!("session_reconcile: {container}: skew unchanged since the last recreate");
         return Ok(None);
     }
-    if !pull_due(mem, &(have.clone(), host.clone())) {
+    // An override seat is never recreated for skew (issue #14019): its
+    // digest-pinned image carries the daemon it was built on, so recreating
+    // from it would reproduce the same skew, and re-pinning its repository
+    // to the host version would fabricate a tag the operator's repository
+    // does not have. The seat stays on its running container; the fix is
+    // rebuilding the derived image on the new base and updating the digest
+    // pin, then a stop and start. Never a silent fall back to the stock tag.
+    if inputs
+        .session_config
+        .is_some_and(crate::tokens_pool::session_image::SessionImageConfig::has_image_override)
+    {
+        log::warn!(
+            "session_reconcile: {container}: its loom-daemon {have} is older than the host's \
+             {host}, but the seat is configured for an override image (accounts.session.image); \
+             not recreating it. Rebuild the derived image FROM the base session image for \
+             {host}, update the digest pin, then stop and start the seat."
+        );
+        mem.attempted = Some((have, host.clone()));
+        return Ok(None);
+    }
+    if !pull_due(&mut mem.pull, &(have.to_string(), host.to_string())) {
         log::debug!(
             "session_reconcile: {container}: pinned image still backing off after a failed pull"
         );
@@ -365,14 +487,23 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
             return Ok(Some(defer(
                 &container,
                 DeferReason::Changed,
+                HOST_SKEW,
                 "it changed since the read",
                 mem,
+                skew_deferred,
             )))
         }
     }
     if lifecycle.runner().has_active_exec(&container)? {
         let detail = "an in-flight `docker exec`; deferring and re-checking next pass";
-        return Ok(Some(defer(&container, DeferReason::Busy, detail, mem)));
+        return Ok(Some(defer(
+            &container,
+            DeferReason::Busy,
+            HOST_SKEW,
+            detail,
+            mem,
+            skew_deferred,
+        )));
     }
     let is_held = || inputs.index.is_held(name);
     if is_held() {
@@ -382,11 +513,25 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
         Exclusive::Acquired(lock) => lock,
         Exclusive::Busy => {
             let detail = "a dispatch is starting or running; deferring and re-checking next pass";
-            return Ok(Some(defer(&container, DeferReason::Busy, detail, mem)));
+            return Ok(Some(defer(
+                &container,
+                DeferReason::Busy,
+                HOST_SKEW,
+                detail,
+                mem,
+                skew_deferred,
+            )));
         }
         Exclusive::Unknown(why) => {
             let detail = format!("the dispatch lock is unusable ({why}); not stopping it");
-            return Ok(Some(defer(&container, DeferReason::LockUnknown, &detail, mem)));
+            return Ok(Some(defer(
+                &container,
+                DeferReason::LockUnknown,
+                HOST_SKEW,
+                &detail,
+                mem,
+                skew_deferred,
+            )));
         }
     };
     mem.deferred = None;
@@ -397,7 +542,7 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
     // the tag is usually a release workflow that has not published the
     // session image yet.
     if let Err(error) = lifecycle.runner().ensure_image(&pinned) {
-        let skip = note_pull_failure(mem, (have, host.clone()));
+        let skip = note_pull_failure(&mut mem.pull, (have.to_string(), host.to_string()));
         let failures = mem.pull.as_ref().map_or(1, |r| r.failures);
         if failures == 1 {
             log::warn!(
@@ -431,4 +576,186 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
         from: have,
         to: host.clone(),
     }))
+}
+
+/// The image-convergence step for a running private-clone seat (#14112). Its
+/// container is never version-probed: what decides is the image it was
+/// created from, since that is the daemon and control bundle it carries.
+/// `None`: nothing to do this pass.
+///
+/// Only a session positively known to be configured private is acted on. A
+/// seat on the stock image is expected on the daemon's release image; the
+/// roll itself ([`crate::tokens_pool::private_workspace::roll`]) keeps a
+/// recorded override or an image from outside the stock repositories.
+/// The host path's rules apply: idle only (the roll holds the seat's exclusive
+/// account lease, so a job using it defers it and nothing is interrupted), no
+/// downgrade, one attempt per `(running, expected)` pair, and a pull that
+/// fails before any teardown retried on a doubling backoff.
+#[allow(clippy::too_many_lines)]
+fn reconcile_private_image(
+    account: &AccountDescriptor,
+    inspect: &Value,
+    snapshot: &Snapshot,
+    inputs: &PassInputs<'_>,
+    account_mem: &mut AccountMemory,
+    host: &DaemonVersion,
+) -> anyhow::Result<Option<Outcome>> {
+    let name = account.id.name.as_str();
+    let container = container_name(name);
+    if !matches!((inputs.is_private_clone)(account), Ok(true)) {
+        return Ok(None);
+    }
+    let Some(running) = inspect["Config"]["Image"].as_str().map(image_reference) else {
+        return Ok(None);
+    };
+    let release = release_session_image(&host.to_string());
+    // Before any image decision: an interrupted roll leaves the original
+    // under a backup name, and the snapshot shows whether it survives.
+    // Settling it is not an image upgrade, so it precedes the no-downgrade and
+    // already-attempted checks, and a failure surfaces as this pass's error
+    // (failure and backoff accounting). A pair already attempted this process
+    // was settled or restored in-process; a backup a failed roll left behind
+    // must not re-run it on every pass.
+    if running != release
+        && account_mem.skew.private.attempted.as_ref()
+            == Some(&(running.to_owned(), release.clone()))
+    {
+        log::debug!(
+            "session_reconcile: {container}: image roll already attempted for {running} -> {release}"
+        );
+        return Ok(None);
+    }
+    let settled = match settle_interrupted_roll(account, snapshot, inputs) {
+        Ok(settled) => settled,
+        Err(error) if error.downcast_ref::<ImageUnavailable>().is_some() => {
+            // `roll` pulls only once it has settled the interrupted roll, and
+            // before any teardown: the seat is intact. The next pass reads its
+            // image afresh and backs the pull off as the arm below does
+            // (#16053).
+            log::debug!(
+                "session_reconcile: {container}: settled its interrupted roll, then {error:#}; \
+                 the pull is left to the next pass"
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            // The settle can run the full roll: a failed replacement consumes
+            // the pair exactly as the roll below would (one attempt per pair).
+            if error.is::<RollAttempted>() && running != release {
+                let mem = &mut account_mem.skew;
+                mem.private.attempted = Some((running.to_owned(), release.clone()));
+                mem.private.pull = None;
+            }
+            return Err(error);
+        }
+    };
+    if matches!(settled, Some(Rolled::Recreated)) {
+        let mem = &mut account_mem.skew;
+        mem.private.attempted = Some((running.to_owned(), release.clone()));
+        mem.private.pull = None;
+        mem.deferred = None;
+        account_mem.awaiting_confirm = true;
+        log::warn!(
+            "session_reconcile: {container}: ran {running}, not this daemon's release image; \
+             recreated it from {release} against its existing volume and profile"
+        );
+        return Ok(Some(Outcome::PrivateImageRecreated {
+            from: running.to_owned(),
+            to: release,
+        }));
+    }
+    let mem = &mut account_mem.skew;
+    if running == release {
+        mem.private = PrivateImageMemory::default();
+        return Ok(None);
+    }
+    let pair = (running.to_owned(), release.clone());
+    if mem.private.attempted.as_ref() == Some(&pair) {
+        log::debug!(
+            "session_reconcile: {container}: image roll already attempted for {running} -> {release}"
+        );
+        return Ok(None);
+    }
+    // No downgrade: a seat on a newer release than this daemon's stays there.
+    if DaemonVersion::from_image(running).is_some_and(|running| running > *host) {
+        log::warn!(
+            "session_reconcile: {container}: runs {running}, newer than this daemon's release \
+             {host}; not downgrading it"
+        );
+        mem.private.attempted = Some(pair);
+        return Ok(None);
+    }
+    if !pull_due(&mut mem.private.pull, &pair) {
+        log::debug!(
+            "session_reconcile: {container}: release image still backing off after a failed pull"
+        );
+        return Ok(None);
+    }
+    let is_held = || inputs.index.is_held(name);
+    let rolled = match (inputs.roll_private)(account, &release, &is_held) {
+        Ok(rolled) => rolled,
+        Err(error) if error.downcast_ref::<AccountBusy>().is_some() => {
+            let detail =
+                "a job or worker is using it; deferring its image roll and re-checking next pass";
+            return Ok(Some(defer(
+                &container,
+                DeferReason::Busy,
+                PRIVATE_IMAGE,
+                detail,
+                mem,
+                image_deferred,
+            )));
+        }
+        Err(error) if error.downcast_ref::<OperatorHeld>().is_some() => return Err(error),
+        Err(error) if error.downcast_ref::<ImageUnavailable>().is_some() => {
+            let skip = note_pull_failure(&mut mem.private.pull, pair);
+            if mem
+                .private
+                .pull
+                .as_ref()
+                .is_some_and(|retry| retry.failures == 1)
+            {
+                log::warn!(
+                    "session_reconcile: {container}: not rolling it onto {release}: {error:#}; \
+                     left running, pull retried after {skip} pass(es)"
+                );
+            } else {
+                log::debug!(
+                    "session_reconcile: {container}: {release} still not available ({error:#}); \
+                     next pull after {skip} pass(es)"
+                );
+            }
+            return Ok(None);
+        }
+        Err(error) => {
+            // Only a stop/replacement attempt can churn the seat. In particular a
+            // wedged Docker read or pull must remain eligible after engine backoff.
+            if error.is::<RollAttempted>() {
+                mem.private.attempted = Some(pair);
+                mem.private.pull = None;
+            }
+            return Err(error);
+        }
+    };
+    mem.private.pull = None;
+    match rolled {
+        Rolled::Recreated => {
+            mem.private.attempted = Some(pair);
+            mem.deferred = None;
+            account_mem.awaiting_confirm = true;
+            log::warn!(
+                "session_reconcile: {container}: ran {running}, not this daemon's release image; \
+                 recreated it from {release} against its existing volume and profile"
+            );
+            Ok(Some(Outcome::PrivateImageRecreated {
+                from: running.to_owned(),
+                to: release,
+            }))
+        }
+        Rolled::Kept => {
+            mem.private.attempted = Some(pair);
+            Ok(None)
+        }
+        Rolled::Unchanged => Ok(None),
+    }
 }

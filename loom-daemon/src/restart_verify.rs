@@ -122,8 +122,15 @@
 //!
 //! [`EXIT_RESTART`]: crate::ipc::EXIT_RESTART
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+use crate::daemon_install_state::{
+    launchctl_pid_for_service, pid_alive, probe_output, resolve_launchd_domain_detailed,
+    DomainResolution, DEFAULT_LAUNCHD_LABEL, PROBE_TIMEOUT,
+};
+use crate::daemon_update::supervisor::parse_launchctl_pid as parse_launchctl_pid_raw;
 
 // ============================================================================
 // Knobs
@@ -152,13 +159,6 @@ pub const DEFAULT_RECOVERY_POLL_SECS: u64 = 15;
 pub const POLL_INTERVAL_SECS_ENV: &str = "LOOM_DAEMON_RESTART_POLL_INTERVAL";
 /// Default for [`POLL_INTERVAL_SECS_ENV`].
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
-
-/// Wall-clock bound on every query-only subprocess probe here (`systemctl
-/// show`, `launchctl print`, `kill -0`, `id -u`). Mirrors
-/// `daemon_install_state`'s #4548 rationale: a wedged `systemd --user` bus can
-/// make `systemctl` block on its D-Bus connect, and an unbounded probe would
-/// wedge the very command an operator runs to recover.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ============================================================================
 // Supervisor
@@ -461,8 +461,8 @@ pub fn resolve_systemd_unit() -> String {
 /// negative primary-domain probe is trusted as "the daemon is not running"
 /// rather than merely "not found in the domain we happened to check".
 ///
-/// This mirrors `DomainResolution` / `resolve_launchd_domain_detailed()` in
-/// `daemon_install_state.rs` (#4694), which solved the identical ambiguity for
+/// This delegates to `DomainResolution` / `resolve_launchd_domain_detailed()` in
+/// `daemon_install_state` (#4694, #16506), which solved the identical ambiguity for
 /// the watchdog-provisioning probe: a single `launchctl print gui/<uid>`
 /// reachability check cannot distinguish "genuinely no GUI/Aqua session" from
 /// "a transient flake, or a GUI session still coming up" (e.g. during
@@ -493,30 +493,22 @@ pub fn resolve_launchd_service_detailed() -> LaunchdServiceResolution {
     let label = std::env::var("LOOM_LAUNCHD_LABEL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| crate::daemon_install_state::DEFAULT_LAUNCHD_LABEL.to_string());
-    if let Some(domain) = std::env::var("LOOM_LAUNCHD_DOMAIN")
+        .unwrap_or_else(|| DEFAULT_LAUNCHD_LABEL.to_string());
+    let domain_override = std::env::var("LOOM_LAUNCHD_DOMAIN")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        return LaunchdServiceResolution {
-            service: format!("{domain}/{label}"),
-            fallback_check_service: None,
-        };
-    }
-    let uid = current_uid().unwrap_or_default();
-    let gui = format!("gui/{uid}");
-    let mut cmd = Command::new("launchctl");
-    cmd.args(["print", &gui]);
-    if probe(cmd).is_some_and(|o| o.status.success()) {
-        LaunchdServiceResolution {
-            service: format!("{gui}/{label}"),
-            fallback_check_service: None,
-        }
-    } else {
-        LaunchdServiceResolution {
-            service: format!("user/{uid}/{label}"),
-            fallback_check_service: Some(format!("{gui}/{label}")),
-        }
+        .filter(|s| !s.trim().is_empty());
+    let DomainResolution {
+        domain,
+        fallback_check_domain,
+    } = resolve_launchd_domain_detailed(domain_override.as_deref());
+    let fallback_check_service = fallback_check_domain.map(|d| format!("{d}/{label}"));
+    let service = match domain {
+        Some(d) => format!("{d}/{label}"),
+        None => label,
+    };
+    LaunchdServiceResolution {
+        service,
+        fallback_check_service,
     }
 }
 
@@ -533,82 +525,26 @@ pub fn resolve_launchd_service() -> String {
 // Subprocess probes (thin — every decision above is pure)
 // ============================================================================
 
-/// Run a query-only probe, collapsing every failure mode (absent binary, spawn
-/// failure, hang past [`PROBE_TIMEOUT`]) to `None`.
-///
-/// Moved onto the shared bounded executor in epic #7810 PR 1, keeping the same
-/// [`PROBE_TIMEOUT`] budget and the same `Option` contract callers already rely
-/// on. The collapse is retained deliberately: these are *query-only* probes
-/// whose callers act only on a definite affirmative answer, so "could not ask"
-/// and "asked and got no" are equivalent to them.
-///
-/// What changes is that the collapse now happens here, in one readable match,
-/// instead of in a `.ok().flatten()` that silently discarded distinctions the
-/// executor had already computed. Probes also no longer risk reporting a large
-/// result as a hang, and a probe that outlives its budget no longer leaves
-/// descendants running — both properties come from [`crate::proc_exec`].
-fn probe(cmd: Command) -> Option<std::process::Output> {
-    let mut cmd = cmd;
-    cmd.stdin(std::process::Stdio::null());
-    match crate::proc_exec::run_bounded(cmd, PROBE_TIMEOUT) {
-        Ok(crate::proc_exec::Completion::Exited(o)) => Some(o),
-        // Timed out, or never started. Either way this probe has no answer —
-        // and must not be mistaken for one.
-        Ok(crate::proc_exec::Completion::TimedOut { .. }) | Err(_) => None,
-    }
-}
-
-/// Current uid via `id -u` (same mechanism `daemon_install_state` uses, so no
-/// new dependency is introduced for one integer).
-fn current_uid() -> Option<String> {
-    let mut cmd = Command::new("id");
-    cmd.arg("-u");
-    let out = probe(cmd)?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-/// `kill -0 <pid>` — is the process alive (and signalable by this user)?
-fn pid_alive(pid: u32) -> bool {
-    let mut cmd = Command::new("kill");
-    cmd.args(["-0", &pid.to_string()]);
-    probe(cmd).is_some_and(|o| o.status.success())
-}
-
 /// One `systemctl --user show -p <property> --value <unit>` read.
 #[must_use]
 pub fn systemctl_show(unit: &str, property: &str) -> Option<String> {
     let mut cmd = Command::new("systemctl");
     cmd.args(["--user", "show", "-p", property, "--value", unit]);
-    let out = probe(cmd)?;
+    let out = probe_output(cmd, PROBE_TIMEOUT)?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!s.is_empty()).then_some(s)
 }
 
 /// Parse a `pid = N` line out of `launchctl print <service>` output — the same
 /// field `launchd_job_pid()` awks for in `loom-daemon-update.sh`.
+///
+/// The typed view of the one raw-digits primitive every `pid = ` reader shares
+/// (#15853, [`crate::daemon_update::supervisor::parse_launchctl_pid`]). `None`
+/// covers both "no `pid = ` line" and "a `pid = ` line carrying no `u32`",
+/// which is all this module's callers distinguish.
 #[must_use]
 pub fn parse_launchctl_pid(output: &str) -> Option<u32> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("pid = ") {
-            let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
-            if let Ok(pid) = digits.parse::<u32>() {
-                return Some(pid);
-            }
-        }
-    }
-    None
-}
-
-/// One `launchctl print <service>` probe, folded straight down to a pid (or
-/// `None` on any failure — absent job, absent binary, timeout).
-fn launchctl_print_pid(service: &str) -> Option<u32> {
-    let mut cmd = Command::new("launchctl");
-    cmd.args(["print", service]);
-    probe(cmd)
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_launchctl_pid(&String::from_utf8_lossy(&o.stdout)))
+    parse_launchctl_pid_raw(output)?.parse::<u32>().ok()
 }
 
 /// The supervisor's current view of the daemon's pid, and whether it is alive.
@@ -629,11 +565,11 @@ pub fn supervised_pid(supervisor: Supervisor) -> (Option<u32>, bool) {
             .filter(|p| *p != 0),
         Supervisor::Launchd => {
             let resolution = resolve_launchd_service_detailed();
-            launchctl_print_pid(&resolution.service).or_else(|| {
+            launchctl_pid_for_service(&resolution.service).or_else(|| {
                 resolution
                     .fallback_check_service
                     .as_deref()
-                    .and_then(launchctl_print_pid)
+                    .and_then(launchctl_pid_for_service)
             })
         }
     };
@@ -641,6 +577,42 @@ pub fn supervised_pid(supervisor: Supervisor) -> (Option<u32>, bool) {
         Some(p) => (Some(p), pid_alive(p)),
         None => (None, false),
     }
+}
+
+/// Drop the body of every `environment = { ... }` block (`launchctl print`
+/// also emits `default environment` / `inherited environment` blocks) from a
+/// probe's output, keeping a one-line placeholder. The job's environment can
+/// carry the forge tokens (`GH_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN`) that
+/// `daemon start` forwards into the plist, and a diagnostic snapshot must never
+/// put a credential on stderr (#14175). Nested `{ ... }` inside the block are
+/// tracked by depth; an unterminated block drops everything after it
+/// (fail closed).
+///
+/// The one redactor behind every `launchctl print` diagnostic snapshot —
+/// [`log_one_diagnostic`] here and `daemon_update::restart::log_launchd_diagnostics`,
+/// the sink #14175 missed (#15853) — so a fix to it cannot leave a copy behind.
+pub(crate) fn redact_environment_blocks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if depth == 0 {
+            if trimmed.ends_with('{') && trimmed.contains("environment =") {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                out.push(format!("{indent}{trimmed} <values withheld> }}"));
+                depth = 1;
+            } else {
+                out.push(line.to_string());
+            }
+            continue;
+        }
+        if trimmed.ends_with('{') {
+            depth += 1;
+        } else if trimmed.starts_with('}') {
+            depth -= 1;
+        }
+    }
+    out
 }
 
 /// Dump one `<bin> <args>` probe's output as a labeled diagnostic breadcrumb.
@@ -653,14 +625,14 @@ fn log_one_diagnostic(bin: &str, args: &[String], label: &str) {
     let mut cmd = Command::new(bin);
     cmd.args(args);
     eprintln!("  {label} diagnostic snapshot:");
-    match probe(cmd) {
+    match probe_output(cmd, PROBE_TIMEOUT) {
         Some(out) => {
             let text = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            for line in text.lines() {
+            for line in redact_environment_blocks(&text) {
                 eprintln!("    {line}");
             }
             if !out.status.success() {
@@ -851,10 +823,10 @@ fn heal_systemd(pre_pid: Option<u32>, recovery_secs: u64, interval: Duration) ->
     );
     let mut reset = Command::new("systemctl");
     reset.args(["--user", "reset-failed", &unit]);
-    let _ = probe(reset);
+    let _ = probe_output(reset, PROBE_TIMEOUT);
     let mut start = Command::new("systemctl");
     start.args(["--user", "start", &unit]);
-    let _ = probe(start);
+    let _ = probe_output(start, PROBE_TIMEOUT);
 
     match poll_until_relaunched(pre_pid, Duration::from_secs(recovery_secs), interval, || {
         supervised_pid(Supervisor::Systemd)
@@ -879,7 +851,7 @@ fn heal_launchd(pre_pid: Option<u32>, recovery_secs: u64, interval: Duration) ->
     );
     let mut cmd = Command::new("launchctl");
     cmd.args(["kickstart", &service]);
-    let _ = probe(cmd);
+    let _ = probe_output(cmd, PROBE_TIMEOUT);
 
     match poll_until_relaunched(pre_pid, Duration::from_secs(recovery_secs), interval, || {
         supervised_pid(Supervisor::Launchd)
@@ -990,16 +962,27 @@ fn detached_verifier_survival_caveat(supervisor: Supervisor) -> &'static str {
 /// race and be SIGKILLed with its parent (still attempted — see the module
 /// doc's "What this actually closes" section).
 ///
-/// Best-effort and silent-on-failure by design: a spawn failure here must
-/// never block, delay, or fail the exit it exists to backstop — the
-/// unattended watchdog poll remains the ultimate backstop regardless. One
-/// known benign failure mode: the child is exec'd from
-/// [`std::env::current_exe`], which on the auto-update path is the *newly
-/// installed* binary. If a rollback ever restores an older binary at that path
-/// before the child starts, `restart --verify-only` fails clap parsing and
-/// exits non-zero — a stderr line in the supervisor's log and nothing more,
-/// since nothing waits on the child and the watchdog still bounds the
-/// relaunch. The
+/// The child is exec'd from the path [`crate::daemon_bin_resolve::
+/// resolve_daemon_bin`] resolves — **not** a raw [`std::env::current_exe`]:
+/// on Linux, the moment `auto_update` replaces the running inode,
+/// `/proc/self/exe` grows a literal ` (deleted)` suffix and no longer names a
+/// file that exists, so a raw read spawns nothing and fails `ENOENT` (#14835
+/// — whose host log could not even say which path had been tried). The
+/// resolver prefers the installed replacement at the stripped path, then a
+/// `$PATH` lookup. If resolution fails, [`unresolved_verifier_diag`] carries
+/// the resolver's own diagnostic; if the spawn of the resolved path then
+/// fails, [`failed_verifier_spawn_diag`] names that exact path and the OS
+/// error.
+///
+/// Best-effort and silent-on-failure by design: either failure must never
+/// block, delay, or fail the exit it exists to backstop — the unattended
+/// watchdog poll remains the ultimate backstop regardless, and both
+/// diagnostics say so. One known benign failure mode: on the auto-update path
+/// the resolved binary is the *newly installed* one. If a rollback ever
+/// restores an older binary at that path before the child starts,
+/// `restart --verify-only` fails clap parsing and exits non-zero — a stderr
+/// line in the supervisor's log and nothing more, since nothing waits on the
+/// child and the watchdog still bounds the relaunch. The
 /// child's stdio is deliberately left **inherited** (not redirected to
 /// `/dev/null`): under a supervisor that redirects the daemon's own
 /// stdout/stderr to a persistent log file (launchd's `StandardErrorPath`,
@@ -1007,17 +990,58 @@ fn detached_verifier_survival_caveat(supervisor: Supervisor) -> &'static str {
 /// future gap is attributable from the log alone even though the process that
 /// observed it has, by definition, already exited.
 pub fn spawn_detached_verifier(supervisor: Supervisor, pre_pid: u32) {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!(
-                "restart_verify: could not resolve current_exe to spawn a detached post-exit \
-                 verifier ({e}) — the unattended watchdog poll remains the only bound on this \
-                 relaunch."
-            );
-            return;
-        }
-    };
+    if let Err(diagnostic) = try_spawn_detached_verifier(
+        supervisor,
+        pre_pid,
+        crate::daemon_bin_resolve::resolve_daemon_bin,
+    ) {
+        eprintln!("{diagnostic}");
+    }
+}
+
+/// The "could not resolve the daemon binary at all" diagnostic — carries the
+/// resolver's own diagnostic verbatim (it names every path that was tried)
+/// plus the watchdog fallback. A pure function so tests can assert on the
+/// exact text a host operator would see (#14835).
+#[must_use]
+fn unresolved_verifier_diag(resolver_diagnostic: &str) -> String {
+    format!(
+        "restart_verify: could not resolve the daemon binary to spawn a detached post-exit \
+         verifier ({resolver_diagnostic}) — the unattended watchdog poll remains the only bound \
+         on this relaunch."
+    )
+}
+
+/// The "resolved path would not spawn" diagnostic — names the EXACT path
+/// handed to [`Command::new`], the underlying OS error, and the watchdog
+/// fallback. The pre-#14835 message carried only the OS error (`No such file
+/// or directory (os error 2)`), so an operator could not tell a missing
+/// binary from a wrong path from a vanished working directory.
+#[must_use]
+fn failed_verifier_spawn_diag(exe: &Path, err: &std::io::Error) -> String {
+    format!(
+        "restart_verify: failed to spawn the detached post-exit verifier at `{}` ({err}) — the \
+         unattended watchdog poll remains the only bound on this relaunch.",
+        exe.display()
+    )
+}
+
+/// Testable core of [`spawn_detached_verifier`]: resolve the daemon binary
+/// with the injected resolver (production uses
+/// [`crate::daemon_bin_resolve::resolve_daemon_bin`], which survives a
+/// deleted-inode `current_exe()`; tests inject synthetic outcomes), spawn the
+/// detached verifier child, and return `Err(diagnostic)` — never panic, never
+/// abort — on either failure, so the pending restart the caller is exiting
+/// for always proceeds. Success-side logging happens here; the failure
+/// diagnostic is returned rather than printed so a test can assert on exactly
+/// what the wrapper would log.
+fn try_spawn_detached_verifier(
+    supervisor: Supervisor,
+    pre_pid: u32,
+    resolve: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    let exe =
+        resolve().map_err(|resolver_diagnostic| unresolved_verifier_diag(&resolver_diagnostic))?;
     let mut cmd = Command::new(&exe);
     cmd.args(verify_only_args(supervisor, pre_pid));
     cmd.stdin(std::process::Stdio::null());
@@ -1027,6 +1051,17 @@ pub fn spawn_detached_verifier(supervisor: Supervisor, pre_pid: u32) {
     detach_process_group(&mut cmd);
     match cmd.spawn() {
         Ok(child) => {
+            // #14100: attribute the detached post-exit verifier's pid. Start
+            // line only — nothing ever waits on this child, so a `Tracked`
+            // would log `abandoned` the moment the exiting parent drops it.
+            log::info!(
+                "{}",
+                crate::self_spawn_log::start_line(
+                    "post_exit_verifier",
+                    child.id(),
+                    &crate::fleet_sync::git_spawn_log::argv_of(&cmd)
+                )
+            );
             eprintln!(
                 "restart_verify: spawned a detached post-exit verifier (pid {}, `{} restart \
                  --verify-only --verify-supervisor {} --verify-pre-pid {pre_pid}`) to confirm {} \
@@ -1045,13 +1080,9 @@ pub fn spawn_detached_verifier(supervisor: Supervisor, pre_pid: u32) {
             // same-pgid sweep from killing it anyway), is the detachment this
             // function exists to produce. Dropping the `Child` handle here
             // does not send it any signal.
+            Ok(())
         }
-        Err(e) => {
-            eprintln!(
-                "restart_verify: failed to spawn the detached post-exit verifier ({e}) — the \
-                 unattended watchdog poll remains the only bound on this relaunch."
-            );
-        }
+        Err(e) => Err(failed_verifier_spawn_diag(&exe, &e)),
     }
 }
 
@@ -1077,6 +1108,42 @@ pub fn detect_and_spawn_verifier(pre_pid: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    /// Create a minimal executable at `path` (the stand-in "installed daemon
+    /// binary" for spawn tests). Mirrors `daemon_bin_resolve`'s same-named
+    /// helper — test mods are isolated, so it is duplicated rather than shared.
+    fn touch_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn diagnostic_snapshot_withholds_the_environment_block() {
+        let text = "gui/501/loom = {\n\tstate = running\n\tenvironment = {\n\t\tPATH => /usr/bin\n\t\tGH_TOKEN => ghp_fake_secret_789\n\t\tnested = {\n\t\t\tFORGE_TOKEN => fake_nested_secret\n\t\t}\n\t}\n\tpid = 42\n}\n";
+        let joined = redact_environment_blocks(text).join("\n");
+        assert!(!joined.contains("ghp_fake_secret_789"), "token leaked: {joined}");
+        assert!(!joined.contains("fake_nested_secret"), "nested token leaked: {joined}");
+        assert!(!joined.contains("GH_TOKEN"), "{joined}");
+        assert!(joined.contains("state = running"), "{joined}");
+        assert!(joined.contains("pid = 42"), "lines after the block survive: {joined}");
+    }
+
+    #[test]
+    fn diagnostic_snapshot_fails_closed_on_an_unterminated_environment_block() {
+        let text = "\tenvironment = {\n\t\tGH_TOKEN => ghp_fake_secret_789\n";
+        let joined = redact_environment_blocks(text).join("\n");
+        assert!(!joined.contains("ghp_fake_secret_789"), "{joined}");
+    }
 
     #[test]
     fn supervisor_parses_case_insensitively_and_rejects_others() {
@@ -1430,6 +1497,56 @@ com.rjwalters.loom-daemon = {
 
     #[test]
     #[serial]
+    fn resolve_launchd_service_detailed_skips_launchctl_probe_when_id_fails() {
+        std::env::remove_var("LOOM_LAUNCHD_DOMAIN");
+        std::env::set_var("LOOM_LAUNCHD_LABEL", "com.example.test-16506");
+        let stub_dir = tempfile::tempdir().unwrap();
+        let probe_marker = stub_dir.path().join("launchctl-called");
+        write_stub(stub_dir.path(), "id", "#!/bin/sh\nexit 1\n");
+        write_stub(
+            stub_dir.path(),
+            "launchctl",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", probe_marker.display()),
+        );
+
+        let resolution = with_path_prefix(stub_dir.path(), resolve_launchd_service_detailed);
+        std::env::remove_var("LOOM_LAUNCHD_LABEL");
+
+        assert!(
+            !probe_marker.exists(),
+            "undeterminable uid must skip the bogus `launchctl print gui/` probe"
+        );
+        assert_eq!(resolution.service, "com.example.test-16506");
+        assert_eq!(resolution.fallback_check_service, None);
+    }
+
+    #[test]
+    #[serial]
+    fn resolve_launchd_service_detailed_ignores_stdout_from_failing_id() {
+        std::env::remove_var("LOOM_LAUNCHD_DOMAIN");
+        std::env::set_var("LOOM_LAUNCHD_LABEL", "com.example.test-16506");
+        let stub_dir = tempfile::tempdir().unwrap();
+        let probe_marker = stub_dir.path().join("launchctl-called");
+        write_stub(stub_dir.path(), "id", "#!/bin/sh\necho 501\nexit 1\n");
+        write_stub(
+            stub_dir.path(),
+            "launchctl",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", probe_marker.display()),
+        );
+
+        let resolution = with_path_prefix(stub_dir.path(), resolve_launchd_service_detailed);
+        std::env::remove_var("LOOM_LAUNCHD_LABEL");
+
+        assert!(
+            !probe_marker.exists(),
+            "a failing `id -u` that emits text on stdout must not be treated as a valid uid"
+        );
+        assert_eq!(resolution.service, "com.example.test-16506");
+        assert_eq!(resolution.fallback_check_service, None);
+    }
+
+    #[test]
+    #[serial]
     fn supervised_pid_cross_checks_the_skipped_gui_domain_before_reporting_no_pid() {
         // The exact incident shape (#6101): domain resolution's bare
         // `gui/<uid>` reachability probe misses (falls back to user/<uid>),
@@ -1622,5 +1739,109 @@ com.rjwalters.loom-daemon = {
             systemd.contains("loom-daemon-watchdog.sh"),
             "the caveat must name the actual bound on systemd: {systemd}"
         );
+    }
+
+    // ========================================================================
+    // Detached verifier resolution + spawn diagnostics (#14835)
+    // ========================================================================
+
+    /// #14835 regression: the host-visible spawn-failure diagnostic must name
+    /// the EXACT path handed to `Command::new` — the message that motivated
+    /// the issue carried only `No such file or directory (os error 2)`, so an
+    /// operator could not tell a missing binary from a wrong path — plus the
+    /// underlying OS error and the watchdog fallback that remains the only
+    /// bound on the relaunch.
+    #[test]
+    fn verifier_spawn_failure_diagnostic_names_the_exact_path_os_error_and_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("loom-daemon");
+        // Deliberately NOT created: an absolute path naming no file at all.
+        assert!(!missing.exists());
+
+        let diagnostic =
+            try_spawn_detached_verifier(Supervisor::Systemd, 4242, || Ok(missing.clone()))
+                .expect_err("spawning a nonexistent absolute path must fail");
+
+        assert!(
+            diagnostic.contains(&format!("`{}`", missing.display())),
+            "the diagnostic must name the exact path passed to Command::new: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("(os error"),
+            "the diagnostic must carry the underlying OS error: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("unattended watchdog poll remains the only bound"),
+            "the diagnostic must keep naming the watchdog fallback: {diagnostic}"
+        );
+    }
+
+    /// #14835: when the daemon binary cannot be resolved at all, the logged
+    /// diagnostic must carry the resolver's own diagnostic verbatim (it names
+    /// every path that was tried) plus the same watchdog fallback — and the
+    /// failure must be an ordinary `Err` return, never a panic or abort, so
+    /// the pending restart the caller is exiting for still proceeds.
+    #[test]
+    fn verifier_resolution_failure_carries_the_resolver_diagnostic_without_failing() {
+        let resolver_diagnostic = "current_exe() resolved to a deleted inode \
+             (/opt/loom/loom-daemon (deleted)) — neither the replacement nor a `loom-daemon` on \
+             $PATH could be found";
+        let diagnostic = try_spawn_detached_verifier(Supervisor::Systemd, 4242, || {
+            Err(resolver_diagnostic.to_string())
+        })
+        .expect_err("an unresolvable daemon binary must be an Err, not a spawn attempt");
+
+        assert!(diagnostic.contains("could not resolve the daemon binary"), "{diagnostic}");
+        assert!(
+            diagnostic.contains(resolver_diagnostic),
+            "the resolver's own diagnostic must be carried verbatim: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("unattended watchdog poll remains the only bound"),
+            "{diagnostic}"
+        );
+    }
+
+    /// #14835: the verifier resolves through `daemon_bin_resolve`, which — on
+    /// Linux, once `auto_update` has replaced the running inode — prefers the
+    /// installed replacement over the raw ` (deleted)` `current_exe()` path
+    /// that a raw read would try to exec. Drive the REAL resolution strategy
+    /// (`resolve_from_current_exe`) on the deleted-inode shape with a
+    /// replacement present and no daemon on `$PATH` (mirroring
+    /// `runtime_admission`'s #8707 tests): the spawn must go through the
+    /// replacement and succeed.
+    #[test]
+    fn verifier_spawns_the_replacement_when_the_running_inode_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replacement = tmp.path().join("loom-daemon");
+        touch_executable(&replacement);
+        let deleted = tmp.path().join("loom-daemon (deleted)");
+
+        let resolved =
+            crate::daemon_bin_resolve::resolve_from_current_exe(&deleted, |_| None).unwrap();
+        assert_eq!(
+            resolved, replacement,
+            "precondition: this is the resolver's deleted-inode-with-replacement answer"
+        );
+
+        let outcome = try_spawn_detached_verifier(Supervisor::Launchd, 4242, || {
+            crate::daemon_bin_resolve::resolve_from_current_exe(&deleted, |_| None)
+        });
+        assert!(
+            outcome.is_ok(),
+            "the verifier must spawn the replacement, not the deleted path: {outcome:?}"
+        );
+    }
+
+    /// #14835: the ordinary install shape (a live binary at an ordinary path,
+    /// no deleted marker) still resolves to that same path and spawns.
+    #[test]
+    fn verifier_spawns_the_ordinary_install_path_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("loom-daemon");
+        touch_executable(&bin);
+
+        let outcome = try_spawn_detached_verifier(Supervisor::Launchd, 4242, || Ok(bin.clone()));
+        assert!(outcome.is_ok(), "spawning a live binary must succeed: {outcome:?}");
     }
 }

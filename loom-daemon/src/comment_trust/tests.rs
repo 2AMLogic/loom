@@ -232,6 +232,8 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/ci_gate_recovery_tests.rs", "test fixture"),
         ("claim_reconciliation/auto_merge_disarm.rs", "test fixture"),
         ("claim_reconciliation/trusted_comments_tests.rs", "test"),
+        // #16144: in-memory fixtures for the release-hold staleness guard; no forge read.
+        ("merge_pr/hold_release/tests.rs", "test fixture"),
         // #10235: in-memory `PrComment` fixtures for the liveness predicate; no forge read.
         ("claim_reconciliation/liveness_tests.rs", "test fixture"),
         ("claim_reconciliation/read_cache_tests.rs", "test"),
@@ -264,6 +266,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // through `fetch_trusted_comments`; it fetches nothing itself.
         ("verdict_gate.rs", "parses already-filtered bodies"),
         ("verdict_gate/tests.rs", "test"),
+        // The proof receives records from fetch_trusted_comments. For the second
+        // review, PullMarkers::from_trusted passes TrustedComments::records().
+        ("verdict_gate/independent.rs", "parses already-filtered records"),
+        ("verdict_gate/independent/tests.rs", "test fixture"),
+        ("work_finder/step_item_tests.rs", "test fixture"),
         // #12900: `unreleased_hold_head` takes the PR's trusted bodies only; its
         // sole caller (`PullMarkers::from_trusted`) passes `TrustedComments::bodies()`.
         // It fetches nothing itself.
@@ -283,6 +290,21 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("doctor_handback.rs", "parses already-filtered records"),
         // In-memory records for the pure predicate and the `Fake` forge; no forge read.
         ("doctor_handback/tests.rs", "test fixture"),
+        // In-memory records and synthetic forge responses. These tests exercise
+        // held handback and reconciliation; neither reads live forge comments.
+        ("doctor_handback/held_review/tests.rs", "test fixture"),
+        ("claim_reconciliation/verdict_dedup_tests/held_recovery_e2e.rs", "test fixture"),
+        // #15068: the daemon port of the shell guard's operator send-back rule.
+        // Its marker lookup feeds the comment listing through
+        // `TrustPolicy::for_root(root)` before `body_carries_verdict_marker`
+        // sees a body, and the label actor's collaborator permission goes
+        // through the same predicate.
+        (
+            "claim_reconciliation/verdict_send_back.rs",
+            "reads comments through TrustPolicy",
+        ),
+        // Fixture only: a fake `gh` serving a canned comment listing.
+        ("claim_reconciliation/verdict_send_back_tests.rs", "test fixture"),
         ("comment_trust.rs", "module docs"),
         ("comment_trust/tests.rs", "this test"),
     ];
@@ -366,10 +388,6 @@ fn apps_list_changes_digest_only_when_non_empty() {
     assert_eq!(base, empty);
     assert_ne!(base, one);
     assert_ne!(one, two);
-    assert!(policy(&[])
-        .with_admins(roster_with_apps(&["a[bot]"]))
-        .sources_consulted()
-        .contains("fleet trusted Apps list (1 entries"));
 }
 
 #[test]
@@ -399,12 +417,9 @@ fn roster_and_repo_allowlist_union() {
 }
 
 #[test]
-fn unavailable_roster_widens_nothing_and_is_reported() {
+fn unavailable_roster_widens_nothing() {
     let p = policy(&[]).with_admins(crate::fleet_store::admins::Admins::unavailable("no file"));
     assert!(!p.trusts_json(&rest("turian", "User", "CONTRIBUTOR")));
-    let s = p.sources_consulted();
-    assert!(s.contains("unavailable: no file") && s.contains("fleet/admins.json"), "{s}");
-    assert!(policy(&[]).sources_consulted().contains("not consulted"));
 }
 
 #[test]
@@ -420,5 +435,61 @@ fn the_actions_bot_stays_untrusted_for_comments_and_markers() {
                "author_association": "NONE", "title": "[ci-daily] x", "body": marker}),
     ] {
         assert!(!p.trusts_json(&v), "{v}");
+    }
+}
+
+// ---- #14399: operator authority -------------------------------------------
+
+mod operator_authority {
+    use super::*;
+
+    fn policy() -> TrustPolicy {
+        TrustPolicy::new(
+            FleetLogins::of(&crate::forge_identity::Roster::default()),
+            Some("loom-self[bot]".to_string()),
+            vec!["ci-user".to_string(), "helper[bot]".to_string()],
+        )
+        .with_admins(crate::fleet_store::admins::Admins {
+            logins: vec!["fleet-admin".to_string()],
+            apps: vec!["trusted-app[bot]".to_string()],
+            state: "test".to_string(),
+        })
+    }
+
+    fn author(login: &str, assoc: Option<&str>) -> Author {
+        Author::new(Some(login), assoc)
+    }
+
+    #[test]
+    fn insiders_and_fleet_admins_are_operators() {
+        let p = policy();
+        for a in ["OWNER", "member", "COLLABORATOR"] {
+            assert!(p.is_operator(&author("someone", Some(a))), "{a}");
+        }
+        assert!(p.is_operator(&author("fleet-admin", Some("NONE"))));
+        assert!(p.is_operator(&author("Fleet-Admin", None)));
+    }
+
+    #[test]
+    fn apps_self_allowlist_and_outsiders_are_not() {
+        let p = policy();
+        // Generic trust admits all of these; an operator is narrower.
+        for a in [
+            author("loom-self[bot]", Some("NONE")),
+            author("trusted-app[bot]", Some("NONE")),
+            author("helper[bot]", Some("OWNER")),
+            author("ci-user", Some("CONTRIBUTOR")),
+            author("drive-by", Some("CONTRIBUTOR")),
+            author("drive-by", None),
+        ] {
+            assert!(!p.is_operator(&a), "{a:?}");
+        }
+        assert!(p.trusts(&author("ci-user", Some("CONTRIBUTOR"))), "still a trusted commenter");
+        assert!(!p.is_operator(&Author::default()), "a missing author is nobody");
+        // An App-typed author with an insider association is still an App.
+        let typed = serde_json::json!({
+            "user": {"login": "svc", "type": "Bot"}, "author_association": "OWNER"
+        });
+        assert!(!p.is_operator_json(&typed));
     }
 }

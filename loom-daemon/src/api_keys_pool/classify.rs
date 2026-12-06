@@ -47,6 +47,17 @@
 //! Fold each new capture in as it is observed, replacing that row's
 //! provenance. A test keeps the labelling honest.
 //!
+//! ## Google Gemini API rows (#14933) — documented shapes, no capture yet
+//!
+//! The Google rows below are [`Provenance::DocumentedShape`]: no Google
+//! capture exists in this repo, so their fixtures (`SYNTHETIC_GOOGLE_*`) are
+//! synthetic transcriptions of Google's documented error model wrapped in the
+//! live-captured OpenCode event shape, and say so. Known honest gap: Google's
+//! long per-minute refusal form (`Quota exceeded for quota metric …`) contains
+//! the pre-existing `quota exceeded` needle and would classify `Exhausted`
+//! (6 h) rather than `RateLimited` (60 s) — a mis-hold in the conservative
+//! direction, left until a real capture settles Google's exact strings.
+//!
 //! ## Kimi (issue #8563), and a corrected premise
 //!
 //! #8563 assumed the Kimi Code CLI (`@moonshot-ai/kimi-code`) splits its exit
@@ -227,6 +238,91 @@ pub const CAPTURED_ZAI_RATE_LIMIT_EVENT: &str = r#"{"type":"error","timestamp":1
 const OPENCODE_1_18_31_ZAI: &str = "opencode 1.18.31 `run --format json`, provider \
      zai-coding-plan, observed 2026-11-16 in fleet Builder/Doctor steps (#12395, #11286)";
 
+/// SYNTHETIC, **not** a capture (#14933): the documented shape of a Google
+/// Gemini API per-minute quota refusal as OpenCode 1.x relays it. The event
+/// wrapper is the live-captured Z.ai shape above; the inner Google body is
+/// transcribed from Google's documented `RESOURCE_EXHAUSTED` error model
+/// (cloud.google.com/apis/design/errors), whose canonical message is
+/// `Resource has been exhausted (e.g. check quota).` — deliberately NOT the
+/// long `Quota exceeded for quota metric …` form, which would collide with
+/// the pre-existing `quota exceeded` `Exhausted` needle (see the module
+/// docs). No Google capture exists in this repo; replace this fixture, and
+/// the honest-gap note, the day one lands.
+pub const SYNTHETIC_GOOGLE_PER_MINUTE_EVENT: &str = r#"{"type":"error","timestamp":1795300000000,"sessionID":"ses_REDACTED","error":{"name":"APIError","data":{"message":"Resource has been exhausted (e.g. check quota).","statusCode":429,"isRetryable":true,"responseBody":"{\"error\":{\"code\":429,\"message\":\"Resource has been exhausted (e.g. check quota).\",\"status\":\"RESOURCE_EXHAUSTED\"}}","metadata":{"url":"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent"}}}}"#;
+
+/// SYNTHETIC, **not** a capture (#14933): a project whose monthly spend cap
+/// is spent. Same wrapper and same disclosure as
+/// [`SYNTHETIC_GOOGLE_PER_MINUTE_EVENT`]; the message text is the
+/// distinguishing part the `Exhausted` needle reads (`spend cap`), because a
+/// spend-cap refusal is also a `429 RESOURCE_EXHAUSTED` and must not take the
+/// 60 s rate-limit path the bare status gives it — that is the defect #14933
+/// was filed over.
+pub const SYNTHETIC_GOOGLE_SPEND_CAP_EVENT: &str = r#"{"type":"error","timestamp":1795300002000,"sessionID":"ses_REDACTED","error":{"name":"APIError","data":{"message":"Monthly spend cap reached for this project.","statusCode":429,"isRetryable":false,"responseBody":"{\"error\":{\"code\":429,\"message\":\"Monthly spend cap reached for this project.\",\"status\":\"RESOURCE_EXHAUSTED\"}}","metadata":{"url":"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent"}}}}"#;
+
+/// SYNTHETIC, **not** a capture (#14933): an empty prepay balance, answered
+/// `402 Payment Required`. Same wrapper and disclosure as
+/// [`SYNTHETIC_GOOGLE_PER_MINUTE_EVENT`]. `402` arrives as `data.statusCode`
+/// in the wrapper (not the structural `error.status`), which
+/// `classify_error_event` reads for `402` since #15984; the `prepay
+/// balance` needle stays for the shape relayed as prose.
+pub const SYNTHETIC_GOOGLE_PREPAY_EVENT: &str = r#"{"type":"error","timestamp":1795300003000,"sessionID":"ses_REDACTED","error":{"name":"APIError","data":{"message":"Prepay balance is 0. Please top up your account.","statusCode":402,"isRetryable":false,"responseBody":"{\"error\":{\"code\":402,\"message\":\"Prepay balance is 0. Please top up your account.\",\"status\":\"PAYMENT_REQUIRED\"}}","metadata":{"url":"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent"}}}}"#;
+
+/// The distinguishing text of a monthly spend-cap refusal (#14933): the one
+/// `Exhausted` row whose cooldown `super::reset::resolve_cooldown` resolves
+/// to the next UTC month start. Kept a named const (not an inline literal in
+/// [`PATTERNS`]) so the row and [`is_monthly_spend_cap`] cannot drift apart —
+/// a test pins that.
+pub const GOOGLE_SPEND_CAP_NEEDLE: &str = "spend cap";
+
+/// `true` when `text` carries the monthly spend-cap refusal's distinguishing
+/// text ([`GOOGLE_SPEND_CAP_NEEDLE`] — the same needle the `Exhausted` row
+/// uses). `super::reset::resolve_cooldown` keys the next-UTC-month-start
+/// horizon on this predicate, and nothing else may.
+#[must_use]
+pub fn is_monthly_spend_cap(text: &str) -> bool {
+    text.to_ascii_lowercase().contains(GOOGLE_SPEND_CAP_NEEDLE)
+}
+
+/// The distinguishing text of a Z.ai weekly/monthly refusal (code `1310`,
+/// #15572): a long-horizon allowance that belongs to the **account**, not to
+/// the model class of the launch that happened to hit it. Kept a named const
+/// (not an inline literal in [`PATTERNS`]) so the row and
+/// [`exhaustion_is_account_wide`] cannot drift apart — a test pins that.
+pub const WEEKLY_MONTHLY_EXHAUSTION_NEEDLE: &str = "weekly/monthly limit exhausted";
+
+/// `true` when `provider_text` carries a weekly/monthly exhaustion refusal
+/// ([`WEEKLY_MONTHLY_EXHAUSTION_NEEDLE`]), i.e. the whole account is out until
+/// its reset whatever model it is asked for. The 5-hour refusal
+/// (`usage limit reached for`) is deliberately **not** matched: it keeps the
+/// launch's class scope.
+#[must_use]
+pub fn exhaustion_is_account_wide(provider_text: &str) -> bool {
+    provider_text
+        .to_ascii_lowercase()
+        .contains(WEEKLY_MONTHLY_EXHAUSTION_NEEDLE)
+}
+
+/// The model class a bad mark for `classification` should be scoped to
+/// (#15572): `None` (account-wide) for an `Exhausted` weekly/monthly refusal,
+/// else the launch's own `launch_class`, unchanged.
+///
+/// Both mark writers — the egress proxy and the launch-log ingest — decide
+/// scope through this one function so they cannot disagree. `None` is already
+/// honoured by selection (`bad_marks`: an account-wide mark covers every
+/// class), so no select-side change is needed.
+#[must_use]
+pub fn mark_scope_class<'a>(
+    classification: Classification,
+    provider_text: &str,
+    launch_class: Option<&'a str>,
+) -> Option<&'a str> {
+    if classification == Classification::Exhausted && exhaustion_is_account_wide(provider_text) {
+        None
+    } else {
+        launch_class
+    }
+}
+
 /// The whole pattern table, grouped for readability only — precedence is
 /// decided by [`classify`], not by position (see its docs).
 pub const PATTERNS: &[Pattern] = &[
@@ -304,7 +400,7 @@ pub const PATTERNS: &[Pattern] = &[
     // which `super::reset` reads; neither says "rate limit", so before these
     // rows they fell through to the bare 429 and a 60 s cooldown.
     Pattern {
-        needle: "weekly/monthly limit exhausted",
+        needle: WEEKLY_MONTHLY_EXHAUSTION_NEEDLE,
         classification: Classification::Exhausted,
         provenance: Provenance::LiveCapture(OPENCODE_1_18_31_ZAI),
     },
@@ -312,6 +408,22 @@ pub const PATTERNS: &[Pattern] = &[
         needle: "usage limit reached for",
         classification: Classification::Exhausted,
         provenance: Provenance::LiveCapture(OPENCODE_1_18_31_ZAI),
+    },
+    // Google Gemini API (#14933): documented shapes, no capture yet — the
+    // SYNTHETIC_GOOGLE_* fixtures say so and the module docs record the gap.
+    // The per-minute 429 needs no row: the bare-429 fallback already reads it
+    // as RateLimited (a test pins that, and that the Exhausted needles do NOT
+    // match it). The spend-cap row is the one whose cooldown resolves to the
+    // next UTC month start (`super::reset`).
+    Pattern {
+        needle: GOOGLE_SPEND_CAP_NEEDLE,
+        classification: Classification::Exhausted,
+        provenance: Provenance::DocumentedShape,
+    },
+    Pattern {
+        needle: "prepay balance",
+        classification: Classification::Exhausted,
+        provenance: Provenance::DocumentedShape,
     },
     // ---- Rate / concurrency ceiling ----
     Pattern {
@@ -390,14 +502,19 @@ fn mentions_http_status(lowered: &str, status: &str) -> bool {
 /// Read a native harness error **event** rather than prose: any line that
 /// parses as a JSON object with `"type":"error"` is inspected for its
 /// `error.type` / `error.status`, the shape of
-/// [`CAPTURED_OPENCODE_AUTH_EVENT`].
+/// [`CAPTURED_OPENCODE_AUTH_EVENT`] — and, for `402` only, for the
+/// `error.data.statusCode` OpenCode's Google wrapper reports the status as
+/// instead (#15984).
 ///
 /// Deliberately narrow on status codes: `401` is a credential fault, `402`
 /// (payment required) and `429` are allowance/rate signals, and **everything
 /// else — `403` included — is left unclassified**. A `403` is "forbidden" on
 /// some providers and "quota gone" on others; guessing would either strand a
 /// real exhaustion or bad-mark a healthy account, so an unrecognised status
-/// falls through to the text patterns like any other prose.
+/// falls through to the text patterns like any other prose. The nested
+/// lookup stays `402`-only for the same reason: a nested `429` is also how
+/// the Z.ai weekly/5-hour refusals arrive, and the prose table — not this
+/// pass, which runs first — is what reads them as `Exhausted`.
 fn classify_error_event(text: &str) -> Option<Classification> {
     let mut seen: Option<Classification> = None;
     for line in text.lines() {
@@ -414,9 +531,15 @@ fn classify_error_event(text: &str) -> Option<Classification> {
         let error = event.get("error").unwrap_or(&Value::Null);
         let kind = error.get("type").and_then(Value::as_str).unwrap_or("");
         let status = error.get("status").and_then(Value::as_i64);
+        let payment_required = status == Some(402)
+            || error
+                .get("data")
+                .and_then(|data| data.get("statusCode"))
+                .and_then(Value::as_i64)
+                == Some(402);
         let found = if kind.starts_with("provider.auth") || status == Some(401) {
             Some(Classification::CredentialFailure)
-        } else if status == Some(402) {
+        } else if payment_required {
             Some(Classification::Exhausted)
         } else if status == Some(429) {
             Some(Classification::RateLimited)
@@ -494,17 +617,53 @@ pub fn classify(output: &str, _exit_code: i32) -> Option<Classification> {
 /// body echoed into the log, `{"error":{"code":"1113",…}}`) are not transcript
 /// events and stay readable.
 fn is_transcript_event(line: &str) -> bool {
+    matches!(event_kind(line), Some(EventKind::ModelOutput | EventKind::Metadata))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventKind {
+    Error,
+    ModelOutput,
+    Metadata,
+}
+
+fn event_kind(line: &str) -> Option<EventKind> {
     let line = line.trim();
     if !line.starts_with('{') {
-        return false;
+        // An explicit stderr error supersedes an earlier 429 even if the
+        // pool classifier has no category for the new failure.
+        let (prefix, _) = line.split_once(':')?;
+        return prefix
+            .eq_ignore_ascii_case("error")
+            .then_some(EventKind::Error);
     }
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
-    event
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind != "error")
+    json_event_kind(&serde_json::from_str::<Value>(line).ok()?)
+}
+
+/// Which native events can end a run, show the model recovered, or only
+/// describe lifecycle activity. Shared by pool feedback and runtime spans.
+pub(crate) fn json_event_kind(event: &Value) -> Option<EventKind> {
+    match event.get("type").and_then(Value::as_str) {
+        Some("error") => Some(EventKind::Error),
+        Some(
+            "text" | "reasoning" | "tool_use" | "tool-use" | "tool_call" | "tool-call"
+            | "tool_result" | "tool-result" | "step_finish" | "step-finish",
+        ) => Some(EventKind::ModelOutput),
+        Some(_) => Some(EventKind::Metadata),
+        None if matches!(event.get("error"), Some(Value::Object(_) | Value::String(_))) => {
+            Some(EventKind::Error)
+        }
+        None => None,
+    }
+}
+
+/// #8699: the egress proxy's own per-launch usage line carries provider
+/// rate-limit header names and values verbatim; it is Loom's telemetry, not
+/// the provider's error output, and must never be read as an exhaustion
+/// signal on its own.
+fn is_usage_marker_line(line: &str) -> bool {
+    line.trim_start()
+        .starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX)
 }
 
 /// `region` with the harness's transcript events removed — see
@@ -513,18 +672,55 @@ fn is_transcript_event(line: &str) -> bool {
 fn without_transcript(region: &str) -> String {
     region
         .lines()
-        .filter(|line| !is_transcript_event(line))
-        // #8699: the egress proxy's own per-launch usage line carries
-        // provider rate-limit header names and values verbatim; it is Loom's
-        // telemetry, not the provider's error output, and must never be read
-        // as an exhaustion signal on its own.
-        .filter(|line| {
-            !line
-                .trim_start()
-                .starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX)
-        })
+        .filter(|line| !is_transcript_event(line) && !is_usage_marker_line(line))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Whether the launch **ended on** a rate limit it never recovered from
+/// (#16599). `output` is the text after the selected `# LOOM_LAUNCH` record,
+/// read **in order**.
+///
+/// [`classify`] over the joined provider lines ([`provider_lines`]) can say a
+/// 429 occurred, not whether it killed the run: OpenCode retries a retryable
+/// refusal in process, so a banner the harness recovered from and one it died
+/// on read the same once the lines are joined. Here the last word wins:
+///
+/// * a provider line that classifies [`Classification::RateLimited`] — a
+///   structured `error` event, a raw error body, the harness's own prose —
+///   makes the rate limit the candidate;
+/// * OpenCode text, reasoning, tool and completed-step events show that the model resumed.
+///   Their payloads may quote any error and are never classified (#8521).
+///   Lifecycle metadata such as `step_start` alone leaves the candidate intact;
+/// * a later explicit failure (error event, raw error body or harness stderr
+///   error) supersedes the candidate. Ordinary log noise leaves it intact.
+///
+///
+/// Consult it only for an OpenCode launch classified as `RateLimited`. The
+/// in-run watcher (`super::live_watch`) does not use this — a live 429 is
+/// routinely followed by success, which is why it marks `Exhausted` only.
+/// Pure.
+#[must_use]
+pub fn rate_limit_is_terminal(output: &str) -> bool {
+    let mut candidate = false;
+    for line in output.lines() {
+        if is_usage_marker_line(line) {
+            continue;
+        }
+        match event_kind(line) {
+            Some(EventKind::ModelOutput) => candidate = false,
+            Some(EventKind::Metadata) => {}
+            Some(EventKind::Error) => {
+                candidate = classify(line, 1) == Some(Classification::RateLimited)
+            }
+            None => {
+                if let Some(class) = classify(line, 1) {
+                    candidate = class == Classification::RateLimited;
+                }
+            }
+        }
+    }
+    candidate
 }
 
 /// The lines of `region` the provider or harness wrote — the exact text
@@ -536,16 +732,37 @@ pub fn provider_lines(region: &str) -> String {
     without_transcript(region)
 }
 
+/// Classify a launch's provider lines (#16599) without letting a structured
+/// 429 mask a stronger cause in the same launch, in either order.
+///
+/// [`classify`] returns on a recognised structured event before it looks at
+/// the prose table, so `1310` + a later `error.status=429` reads
+/// `RateLimited`, and a prose 401 + a structured 429 does too. Here each line
+/// is classified on its own and the strongest wins:
+/// `CredentialFailure` > `Exhausted` > `RateLimited` — the same precedence
+/// [`classify`] applies within a single text. Whole-text [`classify`] still
+/// contributes, for a signal that spans lines.
+#[must_use]
+pub fn classify_provider_lines(text: &str, exit_code: i32) -> Option<Classification> {
+    let rank = |c: Classification| match c {
+        Classification::RateLimited => 1,
+        Classification::Exhausted => 2,
+        Classification::CredentialFailure => 3,
+    };
+    std::iter::once(classify(text, exit_code))
+        .chain(text.lines().map(|line| classify(line, exit_code)))
+        .flatten()
+        .max_by_key(|c| rank(*c))
+}
+
 /// [`classify`] for the **automatic** path: a region of a retained launch log,
 /// which is a whole run's transcript rather than a provider's error output.
 ///
 /// # Why this is not just [`classify`] (#8521)
 ///
 /// `classify` assumes its input is the provider's/harness's own words — true
-/// when an operator hands it captured error output, false for the region
-/// [`super::ingest::classify_launch_log`] holds. That region is everything
-/// after a sweep's `sweep_id=` anchor (or a role tick's header), i.e. the
-/// **agent's entire transcript**, and both native harnesses are launched in a
+/// when an operator hands it captured error output. A retained launch log
+/// also contains the **agent's entire transcript**. Both native harnesses run in a
 /// JSON event mode — `pi --print --mode json`, `opencode run --format json`
 /// (`super::super::worker_spawn::harness`) — so the model's prose arrives
 /// inside event payloads that the substring table happily matched, because it
@@ -867,6 +1084,210 @@ mod tests {
         );
     }
 
+    /// #14933: the three Google Gemini API shapes. All fixtures are SYNTHETIC
+    /// (documented shapes — no Google capture exists yet), so no row claims
+    /// `LiveCapture`.
+    #[test]
+    fn the_documented_google_shapes_classify_as_the_issue_requires() {
+        // Per-minute 429: the bare-429 fallback already catches it, so no row
+        // was added — and, the negative check the issue insists on, it is NOT
+        // read as Exhausted: the existing `quota exceeded` /
+        // `insufficient_quota` needles must not match a per-minute message.
+        let per_minute = SYNTHETIC_GOOGLE_PER_MINUTE_EVENT.to_ascii_lowercase();
+        assert!(!per_minute.contains("quota exceeded"), "{per_minute}");
+        assert!(!per_minute.contains("insufficient_quota"), "{per_minute}");
+        assert_eq!(
+            classify(SYNTHETIC_GOOGLE_PER_MINUTE_EVENT, 1),
+            Some(Classification::RateLimited)
+        );
+        // Spend cap: `Exhausted`, not the 60 s rate limit the bare 429 gave
+        // it before this row existed — the defect #14933 was filed over.
+        assert_eq!(classify(SYNTHETIC_GOOGLE_SPEND_CAP_EVENT, 1), Some(Classification::Exhausted));
+        // Prepay balance 0 / HTTP 402: `Exhausted`.
+        assert_eq!(classify(SYNTHETIC_GOOGLE_PREPAY_EVENT, 1), Some(Classification::Exhausted));
+    }
+
+    /// #14933: the same three shapes in a retained launch log, among Loom's
+    /// own markers and the agent's transcript — and an agent that merely
+    /// quotes the spend-cap wording does not mark a seat.
+    #[test]
+    fn the_documented_google_shapes_classify_in_a_launch_region() {
+        for exhausted in [
+            SYNTHETIC_GOOGLE_SPEND_CAP_EVENT,
+            SYNTHETIC_GOOGLE_PREPAY_EVENT,
+        ] {
+            let log = format!(
+                "# LOOM_LAUNCH {{\"schema\":1}}\n# LOOM_CLI_START runtime=opencode\n\
+                 {{\"type\":\"text\",\"text\":\"working\"}}\n{exhausted}\n"
+            );
+            assert_eq!(classify_launch_region(&log, 1), Some(Classification::Exhausted));
+        }
+        let log = format!(
+            "# LOOM_LAUNCH {{\"schema\":1}}\n# LOOM_CLI_START runtime=opencode\n\
+             {{\"type\":\"text\",\"text\":\"working\"}}\n{SYNTHETIC_GOOGLE_PER_MINUTE_EVENT}\n"
+        );
+        assert_eq!(classify_launch_region(&log, 1), Some(Classification::RateLimited));
+        assert_eq!(
+            classify_launch_region(
+                r#"{"type":"text","text":"the monthly spend cap resets soon"}"#,
+                1
+            ),
+            None
+        );
+    }
+
+    /// #15984: OpenCode's Google wrapper reports a spent balance as HTTP 402
+    /// at `error.data.statusCode`, under whatever wording the provider used
+    /// that day. Three Judge leases ended without a verdict because the
+    /// structural reader looked only at `error.status` and the prose table
+    /// had no needle for `Payment requires credits.`. The control is the
+    /// issue's anonymised one; the classification is structural, not a needle.
+    #[test]
+    fn a_nested_402_in_an_error_event_classifies_as_exhausted_in_a_launch_region() {
+        let control = r#"{"type":"error","error":{"name":"APIError","data":{"message":"Payment requires credits.","statusCode":402,"isRetryable":false}}}"#;
+        assert_eq!(classify_launch_region(control, 1), Some(Classification::Exhausted));
+        // The structural pass is what classifies it — not a prose needle.
+        assert_eq!(classify_error_event(control), Some(Classification::Exhausted));
+        // Among Loom's markers and the agent's transcript, like a retained log.
+        let log = format!(
+            "# LOOM_LAUNCH {{\"schema\":1}}\n# LOOM_CLI_START runtime=opencode\n\
+             {{\"type\":\"text\",\"text\":\"working\"}}\n{control}\n"
+        );
+        assert_eq!(classify_launch_region(&log, 1), Some(Classification::Exhausted));
+        // A nested 403 stays unclassified, exactly like an outer one.
+        assert_eq!(
+            classify_launch_region(
+                r#"{"type":"error","error":{"name":"APIError","data":{"message":"Forbidden.","statusCode":403,"isRetryable":false}}}"#,
+                1
+            ),
+            None
+        );
+        // The same `error` payload inside a transcript event — the agent's
+        // output, not the provider's — marks nothing.
+        assert_eq!(
+            classify_launch_region(
+                r#"{"type":"tool_result","output":"done","error":{"name":"APIError","data":{"message":"Payment requires credits.","statusCode":402,"isRetryable":false}}}"#,
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            classify_launch_region(
+                r#"{"type":"text","text":"the provider said \"statusCode\":402"}"#,
+                1
+            ),
+            None
+        );
+        // A credential failure still outranks the nested 402, in either order.
+        for region in [
+            format!("{control}\n{CAPTURED_OPENCODE_AUTH_EVENT}\n"),
+            format!("{CAPTURED_OPENCODE_AUTH_EVENT}\n{control}\n"),
+        ] {
+            assert_eq!(
+                classify_launch_region(&region, 1),
+                Some(Classification::CredentialFailure),
+                "{region}"
+            );
+        }
+    }
+
+    /// #15984: the nested lookup is 402-only. A nested 429 is how the Z.ai
+    /// weekly/5-hour refusals and the Google spend cap all arrive, and it is
+    /// the prose table — not the bare status — that tells an exhausted seat
+    /// from a transient rate limit; the structural pass must keep declining
+    /// them, and keep keying 401 on the outer `error.status` alone.
+    #[test]
+    fn a_nested_429_or_401_is_left_to_the_prose_table() {
+        for exhausted in [
+            CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+            CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT,
+            SYNTHETIC_GOOGLE_SPEND_CAP_EVENT,
+        ] {
+            assert_eq!(classify_error_event(exhausted), None, "{exhausted}");
+            assert_eq!(
+                classify_launch_region(exhausted, 1),
+                Some(Classification::Exhausted),
+                "{exhausted}"
+            );
+        }
+        assert_eq!(
+            classify_launch_region(CAPTURED_ZAI_RATE_LIMIT_EVENT, 1),
+            Some(Classification::RateLimited)
+        );
+        assert_eq!(
+            classify_error_event(r#"{"type":"error","error":{"data":{"statusCode":429}}}"#),
+            None
+        );
+        assert_eq!(
+            classify_error_event(r#"{"type":"error","error":{"data":{"statusCode":401}}}"#),
+            None
+        );
+    }
+
+    /// The spend-cap row and the month-start cooldown trigger
+    /// (`is_monthly_spend_cap`) must stay the same text: if the row's needle
+    /// drifted, a spend-cap refusal would classify `Exhausted` but keep the
+    /// default 6 h horizon instead of the next month start.
+    #[test]
+    fn the_spend_cap_row_and_the_month_start_trigger_are_the_same_needle() {
+        let row = PATTERNS
+            .iter()
+            .find(|p| p.needle == GOOGLE_SPEND_CAP_NEEDLE)
+            .expect("the spend-cap Exhausted row must exist");
+        assert_eq!(row.classification, Classification::Exhausted);
+        assert!(is_monthly_spend_cap(SYNTHETIC_GOOGLE_SPEND_CAP_EVENT));
+        assert!(!is_monthly_spend_cap(SYNTHETIC_GOOGLE_PER_MINUTE_EVENT));
+        assert!(!is_monthly_spend_cap(SYNTHETIC_GOOGLE_PREPAY_EVENT));
+        assert!(!is_monthly_spend_cap("Error: insufficient balance"));
+    }
+
+    /// #15572: a weekly/monthly refusal is account-wide and a 5-hour one is
+    /// not; the row and the predicate share one needle, and
+    /// [`mark_scope_class`] drops the class only for `Exhausted` + weekly.
+    #[test]
+    fn a_weekly_refusal_is_account_wide_and_a_five_hour_refusal_is_not() {
+        let row = PATTERNS
+            .iter()
+            .find(|p| p.needle == WEEKLY_MONTHLY_EXHAUSTION_NEEDLE)
+            .expect("the weekly/monthly Exhausted row must exist");
+        assert_eq!(row.classification, Classification::Exhausted);
+
+        assert!(exhaustion_is_account_wide(CAPTURED_ZAI_WEEKLY_LIMIT_EVENT));
+        assert!(!exhaustion_is_account_wide(CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT));
+        assert!(!exhaustion_is_account_wide(CAPTURED_ZAI_RATE_LIMIT_EVENT));
+        assert!(!exhaustion_is_account_wide("Error: insufficient balance"));
+        // Case-insensitive, like the classifier itself.
+        assert!(exhaustion_is_account_wide("WEEKLY/MONTHLY LIMIT EXHAUSTED"));
+
+        let class = Some("glm-5.3-flash");
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, class),
+            None
+        );
+        // Weekly text with no parsable reset is still account-wide.
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, "Weekly/Monthly Limit Exhausted.", class),
+            None
+        );
+        // Everything else keeps the launch's class scope.
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT, class),
+            class
+        );
+        assert_eq!(
+            mark_scope_class(Classification::RateLimited, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, class),
+            class
+        );
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, "insufficient balance", class),
+            class
+        );
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, None),
+            None
+        );
+    }
+
     /// #8521: the automatic path's prose table must not read the model's own
     /// output. Every needle here is inside a non-`error` event — exactly the
     /// shape `opencode run --format json` / `pi --print --mode json` produce.
@@ -969,5 +1390,74 @@ mod tests {
             Classification::RateLimited.default_cooldown_secs()
                 < Classification::Exhausted.default_cooldown_secs()
         );
+    }
+
+    /// #16599: the ordered read. The whole-region classification says only
+    /// that a 429 occurred — every row below classifies `RateLimited` alike;
+    /// whether it ended the launch is a question of what came last.
+    #[test]
+    fn a_rate_limit_is_terminal_only_when_nothing_recovered_after_it() {
+        let step = [
+            r#"{"type":"text","text":"Editing capture.rs"}"#,
+            r#"{"type":"tool_use","tool":"loom_edit","input":{"path":"capture.rs"}}"#,
+            r#"{"type":"tool_result","tool":"loom_edit","output":"ok"}"#,
+            r#"{"type":"step_finish","tool":"loom_edit"}"#,
+        ]
+        .join("\n");
+        let structured_429 = r#"{"type":"error","error":{"type":"provider.http","status":429}}"#;
+        let unrelated = r#"{"type":"error","error":{"type":"provider.http","status":500}}"#;
+        let banner = "Error: provider.rate_limit: 429 rate limit exceeded";
+        let all = [
+            &step,
+            CAPTURED_ZAI_RATE_LIMIT_EVENT,
+            structured_429,
+            unrelated,
+            banner,
+        ]
+        .join("\n");
+        assert_eq!(classify(&all, 1), Some(Classification::RateLimited));
+
+        // Terminal: the first provider response, or after useful work, and
+        // with Loom's own trailing noise after it.
+        for terminal in [
+            format!("# LOOM_CLI_START runtime=opencode\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"),
+            format!("{step}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"),
+            format!("{step}\n{structured_429}\n"),
+            format!("{step}\n{banner}\n"),
+            format!(
+                "{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n\n# LOOM_EGRESS_USAGE launch=x x-ratelimit-remaining=0\n"
+            ),
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{structured_429}\n"),
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{{\"type\":\"step_start\"}}"),
+            // Recovered once, then refused again and never recovered.
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{step}\n{structured_429}\n"),
+        ] {
+            assert!(rate_limit_is_terminal(&terminal), "{terminal}");
+        }
+        // Not terminal: a model step after the error (the harness recovered),
+        // or a later error event that says something else went wrong.
+        for recovered in [
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{step}"),
+            format!("{structured_429}\n{step}\n{unrelated}"),
+            format!("{structured_429}\n{}", r#"{"type":"step_finish","part":{"reason":"stop"}}"#),
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{unrelated}"),
+            format!(
+                "{structured_429}\nError: provider.auth: Provider request failed with HTTP 401"
+            ),
+            format!("{structured_429}\nError: connection reset by peer"),
+            format!(
+                "{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}",
+                r#"{"error":{"status":500,"message":"Internal Server Error"}}"#
+            ),
+            // The 429 is the agent's, inside a tool result: never the cause.
+            format!(
+                "{}\n{step}",
+                serde_json::json!({"type": "tool_result", "output": CAPTURED_ZAI_RATE_LIMIT_EVENT})
+            ),
+            step.clone(),
+            String::new(),
+        ] {
+            assert!(!rate_limit_is_terminal(&recovered), "{recovered}");
+        }
     }
 }

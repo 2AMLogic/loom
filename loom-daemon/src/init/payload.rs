@@ -29,8 +29,8 @@
 //! `.agents/skills/` (marker-gated), `.claude/README.md`,
 //! `.github/CONFIGURATION.md`, `.claude/biome.jsonc`, the files of an existing
 //! `.claude/agents/` directory (#11033), the Loom-managed block
-//! of `.gitignore`, the two template-substituted guides (`.loom/CLAUDE.md`,
-//! `.loom/AGENTS.md`, re-rendered with the install date they already carry)
+//! of `.gitignore`, the two guides (`.loom/CLAUDE.md`, `.loom/AGENTS.md`,
+//! written as their template renders, which depends on nothing per install)
 //! and the retired-payload sweep. Each is a step over the same staging tree,
 //! so it is diffed and applied like any payload file.
 //!
@@ -48,10 +48,13 @@
 //! files do. A non-empty diff writes exactly the added and changed files,
 //! deletes the removed ones, and re-stamps `loom_version`, `loom_commit`,
 //! `requires_daemon` and `last_resync` in `.loom/install-metadata.json`.
-//! It also records the added and changed paths in `installed_files` and
-//! drops the removed ones, so a file a resync adds can be retired by a later
-//! one. The repo's own `.gitignore` is the exception: Loom merges a block
-//! into it and never lists it as Loom-owned. Every other key is kept.
+//! It also records the added and changed paths in `installed_files`, drops
+//! the removed ones, so a file a resync adds can be retired by a later one,
+//! and drops an entry whose file an earlier run already removed and that the
+//! payload no longer ships (#16309) -- that prune alone makes a run
+//! non-empty, so the manifest is reconciled even with no file to write. The
+//! repo's own `.gitignore` is the exception: Loom merges a block into it and
+//! never lists it as Loom-owned. Every other key is kept.
 //!
 //! # A failed resync is retried
 //!
@@ -247,6 +250,10 @@ pub struct PayloadDiff {
     pub changed: Vec<String>,
     /// Loom-owned files in the workspace that the payload no longer ships.
     pub removed: Vec<String>,
+    /// `installed_files` entries whose file an earlier run already removed
+    /// and for which this resync staged nothing (#16309). No file is touched
+    /// for them; the entries are dropped when the metadata is re-stamped.
+    pub stale: Vec<String>,
     /// An earlier resync of this workspace did not finish (its metadata still
     /// carries `resync_pending`), so the stamp is owed even with no file left
     /// to write.
@@ -276,6 +283,7 @@ impl PayloadDiff {
         self.added.is_empty()
             && self.changed.is_empty()
             && self.removed.is_empty()
+            && self.stale.is_empty()
             && !self.stamp_pending
     }
 
@@ -364,6 +372,20 @@ pub enum ResyncRefusal {
         /// This daemon's running version.
         running: Version,
     },
+    /// The workspace is a linked consumer (#16389): its installed files are
+    /// the host's own, reached through the symlinks its marker lists, so a
+    /// resync of this payload has nothing to write there and must not add a
+    /// copy. `problems` names what is wrong with the layout
+    /// (`linked_roots::LinkedInstall::drift`): a link that is a
+    /// real directory (partially linked), missing, dangling or pointing
+    /// outside the channel, or a `layout_version` the host channel no longer
+    /// has. Empty when the layout is intact.
+    Linked {
+        /// The consumer's `layout_version`, when it records a valid one.
+        layout: Option<u64>,
+        /// What is wrong with the layout, one line each.
+        problems: Vec<String>,
+    },
 }
 
 impl ResyncRefusal {
@@ -420,11 +442,24 @@ impl std::fmt::Display for ResyncRefusal {
                 "repo ahead of daemon: a resync to {pending} was interrupted here and this \
                  daemon runs {running}; completing it from this payload would downgrade it"
             ),
+            Self::Linked {
+                layout: Some(layout),
+                problems,
+            } if problems.is_empty() => write!(
+                f,
+                "linked install (layout {layout}): the installed files are the host's, reached \
+                 through symlinks, so no resync applies"
+            ),
+            Self::Linked { problems, .. } => write!(
+                f,
+                "linked install, which a resync must not overwrite: {}",
+                problems.join("; ")
+            ),
         }
     }
 }
 
-/// The result of [`apply`] / [`resync_workspace`].
+/// The result of [`apply`] / [`resync_workspace_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResyncOutcome {
     /// Refused before writing anything.
@@ -495,7 +530,11 @@ pub fn resync_gate(
 /// one check that needs a key [`InstallMeta`] does not carry: an interrupted
 /// resync (`resync_pending`) that a NEWER daemon started is refused, because
 /// `loom_version` is stamped last and so still shows the old release while
-/// some of the newer files are already in place. Pure.
+/// some of the newer files are already in place. A linked consumer (#16389)
+/// is refused before any version is ordered: its marker carries none, and
+/// its files are the host's ([`ResyncRefusal::Linked`]). The marker alone is
+/// read here; the links are a checkout's or a commit's, and the caller that
+/// holds one looks at those. Pure.
 ///
 /// # Errors
 /// The refusal: unparseable metadata, anything [`resync_gate`] refuses, or a
@@ -503,6 +542,12 @@ pub fn resync_gate(
 pub fn gate_metadata(raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncRefusal> {
     let installed =
         InstallMeta::parse(raw).map_err(|e| ResyncRefusal::UnreadableMetadata(e.to_string()))?;
+    if let Some(linked) = linked_roots::LinkedInstall::from_metadata(raw) {
+        return Err(ResyncRefusal::Linked {
+            layout: linked.layout_version,
+            problems: linked.metadata_problems(),
+        });
+    }
     let compat = resync_gate(&installed, daemon)?;
     let pending = serde_json::from_str::<Value>(raw)
         .ok()
@@ -596,7 +641,7 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
     let mut shipped =
         install_into(payload.defaults(), stage).map_err(|e| anyhow!("stage the payload: {e}"))?;
     let mut skipped_surfaces = Vec::new();
-    surfaces::stage_extras(payload.defaults(), stage, &mut shipped, &mut skipped_surfaces)
+    surfaces::stage_extras(payload.defaults(), stage, dest, &mut shipped, &mut skipped_surfaces)
         .map_err(|e| anyhow!("stage the extra surfaces: {e}"))?;
 
     skipped_surfaces.extend(unreachable);
@@ -615,6 +660,7 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
         added: Vec::new(),
         changed: Vec::new(),
         removed: Vec::new(),
+        stale: Vec::new(),
         // A stamp held back for an unreachable payload tree is owed once
         // nothing is held any more, even if no file differs by then.
         stamp_pending: resync_is_pending(dest) || (held.is_empty() && stamp_is_held(dest)),
@@ -652,8 +698,79 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
             _ => {}
         }
     }
+    diff.stale = stale_manifest_entries(dest, &roots, &staged, &installed, &skipped, &ownership);
     relocate_aliases(&mut diff)?;
     Ok(diff)
+}
+
+/// `installed_files` entries whose file an earlier run already removed and
+/// for which this resync staged nothing (#16309): the over-claim #14012
+/// named, on the path that never reaches the shell prune. With no source
+/// tree, `resync-installed.sh` hands the whole run to `resync-payload`, and the
+/// diff above is read off the filesystem, so a path no run removed today is
+/// in none of its lists and its entry would outlive every later resync.
+///
+/// An entry is stale only when ALL hold, mirroring the shell's
+/// `prune_stale_manifest_entries()`:
+///   1. it lies under a root this resync diffs, on a surface the prune may
+///      touch ([`surfaces::manifest_prune_eligible`]) -- never an install-once
+///      file, never a surface the repo co-owns;
+///   2. nothing is at that path in the workspace, and the path is not
+///      excluded ([`diff_excludes`]): a pinned file, or one behind a symlink
+///      this run could not reach, is the repo's to keep;
+///   3. this resync staged nothing for it. A listed file gone from disk that
+///      the run stages is a copy gap it restores (`added`), not a retirement,
+///      and its entry stays. What is staged is asked, not what the release
+///      ships, and the two part on the conditional-copy surfaces (#16336): a
+///      `Rule::CopyIfPresent` file (`.claude/README.md`,
+///      `.github/CONFIGURATION.md`) the workspace removed, or a `.claude/agents/`
+///      directory it no longer has, is shipped but neither staged nor
+///      recreated, so an entry there is dropped; an agent missing from a
+///      directory that is there is staged, and kept. The shell's prune asks
+///      the `defaults/` source instead, and keeps such an entry.
+///
+/// Nothing here follows an entry to the filesystem: the list is repo data,
+/// so an entry is only ever compared, as a string, against paths already
+/// resolved. A value that is not a string is not an entry, and stays.
+fn stale_manifest_entries(
+    dest: &Path,
+    roots: &[String],
+    staged: &BTreeMap<String, PathBuf>,
+    installed: &BTreeMap<String, PathBuf>,
+    skipped: &[String],
+    ownership: &OwnershipBoundary,
+) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(dest.join(INSTALL_METADATA_PATH)) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(list) = value.get("installed_files").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let under_root = |p: &str| {
+        roots.iter().any(|r| {
+            p == r
+                || p.strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    let mut stale: Vec<String> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|p| {
+            under_root(p)
+                && surfaces::manifest_prune_eligible(p)
+                && !installed.contains_key(*p)
+                && !staged.contains_key(*p)
+                && !diff_excludes(p, skipped, ownership)
+        })
+        .map(str::to_string)
+        .collect();
+    stale.sort();
+    stale.dedup();
+    stale
 }
 
 /// Move each aliased root's staged files to its real path and rename the
@@ -741,28 +858,21 @@ pub fn apply(dest: &Path, diff: &PayloadDiff) -> Result<ResyncOutcome> {
     written.push(INSTALL_METADATA_PATH.to_string());
 
     log::info!(
-        "resync: {}: applied payload {} ({} added, {} changed, {} removed)",
+        "resync: {}: applied payload {} ({} added, {} changed, {} removed, {} stale manifest \
+         entries pruned)",
         dest.display(),
         diff.stamp.version,
         diff.added.len(),
         diff.changed.len(),
-        diff.removed.len()
+        diff.removed.len(),
+        diff.stale.len()
     );
     Ok(ResyncOutcome::Applied { written })
 }
 
-/// Gate, materialize and apply this binary's payload over `dest`'s working
-/// tree. The single entry point for a resync; committing and pushing the
-/// result (and the per-workspace claim) are the caller's (#10718).
-///
-/// # Errors
-/// See [`materialize_payload`] and [`apply`].
-pub fn resync_workspace(dest: &Path) -> Result<ResyncOutcome> {
-    let payload = Payload::embedded()?;
-    resync_workspace_with(&payload, dest)
-}
-
-/// [`resync_workspace`] for an explicit payload.
+/// Gate, materialize and apply `payload` over `dest`'s working tree. The
+/// single entry point for a resync; committing and pushing the result (and
+/// the per-workspace claim) are the caller's (#10718).
 ///
 /// # Errors
 /// See [`materialize_with`] and [`apply`].
@@ -800,7 +910,8 @@ pub fn plan_workspace_with(
 }
 
 /// [`resync_gate`] over a workspace's working-tree metadata, for a payload
-/// stamped `stamp`.
+/// stamped `stamp`. A linked consumer (#16389) is refused with its links
+/// looked at in this checkout, which only this gate can see.
 fn gate_workspace(dest: &Path, stamp: &Stamp) -> Result<Compat, ResyncRefusal> {
     if !stamp.release_build {
         return Err(ResyncRefusal::NotAReleaseBuild);
@@ -814,6 +925,13 @@ fn gate_workspace(dest: &Path, stamp: &Stamp) -> Result<Compat, ResyncRefusal> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ResyncRefusal::NotInstalled),
         Err(e) => return Err(ResyncRefusal::UnreadableMetadata(e.to_string())),
     };
+    if let Some(linked) = linked_roots::LinkedInstall::from_metadata(&raw) {
+        let seen = linked_roots::seen_on_disk(dest);
+        return Err(ResyncRefusal::Linked {
+            layout: linked.layout_version,
+            problems: linked.drift(&seen),
+        });
+    }
     let daemon = DaemonCompat {
         running: *running,
         supports_installed: Version::parse(crate::install_compat::SUPPORTS_INSTALLED)
@@ -1096,7 +1214,12 @@ fn record_ownership(obj: &mut serde_json::Map<String, Value>, diff: &PayloadDiff
     let Some(list) = entry.as_array_mut() else {
         return;
     };
-    let removed: BTreeSet<String> = diff.removed.iter().map(|r| diff.logical_path(r)).collect();
+    let removed: BTreeSet<String> = diff
+        .removed
+        .iter()
+        .map(|r| diff.logical_path(r))
+        .chain(diff.stale.iter().cloned())
+        .collect();
     list.retain(|v| v.as_str().is_none_or(|p| !removed.contains(p)));
     let mut listed: BTreeSet<String> = list
         .iter()

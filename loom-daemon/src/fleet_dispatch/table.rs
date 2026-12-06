@@ -67,6 +67,46 @@
 //! Soft, like every row: a captain restart forgets the holds, and the hosts'
 //! local ledgers are the only brake until the next no-progress release.
 //!
+//! # Inputs, not just time (#16722)
+//!
+//! A no-progress ([`INPUT_HOLD_OUTCOMES`]) or `ci_wait` release may carry
+//! the step's [`Inputs`]: its kind (the step wire name, since several kinds
+//! share one launch role; only an [`input_fingerprint::is_scoped`] kind is
+//! accepted) and an [`InputFingerprint`] of what the PR looked like after the
+//! run. The hold stores them. A failure (`failed`, `fast_fail`) or any other
+//! outcome stores none, so a crash never parks an item until something
+//! changes. A claim that carries inputs of the same kind is then compared
+//! with them ([`InputFingerprint::compare`]):
+//!
+//! - **equal**: refused [`RefusalReason::Unchanged`] with no launch. While
+//!   the hold is in force it simply stands; once it has ended it is re-armed
+//!   at the next rung of the ladder, so unchanged draws back off
+//!   exponentially. The backoff is bounded: once a hold at the ladder's
+//!   last rung ends, the claim is decided by time alone and granted, so a
+//!   PR whose inputs never change still gets one run per last rung (24 h),
+//!   the cadence the time-only ladder already had there. An input the
+//!   fingerprint cannot see (a formal review, say) therefore delays a run by
+//!   at most the ladder, never forever. A `ci_wait` hold never climbs: it is re-armed at
+//!   the flat [`Policy::ci_wait`] with its streak kept, because CI changes the
+//!   inputs on its own schedule and a refused host re-checks only when its
+//!   refusal's retry ends, so the next step is still drawn within minutes of
+//!   CI concluding. It is bounded as well: once [`CI_WAIT_INPUT_CAP`] (2 h)
+//!   has passed since the release armed it, an ended `ci_wait` hold is
+//!   decided by time alone and granted, because some waits end on time and
+//!   not on an input (a head whose CI never starts keeps the same summary
+//!   forever, and the Judge re-triggers or parks it only past two hours).
+//!   No hold kind holds an item forever.
+//! - **changed**: the triple's hold and streak are dropped and the claim
+//!   goes on, even before the hold's time is up.
+//! - **incomparable** (no inputs on either side, another kind, or a field
+//!   not read): the time-only behaviour above, unchanged.
+//!
+//! The check runs on a same-step re-grant too, so an item the captain
+//! offered through `next` (which carries no inputs) is still refused when
+//! the worker's own claim of it shows nothing changed. A release with no
+//! inputs leaves its hold time-only; an environment release (host lost,
+//! seat or provider refusal, sandbox or broker unavailable) stores nothing.
+//!
 //! # Attempt lineage (#12875)
 //!
 //! The table remembers, per `(repo, item, step)`, how many assignments have
@@ -95,7 +135,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use super::proto::{HeartbeatRequest, LiveStep, RefusalReason, REFUSE_CLAIM_LOST};
+use super::proto::{
+    HeartbeatRequest, InputFingerprint, LiveStep, ParkEndCause, RefusalReason, REFUSE_CLAIM_LOST,
+};
+use crate::step_dispatch::input_fingerprint::{self, Comparison};
 use crate::step_role::StepRole;
 
 /// A reading of the server's monotonic clock: time since an arbitrary fixed
@@ -203,10 +246,53 @@ pub const FAST_FAIL_PARK_HOLD: Duration =
 /// held — the next draw may take the item at once.
 pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
 
+/// The `release` outcome of a step that ended on its provider's rate limit
+/// (#16599): the harness retried the refusal and never recovered. As with
+/// [`PROVIDER_EXHAUSTED_OUTCOME`], not the item's fault — the seat is marked
+/// for the limit's short cooldown and the draw falls through — so the row
+/// ends, nothing is held, and the item's failure history is left as it was.
+pub const RATE_LIMITED_OUTCOME: &str = "rate_limited";
+
+/// The `release` outcome of a step whose runtime sandbox refused every tool
+/// call (`SANDBOX_UNAVAILABLE`, #14455): the session ran nothing. Not
+/// progress, but not the item's fault either — the seat's sandbox is broken,
+/// and the seat is held for its own repair — so, like
+/// [`PROVIDER_EXHAUSTED_OUTCOME`], the row ends and nothing is held: no
+/// no-progress rung, and the item's fleet-wide fast-fail streak is left as it
+/// was (#14506).
+pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
+
+/// The `release` outcome of a Champion merge step whose session could not
+/// resolve or probe the status broker its target requires (#16588): the
+/// step was placed where the handoff cannot complete. Not progress, but not
+/// the item's fault either — the next attempt belongs on a host-checkout
+/// session — so, like [`SANDBOX_UNAVAILABLE_OUTCOME`], the row ends and
+/// nothing is held: no no-progress rung, and the fast-fail streak is left as
+/// it was.
+pub const BROKER_UNAVAILABLE_OUTCOME: &str =
+    crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE;
+
+/// The no-progress `release` outcomes whose [`Inputs`] a hold stores
+/// (#16722): a run that ended cleanly without moving the item. A failure
+/// (`failed`, [`FAST_FAIL_OUTCOME`]) or an unknown token keeps its hold
+/// time-only, so equal inputs never stretch a hold the item did not earn.
+/// [`CI_WAIT_OUTCOME`] stores them on its own flat hold.
+pub const INPUT_HOLD_OUTCOMES: [&str; 2] = ["noop", "refused"];
+
 /// Default [`Policy::ci_wait`]: long enough that the fleet does not redraw
 /// the item every ~90 s while CI runs, short enough that its next step is
 /// drawn within minutes of CI finishing.
 pub const DEFAULT_CI_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// How long unchanged inputs may keep re-arming one `ci_wait` hold (#16722,
+/// module docs) before the claim is decided by time alone and granted. Some
+/// CI waits end on time, not on an input: a head whose runs never start
+/// (every Actions run `startup_failure`, a required context that never
+/// registers) keeps the same check summary forever, and the Judge only
+/// re-triggers or parks such a head once it is older than two hours
+/// (`judge.md` §"Pending is not always running"). Two hours matches that
+/// bound, so the Judge is drawn again once the head can have crossed it.
+pub const CI_WAIT_INPUT_CAP: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Whether a `release` with `outcome` moved its item (no cooldown).
 /// Conservative: only a clear success skips the hold.
@@ -228,7 +314,8 @@ pub struct Policy {
     /// after the `n+1`th consecutive no-progress release, the last rung
     /// repeating. A zero rung arms no hold.
     pub no_progress: [Duration; 4],
-    /// The flat hold after a [`CI_WAIT_OUTCOME`] release (#12551).
+    /// The flat hold after a [`CI_WAIT_OUTCOME`] release (#12551) or a
+    /// `ci_pending` refuse (#15981).
     pub ci_wait: Duration,
 }
 
@@ -380,7 +467,8 @@ pub enum RefuseOutcome {
     /// `claim_lost`: the row is now held for the forge lease TTL. `granted`
     /// says whether the captain had granted it.
     Held { granted: bool },
-    /// A stale reason: the row is gone.
+    /// A stale reason, or `ci_pending` (which also arms the `ci_wait`
+    /// hold): the row is gone.
     Dropped,
     /// No such assignment for this host.
     Unknown,
@@ -471,6 +559,51 @@ pub struct Cooldown {
     pub set_by_outcome: String,
     /// The assignment whose release set the hold (#12707).
     pub set_by_assignment_id: String,
+    /// What that release saw (#16722); `None` keeps the hold time-only.
+    pub inputs: Option<Inputs>,
+    /// When this hold was armed by a release (#16722). Re-arming it on
+    /// unchanged inputs keeps the stamp, so it bounds how long equal inputs
+    /// can keep a `ci_wait` hold standing ([`CI_WAIT_INPUT_CAP`]).
+    pub armed_at: Mono,
+}
+
+/// A step's kind and the inputs it saw (#16722, module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inputs {
+    /// The step wire name (e.g. `champion_hold_reevaluate`).
+    pub kind: String,
+    pub fingerprint: InputFingerprint,
+}
+
+impl Inputs {
+    /// Both halves of a request's optional pair, or `None`. The kind is a
+    /// worker-supplied token that the hold stores and the captain later
+    /// emits as `loom.fleet_dispatch.hold_kind`, so only a scoped kind
+    /// ([`input_fingerprint::is_scoped`]) is kept: any other is always
+    /// incomparable, and storing it would put an unbounded value on a span.
+    #[must_use]
+    pub fn from_wire(kind: Option<&str>, fingerprint: Option<&InputFingerprint>) -> Option<Self> {
+        let kind = kind
+            .map(str::trim)
+            .filter(|k| input_fingerprint::is_scoped(k));
+        match (kind, fingerprint) {
+            (Some(kind), Some(fingerprint)) => Some(Self {
+                kind: kind.to_string(),
+                fingerprint: fingerprint.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What a claim's inputs said about the triple's stored hold (#16722).
+enum InputCheck {
+    /// Equal inputs: refuse with this (possibly re-armed) hold.
+    Unchanged(Box<Cooldown>),
+    /// The inputs changed: the hold and streak are gone.
+    Changed,
+    /// Nothing to compare: decide by time.
+    Unknown,
 }
 
 /// One item's fleet-wide fast-fail streak (#13919).
@@ -866,11 +999,97 @@ impl Table {
         item: u64,
         step: &str,
     ) -> (ClaimDecision, Option<Cooldown>) {
+        self.claim_with_inputs(now, host, repo, item, step, None)
+    }
+
+    /// [`Self::claim_traced`] for a claim that says what it sees (#16722,
+    /// module docs): equal inputs to the triple's stored hold refuse
+    /// [`RefusalReason::Unchanged`], changed ones drop the hold.
+    pub fn claim_with_inputs(
+        &mut self,
+        now: Mono,
+        host: &str,
+        repo: &str,
+        item: u64,
+        step: &str,
+        inputs: Option<&Inputs>,
+    ) -> (ClaimDecision, Option<Cooldown>) {
         let mut cooled = None;
-        let d = self.decide_claim(now, host, repo, item, step, &mut cooled);
+        let d = self.decide_claim(now, host, repo, item, step, inputs, &mut cooled);
         (d, cooled)
     }
 
+    /// Compare `inputs` with the hold stored on `(repo, item, step)` at
+    /// `now`, re-arming an ended hold on equal inputs and dropping it on
+    /// changed ones (module docs).
+    fn check_inputs(
+        &mut self,
+        now: Mono,
+        repo: &str,
+        item: u64,
+        step: &str,
+        inputs: Option<&Inputs>,
+    ) -> InputCheck {
+        let Some(inputs) = inputs else {
+            return InputCheck::Unknown;
+        };
+        let triple = (repo.to_string(), item, step.to_string());
+        let Some(c) = self.cooldowns.get(&triple).cloned() else {
+            return InputCheck::Unknown;
+        };
+        let Some(stored) = c.inputs.as_ref().filter(|s| s.kind == inputs.kind) else {
+            return InputCheck::Unknown;
+        };
+        match stored
+            .fingerprint
+            .compare(&inputs.fingerprint, &inputs.kind)
+        {
+            Comparison::Incomparable => InputCheck::Unknown,
+            Comparison::Changed => {
+                self.cooldowns.remove(&triple);
+                InputCheck::Changed
+            }
+            Comparison::Equal if c.until > now => InputCheck::Unchanged(Box::new(c)),
+            Comparison::Equal => {
+                // A `ci_wait` hold re-arms flat and keeps its streak: CI
+                // changes the inputs on its own schedule, and a refused host
+                // re-checks only when this retry ends (module docs).
+                let ci_wait = c.set_by_outcome == CI_WAIT_OUTCOME;
+                // The backoff is bounded (module docs): a hold that was
+                // already at the last rung ends by time, so the item gets
+                // the run the time-only ladder gives it there.
+                let at_cap =
+                    usize::try_from(c.streak).is_ok_and(|s| s >= self.policy.no_progress.len());
+                if !ci_wait && at_cap {
+                    return InputCheck::Unknown;
+                }
+                // A `ci_wait` hold is bounded too, by its total time on the
+                // same inputs ([`CI_WAIT_INPUT_CAP`]): a wait that ends on
+                // time alone would otherwise re-arm forever.
+                if ci_wait && c.armed_at.plus(CI_WAIT_INPUT_CAP) <= now {
+                    return InputCheck::Unknown;
+                }
+                let (streak, hold) = if ci_wait {
+                    (c.streak, self.policy.ci_wait)
+                } else {
+                    let streak = c.streak.saturating_add(1);
+                    (streak, self.policy.no_progress_hold(streak))
+                };
+                if hold.is_zero() {
+                    return InputCheck::Unknown;
+                }
+                let rearmed = Cooldown {
+                    until: now.plus(hold),
+                    streak,
+                    ..c
+                };
+                self.cooldowns.insert(triple, rearmed.clone());
+                InputCheck::Unchanged(Box::new(rearmed))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decide_claim(
         &mut self,
         now: Mono,
@@ -878,6 +1097,7 @@ impl Table {
         repo: &str,
         item: u64,
         step: &str,
+        inputs: Option<&Inputs>,
         cooled: &mut Option<Cooldown>,
     ) -> ClaimDecision {
         self.expire(now);
@@ -889,6 +1109,25 @@ impl Table {
         // Whether this claim replaces the host's own row on the item with a
         // different step (see the module docs).
         let mut replaces_own = false;
+        let own_same_step = self.rows.get(&key).map(|row| {
+            (
+                row.host.as_deref() == Some(host) && row.state != RowState::Held,
+                row.step == step,
+            )
+        });
+        // A grant offered through `next` (no inputs) is still refused when
+        // the worker's own claim of it shows nothing changed since the last
+        // no-progress run (#16722).
+        if own_same_step == Some((true, true)) {
+            if let InputCheck::Unchanged(c) = self.check_inputs(now, repo, item, step, inputs) {
+                if let Some(old) = self.remove(&key) {
+                    self.note_ended(&key, &old, PrevEnd::Released, now);
+                }
+                let retry = now.secs_until(c.until, 1);
+                *cooled = Some(*c);
+                return refused(RefusalReason::Unchanged, None, retry);
+            }
+        }
         if let Some(row) = self.rows.get_mut(&key) {
             let own = row.host.as_deref() == Some(host) && row.state != RowState::Held;
             if own && row.step == step {
@@ -921,6 +1160,13 @@ impl Table {
         {
             let retry = now.secs_until(until, 1);
             return refused(RefusalReason::Held, None, retry);
+        }
+        // Equal inputs to the last no-progress run refuse; changed ones lift
+        // the hold (#16722).
+        if let InputCheck::Unchanged(c) = self.check_inputs(now, repo, item, step, inputs) {
+            let retry = now.secs_until(c.until, 1);
+            *cooled = Some(*c);
+            return refused(RefusalReason::Unchanged, None, retry);
         }
         // The fleet-wide no-progress hold (#12541): whoever asks.
         if let Some(c) = self.cooldown(now, repo, item, step) {
@@ -995,6 +1241,12 @@ impl Table {
     }
 
     /// Apply `host`'s `refuse` of `assignment_id` for `reason` at `now`.
+    /// [`REFUSE_CLAIM_LOST`] holds the row for the forge lease TTL. A
+    /// `ci_pending` refuse (a step the worker would not spawn while CI is
+    /// still running at its head, #15972) drops the row like any stale
+    /// reason and arms the flat [`Policy::ci_wait`] hold a
+    /// [`CI_WAIT_OUTCOME`] release arms (#15981), so the item is not
+    /// offerable again at once. Every other reason just drops the row.
     pub fn refuse(
         &mut self,
         now: Mono,
@@ -1018,6 +1270,10 @@ impl Table {
         }
         if let Some(row) = self.remove(&key) {
             self.note_ended(&key, &row, PrevEnd::Released, now);
+            if reason == crate::sweep_registry::step_spawn::CI_PENDING_REASON {
+                let (repo, item) = key;
+                self.arm_ci_wait(now, (repo, item, row.step), assignment_id, None);
+            }
         }
         RefuseOutcome::Dropped
     }
@@ -1052,7 +1308,7 @@ impl Table {
     /// release ([`FAST_FAIL_OUTCOME`]) adds to the item's fleet-wide streak,
     /// whichever host sent it; the [`FAST_FAIL_PARK_THRESHOLD`]-th orders the
     /// park, once. A progressing release, or any other non-progress outcome
-    /// (not `ci_wait`, `host_lost` or `provider_exhausted`, which are neither),
+    /// (excluding neutral releases such as `ci_wait` and `seat_busy`),
     /// ends the streak.
     pub fn release_ordered(
         &mut self,
@@ -1060,6 +1316,20 @@ impl Table {
         host: &str,
         assignment_id: &str,
         outcome: &str,
+    ) -> Released {
+        self.release_with_inputs(now, host, assignment_id, outcome, None)
+    }
+
+    /// [`Self::release_ordered`] for a release that says what the run saw
+    /// (#16722): a no-progress or `ci_wait` hold it arms stores `inputs`, so
+    /// a later claim with equal ones is refused (module docs).
+    pub fn release_with_inputs(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        outcome: &str,
+        inputs: Option<Inputs>,
     ) -> Released {
         let none = Released {
             known: false,
@@ -1073,7 +1343,7 @@ impl Table {
         };
         let park = self.note_fast_fail(&key, now, outcome);
         Released {
-            known: self.finish_release(now, key, row, assignment_id, outcome),
+            known: self.finish_release(now, key, row, assignment_id, outcome, inputs),
             park,
         }
     }
@@ -1081,12 +1351,15 @@ impl Table {
     /// Fold `outcome` into `key`'s fast-fail streak; whether it orders the park.
     fn note_fast_fail(&mut self, key: &(String, u64), now: Mono, outcome: &str) -> bool {
         let outcome = outcome.trim();
-        // Neither the item's failure nor its progress: `host_lost`, `ci_wait`,
-        // and a provider seat that ran out (#13966).
+        // These outcomes leave the item's failure history intact.
         if [
             HOST_LOST_OUTCOME,
             CI_WAIT_OUTCOME,
             PROVIDER_EXHAUSTED_OUTCOME,
+            RATE_LIMITED_OUTCOME,
+            SANDBOX_UNAVAILABLE_OUTCOME,
+            BROKER_UNAVAILABLE_OUTCOME,
+            crate::session_exec::refusal::SEAT_BUSY_REASON,
         ]
         .contains(&outcome)
         {
@@ -1118,10 +1391,23 @@ impl Table {
     /// order, so the next claim is answered on its merits and a later streak
     /// counts from zero. Sent on a quarantine's TTL expiry and on an
     /// operator's `quarantine clear`, which is what keeps both true to the
-    /// park comment ("clear the park ... or wait for the TTL"). Whether there
-    /// was a streak to forget. The no-progress hold is not touched.
-    pub fn end_fast_fail_park(&mut self, repo: &str, item: u64) -> bool {
-        self.fast_fails.remove(&(repo.to_string(), item)).is_some()
+    /// park comment.
+    ///
+    /// The no-progress hold is the ladder's backoff for an item that keeps
+    /// failing, so only an explicit operator override lifts it (#14047):
+    /// [`ParkEndCause::Cleared`] drops the hold of every step of the item and
+    /// resets its streak (the same effect as a progressing release);
+    /// [`ParkEndCause::Expired`] leaves it standing. Whether there was a
+    /// streak or hold to forget.
+    pub fn end_fast_fail_park(&mut self, repo: &str, item: u64, cause: ParkEndCause) -> bool {
+        let mut known = self.fast_fails.remove(&(repo.to_string(), item)).is_some();
+        if cause == ParkEndCause::Cleared {
+            let before = self.cooldowns.len();
+            self.cooldowns
+                .retain(|(r, i, _), _| !(r == repo && *i == item));
+            known |= self.cooldowns.len() != before;
+        }
+        known
     }
 
     fn finish_release(
@@ -1131,9 +1417,11 @@ impl Table {
         row: Row,
         assignment_id: &str,
         outcome: &str,
+        inputs: Option<Inputs>,
     ) -> bool {
-        let host_lost = outcome.trim() == HOST_LOST_OUTCOME;
-        let exhausted = outcome.trim() == PROVIDER_EXHAUSTED_OUTCOME;
+        let outcome = outcome.trim();
+        let host_lost = outcome == HOST_LOST_OUTCOME;
+        let provider_refused = matches!(outcome, PROVIDER_EXHAUSTED_OUTCOME | RATE_LIMITED_OUTCOME);
         let end = if host_lost {
             PrevEnd::HostLost
         } else {
@@ -1141,27 +1429,21 @@ impl Table {
         };
         self.note_ended(&key, &row, end, now);
         let (repo, item) = key;
-        // A lost host and an exhausted provider seat are both not the item's
-        // fault: the row ends and nothing is held, so the next draw may take
-        // it (`host_lost`, #12876; `provider_exhausted`, #13966).
-        if host_lost || exhausted {
+        // Host or seat failures end the row without a fleet-wide hold, so
+        // another worker can pick the item on its next draw: a lost host
+        // (#12876), an exhausted seat (#13966), a rate-limited one (#16599),
+        // a seat whose sandbox refused every tool call (#14506), or a Champion
+        // session placed where its status broker is unreachable (#16588).
+        if host_lost
+            || provider_refused
+            || outcome == SANDBOX_UNAVAILABLE_OUTCOME
+            || outcome == BROKER_UNAVAILABLE_OUTCOME
+            || outcome == crate::session_exec::refusal::SEAT_BUSY_REASON
+        {
             return true;
         }
-        if outcome.trim() == CI_WAIT_OUTCOME {
-            let triple = (repo, item, row.step);
-            let until = now.plus(self.policy.ci_wait);
-            let prior = self.cooldowns.get(&triple).cloned();
-            if !self.policy.ci_wait.is_zero() && prior.as_ref().is_none_or(|c| c.until < until) {
-                self.cooldowns.insert(
-                    triple,
-                    Cooldown {
-                        until,
-                        streak: prior.map_or(0, |c| c.streak),
-                        set_by_outcome: CI_WAIT_OUTCOME.to_string(),
-                        set_by_assignment_id: assignment_id.to_string(),
-                    },
-                );
-            }
+        if outcome == CI_WAIT_OUTCOME {
+            self.arm_ci_wait(now, (repo, item, row.step), assignment_id, inputs);
             return true;
         }
         if release_progressed(outcome) {
@@ -1170,6 +1452,7 @@ impl Table {
             return true;
         }
         let triple = (repo, item, row.step);
+        let inputs = inputs.filter(|_| INPUT_HOLD_OUTCOMES.contains(&outcome));
         let streak = self
             .cooldowns
             .get(&triple)
@@ -1184,11 +1467,63 @@ impl Table {
             Cooldown {
                 until: now.plus(hold),
                 streak,
-                set_by_outcome: outcome.trim().to_string(),
+                set_by_outcome: outcome.to_string(),
                 set_by_assignment_id: assignment_id.to_string(),
+                inputs,
+                armed_at: now,
             },
         );
         true
+    }
+
+    /// Arm the flat [`Policy::ci_wait`] hold on `(repo, item, step)` for the
+    /// assignment that waited on CI: a [`CI_WAIT_OUTCOME`] release, or a
+    /// `ci_pending` refuse ([`Self::refuse`], #15981). The hold never
+    /// climbs the ladder on release (the streak is kept as it was) and never
+    /// shortens a longer hold already in force; a zero `ci_wait` arms
+    /// nothing. The hold keeps `inputs` (none: time-only) when it is this
+    /// `ci_wait` hold or a longer `ci_wait` / no-progress one; a longer
+    /// failure hold keeps none. A later claim with equal ones re-arms a
+    /// `ci_wait` hold at the same flat duration, never up the ladder
+    /// (#16722).
+    fn arm_ci_wait(
+        &mut self,
+        now: Mono,
+        triple: (String, u64, String),
+        assignment_id: &str,
+        inputs: Option<Inputs>,
+    ) {
+        if self.policy.ci_wait.is_zero() {
+            return;
+        }
+        let until = now.plus(self.policy.ci_wait);
+        match self.cooldowns.get_mut(&triple) {
+            // A longer hold stands. It takes the inputs only when it is one
+            // that may carry them (a `ci_wait` or no-progress hold): a
+            // failure's hold stays time-only, never re-armed by equal inputs
+            // (#16722).
+            Some(prior) if prior.until >= until => {
+                let carries = prior.set_by_outcome == CI_WAIT_OUTCOME
+                    || INPUT_HOLD_OUTCOMES.contains(&prior.set_by_outcome.as_str());
+                if carries {
+                    prior.inputs = inputs;
+                }
+            }
+            prior => {
+                let streak = prior.map_or(0, |c| c.streak);
+                self.cooldowns.insert(
+                    triple,
+                    Cooldown {
+                        until,
+                        streak,
+                        set_by_outcome: CI_WAIT_OUTCOME.to_string(),
+                        set_by_assignment_id: assignment_id.to_string(),
+                        inputs,
+                        armed_at: now,
+                    },
+                );
+            }
+        }
     }
 
     /// The assignment id of the repo's `champion_merge` row, if any (#13009):
@@ -1249,6 +1584,10 @@ fn held_by_row(row: &Row, retry_after_s: u64) -> ClaimDecision {
 #[cfg(test)]
 #[path = "table_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "table_input_tests.rs"]
+mod input_tests;
 
 /// Whether `live` predates `row`'s grant: it carries a different assignment
 /// id, or none while the row is a fresh grant for another step.

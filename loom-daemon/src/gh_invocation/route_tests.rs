@@ -94,6 +94,25 @@ fn flag_values_are_never_read_as_the_endpoint() {
 }
 
 #[test]
+fn api_options_on_either_side_of_the_command_keep_their_order() {
+    assert!(api_invocation(&["--", "api", "user"]).is_none());
+    let request = api_invocation(&["-XPOST", "--include", "api", "-XGET", "user"])
+        .expect("api command after options");
+    assert_eq!(request.method, "GET");
+    assert!(request.include);
+
+    for args in [
+        &["-q", "--include", "api", "user"][..],
+        &["-i", "api", "user", "--include=false"],
+        &["--silent", "api", "user", "--", "--include"],
+    ] {
+        let request = api_invocation(args).expect("api command after options");
+        assert_eq!(request.endpoint, Some("user"));
+        assert!(!request.include, "{args:?}");
+    }
+}
+
+#[test]
 fn the_method_follows_ghs_rule() {
     assert_eq!(method(&["api", "repos/a/b/issues"]), Some("GET"));
     assert_eq!(method(&["api", "-X", "patch", "repos/a/b/issues/1"]), Some("PATCH"));
@@ -104,6 +123,59 @@ fn the_method_follows_ghs_rule() {
     assert_eq!(method(&["api", "-X", "GET", "search/issues", "-f", "q=x"]), Some("GET"));
     assert_eq!(method(&["api", "-X", "BREW", "repos/a/b"]), Some("_OTHER"));
     assert_eq!(method(&["api", "repos/a/b", "-X"]), Some("_OTHER"));
+}
+
+#[test]
+fn a_flag_bundled_behind_the_boolean_include_counts_as_itself() {
+    // `gh api`'s `-i` takes no value, so `-iXPOST` is `-i -X POST` (#16076).
+    for (args, want) in [
+        (&["api", "-iXPOST", "repos/a/b/issues/1/comments"][..], Some("POST")),
+        (&["api", "-iX", "POST", "repos/a/b/issues/1/comments"][..], Some("POST")),
+        (&["api", "-iiXDELETE", "repos/a/b/issues/1/labels/x"][..], Some("DELETE")),
+        (&["api", "-ifbody=x", "repos/a/b/issues/1/comments"][..], Some("POST")),
+        (&["api", "-iFbody=@-", "repos/a/b/issues/1/comments"][..], Some("POST")),
+        (&["api", "-if=body=x", "repos/a/b/issues/1/comments"][..], Some("POST")),
+        (&["api", "-iX=PUT", "repos/a/b"][..], Some("PUT")),
+        (&["api", "-iXGET", "repos/a/b"][..], Some("GET")),
+        (&["api", "-iX", "GET", "repos/a/b"][..], Some("GET")),
+        (&["api", "-i", "repos/a/b"][..], Some("GET")),
+        (&["api", "-ii", "repos/a/b"][..], Some("GET")),
+        (&["api", "-i=true", "repos/a/b"][..], Some("GET")),
+        (&["api", "-i=false", "repos/a/b"][..], Some("GET")),
+        // `-H` takes a value: `iXPOST` is the header, not `-i -X POST`.
+        (&["api", "-HiXPOST", "repos/a/b"][..], Some("GET")),
+    ] {
+        assert_eq!(method(args), want, "{args:?}");
+    }
+    // The bundled document is the document, either way.
+    assert_eq!(api_request(&["graphql", "-ifquery=mutation{x}"]).query, Some("mutation{x}"));
+    assert_eq!(api_request(&["graphql", "-ifquery=query{x}"]).query, Some("query{x}"));
+}
+
+#[test]
+fn a_bundled_flags_spaced_value_is_never_read_as_the_endpoint() {
+    for args in [
+        &["api", "-iX", "POST", "repos/a/b/issues/1"][..],
+        &[
+            "api",
+            "-iH",
+            "Accept: application/vnd.github.raw",
+            "repos/a/b/issues/1",
+        ][..],
+        &["api", "-iHIf-None-Match: \"abc\"", "repos/a/b/issues/1"][..],
+        &["api", "-iiq", ".state", "repos/a/b/issues/1"][..],
+    ] {
+        assert_eq!(route(args), "/repos/{owner}/{repo}/issues/{n}", "{args:?}");
+    }
+}
+
+#[test]
+fn a_non_ascii_shorthand_never_panics_the_split() {
+    for tok in ["-ië", "-ë", "-i\u{1f600}XPOST", "-i\u{00e9}"] {
+        let facts = classify(&argv(&["api", tok, "repos/a/b"]));
+        assert_eq!(facts.method, Some("GET"), "{tok:?}");
+        assert_eq!(facts.route, "/repos/{owner}/{repo}", "{tok:?}");
+    }
 }
 
 #[test]

@@ -18,6 +18,22 @@
 //! (`LOOM_MACHINE_CHECKOUT`) so a dispatched child on a pristine fleet host
 //! can still find the refreshed owner dir.
 //!
+//! What this seam deliberately does **not** pin is a worktree. No dispatched
+//! child — a sweep, a step, a role tick, a `worker run` — is handed a
+//! `LOOM_WORKTREE_PATH`: the only place the daemon sets it is the tmux
+//! terminal path (`agent_session::spawn`), and `session_exec::host`'s
+//! `seat_context_env` merely forwards a value already present. The `agy`
+//! adapter (`defaults/scripts/spawn-agy.sh`) refuses a worker-role launch at
+//! exit 78 unless that variable names an existing absolute directory, and
+//! #16159 records keeping that refusal as the **only** gate a worker-role
+//! `agy` entry in a preference or draw list has — rather than wiring a pin
+//! here, which for a Builder step would have the daemon create the issue
+//! worktree before the session that owns it runs, and for a Judge step, which
+//! has none, confine the guarded write surface to the primary checkout. A pin
+//! added here would end that decision without a sign, so
+//! `tests::a_dispatched_child_is_pinned_to_no_worktree_path` asserts the
+//! absence instead of leaving it to a grep.
+//!
 //! # Why the marker travels in the environment
 //!
 //! The ordered-preference walk (#8436/#8554) runs in the **daemon's** process,
@@ -117,6 +133,20 @@ fn apply_vars(cmd: &mut Command, vars: Vec<(&'static str, Option<std::ffi::OsStr
 /// good as absent (the same filter `forge_auth::primary_root` applies); a
 /// non-empty one — a unit re-rendered in machine mode, an operator export —
 /// stands and is never overridden.
+///
+/// # Downstream consumer: the daemon-start unit renderer (#14022)
+///
+/// A child env carrying this var does not stop at the child:
+/// `daemon_start::envh::forwarded_env_pairs` collects it and
+/// `daemon_start::render` bakes it into the unit as
+/// `Environment=LOOM_MACHINE_CHECKOUT=…` — the render-time strip
+/// (`is_session_scoped_env_key`) covers `LOOM_ROLE` but **not** this var.
+/// What keeps the render safe is that `apply_launch_env` pins `LOOM_ROLE` on
+/// the same child it pins the root into, so the #6568
+/// `guard_session_context_start` refusal fires before any render. That
+/// coupling is asserted (not assumed) by
+/// `tests::a_child_that_carries_the_root_pin_also_trips_the_start_refusal_detection`
+/// — keep the two pins together, or change that test deliberately alongside.
 fn pin_primary_root(
     cmd: &mut Command,
     process: Option<&std::ffi::OsStr>,
@@ -162,6 +192,7 @@ mod tests {
             model_profile: Some("zai-metered".into()),
             model: None,
             draw: None,
+            escalation: None,
         }
     }
 
@@ -177,6 +208,7 @@ mod tests {
             model_profile: None,
             model: None,
             draw: None,
+            escalation: None,
         }
     }
 
@@ -227,6 +259,73 @@ mod tests {
         );
         // No registered root (a CLI process): pin nothing.
         assert_eq!(pinned(None, None), None);
+    }
+
+    /// #14022: the invariant the root pin leans on, pinned rather than
+    /// assumed. A dispatched child whose env carries `LOOM_MACHINE_CHECKOUT`
+    /// would reach a rendered unit (`daemon_start::envh::forwarded_env_pairs`
+    /// → `daemon_start::render`; the strip set `is_session_scoped_env_key`
+    /// covers `LOOM_ROLE` but not this var), so the only thing standing
+    /// between the pin and that drift is the #6568 refusal:
+    /// `guard_session_context_start` refuses a real start from any env whose
+    /// detection set (`session_context_keys_from`) is non-empty — and the
+    /// only key `apply_launch_env` pins that trips it is `LOOM_ROLE`. The two
+    /// pins must therefore travel together on the same child.
+    ///
+    /// The root pin is forced through `pin_primary_root` directly (process
+    /// `None`, registered `Some`) because a unit test cannot make
+    /// `apply_launch_env`'s own inputs deterministic —
+    /// `primary_workspace_root()` reads a process-global only seeded at
+    /// daemon startup — but the role pin comes from `apply_launch_env`
+    /// itself, so dropping *that* pin turns this test red (detection finds
+    /// only `LOOM_RUNTIME`, which is deliberately not a detection signal).
+    #[test]
+    fn a_child_that_carries_the_root_pin_also_trips_the_start_refusal_detection() {
+        use std::path::Path;
+
+        // `apply_launch_env` on a pristine fleet unit: no process-env root to
+        // inherit, so the #13965 pin fires — reproduce exactly that child env
+        // by forcing the pin through the same seam `apply_launch_env` uses.
+        let mut cmd = Command::new("/bin/true");
+        apply_launch_env(&mut cmd, Some(&admitted(None)), "test");
+        pin_primary_root(&mut cmd, None, Some(Path::new("/machine/checkout")));
+
+        let env = env_of(&cmd);
+        let text = env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            env.iter().any(|(name, _)| name == "LOOM_MACHINE_CHECKOUT"),
+            "forced pin must be present: {env:?}"
+        );
+        let detected = crate::daemon_start::guards::session_context_keys_from(&text);
+        assert!(
+            !detected.is_empty(),
+            "INVARIANT (#14022): a dispatched child whose env carries \
+             LOOM_MACHINE_CHECKOUT must also carry a session-context key, so \
+             guard_session_context_start (#6568) refuses a real daemon-start \
+             before any unit render; detection found none in: {text}"
+        );
+
+        // Edge case: when the process env already names the root (a unit
+        // re-rendered in machine mode, an operator export), `pin_primary_root`
+        // does not fire and the child's explicit env carries no root var at
+        // all — `get_envs` reports explicit overrides only, the inherited
+        // value travels implicitly — so the invariant above holds vacuously.
+        if std::env::var_os("LOOM_MACHINE_CHECKOUT").is_some_and(|v| !v.is_empty()) {
+            let mut inherited = Command::new("/bin/true");
+            apply_launch_env(&mut inherited, Some(&admitted(None)), "test");
+            assert!(
+                !env_of(&inherited)
+                    .iter()
+                    .any(|(name, _)| name == "LOOM_MACHINE_CHECKOUT"),
+                "an inherited root must not be re-pinned: {:?}",
+                env_of(&inherited)
+            );
+        }
     }
 
     #[test]
@@ -298,6 +397,41 @@ mod tests {
         let mut opted_out = Command::new("/bin/true");
         apply_launch_env(&mut opted_out, None, "test");
         assert!(env_of(&opted_out).is_empty(), "{:?}", env_of(&opted_out));
+    }
+
+    /// #16159: a dispatched child is pinned to **no** worktree. The `agy`
+    /// adapter refuses a worker-role launch at exit 78 unless
+    /// `LOOM_WORKTREE_PATH` names an existing absolute directory, and that
+    /// refusal — not a pin on this seam — is the recorded gate that keeps a
+    /// worker-role `agy` entry in a preference or draw list from launching
+    /// anything. Handing a step a path here would void the decision without
+    /// a sign: the launch would proceed with the guarded tools confined to
+    /// whatever was pinned. So the absence is asserted, in every admission
+    /// shape, as set **or** removed (`get_envs` reports an explicit removal
+    /// as a `None` value, which `env_of` filters away): neither may appear.
+    #[test]
+    fn a_dispatched_child_is_pinned_to_no_worktree_path() {
+        for admission in [
+            admitted(None),
+            admitted(Some(stamp())),
+            admitted(Some(bare_stamp())),
+        ] {
+            let mut cmd = Command::new("/bin/true");
+            apply_launch_env(&mut cmd, Some(&admission), "test");
+            assert!(
+                !cmd.get_envs()
+                    .any(|(name, _)| name.to_str() == Some("LOOM_WORKTREE_PATH")),
+                "INVARIANT (#16159): apply_launch_env must neither set nor remove \
+                 LOOM_WORKTREE_PATH — the agy adapter's exit 78 is the recorded gate \
+                 for a worker-role launch: {:?}",
+                env_of(&cmd)
+            );
+        }
+
+        // The opt-out stays a no-op on the whole environment, this var included.
+        let mut opted_out = Command::new("/bin/true");
+        apply_launch_env(&mut opted_out, None, "test");
+        assert!(opted_out.get_envs().next().is_none());
     }
 
     /// #12207: an admitted launch carries the front's read routing, set or

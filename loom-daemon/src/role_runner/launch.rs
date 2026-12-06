@@ -71,6 +71,20 @@ pub(super) fn apply_role_observability(
 
 // #10640: why a launched tick failed, for its `loom.role_attempt` span.
 mod failure_class;
+
+/// The failure a launched role child that exited with `code` reports, read
+/// by the real classifier against its tick region (#10640) — so the
+/// ratification lane's tests drive what production produces rather than
+/// injecting a class by hand (#15315).
+#[cfg(all(test, unix))]
+pub(super) fn exited_failure_for_test(
+    code: i32,
+    full_log: &str,
+    tick_anchor: &str,
+) -> crate::observability::lifecycle::RoleFailure {
+    use std::os::unix::process::ExitStatusExt;
+    failure_class::exited(std::process::ExitStatus::from_raw(code << 8), full_log, tick_anchor)
+}
 // #11453: each launched tick's failure class (or success) is also counted
 // against its (workspace, role, tap) launch-failure hold.
 mod hold_feed;
@@ -128,17 +142,23 @@ pub(super) fn run_role_with_timeout(
     // and never without one at all.
     let contained_admission = admission.is_some_and(|a| a.execution.is_some());
     let prepared = match contained {
-        Some(selection) if contained_admission => Ok(Some(selection)),
+        // A selection handed in is ALWAYS the one to launch through: either the
+        // containment proof's (#8787) or a seat reserved before the claim
+        // (#14481, `execution == None`). Re-preparing would flock the same
+        // account.lock a second time in this process and fail `AccountBusy`.
+        Some(selection) => Ok(Some(selection)),
         _ if contained_admission => Err(anyhow::anyhow!(
             "containment admission has no prepared private selection; refusing launch"
         )),
-        _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare(
+        _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare_for_role(
             workspace_root,
             admission.map_or("claude", |a| a.runtime.as_str()),
             Some(model),
             crate::tokens_pool::private_workspace::JobKind::Role,
             None,
             &format!("role-{role}-{}", uuid::Uuid::new_v4()),
+            Some(role),
+            crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(role),
         ),
     };
     let selection = match prepared {
@@ -166,7 +186,13 @@ pub(super) fn run_role_with_timeout(
     // Issue #8504: `Z`, not `+00:00`, matching every other UTC stamp this
     // crate writes — `tick_anchor` is used purely as an opaque string anchor
     // (never re-parsed as a datetime), so this is a pure formatting change.
+    let log_start = std::fs::metadata(&log_path).map_or(0, |m| m.len());
     let tick_anchor = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+    let service_tier = model_resolution::resolve_role_runner_service_tier_for_runtime(
+        workspace_root,
+        role,
+        admission.map(|a| a.runtime.as_str()),
+    );
 
     {
         use std::io::Write;
@@ -175,8 +201,7 @@ pub(super) fn run_role_with_timeout(
             .append(true)
             .open(&log_path)
         {
-            // Rendered by `model_resolution::role_log_header` (#4501/#8054) —
-            // the module that resolved the pair owns how it is reported.
+            // Keep the header and the child environment on the same tier resolution.
             let _ = writeln!(
                 f,
                 "\n{}",
@@ -187,6 +212,9 @@ pub(super) fn run_role_with_timeout(
                     model_source,
                     effort,
                     effort_source,
+                    service_tier
+                        .as_ref()
+                        .map(|(tier, source)| (tier.as_str(), source.as_str())),
                 )
             );
         }
@@ -250,6 +278,16 @@ pub(super) fn run_role_with_timeout(
         cmd.arg("--effort").arg(effort);
     }
     cmd.arg("--dangerously-skip-permissions");
+    // Service tier (#14454, producer for #14141): a tier has no CLI flag, so the
+    // resolved value rides the child's environment as `LOOM_SERVICE_TIER`, which
+    // the `spawn-*.sh` adapters map per runtime. Unset exports nothing — an
+    // operator-exported value in the daemon's own environment is inherited as-is.
+    if let Some((tier, tier_source)) = service_tier {
+        log::info!(
+            "role_runner: {role} service_tier={tier} (source={tier_source}) -> LOOM_SERVICE_TIER"
+        );
+        cmd.env("LOOM_SERVICE_TIER", tier);
+    }
     // Transient-error recovery (issue #4255): scheduled role spawns are the
     // same unattended class as daemon-dispatched sweeps, so route them through
     // `claude-wrapper.sh` (retry/backoff/classification, bounded by
@@ -436,11 +474,54 @@ pub(super) fn run_role_with_timeout(
         }
     };
 
+    let build_session_evidence = || {
+        let log_region = read_tick_session_region(&log_path, log_start, &tick_anchor);
+        let (claude_session_id, claude_resumed) = match session.as_ref() {
+            Some(s) => match s.resume.as_ref() {
+                Some(r) if r.runtime == "claude" => (Some(r.session_id.clone()), true),
+                Some(_) => (None, false),
+                None => (s.claude_session_id.clone(), false),
+            },
+            None => (None, false),
+        };
+        let codex_account = selection.as_ref().map(|s| s.name.clone()).or_else(|| {
+            session
+                .as_ref()
+                .and_then(|s| s.resume.as_ref())
+                .filter(|r| r.runtime == "codex")
+                .and_then(|r| r.account.clone())
+        });
+        let codex_home = session
+            .as_ref()
+            .and_then(|s| s.resume.as_ref())
+            .filter(|r| r.runtime == "codex")
+            .and_then(|r| r.session_store.as_deref())
+            .map(PathBuf::from);
+        let codex_handle_file = session
+            .as_ref()
+            .map(|s| s.item_dir().join(crate::roll_pause::HANDLE_FILE));
+        crate::observability::lifecycle::role_session::OwnedSessionEvidence {
+            runtime: admission.map(|a| a.runtime.clone()),
+            log_region,
+            claude_session_id,
+            claude_resumed,
+            codex_account,
+            codex_home,
+            codex_handle_file,
+        }
+    };
+
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                crate::observability::lifecycle::role_child_exited("success");
+                let evidence = build_session_evidence();
+                let evidence_ref = evidence.as_ref();
+                crate::observability::lifecycle::role_child_exited_with_evidence(
+                    "success",
+                    Some(&log_path),
+                    Some(&evidence_ref),
+                );
                 // Issue #8443: feed this tick's own terminal record back into
                 // account health BEFORE reporting success — mirrors the
                 // sweep reaper calling `apply_provider_health_feedback`
@@ -491,18 +572,41 @@ pub(super) fn run_role_with_timeout(
                 return RoleTickOutcome::Success;
             }
             Ok(Some(status)) => {
-                crate::observability::lifecycle::role_child_exited(if status.code().is_some() {
-                    "failure"
-                } else {
-                    "signal"
-                });
                 // Issues #6757/#8123: prefer a purpose-built failure sentinel
                 // (naming the real cause and the role's own log path) over an
                 // arbitrary tail-window fragment of stderr, when one is
                 // present — see `describe_role_failure`.
                 let full_log = read_role_log(&log_path);
+                let evidence = build_session_evidence();
+                let evidence_ref = evidence.as_ref();
+                crate::observability::lifecycle::role_child_exited_with_evidence(
+                    if status.code().is_some() {
+                        "failure"
+                    } else {
+                        "signal"
+                    },
+                    Some(&log_path),
+                    Some(&evidence_ref),
+                );
                 let detail = describe_role_failure(&full_log, &log_path, &tick_anchor);
-                hold.failure(failure_class::exited(status, &full_log, &tick_anchor));
+                // #16273: a SIGKILL-shaped death reads its scope's memory
+                // facts (the cgroup, else the last sample) before it is
+                // classified, so a kill at the scope's MemoryMax is
+                // `memory-ceiling`, never `killed-by-signal` / `exit-137`.
+                let scope_memory = failure_class::sigkill_shaped(status)
+                    .then(|| {
+                        session
+                            .as_ref()
+                            .and_then(|s| s.scope_unit.as_deref())
+                            .and_then(crate::ram_peaks::scope_memory_at_end)
+                    })
+                    .flatten();
+                hold.failure(failure_class::exited_with_memory(
+                    status,
+                    &full_log,
+                    &tick_anchor,
+                    scope_memory.as_ref(),
+                ));
                 // Issue #8443: same terminal-record feedback on a non-zero
                 // exit — this is the path a `TOKEN_EXHAUSTED` death actually
                 // takes.
@@ -541,8 +645,27 @@ pub(super) fn run_role_with_timeout(
                     // deterministically.
                     let load_per_core =
                         load_per_core_override.or_else(crate::host_status::load_per_core_or_raw);
-                    let outcome =
-                        terminate_timed_out(&mut child, pid, script, &log_path, load_per_core);
+                    let outcome = terminate_timed_out(
+                        &mut child,
+                        pid,
+                        script,
+                        &log_path,
+                        load_per_core,
+                        |observed_exit| {
+                            let evidence = build_session_evidence();
+                            if observed_exit {
+                                crate::observability::lifecycle::role_child_exited_with_evidence(
+                                    "timeout",
+                                    Some(&log_path),
+                                    Some(&evidence.as_ref()),
+                                );
+                            } else {
+                                crate::observability::lifecycle::role_note_session_evidence(
+                                    &evidence.as_ref(),
+                                );
+                            }
+                        },
+                    );
                     // #11931: the agent never reached `lease pr release`; do
                     // it on its behalf, before any peer can take the PR.
                     lease_reap.reap_with_daemon(crate::pr_lease_reap::REASON_TIMEOUT);
@@ -565,10 +688,33 @@ pub(super) fn run_role_with_timeout(
     }
 }
 
+pub(crate) fn read_tick_session_region(
+    path: &Path,
+    log_start: u64,
+    tick_anchor: &str,
+) -> Option<String> {
+    let appended = super::invocation::read_log_since(path, log_start)?;
+    crate::observability::lifecycle::role_session::isolate_role_tick_region(&appended, tick_anchor)
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // #9548: gate-reaching tests hold the default serial key; see `crate::write_scope_test_support`.
+
+    #[test]
+    fn role_session_reader_isolates_bytes_after_the_tick_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("role.log");
+        let previous = b"==== loom-daemon role_runner: older role=judge ====\n\xff\n";
+        let current = b"==== loom-daemon role_runner: current role=judge ====\nsession event\n==== loom-daemon role_runner: later role=judge ====\n\xfe\n";
+        std::fs::write(&path, [previous.as_slice(), current.as_slice()].concat()).unwrap();
+        assert_eq!(
+            read_tick_session_region(&path, previous.len() as u64, "current").as_deref(),
+            Some("session event\n")
+        );
+    }
 
     /// #8787: an admission satisfied by private-clone containment can only
     /// launch through the selection that proved it. Without one, the tick
@@ -660,5 +806,70 @@ mod tests {
             other => panic!("expected a write-scope refusal, got {other:?}"),
         }
         assert!(!marker.exists(), "nothing may be spawned on a refused root");
+    }
+
+    /// #14481: a seat reserved before the claim (`execution == None`) must be
+    /// launched through, never re-prepared. The child inheriting the lease on
+    /// fd 198 proves the reservation travelled; re-preparing would instead
+    /// flock the same account.lock a second time in-process and fail busy.
+    #[test]
+    #[serial_test::serial(private_workspace_fork)]
+    fn a_reserved_seat_without_containment_is_launched_through() {
+        let root = tempfile::tempdir().unwrap();
+        let seat = tempfile::tempdir().unwrap();
+        let selection =
+            crate::tokens_pool::private_workspace::dispatch::Selection::reserved_for_test(
+                seat.path(),
+            );
+        let admitted = crate::runtime_admission::ResolvedRuntime {
+            role: "judge".into(),
+            runtime: "codex".into(),
+            source: crate::runtime_admission::RuntimeSource::RoleConfig,
+            adapter: PathBuf::from("/nonexistent/spawn-codex.sh"),
+            role_manifest: PathBuf::from("/nonexistent/judge.json"),
+            runtime_manifest: PathBuf::from("/nonexistent/codex.json"),
+            suggested_worker_type: None,
+            preference: None,
+            execution: None,
+        };
+        let marker = root.path().join("inherited");
+        let script = root.path().join("spawn.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ \"$LOOM_PRIVATE_LEASE_FD\" = '{}' ] && \
+                 [ -e \"/dev/fd/$LOOM_PRIVATE_LEASE_FD\" ] && touch '{}'\n",
+                crate::tokens_pool::private_workspace::dispatch::LEASE_FD,
+                marker.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ws = crate::write_scope_test_support::WritableRoot::register(root.path());
+        let outcome = run_role_with_timeout(
+            &script,
+            root.path(),
+            &ws.gh,
+            "judge",
+            "/loom:judge",
+            root.path().join("logs"),
+            Duration::from_secs(5),
+            "",
+            "default",
+            "",
+            "default",
+            Some(&admitted),
+            None,
+            None,
+            Some(selection),
+            None,
+        );
+        if let RoleTickOutcome::Failure(reason) = &outcome {
+            assert!(!reason.contains("busy"), "re-prepared a held seat: {reason}");
+        }
+        assert!(marker.exists(), "the reserved lease must reach the child: {outcome:?}");
     }
 }

@@ -13,9 +13,9 @@
 //! the operator's one-time decision is stood in for by writing a synthetic
 //! `hooks.state` entry into the disposable profile BEFORE the session binds it
 //! read-only — the same observable signal `provision-codex-hooks.sh verify`
-//! reads in production. What this module proves is the admission consequence:
-//! with that signal absent, a mutable role is refused; with it present, the
-//! mutable role runs — and every other obligation is still enforced.
+//! reads in production. A fresh managed registration can establish trust
+//! through its seal too. The refusal fixtures leave both paths unavailable,
+//! and the admission fixtures exercise the remaining runtime obligations.
 use super::*;
 use crate::dispatch::Environment;
 use loom_daemon::runtime_preference::resolve_for_dispatch_with;
@@ -55,6 +55,16 @@ pub(super) fn establish_hook_trust(profile: &std::path::Path) {
         format!("{existing}\n[hooks.state.\"{key}\"]\ntrusted_hash = \"fixture-trust-decision\"\n"),
     )
     .unwrap();
+}
+
+/// Make a fresh fixture's registration unsealable while preserving its PreToolUse entry.
+pub(super) fn make_hook_registration_unsealable(profile: &std::path::Path) {
+    assert_eq!(containment::trust_state(profile), "sealed");
+    let path = profile.join("hooks.json");
+    let mut hooks: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    hooks["hooks"]["PostToolUse"] = serde_json::json!([]);
+    std::fs::write(&path, serde_json::to_vec(&hooks).unwrap()).unwrap();
+    assert_eq!(containment::trust_state(profile), "missing");
 }
 
 pub(super) fn environment(
@@ -173,10 +183,45 @@ fn every_unverified_private_shape_is_refused_for_a_mutable_role() {
         assert_eq!(static_refusal.reason, "unmet capabilities: worktreeIsolation");
     }
 
+    // A direct worker entry lacks the control identity normally bound by the host.
+    // Judge checks its guard after static admission. Builder retries with containment.
+    let refusal = Some("# LOOM_SESSION_REFUSAL v=1 category=HOOKS_UNTRUSTED");
+    for (role, code, diagnostic, marker) in [
+        ("judge", 78, "requires Loom's guard hook", refusal),
+        ("builder", 78, "verified private-clone containment could not satisfy", refusal),
+        ("no-such-role", 1, "unknown role", None),
+    ] {
+        let output = Command::new("docker")
+            .args([
+                "exec",
+                "--env",
+                "LOOM_PRIVATE_WORKSPACE=1",
+                "--env",
+                "LOOM_PRIVATE_CONTROL=",
+                "--env",
+                &format!("LOOM_ROLE={role}"),
+                &format!("loom-codex-session-{name}"),
+                "loom-daemon",
+                "private-workspace",
+                "execute",
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{role}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{role}: {stderr}");
+        let markers = stderr
+            .lines()
+            .filter(|line| line.starts_with("# LOOM_SESSION_REFUSAL"));
+        assert!(markers.eq(marker), "{role}: {stderr}");
+    }
+
     // ---- 2. a managed session with NO established hook trust --------------
-    // The boundary itself is Ready and the registration names the image-owned
-    // bridge; the ONLY thing missing is the operator's trust decision, without
-    // which the pinned CLI reads the registration and then silently ignores it.
+    // The boundary is ready and managed. The profile has neither a recorded
+    // trust decision nor a sealable registration.
+    make_hook_registration_unsealable(&f.root.path().join("profiles").join(name));
     let report: Value =
         serde_json::from_str(&f.exec(name, "loom-daemon private-workspace control")).unwrap();
     assert_eq!(report["status"], "ready", "{report}");
@@ -345,7 +390,7 @@ fn verified_containment_admits_a_mutable_role_through_the_real_adapters() {
     let (selection, _model) = prep
         .take()
         .expect("the contained selection travels to the launch");
-    let mut command = f.adapter(name, "mutate");
+    let mut command = f.adapter(name, "mutate-8787");
     command
         .env("LOOM_ROLE", "sweep-lifecycle")
         .env("GH_HOST", &gh_host)
@@ -373,7 +418,7 @@ fn verified_containment_admits_a_mutable_role_through_the_real_adapters() {
 
     // ---- allowed: an issue-branch commit and push inside the clone --------
     assert!(f
-        .exec(name, "git -C /workspace/repo log -1 --format=%s origin/feature/issue-8786")
+        .exec(name, "git -C /workspace/repo log -1 --format=%s origin/feature/issue-8787")
         .contains("fixture issue mutation"));
     assert!(stdout.contains("/pull/17"), "{stdout}");
 
@@ -446,7 +491,7 @@ fn verified_containment_admits_a_mutable_role_through_the_real_adapters() {
         &std::fs::read(root.join(".loom/private-jobs/issue-8787.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(record["outcome"], "completed");
+    assert_eq!(record["outcome"], "completed", "{record}");
     let rendered = serde_json::to_string(&record).unwrap();
     assert!(!rendered.contains(auth::GH_TOKEN), "{rendered}");
 }

@@ -99,13 +99,50 @@ fn an_unknown_model_gets_its_tokens_but_no_fabricated_cost() {
     assert_eq!(spans.len(), 2);
     for span in &spans {
         assert!(span.attributes.contains_key("loom.tokens.total"));
+        // #16149: the gap is on the span, not only in the log.
+        assert_eq!(span.attributes["loom.pricing.source"], "unpriced");
         for key in [
             "loom.cost.usd_estimate",
             "gen_ai.cost.usd_estimate",
             "loom.pricing.verified_on",
-            "loom.pricing.source",
         ] {
             assert!(!span.attributes.contains_key(key), "{key} on {:?}", span.attributes);
+        }
+    }
+}
+
+/// #16149: the fleet's glm-5.4 rows — the 646-span "(empty)" column in the
+/// issue — carry a non-zero plan-credit estimate and name their gap on both
+/// cards, and every key they carry survives the export allowlists whole.
+/// 1,000 uncached input + 1,000 output of glm-5.4 at 4.6 / 16:
+/// (4,600 + 16,000) / 10,000 = 2.06 credits.
+#[test]
+fn glm_5_4_usage_spans_carry_plan_credits_and_the_unpriced_marker_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        let spans = spans_for(
+            &[
+                model("glm-5.4", 1000, 1000, 0, 0, 0),
+                model("zai-coding-plan/glm-5.4", 1000, 1000, 0, 0, 0),
+            ],
+            &pricing,
+        );
+        assert_eq!(spans.len(), 2, "one span per model spelling");
+        for span in &spans {
+            assert_eq!(
+                span.attributes["loom.cost.plan_credits_estimate"], "2.0600",
+                "{:?}",
+                span.attributes["loom.model"]
+            );
+            assert_eq!(
+                span.attributes["loom.pricing.plan_credits_verified_on"],
+                crate::activity::resource_usage::PLAN_CREDITS_VERIFIED_ON
+            );
+            // No published list price, so no dollars — and the span says so
+            // rather than reading as a $0 model.
+            assert_eq!(span.attributes["loom.pricing.source"], "unpriced");
+            assert!(!span.attributes.contains_key("loom.cost.usd_estimate"));
+            assert_eq!(span.clone().bounded(), *span, "every key survives the span allowlist");
         }
     }
 }
@@ -136,6 +173,106 @@ fn codex_models_are_priced_on_both_cards() {
             .unwrap();
         // 1M in @ $2 + 0.1M out @ $10 + 0.5M cached @ $0.10 = 2 + 1 + 0.05
         assert!((usd(sol) - 3.05).abs() < 1e-6, "{}", usd(sol));
+    }
+}
+
+/// #14842: a GLM usage span — the 2,009-row gap the issue was filed over —
+/// carries the estimate and pricing provenance on BOTH cards, bare and
+/// provider-qualified. 1,000 uncached input + 1,000 output tokens of
+/// `glm-5.3-flash` at the 2026-11-21 list prices ($0.15/$0.50 per MTok):
+/// 0.00015 + 0.0005 = USD 0.000650.
+#[test]
+fn glm_flash_usage_spans_carry_a_usd_estimate_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        let spans = spans_for(
+            &[
+                model("glm-5.3-flash", 1000, 1000, 0, 0, 0),
+                model("zai-coding-plan/glm-5.3-flash", 1000, 1000, 0, 0, 0),
+            ],
+            &pricing,
+        );
+        assert_eq!(spans.len(), 2, "one span per model spelling");
+        for span in &spans {
+            assert_eq!(
+                span.attributes["loom.cost.usd_estimate"], "0.000650",
+                "{:?}",
+                span.attributes["loom.model"]
+            );
+            assert_eq!(span.attributes["gen_ai.cost.usd_estimate"], "0.000650");
+            assert_eq!(
+                span.attributes["loom.pricing.verified_on"], "2026-09-18",
+                "the card-wide date stays at the OLDEST vendor check"
+            );
+            assert_eq!(span.attributes["loom.pricing.source"], pricing.source());
+        }
+    }
+}
+
+/// #14842: disjoint cached-input and cache-write buckets. Neither vendor
+/// publishes a write price, so a write bills at the uncached INPUT rate while
+/// a read bills at the much cheaper cached rate — equal 1k buckets must not
+/// fold into one rate. glm-5.3: 0.00026 + 0.0014 + 0.0014 = 0.00306;
+/// gemini-4-carbon: 0.0002 + 0.004 + 0.004 = 0.0082.
+#[test]
+fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        let spans = spans_for(&[model("glm-5.3", 0, 0, 1000, 1000, 1000)], &pricing);
+        assert_eq!(spans.len(), 1);
+        assert!((usd(&spans[0]) - 0.00306).abs() < 1e-9, "{}", usd(&spans[0]));
+
+        let spans = spans_for(&[model("google/gemini-4-carbon", 0, 0, 1000, 1000, 1000)], &pricing);
+        assert_eq!(spans.len(), 1);
+        assert!((usd(&spans[0]) - 0.0082).abs() < 1e-9, "{}", usd(&spans[0]));
+    }
+}
+
+/// #16165: an `agy` usage row carries the model id the CLI resolved — on
+/// build 1.5.18 a bare `gemini-4-neon` resolves to `gemini-4-neon-medium`
+/// (#15474). Google lists low/medium/high/xhigh as the thinking LEVELS of the
+/// one `gemini-4-neon` SKU and publishes a single Standard price for it, so
+/// every spelling carries that row's estimate on BOTH cards: 1,000 uncached
+/// input + 1,000 output tokens at $3/$15 per MTok = USD 0.018000, with the
+/// variant intact in `loom.model`. A near-miss keeps its tokens and gets no
+/// estimate.
+#[test]
+fn gemini_4_neon_thinking_level_variants_carry_a_usd_estimate_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        for id in [
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
+        ] {
+            assert!(pricing.rates(id).is_some(), "{id} on the {} card", pricing.source());
+            let spans = spans_for(&[model(id, 1000, 1000, 0, 0, 0)], &pricing);
+            assert_eq!(spans.len(), 1, "{id}");
+            assert_eq!(spans[0].attributes["loom.model"], id, "the variant is never stripped");
+            assert_eq!(
+                spans[0].attributes["loom.cost.usd_estimate"],
+                "0.018000",
+                "{id} on the {} card",
+                pricing.source()
+            );
+            assert_eq!(spans[0].attributes["gen_ai.cost.usd_estimate"], "0.018000", "{id}");
+            assert_eq!(spans[0].attributes["loom.pricing.source"], pricing.source());
+        }
+        for id in ["gemini-4-neon-medium-lite", "google/gemini-4-neon-foo"] {
+            assert!(pricing.rates(id).is_none(), "{id} must stay unpriced");
+            let spans = spans_for(&[model(id, 1000, 1000, 0, 0, 0)], &pricing);
+            assert_eq!(spans.len(), 1, "{id}");
+            assert!(spans[0].attributes.contains_key("loom.tokens.total"), "{id}");
+            assert!(
+                !spans[0].attributes.contains_key("loom.cost.usd_estimate"),
+                "{id} must get no fabricated estimate"
+            );
+        }
     }
 }
 
@@ -225,5 +362,72 @@ fn every_new_usage_key_survives_both_allowlists() {
     .unwrap();
     for key in crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS {
         assert!(collector.contains(&format!("\"{key}\"")), "{key} missing from keep_keys");
+    }
+}
+
+/// The usage span for `rows` stamped with `runtime`.
+fn spans_for_runtime(runtime: &str, rows: &[ModelUsageTotals]) -> Vec<SpanRecord> {
+    let at = Utc::now();
+    let mut common = TraceAttributes::new();
+    common.insert("loom.runtime".into(), runtime.into());
+    model_usage_spans(
+        &TraceContext::root(true),
+        (at, at),
+        rows,
+        UsageScope::Execution,
+        &common,
+        &Pricing::with(None),
+    )
+}
+
+const CACHE_WRITE_ATTRIBUTES: [&str; 4] = [
+    "loom.tokens.cache_write",
+    "loom.tokens.cache_write_5m",
+    "loom.tokens.cache_write_1h",
+    "gen_ai.usage.cache_creation_input_tokens",
+];
+
+#[test]
+fn a_codex_row_with_no_cache_write_leaves_the_cache_write_counters_absent() {
+    // Issue #14166: Codex reports no cache-write counter on most versions and
+    // its reader maps that to 0, so the span must not claim a measured zero.
+    let spans = spans_for_runtime("codex", &[model("gpt-fixture", 600, 100, 400, 0, 0)]);
+    let [span] = spans.as_slice() else {
+        panic!("one span: {spans:?}")
+    };
+    for key in CACHE_WRITE_ATTRIBUTES {
+        assert!(
+            !span.attributes.contains_key(key),
+            "{key} must be absent: {:?}",
+            span.attributes
+        );
+    }
+    // The counters the CLI does report are still there.
+    assert_eq!(span.attributes["loom.tokens.input"], "600");
+    assert_eq!(span.attributes["loom.tokens.cache_read"], "400");
+    assert_eq!(span.attributes["loom.tokens.output"], "100");
+}
+
+#[test]
+fn a_codex_row_that_did_report_cache_writes_keeps_them() {
+    let spans = spans_for_runtime("codex", &[model("gpt-fixture", 600, 100, 400, 50, 0)]);
+    let [span] = spans.as_slice() else {
+        panic!("one span: {spans:?}")
+    };
+    assert_eq!(span.attributes["loom.tokens.cache_write"], "50");
+    assert_eq!(span.attributes["loom.tokens.cache_write_5m"], "50");
+    assert_eq!(span.attributes["gen_ai.usage.cache_creation_input_tokens"], "50");
+}
+
+#[test]
+fn a_runtime_that_reports_cache_writes_keeps_a_measured_zero() {
+    for runtime in ["claude", "opencode"] {
+        let spans = spans_for_runtime(runtime, &[model("m", 1, 1, 1, 0, 0)]);
+        let [span] = spans.as_slice() else {
+            panic!("one span: {spans:?}")
+        };
+        for key in CACHE_WRITE_ATTRIBUTES {
+            assert_eq!(span.attributes[key], "0", "{runtime}: a measured zero is exported: {key}");
+        }
     }
 }

@@ -41,17 +41,23 @@ use tempfile::tempdir;
 
 const ISSUE: u32 = 11112;
 
-/// Restores `LOOM_HOST_ID` (and the raw-hostname opt-in) on drop, so a
-/// failing assertion cannot leak one fake host's identity into later tests.
+/// Restores `LOOM_HOST_ID`, `LOOM_LEASE_HOST_ID` (and the raw-hostname
+/// opt-in) on drop, so a failing assertion cannot leak one fake host's
+/// identity into later tests.
 struct HostIdGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl HostIdGuard {
     fn set(host: &str) -> Self {
-        let saved = [HOST_ID_ENV, LEASE_PUBLISH_HOSTNAME_ENV]
-            .into_iter()
-            .map(|k| (k, std::env::var_os(k)))
-            .collect();
+        let saved = [
+            HOST_ID_ENV,
+            crate::host_identity::LEASE_HOST_ID_ENV,
+            LEASE_PUBLISH_HOSTNAME_ENV,
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
         std::env::set_var(HOST_ID_ENV, host);
+        std::env::set_var(crate::host_identity::LEASE_HOST_ID_ENV, host);
         std::env::remove_var(LEASE_PUBLISH_HOSTNAME_ENV);
         Self(saved)
     }
@@ -93,10 +99,6 @@ fn decide_seeing(
     let _id = HostIdGuard::set(host);
     let workspace = tempdir().unwrap();
     let registry = fixture_registry_with_lease_gh(workspace.path(), forge, exit);
-    assert!(
-        registry.peer_claim_publisher.is_none(),
-        "the proof must not lean on the safehouse peer-claim channel"
-    );
     assert_eq!(registry.published_host_id(), opaque_host_id(host));
     registry.resolve_lease_order(ISSUE, sweep, episode_start)
 }
@@ -229,7 +231,6 @@ fn share_comment_store(
 /// Dispatch `ISSUE` on `host`'s registry; returns whether a builder spawned.
 fn dispatch_spawns(host: &str, registry: &mut SweepRegistry, spawn_log: &std::path::Path) -> bool {
     let _id = HostIdGuard::set(host);
-    assert!(registry.peer_claim_publisher.is_none());
     match registry.dispatch(&SweepKind::Issue(ISSUE), None, None, None, None) {
         Ok(_) => wait_for_contents(spawn_log, "spawned", FIXTURE_CHILD_WAIT_MS),
         Err(err) => {

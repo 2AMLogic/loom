@@ -19,6 +19,44 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// #14775: a fixture that moves the process-global gateway state
+/// ([`set_active`] through `Refresher::pass_with`) runs its body in a child
+/// copy of this test binary. The `serial` mutex above only orders publishers
+/// inside this module; the synthetic gateway leaks past it to every other
+/// fixture of this process — an unscoped reader-only read elsewhere answers
+/// `host_has_read_pool()` with it and sheds before its fake CLI can answer.
+/// The public test names stay as wrappers, so the default suite and focused
+/// filters still exercise each body.
+fn in_a_child_process(child: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("forge_gateway::tests::{child}"),
+            "--ignored",
+            "--test-threads=1",
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let single_pass = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;";
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line.starts_with(single_pass)),
+        "gateway fixture child `{child}` did not run exactly one passing test ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status,
+    );
+}
+
+#[test]
+#[should_panic(expected = "test result: ok. 0 passed; 0 failed;")]
+fn a_missing_gateway_child_is_refused_even_with_a_successful_exit() {
+    in_a_child_process("missing_gateway_fixture_child");
+}
+
 fn cfg(owners: &[(&str, &str)]) -> Value {
     let refs: serde_json::Map<String, Value> = owners
         .iter()
@@ -96,6 +134,68 @@ fn a_valid_block_parses_owners_lowercased_and_accepts_key_refs() {
     let alias = json!({"forge": {"gateway": {"origin": "gw.example.com",
         "key_refs": {"acme": "file:/k"}}}});
     assert_eq!(parse(&alias).0.unwrap().key_refs.len(), 1);
+}
+
+#[test]
+fn git_key_refs_parse_apart_from_the_relay_keys_and_feed_the_fingerprint() {
+    // #14935: the Git-enabled profile's key is a separate ref block; the
+    // relay API keys of `keyRefs` have no Git access and stay unchanged.
+    let v = json!({"forge": {"gateway": {"origin": "gw.example.com",
+        "keyRefs": {"acme": "file:/k/api"},
+        "git": {"keyRefs": {"2AMLogic": "file:/k/git", "rjwalters": "ssm:///gp/r/git"}}}}});
+    let (c, w) = parse(&v);
+    let c = c.unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert!(!c.git_key_refs.contains_key("acme"), "relay API keys do not gain git access");
+    assert_eq!(c.git_key_refs["2amlogic"], KeyRef::File("/k/git".into()));
+    assert_eq!(c.git_key_refs["rjwalters"], KeyRef::Ssm("/gp/r/git".into()));
+
+    let alias = json!({"forge": {"gateway": {"origin": "gw.example.com",
+        "keyRefs": {"acme": "file:/k/api"}, "git": {"key_refs": {"acme": "file:/k/git"}}}}});
+    assert_eq!(parse(&alias).0.unwrap().git_key_refs.len(), 1);
+
+    // The fingerprint covers the git refs: a rotated git key republishes.
+    let without = parse(&cfg(&[("acme", "file:/k/api")])).0.unwrap();
+    assert_ne!(c.fingerprint(), without.fingerprint());
+
+    // A git block that names no usable owner keeps the gateway on for API
+    // reads and every owner on the direct Git path.
+    for (block, warnings) in [
+        (
+            json!({"git": {"keyRefs": {"bad owner": "file:/k"}}}),
+            vec!["forge.gateway.git.keyRefs: bad owner is not an owner; dropped".to_owned(),
+                 "forge.gateway.git.keyRefs names no usable owner; Git reads keep today's direct path".to_owned()],
+        ),
+        (
+            json!({"git": {"keyRefs": {"acme": "vault:x"}}}),
+            vec!["forge.gateway.git.keyRefs.acme: use file:<path> or ssm://<parameter>; dropped".to_owned(),
+                 "forge.gateway.git.keyRefs names no usable owner; Git reads keep today's direct path".to_owned()],
+        ),
+        (
+            json!({"git": "nope"}),
+            vec!["forge.gateway.git must be an object, not \"nope\"; Git reads keep today's direct path".to_owned()],
+        ),
+        (
+            json!({"git": {"keyRefs": "nope"}}),
+            vec!["forge.gateway.git.keyRefs must map owner -> key ref; Git reads keep today's direct path".to_owned()],
+        ),
+    ] {
+        let v = json!({"forge": {"gateway": {"origin": "gw.example.com",
+            "keyRefs": {"acme": "file:/k/api"}}}});
+        let v = {
+            let mut forge = v["forge"]["gateway"].clone();
+            forge["git"] = block["git"].clone();
+            json!({"forge": {"gateway": forge}})
+        };
+        let (c, w) = parse(&v);
+        let c = c.unwrap();
+        assert!(c.git_key_refs.is_empty(), "the git block stays empty");
+        assert_eq!(w, warnings, "{block}");
+    }
+
+    // No git block at all: nothing warns, nothing routes.
+    let (c, w) = parse(&cfg(&[("acme", "file:/k/api")]));
+    assert!(c.unwrap().git_key_refs.is_empty() && w.is_empty(), "{w:?}");
 }
 
 #[test]
@@ -210,6 +310,15 @@ fn a_profile_carries_the_key_and_api_host_privately() {
 
 #[test]
 fn a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish() {
+    in_a_child_process("a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish_child");
+}
+
+/// The body of
+/// [`a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish`],
+/// in its own process: it publishes into the shared `DAEMON` singleton.
+#[test]
+#[ignore = "run in a child process by a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish"]
+fn a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish_child() {
     let _serial = serial();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();
@@ -233,6 +342,25 @@ fn a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish() {
     assert_eq!(profile_for("gwt-b"), None);
     let env = agent_env();
     assert_eq!(env[1], (DIR_ENV, Some(base.clone().into_os_string())));
+
+    // #14775: with this synthetic gateway live, the production reader-only
+    // guard sheds an unscoped claim-label read (`Unknown`) and never
+    // consults the CLI — the exact interference running this body in a
+    // child keeps out of every unrelated fixture of the parent process.
+    assert!(any_live());
+    let inert = ws.join("gh-inert");
+    let ran = ws.join("inert-ran");
+    std::fs::write(&inert, format!("#!/bin/sh\necho ran > '{}'\n", ran.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&inert, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        crate::forge_check_claim::read_claim_labels(&inert, ws, 42),
+        crate::forge_check_claim::LabelLeg::Unknown,
+        "a live gateway sheds an unscoped reader-only read"
+    );
+    assert!(!ran.exists(), "the inert CLI never ran: the read was shed, not sent");
 
     // Nothing due within the republish interval.
     assert_eq!(
@@ -261,6 +389,14 @@ fn a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish() {
 /// on disk is picked up without a daemon restart.
 #[test]
 fn a_replaced_gh_is_reported_on_the_next_refresh() {
+    in_a_child_process("a_replaced_gh_is_reported_on_the_next_refresh_child");
+}
+
+/// The body of [`a_replaced_gh_is_reported_on_the_next_refresh`], in its own
+/// process: it publishes into the shared `DAEMON` singleton (#14775).
+#[test]
+#[ignore = "run in a child process by a_replaced_gh_is_reported_on_the_next_refresh"]
+fn a_replaced_gh_is_reported_on_the_next_refresh_child() {
     let _serial = serial();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();
@@ -287,6 +423,14 @@ fn a_replaced_gh_is_reported_on_the_next_refresh() {
 
 #[test]
 fn an_old_gh_publishes_nothing_and_removes_what_was_there() {
+    in_a_child_process("an_old_gh_publishes_nothing_and_removes_what_was_there_child");
+}
+
+/// The body of [`an_old_gh_publishes_nothing_and_removes_what_was_there`],
+/// in its own process: it moves the shared `DAEMON` singleton (#14775).
+#[test]
+#[ignore = "run in a child process by an_old_gh_publishes_nothing_and_removes_what_was_there"]
+fn an_old_gh_publishes_nothing_and_removes_what_was_there_child() {
     let _serial = serial();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();
@@ -305,6 +449,14 @@ fn an_old_gh_publishes_nothing_and_removes_what_was_there() {
 
 #[test]
 fn a_dropped_owner_s_profile_is_removed() {
+    in_a_child_process("a_dropped_owner_s_profile_is_removed_child");
+}
+
+/// The body of [`a_dropped_owner_s_profile_is_removed`], in its own process:
+/// it publishes into the shared `DAEMON` singleton (#14775).
+#[test]
+#[ignore = "run in a child process by a_dropped_owner_s_profile_is_removed"]
+fn a_dropped_owner_s_profile_is_removed_child() {
     let _serial = serial();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();
@@ -361,6 +513,14 @@ fn a_live_profile_routes_reads_as_the_gateway_reader() {
 /// agent is told about a gateway.
 #[test]
 fn with_the_gateway_unset_routing_is_byte_identical_to_today() {
+    in_a_child_process("with_the_gateway_unset_routing_is_byte_identical_to_today_child");
+}
+
+/// The body of [`with_the_gateway_unset_routing_is_byte_identical_to_today`],
+/// in its own process: it moves the shared `DAEMON` singleton (#14775).
+#[test]
+#[ignore = "run in a child process by with_the_gateway_unset_routing_is_byte_identical_to_today"]
+fn with_the_gateway_unset_routing_is_byte_identical_to_today_child() {
     let _serial = serial();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();
@@ -440,6 +600,7 @@ fn a_cli_routes_only_through_a_checked_gh_and_outside_an_outage() {
             .as_bytes(),
     )
     .unwrap();
+    set_mode(&base.join("gh-ok"), 0o600);
     let env = Some(base.clone().into_os_string());
     let now = SystemTime::now();
     let gh_s = gh.to_str().unwrap();
@@ -487,6 +648,7 @@ fn a_cli_under_the_front_checks_the_gh_the_front_execs() {
             .as_bytes(),
     )
     .unwrap();
+    set_mode(&base.join("gh-ok"), 0o600);
     let env = Some(base.clone().into_os_string());
     let now = SystemTime::now();
     let via_front = shim.join("gh");
@@ -526,6 +688,7 @@ fn published(root: &std::path::Path, gh: &std::path::Path) -> PathBuf {
             .as_bytes(),
     )
     .unwrap();
+    set_mode(&base.join("gh-ok"), 0o600);
     base
 }
 
@@ -642,13 +805,7 @@ fn a_profile_path_is_never_committable() {
     assert!(crate::init::is_credential_path(&path), "{path}");
     assert!(crate::init::is_credential_path(&format!(".loom/{DIR_NAME}/")));
     let tmp = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(tmp.path())
-            .output()
-            .unwrap()
-    };
+    let git = |args: &[&str]| crate::test_git_helpers::git_out(tmp.path(), args);
     assert!(git(&["init", "-q"]).status.success());
     crate::init::update_gitignore(tmp.path()).unwrap();
     for p in [path.as_str(), &format!(".loom/{DIR_NAME}/gh-ok")] {

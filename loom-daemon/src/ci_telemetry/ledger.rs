@@ -1050,18 +1050,11 @@ impl Ledger {
         };
         buffer.push_str(&serde_json::to_string(&emitted).map_err(io::Error::other)?);
         buffer.push('\n');
-        let temporary = self.path.with_extension("jsonl.compact");
-        {
-            let mut file = File::create(&temporary)?;
-            file.write_all(buffer.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temporary, &self.path)?;
-        if let Some(dir) = self.path.parent() {
-            if let Ok(dir) = File::open(dir) {
-                let _ = dir.sync_all();
-            }
-        }
+        crate::fs_util::write_atomic_in_existing_dir(
+            &self.path,
+            buffer.as_bytes(),
+            crate::fs_util::AtomicOpts::default(),
+        )?;
         self.has_uncompacted_units = false;
         self.compacted_size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         // The file now carries the compaction-time stamps; match it.

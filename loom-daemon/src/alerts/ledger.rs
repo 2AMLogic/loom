@@ -212,14 +212,9 @@ impl Ledger {
         }
         let entries: Vec<&Entry> = self.open.values().collect();
         let write = || -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
             let mut body = serde_json::to_vec_pretty(&entries).map_err(std::io::Error::other)?;
             body.push(b'\n');
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, body)?;
-            std::fs::rename(&tmp, path)
+            crate::fs_util::write_atomic(path, &body, crate::fs_util::AtomicOpts::default())
         };
         if let Err(e) = write() {
             log::warn!("alerts: could not write {}: {e}", path.display());

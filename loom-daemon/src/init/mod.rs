@@ -23,10 +23,13 @@
 //! - [`repo_owned`]: Ownership boundary for the reinstall clean sweep (#5971)
 //! - [`payload`]: The install payload embedded in this binary, and the resync
 //!   that diffs and applies it (#10717)
+//! - [`linked`]: Linked install mode (#16399): the host version tree with its
+//!   channels, and the consumer that commits symlinks into one
 
 mod file_ops;
 pub(crate) mod git;
 pub(crate) mod hook_wiring;
+pub(crate) mod linked;
 pub mod payload;
 mod post_init;
 mod repo_owned;
@@ -43,7 +46,7 @@ use serde_json::Value;
 
 use file_ops::{clean_managed_dir, copy_dir_with_report, verify_copied_files, TemplateContext};
 use post_init::{find_overbroad_loom_patterns, generate_manifest, write_install_metadata};
-use repo_owned::OwnershipBoundary;
+use repo_owned::{migrate_repo_owned_to_project, OwnershipBoundary};
 use retired::cleanup_retired_files;
 use scaffolding::setup_repository_scaffolding;
 
@@ -56,10 +59,17 @@ pub use session_mode::InstallMode;
 // Re-exported so the `loom-daemon update-gitignore` subcommand (#4280) can
 // rewrite the marker-delimited managed block on its own, without running a full
 // `init`. The pattern list stays single-sourced in `post_init::EPHEMERAL_PATTERNS`.
-pub use post_init::update_gitignore;
+// `update_gitignore_in` (#13898) is the staging-tree form the daemon resync's
+// surface step uses: edit the staged `.gitignore`, detect the package.json stub
+// at the real workspace root.
+pub use post_init::{update_gitignore, update_gitignore_in};
 // The credential-bearing subset of EPHEMERAL_PATTERNS (#8005): the single
 // declared class every Loom stager must refuse regardless of `.gitignore`.
 pub use post_init::{is_credential_path, CREDENTIAL_PATTERNS};
+// The daemon-written subset of EPHEMERAL_PATTERNS (#15479) that both
+// `LOOM_OWNED_PREFIXES` dirty-tree backstops must carry, re-exported for the
+// parity test in `main_health_gate/owned_paths.rs`.
+pub use post_init::{DAEMON_RUNTIME_PATTERNS, EPHEMERAL_PATTERNS};
 
 // Import the rest for internal use
 pub(crate) use git::link_dogfood_symlinks;
@@ -91,6 +101,25 @@ pub struct InitReport {
     /// the operator can decide — pin them in `.loom/resync-ignore` to make the
     /// intent explicit, or delete them by hand.
     pub preserved_unmanaged: Vec<String>,
+    /// Repo-owned files moved out of `.loom/hooks/` and `.loom/roles/` into
+    /// the consumer-owned `.loom-project/` (issue #16396), as
+    /// `<from> -> <to>`. A managed directory cannot be a link while it holds
+    /// the repo's own files, and the resolvers read the new location first.
+    pub migrated_repo_owned: Vec<String>,
+    /// Migrations that found a DIFFERENT file already at the new location
+    /// (issue #16396): both copies were kept and nothing was overwritten.
+    /// Same `<from> -> <to>` form as [`InitReport::migrated_repo_owned`].
+    pub migration_conflicts: Vec<String>,
+    /// Repo-owned files deliberately left at their legacy path (issue #16396)
+    /// because something is wired to that exact path: a pin in
+    /// `.loom/resync-ignore`, or a `.claude/settings*.json` command naming it.
+    /// Each entry is `<from> -> <to>: <why>`.
+    pub migration_kept: Vec<String>,
+    /// Managed directories (workspace-relative, e.g. `.loom/scripts`) that
+    /// are symlinks — linked install mode (#16390) — and were therefore
+    /// neither cleaned, copied, chmod'ed, verified nor removed through. Live
+    /// and dangling links alike; the link's target is never consulted.
+    pub linked: Vec<String>,
     /// Files that failed post-copy verification (destination doesn't match source)
     pub verification_failures: Vec<String>,
     /// Whether this was a self-installation (Loom source repo)
@@ -219,6 +248,22 @@ pub fn initialize_workspace_with_mode(
         return Ok(report);
     }
 
+    // A linked consumer holds no payload to copy: its Loom files are the host
+    // install's, behind the symlinks its marker records (linked install mode,
+    // #16399). Copying in beside those links would leave a consumer half
+    // linked and half copied, and stamping copy-mode metadata over its marker
+    // would hide the links from every later pass. A plain init therefore
+    // leaves it alone; `--force` is the switch back to a copy install — the
+    // links go, and only the links — and the copy flow below does the rest.
+    if let Some(linked) = linked::consumer::linked_consumer(workspace) {
+        if !force {
+            return Err(linked::consumer::refuse_copy(workspace, &linked));
+        }
+        report
+            .removed
+            .extend(linked::consumer::unlink(workspace, &linked)?);
+    }
+
     // Resolve defaults path (development mode or bundled resource)
     let defaults = resolve_defaults_path(defaults_path)?;
     let is_reinstall = loom_path.exists();
@@ -240,15 +285,32 @@ pub fn initialize_workspace_with_mode(
     // not by `install_payload_files` below — that step is also what a daemon
     // resync runs, and it overwrites wholesale. See `install_config_dir_files`.
     install_config_dir_files(&defaults, &loom_path, &mut report)?;
+
+    // Repo-owned files leave the managed directories BEFORE the sync below
+    // (issue #16396): `.loom/hooks/post-worktree.sh` and a custom role have
+    // their home in the consumer-owned `.loom-project/`, which a linked
+    // install never replaces. Runs here, in `init`, and not inside
+    // `install_payload_files`: the daemon's resync stages and diffs only the
+    // `.loom/` roots, so a move performed there would delete the legacy file
+    // and never land the new one. The ownership record is read before
+    // `write_install_metadata` replaces it with a stub, as the sync below
+    // does for its own clean sweep.
+    migrate_repo_owned_files(workspace, &defaults, &mut report)?;
+
     // The Loom payload proper: every file this step writes is a verbatim
     // function of `defaults/` and the previous install's ownership record.
     // `payload::materialize_payload` (#10717) runs this same step into a
     // staging tree, so a resync and an install cannot disagree about it.
     install_payload_files(workspace, &defaults, &loom_path, is_reinstall, &mut report)?;
 
-    // Update .gitignore and setup scaffolding
-    update_gitignore(workspace)?;
+    // Update .gitignore and setup scaffolding. Scaffolding runs FIRST: it is
+    // what copies the root `package.json` stub into repos that lack one, and
+    // `update_gitignore` (#13898) keys its stub-conditional pnpm-artifact
+    // entries on that file being present — refreshing the block before the
+    // stub lands would leave a fresh install's `.gitignore` without them
+    // until the next update.
     setup_repository_scaffolding(workspace, &defaults, force, &mut report)?;
+    update_gitignore(workspace)?;
 
     // Post-condition for the `defaults/.loom/` walk above (#9123). Run AFTER
     // scaffolding, because the two template-substituted members of that tree
@@ -273,7 +335,7 @@ pub fn initialize_workspace_with_mode(
     // retired by #3563) lingers on disk for Quick-Install consumers. Remove it
     // iff its sha256 matches a frozen shipped digest (unmodified); preserve a
     // customized copy; no-op when absent. Mirrors the shell-side
-    // `LOOM_RETIRED_FILES` block in scripts/install-loom.sh (PR #3575).
+    // `LOOM_RETIRED_FILES` block in scripts/install/retired-files.sh (PR #3575).
     //
     // Placed after scaffolding (post-sync) and before generate_manifest so the
     // manifest reflects on-disk state. The self-install short-circuit above
@@ -295,6 +357,63 @@ pub fn initialize_workspace_with_mode(
     Ok(report)
 }
 
+/// Move the repo-owned files out of the managed directories and record it
+/// (issue #16396) — see [`repo_owned::migrate_repo_owned_to_project`] for the
+/// rule. A moved file is reported under `migrated_repo_owned`; a file that
+/// found a differing copy already at the new location under
+/// `migration_conflicts`; and one left in place because a pin or a
+/// `.claude/settings*.json` command is wired to that path under
+/// `migration_kept`, with the reason, so the repo can move it by hand.
+fn migrate_repo_owned_files(
+    workspace: &Path,
+    defaults: &Path,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    use repo_owned::Migrated;
+    let ownership = OwnershipBoundary::load(workspace);
+    for migration in migrate_repo_owned_to_project(workspace, defaults, &ownership)? {
+        let entry = format!("{} -> {}", migration.from, migration.to);
+        match migration.outcome {
+            Migrated::Moved | Migrated::Deduplicated => report.migrated_repo_owned.push(entry),
+            Migrated::Conflict => report.migration_conflicts.push(entry),
+            Migrated::KeptIgnoredSource => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the source"));
+            }
+            Migrated::KeptIgnoredDestination => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the destination"));
+            }
+            Migrated::KeptLayout => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: kept the relative layout under .loom"));
+            }
+            Migrated::KeptMarkdown(references) => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: check Markdown links before moving: {references}"));
+            }
+            Migrated::KeptRegistered => {
+                report.migration_kept.push(format!(
+                    "{entry}: registered by a Claude slash command or a repository symlink"
+                ));
+            }
+            kept @ (Migrated::KeptPinned | Migrated::KeptReferenced) => {
+                let why = if kept == Migrated::KeptPinned {
+                    "pinned in .loom/resync-ignore"
+                } else {
+                    "named by a command in .claude/settings.json"
+                };
+                report.migration_kept.push(format!("{entry}: {why}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Install the Loom payload files into `loom_path` (`<workspace>/.loom`): the
 /// README, the rate card, the managed directories and the `defaults/.loom/`
 /// walk, then the executable bits.
@@ -304,7 +423,10 @@ pub fn initialize_workspace_with_mode(
 /// learn what this binary would install, so the two can never drift apart.
 /// Consumer configuration (`config.json`, and the `config/` directory that
 /// [`install_config_dir_files`] installs) and the template-substituted
-/// scaffolding are deliberately not part of it.
+/// and `install_config_dir_files`) and the template-substituted
+/// scaffolding are deliberately not part of it. In linked install mode the
+/// consumer-owned half runs the same helpers after the payload directories
+/// have become symlinks (`linked::consumer`, #16399).
 fn install_payload_files(
     workspace: &Path,
     defaults: &Path,
@@ -952,7 +1074,7 @@ const LOOM_TREE_SCAFFOLDED_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md"];
 /// `scripts/install/manifest.sh::_emit_installed_files_manifest`. Keeping the
 /// two in step is what lets the copy walk and the manifest walk be compared as
 /// sets (issue #9123); a name excluded here must be excluded there.
-fn is_transient_artifact(name: &str) -> bool {
+pub(crate) fn is_transient_artifact(name: &str) -> bool {
     name == ".DS_Store" || name.ends_with(".log") || name.ends_with(".sock")
 }
 
@@ -1105,8 +1227,69 @@ fn assert_loom_payload_tree_complete(defaults: &Path, loom_path: &Path) -> Resul
     ))
 }
 
+/// `path` is itself a symlink. `symlink_metadata` is lstat, so this is true for
+/// a dangling link too, and the link's target is never consulted.
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `path` is a symlink that must not be written through (#16390): it dangles,
+/// loops, or resolves outside the repository that holds it. A link resolving
+/// to a path **inside** the same repo (`.claude/commands ->
+/// ../.agents/commands`, #11426) is a supported layout: writing through it
+/// lands in the consumer's own tree, so it is not "linked out". The repo is the
+/// nearest ancestor holding `.git`; with none found the link counts as linked
+/// out (the safe answer).
+pub(crate) fn is_linked_out(path: &Path) -> bool {
+    if !is_symlink(path) {
+        return false;
+    }
+    let Ok(real) = fs::canonicalize(path) else {
+        return true;
+    };
+    let Some(parent) = path.parent().and_then(|p| fs::canonicalize(p).ok()) else {
+        return true;
+    };
+    let Some(root) = parent.ancestors().find(|a| a.join(".git").exists()) else {
+        return true;
+    };
+    !(real.starts_with(root) && !real.starts_with(root.join(".git")))
+}
+
+/// The first component from `root` down to `path` (inclusive) that is a
+/// link-out symlink ([`is_linked_out`]), or `None` when none is. `root` and everything above it are never
+/// consulted: a workspace reached through, say, a `/tmp` symlink is not a
+/// linked install. `path` not lying under `root` yields `None`.
+pub(crate) fn first_symlink_under(root: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut cur = root.to_path_buf();
+    rel.components().find_map(|component| {
+        cur.push(component);
+        is_linked_out(&cur).then_some(cur.clone())
+    })
+}
+
+/// Some component from `root` down to `path` (inclusive) is a symlink — see
+/// [`first_symlink_under`].
+pub(crate) fn has_symlink_ancestor_under(root: &Path, path: &Path) -> bool {
+    first_symlink_under(root, path).is_some()
+}
+
+/// Record a linked managed directory in `report.linked`, once per path.
+pub(crate) fn record_linked(report: &mut InitReport, path: impl Into<String>) {
+    let path = path.into();
+    if !report.linked.contains(&path) {
+        report.linked.push(path);
+    }
+}
+
 /// Sync a managed directory: clean stale **Loom-owned** files on reinstall,
 /// then copy fresh from defaults.
+///
+/// Linked install mode (#16390): when `dst` is a symlink the directory
+/// belongs to whatever tree the link points at — a shared, immutable host
+/// install — so nothing here cleans, copies or verifies through it. The
+/// directory is reported in [`InitReport::linked`] instead.
 ///
 /// The clean step is ownership-gated (issue #5971) — see
 /// [`file_ops::clean_managed_dir`]. Repo-owned content living inside a managed
@@ -1129,6 +1312,10 @@ fn sync_managed_dir(
     let src = defaults.join(dir_name);
     let dst = loom_path.join(dir_name);
     let report_prefix = format!(".loom/{dir_name}");
+    if is_linked_out(&dst) {
+        record_linked(report, report_prefix);
+        return Ok(());
+    }
     if src.exists() {
         if is_reinstall {
             clean_managed_dir(&src, &dst, &report_prefix, ownership, report)
@@ -1166,6 +1353,11 @@ fn find_missing_files(src: &Path, dst: &Path) -> Vec<String> {
 }
 
 fn collect_missing_files(src: &Path, dst: &Path, prefix: &str, out: &mut Vec<String>) {
+    // A linked directory (#16390) is skipped by the copy on purpose, so its
+    // absence of payload is not a missing file — a dangling link included.
+    if is_linked_out(dst) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(src) else {
         return;
     };
@@ -1196,13 +1388,23 @@ fn collect_missing_files(src: &Path, dst: &Path, prefix: &str, out: &mut Vec<Str
 /// While `fs::copy` preserves permissions on Unix, some git configurations
 /// or filesystem operations may strip the execute bit. This ensures all
 /// shell scripts remain executable regardless of how they were copied.
+///
+/// A symlinked directory or a symlink entry is never followed (#16390):
+/// `set_permissions` through a link would flip mode bits inside the linked
+/// host install.
 fn make_shell_scripts_executable(dir: &Path) {
+    if is_linked_out(dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if let Ok(ft) = entry.file_type() {
+            if ft.is_symlink() {
+                continue;
+            }
             if ft.is_dir() {
                 make_shell_scripts_executable(&path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("sh") {
@@ -1265,16 +1467,11 @@ mod credential_class_tests;
 #[cfg(test)]
 mod resync_surface_parity_tests;
 
-// #9123 tests live in their own file rather than in `tests.rs`: that module is
-// over the `scripts/check-file-size-budget.sh` threshold and frozen at its
-// recorded size, so additions go to a sibling module.
+// #9123 tests live in their own file rather than in `tests.rs`.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod loom_payload_tree_tests;
-// Session-mode init tests live in their own file rather than in `tests.rs`:
-// that file is frozen at its current size by the file-size ratchet
-// (.loom/docs/file-size-policy.md), and a sibling module is the remedy the
-// policy names first.
+// Session-mode init tests live in their own file rather than in `tests.rs`.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod session_mode_init_tests;
@@ -1282,8 +1479,8 @@ mod session_mode_init_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod payload_tests;
-// #9129: the `defaults/config/` install step, in its own file for the same
-// file-size-ratchet reason as the modules above.
+// #9129: the `defaults/config/` install step, in its own file like the modules
+// above.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod config_dir_tests;

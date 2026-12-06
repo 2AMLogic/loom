@@ -20,9 +20,9 @@ name: Version Bump on Merge
 # `package.json`, `mcp-loom/package.json`, `Cargo.toml`,
 # `VERSION`, `.loom/install-metadata.json` if present, plus the derived
 # `Cargo.lock` / `mcp-loom/package-lock.json`), so the `paths:` filter below
-# (`defaults/**` plus the two workspace crates that compile into the release
-# binaries, `loom-daemon/**` and `loom-api/**` — #13452; both inherit
-# `version.workspace = true`, so a bump touches nothing under them) can never
+# (`defaults/**` plus the workspace crate that compiles into the release
+# binary, `loom-daemon/**` — #13452; it inherits
+# `version.workspace = true`, so a bump touches nothing under it) can never
 # see its own push and re-trigger a loop. Do NOT add
 # an extra guard for that -- a naive one (e.g. skipping when the pusher is
 # this workflow's own bot identity) would also suppress a legitimate human
@@ -41,12 +41,16 @@ name: Version Bump on Merge
 # and event_name push / schedule / workflow_dispatch. No secret is read here.
 # There is no fallback to a direct push: a refusal fails the run red.
 #
-# Two jobs, because every step of a job holding `id-token: write` can mint a
+# Three jobs, because every step of a job holding `id-token: write` can mint a
 # token for that audience (PR review of 2AMLogic/2am#4621). `bump-version`
 # needs the toolchain actions (cargo and npm regenerate the lockfiles) and
 # gets no id-token; `publish` has `id-token: write` and runs NO action at all,
 # only its own shell: it clones main with plain git, re-runs the cadence gate,
-# applies the computed bump and calls the publisher.
+# applies the computed bump and calls the publisher; `notify-failure` (#16320)
+# runs only when `bump-version` or `publish` fails (`if: failure()`), has its
+# own `issues: write` + `actions: read` permissions and NO `id-token`, and
+# invokes `scripts/version-bump-notify-failure.sh` to open or update one
+# deduplicated tracking issue per failure streak.
 #
 # Releasing is not this workflow's job (#10826): a version in a bump commit is
 # released only if that commit, or a later `main` commit carrying the same
@@ -59,16 +63,17 @@ name: Version Bump on Merge
 # every `defaults/` merge cut a version (52 bumps, ~955 workflow runs in one
 # day), each bump commit its own `main` CI run plus a release. Now merges
 # inside the window just accumulate, unreleased; scripts/version-bump-gate.sh
-# decides, from local git history only (no forge calls: this workflow makes
-# no `gh` call at all and is off the bypass ledger), whether this run bumps:
+# decides, from local git history only (no forge calls on the normal path;
+# failure notification is delegated to `scripts/version-bump-notify-failure.sh`
+# so this workflow file stays off the bypass ledger), whether this run bumps:
 #   push              bump if the window has elapsed, else `deferred:` (exit 0)
 #   schedule (hourly) the catch-up for a quiet day: bump if the window has
 #                     elapsed AND a release path changed since the last bump
 #   workflow_dispatch `force: true` + `reason` skips the window (operator
 #                     hotfix path, e.g. a fix a `loom_min_version` floor needs
 #                     now); the reason and actor are recorded in the commit
-# Every path still requires an unreleased change under defaults/,
-# loom-daemon/ or loom-api/ (the gate's RELEASE_PATHS; #13452), so no no-op
+# Every path still requires an unreleased change under defaults/
+# or loom-daemon/ (the gate's RELEASE_PATHS; #13452), so no no-op
 # version is ever cut. The gate runs before any toolchain setup, so a
 # deferred run costs seconds.
 
@@ -78,7 +83,6 @@ on:
     paths:
       - "defaults/**"
       - "loom-daemon/**"
-      - "loom-api/**"
   # Hourly, not daily: against a 24 h window that started at an arbitrary
   # time, a once-a-day cron can push the catch-up out to ~48 h. Hourly bounds
   # the worst case at RELEASE_MIN_INTERVAL + ~1 h (+ GitHub's own schedule
@@ -95,6 +99,11 @@ on:
         description: "Why the bump is forced (required with force; recorded in the bump commit)"
         type: string
         default: ""
+      level:
+        description: "patch (the default), or minor for a forced X.(Y+1).0 release; minor needs force, and the fleet publisher must list the version (2am github-write minor_releases)"
+        type: choice
+        options: [patch, minor]
+        default: patch
 
 # Serialize runs instead of racing them -- deliberately NOT cancel-in-progress:
 # a queued run re-checks the gate against whatever `main` looks like when it
@@ -190,11 +199,25 @@ jobs:
       # regenerate the lockfiles, which is why the toolchain actions are
       # here and not in the publish job). Nothing is committed: the
       # publisher builds the commit from the files.
+      # LEVEL is a choice input (patch|minor) and reaches the shell only
+      # through env:, like inputs.reason. minor is a forced dispatch only: the
+      # push and schedule paths always cut a patch. The publisher refuses any
+      # minor step it does not list (2am github-write LOOM_MINOR_RELEASES), so
+      # this input cannot cut a release the publisher has not been widened for.
       - name: Compute the version bump (no commit, no push)
         id: bump
         if: steps.gate.outputs.decision == 'bump'
+        env:
+          LEVEL: ${{ github.event_name == 'workflow_dispatch' && inputs.level || 'patch' }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}
         run: |
           set -euo pipefail
+
+          case "$LEVEL" in
+            patch) ;;
+            minor) [ "$FORCE" = "true" ] || { echo "ERROR: level=minor needs force=true (a minor release is an operator-forced dispatch)." >&2; exit 1; } ;;
+            *) echo "ERROR: level must be patch or minor (got '$LEVEL')." >&2; exit 1 ;;
+          esac
 
           # The only paths the publisher accepts; .loom/install-metadata.json
           # only where it exists (version.sh skips it otherwise).
@@ -210,7 +233,7 @@ jobs:
             exit 1
           fi
 
-          ./scripts/version.sh bump patch
+          ./scripts/version.sh bump "$LEVEL"
           version="$(./scripts/version.sh show)"
 
           # The bump may change version files and nothing else: anything
@@ -405,3 +428,34 @@ jobs:
           done
 
           die "no publish after $attempts attempts -- main kept moving or the publisher kept failing"
+
+  # Raises a single deduplicated tracking issue when `bump-version` or
+  # `publish` fails, so a broken bump pipeline cannot fail silently all day
+  # (#16320). Separate from `publish` so the OIDC-holding job keeps its
+  # minimal, action-free surface: this job has NO `id-token` and NO
+  # `contents: write`. On deferred/nothing/green/cancelled runs `failure()`
+  # is false and this job is skipped at zero cost.
+  notify-failure:
+    name: Notify on version bump failure
+    needs: [bump-version, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/version-bump-notify-failure.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Open or update failure tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/version-bump-notify-failure.sh

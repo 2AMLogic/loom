@@ -6,9 +6,8 @@
 //! `crate::auto_update::pause_roll`, so the only drain that reaches a deadline
 //! here is an operator drain, and its deadline always holds dispatch paused.
 //!
-//! Moved out of `ipc.rs` because that file is over
-//! `.loom/docs/file-size-policy.md`'s threshold and frozen. Re-exported from
-//! `crate::ipc` verbatim, so every existing caller is unchanged.
+//! Moved out of `ipc.rs`. Re-exported from `crate::ipc` verbatim, so every
+//! existing caller is unchanged.
 
 use super::evaluate_drain_tick;
 use super::{
@@ -336,10 +335,8 @@ pub fn list_in_flight_sweeps(
     workspace_pool: &Arc<WorkspacePool>,
     fallback_root: &Path,
 ) -> Vec<String> {
-    let workspace_registry =
-        crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
     let mut out = Vec::new();
-    for root in &workspace_registry.effective_roots(fallback_root) {
+    for root in &crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root) {
         let registry = workspace_pool.get_or_provision(root);
         let sr = registry
             .lock()

@@ -4,10 +4,8 @@
 //! whether a reap whose sweep DID produce a PR seeds the #4123 dispatch
 //! guard's open-PR memo.
 //!
-//! Moved verbatim out of the sibling `tests.rs` — that file is over the
-//! file-size ratchet's 1000-line threshold and therefore frozen at its current
-//! size (`.loom/docs/file-size-policy.md`), so new tests in this family land
-//! here instead of growing it.
+//! Moved verbatim out of the sibling `tests.rs`, so new tests in this family
+//! land here instead of growing it.
 
 use super::*;
 use crate::sweep_registry::test_support::*;
@@ -47,26 +45,13 @@ fn reap_restores_label_for_orphaned_clean_exit_without_pr() {
     let sweep_id = "sweep-issue-77-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(77),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(77),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None, // no PR produced -> recoverable claim
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        // pr_number: None — no PR produced -> recoverable claim.
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(77),
+            2_147_483_640, // ~i32::MAX, almost certainly dead
+            registry.compute_log_path(77),
+        ),
     );
 
     // No checkpoint file exists -> Exited branch -> orphaned-claim recovery.
@@ -140,24 +125,13 @@ fn reap_seeds_open_pr_memo_when_pr_produced_without_checkpoint() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(8170),
-            pid: std::process::id(),
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(8170),
-            idempotency_key: None,
             started_at: Utc::now() - chrono::Duration::seconds(600),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(8170),
+                std::process::id(),
+                registry.compute_log_path(8170),
+            )
         },
     );
 
@@ -350,27 +324,17 @@ fn reap_clean_exit_that_produced_a_pr(registry: &mut SweepRegistry, issue: u32, 
     let sweep_id = format!("sweep-issue-{issue}-clean-exit");
     registry.entries.insert(
         sweep_id.clone(),
+        // pr_number: None — production never populates this, see #8355.
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             // In the past so the checkpoint written below has an mtime inside
             // this run's window (#4009's `checkpoint_written_by_run` guard).
             started_at: Utc::now() - chrono::Duration::seconds(600),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None, // production never populates this — see #8355
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                pid,
+                registry.compute_log_path(issue),
+            )
         },
     );
     // Retain the handle (mirrors `dispatch()`'s `self.children.insert`) so
@@ -597,25 +561,15 @@ fn cancel_restores_label_when_no_pr_produced() {
     let sweep_id = "sweep-issue-88-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
+        // pr_number: None — no PR produced -> recoverable claim.
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(88),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None, // no PR produced -> recoverable claim
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640, // ~i32::MAX, almost certainly dead
+                registry.compute_log_path(88),
+            )
         },
     );
 
@@ -665,24 +619,15 @@ fn cancel_does_not_restore_label_when_pr_produced() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(99),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: Some(456), // PR opened -> must NOT reset the label
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            // PR opened -> must NOT reset the label
+            pr_number: Some(456),
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(99),
+            )
         },
     );
 
@@ -731,24 +676,13 @@ fn cancel_prset_does_not_restore_label() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(0),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(0),
+            )
         },
     );
 
@@ -798,6 +732,54 @@ fn reap_with_checkpoint_and_open_pr_keeps_the_claim_and_still_resumes() {
     assert!(resumed.is_some(), "the crash resume still dispatches without `loom:issue`");
     assert_ne!(resumed.unwrap(), "sweep-issue-11852-crashed");
     std::env::remove_var("LOOM_REPO");
+}
+
+#[test]
+#[serial]
+fn reap_liveness_resume_steps_down_only_for_an_enabled_model_limit() {
+    let _repo = crate::env_test_support::EnvGuard::set("LOOM_REPO", "rjwalters/loom");
+    for (enabled, log, expected_model) in [
+        (true, "You've hit your Fable limit.\n", Some("opus")),
+        (false, "You've hit your Fable limit.\n", None),
+        (true, "segfault\n", None),
+    ] {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path();
+        let issue = 14443;
+        let (mut reg, _) = open_pr_guard_registry(ws, "14472", 0, false);
+        write_config(
+            ws,
+            &serde_json::json!({
+                "autonomous": {"model": "fable", "modelFallback": {
+                    "enabled": enabled, "chain": ["fable", "opus", "sonnet"]
+                }}
+            })
+            .to_string(),
+        );
+        let argv_log = ws.join("resume-argv.log");
+        std::fs::write(
+            reg.config.spawn_bin.as_ref().unwrap(),
+            format!(
+                "#!/bin/sh\n{{ printf 'arg: %s\\n' \"$@\"; printf 'recorded\\n'; }} > '{}'\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        write_checkpoint(&reg, issue, "builder-done");
+        let dead = insert_dead_running_with_log(&mut reg, issue, 0, "unknown", log);
+        reg.entries.get_mut(&dead).unwrap().model = Some("fable".into());
+
+        assert!(reg.reap_liveness() >= 1, "the read path must reap the dead child");
+        let resumed = running_issue_sweep_id(&reg, issue).expect("the open PR must resume");
+        assert_ne!(resumed, dead);
+        let argv = assert_child_wrote(&argv_log, "recorded\n");
+        let model = argv
+            .lines()
+            .skip_while(|line| *line != "arg: --model")
+            .nth(1)
+            .and_then(|line| line.strip_prefix("arg: "));
+        assert_eq!(model, expected_model, "fallback enabled={enabled}, exit log: {log:?}");
+    }
 }
 
 /// The guard on #11852: the same crash with no open PR (pre-PR phase, empty

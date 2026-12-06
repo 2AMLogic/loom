@@ -43,9 +43,10 @@ pub struct ContainmentSignal {
     /// The containment SHAPE this dispatch used, from the marker's
     /// `containment=<kind>` token (issue #8403): `claude-ephemeral` for
     /// `spawn-claude.sh`'s per-sweep container, `native-ephemeral` for a
-    /// Pi/OpenCode worker's. `None` for a marker written before the token
-    /// existed — a containerized dispatch whose shape is simply unrecorded,
-    /// never a claim that it was uncontained.
+    /// Pi/OpenCode worker's, `claude-session` / `opencode-session` for a
+    /// per-seat step (#14371 / #14370). `None` for a marker written before the
+    /// token existed — a containerized dispatch whose shape is simply
+    /// unrecorded, never a claim that it was uncontained.
     pub kind: Option<String>,
 }
 
@@ -152,7 +153,7 @@ mod tests {
     #[test]
     fn container_marker_with_limits_parses_both_axes() {
         let log = "==== loom-daemon dispatch: sweep_id=sweep-issue-3-0 issue=3 ====\n\
-                   # LOOM_DISPATCH_MODE mode=container image=ghcr.io/rjwalters/loom-worker:latest cpus=6 memory=4096m\n";
+                   # LOOM_DISPATCH_MODE mode=container image=ghcr.io/2amlogic/loom-worker:latest cpus=6 memory=4096m\n";
         let sig = parse_containment_after(log, "sweep_id=sweep-issue-3-0");
         assert!(sig.containerized);
         assert_eq!(sig.cpus.as_deref(), Some("6"));

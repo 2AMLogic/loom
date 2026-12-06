@@ -34,7 +34,7 @@ fn summary(rows: Vec<(u32, QueueDisposition)>) -> WorkFinderTickSummary {
         "at": "2026-10-04T12:00:00Z", "max_concurrent": 2, "seen": 0,
         "dispatched": 0, "skipped_labeled": 0, "skipped_in_flight": 0,
         "skipped_quarantined": 0, "skipped_pr_open": 0,
-        "skipped_peer_claim": 0, "skipped_backoff": 0,
+        "skipped_backoff": 0,
         "deferred_capacity": 0, "deferred_ramp_cap": 0, "errors": 0,
         "halted": false
     }))
@@ -267,6 +267,7 @@ fn gate_only(gate: Vec<(String, Vec<GateRow>)>) -> RoleObservation {
     RoleObservation {
         journal: None,
         gate,
+        failed: QueueReadFailures::default(),
     }
 }
 
@@ -294,6 +295,7 @@ fn journal(entries: Vec<JournalEntry>) -> RoleObservation {
             "loom:review-requested".to_string(),
             vec![row(1, &[]), row(2, &[]), row(3, &[])],
         )],
+        failed: QueueReadFailures::default(),
     }
 }
 
@@ -338,6 +340,7 @@ fn a_fallback_only_queue_is_recorded_though_the_gate_saw_nothing() {
             read: true,
         }),
         gate: vec![("loom:review-requested".to_string(), vec![])],
+        failed: QueueReadFailures::default(),
     };
     let r = role_record(tick("judge"), RoleTickResult::Success, obs, "o/r", &[]);
     assert_eq!(r.candidates.len(), 1);
@@ -444,6 +447,7 @@ fn curator_candidates_come_from_its_listings() {
             read: true,
         }),
         gate: vec![],
+        failed: QueueReadFailures::default(),
     };
     let r = role_record(tick("curator"), RoleTickResult::Success, obs, "o/r", &[]);
     assert_eq!(r.candidate_source, "listing");
@@ -543,6 +547,7 @@ fn an_unread_journal_leaves_decisions_unobserved() {
             read: false,
         }),
         gate: gate.clone(),
+        failed: QueueReadFailures::default(),
     };
     let r = role_record(tick("judge"), RoleTickResult::Success, unread, "o/r", &[]);
     assert_eq!(r.candidate_source, "gate_listing");
@@ -557,6 +562,7 @@ fn an_unread_journal_leaves_decisions_unobserved() {
             read: true,
         }),
         gate,
+        failed: QueueReadFailures::default(),
     };
     let r = role_record(tick("judge"), RoleTickResult::Success, observed, "o/r", &[]);
     assert!(r.decisions_observed);
@@ -738,6 +744,10 @@ fn item_draw_record_carries_terms_age_source_and_exclusion_counts() {
             send_back: false,
             story_points: None,
             hold_auth: None,
+            pr_review: false,
+            operator_hold_issue: None,
+            inputs: None,
+            second_review: None,
         },
         step: Step::Judge,
         terms: weight_terms(

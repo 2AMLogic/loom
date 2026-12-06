@@ -10,9 +10,8 @@
 //! ingestion's derived data does not cover).
 //!
 //! They are gathered into one **flattened** enum, exactly as
-//! [`super::script_ports`] is and for the same second reason: `main.rs` is over
-//! `.loom/docs/file-size-policy.md`'s threshold and frozen, so a subcommand
-//! that costs it a variant-with-args each time cannot be added at all.
+//! [`super::script_ports`] is and for the same second reason: a subcommand
+//! that costs `main.rs` a variant-with-args each time is not worth adding.
 //! Flattening keeps every subcommand top-level on the CLI (`loom-daemon usage`,
 //! `loom-daemon ingest-transcripts` — neither gains a `telemetry` prefix) while
 //! `main.rs` holds a single variant and a single dispatch arm for the family.
@@ -26,25 +25,28 @@ use anyhow::Result;
 
 use crate::script_helpers;
 
-#[path = "curation_complete.rs"]
-mod curation_complete;
+use super::CurationCompleteArgs;
 #[path = "record_rework.rs"]
 mod record_rework;
 #[path = "telemetry_export.rs"]
 mod telemetry_export;
 #[path = "telemetry_fixture.rs"]
 mod telemetry_fixture;
+#[path = "telemetry_hold_transitions.rs"]
+pub(crate) mod telemetry_hold_transitions;
 #[path = "telemetry_join.rs"]
 mod telemetry_join;
 #[path = "telemetry_live.rs"]
 mod telemetry_live;
 #[path = "telemetry_overhead.rs"]
 mod telemetry_overhead;
+#[path = "telemetry_query.rs"]
+mod telemetry_query;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum TelemetryCommand {
     /// Journal one Curator completion before applying curated labels.
-    CurationComplete(curation_complete::CurationCompleteArgs),
+    CurationComplete(CurationCompleteArgs),
     /// Plan or explicitly execute two bounded Pi/OpenCode GLM smoke runs.
     TelemetryLiveCanary(telemetry_live::LiveArgs),
     /// Write deterministic synthetic telemetry and an independent-query manifest.
@@ -58,6 +60,17 @@ pub(crate) enum TelemetryCommand {
     /// file, send one `host.export` probe, and read it back requiring
     /// `host.id == harness.ingest.principal == <host>`.
     TelemetryJoin(telemetry_join::JoinArgs),
+    /// Query `hold.transition` records from the telemetry store for a date
+    /// range across repos (Issue #14094): per-repo counts with a Champion
+    /// merge-risk self-release confidence breakout, through the
+    /// telemetry-reader. Fails closed on an unset or unreachable reader.
+    TelemetryHoldTransitions(telemetry_hold_transitions::HoldTransitionsArgs),
+    /// Run one read-only SQL statement through the telemetry-reader (Issue
+    /// #16173): `--sql`/`--sql-file`, bound `--param NAME=VALUE`, and the
+    /// reader's credential from an owner-only headers file, never argv.
+    /// Prints the response body; fails closed on an unset reader or a
+    /// refused headers file.
+    TelemetryQuery(telemetry_query::QueryArgs),
     /// Report transport capabilities of this installed binary without reading configuration.
     TelemetryCapabilities {
         /// Fail when this artifact cannot export OTLP.
@@ -136,8 +149,8 @@ pub(crate) enum TelemetryCommand {
     ///
     /// The Pi sibling of `opencode-usage`/`codex-usage` (backfill, and
     /// verifying what a sweep's `tokens_by_model` carries). Read-only — the
-    /// reader opens only `.loom/logs/sweep-issue-<N>.log` / `role-<role>.log`,
-    /// never Pi's agent directory or its `auth.json`.
+    /// reader opens only `.loom/logs/sweep-issue-<N>.log` / `role-<role>.log` /
+    /// `step-<role>-<item>.log`, never Pi's agent directory or its `auth.json`.
     PiUsage(super::pi_usage_cli::PiUsageArgs),
 
     /// Roll raw Claude Code transcripts into a verified, incremental
@@ -173,6 +186,8 @@ impl TelemetryCommand {
             TelemetryCommand::TelemetryOverhead(args) => args.run(),
             TelemetryCommand::TelemetryExport(args) => args.run().await,
             TelemetryCommand::TelemetryJoin(args) => args.run().await,
+            TelemetryCommand::TelemetryHoldTransitions(args) => args.run(),
+            TelemetryCommand::TelemetryQuery(args) => args.run(),
             // The OTLP exporter is compiled unconditionally (#10700), so
             // `otlp` is always `true` and `--require-otlp` always passes. The
             // flag stays so build/roll probes (`daemon-build.sh`,

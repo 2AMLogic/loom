@@ -5,15 +5,15 @@
 //!
 //! | Effect | Applied here as |
 //! |---|---|
-//! | `Advance` | the item's local history and cooldowns are dropped; so is every peer copy in this host's view, and every peer is told to drop its own (a zero-length `StepCooldownArmed` for **every** step of the item, whoever armed it); a Champion verdict also removes its step's forge ladder |
-//! | `Landed` | the same, plus the #11853 landed cooldown on the issue (fleet-wide, every consumer) and a 24 h Builder cooldown on `(item, builder)` |
-//! | `Cooldown` | the window, broadcast |
-//! | `FastFailLadder` (Builder steps only) | [`SweepRegistry::charge_fast_failure`] (the #11854 ladder and park), and the ladder's window mirrored onto `(item, step)` and broadcast |
-//! | `FastFailWindow` (every other step: PR steps, Curator, Champion promotion) | the ledger's own doubling window, broadcast; **no** forge write: the park's release restores `loom:issue`, which is only right for an issue Builder was building (#11969) |
-//! | `ForgeLadder` | the next rung written to the item's body ([`reeval_ladder::record`]), its due time mirrored locally (capped at 24 h) and broadcast. When the write fails, that rung's window is held locally (persisted, restored on restart) and broadcast, and the run counts toward the repeat cap (#12516) |
-//! | `Redraw` | counted; a second in a row on the pair arms the ledger's doubling refusal cooldown, broadcast (#11969) |
-//! | `Reclassify` | nothing for the first; a second identical state refusal in a row arms the ledger's doubling refusal cooldown, broadcast. Not a repeat-cap run |
-//! | `Uncharged` (a provider-exhausted launch, #13966) | nothing: no window, no streak, no run |
+//! | `Advance` | the item's local history and cooldowns are dropped; a Champion verdict also removes its step's forge ladder |
+//! | `Landed` | the same, plus the #11853 landed cooldown on the issue and a 24 h Builder cooldown on `(item, builder)` |
+//! | `Cooldown` | the window |
+//! | `FastFailLadder` (Builder steps only) | [`SweepRegistry::charge_fast_failure`] (the #11854 ladder and park), and the ladder's window mirrored onto `(item, step)`. A `memory_ceiling` failure (#16273) takes it however long it ran, under its class `memory-ceiling: MemoryMax=…, peak=…`, and the park comment names both |
+//! | `FastFailWindow` (every other step: PR steps, Curator, Champion promotion) | the ledger's own doubling window; **no** forge write: the park's release restores `loom:issue`, which is only right for an issue Builder was building (#11969) |
+//! | `ForgeLadder` | the next rung written to the item's body ([`reeval_ladder::record`]), its due time mirrored locally (capped at 24 h). When the write fails, that rung's window is held locally (persisted, restored on restart) and the run counts toward the repeat cap (#12516) |
+//! | `Redraw` | counted; a second in a row on the pair arms the ledger's doubling refusal cooldown, host-local (#11909, #11969) |
+//! | `Reclassify` | nothing for the first; a second identical state refusal in a row arms the ledger's doubling refusal cooldown, host-local, not broadcast (#11909). Not a repeat-cap run |
+//! | `Uncharged` (a launch its provider refused: exhausted #13966, rate-limited #16599) | nothing: no window, no streak, no run |
 //! | `Failed` (slow) | counted toward the repeat cap |
 //!
 //! A Builder step that arms the repeat cap also gets one marked comment on
@@ -23,31 +23,35 @@
 //! [`SweepRegistry::note_builder_step_noop`]). The ledger's own history
 //! cannot bound a promote / Builder-no-op cycle: Champion's promotion is a
 //! verdict, and a verdict clears every step's history and cooldown on the
-//! item. The hold's streak lives outside the ledger, is counted across the
-//! fleet, and survives the promotion (the fingerprint ignores the
+//! item. The hold's streak lives outside the ledger, is counted on this host, and survives the promotion (the fingerprint ignores the
 //! `loom:curated` / `loom:issue` lane churn), so the third no-op on an
 //! unchanged issue parks it on `loom:blocked` + a `no-op hold` park record,
 //! which the step draw passes (`Blocked`) until its fingerprint changes.
+//!
+//! #16802: a Builder attempt that ran on the GLM route and failed also counts
+//! toward the issue's streak of such failures
+//! ([`crate::step_dispatch::glm_escalation`]), whatever its effect above —
+//! a provider refusal the ledger charges nothing still counts. From the
+//! second failure the issue's next Builder draw is pinned to Codex; a draw
+//! that finds no Codex seat is refused `codex_unavailable`, which cools the
+//! pair for the refusal cooldown like a pool gate, never the doubling
+//! admission streak.
 //!
 //! The ledger's runs and windows are mirrored to [`STEP_LEDGER_FILE`] in the
 //! workspace's logs directory after every change and reloaded when the
 //! registry is built (#12251), so a restart or roll keeps the repeat cap's
 //! history and this host's own windows.
 //!
-//! Whenever the repeat cap arms, its window is broadcast like any other,
-//! except a refusal's: a pool gate or a claim race is this host's own, so a
-//! `Refused` outcome's window stays local (#11909).
-//! Nothing broadcast is longer than 24 h: the peer receiver caps it too.
 
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use super::{host_identity, SweepRegistry, LANDED_COOLDOWN};
+use super::{SweepRegistry, LANDED_COOLDOWN};
 
 /// The ledger's durable part in the workspace's logs directory (#12251).
 pub const STEP_LEDGER_FILE: &str = "step-ledger.json";
-use crate::peer_claims::{self, ClaimAd};
 use crate::step_dispatch::outcome_ledger::{
     CooldownCause, Effect, LedgerCounters, OutcomeClass, PersistedPair, Recorded, StepCooldowns,
     StepOutcome,
@@ -70,6 +74,21 @@ pub struct StepRun {
     /// The reaper's failure class, when it has one; the outcome's reason
     /// otherwise.
     pub failure_class: Option<String>,
+    /// How the attempt ended and where its output is (#15413); `None` for a
+    /// run the daemon has no process evidence for (a spawn-time refusal).
+    pub attempt: Option<super::step_spawn::ended::AttemptEvidence>,
+    /// #16802: the issue inputs a step that may count as a failed GLM-route
+    /// Builder attempt ran against, read with the registry lock released;
+    /// `None` for every other run.
+    pub inputs: Option<crate::step_dispatch::glm_escalation::Inputs>,
+}
+
+impl StepRun {
+    /// The route the attempt ran on, when its launch reported one (#16802).
+    #[must_use]
+    pub fn runtime(&self) -> Option<&str> {
+        self.attempt.as_ref().and_then(|a| a.runtime.as_deref())
+    }
 }
 
 impl SweepRegistry {
@@ -85,6 +104,21 @@ impl SweepRegistry {
         let rec = self
             .step_ledger
             .record(item, step, &run.outcome, run.ran_for, now);
+        if let Some(inputs) = &run.inputs {
+            // #16802: a failed GLM-route Builder attempt counts toward the
+            // issue's Codex pin.
+            self.step_ledger
+                .note_glm_failure(item, step, run.runtime(), &run.outcome, inputs);
+            log::info!(
+                "step_ledger: #{item} builder step ended {} {} on {}; GLM failure streak {}",
+                run.outcome.class.as_str(),
+                run.outcome.reason,
+                run.runtime().unwrap_or("an unreported runtime"),
+                self.step_ledger
+                    .glm_streak(item)
+                    .map_or(0, |streak| streak.failures)
+            );
+        }
         if step == StepRole::Builder && run.outcome.class == OutcomeClass::Noop {
             self.note_builder_step_noop(item, &run.sweep_id, &run.outcome.reason);
         }
@@ -99,19 +133,15 @@ impl SweepRegistry {
             }
         }
         let champion = step.role_name() == "champion";
-        if matches!(rec.effect, Effect::Advance | Effect::Landed) {
-            self.lift_item_step_cooldowns(item);
-            if champion {
-                if let Err(e) = reeval_ladder::clear(forge, item, step) {
-                    log::warn!("step_ledger: clearing the re-evaluation ladder on #{item}: {e}");
-                }
+        if matches!(rec.effect, Effect::Advance | Effect::Landed) && champion {
+            if let Err(e) = reeval_ladder::clear(forge, item, step) {
+                log::warn!("step_ledger: clearing the re-evaluation ladder on #{item}: {e}");
             }
         }
         let mut capped = rec.repeat_capped;
         match rec.effect {
             Effect::Landed => {
                 self.arm_landed_cooldown(item, LANDED_COOLDOWN);
-                self.broadcast_step_cooldown(item, StepRole::Builder, now);
             }
             Effect::FastFailLadder => {
                 let class = run
@@ -124,15 +154,22 @@ impl SweepRegistry {
                         .arm(item, step, until, CooldownCause::FastFail, now);
                 }
             }
-            Effect::ForgeLadder => match reeval_ladder::record(forge, item, step, now) {
+            Effect::ForgeLadder => match reeval_ladder::record(
+                forge,
+                item,
+                step,
+                now,
+                run.outcome.evaluated_head.as_deref(),
+            ) {
                 Ok(r) => {
+                    // #16798: a PR's rung names the head it was written at.
+                    let head = r.head.as_deref().unwrap_or("-");
                     log::info!(
-                        "step_ledger: #{item} {step} re-evaluation ladder rung {} until {}",
+                        "step_ledger: #{item} {step} re-evaluation ladder rung {} until {} (head {head})",
                         r.rung,
                         r.next
                     );
-                    self.step_ledger
-                        .arm(item, step, r.next, CooldownCause::ForgeLadder, now);
+                    self.step_ledger.mirror_ladder(item, &r, now);
                 }
                 // A failed write (#12516): hold the rung the marker would
                 // have got, locally and across a restart, and count the run
@@ -169,12 +206,6 @@ impl SweepRegistry {
             | Effect::Uncharged
             | Effect::Failed => {}
         }
-        // A refusal is host-local (#11909): this host's exhausted pool or its
-        // claim race says nothing about a peer's, so its cooldown is not
-        // broadcast. Every other window is.
-        if run.outcome.class != OutcomeClass::Refused {
-            self.broadcast_step_cooldown(item, step, now);
-        }
         let cooling_until = self.step_ledger.cooling_until(item, step, now);
         self.persist_step_ledger();
         Recorded {
@@ -187,9 +218,9 @@ impl SweepRegistry {
     /// A Builder step on `item` was refused because the issue's work already
     /// landed (#12251, `work_finder::landed_prefilter::landed_at_spawn`): the
     /// issue's landed cooldown (fleet-wide, every consumer) and a
-    /// [`LANDED_COOLDOWN`] Builder window on `(item, builder)`, broadcast, so
-    /// no host draws the Builder again while Curator decides. Curator's
-    /// verdict on the item lifts the window everywhere, as every verdict does.
+    /// [`LANDED_COOLDOWN`] Builder window on `(item, builder)`, so this host
+    /// does not draw the Builder again while Curator decides. Curator's
+    /// verdict on the item lifts the window, as every verdict does.
     pub fn hold_landed_builder(&mut self, item: u32) {
         let now = Utc::now();
         self.arm_landed_cooldown(item, LANDED_COOLDOWN);
@@ -198,7 +229,6 @@ impl SweepRegistry {
                 .unwrap_or_else(|_| chrono::Duration::hours(6));
         self.step_ledger
             .arm(item, StepRole::Builder, until, CooldownCause::Landed, now);
-        self.broadcast_step_cooldown(item, StepRole::Builder, now);
         self.persist_step_ledger();
     }
 
@@ -277,10 +307,11 @@ impl SweepRegistry {
             return;
         }
         let path = self.step_ledger_path();
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::create_dir_all(self.config.logs_dir())
-            .and_then(|()| std::fs::write(&tmp, &json))
-            .and_then(|()| std::fs::rename(&tmp, &path));
+        let written = crate::fs_util::write_atomic(
+            &path,
+            json.as_bytes(),
+            crate::fs_util::AtomicOpts::default(),
+        );
         match written {
             Ok(()) => self.step_ledger_persisted = json,
             Err(e) => log::debug!("step_ledger: could not persist {}: {e}", path.display()),
@@ -290,8 +321,8 @@ impl SweepRegistry {
     /// Publish `step.item.{N}.ended` for a finished step (#12152): the
     /// step's terminal event on the bus, carrying the ledger's
     /// classification. A step emits no `sweep.issue.{N}.exited`, so this is
-    /// what the narration sink reads to narrate a merged PR's public-feed
-    /// `completion` (`safehouse::step_narrates_completion` decides which ends
+    /// what the safehouse merged-PR reporter reads to report a merged PR
+    /// (`safehouse::reporter::host_merge_hint` decides which ends
     /// qualify). Called once per ended step by the settle pass, never for a
     /// spawn-time refusal (`record_refusal`: no session ran). A no-op without
     /// a bus.
@@ -320,24 +351,21 @@ impl SweepRegistry {
         self.note_noop_for_hold(item, sweep, Some(reason));
     }
 
-    /// The draw's query at `now`: this host's ledger, plus every live peer
-    /// step cooldown for this workspace. The cutover adds the forge ladder's
-    /// due times ([`reeval_ladder::due`]) from the listing's bodies.
+    /// The draw's query at `now`: this host's ledger. The cutover adds the forge
+    /// ladder's due times ([`reeval_ladder::due`]) from the listing's bodies.
     #[must_use]
     pub fn step_cooldowns(&self, now: DateTime<Utc>) -> StepCooldowns {
-        let mut out = self.step_ledger.snapshot(now);
-        if let Some(view) = &self.peer_claims {
-            let repo = peer_claims::repo_slug(&self.config.workspace_root);
-            let view = view
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (item, step, remaining) in view.step_cooldowns_at(&repo, Instant::now()) {
-                if let Ok(d) = chrono::Duration::from_std(remaining) {
-                    out.insert(item, step, now + d);
-                }
-            }
-        }
-        out
+        self.step_ledger.snapshot(now)
+    }
+
+    /// The draw's local cooldowns, with ladder mirrors scoped to the listed PR heads.
+    #[must_use]
+    pub fn step_cooldowns_at_heads(
+        &self,
+        now: DateTime<Utc>,
+        heads: &HashMap<u32, String>,
+    ) -> StepCooldowns {
+        self.step_ledger.snapshot_at_heads(now, heads)
     }
 
     /// The ledger's counters.
@@ -346,54 +374,42 @@ impl SweepRegistry {
         self.step_ledger.counters()
     }
 
+    /// #16802: whether `item`'s streak of failed GLM-route Builder attempts
+    /// reached the threshold, so its next Builder draw asks the forge for the
+    /// issue's inputs ([`Self::resolve_builder_escalation`]).
+    pub(crate) fn builder_escalation_pending(&self, item: u32) -> bool {
+        self.step_ledger.glm_escalation_pending(item)
+    }
+
+    /// #16802: the Codex pin of `item`'s next Builder draw, given the issue's
+    /// inputs `now`: `None` while the streak is under the threshold, or when
+    /// the inputs moved since the last counted failure (the streak is then
+    /// reset, and GLM draws the issue again).
+    pub(crate) fn resolve_builder_escalation(
+        &mut self,
+        item: u32,
+        now: &crate::step_dispatch::glm_escalation::Inputs,
+    ) -> Option<crate::step_dispatch::glm_escalation::Escalation> {
+        let escalation = self.step_ledger.resolve_glm_escalation(item, now);
+        self.persist_step_ledger();
+        escalation
+    }
+
+    /// #16802: the inputs of issue `item`, for the Builder escalation
+    /// decision. A forge read: the callers that can run it with the registry
+    /// lock released.
+    pub(crate) fn step_inputs(
+        &self,
+        item: u32,
+    ) -> Option<crate::step_dispatch::glm_escalation::Inputs> {
+        let (gh_bin, root, slug) = self.open_pr_listing_target()?;
+        Some(crate::step_dispatch::glm_escalation::inputs_at(&gh_bin, &root, &slug, item))
+    }
+
     /// Drop the ledger's lapsed entries (each reaper tick).
     pub fn prune_step_ledger(&mut self) {
         self.step_ledger.prune(Utc::now());
         self.persist_step_ledger();
-    }
-
-    /// A verdict changed `item`'s state: drop every peer copy of its step
-    /// cooldowns from this host's view, and tell every peer to drop theirs,
-    /// for every step, whoever armed it (a zero-length ad lifts it).
-    fn lift_item_step_cooldowns(&self, item: u32) {
-        if let Some(view) = &self.peer_claims {
-            let repo = peer_claims::repo_slug(&self.config.workspace_root);
-            view.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_step_cooldowns(&repo, item);
-        }
-        for step in StepRole::ALL {
-            self.publish_step_cooldown(item, step, Duration::ZERO);
-        }
-    }
-
-    /// Broadcast `(item, step)`'s local window in force at `now`, if any.
-    fn broadcast_step_cooldown(&self, item: u32, step: StepRole, now: DateTime<Utc>) {
-        if let Some(until) = self.step_ledger.cooling_until(item, step, now) {
-            let remaining = (until - now).to_std().unwrap_or_default();
-            self.publish_step_cooldown(item, step, remaining);
-        }
-    }
-
-    /// Send one [`peer_claims::ClaimKind::StepCooldownArmed`] ad (zero lifts
-    /// it), fail-open like every other brake publisher.
-    fn publish_step_cooldown(&self, item: u32, step: StepRole, remaining: Duration) {
-        let Some(tx) = &self.peer_claim_publisher else {
-            return;
-        };
-        let remaining = remaining.min(peer_claims::MAX_PEER_STEP_COOLDOWN);
-        let ad = ClaimAd::step_cooldown_armed(
-            item,
-            step,
-            peer_claims::repo_slug(&self.config.workspace_root),
-            host_identity(),
-            std::process::id(),
-            Utc::now().to_rfc3339(),
-            remaining.as_secs(),
-        );
-        if let Err(e) = tx.try_send(ad) {
-            log::debug!("step_ledger: step cooldown ad for #{item} {step} dropped ({e})");
-        }
     }
 }
 

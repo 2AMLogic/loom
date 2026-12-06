@@ -52,15 +52,30 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 #
 # Owners permitted in an `owner/repo#N` cross-repo reference under defaults/:
-# this repo's own org, the RFC-2606-style placeholders used by the genericized
-# narratives, and the single-letter/obvious stand-ins used by the shell test
-# fixtures ("no"/"nowner" are artifacts of `\n`-escaped fixture strings).
+# the pre-transfer owner (rjwalters — kept for existing cross-references to
+# public repos such as rjwalters/repo and rjwalters/kicad-tools, plus the
+# self-test's clean fixture asserting on `rjwalters/loom#1`), the
+# RFC-2606-style placeholders used by the genericized narratives, and the
+# single-letter/obvious stand-ins used by the shell test fixtures ("no"/
+# "nowner" are artifacts of `\n`-escaped fixture strings).
+#
+# Do NOT add `2AMLogic` here: that org also hosts private repositories, so
+# allowlisting the whole owner would reopen the #6190 leak class. Permit the
+# public Loom repository narrowly in ALLOWED_REPOS below.
 ALLOWED_OWNERS=(
   rjwalters
   example-org
   owner OWNER
   o a no nowner private
   my-org some-owner
+)
+
+# Exact `owner/repo` pairs permitted in an `owner/repo#N` cross-repo reference
+# when the owner itself is not broadly allowlisted: this repo's own public
+# repository under 2AMLogic (#14170 / #14221). Sibling repositories under the
+# same org remain rejected.
+ALLOWED_REPOS=(
+  2AMLogic/loom
 )
 
 # Hosts permitted anywhere in a scanned tree: public services Loom actually
@@ -73,6 +88,7 @@ ALLOWED_HOST_SUFFIXES=(
   test.com t.com
   github.com githubusercontent.com
   anthropic.com claude.com
+  aistudio.google.com
   # `kimi.com` / `moonshot.ai` are Moonshot AI's public endpoints, added with
   # the Kimi Code CLI native harness (#8561): the former hosts the CLI docs
   # `defaults/docs/runtime-model-trials.md` cites, the latter the platform API
@@ -94,6 +110,16 @@ ALLOWED_HOST_SUFFIXES=(
   # Package/source origins the fleet bootstrap plan fetches from (#7814).
   tailscale.com
   sf.net
+)
+
+# Hosts allowed by EXACT match only — no subdomains. `storage.googleapis.com`
+# is Google's public object-storage host, which serves the Antigravity CLI
+# (`agy`) release archive pinned in `defaults/docs/runtime-adapters.md`
+# (#15059). The manifest comes from the updater host. Bucket-style hostnames
+# (`<bucket>.storage.googleapis.com`) can identify an operator's deployment, so
+# it must NOT be a suffix entry.
+ALLOWED_HOSTS_EXACT=(
+  storage.googleapis.com
 )
 
 # Dotted identifiers that are NOT hostnames: config-key paths whose last
@@ -131,11 +157,22 @@ owner_allowed() {
   return 1
 }
 
+repo_allowed() {
+  local repo="$1" a
+  for a in "${ALLOWED_REPOS[@]}"; do
+    [[ "$repo" == "$a" ]] && return 0
+  done
+  return 1
+}
+
 host_allowed() {
   local host s
   host="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   for s in "${ALLOWED_HOST_SUFFIXES[@]}"; do
     [[ "$host" == "$s" || "$host" == *".$s" ]] && return 0
+  done
+  for s in "${ALLOWED_HOSTS_EXACT[@]}"; do
+    [[ "$host" == "$s" ]] && return 0
   done
   return 1
 }
@@ -183,14 +220,15 @@ scan_tree() {
   # 1. Cross-repo issue references: owner/repo#N.
   #    The repo half must end in an alphanumeric so prose like "anti-#4736"
   #    is not read as a reference.
-  local line file lineno ref owner
+  local line file lineno ref owner repo
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     file="${line%%:*}"; line="${line#*:}"
     lineno="${line%%:*}"; ref="${line#*:}"
     owner="${ref%%/*}"
-    if ! owner_allowed "$owner"; then
-      echo "  $file:$lineno: cross-repo reference to a non-allowlisted owner: $ref"
+    repo="${ref%%#*}"
+    if ! owner_allowed "$owner" && ! repo_allowed "$repo"; then
+      echo "  $file:$lineno: cross-repo reference to a non-allowlisted owner/repo: $ref"
       violations=1
     fi
   done < <(scan_matches '[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]*[A-Za-z0-9]#[0-9]+' "$dir")
@@ -239,6 +277,7 @@ if [[ "$SELF_TEST" -eq 1 ]]; then
   cat > "$tmp/clean/docs/a.md" <<'EOF'
 See example-org/tool-repo#202 and rjwalters/loom#1, hosted at dashboard.example.com and configured via `autonomous.ciTelemetry.org` (#8981), a config key, not a host.
 A same-repo ref (#4736) and prose like scheduling/anti-#4736 must not trip this.
+Vendor pricing and model changes are public at https://aistudio.google.com/docs/pricing and https://aistudio.google.com/docs/deprecations.
 EOF
   if scan_tree "$tmp/clean" >/dev/null; then
     echo "self-test: OK — clean fixture (incl. a config-key path ending in a TLD-shaped segment) passes"
@@ -261,6 +300,22 @@ EOF
   else
     echo "self-test: FAIL — dirty fixture was not fully detected. Got:" >&2
     echo "$out" >&2
+    fails=1
+  fi
+
+  # Repo-scoped allowlist (#14221): `2AMLogic/loom#N` is permitted while an
+  # unlisted sibling repository under the same org is still rejected.
+  mkdir -p "$tmp/org-ok/docs" "$tmp/org-bad/docs"
+  printf 'See 2AMLogic/loom#14221 for the rename.\n' > "$tmp/org-ok/docs/loom.md"
+  printf 'See 2AMLogic/example-unlisted-repository#1 for details.\n' > "$tmp/org-bad/docs/sibling.md"
+  org_bad_out="$(scan_tree "$tmp/org-bad" || true)"
+  if scan_tree "$tmp/org-ok" >/dev/null \
+     && ! scan_tree "$tmp/org-bad" >/dev/null \
+     && grep -q '2AMLogic/example-unlisted-repository#1' <<<"$org_bad_out"; then
+    echo "self-test: OK — 2AMLogic/loom#N passes while unlisted 2AMLogic sibling repo fails"
+  else
+    echo "self-test: FAIL — 2AMLogic repo-scoped allowlist did not discriminate. Got:" >&2
+    echo "$org_bad_out" >&2
     fails=1
   fi
 
@@ -309,6 +364,22 @@ EOF
   else
     echo "self-test: FAIL — tracked violation was not detected inside a work tree. Got:" >&2
     echo "$out" >&2
+    fails=1
+  fi
+
+  # Exact-only host (#15059): the bare Google object-storage host passes, a
+  # bucket-specific hostname under it is still rejected.
+  mkdir -p "$tmp/gcs-ok/docs" "$tmp/gcs-bad/docs"
+  printf 'Archive: https://storage.googleapis.com/vendor-public/cli.tar.gz\n' > "$tmp/gcs-ok/docs/a.md"
+  printf 'Archive: https://sample-tenant-bucket.storage.googleapis.com/cli.tar.gz\n' > "$tmp/gcs-bad/docs/a.md"
+  gcs_bad_out="$(scan_tree "$tmp/gcs-bad" || true)"
+  if scan_tree "$tmp/gcs-ok" >/dev/null \
+     && ! scan_tree "$tmp/gcs-bad" >/dev/null \
+     && grep -q 'sample-tenant-bucket.storage.googleapis.com' <<<"$gcs_bad_out"; then
+    echo "self-test: OK — storage.googleapis.com passes while a bucket-specific subdomain fails"
+  else
+    echo "self-test: FAIL — storage.googleapis.com exact-match did not discriminate. Got:" >&2
+    echo "$gcs_bad_out" >&2
     fails=1
   fi
 
@@ -394,7 +465,9 @@ fi
   echo "For daemon code, an operator-specific value belongs in an operator-supplied"
   echo "input (a required flag / an overlay), not a compiled-in default."
   echo ""
-  echo "If an identifier is genuinely public and belongs here, add it to"
-  echo "ALLOWED_OWNERS / ALLOWED_HOST_SUFFIXES at the top of this script."
+  echo "If an identifier is genuinely public and belongs here: prefer adding a"
+  echo "single repository to ALLOWED_REPOS over widening owner-wide"
+  echo "ALLOWED_OWNERS for it; a whole public owner goes in ALLOWED_OWNERS and"
+  echo "a public host in ALLOWED_HOST_SUFFIXES, at the top of this script."
 } >&2
 exit 1

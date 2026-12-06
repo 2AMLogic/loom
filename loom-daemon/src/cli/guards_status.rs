@@ -10,7 +10,7 @@ use anyhow::Result;
 use crate::guards_status::{self, Inputs, DEFAULT_ASK_THRESHOLD};
 
 #[derive(clap::Subcommand)]
-pub(crate) enum GuardsCommand {
+pub enum GuardsCommand {
     /// Show every guard category's effective value and source (env, config or
     /// default), hook wiring in repo and `~/.claude` settings, a per-rule
     /// ask/deny summary of the decision log, and warnings for known
@@ -24,7 +24,7 @@ pub(crate) enum GuardsCommand {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct RemoteExecArgs {
+pub struct RemoteExecArgs {
     /// The Bash command to classify (as the hook masked it).
     #[arg(long, value_name = "COMMAND")]
     for_command: String,
@@ -36,8 +36,9 @@ pub(crate) struct RemoteExecArgs {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct StatusArgs {
-    /// Repository root. Defaults to the current directory.
+pub struct StatusArgs {
+    /// Repository root. Defaults to the Git root of the current directory,
+    /// or the current directory outside a worktree.
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
 
@@ -51,7 +52,7 @@ pub(crate) struct StatusArgs {
 }
 
 impl GuardsCommand {
-    pub(crate) fn run(self) -> Result<()> {
+    pub fn run(self) -> Result<()> {
         match self {
             GuardsCommand::Status(args) => args.run(),
             GuardsCommand::RemoteExec(args) => {
@@ -74,15 +75,18 @@ impl GuardsCommand {
 
 impl StatusArgs {
     fn run(self) -> Result<()> {
+        let directory = self
+            .repo
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let inputs = Inputs {
-            repo_root: self
-                .repo
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from(".")),
+            git_root: crate::session_scratch::repo_root_for(&directory),
+            directory,
             home: std::env::var_os("HOME").map(PathBuf::from),
             now: chrono::Utc::now(),
             ask_threshold: self.ask_threshold,
             log_path: std::env::var_os("LOOM_GUARD_DECISION_LOG_FILE").map(PathBuf::from),
+            inherited_scratch_root: std::env::var_os(crate::session_scratch::ROOT_ENV),
+            scratch_free_gb: None,
         };
         let report = guards_status::collect(&inputs);
         if self.json {

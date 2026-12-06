@@ -309,6 +309,7 @@ fn host_record(raw: &[(&str, f64)]) -> crate::telemetry::kinds::host_status::Hos
         raw: raw.iter().map(|(k, v)| ((*k).to_string(), *v)).collect(),
         filtered: Default::default(),
         volumes: Vec::new(),
+        daemon_rss_bytes: None,
     }
 }
 
@@ -442,6 +443,40 @@ fn spawn_budget_attributes_require_integers_of_at_least_one() {
     let half = spawn_budget_from(Some("4"), None);
     assert!(half.contains_key("loom.host.cpu_budget_cores"));
     assert!(!half.contains_key("loom.host.sweeps_in_flight"));
+}
+
+/// #15013's window at the registry's own child spawn (#16375). [`spawn_child`]
+/// runs `spawn_bin` — a `spawn-claude.sh` a sibling test thread may just have
+/// written — and under plain `cargo test` the kernel refuses to `exec` an
+/// inode that still has writers, which surfaced as a bare `command.spawn()`
+/// failing `ExecutableFileBusy`. Holding the script open for writing stands in
+/// for that sibling's copy of the write fd; the spawn must wait it out, not
+/// report the execution as `spawn_failed`.
+#[test]
+fn spawn_child_waits_out_a_fixture_still_open_for_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("spawn-me.sh");
+    crate::exec_test_support::write_executable(&script, "#!/bin/sh\nexit 0\n");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(writer);
+    });
+    crate::exec_test_support::reset_refused_execs();
+
+    let spawned = spawn_child(&mut Command::new(&script), tmp.path(), "witness");
+    releaser.join().unwrap();
+
+    let mut child =
+        spawned.expect("a script a sibling is still writing must be waited for, not refused");
+    assert!(child.wait().unwrap().success());
+    assert!(
+        crate::exec_test_support::take_refused_execs() >= 1,
+        "the spawn was never refused, so no wait was exercised"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +829,7 @@ mod role_tick_spans {
                 source: crate::runtime_admission::RuntimeSource::RoleConfig,
                 unmet_capabilities: vec!["isolation".into()],
                 reason: "unmet".into(),
+                exhausted_summary_line: None,
             }),
             RoleTickOutcome::ModelRuntimeMismatch(crate::role_runner::ModelRuntimeMismatch {
                 role: "doctor".into(),
@@ -999,6 +1035,99 @@ fn a_begun_phase_with_no_completion_closes_unobserved_at_execution_end() {
     assert!(!attempt.attributes.contains_key(ATTEMPT_WORKED));
 }
 
+/// #14407: a step-dispatched attempt on a non-Claude runtime. The step's end
+/// was observed, so the swept phase and attempt mirror its result and carry the
+/// launch's runtime and engine; a close that observed nothing stays unobserved.
+#[test]
+fn a_swept_step_attempt_mirrors_the_observed_step_end_and_runtime() {
+    let open = |execution: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        std::fs::write(
+            dir.path().join(".loom/config.json"),
+            r#"{"observability":{"enabled":true,"exporter":"otlp","endpoint":"http://127.0.0.1:4318"}}"#,
+        )
+        .unwrap();
+        let span = begin(dir.path(), execution, SpanName::Sweep, TraceAttributes::new()).unwrap();
+        checkpoint_begin_observation(
+            &span.journal,
+            span.context(),
+            None,
+            14407,
+            "builder",
+            None,
+            None,
+            "o/r",
+        )
+        .unwrap();
+        (dir, span)
+    };
+    let observed = StepEndObserved {
+        result: "success".into(),
+        runtime: Some("codex".into()),
+    };
+
+    let (dir, span) = open("step-observed");
+    finish_execution_observing(
+        dir.path(),
+        "step-observed",
+        "success",
+        TraceAttributes::new(),
+        Some(&observed),
+    )
+    .unwrap();
+    let spans = drained_spans(&span.journal);
+    for name in [SpanName::RoleAttempt, SpanName::Phase] {
+        let s = spans.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(s.attributes["loom.result"], "success", "{name:?}");
+        assert_eq!(s.attributes["loom.runtime"], "codex", "{name:?}");
+        assert_eq!(s.attributes["loom.engine"], "codex", "{name:?}");
+        assert!(!s.attributes.contains_key(FAILURE_CLASS), "{name:?}");
+        assert_eq!(s.attributes["loom.timing_source"], "terminal_observed", "{name:?}");
+    }
+
+    // The observed failure carries its OpenCode runtime. There is no
+    // engine or root failure class to copy.
+    let (dir, span) = open("step-failed");
+    let failed = StepEndObserved {
+        result: "failure".into(),
+        runtime: Some("opencode".into()),
+    };
+    finish_execution_observing(
+        dir.path(),
+        "step-failed",
+        "failure",
+        TraceAttributes::new(),
+        Some(&failed),
+    )
+    .unwrap();
+    let spans = drained_spans(&span.journal);
+    let attempt = spans
+        .iter()
+        .find(|s| s.name == SpanName::RoleAttempt)
+        .unwrap();
+    assert_eq!(attempt.attributes["loom.result"], "failure");
+    assert_eq!(attempt.attributes["loom.runtime"], "opencode");
+    assert!(!attempt.attributes.contains_key("loom.engine"));
+    assert!(!attempt.attributes.contains_key(FAILURE_CLASS));
+
+    // A recovery can classify its root even though the child's actual exit
+    // was never observed.
+    let (dir, span) = open("step-unobserved");
+    let recovery = attributes(&[(FAILURE_CLASS, "supervisor-lost")]);
+    finish_execution(dir.path(), "step-unobserved", "process_lost", recovery).unwrap();
+    let spans = drained_spans(&span.journal);
+    let sweep = spans.iter().find(|s| s.name == SpanName::Sweep).unwrap();
+    assert_eq!(sweep.attributes[FAILURE_CLASS], "supervisor-lost");
+    for name in [SpanName::RoleAttempt, SpanName::Phase] {
+        let s = spans.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(s.attributes["loom.result"], "exit_unobserved", "{name:?}");
+        assert_eq!(s.attributes["loom.timing_source"], "terminal_observed", "{name:?}");
+        assert!(!s.attributes.contains_key("loom.runtime"), "{name:?}");
+        assert!(!s.attributes.contains_key(FAILURE_CLASS), "{name:?}");
+    }
+}
+
 /// Parallel builders share one orchestrator journal: each issue's checkpoint
 /// completes its own begun attempt. A re-dispatch supersedes the earlier begin
 /// with `worked` absent, and a done with no begin stays synthetic.
@@ -1118,6 +1247,7 @@ fn long_multibyte_admission_values_survive_the_export_allowlist() {
         source: crate::runtime_admission::RuntimeSource::RoleConfig,
         unmet_capabilities: vec!["isolation-\u{9694}\u{79BB}".to_owned(); 40],
         reason: "unmet".into(),
+        exhausted_summary_line: None,
     });
     for (outcome, key) in [
         (mismatch, "loom.model"),
@@ -1573,4 +1703,44 @@ fn a_step_roots_scope_wins_over_the_workspace_fallback() {
         checkpoint_begin_observation(&journal, &root, None, 4, "judge", None, None, "o/r").unwrap();
     assert_eq!(begun.record.attributes["loom.repo"], "Org/Repo");
     assert_eq!(begun.record.attributes["loom.pr_number"], "31");
+}
+
+/// #15291: a seat-refused Codex tick names the seat beside its (unchanged)
+/// closed-set reason; a refusal that names no valid seat carries none, and a
+/// non-session outcome never does.
+#[test]
+fn a_session_refusal_carries_its_seat_beside_the_reason() {
+    use crate::role_runner::RoleTickOutcome::{Failure, LoadSkipped};
+    let down = Failure(
+        "session-down: the Codex session container for account agent-2 was not running (#10455)"
+            .into(),
+    );
+    let attrs = admission_attributes(&down);
+    assert_eq!(attrs["loom.admission.reason"], "session-down");
+    assert_eq!(attrs["loom.codex.account"], "agent-2");
+
+    let stale = Failure(
+        "session-mount-stale: the Codex session container for account agent-3 does not mount \
+         this repository"
+            .into(),
+    );
+    let attrs = admission_attributes(&stale);
+    assert_eq!(attrs["loom.admission.reason"], "session-mount-stale");
+    assert_eq!(attrs["loom.codex.account"], "agent-3");
+
+    for reason in [
+        "session-down: no account named",
+        "session-down: the Codex session container for account  was not running",
+        "session-down: the Codex session container for account a;b was not running",
+    ] {
+        let attrs = admission_attributes(&Failure(reason.into()));
+        assert_eq!(attrs["loom.admission.reason"], "session-down");
+        assert!(!attrs.contains_key("loom.codex.account"), "{reason}");
+    }
+
+    let load = LoadSkipped {
+        load_per_core: 1.0,
+        detail: String::new(),
+    };
+    assert!(!admission_attributes(&load).contains_key("loom.codex.account"));
 }

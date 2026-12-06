@@ -37,7 +37,8 @@
 //! contract is "Claude accounts the selector may pick", and an account with
 //! no probe adapter is never selectable, so it is omitted there while still
 //! appearing in `--json` and the human table — see [`format_ranking_lines`].
-//! The file is written atomically (`<path>.tmp` + rename in the same directory).
+//! The file is written atomically ([`crate::fs_util::write_atomic`]: a unique
+//! temp file + rename in the same directory).
 //!
 //! # Provider-dispatched probing (design D6a, issue #5608)
 //!
@@ -153,6 +154,13 @@ pub struct AccountResult {
     /// keeps `status` at `blocked` (which describes *selectability*) while a
     /// request was nonetheless made under an explicit `--source probe`.
     pub probe_status: Option<String>,
+    /// Unused Codex limit resets the account holds (`availableCount`), when
+    /// the live probe reported it (#16308). `None` for every other provider
+    /// and source: absent from the JSON, never `0`.
+    pub reset_credits: Option<u64>,
+    /// Unix seconds at which the earliest `available` reset credit expires,
+    /// when the live probe reported one (#16308). `None` when unknown.
+    pub reset_credit_expires_at: Option<i64>,
 }
 
 impl AccountResult {
@@ -171,6 +179,8 @@ impl AccountResult {
             probed: false,
             bad_mark: None,
             probe_status: None,
+            reset_credits: None,
+            reset_credit_expires_at: None,
         }
     }
 
@@ -236,6 +246,15 @@ impl AccountResult {
         obj.insert("reset_overdue".into(), serde_json::Value::Bool(self.reset_overdue_at(now)));
         if let Some(err) = &self.error {
             obj.insert("error".into(), serde_json::Value::String(err.clone()));
+        }
+        // Unused Codex limit resets, only when a live reply reported them:
+        // absent (never `0`) when unknown (#16308). A measured zero count is
+        // a reading; no `available` credit means no expiry.
+        if let Some(count) = self.reset_credits {
+            obj.insert("reset_credits".into(), serde_json::Value::from(count));
+        }
+        if let Some(expires_at) = self.reset_credit_expires_at {
+            obj.insert("reset_credit_expires_at".into(), serde_json::Value::from(expires_at));
         }
         marked_probe::extend_json(self, &mut obj);
         serde_json::Value::Object(obj)
@@ -538,7 +557,7 @@ fn discover_tokens_for(
             // records a bare `<name>|blocked` row, and that row then carries
             // no evidence for `bad_tokens::session_window_has_reset` (or, for
             // an ambiguous reason, the two-signal
-            // `bad_tokens::ambiguous_exhaustion_has_reset` check, #7538) to
+            // `bad_tokens::ambiguous_exhaustion_evidence` check, #7538) to
             // act on — so the entry could only ever clear on its TTL, and the
             // `.ranking` row stayed `blocked` until a human ran `tokens
             // unblock`. That is exactly the host-to-host divergence #7522
@@ -1007,23 +1026,163 @@ pub(crate) fn ranking_line(
 /// the in-memory [`ProbeReport`] (so `--json` and [`format_table`] show them —
 /// the operator-visible signal the pool lacked before this issue), and every
 /// other status is written exactly as before.
+///
+/// This is the pure formatter: it sees only this round's report. The
+/// previous-round carry-forward that [`write_ranking_atomic`] applies on disk
+/// (issue #14145) lives in [`format_ranking_lines_with_preserve`].
 #[must_use]
 pub fn format_ranking_lines(report: &ProbeReport) -> String {
+    format_ranking_lines_with_preserve(report, &HashMap::new(), Utc::now())
+}
+
+/// `true` for the statuses a **failed or inconclusive** probe produces:
+/// `error` (transport failure — timeout, connection, 5xx) and `blocked`
+/// (no request possible: empty token, credential-shape mismatch, `401`).
+/// Neither carries a utilization measurement — the round says nothing about
+/// the account's quota state (issue #14145). A successful response can also
+/// lack a 5h utilization measurement; [`carries_forward`] handles that case.
+///
+/// The codex path's evidence-free status, `unknown` (a profile with nothing
+/// measurable — [`super::codex_check::STATUS_UNKNOWN`]), is deliberately **not**
+/// here: it is fail-open (#8539), so it may only displace a hold while that
+/// hold is not running — see [`carries_forward`] (issue #14265).
+fn is_evidence_free_status(status: &str) -> bool {
+    status == "error" || status == "blocked"
+}
+
+/// Whether a fresh `row` must yield to the `carried` previous `exhausted`
+/// row (issue #14145 / #14195 / #14265).
+///
+/// - `error` / `blocked` ([`is_evidence_free_status`]) always yield.
+/// - `available` with **no 5h utilization** yields during the hold (#14195): a
+///   2xx response that carried 7d headers but no `-5h-utilization` header.
+///   The probe succeeded, but the release arm of
+///   `bad_tokens::ambiguous_exhaustion_evidence` needs a 5h utilization
+///   under the load gate to readmit, and the row records none — so
+///   overwriting `name|exhausted||<7d-reset>` with a bare `name|available`
+///   would collapse the weekly hold to the 6h fixed cooldown. A
+///   genuinely-recovered 2xx reports the header and still overwrites.
+/// - Both header-less `available` and `unknown` yield **only while the carried
+///   hold is credibly running**: the previous row's `limit_reset` parses and satisfies
+///   `now < reset <= now + MAX_WEEKLY_RESET_HORIZON_SECS` — the same
+///   credibility horizon the reader applies (`bad_tokens`, #13893). A past,
+///   missing, unparseable, or beyond-horizon reset means no credible hold is
+///   in force, so the fresh `available` or fail-open `unknown` row is written
+///   as before (#8539). Carry-forward is bounded to the hold window instead
+///   of being made permanently exclusionary (an implausible far-future reset
+///   would otherwise be re-carried every round and never self-heal, #14349).
+/// - Everything else overwrites.
+fn carries_forward(row: &AccountResult, carried: &str, now: DateTime<Utc>) -> bool {
+    if is_evidence_free_status(&row.status) {
+        return true;
+    }
+    if row.status == "available" && row.s5h_utilization.is_some() {
+        return false;
+    }
+    if row.status != "available" && row.status != super::codex_check::STATUS_UNKNOWN {
+        return false;
+    }
+    let reset = super::select::parse_ranking_line(carried).and_then(|row| row.limit_reset);
+    super::monitor::parse_iso8601(reset.as_deref()).is_some_and(|reset| {
+        reset > now
+            && reset - now
+                <= chrono::Duration::seconds(super::bad_tokens::MAX_WEEKLY_RESET_HORIZON_SECS)
+    })
+}
+
+/// Whether a permanent (`auth` / `malformed-timestamp`) `.bad_tokens` mark
+/// stands against `a` (issue #14317).
+///
+/// Such an account is never carried: its `blocked` row comes from the mark
+/// (an empty-token round, or a `--source probe` round whose `status` the mark
+/// pins), not from a probe that failed, so it is not the "inconclusive probe"
+/// case [`carries_forward`] protects. Carrying an earlier `exhausted` row over
+/// it would freeze that row — `auto`/`monitor` never re-probe the account —
+/// and mislabel an auth-dead account `exhausted`. A self-clearing `exhaustion`
+/// mark is probed live and keeps the carry-forward.
+fn has_permanent_mark(a: &AccountResult) -> bool {
+    a.bad_mark
+        .as_ref()
+        .is_some_and(|mark| mark.class != super::bad_tokens::BadReasonClass::Exhaustion)
+}
+
+/// Read the current `.ranking` and keep its `exhausted` rows (keyed by
+/// account name, line text trimmed) for [`format_ranking_lines_with_preserve`]
+/// to carry forward. An unreadable file simply preserves nothing — the write
+/// then behaves exactly as before this existed.
+fn previous_exhausted_rows(ranking_path: &Path) -> HashMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(ranking_path) else {
+        return HashMap::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let row = super::select::parse_ranking_line(line)?;
+            (row.status == "exhausted").then(|| (row.name, line.trim().to_string()))
+        })
+        .collect()
+}
+
+/// [`format_ranking_lines`], additionally carrying `preserve`'s rows forward
+/// in place of this round's own row for that account.
+///
+/// A failed probe must not destroy the previous round's knowledge. This is
+/// the probe-path twin of a rule the monitor path already applies
+/// (`run_monitor_check_with_reprobe`, issue #7420): an inconclusive (`error`)
+/// outcome "leaves the row alone" rather than downgrading a hard exclusion.
+/// Before #14145 the probe path had no such rule — a single transport failure
+/// overwrote `name|exhausted||<7d-reset>` with a bare `name|error`, and the
+/// next `bad_tokens::ambiguous_exhaustion_evidence` read then fell to the
+/// 6h fixed cooldown, readmitting an account whose weekly hold still had
+/// days to run. The carry-forward applies only when the previous row is
+/// `exhausted` **and** the fresh row is evidence-free per [`carries_forward`]
+/// (`error` / `blocked`; or a header-less `available` / codex `unknown` while
+/// the hold's recorded reset is in the future and within
+/// `MAX_WEEKLY_RESET_HORIZON_SECS`, #14195 / #14265 / #14349). Other rows
+/// overwrite as before. The reader's credibility gates (parseability,
+/// `MAX_WEEKLY_RESET_HORIZON_SECS`, pre-mark instants) bound the separate
+/// `.bad_tokens` hold, not the selector's hard exclusion.
+fn format_ranking_lines_with_preserve(
+    report: &ProbeReport,
+    preserve: &HashMap<String, String>,
+    now: DateTime<Utc>,
+) -> String {
     let mut out = String::new();
     for a in &report.accounts {
         if a.status == "unsupported" {
             continue;
         }
-        out.push_str(&marked_probe::ranking_row(a));
+        match preserve
+            .get(a.name.as_str())
+            .filter(|_| !has_permanent_mark(a))
+            .filter(|carried| carries_forward(a, carried, now))
+        {
+            Some(carried) => out.push_str(carried),
+            None => out.push_str(&marked_probe::ranking_row(a)),
+        }
         out.push('\n');
     }
     out
 }
 
-/// Write `report` to `ranking_path` atomically (`<path>.tmp` + rename in the
-/// same directory). Mirrors `check.write_ranking_atomic`.
+/// Write `report` to `ranking_path` atomically (unique temp file + rename in
+/// the same directory via [`crate::fs_util::write_atomic`]). Mirrors `check.write_ranking_atomic`.
+///
+/// Issue #14145: before overwriting, the file's current `exhausted` rows are
+/// read and a fresh row that carries no release evidence
+/// ([`carries_forward`] — `error` / `blocked`, `available` with no 5h
+/// utilization (#14195) or a codex `unknown`, both only while the hold's reset
+/// is in the future and within the credibility horizon) does not replace the
+/// previous `exhausted` row for the same
+/// account; the previous row is carried forward (trimmed) so neither a
+/// mid-hold transport failure nor a header-less 2xx can shorten an active
+/// weekly hold to the 6h fixed cooldown. See
+/// [`format_ranking_lines_with_preserve`].
 pub fn write_ranking_atomic(report: &ProbeReport, ranking_path: &Path) -> std::io::Result<()> {
-    super::monitor::write_ranking_text(&format_ranking_lines(report), ranking_path)
+    let preserve = previous_exhausted_rows(ranking_path);
+    super::monitor::write_ranking_text(
+        &format_ranking_lines_with_preserve(report, &preserve, Utc::now()),
+        ranking_path,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,7 +2110,467 @@ mod tests {
         fs::write(&target, "old contents").unwrap();
         write_ranking_atomic(&report, &target).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "new|available\n");
-        assert!(!target.with_extension("ranking.tmp").exists());
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![".ranking".to_string()], "no staging file left behind");
+    }
+
+    // ---- #14145: a failed probe round must not destroy hold evidence ----
+
+    /// #14145 core: a probe round in which the account's probe fails
+    /// (`error`) must not overwrite the previous round's
+    /// `exhausted||<7d-reset>` row — that row is the only record of the
+    /// weekly hold `bad_tokens::ambiguous_exhaustion_evidence` extends past
+    /// the 6h fixed cooldown, and a bare `error` row carries no reset to
+    /// hold to. The previous row is carried forward verbatim.
+    #[test]
+    fn failed_probe_round_preserves_the_previous_exhausted_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        fs::write(&target, "agent-1|exhausted||2026-11-24T08:00:00Z\nagent-2|available|0.10\n")
+            .unwrap();
+        // This round: agent-1's probe times out; agent-2 probed fine.
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![
+                AccountResult::new("agent-1", "error"),
+                AccountResult::new("agent-2", "available"),
+            ],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "agent-1|exhausted||2026-11-24T08:00:00Z\nagent-2|available\n",
+            "the failed round must carry the exhausted hold row forward, not write `error`"
+        );
+    }
+
+    /// #14145, `blocked` variant: a `401` / shape-mismatch round is just as
+    /// evidence-free as a transport failure — the hold row survives it too.
+    #[test]
+    fn blocked_probe_round_preserves_the_previous_exhausted_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        fs::write(&target, "agent-1|exhausted||2026-11-24T08:00:00Z\n").unwrap();
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![AccountResult::new("agent-1", "blocked")],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "agent-1|exhausted||2026-11-24T08:00:00Z\n",
+            "a blocked round must not shorten the recorded hold either"
+        );
+    }
+
+    /// #14145 boundary: positive evidence overwrites as before. A fresh
+    /// `exhausted` row (a successful probe that re-measured the account)
+    /// must replace the previous one, a successful `available` verdict that
+    /// measured a 5h utilization (a genuinely-recovered 2xx reports the
+    /// header, #14195) must unfreeze a previously-`exhausted` account, and
+    /// an `error` row whose account had NO previous `exhausted` row is
+    /// written as before (there is nothing to preserve).
+    #[test]
+    fn positive_evidence_and_evidence_free_rows_without_a_predecessor_overwrite_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        fs::write(
+            &target,
+            "held|exhausted||2026-11-24T08:00:00Z\nrecovered|exhausted||2026-11-24T09:00:00Z\nplain|available|0.20\n",
+        )
+        .unwrap();
+        // `held` was re-measured this round (fresh verdict + fresh reset);
+        // `recovered` probed fine and the response carried its 5h
+        // utilization; `plain`'s probe failed.
+        let mut held = AccountResult::new("held", "exhausted");
+        held.s7d_reset = Some("2026-11-25T10:00:00Z".into());
+        let mut recovered = AccountResult::new("recovered", "available");
+        recovered.s5h_utilization = Some(0.10);
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![held, recovered, AccountResult::new("plain", "error")],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "held|exhausted||2026-11-25T10:00:00Z\nrecovered|available|0.10\nplain|error\n",
+        );
+    }
+
+    /// The carried row stays subject to the reader's own credibility gates:
+    /// this test only pins that the writer transports it byte-for-byte, so
+    /// `bad_tokens_tests.rs`' end-to-end regression (hold survives a failed
+    /// round) exercises the same text the reader parses.
+    #[test]
+    fn carried_row_is_byte_identical_even_for_the_empty_util_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        // The steady-state hold row shape (`name|exhausted||reset`) and one
+        // with a utilization, plus surrounding whitespace to prove the trim.
+        fs::write(
+            &target,
+            "  a-1|exhausted|0.02|2026-11-24T08:00:00Z  \nb-2|exhausted||2026-11-24T09:00:00Z\n",
+        )
+        .unwrap();
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![
+                AccountResult::new("a-1", "error"),
+                AccountResult::new("b-2", "error"),
+            ],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "a-1|exhausted|0.02|2026-11-24T08:00:00Z\nb-2|exhausted||2026-11-24T09:00:00Z\n",
+        );
+    }
+
+    /// #14317: an account with a standing permanent mark reports `blocked`
+    /// because of the mark, not because a probe failed, so a previous
+    /// `exhausted` row must not be carried over it — in the empty-token
+    /// shape (`probed: false`) and in the `--source probe` shape (`probed:
+    /// true`, `status` pinned `blocked`). An `exhaustion` mark, a markless
+    /// account, and an account whose previous row was not `exhausted` are
+    /// unchanged.
+    #[test]
+    fn a_permanent_mark_does_not_carry_an_earlier_exhausted_row() {
+        use crate::tokens_pool::bad_tokens::BadReasonClass;
+        use crate::tokens_pool::check::marked_probe::BadMark;
+        fn marked(name: &str, class: BadReasonClass, probed: bool) -> AccountResult {
+            let mut r = AccountResult::new(name, "blocked");
+            r.probed = probed;
+            r.bad_mark = Some(BadMark {
+                class,
+                reason: "401".into(),
+                marked_at: "2026-11-18T00:00:00Z".into(),
+            });
+            r
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        fs::write(
+            &target,
+            "auth-dead|exhausted||2026-11-24T08:00:00Z
+             auth-probed|exhausted||2026-11-24T08:00:00Z
+             malformed|exhausted||2026-11-24T08:00:00Z
+             cooling|exhausted||2026-11-24T08:00:00Z
+             plain|exhausted||2026-11-24T08:00:00Z
+",
+        )
+        .unwrap();
+        let mut auth_probed = marked("auth-probed", BadReasonClass::Auth, true);
+        auth_probed.probe_status = Some("exhausted".into());
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![
+                marked("auth-dead", BadReasonClass::Auth, false),
+                auth_probed,
+                marked("malformed", BadReasonClass::MalformedTimestamp, false),
+                // An exhaustion mark is probed live; a failed round keeps the hold.
+                marked("cooling", BadReasonClass::Exhaustion, true),
+                AccountResult::new("plain", "blocked"),
+            ],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "auth-dead|blocked\nauth-probed|blocked\nmalformed|blocked\n\
+             cooling|exhausted||2026-11-24T08:00:00Z\nplain|exhausted||2026-11-24T08:00:00Z\n",
+        );
+    }
+
+    // ---- #14265: a codex `unknown` round must not shorten a running hold ----
+
+    fn prev_exhausted(line: &str) -> HashMap<String, String> {
+        HashMap::from([("codex-1".to_string(), line.to_string())])
+    }
+
+    fn unknown_report() -> ProbeReport {
+        ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![AccountResult::new("codex-1", "unknown")],
+        }
+    }
+
+    fn instant(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// #14265 core: a fresh `unknown` row (the codex path measured nothing)
+    /// keeps the previous `exhausted` row while its reset is in the future.
+    #[test]
+    fn unknown_round_preserves_an_exhausted_row_whose_hold_is_still_running() {
+        let prev = prev_exhausted("codex-1|exhausted||2026-11-24T08:00:00Z");
+        let out = format_ranking_lines_with_preserve(
+            &unknown_report(),
+            &prev,
+            instant("2026-11-20T00:00:00Z"),
+        );
+        assert_eq!(out, "codex-1|exhausted||2026-11-24T08:00:00Z\n");
+    }
+
+    /// #14265: once the recorded reset is past (or exactly `now`) there is no
+    /// credible hold — the fail-open `unknown` row (#8539) is written as before.
+    #[test]
+    fn unknown_round_overwrites_an_exhausted_row_whose_reset_is_past_or_now() {
+        let prev = prev_exhausted("codex-1|exhausted||2026-11-24T08:00:00Z");
+        for now in ["2026-11-24T08:00:00Z", "2026-11-25T00:00:00Z"] {
+            let out = format_ranking_lines_with_preserve(&unknown_report(), &prev, instant(now));
+            assert_eq!(out, "codex-1|unknown\n", "now={now}");
+        }
+    }
+
+    /// #14265: a missing or unparseable reset is not a hold window — fail open.
+    #[test]
+    fn unknown_round_overwrites_an_exhausted_row_with_no_usable_reset() {
+        let now = instant("2026-11-20T00:00:00Z");
+        for line in [
+            "codex-1|exhausted",
+            "codex-1|exhausted||",
+            "codex-1|exhausted||not-a-date",
+            "codex-1|exhausted|0.02|",
+        ] {
+            let out =
+                format_ranking_lines_with_preserve(&unknown_report(), &prev_exhausted(line), now);
+            assert_eq!(out, "codex-1|unknown\n", "line={line}");
+        }
+    }
+
+    /// #14265: an account absent from the previous file, or whose previous row
+    /// was not `exhausted` (so never entered the map), is unchanged; and
+    /// `error` / `blocked` still carry forward even with a past reset (#14145).
+    #[test]
+    fn unknown_without_a_predecessor_and_error_with_a_past_reset_behave_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        fs::write(
+            &target,
+            "was-available|available|0.10\nold-hold|exhausted||2000-01-01T00:00:00Z\n",
+        )
+        .unwrap();
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![
+                AccountResult::new("was-available", "unknown"),
+                AccountResult::new("brand-new", "unknown"),
+                AccountResult::new("old-hold", "error"),
+            ],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "was-available|unknown\nbrand-new|unknown\nold-hold|exhausted||2000-01-01T00:00:00Z\n",
+        );
+    }
+
+    /// #14349: the hold window is bounded above by the reader's credibility
+    /// horizon (`MAX_WEEKLY_RESET_HORIZON_SECS`, 8 d). A reset ~7 d out is
+    /// carried; exactly at the horizon is carried; one second past, or an
+    /// implausible far-future instant, is not. Both header-less `available`
+    /// and fail-open `unknown` rows must stop perpetuating an implausible hold.
+    #[test]
+    fn headerless_available_and_unknown_rounds_respect_the_weekly_reset_horizon() {
+        let now = instant("2026-11-20T00:00:00Z");
+        let cases = [
+            ("2026-11-27T00:00:00Z", true),  // 7 d
+            ("2026-11-28T00:00:00Z", true),  // exactly now + 8 d
+            ("2026-11-28T00:00:01Z", false), // now + 8 d + 1 s
+            ("2999-01-01T00:00:00Z", false), // implausible far future
+        ];
+        for status in ["available", "unknown"] {
+            let report = ProbeReport {
+                ranked_at: "x".into(),
+                accounts: vec![AccountResult::new("codex-1", status)],
+            };
+            for (reset, carried) in cases {
+                let line = format!("codex-1|exhausted||{reset}");
+                let out = format_ranking_lines_with_preserve(&report, &prev_exhausted(&line), now);
+                let want = if carried {
+                    format!("{line}\n")
+                } else {
+                    format!("codex-1|{status}\n")
+                };
+                assert_eq!(out, want, "status={status}, reset={reset}");
+            }
+        }
+    }
+
+    /// #14349: `error` / `blocked` carry-forward stays unconditional by design
+    /// — the horizon bound applies to `unknown` / header-less `available`.
+    #[test]
+    fn error_round_still_carries_a_beyond_horizon_reset() {
+        let line = "codex-1|exhausted||2999-01-01T00:00:00Z";
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![AccountResult::new("codex-1", "error")],
+        };
+        let out = format_ranking_lines_with_preserve(
+            &report,
+            &prev_exhausted(line),
+            instant("2026-11-20T00:00:00Z"),
+        );
+        assert_eq!(out, format!("{line}\n"));
+    }
+
+    /// #14265 end-to-end through the on-disk writer with the real clock: an
+    /// in-horizon hold survives an `unknown` round; a far-past one does not,
+    /// and (#14349) neither does an implausible far-future one.
+    #[test]
+    fn write_ranking_atomic_applies_the_unknown_hold_window_against_the_real_clock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        let in_horizon = (Utc::now() + chrono::Duration::days(3))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let held = format!("held|exhausted||{in_horizon}");
+        fs::write(
+            &target,
+            format!(
+                "{held}\nimplausible|exhausted||2999-01-01T00:00:00Z\npast|exhausted||2000-01-01T00:00:00Z\n"
+            ),
+        )
+        .unwrap();
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![
+                AccountResult::new("held", "unknown"),
+                AccountResult::new("implausible", "unknown"),
+                AccountResult::new("past", "unknown"),
+            ],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("{held}\nimplausible|unknown\npast|unknown\n"),
+        );
+    }
+
+    // ---- #14195: a header-less 2xx round must not destroy hold evidence ----
+
+    #[test]
+    fn headerless_2xx_drops_carried_rows_without_a_future_reset() {
+        let now = instant("2026-11-20T00:00:00Z");
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![AccountResult::new("agent-1", "available")],
+        };
+        for carried in [
+            "agent-1|exhausted||2026-10-21T00:00:00Z",
+            "agent-1|exhausted||2026-11-20T00:00:00Z",
+            "agent-1|exhausted",
+            "agent-1|exhausted||",
+            "agent-1|exhausted||not-a-date",
+            "agent-1|exhausted|0.02|",
+        ] {
+            let previous = HashMap::from([("agent-1".into(), carried.into())]);
+            assert_eq!(
+                format_ranking_lines_with_preserve(&report, &previous, now),
+                "agent-1|available\n",
+                "a successful probe must replace a hold without a future reset: {carried}"
+            );
+        }
+    }
+
+    #[test]
+    fn headerless_2xx_writer_releases_an_expired_hold_across_rounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        let reset = (Utc::now() - chrono::Duration::days(30))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        fs::write(&target, format!("agent-1|exhausted||{reset}\n")).unwrap();
+        let mut fresh = AccountResult::new("agent-1", "available");
+        fresh.s7d_utilization = Some(0.72);
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![fresh],
+        };
+        for round in 1..=2 {
+            write_ranking_atomic(&report, &target).unwrap();
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                "agent-1|available\n",
+                "round {round} must not perpetuate an expired hard exclusion"
+            );
+        }
+    }
+
+    /// #14195 core: a 2xx probe response that carried 7d headers but no
+    /// `-5h-utilization` header writes a bare `name|available` row — the
+    /// live fleet observation (7d = 0.72 recorded, row without a 5h field).
+    /// That row proves the account answered, but the release arm of
+    /// `bad_tokens::ambiguous_exhaustion_evidence` needs a 5h utilization
+    /// under the load gate, so overwriting `name|exhausted||<7d-reset>`
+    /// with it collapses the weekly hold to the 6h fixed cooldown. The
+    /// previous `exhausted` row is carried forward instead.
+    #[test]
+    fn headerless_2xx_available_round_preserves_the_previous_exhausted_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        let reset = (Utc::now() + chrono::Duration::days(4))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        fs::write(&target, format!("agent-1|exhausted||{reset}\nunrelated|available|0.30\n"))
+            .unwrap();
+        // This round: agent-1's 2xx carried 7d headers only (7d utilization
+        // 0.72, under `EXHAUSTED_THRESHOLD`, so the verdict is `available`,
+        // but no 5h utilization header); `unrelated` had no previous
+        // `exhausted` row, so its header-less 2xx is written as-is.
+        let mut fresh = AccountResult::new("agent-1", "available");
+        fresh.s7d_utilization = Some(0.72);
+        fresh.s7d_reset = Some(reset.clone());
+        let mut bare = AccountResult::new("unrelated", "available");
+        bare.s7d_utilization = Some(0.10);
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![fresh, bare],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("agent-1|exhausted||{reset}\nunrelated|available\n"),
+            "a header-less 2xx must carry the exhausted hold row forward, not write a bare `available`"
+        );
+    }
+
+    /// #14195 boundary: positive evidence overwrites as before. A fresh
+    /// `available` row that DID measure a 5h utilization (a genuine
+    /// recovery reports the header) releases the previous `exhausted` row,
+    /// and a fresh `rate_limited` verdict — a non-`available` status outside
+    /// the `error`/`blocked` evidence-free set — overwrites too.
+    #[test]
+    fn measured_available_and_non_available_rows_still_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(".ranking");
+        let reset = (Utc::now() + chrono::Duration::days(4))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let session_reset = (Utc::now() + chrono::Duration::hours(2))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        fs::write(&target, format!("recov|exhausted||{reset}\nrl|exhausted||{reset}\n")).unwrap();
+        // `recov`'s 2xx carried the 5h utilization header; `rl` drew a 429.
+        let mut recov = AccountResult::new("recov", "available");
+        recov.s5h_utilization = Some(0.10);
+        let mut rl = AccountResult::new("rl", "rate_limited");
+        rl.s5h_utilization = Some(0.90);
+        rl.s5h_reset = Some(session_reset.clone());
+        let report = ProbeReport {
+            ranked_at: "x".into(),
+            accounts: vec![recov, rl],
+        };
+        write_ranking_atomic(&report, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("recov|available|0.10\nrl|rate_limited|0.90|{session_reset}\n"),
+            "a measured recovery and a rate_limited verdict are positive evidence and overwrite"
+        );
     }
 
     // ---- discover_tokens ----------------------------------------------
@@ -2002,7 +2621,7 @@ mod tests {
     /// #7538: an ambiguous-reason `Exhaustion` entry (does not match
     /// `is_session_limit_reason`) is now probed with its live token too —
     /// exactly like a session-limit-worded entry — so it can accumulate real
-    /// `.ranking` evidence for `bad_tokens::ambiguous_exhaustion_has_reset` to
+    /// `.ranking` evidence for `bad_tokens::ambiguous_exhaustion_evidence` to
     /// act on. Probing alone does not change how long the entry is held; that
     /// is still decided read-side by `blocking_entry_in_dir`.
     #[test]

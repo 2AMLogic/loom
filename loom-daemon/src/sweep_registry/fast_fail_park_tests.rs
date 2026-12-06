@@ -2,6 +2,7 @@
 //! park after three fast failures, and its reconciliation with quarantine.
 
 use super::*;
+use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
 use crate::sweep_registry::test_support::{backoff_registry, insert_dead_running_at};
 use crate::telemetry::{ensure_failure_class, SweepResult, UNCLASSIFIED_CLASS};
 use tempfile::tempdir;
@@ -129,19 +130,37 @@ fn environmental_reaper_classes_stay_at_900s() {
 #[serial_test::serial]
 fn repeated_lease_order_losses_stay_at_900s() {
     let dir = tempdir().unwrap();
-    let (mut reg, _gh, _spawn, _comments) =
+    let (mut reg, _gh, spawn, comments) =
         crate::sweep_registry::test_support::lease_order_dispatch_registry(
             dir.path(),
             &["<!-- loom:lease host=peer-host sweep=sweep-issue-9823-peer -->"],
         );
-    for _ in 0..12 {
-        let _ = reg.dispatch(&SweepKind::Issue(9823), None, None, None, None);
-        expire_window(&mut reg, 9823);
+    let standing_peer = std::fs::read(&comments).unwrap();
+    let attempts = 12;
+    for attempt in 1..=attempts {
+        if attempt > 1 {
+            // The fixture skips the real backoff, so consecutive attempts may
+            // share a whole-second sweep ID. Give each an independent forge
+            // history while keeping the local backoff streak.
+            expire_window(&mut reg, 9823);
+            std::fs::write(&comments, &standing_peer).unwrap();
+        }
+        let error = reg
+            .dispatch(&SweepKind::Issue(9823), None, None, None, None)
+            .expect_err("each dispatch must lose to the earlier peer");
+        let loss = error
+            .downcast_ref::<LeaseOrderDispatchError>()
+            .unwrap_or_else(|| {
+                panic!("attempt {attempt}: expected an earlier-peer loss, got {error:#}")
+            });
+        assert_eq!(loss.issue, 9823);
+        assert_eq!(loss.earliest_host, "peer-host");
+        assert_eq!(loss.earliest_sweep_id, "sweep-issue-9823-peer");
+        assert_eq!(reg.dispatch_failure_count(9823), attempt);
     }
-    assert_eq!(reg.dispatch_failure_count(9823), 12);
-    reg.record_dispatch_failure(9823);
+    assert!(!spawn.exists());
     let left = reg.dispatch_backoff_remaining(9823, Utc::now()).unwrap();
-    assert!(left <= CAP, "{left:?}");
+    assert!(left <= CAP && left > CAP - Duration::from_secs(60), "{left:?}");
 }
 
 /// End to end: repeated synchronous token-selection deaths stay at 900 s.
@@ -256,6 +275,180 @@ fn the_park_comment_names_the_failure_class() {
     assert!(log.contains("failure class `unclassified:no-class`"), "{log}");
     assert!(log.contains("within 120s of dispatch"), "the ladder window: {log}");
     assert!(log.contains(QUARANTINE_COMMENT_MARKER), "{log}");
+}
+
+/// #16273: a `memory-ceiling` streak parks on the third death like any other,
+/// and its comment names the ceiling and the peak the class carries — never
+/// the fast-fail window, since the attempt did real work.
+#[test]
+fn the_park_comment_of_a_memory_ceiling_streak_names_the_ceiling_and_peak() {
+    let dir = tempdir().unwrap();
+    let gh_log = dir.path().join("gh.log");
+    let fake_gh =
+        crate::sweep_registry::test_support::install_fake_gh_env_logger(dir.path(), &gh_log, "", 0);
+    let mut reg = registry(dir.path());
+    reg.config.skip_label_flip = false;
+    reg.config.gh_bin = Some(fake_gh);
+    let class = "memory-ceiling: MemoryMax=8589934592, peak=8589934592";
+    for sweep in ["a", "b"] {
+        reg.charge_fast_failure(sweep, 53, class, false);
+    }
+    assert!(!reg.is_quarantined(53), "two deaths back off; the third parks");
+    reg.charge_fast_failure("c", 53, class, false);
+    assert!(reg.is_quarantined(53));
+    let log = std::fs::read_to_string(&gh_log).unwrap_or_default();
+    assert!(log.contains("--add-label loom:blocked"), "{log}");
+    assert!(
+        log.contains("killed at its agent scope's memory ceiling 3 times in a row (MemoryMax=8589934592, peak=8589934592)"),
+        "{log}"
+    );
+    assert!(!log.contains("within 120s of dispatch"), "not a fast failure: {log}");
+    assert!(!log.contains("failed fast"), "{log}");
+    assert!(log.contains(QUARANTINE_COMMENT_MARKER), "{log}");
+    assert!(
+        log.contains("Raise the ceiling (`LOOM_SWEEP_MEMORY_MAX`, or `autonomous.agentMemoryMax`)"),
+        "a numeric `MemoryMax` keeps the raise-the-ceiling remedy: {log}"
+    );
+    assert!(!log.contains("no `MemoryMax`"), "a capped scope has a `MemoryMax`: {log}");
+}
+
+/// Park a `memory-ceiling` streak whose class carries `detail` after the
+/// prefix and return the fake `gh` invocation log.
+fn park_memory_ceiling_streak(issue: u32, detail: &str) -> String {
+    let dir = tempdir().unwrap();
+    let gh_log = dir.path().join("gh.log");
+    let fake_gh =
+        crate::sweep_registry::test_support::install_fake_gh_env_logger(dir.path(), &gh_log, "", 0);
+    let mut reg = registry(dir.path());
+    reg.config.skip_label_flip = false;
+    reg.config.gh_bin = Some(fake_gh);
+    let class = format!("{MEMORY_CEILING_CLASS}: {detail}");
+    for sweep in ["a", "b"] {
+        reg.charge_fast_failure(sweep, issue, &class, false);
+    }
+    assert!(!reg.is_quarantined(issue), "two deaths back off; the third parks");
+    reg.charge_fast_failure("c", issue, &class, false);
+    assert!(reg.is_quarantined(issue));
+    std::fs::read_to_string(&gh_log).unwrap_or_default()
+}
+
+/// #16359: a scope with no `MemoryMax` (`ScopeMemory::describe()` renders
+/// `MemoryMax=none`) has no ceiling to raise — the host's OOM killer took the
+/// attempt — so the park says that and points at a ceiling or the host's
+/// memory pressure instead, never "Raise the ceiling".
+///
+/// #16413: the whole explanation follows the remedy onto that branch. The
+/// same comment must not open by saying the step was killed at a scope
+/// `MemoryMax` it never had, nor that the work "hits the same `MemoryMax`".
+#[test]
+fn the_park_comment_of_an_uncapped_memory_ceiling_streak_does_not_say_raise_the_ceiling() {
+    let log = park_memory_ceiling_streak(54, "MemoryMax=none, peak=4294967296");
+    assert!(log.contains("--add-label loom:blocked"), "{log}");
+    assert!(
+        log.contains(
+            "was killed (its agent scope had no memory ceiling, so the host's OOM killer took it) \
+             3 times in a row (MemoryMax=none, peak=4294967296)"
+        ),
+        "the uncapped opening names the real killer, and the detail is still named: {log}"
+    );
+    assert!(
+        log.contains("the same work on the same host runs into the same memory pressure"),
+        "the uncapped explanation blames the host, not a `MemoryMax`: {log}"
+    );
+    assert!(log.contains("no `MemoryMax`"), "the uncapped remedy: {log}");
+    assert!(log.contains("OOM killer"), "the real cause is named: {log}");
+    assert!(
+        log.contains("(`autonomous.agentMemoryMax`) or reduce the host's memory pressure"),
+        "the remedy names a ceiling or the host's pressure: {log}"
+    );
+    assert!(
+        !log.contains("hits the same `MemoryMax`"),
+        "the scope had no `MemoryMax` to hit: {log}"
+    );
+    assert!(
+        !log.contains("memory ceiling 3 times in a row"),
+        "the host's OOM killer took the attempt, not a scope ceiling: {log}"
+    );
+    assert!(!log.contains("Raise the ceiling"), "nothing to raise: {log}");
+    assert!(!log.contains("LOOM_SWEEP_MEMORY_MAX"), "nothing to raise: {log}");
+    assert!(!log.contains("within 120s of dispatch"), "not a fast failure: {log}");
+    assert!(!log.contains("failed fast"), "{log}");
+    assert!(log.contains(QUARANTINE_COMMENT_MARKER), "{log}");
+    assert!(
+        log.contains("`loom-daemon quarantine clear 54`"),
+        "the clear instruction survives the swap: {log}"
+    );
+    assert!(
+        log.contains(
+            "or wait for the 3600s TTL — both release the in-memory pause AND restore `loom:issue`"
+        ),
+        "the TTL release survives the swap: {log}"
+    );
+}
+
+/// #16359: the uncapped branch keys on the detail `describe()` renders, so a
+/// bare class, an empty detail or a malformed one falls back to the capped
+/// wording rather than claiming the scope had no `MemoryMax`. #16413: that
+/// includes the opening and explanatory clauses, not only the remedy.
+#[test]
+fn a_memory_ceiling_park_with_an_empty_or_malformed_detail_keeps_the_capped_wording() {
+    for detail in ["", "   ", "peak=4294967296", "MemoryMax", "MemoryMax="] {
+        let log = park_memory_ceiling_streak(55, detail);
+        assert!(
+            log.contains(
+                "Raise the ceiling (`LOOM_SWEEP_MEMORY_MAX`, or `autonomous.agentMemoryMax`)"
+            ),
+            "detail {detail:?}: {log}"
+        );
+        assert!(
+            log.contains("was killed at its agent scope's memory ceiling 3 times in a row ("),
+            "detail {detail:?}: the capped opening stays: {log}"
+        );
+        assert!(
+            log.contains("the same work in the same scope hits the same `MemoryMax`"),
+            "detail {detail:?}: the capped explanation stays: {log}"
+        );
+        assert!(!log.contains("no `MemoryMax`"), "detail {detail:?}: {log}");
+        assert!(!log.contains("OOM killer"), "detail {detail:?}: {log}");
+        assert!(!log.contains("runs into the same memory pressure"), "detail {detail:?}: {log}");
+    }
+}
+
+/// #15413: both parks — this host's own streak and the captain's order — tell
+/// the operator how to find each attempt of the streak, including attempts on
+/// other workers: the outcome comment's per-attempt lines, then the log path
+/// and the dispatch header on the host a line names.
+#[test]
+fn both_parks_say_where_to_find_each_attempt() {
+    for ordered in [false, true] {
+        let dir = tempdir().unwrap();
+        let gh_log = dir.path().join("gh.log");
+        let fake_gh = crate::sweep_registry::test_support::install_fake_gh_env_logger(
+            dir.path(),
+            &gh_log,
+            "",
+            0,
+        );
+        let mut reg = registry(dir.path());
+        reg.config.skip_label_flip = false;
+        reg.config.gh_bin = Some(fake_gh);
+        if ordered {
+            assert!(reg.park_ordered_fast_failure(55));
+        } else {
+            for sweep in ["a", "b", "c"] {
+                reg.charge_fast_failure(sweep, 55, UNCLASSIFIED_CLASS, false);
+            }
+        }
+        assert!(reg.is_quarantined(55));
+        let log = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(log.contains("To see why each attempt ended"), "ordered={ordered}: {log}");
+        assert!(log.contains("other workers"), "ordered={ordered}: {log}");
+        assert!(log.contains(super::super::DISPATCH_HEADER_MARKER), "ordered={ordered}: {log}");
+        assert!(
+            log.contains(super::super::step_outcome_notice::STEP_OUTCOME_COMMENT_MARKER),
+            "ordered={ordered}: {log}"
+        );
+    }
 }
 
 /// Park counting (Judge on #11872): only issue-attributable fast failures
@@ -506,6 +699,7 @@ fn an_operator_clear_tells_the_captain_the_park_ended() {
     assert!(reg.clear_quarantine(93));
     let sent = server.wait_for(PARK_ENDED, 1);
     assert_eq!(sent[0]["item"], 93);
+    assert_eq!(sent[0]["cause"], "cleared", "an operator's clear lifts the hold (#14047)");
     assert!(sent[0]["repo"].is_string() && sent[0]["host_id"].is_string());
     // Not parked on this host: still told.
     assert!(!reg.clear_quarantine(94));
@@ -532,6 +726,30 @@ fn a_ttl_expiry_tells_the_captain_the_park_ended() {
     let sent = server.wait_for(PARK_ENDED, 1);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["item"], 95);
+    assert_eq!(sent[0]["cause"], "expired", "a TTL expiry leaves the hold (#14047)");
+}
+
+/// #14047: the park comment says what actually happens after a clear and
+/// after the TTL: the captain's no-progress backoff is lifted by the clear
+/// only.
+#[test]
+fn the_park_comment_says_a_clear_lifts_the_no_progress_backoff_but_the_ttl_does_not() {
+    let dir = tempdir().unwrap();
+    let gh_log = dir.path().join("gh.log");
+    let fake_gh =
+        crate::sweep_registry::test_support::install_fake_gh_env_logger(dir.path(), &gh_log, "", 0);
+    let mut reg = registry(dir.path());
+    reg.config.skip_label_flip = false;
+    reg.config.gh_bin = Some(fake_gh);
+    for sweep in ["a", "b", "c"] {
+        reg.charge_fast_failure(sweep, 53, UNCLASSIFIED_CLASS, false);
+    }
+    assert!(reg.is_quarantined(53));
+    let log = std::fs::read_to_string(&gh_log).unwrap_or_default();
+    assert!(log.contains("no-progress backoff"), "{log}");
+    assert!(log.contains("`loom-daemon quarantine clear 53` lifts it too"), "{log}");
+    assert!(log.contains("waiting out the TTL does not"), "{log}");
+    assert!(log.contains("refuse this issue as `cooldown`"), "{log}");
 }
 
 /// Outside fleet mode nothing is sent.

@@ -1,9 +1,7 @@
 //! Unit tests for [`crate::sweep_outcome_summary`] (Issue #8057).
 //!
 //! Extracted to a sibling file rather than left as an inline `#[cfg(test)]`
-//! module: `scripts/check-file-size-budget.sh` counts the whole file
-//! including its tests, on the argument that an agent editing the production
-//! half still pays for the test half sitting in the same buffer.
+//! module.
 
 use super::*;
 
@@ -117,7 +115,7 @@ impl MergeLookup for ForgeDown {
 }
 
 #[test]
-fn group_by_parses_the_six_documented_dimensions() {
+fn group_by_parses_the_seven_documented_dimensions() {
     for (spec, expected) in [
         ("arm", GroupBy::Arm),
         ("MODEL", GroupBy::Model),
@@ -125,6 +123,7 @@ fn group_by_parses_the_six_documented_dimensions() {
         ("host", GroupBy::Host),
         ("Day", GroupBy::Day),
         ("tap", GroupBy::Tap),
+        ("Mix", GroupBy::Mix),
     ] {
         assert_eq!(GroupBy::parse(spec).unwrap(), expected);
     }
@@ -488,17 +487,93 @@ fn spawn_death_detection_covers_class_and_duration() {
     ));
 }
 
-/// The #8056 forward seam: a `failure_class` on the record wins over the
-/// sibling-journal join without any other change.
+/// A nonblank top-level `failure_class` wins over the sibling journal; a
+/// missing or blank one falls back to it. Every failure here lasts 900 s so
+/// the `< 60 s` heuristic cannot mask the classification.
 #[test]
-fn failure_class_config_seam_supersedes_the_sibling_join() {
-    let mut r = record("s1", "o/r", None, SweepResult::Failure, 1200);
-    r.config
-        .insert("failure_class".into(), "account-exhausted:model-limit".into());
+fn failure_class_reads_the_typed_field_before_the_sibling_join() {
+    let mut sibling = SpawnDeathIndex::default();
+    sibling.absorb(&[sweep_outcomes::OutcomeRecord {
+        timestamp: day(10),
+        repo: "o/r".into(),
+        issue: 1,
+        sweep_id: "s1".into(),
+        outcome: "exited".into(),
+        exit_code: None,
+        death_class: Some("preflight-token-selection-failed".into()),
+        crash_classification: None,
+        token_name: "acct".into(),
+        credential: None,
+        tap_usage: None,
+        tap_usage_all: Vec::new(),
+        phase_tap_usage: Vec::new(),
+        duration_sec: 900,
+    }]);
+
+    // A typed spawn-death class alone, with no sibling entry.
+    let mut typed = record("typed", "o/r", None, SweepResult::Failure, 900);
+    typed.failure_class = Some("account-exhausted:model-limit".into());
     assert_eq!(
-        spawn_death_reason(&r, &SpawnDeathIndex::default()),
+        spawn_death_reason(&typed, &SpawnDeathIndex::default()),
         Some(SpawnDeathReason::Class("account-exhausted:model-limit".into()))
     );
+
+    // A typed non-spawn class contradicts the sibling's spawn-death class:
+    // the typed class wins.
+    let mut conflicting = record("s1", "o/r", None, SweepResult::Failure, 900);
+    conflicting.failure_class = Some("execution-error".into());
+    assert_eq!(spawn_death_reason(&conflicting, &sibling), None);
+
+    // A missing or blank typed class falls back to the sibling join.
+    let missing = record("s1", "o/r", None, SweepResult::Failure, 900);
+    assert_eq!(
+        spawn_death_reason(&missing, &sibling),
+        Some(SpawnDeathReason::Class("preflight-token-selection-failed".into()))
+    );
+    for blank in ["", "   "] {
+        let mut blank_typed = record("s1", "o/r", None, SweepResult::Failure, 900);
+        blank_typed.failure_class = Some(blank.into());
+        assert_eq!(
+            spawn_death_reason(&blank_typed, &sibling),
+            Some(SpawnDeathReason::Class("preflight-token-selection-failed".into()))
+        );
+    }
+
+    // Eligibility and the duration heuristic are unchanged.
+    let mut succeeded = record("ok", "o/r", None, SweepResult::Success, 900);
+    succeeded.failure_class = Some("account-exhausted:model-limit".into());
+    assert_eq!(spawn_death_reason(&succeeded, &sibling), None);
+    let mut blocked = record("held", "o/r", None, SweepResult::Blocked, 900);
+    blocked.failure_class = Some("account-exhausted:model-limit".into());
+    assert_eq!(spawn_death_reason(&blocked, &sibling), None);
+    let mut short = record("short", "o/r", None, SweepResult::Failure, 12);
+    short.failure_class = Some("execution-error".into());
+    assert_eq!(
+        spawn_death_reason(&short, &SpawnDeathIndex::default()),
+        Some(SpawnDeathReason::TooShort(12))
+    );
+
+    // The same precedence drives the grouped report.
+    let report = summarize(
+        &[
+            entry(typed, day(10), "h1"),
+            entry(conflicting, day(10), "h1"),
+            entry(missing, day(10), "h1"),
+        ],
+        &sibling,
+        SummaryOptions {
+            exclude_spawn_deaths: true,
+            ..opts(GroupBy::Repo)
+        },
+        &mut NoneMerged,
+        vec!["/ws".into()],
+    );
+    assert_eq!(
+        report.spawn_deaths_excluded, 2,
+        "the typed spawn death and the sibling-joined death are both excluded"
+    );
+    assert_eq!(report.records_grouped, 1);
+    assert_eq!(report.rows[0].real_failures, 1, "the typed non-spawn class is a real failure");
 }
 
 /// AC3: exclusion is counted and reported, never silent — and the same
@@ -731,32 +806,41 @@ fn merges_per_weighted_token_and_lines_per_merged_pr() {
     assert!((row.merges_per_weighted_token.unwrap() - 2.0 / usd).abs() < 1e-9);
 }
 
+/// Doctor% reads the certified top-level `doctor_cycles`, never the sampled
+/// `phase_durations`: only a positive count is engaged whatever the samples
+/// say, and an omitted count (unread PR timeline) is not fabricated.
 #[test]
-fn doctor_rate_reads_phase_durations_and_the_cycles_seam() {
-    let mut phased = record("a", "o/r", None, SweepResult::Success, 600);
-    phased.phase_durations = vec![
-        PhaseDuration::new("builder", 300),
-        PhaseDuration::new("doctor", 120),
-    ];
-    assert!(doctor_engaged(&phased));
+fn doctor_rate_reads_the_typed_cycles_not_phase_samples() {
+    let mut engaged = record("engaged", "o/r", None, SweepResult::Success, 600);
+    engaged.doctor_cycles = Some(2);
+    let mut zero_with_sample = record("zero", "o/r", None, SweepResult::Success, 600);
+    zero_with_sample.doctor_cycles = Some(0);
+    zero_with_sample.phase_durations = vec![PhaseDuration::new("doctor", 120)];
+    let mut omitted_with_sample = record("omitted", "o/r", None, SweepResult::Success, 600);
+    omitted_with_sample.phase_durations = vec![PhaseDuration::new("doctor", 120)];
 
-    let clean = record("b", "o/r", None, SweepResult::Success, 600);
-    assert!(!doctor_engaged(&clean));
+    assert!(doctor_engaged(&engaged));
+    assert!(!doctor_engaged(&zero_with_sample));
+    assert!(!doctor_engaged(&omitted_with_sample));
 
-    let mut seam = record("c", "o/r", None, SweepResult::Success, 600);
-    seam.config.insert("doctor_cycles".into(), "2".into());
-    assert!(doctor_engaged(&seam));
-    seam.config.insert("doctor_cycles".into(), "0".into());
-    assert!(!doctor_engaged(&seam));
+    // Through the shipped JSONL reader, so the omitted count is a real absent
+    // key in the journal rather than a constructor's `None`.
+    let root = tempfile::tempdir().unwrap();
+    write_envelope(root.path(), day(10), "h1", &engaged);
+    write_envelope(root.path(), day(10), "h1", &zero_with_sample);
+    write_envelope(root.path(), day(10), "h1", &omitted_with_sample);
+    let report =
+        summarize_workspaces(&[root.path().to_path_buf()], opts(GroupBy::Repo), &mut NoneMerged);
+    assert_eq!(report.records_grouped, 3, "every sweep stays in the denominator");
+    assert!((report.rows[0].doctor_phase_rate - 1.0 / 3.0).abs() < 1e-9);
 
-    let report = summarize(
-        &[entry(phased, day(10), "h1"), entry(clean, day(10), "h1")],
-        &SpawnDeathIndex::default(),
-        opts(GroupBy::Repo),
-        &mut NoneMerged,
-        vec!["/ws".into()],
+    let text = render_text(&report);
+    assert!(
+        !text.contains("Doctor% is approximate"),
+        "the retired approximation footer must not render"
     );
-    assert!((report.rows[0].doctor_phase_rate - 0.5).abs() < 1e-9);
+    assert!(text.contains("positive recorded `doctor_cycles`"));
+    assert!(text.contains("stay in the denominator"));
 }
 
 #[test]
@@ -969,7 +1053,8 @@ fn two_workspace_fixture_aggregates_across_both_journals() {
     write_envelope(b.path(), day(21), "host-1", &sonnet);
 
     // A spawn death in workspace B, classified only in the SIBLING
-    // journal — the fallback path this ships with until #8056.
+    // journal — the fallback for a record carrying no top-level
+    // `failure_class`.
     let mut dead = record("s-dead", "o/beta", Some("claude-sonnet-5"), SweepResult::Failure, 900);
     dead.config.insert("arm".into(), "B".into());
     write_envelope(b.path(), day(21), "host-1", &dead);
@@ -1091,3 +1176,135 @@ fn rendered_text_names_the_card_and_the_relationship_to_the_old_summary() {
 
 #[cfg(test)]
 mod first_pass_tests;
+
+/// Issue #14067: two mixes — the opposite-mix hypothesis (strong Curator/Judge,
+/// cheap Builder) against the reverse — compare on merged count, bounces and
+/// cost in one report, and a record with an unread PR timeline is not a zero.
+#[test]
+fn group_by_mix_compares_two_mixes_on_merges_bounces_and_cost() {
+    use crate::telemetry::JudgeVerdict;
+
+    fn usage(model: &str, input: i64) -> Vec<ModelUsageTotals> {
+        vec![ModelUsageTotals {
+            model: model.into(),
+            speed: "standard".into(),
+            service_tier: "standard".into(),
+            input,
+            cache_read: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            output: 0,
+        }]
+    }
+    fn phase(name: &str, model: &str, input: i64) -> PhaseDuration {
+        PhaseDuration {
+            tokens_by_model: Some(usage(model, input)),
+            ..PhaseDuration::new(name, 10)
+        }
+    }
+    fn mixed(id: &str, builder: &str, curator_judge: &str, pr: u32) -> SweepOutcomeRecord {
+        let mut r = record(id, "o/r", Some(builder), SweepResult::Success, 600);
+        r.effort = Some("high".into());
+        r.pr_number = Some(pr);
+        r.phase_durations = vec![
+            phase("curator", curator_judge, 1_000),
+            phase("builder", builder, 5_000),
+            phase("judge", curator_judge, 1_000),
+        ];
+        r.tokens_by_model = Some(usage(builder, 7_000));
+        r
+    }
+
+    // Mix A: strong Curator/Judge + cheap Builder. One sweep bounced once.
+    let a1 = mixed("a1", "claude-sonnet-5", "claude-opus-5", 1);
+    let mut a2 = mixed("a2", "claude-sonnet-5", "claude-opus-5", 2);
+    a2.judge_verdicts = Some(vec![
+        JudgeVerdict {
+            attempt: 1,
+            verdict: "fail".into(),
+        },
+        JudgeVerdict {
+            attempt: 2,
+            verdict: "pass".into(),
+        },
+    ]);
+    a2.doctor_cycles = Some(1);
+    // Mix B: the reverse. Clean pass, timeline read.
+    let mut b1 = mixed("b1", "claude-opus-5", "claude-sonnet-5", 3);
+    b1.judge_verdicts = Some(vec![JudgeVerdict {
+        attempt: 1,
+        verdict: "pass".into(),
+    }]);
+    b1.doctor_cycles = Some(0);
+
+    let report = summarize(
+        &[
+            entry(a1, day(10), "h"),
+            entry(a2, day(10), "h"),
+            entry(b1, day(10), "h"),
+        ],
+        &SpawnDeathIndex::default(),
+        opts(GroupBy::Mix),
+        &mut AllMerged,
+        vec!["/ws".into()],
+    );
+
+    assert_eq!(report.rows.len(), 2);
+    let a = &report.rows[0];
+    assert_eq!(
+        a.group,
+        "curator=claude-opus-5 builder=claude-sonnet-5 judge=claude-opus-5 | -/- | effort=high"
+    );
+    assert_eq!((a.sweeps, a.merged_prs), (2, Some(2)));
+    // Only a2's timeline was read: a1 is unknown, not a clean zero.
+    assert_eq!((a.bounce_records, a.judge_rejections, a.doctor_cycles), (1, 1, 1));
+    let b = &report.rows[1];
+    assert!(b
+        .group
+        .starts_with("curator=claude-sonnet-5 builder=claude-opus-5"));
+    assert_eq!((b.sweeps, b.merged_prs), (1, Some(1)));
+    assert_eq!((b.bounce_records, b.judge_rejections, b.doctor_cycles), (1, 0, 0));
+    // Cost is priced per record, so the Opus-builder mix costs more per sweep.
+    let per_sweep = |r: &GroupRow| r.weighted_tokens_usd.unwrap() / r.sweeps as f64;
+    assert!(per_sweep(b) > per_sweep(a));
+
+    let text = render_text(&report);
+    assert!(text.contains("grouped by mix"));
+    assert!(text.contains(&a.group) && text.contains("REJ") && text.contains("DR_CYC"));
+}
+
+/// #14241: a pre-#8222 record carries `doctor_cycles` with no `judge_verdicts`.
+/// Its cycles are summed (they are not gated on the `BNC_N` denominator), and the
+/// footnote must say so rather than claim both columns share `BNC_N`.
+#[test]
+fn mix_sums_legacy_doctor_cycles_outside_the_bnc_n_denominator() {
+    let mut acc = Accum::default();
+
+    let mut legacy = record("legacy", "o/r", None, SweepResult::Success, 60);
+    legacy.doctor_cycles = Some(2);
+    mix::accumulate_bounces(&mut acc, &legacy);
+    assert_eq!((acc.bounce_records, acc.judge_rejections, acc.doctor_cycles), (0, 0, 2));
+
+    // A current record has both fields and counts toward the denominator.
+    let mut current = record("current", "o/r", None, SweepResult::Success, 60);
+    current.judge_verdicts = Some(vec![crate::telemetry::JudgeVerdict {
+        attempt: 1,
+        verdict: "fail".into(),
+    }]);
+    current.doctor_cycles = Some(1);
+    mix::accumulate_bounces(&mut acc, &current);
+    assert_eq!((acc.bounce_records, acc.judge_rejections, acc.doctor_cycles), (1, 1, 3));
+
+    // `judge_verdicts` alone: counted as a bounce record, adds no cycles.
+    let mut verdicts_only = record("verdicts", "o/r", None, SweepResult::Success, 60);
+    verdicts_only.judge_verdicts = Some(Vec::new());
+    mix::accumulate_bounces(&mut acc, &verdicts_only);
+    assert_eq!((acc.bounce_records, acc.judge_rejections, acc.doctor_cycles), (2, 1, 3));
+
+    // Neither field: unknown, adds to nothing.
+    mix::accumulate_bounces(&mut acc, &record("none", "o/r", None, SweepResult::Success, 60));
+    assert_eq!((acc.bounce_records, acc.judge_rejections, acc.doctor_cycles), (2, 1, 3));
+
+    assert!(mix::MIX_NOTE.contains("every sweep carrying `doctor_cycles`"));
+    assert!(!mix::MIX_NOTE.contains("both summed over the BNC_N"));
+}

@@ -1,9 +1,10 @@
 # Configuration for cargo-deny
 # https://embarkstudios.github.io/cargo-deny/
 #
-# Run by `.github/workflows/ci-daily.yml` (#9085), as four separate
-# `cargo deny check <which>` steps so an advisory and a licence regression
-# cannot hide behind each other.
+# Run by `.github/workflows/ci-daily.yml` (#9085), as three separate
+# `cargo deny check <which>` steps (`bans`, `licenses`, `sources`) so failures
+# cannot hide behind each other. Scheduled Rust advisory scanning runs
+# centrally for the fleet (2AMLogic/2am#9189).
 #
 # Until #9085 this file existed but NO job ran it (found in the #9065
 # supply-chain audit, 2026-09-26), so it had quietly kept the pre-0.14
@@ -19,7 +20,13 @@
 # Everything in the RustSec database is an error by default under the current
 # schema; the old per-class severity knobs no longer exist. Exceptions go in
 # `ignore` below, each with a comment saying why and when it goes away.
-ignore = []
+ignore = [
+    # chrono 0.4.45 is unmaintained (RUSTSEC-2026-0543, chronotope/chrono#1768)
+    # and no patched release exists; upstream recommends migrating to jiff or
+    # time. Goes away once loom-daemon no longer depends on chrono, or a
+    # maintained chrono release is published.
+    "RUSTSEC-2026-0543",
+]
 # A yanked crate in the lockfile is a warning, not a failure: yanking is often
 # administrative (a bad publish, a version-number mistake) and the daily run
 # should not go red for one while a `cargo update` is pending.
@@ -59,13 +66,9 @@ exceptions = []
 multiple-versions = "warn"
 # A wildcard version requirement means the next breaking release of that crate
 # lands in this workspace without a diff. No registry dependency is wildcarded.
-# The only version-less requirement is loom-api's intra-workspace path
-# dependency on loom-daemon, which cannot drift that way. allow-wildcard-paths
-# exempts it, and it applies only because loom-api is `publish = false`.
-# Do not add a `version =` to that path dependency to satisfy this check:
-# PRs must never hand-edit version-bearing files (#7743).
+# Do not introduce a wildcard requirement (or a version-less path dependency)
+# to dodge this check: PRs must never hand-edit version-bearing files (#7743).
 wildcards = "deny"
-allow-wildcard-paths = true
 deny = []
 
 [sources]

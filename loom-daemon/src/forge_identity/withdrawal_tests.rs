@@ -64,6 +64,9 @@ fn a_core_rate_limit_withdraws_only_that_owners_core_bucket() {
         secondary: false,
         retry_after: None,
         remaining: None,
+        graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let w = withdraw_after_in(
         RoutingMode::Scoped,
@@ -133,6 +136,9 @@ fn a_header_reset_books_the_bucket_exhausted() {
         secondary: false,
         retry_after: None,
         remaining: None,
+        graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     withdraw_after_in(RoutingMode::Scoped, app, "acme/x", failure, "test", now, &no_probe);
     let key = BucketKey::new("app-940002", "acme", Resource::Graphql);
@@ -156,6 +162,9 @@ fn a_refusal_reporting_headroom_does_not_withdraw_the_reader_until_reset() {
         secondary: false,
         retry_after: None,
         remaining: Some(30),
+        graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let w = withdraw_after_in(RoutingMode::Scoped, app, "acme/x", failure, "test", now, &no_probe);
     let (_, _, until, source, _) = scoped(&w);
@@ -183,6 +192,9 @@ fn the_reset_comes_from_the_header_then_the_probe_then_the_default() {
             secondary: false,
             retry_after: None,
             remaining: None,
+            graphql_primary_message: false,
+            http_status: None,
+            evidence: Evidence::Unattributed,
         };
         plan_withdrawal("acme/x", f, now, RoutingMode::Scoped, "940003", probe)
     };
@@ -413,6 +425,88 @@ fn a_real_core_limit_still_empties_core_until_its_reset() {
     assert_eq!((r.remaining, r.reset_epoch), (Some(0), reset));
 }
 
+// ---- #14881: the refusal books at its observation instant ---------------------
+
+#[test]
+fn a_scoped_refusal_books_the_bucket_at_its_observation_instant() {
+    // The bucket write behind a header-reset refusal used a fresh wall
+    // clock, so a refusal observed before a newer positive reading erased
+    // it once the ambient clock rolled past the reading. Every fixture
+    // instant is a whole second before a separately sampled ambient anchor
+    // and the raw header reset sits far beyond it, so the write happens
+    // under both clocks and only its booking instant can differ.
+    let anchor = SystemTime::now();
+    let at = |before: u64| anchor - Duration::from_secs(before);
+    let app = "940106";
+    let refusal = Failure::RateLimited {
+        resource: Resource::Graphql,
+        reset: Some(anchor + Duration::from_secs(3000)),
+        secondary: false,
+        retry_after: None,
+        remaining: Some(0),
+        graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
+    };
+    let proven = |owner: &str, now: SystemTime| {
+        super::super::route::primary_graphql_withdrawn_at(app, owner, now)
+    };
+
+    // Older positive headroom: the refusal is the newer evidence and must
+    // replace it, stamped with the supplied observation instant.
+    let older_key = || BucketKey::new("app-940106", "obs-older", Resource::Graphql);
+    forge_bucket_book::insert(
+        older_key(),
+        forge_bucket_book::Reading {
+            limit: Some(5000),
+            remaining: Some(12),
+            used: None,
+            reset_epoch: epoch_secs(at(120)),
+            observed_at: epoch_secs(at(120)),
+            source: forge_bucket_book::Source::Header,
+        },
+    );
+    withdraw_after_in(RoutingMode::Scoped, app, "obs-older/x", refusal, "test", at(119), &no_probe);
+    let r = forge_bucket_book::reading(&older_key(), epoch_secs(at(60))).unwrap();
+    assert_eq!(r.remaining, Some(0));
+    assert_eq!(r.source, forge_bucket_book::Source::Refusal);
+    assert_eq!(
+        r.observed_at,
+        epoch_secs(at(119)),
+        "the refusal books at its observation instant, not the ambient clock"
+    );
+    assert!(proven("obs-older", at(60)));
+
+    // Newer positive headroom: a refusal observed one second earlier must
+    // not erase it, and the route's proof predicate stays contradicted.
+    let newer_key = || BucketKey::new("app-940106", "obs-newer", Resource::Graphql);
+    forge_bucket_book::insert(
+        newer_key(),
+        forge_bucket_book::Reading {
+            limit: Some(5000),
+            remaining: Some(12),
+            used: None,
+            reset_epoch: epoch_secs(anchor) + 300,
+            observed_at: epoch_secs(at(1)),
+            source: forge_bucket_book::Source::Header,
+        },
+    );
+    withdraw_after_in(RoutingMode::Scoped, app, "obs-newer/x", refusal, "test", at(2), &no_probe);
+    let r = forge_bucket_book::reading(&newer_key(), epoch_secs(anchor)).unwrap();
+    assert_eq!(
+        (r.source, r.remaining, r.observed_at),
+        (forge_bucket_book::Source::Header, Some(12), epoch_secs(at(1))),
+        "the newer positive reading survives the older refusal"
+    );
+    assert!(forge_read_pool::is_budget_withdrawn_at(
+        app,
+        "obs-newer",
+        Resource::Graphql,
+        anchor
+    ));
+    assert!(!proven("obs-newer", anchor));
+}
+
 // ---- secondary and credential -----------------------------------------------
 
 #[test]
@@ -492,6 +586,9 @@ fn a_secondary_withdrawal_covers_every_resource_of_that_owner_only() {
         secondary: true,
         retry_after: Some(Duration::from_secs(120)),
         remaining: None,
+        graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     withdraw_after_in(RoutingMode::Scoped, app, "acme/x", f, "test", now, &no_probe);
     let during = now + Duration::from_secs(60);
@@ -552,13 +649,99 @@ fn the_refused_pool_comes_from_the_response_else_the_static_pool() {
             secondary: false,
             retry_after: None,
             remaining: Some(0),
+            graphql_primary_message: false,
+            http_status: Some(403),
+            evidence: Evidence::Exhausted403,
         }
     );
+    assert!(f.is_primary_graphql());
     let f = classify_failure_in(RoutingMode::Scoped, "", Some(429), None, Resource::Search);
-    assert_eq!(f, Some(Failure::rate_limited(Resource::Search)));
+    assert_eq!(
+        f,
+        Some(Failure::RateLimited {
+            resource: Resource::Search,
+            reset: None,
+            secondary: false,
+            retry_after: None,
+            remaining: None,
+            graphql_primary_message: false,
+            http_status: Some(429),
+            evidence: Evidence::Status429,
+        })
+    );
     // A 403 whose headers say the pool is empty is a rate limit, not coverage.
     let f = classify_failure_in(RoutingMode::Scoped, "", Some(403), Some(&h), Resource::Core);
     assert!(matches!(f, Some(Failure::RateLimited { .. })), "{f:?}");
+}
+
+#[test]
+fn explicit_primary_graphql_evidence_yields_to_retry_after_and_positive_remaining() {
+    let classify = |status, headers: Option<&RateLimitHeaders>| {
+        classify_failure_in(
+            RoutingMode::Scoped,
+            "GraphQL: API rate limit already exceeded",
+            status,
+            headers,
+            Resource::Graphql,
+        )
+        .unwrap()
+    };
+    let mut h = headers(None, None);
+    h.resource = Some("graphql".into());
+    assert!(classify(None, None).is_primary_graphql());
+    assert!(classify(Some(403), Some(&h)).is_primary_graphql());
+    h.retry_after_secs = Some(60);
+    assert!(!classify(Some(429), Some(&h)).is_primary_graphql());
+    h.retry_after_secs = None;
+    h.remaining = Some(12);
+    assert!(!classify(Some(403), Some(&h)).is_primary_graphql());
+}
+
+#[test]
+fn a_new_primary_graphql_observation_keeps_its_own_shorter_expiry() {
+    let app = "940043";
+    let owner = "proof-history";
+    let repo = "proof-history/example";
+    let now = t0();
+    let at = |seconds| now + Duration::from_secs(seconds);
+    let primary = |observed_at, until| {
+        let failure = Failure::RateLimited {
+            resource: Resource::Graphql,
+            reset: Some(until),
+            secondary: false,
+            retry_after: None,
+            remaining: Some(0),
+            graphql_primary_message: false,
+            http_status: None,
+            evidence: Evidence::Unattributed,
+        };
+        withdraw_after_in(RoutingMode::Scoped, app, repo, failure, "test", observed_at, &no_probe);
+    };
+    let proven = |now| super::super::route::primary_graphql_withdrawn_at(app, owner, now);
+
+    primary(at(0), at(300));
+    assert!(proven(at(10)));
+    forge_bucket_book::insert(
+        BucketKey::new("app-940043", owner, Resource::Graphql),
+        forge_bucket_book::Reading {
+            limit: Some(5000),
+            remaining: Some(12),
+            used: None,
+            reset_epoch: epoch_secs(at(300)),
+            observed_at: epoch_secs(at(30)),
+            source: forge_bucket_book::Source::Header,
+        },
+    );
+    assert!(!proven(at(30)));
+
+    primary(at(60), at(120));
+    assert!(proven(at(100)));
+    assert!(!proven(at(120)));
+    primary(at(20), at(500)); // a delayed older observation
+    primary(at(60), at(240)); // conflicting expiry for the same observation time
+    assert!(proven(at(100)));
+    assert!(!proven(at(120)));
+    assert!(forge_read_pool::is_budget_withdrawn_at(app, owner, Resource::Graphql, at(150)));
 }
 
 #[test]
@@ -815,5 +998,288 @@ fn a_plain_404_with_no_served_evidence_is_judged_unproven_and_a_403_is_not() {
     assert_eq!(
         judge(Some(404), "Resource not accessible by integration"),
         CoverageRefusal::Withdraw
+    );
+}
+
+// ---- #15924: a refusal is attributable from the WARN alone --------------------
+
+/// The refusal logged on loom-crew-8 at 2026-11-29T08:48:04Z: a
+/// `ratification.pr_get` through the choke point, made without `--include`,
+/// so refused header-less (`remaining=- reset=-`) while GitHub's own headers
+/// on a sibling `--include` call that second read `remaining=0 used=15000`.
+const HEADERLESS_RATE_LIMIT: &str =
+    "gh: API rate limit exceeded for installation 165584266. (Retry after 00:08:59) (HTTP 403)";
+
+#[test]
+fn a_headerless_rate_limit_is_a_rate_limit_attributed_to_its_text() {
+    // No parsed response: the status comes from `gh`'s stderr, the branch
+    // from its message. Measured, not presumed: the issue's hypothesis that
+    // a header-less refusal is a non-quota refusal read as exhaustion is
+    // refuted by the sibling call's own headers (see the PR).
+    let f =
+        classify_failure_in(RoutingMode::Scoped, HEADERLESS_RATE_LIMIT, None, None, Resource::Core)
+            .unwrap();
+    assert!(
+        matches!(
+            f,
+            Failure::RateLimited {
+                resource: Resource::Core,
+                remaining: None,
+                reset: None,
+                secondary: false,
+                http_status: Some(403),
+                evidence: Evidence::Text,
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    // The on-demand probe showing the bucket empty ends it at the reset.
+    let now = t0();
+    let reset = now + Duration::from_secs(539);
+    let w = plan_withdrawal(
+        "2AMLogic/gf180-parasynth",
+        f,
+        now,
+        RoutingMode::Scoped,
+        "5101048",
+        &|_, _, _| Some(reset),
+    );
+    assert_eq!(scoped(&w), ("2amlogic", ResourceScope::Core, reset, ResetSource::Probe, false));
+}
+
+#[test]
+fn a_headerless_non_quota_refusal_never_withdraws_an_owner_wide_resource() {
+    // No `rate limit` match, no 401, no 429, no `remaining=0`: a 404 or a
+    // permissions refusal is the repo's alone, a 5xx or a transport error is
+    // not the credential's at all. None reaches the `(app, owner, resource)`
+    // scope, with or without a parsed status.
+    let now = t0();
+    let cases = [
+        ("gh: Not Found (HTTP 404)", None),
+        ("gh: Not Found (HTTP 404)", Some(404)),
+        ("gh: Resource not accessible by integration (HTTP 403)", None),
+        ("gh: Resource not accessible by integration (HTTP 403)", Some(403)),
+        ("gh: Server Error (HTTP 502)", None),
+        ("gh: Server Error (HTTP 502)", Some(502)),
+        ("gh: could not resolve host: api.github.com", None),
+        ("gh: HTTP 403: Forbidden", Some(403)),
+    ];
+    for (stderr, status) in cases {
+        let f = classify_failure_in(RoutingMode::Scoped, stderr, status, None, Resource::Core);
+        match f {
+            None => {}
+            Some(Failure::Coverage) => {
+                let w = plan_withdrawal(
+                    "acme/x",
+                    Failure::Coverage,
+                    now,
+                    RoutingMode::Scoped,
+                    "940030",
+                    &no_probe,
+                );
+                assert!(
+                    matches!(w, Withdrawal::Repo { .. }),
+                    "{stderr:?} / {status:?} withdrew {w:?}"
+                );
+            }
+            Some(other) => panic!("{stderr:?} / {status:?} became {other:?}"),
+        }
+    }
+    // A parsed 403 with headers that do not say the pool is empty is
+    // coverage too: only `remaining == Some(0)` makes a 403 a rate limit.
+    let h = RateLimitHeaders {
+        remaining: Some(12),
+        ..headers(None, None)
+    };
+    assert_eq!(
+        classify_failure_in(
+            RoutingMode::Scoped,
+            "gh: Resource not accessible by integration (HTTP 403)",
+            Some(403),
+            Some(&h),
+            Resource::Core
+        ),
+        Some(Failure::Coverage)
+    );
+}
+
+#[test]
+fn the_evidence_names_the_strongest_branch_that_matched() {
+    let hourly = 1_900_000_500;
+    let c = |stderr: &str, status: Option<u16>, headers: Option<&RateLimitHeaders>| {
+        classify_failure_in(RoutingMode::Scoped, stderr, status, headers, Resource::Core).unwrap()
+    };
+    // A 403 whose own headers say the pool is empty: header-proven.
+    let f = c(
+        "gh: API rate limit exceeded for installation 1. (HTTP 403)",
+        Some(403),
+        Some(&headers(Some(hourly), None)),
+    );
+    assert!(
+        matches!(
+            f,
+            Failure::RateLimited {
+                evidence: Evidence::Exhausted403,
+                http_status: Some(403),
+                remaining: Some(0),
+                reset: Some(_),
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    // 429 from the parsed status, with nothing on stderr.
+    let f = c("", Some(429), None);
+    assert!(
+        matches!(
+            f,
+            Failure::RateLimited {
+                evidence: Evidence::Status429,
+                http_status: Some(429),
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    // 429 from `gh`'s text alone.
+    let f = c("gh: Too many requests (HTTP 429)", None, None);
+    assert!(
+        matches!(
+            f,
+            Failure::RateLimited {
+                evidence: Evidence::Status429,
+                http_status: Some(429),
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    // A secondary limit: by its text, or by `Retry-After` on a 403.
+    let f = c("gh: You have exceeded a secondary rate limit. (HTTP 403)", None, None);
+    assert!(
+        matches!(
+            f,
+            Failure::RateLimited {
+                evidence: Evidence::Secondary,
+                secondary: true,
+                http_status: Some(403),
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    let f = c("", Some(403), Some(&headers(Some(hourly), Some(30))));
+    assert!(
+        matches!(
+            f,
+            Failure::RateLimited {
+                evidence: Evidence::Secondary,
+                secondary: true,
+                http_status: Some(403),
+                retry_after: Some(_),
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    // The legacy classifier does not attribute, and still withdraws.
+    let f = classify_failure_in(
+        RoutingMode::Legacy,
+        "gh: API rate limit exceeded for installation 1. (HTTP 403)",
+        Some(403),
+        None,
+        Resource::Core,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            f,
+            Failure::RateLimited {
+                evidence: Evidence::Unattributed,
+                http_status: None,
+                ..
+            }
+        ),
+        "{f:?}"
+    );
+    assert!(matches!(
+        plan_withdrawal("acme/x", f, t0(), RoutingMode::Legacy, "940031", &no_probe),
+        Withdrawal::AppWide { .. }
+    ));
+}
+
+#[test]
+fn the_withdrawal_note_attributes_the_refusal_and_names_the_books_source() {
+    let now = t0();
+    let app = "940032";
+    let text =
+        classify_failure_in(RoutingMode::Scoped, HEADERLESS_RATE_LIMIT, None, None, Resource::Core)
+            .unwrap();
+    assert_eq!(
+        scoped_note(app, text, "acme", ResetSource::Default, false, now),
+        "end from default; refusal reported remaining=- reset=-; http=403 evidence=text"
+    );
+    // A refused credential carries no rate-limit evidence.
+    assert_eq!(
+        scoped_note(app, Failure::Credential, "acme", ResetSource::Default, false, now),
+        "end from default; refusal reported remaining=- reset=-"
+    );
+    // An end "from probe" with nothing believed in the book names no source.
+    assert_eq!(
+        scoped_note(app, text, "acme", ResetSource::Probe, false, now),
+        "end from probe; refusal reported remaining=- reset=-; http=403 evidence=text"
+    );
+
+    // The book holds the bucket empty, marked from an earlier refusal's own
+    // headers (`mark_exhausted_at`): the on-demand probe is throttled to one
+    // per `(app, owner)` a minute, so that mark is what "from probe" read —
+    // as in the 2026-11-29 00:56:17Z burst, where it followed such a refusal
+    // by 11 ms.
+    let reset = now + Duration::from_secs(539);
+    let key = BucketKey::new("app-940032", "acme", Resource::Core);
+    forge_bucket_book::mark_exhausted_at(key.clone(), epoch_secs(reset), epoch_secs(now));
+    assert_eq!(
+        scoped_note(app, text, "acme", ResetSource::Probe, false, now),
+        "end from probe (book=refusal); refusal reported remaining=- reset=-; \
+         http=403 evidence=text"
+    );
+    // A probe's own reading, or a response header's, is named as such.
+    let reading = |source| forge_bucket_book::Reading {
+        limit: Some(15_000),
+        remaining: Some(0),
+        used: Some(15_000),
+        reset_epoch: epoch_secs(reset),
+        observed_at: epoch_secs(now) + 1,
+        source,
+    };
+    forge_bucket_book::insert(key.clone(), reading(forge_bucket_book::Source::Probe));
+    assert!(scoped_note(app, text, "acme", ResetSource::Probe, false, now)
+        .starts_with("end from probe (book=probe); "),);
+    forge_bucket_book::insert(key.clone(), reading(forge_bucket_book::Source::Header));
+    assert!(scoped_note(app, text, "acme", ResetSource::Probe, true, now)
+        .starts_with("end from probe (book=header), secondary limit; "),);
+    // Other sources never consult the book.
+    assert_eq!(
+        scoped_note(app, text, "acme", ResetSource::Headroom, false, now),
+        "end from headroom; refusal reported remaining=- reset=-; http=403 evidence=text"
+    );
+
+    // A header-proven refusal reports what its headers said.
+    let proven = classify_failure_in(
+        RoutingMode::Scoped,
+        "",
+        Some(403),
+        Some(&headers(Some(epoch_secs(reset)), None)),
+        Resource::Core,
+    )
+    .unwrap();
+    assert_eq!(
+        scoped_note(app, proven, "acme", ResetSource::Header, false, now),
+        format!(
+            "end from header; refusal reported remaining=0 reset={}; \
+             http=403 evidence=403-exhausted",
+            epoch_secs(reset)
+        )
     );
 }

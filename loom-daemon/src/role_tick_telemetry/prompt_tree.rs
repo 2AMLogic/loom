@@ -60,12 +60,12 @@ pub struct PromptTree {
 /// One bounded local `git` read; `None` on a non-zero exit, a spawn failure
 /// or a timeout (#12111).
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    git::ok(root, args, LOCAL_TIMEOUT).ok()
+    git::ok_as("prompt_tree", root, args, LOCAL_TIMEOUT).ok()
 }
 
 /// `root`'s `origin` URL, for classification only: it must not be exported.
 pub(crate) fn git_remote_url(root: &Path) -> Option<String> {
-    git(root, &["remote", "get-url", "origin"])
+    crate::git_utils::checkout_facts::checkout_origin_url("prompt_tree", root, LOCAL_TIMEOUT)
 }
 
 /// Read the prompt tree of `root`. `None` when `root` is not a git checkout.

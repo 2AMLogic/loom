@@ -4,10 +4,10 @@
 //! reads, parses, serializes, or logs its contents.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -19,6 +19,7 @@ use super::account_registry::{
 };
 use super::paths::codex_profile_root;
 use super::session_lifecycle::{container_name, is_session_managed};
+use crate::proc_exec::{Completion, ExecError};
 
 const AUTH_FILE: &str = "auth.json";
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,6 +82,31 @@ pub struct AccountStatus {
     /// indistinguishable from a host-direct one, the mechanism is reported
     /// separately instead of being inferred from a missing probe.
     pub session_managed: bool,
+    /// Codex hook trust for Loom's managed entry (#14105): `recorded`,
+    /// `sealed` (no recorded decision, but a launch vets the registration and
+    /// passes the waiver instead) or `missing`.
+    pub hook_trust: &'static str,
+    /// This account's registered private-clone repositories (issue #14298),
+    /// read from its private-workspace `workspace.json`. Populated by
+    /// `accounts list` only; absent for host-mode accounts and for every
+    /// other verb, so their JSON is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_clone: Option<PrivateCloneStatus>,
+    /// The image the account's session container was created with (issue
+    /// #14298), read back from the running container — `None` when no
+    /// running container can be observed (stopped session, no docker),
+    /// never a placeholder value. Populated by `accounts list` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+/// An account's registered private-clone repositories as `accounts list`
+/// reports them (issue #14298): the primary clone plus every additional
+/// registration, by URL — the same facts `accounts session status` prints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrivateCloneStatus {
+    pub repository: String,
+    pub additional_repositories: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -184,60 +210,27 @@ pub trait CodexCommandRunner {
         let _ = container;
         Ok(None)
     }
+
+    /// The image the named session container was created with, read back
+    /// from the running container (issue #14298). `Ok(None)` means no image
+    /// is known — the container is absent or not running, or the runner has
+    /// no container seam (every test double predating #14298) — so
+    /// `accounts list` reports "image unknown" instead of a placeholder.
+    fn container_image(&self, container: &str) -> Result<Option<String>> {
+        let _ = container;
+        Ok(None)
+    }
 }
 
 pub struct ProcessCodexRunner;
 
 impl ProcessCodexRunner {
     fn bounded_status(profile: &Path) -> Result<RunnerOutput> {
-        let mut child = match Command::new("codex")
-            .args(["login", "status"])
-            .env("CODEX_HOME", profile)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(RunnerOutput {
-                    success: false,
-                    unavailable: true,
-                    timed_out: false,
-                    exit_code: None,
-                    summary: "Codex CLI is not installed or not on PATH".into(),
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let mut bytes = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    stdout
-                        .take(MAX_STATUS_BYTES as u64)
-                        .read_to_end(&mut bytes)?;
-                }
-                if bytes.is_empty() {
-                    if let Some(stderr) = child.stderr.take() {
-                        stderr
-                            .take(MAX_STATUS_BYTES as u64)
-                            .read_to_end(&mut bytes)?;
-                    }
-                }
-                let summary =
-                    classify_login_status(status.success(), &String::from_utf8_lossy(&bytes));
-                return Ok(RunnerOutput {
-                    success: status.success(),
-                    unavailable: false,
-                    timed_out: false,
-                    exit_code: status.code(),
-                    summary: summary.into(),
-                });
-            }
-            if started.elapsed() >= STATUS_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
+        let mut command = Command::new("codex");
+        command.args(["login", "status"]).env("CODEX_HOME", profile);
+        let output = match crate::proc_exec::run_bounded(command, STATUS_TIMEOUT) {
+            Ok(Completion::Exited(output)) => output,
+            Ok(Completion::TimedOut { .. }) => {
                 return Ok(RunnerOutput {
                     success: false,
                     unavailable: false,
@@ -246,8 +239,32 @@ impl ProcessCodexRunner {
                     summary: "Codex login status timed out".into(),
                 });
             }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+            Err(ExecError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RunnerOutput {
+                    success: false,
+                    unavailable: true,
+                    timed_out: false,
+                    exit_code: None,
+                    summary: "Codex CLI is not installed or not on PATH".into(),
+                });
+            }
+            Err(ExecError::Spawn(error) | ExecError::Collect(error)) => return Err(error.into()),
+        };
+        let text = if output.stdout.is_empty() {
+            &output.stderr
+        } else {
+            &output.stdout
+        };
+        let text = &text[..text.len().min(MAX_STATUS_BYTES)];
+        let summary =
+            classify_login_status(output.status.success(), &String::from_utf8_lossy(text));
+        Ok(RunnerOutput {
+            success: output.status.success(),
+            unavailable: false,
+            timed_out: false,
+            exit_code: output.status.code(),
+            summary: summary.into(),
+        })
     }
 }
 
@@ -294,6 +311,18 @@ impl CodexCommandRunner for ProcessCodexRunner {
             &super::session_lifecycle::ProcessContainerRunner,
             container,
         )
+    }
+
+    fn container_image(&self, container: &str) -> Result<Option<String>> {
+        use super::session_lifecycle::ContainerRunner;
+        // The image is knowable only from a running container: a stopped
+        // one may be one recreate-on-start away from a different image
+        // (#11727), so reporting its recorded ref could be stale (issue
+        // #14298).
+        Ok(super::session_lifecycle::ProcessContainerRunner
+            .inspect(container)?
+            .filter(|state| state.running)
+            .and_then(|state| state.image))
     }
 }
 
@@ -451,8 +480,46 @@ impl<R: CodexCommandRunner> AccountLifecycle<R> {
     pub fn list(&self, probe: bool) -> Result<Vec<AccountStatus>> {
         account_inventory(&self.workspace, AccountProvider::Codex)?
             .into_iter()
-            .map(|account| self.status_for(account, probe))
+            .map(|account| {
+                let profile = account.credential_reference.clone();
+                let mut status = self.status_for(account, probe)?;
+                self.attach_list_details(&mut status, &profile);
+                Ok(status)
+            })
             .collect()
+    }
+
+    /// Attach the session facts only `accounts list` reports (issue #14298):
+    /// the account's registered private-clone repositories and the image of
+    /// its running session container. Deliberately not part of
+    /// [`Self::status_for`] — every other verb that returns
+    /// [`AccountStatus`] keeps its output unchanged. Best-effort by
+    /// contract: a container runtime that cannot answer (missing binary,
+    /// daemon down) yields an absent image rather than a failed list, and
+    /// an account with neither private-workspace state nor a session marker
+    /// costs no docker call at all.
+    fn attach_list_details(&self, status: &mut AccountStatus, profile: &Path) {
+        if let Some(config) = super::private_workspace::registrations(profile) {
+            status.private_clone = Some(PrivateCloneStatus {
+                repository: config.repository.clone(),
+                additional_repositories: config
+                    .repositories
+                    .iter()
+                    .map(|registered| registered.repository.clone())
+                    .collect(),
+            });
+            status.image = self
+                .runner
+                .container_image(&config.container)
+                .ok()
+                .flatten();
+        } else if status.session_managed {
+            status.image = self
+                .runner
+                .container_image(&container_name(&status.name))
+                .ok()
+                .flatten();
+        }
     }
 
     pub fn status(&self, name: &str) -> Result<AccountStatus> {
@@ -755,6 +822,10 @@ impl<R: CodexCommandRunner> AccountLifecycle<R> {
         } else {
             login_state_from(&self.runner.login_status(&account.credential_reference)?)
         };
+        let hook_trust = super::codex_hooks::trust_state(
+            &account.credential_reference,
+            &super::private_workspace::bundle::registration(),
+        );
         Ok(AccountStatus {
             schema_version: 1,
             provider: account.id.provider,
@@ -765,6 +836,9 @@ impl<R: CodexCommandRunner> AccountLifecycle<R> {
             diagnostics,
             login_state,
             session_managed,
+            hook_trust,
+            private_clone: None,
+            image: None,
         })
     }
 
@@ -1943,6 +2017,80 @@ mod tests {
         assert_eq!(output.summary, "not logged in");
     }
 
+    #[cfg(unix)]
+    struct FakeCodex {
+        _dir: tempfile::TempDir,
+        _path: crate::env_test_support::EnvGuard,
+    }
+
+    #[cfg(unix)]
+    impl FakeCodex {
+        fn new(script: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            crate::exec_test_support::write_executable(
+                &bin.join("codex"),
+                format!("#!/bin/sh\n{script}\n"),
+            );
+            let rest: Vec<_> = std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect())
+                .unwrap_or_default();
+            let path = std::env::join_paths(std::iter::once(bin).chain(rest)).unwrap();
+            Self {
+                _path: crate::env_test_support::EnvGuard::set("PATH", path),
+                _dir: dir,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn bounded_status_of(profile: &Path) -> RunnerOutput {
+        ProcessCodexRunner::bounded_status(profile).unwrap()
+    }
+
+    #[test]
+    #[serial]
+    #[cfg(unix)]
+    fn bounded_status_reads_stdout_or_stderr_up_to_max_status_bytes() {
+        const MARKER: &str = "Not logged in";
+        let padding = "x".repeat(MAX_STATUS_BYTES);
+        let at_cap = &padding[..MAX_STATUS_BYTES - MARKER.len() - 1];
+        let cases = [
+            (format!("printf '%s' '{at_cap}'; printf '{MARKER}\\n'"), "not logged in"),
+            (
+                format!("printf '%s' '{padding}'; printf '{MARKER}\\n'"),
+                "Codex login status failed",
+            ),
+            (format!("printf '{MARKER}\\n' >&2"), "not logged in"),
+            (
+                format!("printf '%s' '{padding}' >&2; printf '{MARKER}\\n' >&2"),
+                "Codex login status failed",
+            ),
+        ];
+        for (script, expected) in cases {
+            let _codex = FakeCodex::new(&script);
+            let output = bounded_status_of(Path::new("/unused-codex-profile"));
+            assert_eq!(output.summary, expected, "script: {script:.40}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    #[cfg(unix)]
+    fn bounded_status_drains_a_child_that_outfills_the_pipe_buffers() {
+        const FLOOD: &str = "head -c 262144 /dev/zero | tr '\\0' 'x'";
+        let cases = [
+            format!("printf 'Not logged in\\n'; {FLOOD}"),
+            format!("{FLOOD} >&2; printf 'Not logged in\\n'"),
+        ];
+        for script in cases {
+            let _codex = FakeCodex::new(&script);
+            let output = bounded_status_of(Path::new("/unused-codex-profile"));
+            assert!(!output.timed_out, "a 256 KiB write read as a hang");
+            assert_eq!(output.summary, "not logged in", "script: {script:.40}");
+        }
+    }
+
     #[test]
     #[serial]
     fn status_maps_missing_timeout_nonzero_and_not_logged_in_without_output_leaks() {
@@ -2000,6 +2148,218 @@ mod tests {
             assert!(!serde_json::to_string(&status)
                 .unwrap()
                 .contains("recognizable-fake-secret"));
+        }
+    }
+
+    /// A runner whose only seam is [`CodexCommandRunner::container_image`]:
+    /// it records every container it is asked about and answers from a
+    /// fixed table (issue #14298).
+    struct ImageRunner {
+        images: Vec<(String, String)>,
+        fail: bool,
+        probes: Mutex<Vec<String>>,
+    }
+
+    impl CodexCommandRunner for ImageRunner {
+        fn login(&self, _profile: &Path, _device_auth: bool) -> Result<RunnerOutput> {
+            unreachable!("list-only test runner")
+        }
+
+        fn login_status(&self, _profile: &Path) -> Result<RunnerOutput> {
+            unreachable!("list(false) never probes login")
+        }
+
+        fn container_image(&self, container: &str) -> Result<Option<String>> {
+            self.probes.lock().unwrap().push(container.to_string());
+            if self.fail {
+                bail!("docker is unreachable");
+            }
+            Ok(self
+                .images
+                .iter()
+                .find(|(name, _)| name == container)
+                .map(|(_, image)| image.clone()))
+        }
+    }
+
+    fn import_account(workspace: &Path, name: &str) {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("auth.json");
+        fs::write(&source, "recognizable-fake-secret").unwrap();
+        AccountLifecycle::new(workspace, FakeRunner::default())
+            .unwrap()
+            .import(name, &source)
+            .unwrap();
+    }
+
+    /// Issue #14298's JSON contract is purely additive: a host-mode account
+    /// — no private workspace, no session marker — must serialize byte for
+    /// byte as before (neither `private_clone` nor `image` may appear), and
+    /// `accounts list` must not touch the container runtime for it at all.
+    #[test]
+    #[serial]
+    fn host_account_list_json_is_byte_identical_and_makes_no_container_call() {
+        let (workspace, _root, _env) = setup();
+        import_account(workspace.path(), "alice");
+        let service = AccountLifecycle::new(
+            workspace.path(),
+            ImageRunner {
+                images: Vec::new(),
+                fail: false,
+                probes: Mutex::new(Vec::new()),
+            },
+        )
+        .unwrap();
+
+        let statuses = service.list(false).unwrap();
+        assert_eq!(statuses.len(), 1);
+        let expected = serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "provider": "codex",
+            "name": "alice",
+            "enabled": true,
+            "credential_kind": "codex_home",
+            "provenance": "repo",
+            "diagnostics": {
+                "profile_exists": true,
+                "auth_shape": "valid",
+                "directory_mode_valid": true,
+                "auth_mode_valid": true,
+                "owner_valid": true
+            },
+            "login_state": "not_checked",
+            "session_managed": false,
+            "hook_trust": "missing"
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string_pretty(&statuses[0]).unwrap(),
+            expected,
+            "a host-mode account's JSON must be unchanged by #14298"
+        );
+        assert!(
+            service.runner.probes.lock().unwrap().is_empty(),
+            "an account with no session/private config must cost no docker call"
+        );
+    }
+
+    /// Issue #14298: for a private-clone account, `accounts list` reports
+    /// the primary plus every additional registered repository and the
+    /// image of the account's own session container.
+    #[test]
+    #[serial]
+    fn list_reports_private_clone_registrations_and_the_running_containers_image() {
+        use super::super::private_workspace::{Config, Registered};
+        let (workspace, root, _env) = setup();
+        import_account(workspace.path(), "alice");
+        import_account(workspace.path(), "bob");
+        let profile = root.path().join("alice");
+        let dir = root.path().join(".private-sessions").join("alice");
+        fs::create_dir_all(&dir).unwrap();
+        let container = container_name("alice");
+        fs::write(
+            dir.join("workspace.json"),
+            serde_json::to_vec_pretty(&Config {
+                schema_version: 1,
+                account: "alice".into(),
+                container: container.clone(),
+                engine: "fake-engine".into(),
+                docker_desktop: false,
+                repository: "https://forge.example/a/b".into(),
+                base: "main".into(),
+                repositories: vec![
+                    Registered {
+                        repository: "https://forge.example/c/d".into(),
+                        base: "main".into(),
+                        slug: "c-d".into(),
+                    },
+                    Registered {
+                        repository: "https://forge.example/e/f".into(),
+                        base: "release".into(),
+                        slug: "e-f".into(),
+                    },
+                ],
+                volume: "loom-codex-workspace-alice".into(),
+                profile: profile.clone(),
+                gh_config: None,
+                session_image: None,
+                extra_mounts: Vec::new(),
+                mirror_binds: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let image = "ghcr.io/example/loom-worker:1.2.3";
+        let service = AccountLifecycle::new(
+            workspace.path(),
+            ImageRunner {
+                images: vec![(container.clone(), image.to_string())],
+                fail: false,
+                probes: Mutex::new(Vec::new()),
+            },
+        )
+        .unwrap();
+
+        let statuses = service.list(false).unwrap();
+        let alice = statuses.iter().find(|s| s.name == "alice").unwrap();
+        assert_eq!(
+            alice.private_clone,
+            Some(super::PrivateCloneStatus {
+                repository: "https://forge.example/a/b".into(),
+                additional_repositories: vec![
+                    "https://forge.example/c/d".into(),
+                    "https://forge.example/e/f".into(),
+                ],
+            })
+        );
+        assert_eq!(alice.image.as_deref(), Some(image));
+        // Only alice's own container is asked; bob (host mode) costs nothing.
+        assert_eq!(
+            *service.runner.probes.lock().unwrap(),
+            vec![container],
+            "the image must be read from the private session's own container"
+        );
+        let bob = statuses.iter().find(|s| s.name == "bob").unwrap();
+        assert_eq!(bob.private_clone, None);
+        assert_eq!(bob.image, None);
+    }
+
+    /// Issue #14298: a host-mounted session-managed account reports its
+    /// session container's image; a stopped session (or a runtime that
+    /// cannot answer, or one that fails) degrades to "image absent" rather
+    /// than failing the list.
+    #[test]
+    #[serial]
+    fn list_reports_a_session_managed_accounts_image_and_degrades_gracefully() {
+        let (workspace, root, _env) = setup();
+        import_session_managed(workspace.path(), root.path(), "alice");
+        for (images, fail, expected) in [
+            (
+                vec![(container_name("alice"), "ghcr.io/example/session:9".to_string())],
+                false,
+                Some("ghcr.io/example/session:9"),
+            ),
+            (Vec::new(), false, None),
+            (Vec::new(), true, None),
+        ] {
+            let service = AccountLifecycle::new(
+                workspace.path(),
+                ImageRunner {
+                    images,
+                    fail,
+                    probes: Mutex::new(Vec::new()),
+                },
+            )
+            .unwrap();
+            let statuses = service.list(false).unwrap();
+            assert_eq!(statuses.len(), 1, "the list must survive a failing runtime");
+            assert_eq!(statuses[0].image.as_deref(), expected);
+            assert_eq!(statuses[0].private_clone, None);
+            assert_eq!(
+                *service.runner.probes.lock().unwrap(),
+                vec![container_name("alice")],
+                "the image must be read from the account's session container"
+            );
         }
     }
 }

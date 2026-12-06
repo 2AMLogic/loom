@@ -1,8 +1,7 @@
 //! The native artifact-resolution probe (epic #7810, PR 5).
 //!
 //! Adapts [`crate::release_resolve`] to the shape [`super::ArtifactResolution`]
-//! already reasons about. It lives here rather than in `auto_update.rs` because
-//! that file is over `.loom/docs/file-size-policy.md`'s threshold and frozen.
+//! already reasons about. It lives here rather than in `auto_update.rs`.
 //!
 //! Before this, the tick asked `loom-daemon-update.sh --resolve-json`. #7609
 //! chose that deliberately — "rather than reimplementing release resolution in
@@ -12,7 +11,9 @@
 
 use super::artifact_verdict::compare_versions;
 use super::{ArtifactInfo, ArtifactResolution};
-use crate::release_resolve::{build_time_repo, resolve, resolve_repo, Inputs, Resolution};
+use crate::release_resolve::{
+    build_time_repo, resolve, resolve_repo_with_source, Inputs, RepoSource, Resolution,
+};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -57,7 +58,14 @@ fn below_floor() -> Option<String> {
 /// resolution deciding to roll and the roll itself must name one repo.
 #[must_use]
 pub(super) fn fetch_repo(root: &Path) -> Option<String> {
-    resolve_repo(&env_inputs(root))
+    fetch_repo_with_source(root).map(|(repo, _)| repo)
+}
+
+/// [`fetch_repo`] paired with the tier that supplied the slug (#14224), so a
+/// below-floor tick that resolves no release can name what it asked.
+#[must_use]
+pub(super) fn fetch_repo_with_source(root: &Path) -> Option<(String, RepoSource)> {
+    resolve_repo_with_source(&env_inputs(root))
 }
 
 /// The update-script args for an artifact roll to `tag` (#10709).
@@ -198,9 +206,7 @@ pub(crate) fn running_binary() -> Option<std::path::PathBuf> {
 /// gets that as the reason, which is what keeps the tick falling back to
 /// source rather than reporting a forge problem.
 fn artifact_fetch_disabled() -> bool {
-    std::env::var("LOOM_DAEMON_UPDATE_FETCH")
-        .map(|v| matches!(v.trim(), "0" | "false" | "no" | "off"))
-        .unwrap_or(false)
+    !crate::env_flag::env_default_on("LOOM_DAEMON_UPDATE_FETCH")
 }
 
 #[cfg(test)]
@@ -267,14 +273,17 @@ mod tests {
 
     #[test]
     fn fetch_disabled_reads_the_documented_spellings_only() {
-        // The shell honoured 0/false/no/off. A stray "disabled" must not
-        // silently turn the artifact path off fleet-wide.
+        // The shell honoured 0/false/no/off; this reader also folds case, like
+        // every other default-on kill switch (#16223). A stray "disabled" must
+        // not silently turn the artifact path off fleet-wide.
         for (v, want) in [
             ("0", true),
             ("false", true),
             ("no", true),
             ("off", true),
             (" 0 ", true),
+            ("FALSE", true),
+            ("OFF", true),
             ("1", false),
             ("true", false),
             ("", false),

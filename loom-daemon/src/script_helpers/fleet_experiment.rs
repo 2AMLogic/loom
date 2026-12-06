@@ -51,6 +51,7 @@
 //! writes both the dispatch and role-runner pointers), explicit arm stamping in
 //! outcome records, and any change to the per-issue mode.
 
+use crate::cmd_out::DEFAULT_TIMEOUT;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -189,17 +190,16 @@ pub fn repo_kind(root: &Path) -> String {
     "docs".to_string()
 }
 
-/// `owner/name` for `root`, from `git remote get-url origin`; the directory
-/// basename when there is no remote to parse. Never calls the forge API — a
-/// plan must be buildable offline.
+/// `owner/name` for `root`, from `git remote get-url origin` (the shared
+/// cached read, #16638); the directory basename when there is no remote to
+/// parse. Never calls the forge API — a plan must be buildable offline.
 #[must_use]
 pub fn repo_slug(root: &Path) -> String {
     let basename = || {
         root.file_name()
             .map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned())
     };
-    let out = super::run_git(root, &["remote", "get-url", "origin"]);
-    let Some(url) = out.ok_stdout_trimmed() else {
+    let Some(url) = crate::git_utils::origin_url_bounded(root, DEFAULT_TIMEOUT) else {
         return basename();
     };
     crate::forge_cmd::parse_nwo_from_remote_url(&url).unwrap_or_else(basename)
@@ -223,7 +223,8 @@ pub fn merges_in_window(root: &Path, now: DateTime<Utc>) -> Option<u32> {
         .format("%Y-%m-%d")
         .to_string();
     let search = format!("merged:>={cutoff}");
-    let q = super::gh_query::<Vec<PrRow>, _>(
+    let q = super::gh_read_json::<Vec<PrRow>, _>(
+        "experiment.merges_in_window",
         &[
             "pr", "list", "--state", "merged", "--search", &search, "--limit", "200", "--json",
             "number",

@@ -90,11 +90,13 @@ impl HoldKind {
 ///
 /// - Ratification (#12992): the latest of its three markers, as for the
 ///   critical-file hold. It is read first and never waived by a standing
-///   authorization class.
+///   authorization class. A person's release, the two approving keys (#16711)
+///   and the ee key's rejection routed to Doctor (#16715, a released marker
+///   with its doctor line) all end the episode on that same marker.
 ///
 /// A critical-file hold wins over merge-risk when both stand: it never
 /// auto-merges, so it is the stricter of the two. A ratification hold wins over
-/// both: only a person's release ends it.
+/// both: nothing but its own release ends it.
 #[must_use]
 pub fn standing_hold<S: AsRef<str>>(comments: &[S]) -> Option<HoldKind> {
     let last = |pred: &dyn Fn(&str) -> bool| comments.iter().rposition(|c| pred(c.as_ref()));
@@ -195,6 +197,44 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }
 
+/// Champion may skip a held head while its ratification notice still covers
+/// the effective reviews. Doctor's repair intent only needs the recorded hold.
+pub(crate) fn hold_at_reviewed_head(
+    bodies: &[String],
+    records: &[serde_json::Value],
+    nwo: &str,
+    pr: u32,
+) -> Option<(String, Option<String>)> {
+    use ratification::Episode;
+    let record = unreleased_hold(bodies)?;
+    let Some((episode, notice)) = ratification::latest_episode(bodies.iter().map(String::as_str))
+    else {
+        return Some(record);
+    };
+    let current_keys = || ratification::trusted_key_status(nwo, u64::from(pr), &record.0, records);
+    let current = match episode {
+        Episode::Held {
+            head,
+            retry_pending,
+        } => {
+            !retry_pending
+                && head.as_ref() == Some(&record.0)
+                && ratification::notice_covers_reviews(
+                    notice,
+                    &ratification::review_stamp(current_keys().as_ref()),
+                )
+        }
+        Episode::KeysReleased { head } => {
+            head.as_ref() == Some(&record.0)
+                && current_keys().is_some_and(|keys| {
+                    crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
+                })
+        }
+        _ => true,
+    };
+    current.then_some(record)
+}
+
 /// A short digest of the effective `champion.standingAuthorizations` for the
 /// repo at `root` (#12933): the first 16 hex of the sha256 of its canonical
 /// JSON (object keys sorted; array order kept). Absent, null and non-array
@@ -258,6 +298,9 @@ pub fn judge_shape<L: AsRef<str>>(labels: &[L]) -> bool {
         .iter()
         .any(|l| matches!(l.as_ref(), "loom:review-requested" | "loom:reviewing"))
         && only_the_blocked_park(labels)
+        // A held stale-approval handback adds the queue label first so it
+        // stays retryable. Do not let Judge claim until approval is retired.
+        && !labels.iter().any(|l| l.as_ref() == "loom:pr")
 }
 
 /// The durable record the sweep's Doctor-cycle cap writes (#11861): one
@@ -266,14 +309,70 @@ pub fn judge_shape<L: AsRef<str>>(labels: &[L]) -> bool {
 pub const DOCTOR_CYCLE_CAP_MARKER: &str = "<!-- loom:doctor-cycle-cap -->";
 
 /// The phrase older cap parks logged ("PR #P blocked: doctor cycle exhausted
-/// after <k> Doctor→Judge round(s)"), still recognised in a comment.
+/// after <k> Doctor→Judge round(s)"); a cap reason in body park records
+/// ([`body_declares_doctor_cap`]). Legacy comment records are recognised by
+/// their terminal report format ([`legacy_doctor_cap_line`], #14862), not by
+/// this bare phrase.
 pub const DOCTOR_CYCLE_CAP_PHRASE: &str = "doctor cycle exhausted";
 
+/// `s` minus its leading ASCII digits (`Some("")` when all of `s` is digits);
+/// `None` when `s` does not open with at least one digit.
+fn strip_digits(s: &str) -> Option<&str> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    (end > 0).then(|| &s[end..])
+}
+
+/// Match the terminal record from the sweep prompts and historical reports
+/// with a terminal period (#5397), a blocked-label lead-in (#4519), or a
+/// sweep run and a grace-cycle sentence (#10406). In the last form the report
+/// may continue after the terminal sentence. Each form is anchored at the
+/// start of the line so an audit that quotes the phrase (#14862) stays prose.
+fn legacy_doctor_cap_line(line: &str) -> bool {
+    let line = line.trim().to_ascii_lowercase();
+    let (record, sweep_report) = if let Some(report) = line.strip_prefix("sweep (run sweep-") {
+        let Some((run_id, record)) = report.split_once("): ") else {
+            return false;
+        };
+        if run_id.is_empty()
+            || !run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        (record, true)
+    } else {
+        (
+            line.strip_prefix("marking `loom:blocked`. ")
+                .unwrap_or(&line),
+            false,
+        )
+    };
+    let tail = record
+        .strip_prefix("pr #")
+        .and_then(strip_digits)
+        .and_then(|s| s.strip_prefix(" blocked: doctor cycle exhausted after "))
+        .and_then(strip_digits)
+        .and_then(|s| s.strip_prefix(" doctor→judge "));
+    if sweep_report {
+        return tail
+            .and_then(|s| {
+                s.strip_prefix("rounds (one grace cycle granted); human attention required.")
+            })
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    }
+    matches!(
+        tail.map(|s| s.strip_suffix('.').unwrap_or(s)),
+        Some("round(s)" | "round(s); human attention required")
+    )
+}
+
 /// Whether the Doctor-cycle cap was hit after the latest hold notice: a
-/// trusted comment carrying [`DOCTOR_CYCLE_CAP_MARKER`] (or the legacy
-/// phrase), later than the newest hold marker. Doctor stops working such a
-/// PR; the Capped-PR Recovery Pass posts one recommendation for a human and
-/// leaves `loom:blocked` on (#11861 review).
+/// trusted comment carrying [`DOCTOR_CYCLE_CAP_MARKER`] (or a legacy
+/// terminal cap line, [`legacy_doctor_cap_line`]), later than the newest
+/// hold marker. Doctor stops working such a PR; the Capped-PR Recovery Pass
+/// posts one recommendation for a human and leaves `loom:blocked` on
+/// (#11861 review).
 #[must_use]
 pub fn doctor_cycle_capped<C: AsRef<str>>(trusted: &[C]) -> bool {
     let hold = trusted.iter().rposition(|c| {
@@ -285,8 +384,7 @@ pub fn doctor_cycle_capped<C: AsRef<str>>(trusted: &[C]) -> bool {
     trusted.iter().enumerate().any(|(i, c)| {
         let c = c.as_ref();
         hold.is_none_or(|h| i > h)
-            && (c.starts_with(DOCTOR_CYCLE_CAP_MARKER)
-                || c.to_ascii_lowercase().contains(DOCTOR_CYCLE_CAP_PHRASE))
+            && (c.starts_with(DOCTOR_CYCLE_CAP_MARKER) || c.lines().any(legacy_doctor_cap_line))
     })
 }
 
@@ -509,6 +607,50 @@ mod tests {
         // The durable marker is the cap record (#11861).
         let marked = format!("{DOCTOR_CYCLE_CAP_MARKER}\nPR #7 parked");
         assert!(!doctor_may_work(&shape, &[hold.as_str(), marked.as_str()]));
+        // The emitted terminal line with its optional human-attention suffix
+        // (`sweep-wave-lifecycle.md`, `sweep-mode-c-lifecycle.md`) is a cap in
+        // either episode position.
+        let attention =
+            "PR #7 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s); human attention required";
+        assert!(!doctor_may_work(&shape, &[hold.as_str(), attention]));
+        assert!(doctor_may_work(&shape, &[attention, hold.as_str()]));
+    }
+
+    #[test]
+    fn historical_terminal_reports_cap_only_the_current_hold_episode() {
+        let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
+        let shape = ["loom:changes-requested", "loom:blocked"];
+        let retained_reports = [
+            // https://github.com/2AMLogic/loom/pull/5397#issuecomment-5189526465
+            "PR #5397 blocked: doctor cycle exhausted after 2 Doctor→Judge round(s); human attention required.",
+            // https://github.com/2AMLogic/loom/pull/4519#issuecomment-5128197289
+            "Marking `loom:blocked`. PR #4519 blocked: doctor cycle exhausted after 2 Doctor→Judge round(s); human attention required.",
+            // https://github.com/2AMLogic/loom/pull/10406#issuecomment-5993105200
+            "Sweep (run sweep-20261005T094112Z-3364552-5dbe0b3b): PR #10406 blocked: doctor cycle exhausted after 2 Doctor→Judge rounds (one grace cycle granted); human attention required. Two Judges disagreed at head 7c03fea1c.",
+        ];
+        for report in retained_reports {
+            assert!(!doctor_may_work(&shape, &[hold.as_str(), report]), "{report}");
+            assert!(doctor_may_work(&shape, &[report, hold.as_str()]), "{report}");
+            assert!(doctor_may_work(&shape, &[hold.as_str(), &format!("> {report}")]), "{report}");
+        }
+    }
+
+    #[test]
+    fn trusted_prose_quoting_the_cap_phrase_is_not_a_cap() {
+        let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
+        let shape = ["loom:changes-requested", "loom:blocked"];
+        assert!(doctor_may_work(&shape, &[hold.as_str()]));
+        // #14862: a trusted audit denies a cap while quoting the legacy
+        // phrase — the capped-PR recovery pass did not apply, so the PR keeps
+        // its Doctor round trip under the standing hold.
+        let audit = "Audit: no Doctor cap exists on this PR. The phrase \"doctor cycle exhausted\" was quoting the cap rule, not recording one, so the capped-PR recovery pass did not apply.";
+        assert!(doctor_may_work(&shape, &[hold.as_str(), audit]));
+        // Prose carrying the record's words mid-line, not as the record, is
+        // prose: the whole line must be the terminal record.
+        let quoted = "The earlier sweep logged PR #7 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s) before this hold episode began.";
+        assert!(doctor_may_work(&shape, &[hold.as_str(), quoted]));
+        // A bare mention of the phrase alone is not a record either.
+        assert!(doctor_may_work(&shape, &[hold.as_str(), "doctor cycle exhausted"]));
     }
 
     #[test]

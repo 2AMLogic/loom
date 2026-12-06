@@ -174,12 +174,10 @@ pub fn for_selector(inventory: &[AccountDescriptor]) -> Option<SessionLiveness> 
     #[cfg(not(test))]
     let (watched, docker) = (
         WATCH_RUNS_HERE.load(Ordering::Acquire),
-        Some(
-            std::env::var("LOOM_CODEX_SESSION_DOCKER")
-                .ok()
-                .filter(|docker| !docker.is_empty())
-                .unwrap_or_else(|| "docker".to_string()),
-        ),
+        std::env::var("LOOM_CODEX_SESSION_DOCKER")
+            .ok()
+            .filter(|docker| !docker.is_empty())
+            .or_else(|| crate::docker_bin::resolve_str().ok()),
     );
     selector_read(published(), watched, docker.as_deref())
 }
@@ -206,6 +204,18 @@ fn selector_read(
     }
     Some(SessionLiveness(Arc::new(snapshot)))
 }
+
+/// A session-managed or private-clone seat uses its container boundary. Only
+/// a host-direct seat depends on the host's Codex sandbox (#14455).
+pub(crate) fn bare_sandbox_blocked(account: &AccountDescriptor) -> bool {
+    account.enabled
+        && !is_session_managed(&account.credential_reference)
+        && !super::super::codex_hooks::is_private_clone(&account.credential_reference)
+        && host_sandbox::blocked()
+}
+
+#[path = "host_sandbox.rs"]
+pub(crate) mod host_sandbox;
 
 /// The accounts in `inventory` the selector should try first: everything
 /// except session-managed accounts whose container is down. `None` when there

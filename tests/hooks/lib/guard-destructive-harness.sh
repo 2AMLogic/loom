@@ -32,15 +32,27 @@
 
 set -euo pipefail
 
+# An agent-step marker leaks the way an override does (#15496): a dispatched
+# session exports LOOM_SWEEP_ID, the primary-checkout mutation guard (#13589)
+# then takes TEST_REPO — a primary checkout — for a workspace clone and denies
+# `git commit`, and every "commit -m <prose> is allowed" assertion fails.
+# LOOM_WORKTREE_PATH is the other marker; LOOM_WORKSPACE is unset for #15483,
+# which scopes that guard to the workspace it names.
+
 # Hermetic baseline: ambient guard-behavior overrides must not leak into tests
 # (#4325). Tests that exercise env-driven behavior deliberately inject their
 # vars explicitly per invocation (run_guard_env / assert_ask_env / assert_allow_env),
 # or via run_guard_in_worktree, so they are unaffected by this unset.
+# LOOM_WORKSPACE (#15483): a dispatched agent's session exports it, and the
+# primary-checkout mutation guard scopes itself to the repository it names —
+# left ambient, it would silently narrow that guard for every suite.
 unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
       LOOM_GUARD_REVERSIBLE_GH LOOM_RM_SCOPE LOOM_GUARD_READONLY_FASTPATH \
       LOOM_GUARD_WORKTREE_ISOLATION LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT \
+      LOOM_WORKSPACE \
       LOOM_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG_FILE LOOM_GUARD_STASH_SCOPE \
-      LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT
+      LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
+      LOOM_SWEEP_ID
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -80,6 +92,35 @@ git -C "$TEST_REPO" -c user.email=guard-test@loom -c user.name=guard-test \
 PASS=0
 FAIL=0
 TOTAL=0
+
+# Located-abort reporting (#14020). Every suite runs under `set -e`, so a
+# command that fails outside an assertion kills the suite mid-run: no
+# Total/Passed/Failed block and no FAIL line, just a bare non-zero exit that CI
+# shows as "failed without emitting a recognizable failure line". Two traps make
+# that class of failure locatable:
+#   * ERR  (needs `set -E` so functions inherit it) records the last failing
+#     command's file:line, rc and text. Commands under `||`/`if` do not fire it.
+#   * EXIT prints "ABORTED ..." to stderr when the shell exits non-zero and the
+#     suite did not finish through print_summary (which sets the flag below).
+# Neither trap changes the exit code. A suite that exits non-zero on purpose
+# (e.g. test-guard-cross-tool-champion.sh's INCOMPLETE rc 3) sets
+# _GUARD_HARNESS_FINISHED=1 first. A suite that installs its own EXIT trap must
+# call _guard_harness_on_exit from it.
+_GUARD_HARNESS_FINISHED=0
+_GUARD_HARNESS_LAST_ERR=""
+_guard_harness_on_exit() {
+    local rc="${1:-0}" last_cmd="${2:-?}"
+    if [[ "$rc" -ne 0 && "$_GUARD_HARNESS_FINISHED" -ne 1 ]]; then
+        echo "ABORTED ${0##*/} rc=$rc before print_summary; last command: ${last_cmd}" >&2
+        if [[ -n "$_GUARD_HARNESS_LAST_ERR" ]]; then
+            echo "ABORTED last failing command (ERR trap): $_GUARD_HARNESS_LAST_ERR" >&2
+        fi
+    fi
+    return 0
+}
+set -E
+trap '_GUARD_HARNESS_LAST_ERR="${BASH_SOURCE[0]##*/}:${LINENO} rc=$? cmd: ${BASH_COMMAND}"' ERR
+trap '_guard_harness_on_exit "$?" "$BASH_COMMAND"' EXIT
 
 # Colors (if terminal supports them)
 RED='\033[0;31m'
@@ -527,6 +568,16 @@ make_wt_repo_linked() {
     echo "$dir"
 }
 
+# An INDEPENDENT repository (#15483): no .loom/, a worktree of nothing, and
+# created under the temp dir. It has its own common Git directory.
+make_standalone_repo() {
+    local dir
+    dir=$(mktemp -d 2>/dev/null)
+    dir=$(cd "$dir" && pwd -P)
+    git -C "$dir" init -q >/dev/null 2>&1
+    echo "$dir"
+}
+
 make_wt_repo_nested_unmanaged() {
     local dir
     dir=$(mktemp -d 2>/dev/null)
@@ -642,6 +693,7 @@ _S3SYNC="aws s3 syn""c"
 # Printed by every suite at exit; the partition's totals must sum to the
 # monolith's count.
 print_summary() {
+    _GUARD_HARNESS_FINISHED=1
     rm -rf "$TEST_REPO"
     echo ""
     echo "========================================="

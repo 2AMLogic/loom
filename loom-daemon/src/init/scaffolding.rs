@@ -14,7 +14,7 @@ use super::file_ops::{
 };
 use super::git::extract_repo_info;
 use super::templates::{assert_no_placeholders, render_dotloom_guide, LoomMetadata};
-use super::InitReport;
+use super::{first_symlink_under, is_linked_out, record_linked, InitReport};
 
 /// Name of the skip-list file under `defaults/` that lists Loom-internal
 /// paths the installer must not ship to consumer repositories.
@@ -351,7 +351,7 @@ macro_rules! loom_label_workflow_pointer {
 /// Any wording change to that paragraph belongs in
 /// `loom_label_workflow_pointer!`, which [`AGENTS_ROOT_POINTER`] shares.
 pub const LOOM_ROOT_POINTER: &str = concat!(
-    "This repository uses [Loom](https://github.com/rjwalters/loom) for AI-powered development orchestration — see the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of that guide to `.loom/CLAUDE.md`.",
+    "This repository uses [Loom](https://github.com/2AMLogic/loom) for AI-powered development orchestration — see the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of that guide to `.loom/CLAUDE.md`.",
     "\n\n",
     loom_label_workflow_pointer!(),
 );
@@ -389,7 +389,7 @@ pub const AGENTS_SECTION_END: &str = "<!-- END LOOM ORCHESTRATION (AGENTS) -->";
 /// label workflow (issue #8846) — both pointers expand the one
 /// `loom_label_workflow_pointer!` macro, so they cannot drift apart.
 pub const AGENTS_ROOT_POINTER: &str = concat!(
-    "This repository uses [Loom](https://github.com/rjwalters/loom) for AI-powered development orchestration (dual-runtime: Claude Code reads `CLAUDE.md`; OpenAI Codex CLI and other AGENTS.md-aware runtimes read this file). See the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of the runtime-neutral guide to `.loom/AGENTS.md`.",
+    "This repository uses [Loom](https://github.com/2AMLogic/loom) for AI-powered development orchestration (dual-runtime: Claude Code reads `CLAUDE.md`; OpenAI Codex CLI and other AGENTS.md-aware runtimes read this file). See the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of the runtime-neutral guide to `.loom/AGENTS.md`.",
     "\n\n",
     loom_label_workflow_pointer!(),
 );
@@ -788,6 +788,8 @@ fn merge_permissions(
 /// - Template variables: Substitutes variables in CLAUDE.md / AGENTS.md
 ///   - `{{REPO_OWNER}}`, `{{REPO_NAME}}`: Repository info from git remote
 ///   - `{{LOOM_VERSION}}`, `{{LOOM_COMMIT}}`, `{{INSTALL_DATE}}`: Loom installation metadata
+///     (the shipped templates name none of these, #16398; the full guide is
+///     installed byte for byte from `defaults/.loom/`)
 ///
 /// **AGENTS.md Handling** (issue #4479): identical mechanics to CLAUDE.md below
 /// (full guide in `.loom/AGENTS.md`, short pointer in root `AGENTS.md`), but with
@@ -863,15 +865,12 @@ pub fn setup_repository_scaffolding(
 
         // Substitute template variables in Loom content
         // --- Step 1: Write full guide to .loom/CLAUDE.md ---
-        // The template is authored with repo-root-relative link targets, but
-        // this copy is written one directory level deeper, at
-        // `.loom/CLAUDE.md` itself, so every such target needs re-basing
-        // (issue #5975) — see `localize_dotloom_doc_links` for the two
-        // shapes it rewrites. Only this destination needs the rewrite; the
-        // short pointer written to root CLAUDE.md below carries no such
-        // links. `render_dotloom_guide` does both, and is the rendering the
-        // daemon resync repeats (#10895).
-        let loom_claude_md_localized = render_dotloom_guide(
+        // `defaults/.loom/CLAUDE.md` is authored in its installed form: link
+        // targets relative to `.loom/` (issue #5975's resolution, authored
+        // rather than rewritten since #16398) and no placeholder, so the file
+        // written here is the template byte for byte. `render_dotloom_guide`
+        // is still the one rendering the daemon resync repeats (#10895).
+        let loom_claude_md_rendered = render_dotloom_guide(
             &loom_content,
             repo_owner.as_deref(),
             repo_name.as_deref(),
@@ -887,7 +886,7 @@ pub fn setup_repository_scaffolding(
         }
         let loom_claude_md_dst = loom_dir.join("CLAUDE.md");
         let loom_claude_md_existed = loom_claude_md_dst.exists();
-        fs::write(&loom_claude_md_dst, &loom_claude_md_localized)
+        fs::write(&loom_claude_md_dst, &loom_claude_md_rendered)
             .map_err(|e| format!("Failed to write .loom/CLAUDE.md: {e}"))?;
         if loom_claude_md_existed {
             report.updated.push(".loom/CLAUDE.md".to_string());
@@ -1042,7 +1041,7 @@ pub fn setup_repository_scaffolding(
     // markerless branches further down.
     //
     // `defaults/.loom/AGENTS.md` is itself a generated artifact
-    // (defaults/scripts/generate-agents-md.sh, kept in sync by
+    // (scripts/generate-agents-md.sh, kept in sync by
     // scripts/check-agents-md-sync.sh); this code reads it exactly like the
     // CLAUDE.md template.
     //
@@ -1054,12 +1053,10 @@ pub fn setup_repository_scaffolding(
         let agents_content = fs::read_to_string(&agents_md_src)
             .map_err(|e| format!("Failed to read AGENTS.md template: {e}"))?;
 
-        // Same rendering as .loom/CLAUDE.md above (issue #5975): the link
-        // re-basing is a no-op today since defaults/.loom/AGENTS.md has no
-        // `.loom/docs/...` link targets, but it keeps the two templates'
-        // write paths structurally consistent rather than relying on that
-        // staying true by convention.
-        let loom_agents_md_localized = render_dotloom_guide(
+        // Same rendering as .loom/CLAUDE.md above: no placeholder and link
+        // targets already relative to `.loom/` (#16398), so the template is
+        // installed byte for byte.
+        let loom_agents_md_rendered = render_dotloom_guide(
             &agents_content,
             repo_owner.as_deref(),
             repo_name.as_deref(),
@@ -1074,7 +1071,7 @@ pub fn setup_repository_scaffolding(
         }
         let loom_agents_md_dst = loom_dir.join("AGENTS.md");
         let loom_agents_md_existed = loom_agents_md_dst.exists();
-        fs::write(&loom_agents_md_dst, &loom_agents_md_localized)
+        fs::write(&loom_agents_md_dst, &loom_agents_md_rendered)
             .map_err(|e| format!("Failed to write .loom/AGENTS.md: {e}"))?;
         if loom_agents_md_existed {
             report.updated.push(".loom/AGENTS.md".to_string());
@@ -1231,8 +1228,10 @@ pub fn setup_repository_scaffolding(
         }
 
         // If there was an existing settings.json, merge Loom's defaults into it
-        // instead of using the overwritten copy
-        if let Some(existing) = existing_settings {
+        // instead of using the overwritten copy. A symlinked `.claude` (#16390)
+        // was skipped by the copy above and recorded as linked, so the merge —
+        // which would write through the link — is skipped with it.
+        if let Some(existing) = existing_settings.filter(|_| !is_linked_out(&claude_dst)) {
             let settings_path = claude_dst.join("settings.json");
             let loom_defaults = read_existing_settings(&settings_path);
             if let Some(loom) = loom_defaults {
@@ -1388,6 +1387,15 @@ pub(super) fn install_agent_skills_where(
         return link_dogfood_agent_skills(defaults_path, workspace_path, report);
     }
 
+    // Linked install mode (#16390): a symlinked `.agents` or `.agents/skills`
+    // is the shared host install's, never ours to generate into.
+    for linked_root in [".agents", ".agents/skills"] {
+        if is_linked_out(&workspace_path.join(linked_root)) {
+            record_linked(report, linked_root);
+            return Ok(());
+        }
+    }
+
     let skills = match crate::agent_skills::generate_all(defaults_path) {
         Ok(skills) => skills,
         // A defaults/ tree with no roles/ directory (or malformed role
@@ -1404,6 +1412,19 @@ pub(super) fn install_agent_skills_where(
         let dst = workspace_path.join(".agents").join("skills").join(rel);
         let report_name = format!(".agents/skills/{}", rel.display());
         if !usable(&dst, &report_name) {
+            continue;
+        }
+        // Linked install mode (#16390): one skill's own directory (or its
+        // SKILL.md) may be a symlink while the root is real. Skip it and name
+        // the linked component rather than writing through it.
+        if let Some(link) = first_symlink_under(workspace_path, &dst) {
+            record_linked(
+                report,
+                link.strip_prefix(workspace_path)
+                    .unwrap_or(&link)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             continue;
         }
 
@@ -1542,21 +1563,19 @@ fn files_not_in(dir: &Path, other: &Path) -> Result<Vec<String>, String> {
 mod tests;
 
 // A new sibling module rather than growing `scaffolding/tests.rs` in place —
-// that file sits exactly at its file-size ratchet baseline
-// (`.loom/docs/file-size-policy.md`), the same reason
-// `defaults/scripts/tests/test-resync-installed-local-fix-guard.sh` was split
-// out of `test-resync-installed.sh` rather than grown into it.
+// the same approach `defaults/scripts/tests/test-resync-installed-local-fix-guard.sh`
+// took when it was split out of `test-resync-installed.sh`.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod agent_skills_tests;
 
-// Sibling module for the same file-size-ratchet reason as `agent_skills_tests`.
+// Sibling module, like `agent_skills_tests`.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod legacy_permissions_tests;
-// Same reason as `agent_skills_tests` above: `scaffolding/tests.rs` is
-// frozen at its file-size ratchet baseline, so the pre-#4187 legacy-duplicate
-// absorption tests (issue #8875) live in their own sibling module instead.
+// Like `agent_skills_tests` above: the pre-#4187 legacy-duplicate absorption
+// tests (issue #8875) live in their own sibling module instead of
+// `scaffolding/tests.rs`.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod legacy_label_duplicates_tests;

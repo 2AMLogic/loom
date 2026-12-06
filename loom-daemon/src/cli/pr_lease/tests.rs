@@ -6,10 +6,11 @@
 //! yield record are observed exactly as a claimant sees them.
 
 use super::renew::{
-    decide, forge_guard, forge_state, pre_patch_guard, renew_margin_secs, wall_secs, Clocks, Step,
-    LABEL_MISS_LIMIT, RENEW_MARGIN_SECS,
+    after_patch, decide, forge_guard, forge_state, pre_patch_guard, renew_margin_secs, wall_secs,
+    Clocks, Patched, Step, LABEL_MISS_LIMIT, RENEW_MARGIN_SECS,
 };
 use super::*;
+use crate::step_role::StepRole;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
@@ -32,26 +33,68 @@ fn who(role: Role, sweep: &str) -> Identity {
         host: "host-a1b2c3d4".into(),
         sweep: sweep.into(),
         step: None,
+        runtime: None,
     }
 }
 
-fn row(id: u64, age_min: i64, body: String) -> Row {
-    Row {
+fn row(id: u64, age_min: i64, body: String) -> RoleLeaseRow {
+    RoleLeaseRow {
         id,
         updated_at: now() - chrono::Duration::minutes(age_min),
         body,
     }
 }
 
-fn lease(id: u64, age_min: i64, holder: &Identity) -> Row {
+fn lease(id: u64, age_min: i64, holder: &Identity) -> RoleLeaseRow {
     row(id, age_min, format!("{}\nprose", holder.lease_marker()))
 }
 
-fn state(rows: &[Row], me: &Identity) -> ClaimState {
+fn state(rows: &[RoleLeaseRow], me: &Identity) -> ClaimState {
     claim_state(Some(rows), me, now(), ttl())
 }
 
 // ---- markers ------------------------------------------------------------
+
+/// #16709: a daemon Judge step's lease records the admitted runtime after
+/// `step=`; it survives the release rewrite (which formats the parsed row),
+/// is never written without a step, and is metadata (equality ignores it).
+#[test]
+fn a_step_lease_records_its_runtime_through_the_release() {
+    let pre =
+        Identity::new(Role::Judge, "host-a".into(), "step-judge-7-1".into(), Some(StepRole::Judge))
+            .unwrap()
+            .with_runtime(Some("codex"));
+    assert_eq!(
+        pre.lease_marker(),
+        "<!-- loom:pr-lease role=judge host=host-a sweep=step-judge-7-1 step=judge runtime=codex -->"
+    );
+    let runtime_of = |body: &str| match parse_record(body) {
+        Some(Record::Lease(w) | Record::Released(w) | Record::Yield(w)) => w.runtime,
+        None => None,
+    };
+    assert_eq!(runtime_of(&pre.lease_marker()).as_deref(), Some("codex"));
+    // The release rewrites from the parsed holder, extra fields after it.
+    let Some(Record::Lease(holder)) = parse_record(&pre.lease_marker()) else {
+        panic!("lease")
+    };
+    let released = holder.released_marker_with(" verdict=posted");
+    assert!(released.contains("step=judge runtime=codex verdict=posted"), "{released}");
+    assert_eq!(runtime_of(&released).as_deref(), Some("codex"));
+    // A session's own identity (no runtime) is still the same claimant.
+    let session =
+        Identity::new(Role::Judge, "host-a".into(), "step-judge-7-1".into(), None).unwrap();
+    assert_eq!(session, pre);
+    // No step, no runtime token; a malformed value is dropped.
+    let bare = who(Role::Judge, "s").with_runtime(Some("codex"));
+    assert!(!bare.lease_marker().contains("runtime="), "{}", bare.lease_marker());
+    let bad = pre.clone().with_runtime(Some("co dex"));
+    assert!(!bad.lease_marker().contains("runtime="));
+    // A token after a non-step fourth token is never read as a runtime.
+    assert_eq!(
+        runtime_of("<!-- loom:pr-lease role=judge host=h sweep=s runtime=codex -->"),
+        None
+    );
+}
 
 #[test]
 fn markers_round_trip_and_only_the_first_line_is_read() {
@@ -216,12 +259,42 @@ fn sweep_identity_precedence() {
 #[test]
 fn the_lease_body_starts_with_its_marker_and_a_renewal_changes_it() {
     let me = who(Role::Doctor, "s");
-    let first = lease_body(&me, 7, None);
+    let first = lease_body(&me, 7, None, None);
     assert_eq!(first.lines().next(), Some(me.lease_marker().as_str()));
     assert!(!first.contains("loom:provenance"));
-    let renewed = lease_body(&me, 7, Some(now()));
+    let renewed = lease_body(&me, 7, Some(now()), None);
     assert_ne!(first, renewed);
     assert_eq!(parse_record(&renewed), Some(Record::Lease(me)));
+}
+
+/// #15967: a Doctor lease's claim-time head rides the marker as a fifth token
+/// past `step=`, and the renewer keeps it on every renewal.
+#[test]
+fn a_doctor_lease_keeps_its_claim_time_head_through_renewal() {
+    let mut me = who(Role::Doctor, "s");
+    me.step = Some(StepRole::Doctor);
+    let marker = me.lease_marker_at(Some(HEAD));
+    assert_eq!(
+        marker,
+        format!(
+            "<!-- loom:pr-lease role=doctor host={} sweep=s step=doctor head={HEAD} -->",
+            me.host
+        )
+    );
+    assert_eq!(lease_marker_without_head(&me), me.lease_marker());
+    assert_eq!(
+        parse_record(&marker),
+        Some(Record::Lease(me.clone())),
+        "identity ignores the head"
+    );
+    assert_eq!(lease_head(&marker).as_deref(), Some(HEAD));
+    let renewed = lease_body(&me, 7, Some(now()), Some(HEAD));
+    assert_eq!(renewed.lines().next(), Some(marker.as_str()));
+    assert_eq!(lease_head(&renewed).as_deref(), Some(HEAD));
+}
+
+fn lease_marker_without_head(me: &Identity) -> String {
+    me.lease_marker_at(None)
 }
 
 // ---- renewer ------------------------------------------------------------
@@ -501,7 +574,11 @@ const AUTHOR: &str =
 /// `<dir>/checks` the head's check runs; without them both are unreadable.
 /// `<dir>/fail_reads` (`<lo> <hi>`) fails the comment reads numbered `lo..=hi`
 /// (from 0, the pre-check) as a throttled forge would, and `<dir>/fail_patch`
-/// fails every PATCH after recording it.
+/// fails every PATCH after recording it, as a 403; `<dir>/fail_patch_429`
+/// and `<dir>/fail_patch_404` fail it as those statuses (#16621). `<dir>/labels` logs every label
+/// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
+/// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
+/// `<dir>/bodies` holds the full body of every POST.
 /// Every call runs under a lock, so claimants on several threads see one
 /// consistent comment list, as they would on the forge.
 fn fake_gh(dir: &Path) -> PathBuf {
@@ -513,13 +590,28 @@ D="{d}"
 until mkdir "$D/lock" 2>/dev/null; do sleep 0.01; done
 trap 'rmdir "$D/lock"' EXIT
 case " $* " in
+  *"/issues/"*"/labels"*)
+    echo "$*" >> "$D/labels"
+    [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
+    [ -f "$D/fail_label_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
+    exit 0 ;;
   *" POST "*)
+    [ -f "$D/fail_post_ratelimit" ] && {{
+      echo 'gh: API rate limit exceeded for installation ID 151241341 (HTTP 403)' >&2
+      exit 1
+    }}
+    [ -f "$D/fail_post_secondary" ] && {{
+      echo 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' >&2
+      exit 1
+    }}
+    [ -f "$D/fail_post_auth" ] && {{ echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; }}
     prev=""; body=""
     for a in "$@"; do [ "$prev" = "-f" ] && body="${{a#body=}}"; prev="$a"; done
     first="${{body%%$'\n'*}}"
     id=$(cat "$D/next"); echo $((id + 1)) > "$D/next"
     printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows"
     echo "$first" >> "$D/posted"
+    printf '%s\n--\n' "$body" >> "$D/bodies"
     echo "$id" ;;
   *" DELETE "*)
     echo "$*" >> "$D/deleted"
@@ -531,6 +623,8 @@ case " $* " in
   *" PATCH "*)
     echo "$*" >> "$D/patched"
     [ -f "$D/fail_patch" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
+    [ -f "$D/fail_patch_429" ] && {{ echo 'HTTP 429' >&2; exit 1; }}
+    [ -f "$D/fail_patch_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
     prev=""; body=""; cid=""
     for a in "$@"; do
       [ "$prev" = "-f" ] && body="${{a#body=}}"
@@ -542,6 +636,8 @@ case " $* " in
     printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$cid" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows.tmp"
     mv "$D/rows.tmp" "$D/rows" ;;
   *"/check-runs"*) [ -f "$D/checks" ] || exit 1; cat "$D/checks" ;;
+  *"/rules/branches/"*) echo "$*" >> "$D/ruled"; [ -f "$D/rules" ] || exit 1; cat "$D/rules" ;;
+  *"pulls?state=open"*) cat "$D/prs" 2>/dev/null || echo "" ;;
   *"/pulls/"*) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
   *"/comments"*)
     n=$(cat "$D/reads" 2>/dev/null || echo 0); echo $((n + 1)) > "$D/reads"
@@ -583,6 +679,7 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             watch_pid: None,
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
+            runtime: None,
         },
         me,
         gh: Gh {
@@ -654,6 +751,98 @@ fn claim_refuses_without_writing_when_the_list_is_unreadable() {
     assert!(posted(dir.path()).is_empty());
 }
 
+// ---- a writer rate limit is named, not misreported (#13746) -----------------
+
+/// The context with the write target refused for `why` (the write-scope
+/// probe's answer, as `with_context` builds it).
+fn ctx_probe_denied(dir: &Path, me: Identity, why: &str) -> Ctx {
+    let mut c = ctx(dir, me);
+    c.gh.write_repo = Err(why.to_string());
+    c
+}
+
+#[test]
+fn a_ratelimited_post_is_a_writer_refusal_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    fs::write(dir.path().join("fail_post_ratelimit"), "").unwrap();
+    let c = ctx(dir.path(), who(Role::Judge, "s"));
+    assert_eq!(c.claim(), EXIT_UNVERIFIED, "the exit contract is unchanged");
+    assert!(posted(dir.path()).is_empty(), "no claim taken");
+    // The POST's failure classifies, with the bounded facts.
+    let err = c.gh.post_detail(77, "x").unwrap_err();
+    let limited = match err {
+        PostFailure::WriterLimited(l) => l,
+        PostFailure::Other(why) => panic!("not classified: {why}"),
+    };
+    assert_eq!(limited.stage, crate::writer_limit::WriterStage::LeasePost);
+    assert_eq!(limited.status, Some(403));
+    assert_eq!(limited.installation.as_deref(), Some("151241341"));
+    let line = limited.stderr_line();
+    assert!(line.contains("stage=comment_post"), "{line}");
+    assert!(line.contains("status=403"), "{line}");
+    assert!(line.contains("resource=core"), "{line}");
+    assert!(line.ends_with("— no claim taken; stand down"), "{line}");
+}
+
+#[test]
+fn a_secondary_or_auth_post_refusal_keeps_its_own_diagnostic() {
+    for fixture in ["fail_post_secondary", "fail_post_auth"] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(dir.path().join(fixture), "").unwrap();
+        let c = ctx(dir.path(), who(Role::Judge, "s"));
+        assert_eq!(c.claim(), EXIT_UNVERIFIED);
+        assert!(posted(dir.path()).is_empty(), "{fixture}: no claim taken");
+        match c.gh.post_detail(77, "x") {
+            Err(PostFailure::Other(why)) => {
+                assert!(!why.contains("writer rate-limited"), "{fixture}: {why}");
+                assert!(!why.is_empty(), "{fixture} names its cause");
+            }
+            Err(PostFailure::WriterLimited(_)) => panic!("{fixture} must not classify"),
+            Ok(_) => panic!("{fixture} must fail"),
+        }
+    }
+}
+
+#[test]
+fn a_ratelimited_write_scope_probe_is_named_at_the_probe_stage() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let why = "the credential in use cannot write to acme/widgets (gh api exited with 1: \
+               gh: API rate limit exceeded for installation ID 151241341 (HTTP 403))";
+    let c = ctx_probe_denied(dir.path(), who(Role::Judge, "s"), why);
+    assert_eq!(c.claim(), EXIT_UNVERIFIED, "the exit contract is unchanged");
+    assert!(posted(dir.path()).is_empty());
+    let limited = crate::writer_limit::WriterLimited::classify(
+        crate::writer_limit::WriterStage::PermissionProbe,
+        None,
+        why,
+    )
+    .unwrap();
+    assert_eq!(limited.stage, crate::writer_limit::WriterStage::PermissionProbe);
+    assert_eq!(limited.status, Some(403));
+}
+
+#[test]
+fn an_ordinary_permission_denial_keeps_its_own_diagnostic() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let why = "the credential in use cannot write to acme/widgets (repository role `triage`)";
+    let c = ctx_probe_denied(dir.path(), who(Role::Judge, "s"), why);
+    assert_eq!(c.claim(), EXIT_UNVERIFIED);
+    assert!(posted(dir.path()).is_empty());
+    assert!(
+        crate::writer_limit::WriterLimited::classify(
+            crate::writer_limit::WriterStage::PermissionProbe,
+            None,
+            why,
+        )
+        .is_none(),
+        "an ordinary denial is not a writer rate limit"
+    );
+}
+
 // ---- the cause of an unreadable list is named (#13743) ---------------------
 
 #[test]
@@ -682,6 +871,39 @@ fn the_claim_stand_down_line_carries_the_cause_last() {
     assert!(line.contains("nothing written — stand down: gh exited "), "{line}");
     assert!(line.ends_with("HTTP 502"), "{line}");
     assert!(unreadable_claim_line(None).ends_with("stand down"));
+}
+
+#[test]
+fn the_check_stderr_line_carries_the_cause_last() {
+    // #15105: `check` reported `unknown` with empty stderr.
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    fs::write(dir.path().join("fail"), "").unwrap();
+    let c = ctx(dir.path(), who(Role::Judge, "s"));
+    let why = c.gh.read_rows_retrying_why(77, &c.policy).unwrap_err();
+    let line = unreadable_check_line(Some(&why));
+    assert!(line.contains("(state unknown): gh exited "), "{line}");
+    assert!(line.ends_with("HTTP 502"), "{line}");
+    assert!(unreadable_check_line(None).ends_with("(state unknown)"));
+}
+
+#[test]
+fn an_exhausted_check_read_is_unknown_and_exits_unverified() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    fs::write(dir.path().join("fail"), "").unwrap();
+    assert_eq!(ctx(dir.path(), who(Role::Judge, "s")).check(), EXIT_UNVERIFIED);
+}
+
+#[test]
+fn a_check_read_that_recovers_on_retry_reports_the_resolved_state() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let me = who(Role::Judge, "sweep-j");
+    fs::write(dir.path().join("rows"), live_row(100, &me)).unwrap();
+    // The first read fails; the retry succeeds and resolves held-self.
+    fs::write(dir.path().join("fail_reads"), "0 0").unwrap();
+    assert_eq!(ctx(dir.path(), me).check(), EXIT_HELD);
 }
 
 #[test]
@@ -820,6 +1042,122 @@ fn release_rewrites_the_marker_so_the_claim_frees_at_once() {
     assert!(patched.contains(&a.released_marker()), "{patched}");
 }
 
+/// #14392: a second release, after the verdict step already released, patches
+/// nothing, keeps the exit code, and is worded "already released" rather than
+/// "released 0"; with no own row at all the plain zero count is kept.
+#[test]
+fn a_second_release_reports_already_released_not_zero() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let a = who(Role::Doctor, "sweep-a");
+    fs::write(dir.path().join("rows"), live_row(100, &a)).unwrap();
+    assert_eq!(ctx(dir.path(), a.clone()).release(None, None, None), EXIT_HELD);
+    assert!(patched(dir.path()).contains("issues/comments/100"));
+
+    // The row now carries the released marker; release again.
+    fs::remove_file(dir.path().join("patched")).unwrap();
+    fs::write(dir.path().join("rows"), row_at(100, Utc::now(), &a.released_marker())).unwrap();
+    assert_eq!(ctx(dir.path(), a.clone()).release(None, None, None), EXIT_HELD);
+    assert!(patched(dir.path()).is_empty(), "an already-released row is not rewritten");
+
+    assert_eq!(
+        release_summary("released", 0, 1, 1),
+        "already released (1 lease comment(s)); stopped 1 renewer(s)"
+    );
+    assert_eq!(
+        release_summary("released", 0, 0, 1),
+        "released 0 lease comment(s); stopped 1 renewer(s)"
+    );
+    assert_eq!(
+        release_summary("released", 1, 2, 0),
+        "released 1 lease comment(s); stopped 0 renewer(s)"
+    );
+    assert_eq!(
+        release_summary("reaped", 0, 0, 0),
+        "reaped 0 lease comment(s); stopped 0 renewer(s)"
+    );
+}
+
+/// #14807: after the verdict step's release and the role's own second
+/// release, no row keeps the live prefix, `check` reports the claim free,
+/// and the released row's visible prose no longer says the claim "is held
+/// by" — a human reading the PR must not see a live-looking claim behind a
+/// released marker.
+#[test]
+fn a_released_row_no_longer_reads_as_a_held_claim() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let a = who(Role::Judge, "sweep-j");
+    assert_eq!(ctx(dir.path(), a.clone()).claim(), EXIT_HELD);
+
+    // The fake `gh` keeps only a row's first line; restore the full body
+    // the real forge holds (claim prose plus a renewal line) so the release
+    // is observed against a live-shaped row. The claim's post took id 500.
+    let live = lease_body(&a, 77, Some(Utc::now()), None);
+    let json = live
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    fs::write(
+        dir.path().join("rows"),
+        format!(
+            r#"{{"id":500,"updated_at":"{}","body":"{json}",{AUTHOR}}}"#,
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ) + "\n",
+    )
+    .unwrap();
+
+    // The verdict step's release rewrites the row it posted…
+    assert_eq!(ctx(dir.path(), a.clone()).release(None, None, None), EXIT_HELD);
+    let first_patch = patched(dir.path());
+    assert!(first_patch.contains(&a.released_marker()), "{first_patch}");
+    assert!(first_patch.contains("was released"), "{first_patch}");
+    assert!(!first_patch.contains("is held by"), "{first_patch}");
+
+    // …and the role's own second release patches nothing (#14392).
+    fs::remove_file(dir.path().join("patched")).unwrap();
+    assert_eq!(ctx(dir.path(), a.clone()).release(None, None, None), EXIT_HELD);
+    assert!(patched(dir.path()).is_empty(), "an already-released row is not rewritten");
+
+    // No row keeps the live prefix; with no live lease at all, the exit 0
+    // from `check` is the free state, not held-self.
+    let rows = fs::read_to_string(dir.path().join("rows")).unwrap();
+    assert!(!rows.contains(LEASE_PREFIX), "{rows}");
+    assert_eq!(ctx(dir.path(), a).check(), EXIT_HELD);
+}
+
+/// #14807: release and reap only change their own lease record.
+#[test]
+fn release_and_reap_describe_only_the_departing_lease() {
+    for reaped in [false, true] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        let departing = on("host-a", "sweep-j");
+        let peer = on("host-b", "sweep-peer");
+        fs::write(dir.path().join("rows"), live_row(100, &departing) + &live_row(101, &peer))
+            .unwrap();
+        let departing_ctx = ctx(dir.path(), departing.clone());
+        let result = if reaped {
+            departing_ctx.reap("timeout")
+        } else {
+            departing_ctx.release(None, None, None)
+        };
+        assert_eq!(result, EXIT_HELD);
+
+        let text = patched(dir.path());
+        assert!(text.contains("issues/comments/100"), "{text}");
+        assert!(text.contains(&departing.released_marker()), "{text}");
+        assert!(!text.contains("issues/comments/101"), "{text}");
+        assert_eq!(departing_ctx.check(), EXIT_PEER);
+        let verb = if reaped { "reaped" } else { "released" };
+        assert!(text.contains(&format!("was {verb}.")), "{text}");
+        assert!(text.contains("This **PR lease record** (#9401) is no longer live."), "{text}");
+        assert!(!text.contains("is held by"), "{text}");
+        assert!(!text.contains("the claim is free"), "{text}");
+        assert!(!text.contains("finished with it"), "{text}");
+    }
+}
+
 /// #13132: a release missing the claim's identity names the claimant and
 /// exits nonzero, leaving the lease untouched; the right identity releases.
 #[test]
@@ -925,6 +1263,207 @@ fn a_reaped_champion_records_no_outcome() {
     assert!(patched.contains(&dead.released_marker_with(" outcome=none")), "{patched}");
 }
 
+#[test]
+fn adjacent_workspaces_with_the_same_step_id_drain_only_their_own_journal() {
+    use crate::observability::pick_journal::{adopt, set_test_journal, step_path, take};
+    use crate::observability::step_verdict::{
+        self, refusals::RefusalStore, Context, Source, StepSource,
+    };
+
+    let writer = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let journals = TempDir::new().unwrap();
+    let sweep = "step-champion_merge-77-1795104600";
+    let path_for = |root: &Path| {
+        journals
+            .path()
+            .join(step_path(root, sweep).file_name().unwrap())
+    };
+    let writer_path = path_for(writer.path());
+    let other_path = path_for(other.path());
+
+    fake_gh(writer.path());
+    let owner = Identity::new(Role::Champion, "host-a1b2c3d4".into(), sweep.into(), None).unwrap();
+    fs::write(writer.path().join("rows"), live_row(100, &owner)).unwrap();
+    set_test_journal(Some(writer_path.clone()));
+    let result =
+        ctx(writer.path(), owner.clone()).release(None, Some("skipped"), Some("guard_refused"));
+    set_test_journal(None);
+    assert_eq!(result, EXIT_HELD);
+    let rows = fs::read_to_string(writer.path().join("rows")).unwrap();
+    assert!(
+        rows.contains(RELEASED_PREFIX) && rows.contains("outcome=skipped reason=guard_refused")
+    );
+    assert!(writer_path.is_file());
+
+    // A release from the other checkout can succeed without writing to the
+    // journal it inherited from the first checkout.
+    fake_gh(other.path());
+    fs::write(other.path().join("rows"), live_row(101, &owner)).unwrap();
+    let mut foreign = ctx(other.path(), owner);
+    foreign.gh.write_repo = Ok("acme/other".to_string());
+    let owned_entries = fs::read(&writer_path).unwrap();
+    set_test_journal(Some(writer_path.clone()));
+    let result = foreign.release(None, Some("skipped"), Some("facts_unread"));
+    set_test_journal(None);
+    assert_eq!(result, EXIT_HELD);
+    let rows = fs::read_to_string(other.path().join("rows")).unwrap();
+    assert!(rows.contains(RELEASED_PREFIX) && rows.contains("outcome=skipped reason=facts_unread"));
+    assert_eq!(fs::read(&writer_path).unwrap(), owned_entries);
+
+    let legacy_path = journals.path().join(format!("step-{sweep}.jsonl"));
+    fs::write(&legacy_path, &owned_entries).unwrap();
+
+    let step = Source::Step(StepSource {
+        sweep_id: sweep.to_string(),
+        step: StepRole::ChampionMerge,
+        item: 77,
+        log_text: None,
+        hold_auth_before: None,
+    });
+    let reason = |root: &Path, path, repo| {
+        adopt(root, path);
+        let journal = take(root).unwrap();
+        let cx = Context {
+            role: "champion",
+            repo,
+            host: "host-a1b2c3d4",
+            now: Utc::now(),
+        };
+        step_verdict::records_for(&cx, &step, Some(&journal), &mut RefusalStore::default())
+            .into_iter()
+            .next()
+            .unwrap()
+            .reason
+    };
+    assert_eq!(reason(other.path(), other_path, "acme/other").as_deref(), Some("unclassified"));
+    assert!(writer_path.is_file(), "the other workspace consumed the writer's journal");
+    assert_eq!(
+        reason(writer.path(), writer_path.clone(), "acme/widgets").as_deref(),
+        Some("guard_refused")
+    );
+    assert!(!writer_path.exists());
+    assert_eq!(fs::read(legacy_path).unwrap(), owned_entries);
+}
+
+/// #14639: the step's own successful release journals its typed outcome —
+/// the trusted fallback evidence the step's projection reads when its log
+/// has no `CHAMPION-STEP` line. A reap (not the step's own word) and a
+/// failed patch journal nothing, and neither does a release that records
+/// no typed outcome (another role, a merge).
+#[test]
+fn a_successful_release_journals_its_typed_outcome_and_a_reap_does_not() {
+    use crate::observability::pick_journal::{parse, set_test_journal, step_path, JournalEntry};
+    use StepRole::{ChampionMerge, ChampionPromote};
+
+    const SWEEP: &str = "step-champion_merge-77-1";
+    let journal_for = |dir: &Path| dir.join(step_path(dir, SWEEP).file_name().unwrap());
+    let journal_after =
+        |dir: &Path, holder: &Identity, run: &dyn Fn(Ctx) -> i32| -> Vec<JournalEntry> {
+            let journal = journal_for(dir);
+            set_test_journal(Some(journal.clone()));
+            let code = run(ctx(dir, holder.clone()));
+            set_test_journal(None);
+            assert_eq!(code, EXIT_HELD);
+            parse(&fs::read_to_string(journal).unwrap_or_default())
+        };
+    let stage = |rows_holder: &Identity| -> TempDir {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(dir.path().join("rows"), live_row(100, rows_holder)).unwrap();
+        dir
+    };
+    let typed = |entries: &[JournalEntry]| -> Vec<(String, Option<String>)> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                JournalEntry::Released {
+                    outcome, reason, ..
+                } => Some((outcome.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // The typed release journals its outcome and its gate.
+    let me = Identity::new(Role::Champion, "host-a1b2c3d4".into(), SWEEP.into(), None).unwrap();
+    let entries = journal_after(stage(&me).path(), &me, &|c| {
+        c.release(None, Some("skipped"), Some("guard_refused"))
+    });
+    assert_eq!(typed(&entries), vec![("skipped".into(), Some("guard_refused".into()))]);
+
+    // No outcome passed: the release records `none`, and journals that.
+    let entries = journal_after(stage(&me).path(), &me, &|c| c.release(None, None, None));
+    assert_eq!(typed(&entries), vec![("none".into(), None)]);
+
+    // A merge records no typed outcome, so it journals nothing.
+    let entries = journal_after(stage(&me).path(), &me, &|c| c.release(None, Some("merged"), None));
+    assert_eq!(typed(&entries), vec![]);
+
+    // A Judge release journals nothing (its record is the backstop's, not a
+    // typed outcome).
+    let judge = who(Role::Judge, "sweep-j");
+    let entries = journal_after(stage(&judge).path(), &judge, &|c| {
+        c.release(None, Some("skipped"), Some("guard_refused"))
+    });
+    assert_eq!(typed(&entries), vec![]);
+
+    // The lease still releases when its sweep, item or step does not belong
+    // to this merge journal. Only the telemetry attribution is withheld.
+    for (sweep, holder_step, caller_step) in [
+        ("step-champion_merge-77-2", Some(ChampionMerge), ChampionMerge),
+        (SWEEP, Some(ChampionPromote), ChampionMerge),
+        (SWEEP, Some(ChampionMerge), ChampionPromote),
+        (SWEEP, None, ChampionMerge),
+    ] {
+        let holder = Identity {
+            sweep: sweep.into(),
+            step: holder_step,
+            ..me.clone()
+        };
+        let caller = Identity {
+            step: Some(caller_step),
+            ..holder.clone()
+        };
+        let dir = stage(&holder);
+        let entries = journal_after(dir.path(), &caller, &|c| {
+            c.release(None, Some("skipped"), Some("guard_refused"))
+        });
+        assert!(fs::read_to_string(dir.path().join("patched"))
+            .unwrap()
+            .contains(RELEASED_PREFIX));
+        assert!(entries.is_empty(), "{sweep} {holder_step:?} {caller_step}: {entries:?}");
+    }
+
+    // Even when the journal and lease name the same sweep, its item must
+    // be the PR that was released.
+    let entries = journal_after(stage(&me).path(), &me, &|mut c| {
+        c.common.pr = 78;
+        c.release(None, Some("skipped"), Some("guard_refused"))
+    });
+    assert!(entries.is_empty());
+
+    // The daemon's reap of a dead step journals nothing.
+    let dir = stage(&me);
+    let journal = journal_for(dir.path());
+    set_test_journal(Some(journal.clone()));
+    assert_eq!(ctx(dir.path(), me.clone()).reap("timeout"), EXIT_HELD);
+    set_test_journal(None);
+    assert!(fs::read_to_string(journal).unwrap_or_default().is_empty());
+
+    // A patch that fails journals nothing.
+    let dir = stage(&me);
+    fs::write(dir.path().join("fail_patch"), "").unwrap();
+    let journal = journal_for(dir.path());
+    set_test_journal(Some(journal.clone()));
+    assert_eq!(
+        ctx(dir.path(), me).release(None, Some("skipped"), Some("guard_refused")),
+        EXIT_HELD
+    );
+    set_test_journal(None);
+    assert!(fs::read_to_string(journal).unwrap_or_default().is_empty());
+}
+
 // ---- a timed-out Judge, reaped by the daemon (#11931) ---------------------
 
 const HEAD: &str = "3333333333333333333333333333333333333333";
@@ -935,6 +1474,7 @@ fn on(host: &str, sweep: &str) -> Identity {
         host: host.into(),
         sweep: sweep.into(),
         step: None,
+        runtime: None,
     }
 }
 
@@ -999,6 +1539,40 @@ fn a_timed_out_judge_is_reaped_into_a_record_that_holds_the_pr_on_every_host() {
         ..on("host-b", "run-3")
     };
     assert_eq!(ctx(dir.path(), doctor).claim(), EXIT_HELD);
+}
+
+/// #16163: a Judge whose seat's sandbox refused every tool call exited 0
+/// having reviewed nothing. Its lease is reaped as `sandbox_unavailable`,
+/// which writes no no-verdict record, so a peer host's Judge claims the same
+/// head at once — where the timed-out pass above (the control) holds every
+/// host off for an hour. The lease itself is released either way.
+#[test]
+fn a_sandbox_unavailable_judge_is_reaped_without_a_record_and_a_peer_claims_at_once() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    let dead = on("host-a", "run-1");
+    let lease_file = dir.path().join("run-1.leases");
+    let mut claimant = ctx(dir.path(), dead.clone());
+    claimant.lease_file = Some(lease_file.clone());
+    assert_eq!(claimant.claim(), EXIT_HELD);
+    assert_eq!(
+        crate::pr_lease_reap::parse_file(&fs::read_to_string(&lease_file).unwrap()),
+        vec![claimant.held()]
+    );
+    assert_eq!(
+        ctx(dir.path(), dead.clone()).reap(crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE),
+        EXIT_HELD
+    );
+    let patch = patched(dir.path());
+    assert!(
+        patch.contains(&format!("body={}", dead.released_marker())),
+        "the lease is released, its marker carrying no record: {patch}"
+    );
+    assert!(patch.contains("was reaped."), "{patch}");
+    assert!(!patch.contains("verdict=none"), "a sandbox refusal is no pass: {patch}");
+    // No record, no hold: a second host's Judge claims the same head at once.
+    assert_eq!(ctx(dir.path(), on("host-b", "run-2")).claim(), EXIT_HELD);
 }
 
 #[test]
@@ -1149,6 +1723,89 @@ fn two_hosts_reclaiming_one_stale_judge_claim_produce_one_winner() {
     }
 }
 
+// ---- a rate-limited renewal (#16621) ---------------------------------------
+
+/// `Gh::patch` against the fake `gh` in `dir`, on lease comment 500.
+fn patch_lease(dir: &Path) -> Result<(), bool> {
+    Gh {
+        bin: fake_gh_path(dir),
+        root: dir.to_path_buf(),
+        write_repo: Ok("acme/widgets".to_string()),
+    }
+    .patch(500, "<!-- loom:pr-lease role=doctor host=h sweep=s -->")
+}
+
+/// A quota outage that refuses every renewal PATCH must not read as a lease
+/// that lapsed early, nor buy one extra renewal: the clock waits for a PATCH
+/// that landed, so the renewer retries inside the window and stops at the
+/// TTL margin exactly as it does after a successful one.
+#[test]
+fn a_rate_limited_renewal_is_retried_without_moving_the_clock_until_the_margin() {
+    let open = (true, vec!["loom:treating".to_string()]);
+    let ok = lease_renewer_exit_renew();
+    let mut m = 0;
+    let last_renewed = now();
+    // One cycle in, the forge refuses the PATCH: as a 403 and as a 429.
+    let attempt = last_renewed + chrono::Duration::minutes(5);
+    for flag in ["fail_patch", "fail_patch_429"] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(dir.path().join(flag), "").unwrap();
+        let refused = patch_lease(dir.path());
+        // Refused is not gone: only a 404 is.
+        assert_eq!(refused, Err(false), "{flag}");
+        assert_eq!(patched(dir.path()).lines().count(), 1, "{flag}: the PATCH was attempted");
+        let (clock, seen) = after_patch(refused, last_renewed, attempt);
+        assert_eq!(seen, Patched::Retry, "{flag}");
+        assert_eq!(clock, last_renewed, "{flag}: a refused PATCH is no renewal");
+        // The clock kept: the next cycles retry, inside the window…
+        let since = wall_secs(attempt, clock);
+        assert_eq!(
+            decide(
+                true,
+                Clocks {
+                    since_renewal_secs: since,
+                    ..fresh(10, 14_400)
+                },
+                ok,
+                Some(&open),
+                Some("loom:treating"),
+                &mut m
+            ),
+            Step::Renew,
+            "{flag}"
+        );
+        // …and the lease ages from the last PATCH that landed, so the loop
+        // stops at the margin without a PATCH that could revive it.
+        let limit = i64::try_from(900 - RENEW_MARGIN_SECS).unwrap();
+        let at_margin = last_renewed + chrono::Duration::seconds(limit);
+        let aged = Clocks {
+            since_renewal_secs: wall_secs(at_margin, clock),
+            ..fresh(20 * 60, 14_400)
+        };
+        assert!(
+            matches!(
+                decide(true, aged, ok, Some(&open), Some("loom:treating"), &mut m),
+                Step::Stop(_)
+            ),
+            "{flag}"
+        );
+        assert!(matches!(pre_patch_guard(at_margin, clock, 900), Step::Stop(_)), "{flag}");
+    }
+    // A PATCH that landed moves the clock; a vanished comment still stops.
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    assert_eq!(
+        after_patch(patch_lease(dir.path()), last_renewed, attempt),
+        (attempt, Patched::Renewed)
+    );
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    fs::write(dir.path().join("fail_patch_404"), "").unwrap();
+    assert_eq!(patch_lease(dir.path()), Err(true));
+    assert_eq!(after_patch(Err(true), last_renewed, attempt), (last_renewed, Patched::Gone));
+}
+
 // ---- prompt gates ---------------------------------------------------------
 
 /// The role prompts gate on `lease pr claim` / `fence` exit codes. Only 0
@@ -1162,7 +1819,8 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "doctor.md",
             include_str!("../../../../defaults/.claude/commands/loom/doctor.md"),
-            6,
+            6, // Targeted Doctor uses the same guarded claim as the primary workflow; the
+               // completion write's own fence is the sixth (#16621).
         ),
         (
             "judge.md",
@@ -1172,7 +1830,8 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "loom-doctor/SKILL.md",
             include_str!("../../../../defaults/.agents/skills/loom-doctor/SKILL.md"),
-            6,
+            6, // Targeted Doctor uses the same guarded claim as the primary workflow; the
+               // completion write's own fence is the sixth (#16621).
         ),
         (
             "loom-judge/SKILL.md",
@@ -1202,6 +1861,257 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
             }
         }
         assert_eq!(text.matches(GATE).count(), gates, "{name}: gate count");
+    }
+}
+
+// ---- the completion gate (#16621) -----------------------------------------
+
+use crate::doctor_handback as hb;
+
+/// The head Doctor A pushed.
+const PUSHED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/// The head A's lease recorded at claim, before that push.
+const CLAIMED: &str = "1111111111111111111111111111111111111111";
+
+/// Which `changes-requested` verdict sits at the head a completion write
+/// names.
+#[derive(Clone, Copy)]
+enum Verdict {
+    /// None: the Doctor pushed past the rejection it answers. The ordinary fix.
+    Pushed,
+    /// One that predates the claim: the fix needed no commit, so the
+    /// hand-back is at the claim-time SHA (#13936).
+    SameSha,
+}
+
+/// Every completion write: at a pushed head, and at the claim-time head.
+const EVERY_COMPLETION: [(&str, Verdict); 2] =
+    [(PUSHED, Verdict::Pushed), (CLAIMED, Verdict::SameSha)];
+
+/// A recording [`hb::Forge`]: the PR's labels and head, every label write in
+/// order, and the heads the completion write reported as pushed (#16102).
+struct Pr {
+    labels: Vec<String>,
+    head: &'static str,
+    verdict: Verdict,
+    writes: Vec<String>,
+    reported: Vec<String>,
+}
+
+impl Pr {
+    /// The PR as a Doctor leaves a repair: rejected, claimed, not re-queued.
+    fn after_fix(head: &'static str, verdict: Verdict) -> Self {
+        Self {
+            labels: vec![hb::CHANGES.to_string(), hb::CLAIM.to_string()],
+            head,
+            verdict,
+            writes: Vec::new(),
+            reported: Vec::new(),
+        }
+    }
+
+    fn has(&self, label: &str) -> bool {
+        self.labels.iter().any(|l| l == label)
+    }
+}
+
+impl hb::Forge for Pr {
+    fn read(&mut self) -> Option<hb::Snapshot> {
+        Some(hb::Snapshot {
+            labels: self.labels.clone(),
+            head_sha: self.head.to_string(),
+        })
+    }
+    fn add(&mut self, label: &str) -> bool {
+        self.writes.push(format!("add {label}"));
+        if !self.has(label) {
+            self.labels.push(label.to_string());
+        }
+        true
+    }
+    fn remove(&mut self, label: &str) -> bool {
+        self.writes.push(format!("remove {label}"));
+        self.labels.retain(|l| l != label);
+        true
+    }
+    fn rejected_at(&mut self, _head: &str) -> Option<bool> {
+        Some(!matches!(self.verdict, Verdict::Pushed))
+    }
+    fn rejected_precedes_claim(&mut self, _head: &str) -> Option<bool> {
+        Some(matches!(self.verdict, Verdict::SameSha))
+    }
+    fn pushed_head(&mut self, head: &str) {
+        self.reported.push(head.to_string());
+    }
+}
+
+/// Doctor A, on one host.
+fn doctor_a() -> Identity {
+    who(Role::Doctor, "sweep-a")
+}
+
+/// Doctor B, on another.
+fn doctor_b() -> Identity {
+    Identity {
+        role: Role::Doctor,
+        host: "host-b".into(),
+        sweep: "sweep-b".into(),
+        step: None,
+        runtime: None,
+    }
+}
+
+/// The PR read the fake answers while a Doctor holds it: open, at `head`,
+/// rejected and claimed.
+fn claimed_pr(dir: &Path, head: &str) {
+    fs::write(
+        dir.join("pull"),
+        format!(
+            r#"{{"state":"open","head":"{head}","labels":["loom:changes-requested","loom:treating"]}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// A's lease (comment 100 — claimed before anything the fake allocates, so
+/// its id is the smaller, as on a forge), `age_min` old, recorded at
+/// [`CLAIMED`] the way its `claim` wrote it (#15967).
+fn a_lease_row(a: &Identity, age_min: i64) -> String {
+    row_at(
+        100,
+        Utc::now() - chrono::Duration::minutes(age_min),
+        &a.lease_marker_at(Some(CLAIMED)),
+    )
+}
+
+/// Step 11 as the Doctor prompt writes it: the completion fence decides
+/// whether the completion write runs at all. Only 0 (held) and 2 (an older
+/// `loom-daemon` without `lease pr`) reach it.
+fn step_11(fence_exit: i32, pr: &mut Pr) -> Option<hb::Outcome> {
+    let head = pr.head;
+    matches!(fence_exit, EXIT_HELD | 2).then(|| hb::run(pr, head))
+}
+
+/// #16621. A pushed a fix, a quota outage aged its lease out, and its
+/// completion fence read `EXPIRED` (3) — or a successor had claimed first and
+/// it read `SUPERSEDED` (4). Either way it never reaches the completion
+/// write: the successor holds the very SHA A pushed, and the ordinary
+/// hand-back (same head, the shared `loom:treating` still on) would requeue
+/// the PR and clear that claim. B keeps its lease and label, and completes.
+#[test]
+fn an_expired_or_superseded_doctor_never_reaches_the_completion_write_over_a_successor() {
+    let (a, b) = (doctor_a(), doctor_b());
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    claimed_pr(dir.path(), PUSHED);
+    // A claimed at CLAIMED and pushed PUSHED; then the host's REST quota ran
+    // out, no renewal landed, and the lease aged past the TTL.
+    fs::write(dir.path().join("rows"), a_lease_row(&a, 20)).unwrap();
+    let expired = ctx(dir.path(), a.clone()).fence();
+    assert_eq!(expired, EXIT_EXPIRED);
+    // B claims the pushed head before A can attempt the hand-back.
+    assert_eq!(ctx(dir.path(), b.clone()).claim(), EXIT_HELD);
+    // Read again: B's is the earliest live lease.
+    let superseded = ctx(dir.path(), a.clone()).fence();
+    assert_eq!(superseded, EXIT_PEER);
+
+    // A's Step 11 under either verdict, or a `loom-daemon` that failed to
+    // start: no completion write, no label edit, no success handoff, no
+    // hand-back recorded — at a pushed head and at the claim-time head alike.
+    let stopped = [expired, superseded, crate::ipc::EXIT_STARTUP_FAILURE];
+    for fence_exit in stopped {
+        for (head, verdict) in EVERY_COMPLETION {
+            let mut pr = Pr::after_fix(head, verdict);
+            assert_eq!(step_11(fence_exit, &mut pr), None, "fence {fence_exit} at {head}");
+            assert!(pr.writes.is_empty(), "fence {fence_exit} at {head}: A edited shared labels");
+            assert!(pr.reported.is_empty(), "fence {fence_exit} at {head}: A recorded a hand-back");
+            assert!(
+                pr.has(hb::CLAIM) && pr.has(hb::CHANGES),
+                "fence {fence_exit} at {head}: the PR is as B holds it"
+            );
+        }
+    }
+    // A releases only its own lease record: one PATCH, on its own comment
+    // (100), never on B's (500). B's lease and the label stay.
+    assert_eq!(ctx(dir.path(), a.clone()).release(None, None, None), EXIT_HELD);
+    let patches = patched(dir.path());
+    assert!(patches.contains("/issues/comments/100 "), "{patches}");
+    assert!(!patches.contains("/issues/comments/500 "), "{patches}");
+    let rows = fs::read_to_string(dir.path().join("rows")).unwrap();
+    assert!(rows.contains(&a.released_marker()), "{rows}");
+    assert!(!rows.contains(&a.lease_marker_at(Some(CLAIMED))), "{rows}");
+    assert!(rows.contains(&b.lease_marker_at(Some(PUSHED))), "{rows}");
+    // B retains the claim and can continue: its fence passes, and its own
+    // completion write is the one that hands the PR back.
+    assert_eq!(ctx(dir.path(), b.clone()).fence(), EXIT_HELD);
+    let mut pr = Pr::after_fix(PUSHED, Verdict::Pushed);
+    assert_eq!(step_11(EXIT_HELD, &mut pr), Some(hb::Outcome::HandedBack));
+    assert!(pr.has(hb::QUEUE) && !pr.has(hb::CLAIM));
+
+    // What the gate closes: at that same moment, ungated, A's completion
+    // write would have handed the PR back over B's claim — clearing its
+    // `loom:treating` — and recorded a success for A.
+    let mut pr = Pr::after_fix(PUSHED, Verdict::Pushed);
+    assert_eq!(hb::run(&mut pr, PUSHED), hb::Outcome::HandedBack);
+    assert!(!pr.has(hb::CLAIM), "ungated, A cleared B's claim");
+    assert_eq!(pr.reported, [PUSHED.to_string()], "and recorded a hand-back at the pushed head");
+    let mut pr = Pr::after_fix(CLAIMED, Verdict::SameSha);
+    assert_eq!(hb::run(&mut pr, CLAIMED), hb::Outcome::HandedBack);
+    assert!(!pr.has(hb::CLAIM), "ungated, a same-SHA hand-back cleared it too");
+}
+
+/// The ```bash blocks of a prompt.
+fn bash_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("```bash\n") {
+        let after = &rest[i + "```bash\n".len()..];
+        let Some(j) = after.find("```") else { break };
+        blocks.push(&after[..j]);
+        rest = &after[j + 3..];
+    }
+    blocks
+}
+
+/// The completion gate as the prompt carries it (#16621). `fence` describes
+/// one read: between A's `EXPIRED` and its next command a successor can claim
+/// the pushed head, and the completion write — unlike its fence — checks
+/// only the head and the shared `loom:treating`. So the write is never a
+/// command of its own: in the Doctor prompt and its generated skill it sits
+/// in exactly one block, behind its own `lease pr fence` and the 0-or-2 gate,
+/// which is what keeps 3 (`EXPIRED`), 4 (`SUPERSEDED`) and 1 (a tool failure)
+/// from reaching it.
+#[test]
+fn the_completion_write_is_fenced_in_the_only_block_that_runs_it() {
+    const FENCE: &str = "loom-daemon lease pr fence";
+    const GATE: &str = "[[ $? =~ ^[02]$ ]] || exit 1";
+    const WRITE: &str = "loom-daemon forge doctor-handback";
+    for (name, text) in [
+        (
+            "doctor.md",
+            include_str!("../../../../defaults/.claude/commands/loom/doctor.md"),
+        ),
+        (
+            "loom-doctor/SKILL.md",
+            include_str!("../../../../defaults/.agents/skills/loom-doctor/SKILL.md"),
+        ),
+    ] {
+        let blocks: Vec<&str> = bash_blocks(text)
+            .into_iter()
+            .filter(|b| b.contains(WRITE))
+            .collect();
+        assert_eq!(blocks.len(), 1, "{name}: the completion write runs from exactly one block");
+        let line_of = |needle: &str| {
+            blocks[0]
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{name}: the block lacks `{needle}`"))
+        };
+        let (fence, gate, write) = (line_of(FENCE), line_of(GATE), line_of(WRITE));
+        assert!(
+            fence < gate && gate < write,
+            "{name}: fence {fence}, gate {gate}, write {write}"
+        );
     }
 }
 
@@ -1294,15 +2204,267 @@ fn the_lib_role_lease_reader_agrees_with_parse_record() {
     }
 }
 
+/// #16540: both readers share one marker recognizer and differ exactly where
+/// they always did. The registry takes any role token and ignores what
+/// follows `sweep=`; this parser insists on a known role and reads the
+/// optional `step=`. Every other input is accepted or rejected by both.
+#[test]
+fn the_two_readers_differ_only_on_the_role_token() {
+    use crate::sweep_registry::step_lease_owner::{parse_role_lease, RoleLeaseKind};
+    let host = "host-a1b2c3d4";
+    let plain = who(Role::Judge, "s1");
+    let stepped =
+        Identity::new(Role::Judge, host.into(), "s1".into(), Some(StepRole::Judge)).unwrap();
+    let peer = who(Role::Champion, "s2");
+    let read = |r: &Record| match r {
+        Record::Lease(h) => (RoleLeaseKind::Lease, h.step),
+        Record::Yield(h) => (RoleLeaseKind::Yield, h.step),
+        Record::Released(h) => (RoleLeaseKind::Released, h.step),
+    };
+    for (body, kind, step) in [
+        (plain.lease_marker(), RoleLeaseKind::Lease, None),
+        (stepped.lease_marker(), RoleLeaseKind::Lease, Some(StepRole::Judge)),
+        (plain.yield_marker(&peer), RoleLeaseKind::Yield, None),
+        (stepped.yield_marker(&peer), RoleLeaseKind::Yield, Some(StepRole::Judge)),
+        (plain.released_marker(), RoleLeaseKind::Released, None),
+        (stepped.released_marker(), RoleLeaseKind::Released, Some(StepRole::Judge)),
+    ] {
+        let lib = parse_role_lease(&body).unwrap();
+        assert_eq!(
+            (lib.kind, lib.role.as_str(), lib.host.as_str(), lib.sweep.as_str()),
+            (kind, "judge", host, "s1"),
+            "{body}"
+        );
+        assert_eq!(read(&parse_record(&body).unwrap()), (kind, step), "{body}");
+    }
+
+    // The one difference: an unfamiliar role is the registry's record (it
+    // names no roles of its own) and never this module's.
+    let stranger = "<!-- loom:pr-lease role=builder host=h sweep=s -->";
+    assert_eq!(parse_role_lease(stranger).map(|r| r.role), Some("builder".into()));
+    assert_eq!(parse_record(stranger), None);
+
+    // A missing or empty required token rejects on both sides.
+    for body in [
+        "<!-- loom:pr-lease role=judge sweep=s -->",
+        "<!-- loom:pr-lease role=judge host=h -->",
+        "<!-- loom:pr-lease role=judge host= sweep=s -->",
+        "<!-- loom:pr-lease role=judge host=h sweep= -->",
+        "<!-- loom:pr-lease judge host=h sweep=s -->",
+    ] {
+        assert_eq!(parse_record(body), None, "{body}");
+        assert_eq!(parse_role_lease(body), None, "{body}");
+    }
+}
+
 // ---- a daemon step's pre-taken lease (#11906) ---------------------------
 
 #[path = "step_claim_tests.rs"]
 mod step_claim;
 
+// ---- the operator's release of a backstop hold (#15096) -------------------
+
+/// A trusted no-verdict record row at `at` (the fake's own NDJSON shape).
+fn no_verdict_row(id: u64, at: DateTime<Utc>, fields: &str) -> String {
+    row_at(
+        id,
+        at,
+        &format!("<!-- loom:pr-lease-released role=judge host=old sweep=prior{fields} -->"),
+    )
+}
+
+/// A no-verdict record row written by an untrusted author.
+fn untrusted_no_verdict_row(id: u64, at: DateTime<Utc>, fields: &str) -> String {
+    format!(
+        r#"{{"id":{id},"updated_at":"{}","body":"<!-- loom:pr-lease-released role=judge host=evil sweep=e{fields} -->","user":{{"login":"rjwalters","type":"User"}},"author_association":"NONE"}}"#,
+        stamp(at)
+    ) + "\n"
+}
+
+#[test]
+fn backstop_clear_releases_the_hold_and_a_judge_claims_without_a_push() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    // Three in-window no-verdict records at the head: every host's Judge is
+    // held for the rest of the window.
+    let now = Utc::now();
+    let mut rows = String::new();
+    for (id, min) in [(301, 40), (302, 200), (303, 700)] {
+        rows.push_str(&no_verdict_row(
+            id,
+            now - chrono::Duration::minutes(min),
+            &format!(" head={HEAD} verdict=none labels=review-requested"),
+        ));
+    }
+    fs::write(dir.path().join("rows"), rows).unwrap();
+    let judge = on("host-b", "run-2");
+    assert_eq!(ctx(dir.path(), judge.clone()).check(), backstop::EXIT_BACKSTOP);
+    assert_eq!(ctx(dir.path(), judge.clone()).claim(), backstop::EXIT_BACKSTOP);
+
+    let c = ctx(dir.path(), judge.clone());
+    assert_eq!(
+        backstop::backstop_clear_on(&c.gh, &c.policy, backstop::ClearTarget::Pr(77), c.ttl),
+        EXIT_HELD
+    );
+    let patch = patched(dir.path());
+    for id in [301, 302, 303] {
+        assert!(patch.contains(&format!("comments/{id}")), "{patch}");
+    }
+    assert!(patch.contains("verdict=cleared"), "{patch}");
+    assert!(!patch.contains("verdict=none"), "{patch}");
+    // No new comment, no push, no label change: only rewrites.
+    assert!(posted(dir.path()).is_empty(), "nothing was posted");
+    // The hold is gone: check answers free and a Judge claims at once.
+    assert_eq!(ctx(dir.path(), judge.clone()).check(), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge).claim(), EXIT_HELD);
+}
+
+#[test]
+fn backstop_clear_rewrites_only_trusted_in_window_records_at_the_head() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    let now = Utc::now();
+    let fields = |head: &str| format!(" head={head} verdict=none labels=review-requested");
+    let mut rows = String::new();
+    // Clearable: at the head, in window, plain and reaped alike.
+    rows.push_str(&no_verdict_row(401, now - chrono::Duration::minutes(30), &fields(HEAD)));
+    rows.push_str(&no_verdict_row(
+        402,
+        now - chrono::Duration::minutes(60),
+        &format!("{} reaped=timeout", fields(HEAD)),
+    ));
+    // Not clearable: another head, out of window, already cleared, or an
+    // untrusted author's. A record at another label digest still clears
+    // (the labels could revert and hold the PR again).
+    rows.push_str(&no_verdict_row(411, now - chrono::Duration::minutes(30), &fields("4444")));
+    rows.push_str(&no_verdict_row(412, now - chrono::Duration::hours(25), &fields(HEAD)));
+    rows.push_str(&no_verdict_row(
+        413,
+        now - chrono::Duration::minutes(30),
+        &format!(" head={HEAD} verdict=cleared labels=review-requested"),
+    ));
+    rows.push_str(&no_verdict_row(
+        414,
+        now - chrono::Duration::minutes(30),
+        &format!(" head={HEAD} verdict=none labels=important,review-requested refused=stale-read"),
+    ));
+    rows.push_str(&untrusted_no_verdict_row(
+        415,
+        now - chrono::Duration::minutes(30),
+        &fields(HEAD),
+    ));
+    fs::write(dir.path().join("rows"), rows).unwrap();
+    // The read itself drops the untrusted row before any rewrite is decided.
+    let c = ctx(dir.path(), on("host-b", "run-2"));
+    let read = c.gh.read_rows(77, &c.policy).unwrap();
+    assert_eq!(read.len(), 6, "the untrusted author's row is not even read");
+    let mut ids = backstop::clearable(&read, HEAD, now);
+    ids.sort_unstable();
+    assert_eq!(ids, vec![401, 402, 414]);
+    assert_eq!(
+        backstop::backstop_clear_on(&c.gh, &c.policy, backstop::ClearTarget::Pr(77), c.ttl),
+        EXIT_HELD
+    );
+    let patch = patched(dir.path());
+    for id in [401, 402, 414] {
+        assert!(patch.contains(&format!("comments/{id}")), "{patch}");
+    }
+    for id in [411, 412, 413, 415] {
+        assert!(!patch.contains(&format!("comments/{id}")), "{patch}");
+    }
+}
+
+#[test]
+fn a_failed_rewrite_fails_backstop_clear() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    fs::write(
+        dir.path().join("rows"),
+        no_verdict_row(
+            501,
+            Utc::now(),
+            &format!(" head={HEAD} verdict=none labels=review-requested"),
+        ),
+    )
+    .unwrap();
+    fs::write(dir.path().join("fail_patch"), "").unwrap();
+    let c = ctx(dir.path(), on("host-b", "run-2"));
+    assert_eq!(
+        backstop::backstop_clear_on(&c.gh, &c.policy, backstop::ClearTarget::Pr(77), c.ttl),
+        backstop::EXIT_CLEAR_FAILED
+    );
+    // The rewrite was attempted (and recorded) before failing.
+    assert!(patched(dir.path()).contains("verdict=cleared"));
+}
+
+#[test]
+fn all_clears_only_what_check_would_answer_held_backstop() {
+    // Held: three in-window records, no live Judge lease — --all rewrites.
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    let now = Utc::now();
+    let mut rows = String::new();
+    for id in [601, 602, 603] {
+        rows.push_str(&no_verdict_row(
+            id,
+            now - chrono::Duration::minutes(30),
+            &format!(" head={HEAD} verdict=none labels=review-requested"),
+        ));
+    }
+    fs::write(dir.path().join("rows"), rows).unwrap();
+    fs::write(dir.path().join("prs"), "77\n").unwrap();
+    let c = ctx(dir.path(), on("host-b", "run-2"));
+    let read = c.gh.read_rows(77, &c.policy).unwrap();
+    let state = c.gh.pr_head(77);
+    assert!(backstop::held_backstop(&read, state, now, c.ttl));
+    assert_eq!(
+        backstop::backstop_clear_on(&c.gh, &c.policy, backstop::ClearTarget::All, c.ttl),
+        EXIT_HELD
+    );
+    let patch = patched(dir.path());
+    assert!(patch.contains("comments/601"), "{patch}");
+    assert!(patch.contains("comments/603"), "{patch}");
+
+    // A live Judge lease takes the PR out of the held-backstop answer, the
+    // same precedence `check` applies — so --all leaves it alone.
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    let mut rows = String::new();
+    for id in [611, 612] {
+        rows.push_str(&no_verdict_row(
+            id,
+            now - chrono::Duration::minutes(30),
+            &format!(" head={HEAD} verdict=none labels=review-requested"),
+        ));
+    }
+    rows.push_str(&live_row(700, &on("host-z", "run-9")));
+    fs::write(dir.path().join("rows"), rows).unwrap();
+    fs::write(dir.path().join("prs"), "77\n").unwrap();
+    let c = ctx(dir.path(), on("host-b", "run-2"));
+    let read = c.gh.read_rows(77, &c.policy).unwrap();
+    let state = c.gh.pr_head(77);
+    assert!(!backstop::held_backstop(&read, state, now, c.ttl));
+    assert_eq!(
+        backstop::backstop_clear_on(&c.gh, &c.policy, backstop::ClearTarget::All, c.ttl),
+        EXIT_HELD
+    );
+    assert!(patched(dir.path()).is_empty(), "a live lease keeps --all away");
+}
+
 // ---- the pass's own skip reason on release (#11972) ---------------------
 
 #[path = "release_skip_tests.rs"]
 mod release_skip;
+
+// ---- the per-head bound: the operator hold (#15967) ----------------------
+
+#[path = "no_change_hold_tests.rs"]
+mod no_change_hold;
 /// #11950 review: a Champion that claimed with `--step champion_promote`
 /// fences and releases its own lease with plain `--role champion` (default
 /// step `champion_merge`) from the same host and sweep.
@@ -1370,7 +2532,7 @@ fn an_issue_scoped_release_reads_no_pr_head() {
 /// next lease is the holder on both.
 #[test]
 fn the_lib_and_bin_lease_holders_agree_when_steps_differ() {
-    use crate::sweep_registry::step_lease_owner::{earliest_live_holder, RoleLeaseRow};
+    use crate::sweep_registry::step_lease_owner::earliest_live_holder;
     let stepped =
         Identity::new(Role::Judge, "host-a".into(), "run-1".into(), Some(StepRole::Judge)).unwrap();
     let plain = Identity::new(Role::Judge, "host-a".into(), "run-1".into(), None).unwrap();
@@ -1382,20 +2544,12 @@ fn the_lib_and_bin_lease_holders_agree_when_steps_differ() {
     ];
     let bin = live_leases(&rows, Role::Judge, now(), ttl());
     assert_eq!(bin.first().map(|l| l.holder.sweep.as_str()), Some("run-2"));
-    let lib_rows: Vec<RoleLeaseRow> = rows
-        .iter()
-        .map(|r| RoleLeaseRow {
-            id: r.id,
-            updated_at: r.updated_at,
-            body: r.body.clone(),
-        })
-        .collect();
-    assert_eq!(earliest_live_holder(&lib_rows, "judge", now(), ttl()).as_deref(), Some("run-2"));
+    assert_eq!(earliest_live_holder(&rows, "judge", now(), ttl()).as_deref(), Some("run-2"));
 }
 
 // ---- pruning dead records (#13245) --------------------------------------
 
-fn released(id: u64, age_min: i64, holder: &Identity) -> Row {
+fn released(id: u64, age_min: i64, holder: &Identity) -> RoleLeaseRow {
     row(id, age_min, format!("{}\nprose", holder.released_marker()))
 }
 
@@ -1404,7 +2558,7 @@ fn prune_keeps_live_leases_peers_and_the_newest_dead() {
     let me = who(Role::Doctor, "s-me");
     let mut peer = who(Role::Doctor, "s-peer");
     peer.host = "host-other".into();
-    let mut rows: Vec<Row> = (1..=6)
+    let mut rows: Vec<RoleLeaseRow> = (1..=6)
         .map(|i| released(i, 5, &who(Role::Doctor, &format!("s{i}"))))
         .collect();
     rows.push(lease(7, 60, &who(Role::Doctor, "expired")));
@@ -1461,4 +2615,60 @@ fn judge_claim_without_identity_warns_about_watch_pid() {
     assert!(w.contains("--watch-pid") && w.contains("post-verdict.sh"));
     assert!(unknown_identity_warning(Role::Judge, "sweep-x").is_none());
     assert!(unknown_identity_warning(Role::Doctor, "pr-lease-unknown").is_none());
+}
+
+/// #16721: a Judge pass that stood down for pending CI on a head whose CI
+/// reads settled is exempt from the no-verdict record (the #11972 race) —
+/// unless the base branch requires a context that never registered there
+/// and CI began past the 6 h cap: the pass's `wait-checks` snapshot waited
+/// on that context, nothing will register it, and exempting every such pass
+/// redrew sky130-ble-baseband PR #301 46 times in a day. The control: the
+/// same release with the context present stays exempt.
+#[test]
+fn a_ci_pending_release_on_a_required_context_that_never_registered_is_recorded() {
+    for (why, present, recorded) in [
+        ("required context missing, CI began 20 h ago", false, true),
+        ("required context present", true, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(
+            dir.path().join("pull"),
+            format!(
+                r#"{{"state":"open","head":"{HEAD}","base":"main","labels":["loom:review-requested","loom:reviewing"]}}"#
+            ),
+        )
+        .unwrap();
+        let old = stamp(Utc::now() - chrono::Duration::hours(20));
+        let name = if present { "sim" } else { "CodeQL" };
+        fs::write(
+            dir.path().join("checks"),
+            format!(
+                r#"{{"total_count":1,"check_runs":[{{"name":"{name}","status":"completed","conclusion":"success","started_at":"{old}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("rules"),
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"sim"}]}}]"#,
+        )
+        .unwrap();
+        let judge = on("host-a", "run-1");
+        assert_eq!(ctx(dir.path(), judge.clone()).claim(), EXIT_HELD);
+        assert_eq!(
+            ctx(dir.path(), judge).release(
+                Some(crate::judge_backstop::SKIP_CI_PENDING),
+                None,
+                None
+            ),
+            EXIT_HELD
+        );
+        let patch = patched(dir.path());
+        assert_eq!(patch.contains("verdict=none"), recorded, "{why}: {patch}");
+        assert!(
+            fs::read_to_string(dir.path().join("ruled"))
+                .is_ok_and(|r| r.contains("rules/branches/main")),
+            "{why}: the base's rules were read"
+        );
+    }
 }

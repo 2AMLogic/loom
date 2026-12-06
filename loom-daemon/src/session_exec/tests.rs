@@ -115,8 +115,11 @@ fn preflight_reads_the_mounts_from_the_same_inspect() {
         )
     };
     let host_mode = running(r#"[{"Type":"bind","Destination":"/w/repo"}]"#, "{}");
-    assert_eq!(preflight(Some(&host_mode), "/w/repo"), Preflight::Ready);
-    assert_eq!(preflight(Some(&host_mode), "/w/repo/.loom/worktrees/issue-1"), Preflight::Ready);
+    assert!(matches!(preflight(Some(&host_mode), "/w/repo"), Preflight::Ready(_)));
+    assert!(matches!(
+        preflight(Some(&host_mode), "/w/repo/.loom/worktrees/issue-1"),
+        Preflight::Ready(_)
+    ));
     for unmounted in ["/w/repository", "/w/new", "/w"] {
         assert!(
             matches!(preflight(Some(&host_mode), unmounted), Preflight::MountStale(_)),
@@ -124,7 +127,7 @@ fn preflight_reads_the_mounts_from_the_same_inspect() {
         );
     }
     let private = running("[]", r#"{"loom.workspace-mode":"private-clone"}"#);
-    assert_eq!(preflight(Some(&private), "/workspace/repo"), Preflight::Ready);
+    assert!(matches!(preflight(Some(&private), "/workspace/repo"), Preflight::Ready(_)));
 }
 
 /// #13916: a host-resolved token rides on the `docker exec` child's
@@ -159,4 +162,111 @@ fn host_exec_sets_child_env_on_the_docker_child_never_in_argv() {
         })
         .collect();
     assert_eq!(envs, vec![("GH_TOKEN".into(), Some(SECRET.into()))]);
+}
+
+/// #16155: the shared seat binding treats exactly the expected read-write
+/// state binds as seat state. Every other mount's host source reaches the
+/// kind's mount check — including a read-only bind at a state destination,
+/// which is no state mount.
+#[test]
+fn seat_binding_passes_every_non_state_mount_source_to_the_mount_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("alice/data");
+    std::fs::create_dir_all(&data).unwrap();
+    let state = serde_json::json!({
+        "Id": "abc123", "Image": format!("sha256:{}", "d".repeat(64)),
+        "Config": {"Image": "img:1", "Labels": {
+            "loom.session-runtime": "opencode", "loom.containment": "opencode-session",
+            "loom.session-posture": "container-boundary-v1"}},
+        "HostConfig": {"Privileged": false, "CapDrop": ["ALL"],
+                       "SecurityOpt": ["no-new-privileges"]},
+        "Mounts": [
+            {"Type": "bind", "Source": data.canonicalize().unwrap(), "RW": true,
+             "Destination": "/home/loom/.loom-opencode-seat/data"},
+            {"Type": "bind", "Source": "/ws/repo", "RW": true, "Destination": "/ws/repo"},
+            {"Type": "bind", "Source": "/opt/pdk", "RW": false, "Destination": "/opt/pdk"},
+            {"Type": "bind", "Source": "/srv/ro-config", "RW": false,
+             "Destination": "/home/loom/.loom-opencode-seat/config"},
+        ],
+    });
+    let mut args = HostArgs {
+        owner_pid: None,
+        container: "loom-opencode-session-alice".into(),
+        workdir: "/ws".into(),
+        env: vec![],
+        child_env: vec![],
+        stderr_file: None,
+        command: vec![],
+    };
+    let mut checked = Vec::new();
+    host::bind_seat_launch(
+        &mut args,
+        &state,
+        "OpenCode",
+        "opencode",
+        "opencode-session",
+        &[("/home/loom/.loom-opencode-seat/data", &data, "data directory")],
+        |sources| {
+            checked = sources
+                .iter()
+                .map(|source| source.display().to_string())
+                .collect();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(checked, ["/ws/repo", "/opt/pdk", "/srv/ro-config"]);
+    assert_eq!(args.container, "abc123", "the exec targets the inspected instance");
+}
+
+/// #16155: a container missing one of its state mounts is refused in the
+/// kind's own words, before any mount check runs.
+#[test]
+fn seat_binding_refuses_a_missing_state_mount_in_the_kinds_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("alice/data");
+    let config = dir.path().join("alice/config");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let state = serde_json::json!({
+        "Id": "abc123", "Image": format!("sha256:{}", "d".repeat(64)),
+        "Config": {"Image": "img:1", "Labels": {
+            "loom.session-runtime": "opencode", "loom.containment": "opencode-session",
+            "loom.session-posture": "container-boundary-v1"}},
+        "HostConfig": {"Privileged": false, "CapDrop": ["ALL"],
+                       "SecurityOpt": ["no-new-privileges"]},
+        "Mounts": [
+            {"Type": "bind", "Source": data.canonicalize().unwrap(), "RW": true,
+             "Destination": "/home/loom/.loom-opencode-seat/data"},
+        ],
+    });
+    let mut args = HostArgs {
+        owner_pid: None,
+        container: "loom-opencode-session-alice".into(),
+        workdir: "/ws".into(),
+        env: vec![],
+        child_env: vec![],
+        stderr_file: None,
+        command: vec![],
+    };
+    let error = host::bind_seat_launch(
+        &mut args,
+        &state,
+        "OpenCode",
+        "opencode",
+        "opencode-session",
+        &[
+            ("/home/loom/.loom-opencode-seat/data", &data, "data directory"),
+            ("/home/loom/.loom-opencode-seat/config", &config, "config directory"),
+        ],
+        |_| -> anyhow::Result<()> {
+            unreachable!("a missing state mount must refuse before the mount check")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "OpenCode seat does not mount its registered config directory"
+    );
+    assert_eq!(args.container, "loom-opencode-session-alice", "nothing was bound");
 }

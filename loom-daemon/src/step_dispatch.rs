@@ -16,7 +16,8 @@
 //! - [`outcome_ledger`]: what a finished step's outcome class does next, per
 //!   `(item, step)`, and the cooldown query the draw reads (#11900).
 //! - [`reeval_ladder`]: the Champion re-evaluation ladder, 1 h → 7 d, kept
-//!   in the item's body on the forge (#11900).
+//!   in the item's body on the forge (#11900). A PR's rung records the head
+//!   it was written at and holds only there (#16798).
 //!
 //! - [`gather`]: one workspace's items, joined, classified and ready to
 //!   weigh, with the forge facts the classifier reads (#11909).
@@ -26,6 +27,13 @@
 //!   recorded in the outcome ledger (#11909).
 //! - [`gather_budget`]: which repos a tick gathers before its wall-clock
 //!   deadline, and where the next tick resumes (#12074).
+//! - [`hold_release`]: the per-head bound's own `loom:operator` hold, lifted
+//!   on a new head or a CI state change so the PR gets one more look (#15967).
+//! - [`review_lane_park`]: the repo-level breaker over those holds — once K
+//!   PRs of a red repo are held for one cause, its Judge and Doctor steps
+//!   are parked and one operator item names the cause (#15971).
+//! - [`glm_escalation`]: the per-issue count of failed GLM-route Builder
+//!   attempts that pins an issue's next Builder draw to Codex (#16802).
 //! - [`driver`]: the production tick the work-finder loop calls, over the
 //!   live registries (#11909).
 //!
@@ -35,10 +43,14 @@
 pub mod driver;
 pub mod gather;
 pub mod gather_budget;
+pub mod glm_escalation;
+pub mod hold_release;
+pub mod input_fingerprint;
 pub mod item_draw;
 pub mod listing;
 pub mod outcome_ledger;
 pub mod reeval_ladder;
+pub mod review_lane_park;
 pub mod session_ledger;
 pub mod stage_entry;
 pub mod state_rows;

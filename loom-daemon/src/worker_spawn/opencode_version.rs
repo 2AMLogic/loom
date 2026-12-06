@@ -4,9 +4,10 @@
 //! This probe is therefore the last point at which an unsupported CLI can be
 //! refused: the `run` argv differs per major, and a guarded launch is admitted
 //! only on a major whose guard was verified by a live canary.
-use super::LaunchError;
+use super::{LaunchError, LaunchStage};
 use crate::proc_exec::{Completion, ExecError};
 use std::{
+    fmt,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -52,11 +53,59 @@ impl Major {
     }
 }
 
+/// What the probe learned about the CLI it is about to launch (#16377).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probed {
+    /// The major whose `run` argv this adapter builds.
+    pub major: Major,
+    /// The plain `major.minor.patch` the CLI reported, when it reported one.
+    /// A prerelease or build suffix (`1.19.0-beta.1`) yields `None`: the
+    /// guarded binding pins the plugin that loads it, and only a plain release
+    /// is known to have a matching `@opencode-ai/plugin` on the registry.
+    pub version: Option<String>,
+}
+
 /// Probe `bin --version`, then admit the launch for the reported major.
-pub fn detect(bin: &Path, guarded: bool) -> Result<Major, LaunchError> {
+pub fn detect(bin: &Path, guarded: bool) -> Result<Probed, LaunchError> {
     let mut probe = Command::new(bin);
     probe.arg("--version").stdin(Stdio::null());
-    admit(crate::proc_exec::run_bounded(probe, PROBE_TIMEOUT), guarded)
+    let probe = crate::proc_exec::run_bounded(probe, PROBE_TIMEOUT);
+    let version =
+        completed_stdout(&probe).and_then(|stdout| plain_version(&stdout).map(str::to_owned));
+    let major = admit(probe, guarded)?;
+    Ok(Probed { major, version })
+}
+
+/// The stdout of a probe that exited `0`, or `None` for any other outcome.
+fn completed_stdout(probe: &Result<Completion, ExecError>) -> Option<String> {
+    match probe {
+        Ok(Completion::Exited(output)) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The plain `major.minor.patch` an `opencode --version` line reports.
+///
+/// Accepts exactly the shapes [`parse_major`] does — an optional `opencode`
+/// prefix and an optional `v` — but only a three-part release with no
+/// prerelease or build suffix. Anything else is `None`, so a caller that
+/// pins something to this version falls back rather than guessing.
+#[must_use]
+pub fn plain_version(stdout: &str) -> Option<&str> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let rest = line.strip_prefix("opencode").map_or(line, str::trim_start);
+    let rest = rest.strip_prefix('v').unwrap_or(rest);
+    let mut parts = rest.split('.');
+    let numeric = |part: Option<&str>| {
+        part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    (numeric(parts.next())
+        && numeric(parts.next())
+        && numeric(parts.next())
+        && parts.next().is_none())
+    .then_some(rest)
 }
 
 fn admit(probe: Result<Completion, ExecError>, guarded: bool) -> Result<Major, LaunchError> {
@@ -70,38 +119,67 @@ fn admit(probe: Result<Completion, ExecError>, guarded: bool) -> Result<Major, L
                     126
                 },
                 message: format!("cannot execute worker harness: {error}"),
+                stage: None,
             })
         }
         Err(ExecError::Collect(error)) => {
             return Err(LaunchError::config(format!(
                 "`opencode --version` could not be read ({error}); {SUPPORTED}"
-            )))
+            ))
+            .with_stage(LaunchStage::CliQualification))
         }
         Ok(Completion::TimedOut { .. }) => {
             return Err(LaunchError::config(format!(
                 "`opencode --version` did not answer within {}s; {SUPPORTED}",
                 PROBE_TIMEOUT.as_secs()
-            )))
+            ))
+            .with_stage(LaunchStage::CliQualification))
         }
         Ok(Completion::Exited(output)) => output,
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let reported = reported(&stdout);
     if !output.status.success() {
         return Err(LaunchError::config(format!(
             "`opencode --version` exited unsuccessfully; {SUPPORTED}"
-        )));
+        ))
+        .with_stage(LaunchStage::CliQualification));
     }
-    let Some(number) = parse_major(&stdout) else {
+    admit_reported(&stdout, guarded)
+}
+
+impl fmt::Display for Major {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::V1 => "1.x",
+            Self::V2 => "2.x",
+        };
+        write!(f, "{s}")
+    }
+}
+
+/// Admit a launch for a version string a probe already collected. The one
+/// parser for `opencode --version` output, shared by the launch-time probe
+/// ([`detect`]) and by the seat-start image check
+/// (`tokens_pool::opencode_seat::verify_image_cli`, #14370), so the two can
+/// never disagree about which versions are guarded.
+///
+/// # Errors
+/// The output carries no readable version, names an unsupported major, or —
+/// for a guarded launch — a major with no live canary receipt.
+pub fn admit_reported(stdout: &str, guarded: bool) -> Result<Major, LaunchError> {
+    let reported = reported(stdout);
+    let Some(number) = parse_major(stdout) else {
         return Err(LaunchError::config(format!(
             "cannot read an OpenCode version from `opencode --version` output {reported:?}; {SUPPORTED}"
-        )));
+        ))
+        .with_stage(LaunchStage::CliQualification));
     };
     let Some(major) = Major::from_number(number) else {
         return Err(LaunchError::config(format!(
             "unsupported OpenCode version {reported:?}; {SUPPORTED}. Refusing to guess a launch \
              shape: install a supported release or point LOOM_OPENCODE_BIN at one"
-        )));
+        ))
+        .with_stage(LaunchStage::CliQualification));
     };
     if guarded && !major.guard_verified() {
         return Err(LaunchError::config(format!(
@@ -110,7 +188,8 @@ fn admit(probe: Result<Completion, ExecError>, guarded: bool) -> Result<Major, L
              explicitly denied, and Loom's deny-by-default tool surface is unverified on this \
              major (see .loom/docs/guardrail-parity-native.md). Unguarded free-form launches on \
              this version are unaffected"
-        )));
+        ))
+        .with_stage(LaunchStage::CliQualification));
     }
     Ok(major)
 }
@@ -167,6 +246,29 @@ mod tests {
             "", "garbage", "opencode", "v", "2", "2.", ".1", "two.0.0", "-1.0.0",
         ] {
             assert_eq!(parse_major(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn plain_version_is_only_a_three_part_release() {
+        assert_eq!(plain_version("1.18.31\n"), Some("1.18.31"));
+        assert_eq!(plain_version("v1.18.31"), Some("1.18.31"));
+        assert_eq!(plain_version("opencode 1.18.31"), Some("1.18.31"));
+        assert_eq!(plain_version("\n  opencode v1.19.6  \nsecond line"), Some("1.19.6"));
+        // A prerelease, a build suffix, a short version, a leading 4th part or
+        // garbage: nothing a binding could pin to.
+        for bad in [
+            "1.19.0-beta.1\n",
+            "opencode v12.4.0-beta.1",
+            "1.19.0+build.1",
+            "1.19",
+            "1.19.6.1",
+            "1..6",
+            "v",
+            "",
+            "garbage",
+        ] {
+            assert_eq!(plain_version(bad), None, "{bad:?}");
         }
     }
 

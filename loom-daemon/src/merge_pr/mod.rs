@@ -4,9 +4,8 @@
 //! fix-commits in six months over 1,458 code lines, against a next-worst of
 //! 1.4 per 100 — and it performs 21 irreversible operations (API merges,
 //! pushes, branch deletion, worktree removal) unattended, under Champion's
-//! auto-merge. It is also frozen by the file-size ratchet at 1,460 lines, so
-//! the fixes it keeps needing must now be net-zero or smaller. That trap is
-//! what makes a port the remedy rather than another patch.
+//! auto-merge. That fragility is what makes a port the remedy rather than
+//! another patch.
 //!
 //! At ~3,100 total lines it is three times the watchdog (#8086) and is being
 //! taken in slices, each independently reviewable and each keeping the 22
@@ -31,7 +30,8 @@
 //! its no-op-push remedy (#8508); #12063 slice 1 deleted both, with the
 //! CI-run conclusion gate (#10444): required checks at the head are GitHub's
 //! to enforce. [`stale_checks`] keeps only the shared check-run reads, and
-//! [`redate`] only the commit vocabulary `redate-report` measures.
+//! [`redate`] only the commit vocabulary the CI telemetry poller still
+//! classifies (`stale_main_bump`).
 //!
 //! [`zero_checks`] is not a port either — it is #9091's narrowing of the
 //! #6169 zero-row settle guard inside `_wait_for_checks_then_sync_merge`:
@@ -47,8 +47,8 @@
 //! merge, the #3486 UNSTABLE fallback), or informational with something else
 //! still pending (keep waiting, unchanged). The `comm -12` overlap test
 //! becomes a set intersection; both input lists (`failing`/`pending` from the
-//! check-runs rollup, `required` from `forge_get_required_status_check_contexts`,
-//! which also covers Gitea)
+//! check-runs rollup, `required` from the shell's retired two-source lookup,
+//! which also covered Gitea)
 //! stay forge reads in the shell.
 //!
 //! [`check_runs_rollup`] is the READ both of those classifications start
@@ -105,15 +105,6 @@
 //! is the only gate here that fails OPEN: it protects a best-effort cleanup
 //! step, not the question of whether this tree may merge, and the fail-closed
 //! [`labels`] gate runs on the same binary later in the same script.
-//!
-//! [`mergeable_recheck`] is the stale-cached-mergeable recheck decision
-//! (#6104): once REST `.mergeable` has read `false`, which
-//! `<action>:<reason>` the backoff re-reads and the local `git merge-tree`
-//! corroboration add up to — `merge`, `refuse-conflict`, or the
-//! deliberately distinct `refuse-stale` ("the forge's cache is stale and
-//! could not be corroborated", not "this branch genuinely conflicts"). The
-//! I/O loop stays in the shell so the retained suite's stubs keep driving
-//! the real code path; only the terminal classification moved.
 //!
 //! [`partial_reset`] is the post-merge partial-increment label reset
 //! (#3667, with #4569's premature-auto-close revert): given a fresh read of a
@@ -195,10 +186,9 @@
 //! the asymmetric case-sensitivity is upstream behaviour the port preserves
 //! verbatim rather than an oversight it tidies.
 //!
-//! [`reconcile`] is [`stacked_children`]'s POST-merge other half (#3747 item 1):
-//! once the parent has merged, which of its still-open children may be handed to
-//! `reconcile-stack.sh` and which must be DEFERRED because a Builder still holds
-//! a `loom:building` claim on it. It is the only member of the family whose
+//! [`reconcile`] supplies the daemon's merged-stack pass with the decision
+//! to replay a child or defer it while a Builder holds the claim (#3747).
+//! It is the only member of the family whose
 //! wrong answer force-pushes over somebody's uncommitted work, and the retired
 //! shell reached the force-push answer through three stacked `|| true` layers
 //! that each turn a failed lookup into the empty string — indistinguishable from
@@ -249,8 +239,11 @@
 //! that cannot be confirmed.
 //!
 //! [`closed_by_merge`] is not a port either, and `merge-pr.sh` does not call
-//! it: it answers "did THIS merge close the issue?" for Champion Step 4's
-//! negated-reference reopen (#8942), which used to undo any close it found.
+//! it: it answers "did THIS merge close the issue?" (#8942), so a close the
+//! merge did not make is never undone. Its callers are in-process: the
+//! daemon's merge-observation pass
+//! (`claim_reconciliation::pass_loop::merge_observation`) and
+//! `forge_merge_queue::closed_issue_claims`.
 
 //! [`pr_state`] is the gate that opens the whole flow once the PR is fetched
 //! (#8191 slice): already merged (exit 0) versus closed unmerged (refuse)
@@ -271,6 +264,7 @@ pub mod hold_state;
 pub mod issue_close_gate;
 pub mod labels;
 pub mod loom_pr_guard;
+pub mod merge_exec;
 pub mod merge_route;
 pub mod partial_comment;
 pub mod partial_conflict;
@@ -286,7 +280,6 @@ pub mod response;
 pub mod retarget_children;
 pub mod sequence;
 pub mod stacked_children;
-pub mod stacked_reconcile;
 pub mod stale_checks;
 pub mod superseded_runs;
 pub mod tree_checks;

@@ -9,6 +9,10 @@ use super::*;
 use crate::forge_listing::RestIssue;
 use crate::step_dispatch::gather::{build_inputs, draw_inputs, pull_from_row, IssueFacts};
 use crate::step_dispatch::item_draw::{replay_record, weigh, ItemWeights, PoolKnobs, WeighContext};
+use crate::step_dispatch::outcome_ledger::{
+    classify, parse_outcome_line, Effect, LedgerConfig, OutcomeClass, OutcomeLedger, PostState,
+    DEFAULT_NOOP_COOLDOWN,
+};
 use crate::work_finder::step_item::{self, HostInput, PullMarkers, RepoInput};
 
 fn now() -> DateTime<Utc> {
@@ -59,15 +63,22 @@ pub(crate) fn forge() -> Vec<RestIssue> {
 }
 
 pub(crate) fn workspace(idx: usize, repo: &str, rows: &[RestIssue]) -> StepWorkspace {
-    workspace_cooling(idx, repo, rows, Default::default())
+    workspace_cooling(idx, repo, rows, Default::default(), "host-a")
 }
 
-/// [`workspace`] weighed against `cooldowns`, as the draw's query returns them.
+/// [`workspace`] weighed on `host_id` (#7456).
+fn workspace_on(idx: usize, repo: &str, rows: &[RestIssue], host_id: &str) -> StepWorkspace {
+    workspace_cooling(idx, repo, rows, Default::default(), host_id)
+}
+
+/// [`workspace`] weighed against `cooldowns` on `host_id`, as the draw's
+/// query returns them.
 fn workspace_cooling(
     idx: usize,
     repo: &str,
     rows: &[RestIssue],
     cooldowns: crate::step_dispatch::outcome_ledger::StepCooldowns,
+    host_id: &str,
 ) -> StepWorkspace {
     let pulls = rows
         .iter()
@@ -86,6 +97,8 @@ fn workspace_cooling(
         now: now(),
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
+        parked_roles: BTreeSet::new(),
+        host_id: host_id.to_string(),
         workspace_idx: idx,
         cooldowns,
     };
@@ -101,6 +114,7 @@ fn workspace_cooling(
         merge_concurrency: 1,
         merge_eligible: 0,
         merges_in_flight: 0,
+        writer_hold: None,
     }
 }
 
@@ -226,7 +240,7 @@ fn every_stage_gets_its_step_and_claimed_and_parked_items_are_skipped() {
         .iter()
         .find(|r| r.key.number == 3)
         .unwrap();
-    assert_eq!(row3.disposition, Some(Qd::PeerClaim));
+    assert_eq!(row3.disposition, Some(Qd::LeaseHeld));
     // Claimed (7, 100), parked (8) and operator-held (9) items never reach
     // the spawner and are counted by reason; every pooled row names its step.
     assert!(tick.report.skipped_in_flight >= 2);
@@ -238,6 +252,72 @@ fn every_stage_gets_its_step_and_claimed_and_parked_items_are_skipped() {
     assert_eq!(record.repos.len(), 1);
     let replayed = replay_record(record).unwrap();
     assert_eq!(replayed.len(), 6);
+}
+
+/// #16248: an issue pinned to other hosts (#7456) never enters a tick's draw
+/// on this host — the spawner is never asked, so there is no claim flip, no
+/// lease record and no cooldown — and the skip is counted and on the record.
+/// A captain's offer cannot take it past the gate. On a host it names, it
+/// draws like any other issue.
+#[test]
+fn a_host_pinned_issue_is_never_drawn_on_another_host_and_drawn_on_a_named_one() {
+    let rows = vec![
+        row(1, &["loom:issue"], "<!-- loom:requires-host=loom-worker-2 -->", false),
+        row(2, &["loom:issue"], "", false),
+    ];
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(
+        vec![workspace_on(0, "acme/one", &rows, "loom-crew-7")],
+        limits(10),
+        &mut spawner,
+    );
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.report.skipped_host_constraint, 1);
+    let asked: Vec<(u32, StepRole)> = spawner.asked.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(asked, vec![(2, StepRole::Builder)]);
+    assert!(tick.report.queue.iter().all(|r| r.key.number != 1));
+    let record = tick.report.item_draw.as_ref().unwrap();
+    let skipped: Vec<_> = record
+        .excluded
+        .iter()
+        .filter(|e| e.reason == "host_constraint")
+        .map(|e| (e.repo.as_str(), e.skip_reason, e.count))
+        .collect();
+    assert_eq!(skipped, vec![("acme/one", PickSkipReason::HostConstraint, 1)]);
+    let depth = tick
+        .report
+        .depth
+        .iter()
+        .find(|d| d.repo == "acme/one")
+        .unwrap();
+    assert_eq!(depth.excluded.get("host_constraint"), Some(&1));
+
+    // An offer is taken from the pool, which the pinned issue never entered.
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with_offers(
+        vec![workspace_on(0, "acme/one", &rows, "loom-crew-7")],
+        limits(10),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut spawner,
+        &[Offer {
+            repo: "acme/one".into(),
+            item: 1,
+            role: StepRole::Builder,
+        }],
+    );
+    assert!(!spawner.asked.iter().any(|a| a.1 == 1), "an offer cannot skip the gate");
+    assert_eq!(tick.report.dispatched, 1);
+
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(
+        vec![workspace_on(0, "acme/one", &rows, "loom-worker-2")],
+        limits(10),
+        &mut spawner,
+    );
+    assert_eq!(tick.report.skipped_host_constraint, 0);
+    let asked: BTreeSet<(u32, StepRole)> = spawner.asked.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(asked, BTreeSet::from([(1, StepRole::Builder), (2, StepRole::Builder)]));
 }
 
 #[test]
@@ -447,7 +527,7 @@ fn a_merge_spawned_mid_tick_defers_the_repos_other_merges() {
         .queue
         .iter()
         .filter(|r| r.detail.as_deref() == Some(PASS_MERGE))
-        .all(|r| r.disposition == Some(Qd::PeerClaim)));
+        .all(|r| r.disposition == Some(Qd::LeaseHeld)));
     // The record names the partial closure and still replays.
     let record = tick.report.item_draw.as_ref().unwrap();
     assert_eq!(record.closures.len(), 1);
@@ -705,6 +785,33 @@ fn a_missing_role_command_reads_as_workspace_commands_missing() {
     assert_eq!(disposition_of("workspace_commands_missing"), Qd::WorkspaceCommandsMissing);
 }
 
+/// #16709: a second-review Judge step refused because the draw admitted an
+/// excluded runtime (`runtime_excluded`) is a host constraint, like
+/// `runtime_rejected`: on a single-runtime host it waits for another runtime
+/// or host, and never counts as a dispatch error.
+#[test]
+fn a_runtime_excluded_refusal_is_a_host_constraint_not_an_error() {
+    assert_eq!(disposition_of("runtime_excluded"), Qd::HostConstraint);
+    assert_eq!(disposition_of("runtime_excluded"), disposition_of("runtime_rejected"));
+    assert_eq!(refusal_skip("runtime_excluded"), PickSkipReason::Quota);
+    let rows: Vec<RestIssue> = (1..=4)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, "runtime_excluded")),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.report.errors, 0, "an excluded runtime is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::HostConstraint)
+            && r.detail.as_deref() == Some("runtime_excluded")));
+}
+
 fn many(n: u32) -> Vec<RestIssue> {
     (1..=n)
         .map(|i| row(i, &["loom:triage"], "", false))
@@ -774,11 +881,11 @@ fn a_landed_refusal_reads_as_already_landed() {
 
 /// #12105: a Doctor that stands down because another actor is working the PR
 /// (`peer_active`), and a step the Judge backstop holds (`backstop_hold`),
-/// read as a peer's claim: not a dispatch error, an in-flight skip.
+/// report a held lease and count as in-flight skips.
 #[test]
-fn peer_active_and_backstop_hold_read_as_a_peer_claim() {
+fn peer_active_and_backstop_hold_report_lease_held() {
     for reason in ["peer_active", "backstop_hold"] {
-        assert_eq!(disposition_of(reason), Qd::PeerClaim, "{reason}");
+        assert_eq!(disposition_of(reason), Qd::LeaseHeld, "{reason}");
     }
     let mut spawner = FakeSpawner {
         refuse: vec![(3, "peer_active")],
@@ -951,7 +1058,7 @@ fn refusals_in_a_round_are_counted_in_draw_order() {
         .report
         .queue
         .iter()
-        .filter(|r| r.disposition == Some(Qd::PeerClaim))
+        .filter(|r| r.disposition == Some(Qd::LeaseHeld))
         .all(|r| r.detail.as_deref() == Some("claimed")));
 
     // Some refused: the dispatched count, the passes and the rows agree with
@@ -1086,6 +1193,138 @@ fn an_unverified_claim_ends_the_owners_draws_for_the_tick() {
     assert_eq!(tick.report.dispatched, 4);
 }
 
+/// #13746: a workspace whose writer route is confirmed exhausted waits
+/// before the draw — no claim attempt, no slot, no refusal span — its rows
+/// name the wait and the reset, and a captain's offer for it is not taken.
+#[test]
+fn a_pre_held_writer_route_waits_before_the_draw() {
+    let rows: Vec<RestIssue> = (1..=10)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut held = workspace(0, "acme/one", &rows);
+    let reset = now().timestamp() + 600;
+    held.writer_hold = Some(WriterHold::from_reset(reset, now().timestamp()).unwrap());
+    let healthy = workspace(1, "other/two", &rows);
+    let mut spawner = FakeSpawner::default();
+    // A captain's offer for the held workspace is not taken; the healthy
+    // one is.
+    let offers = vec![
+        Offer {
+            repo: "acme/one".to_string(),
+            item: 1,
+            role: StepRole::Curator,
+        },
+        Offer {
+            repo: "other/two".to_string(),
+            item: 1,
+            role: StepRole::Curator,
+        },
+    ];
+    let tick = run_with_offers(
+        vec![held, healthy],
+        limits(4),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut spawner,
+        &offers,
+    );
+    // Only the healthy workspace was ever asked to spawn.
+    assert!(spawner.asked.iter().all(|a| a.0 == 1), "{:?}", spawner.asked);
+    assert!(spawner.asked.iter().any(|a| a.1 == 1), "the healthy offer spawned");
+    // Every held candidate's row waits, with the reason and the reset.
+    let held_rows: Vec<_> = tick
+        .report
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 0)
+        .collect();
+    assert!(!held_rows.is_empty());
+    for r in &held_rows {
+        assert_eq!(r.disposition, Some(Qd::DeferredCapacity), "{}", r.key.number);
+        assert_eq!(
+            r.detail.as_deref(),
+            Some("writer_rate_limited until 2026-10-14T12:10:00Z"),
+            "{}",
+            r.key.number
+        );
+        assert_eq!(r.held_until, Some(chrono::DateTime::from_timestamp(reset, 0).unwrap()));
+    }
+    // The held candidates count as capacity-waiting, not as draws or passes.
+    assert!(!tick.passes.contains_key(REFUSAL_WRITER_LIMITED));
+    assert_eq!(held_rows.len(), 10);
+    assert!(
+        tick.report.deferred_capacity >= held_rows.len(),
+        "{}",
+        tick.report.deferred_capacity
+    );
+    // The held workspace never entered the draw at all: absent from the
+    // record's repos and pools, so it has no draw or refusal span (#13746).
+    let record = tick.report.item_draw.as_ref().unwrap();
+    let held_repo = record.repos.iter().any(|r| r.repo == "acme/one");
+    let held_pool = record.pools.iter().any(|p| p.repo == "acme/one");
+    assert!(!held_repo, "acme/one in the draw: {:?}", record.repos);
+    assert!(!held_pool, "acme/one in the pool: {:?}", record.pools);
+}
+
+/// #13746: the first `writer_rate_limited` refusal in a tick closes the
+/// owner's other workspaces for the rest of the tick — no further claim or
+/// write attempt on that route — while another owner's work proceeds; the
+/// closed rows carry the reason.
+#[test]
+fn a_writer_limited_refusal_closes_the_owner_for_the_tick() {
+    let rows: Vec<RestIssue> = (1..=10)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, REFUSAL_WRITER_LIMITED)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(
+        vec![
+            workspace(0, "acme/one", &rows),
+            workspace(1, "ACME/two", &rows),
+            workspace(2, "other/three", &rows),
+        ],
+        limits(6),
+        &mut spawner,
+    );
+    // Exactly one acme spawn attempt (the refused one); other/three fills
+    // the rest.
+    let acme_attempts = spawner.asked.iter().filter(|a| a.0 != 2).count();
+    assert_eq!(acme_attempts, 1, "{:?}", spawner.asked);
+    assert_eq!(tick.passes.get(REFUSAL_WRITER_LIMITED), Some(&1));
+    assert_eq!(tick.report.dispatched, 6, "every slot filled by other/three");
+    // The still-open acme rows name the reason (resolved mid-tick).
+    let closed: Vec<_> = tick
+        .report
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx != 2 && r.key.number != 1)
+        .collect();
+    assert!(!closed.is_empty());
+    for r in closed {
+        assert_eq!(r.disposition, Some(Qd::DeferredCapacity), "{}", r.key.number);
+        assert_eq!(r.detail.as_deref(), Some(REFUSAL_WRITER_LIMITED), "{}", r.key.number);
+    }
+}
+
+/// #13746: the waiting disposition of a writer rate limit is a capacity
+/// wait, not a dispatch error.
+#[test]
+fn a_writer_limited_refusal_is_a_capacity_wait() {
+    assert_eq!(disposition_of(REFUSAL_WRITER_LIMITED), Qd::DeferredCapacity);
+    let skipped = refusal_skip(REFUSAL_WRITER_LIMITED);
+    assert_eq!(skipped, PickSkipReason::Cap);
+    // The reset-bound hold names itself.
+    let hold = WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).unwrap();
+    assert!(hold.detail.starts_with("writer_rate_limited until "));
+    assert!(
+        WriterHold::from_reset(now().timestamp() - 1, now().timestamp()).is_none(),
+        "a past reset is no hold"
+    );
+    assert!(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).is_some(),);
+}
+
 #[test]
 fn other_refusals_still_redraw_in_the_same_owner() {
     let rows: Vec<RestIssue> = (1..=10)
@@ -1136,10 +1375,10 @@ fn a_captain_held_refusal_is_free_and_fallback_makes_no_loss_free() {
         .report
         .queue
         .iter()
-        .find(|r| r.disposition == Some(Qd::PeerClaim));
+        .find(|r| r.disposition == Some(Qd::LeaseHeld));
     assert!(row.is_some(), "a held item reads as a peer's claim");
 
-    for reason in ["claim_lost", "captain_held"] {
+    for reason in ["claim_lost", "captain_held", REFUSAL_CAPTAIN_NOT_ELIGIBLE] {
         let mut spawner = FakeSpawner {
             refuse_first: Some((10, reason)),
             ..FakeSpawner::default()
@@ -1177,7 +1416,87 @@ fn a_captain_cooldown_refusal_is_free_and_does_not_end_the_tick() {
         .report
         .queue
         .iter()
-        .any(|r| r.disposition == Some(Qd::PeerClaim)));
+        .any(|r| r.disposition == Some(Qd::LeaseHeld)));
+}
+
+/// #15972: a Judge step refused at spawn for CI still running at its head is
+/// a cheap pass on its own bound, so a repo whose every PR is in CI does not
+/// end the tick at `pass_limit` with its slots empty; the wait is a capacity
+/// wait, not a dispatch error.
+#[test]
+fn a_ci_pending_refusal_is_free_and_is_a_capacity_wait() {
+    assert_eq!(disposition_of(REFUSAL_CI_PENDING), Qd::DeferredCapacity);
+    assert_eq!(refusal_skip(REFUSAL_CI_PENDING), PickSkipReason::Cap);
+    let n = MAX_PASSES_PER_TICK + 8;
+    let rows: Vec<RestIssue> = (1..=n + 5)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((n as usize, REFUSAL_CI_PENDING)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1, "the running-CI draws cost no pass");
+    assert_ne!(tick.stop, TickStop::PassLimit);
+    assert_eq!(tick.passes.get(REFUSAL_CI_PENDING), Some(&(n as usize)));
+    assert_eq!(tick.report.errors, 0, "running CI is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::DeferredCapacity)
+            && r.detail.as_deref() == Some(REFUSAL_CI_PENDING)));
+}
+
+#[test]
+fn captain_not_eligible_draws_do_not_starve_builders() {
+    let n = MAX_PASSES_PER_TICK + 5;
+    let builders = [n + 1, n + 2];
+    let rows: Vec<_> = (1..=n)
+        .map(|item| row(item, &["loom:curated"], "", false))
+        .chain(builders.map(|item| row(item, &["loom:issue"], "", false)))
+        .collect();
+    let mut ws = workspace(0, "acme/one", &rows);
+    for candidate in &mut ws.weighing.pool {
+        // Weight Champions ahead of Builders with this fixture's fixed seed.
+        candidate.terms.weight = if candidate.target() <= n {
+            1_000_000
+        } else {
+            1
+        };
+    }
+    let mut spawner = FakeSpawner {
+        refuse: (1..=n).map(|item| (item, "captain_not_eligible")).collect(),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![ws], limits(builders.len()), &mut spawner);
+    assert!(spawner
+        .asked
+        .iter()
+        .take(n as usize)
+        .all(|(_, item, role, _)| { *item <= n && *role == StepRole::ChampionPromote }));
+    assert_eq!(tick.report.dispatched, 2, "other work fills both slots");
+    assert_eq!(tick.passes.get("captain_not_eligible"), Some(&(n as usize)));
+    assert_eq!(tick.report.errors, 0);
+    let spawned: BTreeSet<_> = tick
+        .report
+        .queue
+        .iter()
+        .filter(|row| row.disposition == Some(Qd::Dispatched))
+        .map(|row| row.key.number)
+        .collect();
+    assert_eq!(spawned, BTreeSet::from(builders));
+    assert_eq!(
+        tick.report
+            .queue
+            .iter()
+            .filter(|row| {
+                row.disposition == Some(Qd::HostConstraint)
+                    && row.detail.as_deref() == Some("captain_not_eligible")
+            })
+            .count(),
+        n as usize
+    );
 }
 
 /// #12704: the pairs a tick's captain refused as cooling down are armed on
@@ -1208,7 +1527,7 @@ fn a_tick_after_captain_cooldown_refusals_does_not_ask_about_them_again() {
         cooldowns.insert(*item, *role, now() + chrono::Duration::seconds(300));
     }
     let mut second = FakeSpawner::default();
-    let ws = workspace_cooling(0, "acme/one", &rows, cooldowns);
+    let ws = workspace_cooling(0, "acme/one", &rows, cooldowns, "host-a");
     let tick = run_with(vec![ws], limits(1), &mut second);
     assert!(
         second
@@ -1231,14 +1550,27 @@ fn captain_refusals_are_bounded_separately_from_lost_claims() {
     let rows: Vec<RestIssue> = (1..=MAX_FREE_CAPTAIN_REFUSALS_PER_TICK + 200)
         .map(|n| row(n, &["loom:triage"], "", false))
         .collect();
+    let reasons = [
+        REFUSAL_CAPTAIN_HELD,
+        REFUSAL_CAPTAIN_COOLDOWN,
+        REFUSAL_CAPTAIN_NOT_ELIGIBLE,
+    ];
     let mut spawner = FakeSpawner {
-        refuse_all: Some("captain_cooldown"),
+        refuse: rows
+            .iter()
+            .zip(reasons.into_iter().cycle())
+            .map(|(row, reason)| (row.number, reason))
+            .collect(),
         ..FakeSpawner::default()
     };
     let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
     assert_eq!(tick.report.dispatched, 0);
     // The free ones, then the slot's own draws, then it gives up.
     assert_eq!(spawner.asked.len(), cap + MAX_DRAWS_PER_SLOT as usize);
+    assert!(reasons
+        .iter()
+        .all(|reason| tick.passes.contains_key(*reason)));
+    assert_eq!(tick.report.errors, 0);
 
     // In fallback no captain refusal is free.
     let mut spawner = FakeSpawner {
@@ -1567,4 +1899,356 @@ fn queue_rows_and_spawn_requests_carry_story_points() {
     assert_eq!(row_points, expected);
     let asked: BTreeMap<u32, Option<u32>> = spawner.points.into_iter().collect();
     assert_eq!(asked, expected);
+}
+
+// #14888's queue: 15 eligible Doctor PRs in one repo — issues 20..=34
+// (`loom:building`), each joined to a `loom:changes-requested` PR
+// 120..=134. PR #130 has failing CI inherited from main. The remaining
+// PRs have actionable review feedback.
+fn doctor_rows() -> Vec<RestIssue> {
+    let mut rows = Vec::new();
+    for n in 20u32..=34 {
+        rows.push(row(n, &["loom:building"], "", false));
+        let labels: &[&str] = if n == 30 {
+            &["loom:changes-requested", "loom:ci-failure"]
+        } else {
+            &["loom:changes-requested"]
+        };
+        rows.push(row(100 + n, labels, &format!("Closes #{n}"), true));
+    }
+    rows
+}
+
+/// Main is red and every PR is ordinary work in the normal lane.
+/// The second tick receives the cooldown recorded by the first Doctor.
+fn doctor_workspace(
+    idx: usize,
+    repo: &str,
+    rows: &[RestIssue],
+    cooldowns: crate::step_dispatch::outcome_ledger::StepCooldowns,
+) -> StepWorkspace {
+    let pulls = rows
+        .iter()
+        .filter(|r| r.is_pull_request)
+        .map(|r| pull_from_row(r, PullMarkers::default()))
+        .collect();
+    let inputs = build_inputs(
+        rows,
+        pulls,
+        &IssueFacts::default(),
+        RepoInput { main_red: true },
+        HostInput::default(),
+    );
+    let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);
+    let ctx = WeighContext {
+        now: now(),
+        build_backoff_engaged: false,
+        pool_exhausted_roles: BTreeSet::new(),
+        parked_roles: BTreeSet::new(),
+        host_id: "host-a".into(),
+        workspace_idx: idx,
+        cooldowns,
+    };
+    StepWorkspace {
+        idx,
+        repo: repo.to_string(),
+        weight: 1,
+        in_flight: 0,
+        weighing: weigh(&items, &ctx, &ItemWeights::default()),
+        halted: false,
+        created_at: HashMap::new(),
+        merge_slots: 1,
+        merge_concurrency: 1,
+        merge_eligible: 0,
+        merges_in_flight: 0,
+        writer_hold: None,
+    }
+}
+
+/// The regression's fixed draw seed (#14888): the first `loom-draw/v3` roll
+/// over the 15-row pool lands on the inherited-red row, so the tick's first
+/// actual draw is that PR. `tick_counter` advances per tick, as the daemon's
+/// does.
+fn doctor_seed(tick_counter: u64) -> SeedBase {
+    SeedBase {
+        minute: 29_340_000,
+        host: "host-a".to_string(),
+        tick_counter,
+    }
+}
+
+/// #14888: one complete dispatch tick over a 15-row Doctor queue whose first
+/// actual draw is the inherited-main-red PR reaches fixable work in the same
+/// tick, and the completed inherited-red step's no-op cooldown — armed by the
+/// normal completion path, with the row's head and blocker unchanged — keeps
+/// that PR from taking the next tick's slot again.
+#[test]
+fn a_tick_walks_past_an_inherited_red_doctor_row_and_the_cooldown_keeps_it_out() {
+    let rows = doctor_rows();
+    let ws = doctor_workspace(0, "acme/one", &rows, Default::default());
+    // All 15 PRs reach the eligible pool before the first draw. A CI
+    // failure inherited from main still leaves PR #130 in the normal lane.
+    let doctor_steps = ws
+        .weighing
+        .pool
+        .iter()
+        .filter(|c| c.step == step_item::Step::Doctor)
+        .count();
+    assert_eq!(doctor_steps, 15);
+    let red = ws
+        .weighing
+        .pool
+        .iter()
+        .find(|c| c.target() == 130)
+        .expect("the inherited-red PR is pooled");
+    assert_eq!(red.item.lane, step_item::Lane::Normal);
+
+    // Tick 1: capacity for the inherited-red and a fixable step. Available
+    // slots, budget, ordered dispatches, stop reason.
+    let mut spawner = FakeSpawner::default();
+    let tick = run(vec![ws], limits(2), &doctor_seed(0), &PoolKnobs::default(), &mut spawner);
+    assert_eq!(tick.budget, 2);
+    assert_eq!(tick.report.dispatched, 2);
+    assert_eq!(tick.stop, TickStop::Filled);
+    let order: Vec<_> = spawner
+        .asked
+        .iter()
+        .map(|&(_, pr, role, _)| (pr, role))
+        .collect();
+    assert_eq!(order, [(130, StepRole::Doctor), (134, StepRole::Doctor)]);
+    // The first draw sees the full pool. The second sees the 14 rows left.
+    assert_eq!(spawner.terms[0].as_ref().unwrap().repo_items, 15);
+    assert_eq!(spawner.terms[1].as_ref().unwrap().repo_items, 14);
+
+    // The inherited-red step completes: Doctor found the CI failure
+    // inherited from main, posted its comment and stood down — head, labels
+    // and blocker unchanged, no park, claim released. Its own outcome line,
+    // read through the completion path's parser, and the forge post-state
+    // classify it.
+    let line = parse_outcome_line(
+        "LOOM_STEP_OUTCOME role=doctor target=130 class=noop reason=no_fix_needed",
+        StepRole::Doctor,
+        130,
+    )
+    .expect("the outcome line parses");
+    let post = PostState {
+        moved: false,
+        closed: false,
+        claim_held: false,
+        noop_marker: false,
+    };
+    let outcome = classify(Some(&line), Some(post));
+    assert_eq!(outcome.class, OutcomeClass::Noop);
+    assert_eq!(outcome.reason, "no_fix_needed");
+
+    // Normal completion: the outcome ledger records it and arms the no-op
+    // cooldown for the pair. The step ran six minutes.
+    let ran_for = std::time::Duration::from_secs(6 * 60);
+    let ended = now() + chrono::Duration::minutes(6);
+    let mut ledger = OutcomeLedger::new(LedgerConfig::default());
+    let recorded = ledger.record(130, StepRole::Doctor, &outcome, ran_for, ended);
+    assert_eq!(recorded.effect, Effect::Cooldown(DEFAULT_NOOP_COOLDOWN));
+    let until = recorded.cooling_until.expect("the cooldown is in force");
+    assert_eq!(until, ended + chrono::Duration::hours(1));
+
+    // Tick 2, immediately (same minute, next tick counter), one free slot,
+    // every row unchanged: the queue is rebuilt through the ledger's
+    // cooldown query before the draw.
+    let cooldowns = ledger.snapshot(ended);
+    assert!(cooldowns.is_cooling(130, StepRole::Doctor, ended));
+    let ws2 = doctor_workspace(0, "acme/one", &rows, cooldowns);
+    // What made the inherited-red PR ineligible: the draw's cooldown
+    // exclusion with the ledger's window — not a park, claim or label, none
+    // of which the fixture carries.
+    assert_eq!(
+        ws2.weighing
+            .excluded
+            .get(&crate::step_dispatch::item_draw::Exclusion::CoolingDown),
+        Some(&1)
+    );
+    let excluded = ws2
+        .weighing
+        .excluded_items
+        .iter()
+        .find(|e| e.item.target() == Some(130))
+        .expect("the inherited-red row is excluded");
+    assert_eq!(excluded.gate_until, Some(until));
+    assert_eq!(ws2.weighing.pool.len(), 14);
+
+    let mut spawner2 = FakeSpawner::default();
+    let tick2 = run(vec![ws2], limits(1), &doctor_seed(1), &PoolKnobs::default(), &mut spawner2);
+    assert_eq!(tick2.report.dispatched, 1);
+    assert_eq!(tick2.budget, 1);
+    assert_eq!(tick2.stop, TickStop::Filled);
+    assert_eq!(tick2.report.skipped_noop_cooldown, 1);
+    let order: Vec<_> = spawner2
+        .asked
+        .iter()
+        .map(|&(_, pr, role, _)| (pr, role))
+        .collect();
+    assert_eq!(order, [(121, StepRole::Doctor)]);
+}
+
+/// The one-slot boundary of #14888: with capacity for exactly one step, the
+/// tick's single draw is the inherited-red PR and it stops `filled` — the
+/// fixable row waits on capacity, which the two-slot regression above
+/// distinguishes from a no-progress row monopolizing an available slot.
+#[test]
+fn a_one_slot_tick_draws_only_the_inherited_red_row() {
+    let rows = doctor_rows();
+    let mut spawner = FakeSpawner::default();
+    let tick = run(
+        vec![doctor_workspace(0, "acme/one", &rows, Default::default())],
+        limits(1),
+        &doctor_seed(0),
+        &PoolKnobs::default(),
+        &mut spawner,
+    );
+    let order: Vec<_> = spawner
+        .asked
+        .iter()
+        .map(|&(_, pr, role, _)| (pr, role))
+        .collect();
+    assert_eq!(order, [(130, StepRole::Doctor)]);
+    assert_eq!(tick.budget, 1);
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.stop, TickStop::Filled);
+}
+
+#[test]
+#[serial_test::serial]
+fn live_queue_entries_gate_the_listing_to_spawn_path() {
+    use crate::discovery::{Chain, Discovery};
+    use crate::step_dispatch::{gather, stage_entry::StageEntryProvider};
+    use crate::sweep_registry::test_support::{forge_probing_registry, write_config};
+    use serde_json::json;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let slug = format!("acme/queue-{}", root.file_name().unwrap().to_string_lossy());
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_REPO", &slug)
+        .and_set("LOOM_GH_BIN", None)
+        .and_set("LOOM_MERGE_MODE", None);
+    write_config(root, r#"{"champion":{"mergeMode":"queue"}}"#);
+    let prs = [7935, 7900, 7948].map(|n| json!({
+        "number": n, "state": "open", "labels": [{"name":"loom:pr"}], "pull_request": {},
+        "body":format!("Closes #{}", n - 100), "head": {"ref":"feature", "sha":"abc"}, "base": {"ref":"main"}
+    }));
+    let mut rows = prs.to_vec();
+    // Only the full pull identifies 7935 as approved. Falling back for
+    // every row would send it to Champion triage and fail this test.
+    rows[0]["labels"] = json!([]);
+    rows.extend(
+        [7835, 7800, 7848]
+            .map(|n| json!({"number":n,"state":"open","labels":[{"name":"loom:building"}]})),
+    );
+    rows.push(json!({"number":1,"state":"open","labels":[{"name":"loom:triage"}]}));
+    fs::write(root.join("issues"), json!(rows).to_string()).unwrap();
+    // PR 7900 deliberately has only an issues-listing row.
+    fs::write(root.join("pulls"), json!([prs[0], prs[2]]).to_string()).unwrap();
+    let registry = Arc::new(Mutex::new(forge_probing_registry(
+        root,
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat issues ;;
+  *'/pulls?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat pulls ;;
+  *'mergeQueueEntry'*) echo read >> queue-reads; cat queue ;;
+  *) exit 1 ;;
+esac
+"#,
+    )));
+    let dispatch =
+        |response: Option<&serde_json::Value>, queued: &[u32], unknown: &[u32], merges: &[u32]| {
+            if let Some(response) = response {
+                fs::write(root.join("queue"), response.to_string()).unwrap();
+            } else {
+                fs::remove_file(root.join("queue")).unwrap();
+            }
+            let snapshot = Discovery::default().begin_tick(Chain::standalone(), now());
+            let gathered = gather::gather(
+                root,
+                &registry,
+                &snapshot,
+                |_| false,
+                &BTreeSet::new(),
+                &mut StageEntryProvider::load(None, 0),
+                now(),
+            )
+            .unwrap()
+            .unwrap();
+            let mut ws = workspace(0, &slug, &[]);
+            ws.merge_slots = prs.len();
+            ws.weighing = weigh(
+                &gathered.inputs,
+                &WeighContext {
+                    now: now(),
+                    workspace_idx: 0,
+                    build_backoff_engaged: false,
+                    pool_exhausted_roles: BTreeSet::new(),
+                    parked_roles: BTreeSet::new(),
+                    host_id: "host-a".into(),
+                    cooldowns: Default::default(),
+                },
+                &ItemWeights::default(),
+            );
+            let mut spawner = FakeSpawner::default();
+            run_with(vec![ws], limits(rows.len()), &mut spawner);
+            let asked: BTreeSet<_> = spawner.asked.iter().map(|a| (a.1, a.2)).collect();
+            let expected = merges
+                .iter()
+                .map(|&n| (n, StepRole::ChampionMerge))
+                .chain([(1, StepRole::Curator)])
+                .collect();
+            assert_eq!(asked, expected);
+            for (numbers, reason) in [(queued, "queued"), (unknown, "queue_membership_unknown")] {
+                for &n in numbers {
+                    let item = &gathered
+                        .inputs
+                        .iter()
+                        .find(|i| i.item.pr == Some(n))
+                        .unwrap()
+                        .item;
+                    assert!(
+                        matches!(item.verdict, step_item::Verdict::Pass(p) if p.as_str() == reason),
+                        "#{n}: {:?}",
+                        item.verdict
+                    );
+                }
+            }
+        };
+
+    // GitHub response captured from 2AMLogic/klayout-tools on 2026-11-26.
+    let mut entries = json!({"data":{"repository":{
+        "pr7935":{"number":7935,"state":"OPEN","mergeQueueEntry":{"position":1,"headCommit":{"oid":"7d6a95a00ccbb3c4388c4ed402fe4ad8e50cab39"}}},
+        "pr7900":{"number":7900,"state":"OPEN","mergeQueueEntry":{"position":2,"headCommit":null}},
+        "pr7948":{"number":7948,"state":"OPEN","mergeQueueEntry":null}
+    }}});
+    dispatch(Some(&entries), &[7935, 7900], &[], &[7948]);
+    let reads = || {
+        fs::read_to_string(root.join("queue-reads"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(reads(), 1);
+    entries["data"]["repository"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pr7948");
+    dispatch(Some(&entries), &[7935, 7900], &[7948], &[]);
+    dispatch(None, &[], &[7935, 7900, 7948], &[]);
+
+    // The next complete response vouches for the removals.
+    for n in [7935, 7900, 7948] {
+        entries["data"]["repository"][format!("pr{n}")] =
+            json!({"number":n,"state":"OPEN","mergeQueueEntry":null});
+    }
+    dispatch(Some(&entries), &[], &[], &[7935, 7900, 7948]);
+    assert_eq!(reads(), 4);
+    write_config(root, r#"{"champion":{"mergeMode":"direct"}}"#);
+    dispatch(None, &[], &[], &[7935, 7900, 7948]);
+    assert_eq!(reads(), 4, "direct mode must skip queue discovery");
 }

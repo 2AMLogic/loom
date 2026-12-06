@@ -46,6 +46,10 @@ pub const REASON_TRACE_UNMAPPABLE: &str = "trace_unmappable";
 /// rather than retried forever. Envelope units.
 pub const REASON_NON_JSON_RESPONSE: &str = "non_json_response";
 
+/// Loss reason: one envelope exceeds the OTLP request byte limit, or the
+/// receiver refused a single-envelope request as too large. Envelope units.
+pub const REASON_REQUEST_TOO_LARGE: &str = "request_too_large";
+
 /// Loss reason: an OTLP response exceeded the bounded read of 4096 bytes.
 /// Envelope units.
 pub const REASON_RESPONSE_TOO_LARGE: &str = "response_too_large";
@@ -148,15 +152,11 @@ impl LossLedger {
     }
 }
 
-/// Atomically rewrite `path` to contain exactly `counts` as one JSON object —
-/// temp-file-then-rename, mirroring [`super::queue::persist_to`].
+/// Atomically rewrite `path` to contain exactly `counts` as one JSON object
+/// through [`crate::fs_util::write_atomic`].
 fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("loss.json.tmp-{}", std::process::id()));
-    std::fs::write(&temporary, serde_json::to_string(counts).unwrap_or_default())?;
-    std::fs::rename(temporary, path)
+    let body = serde_json::to_string(counts).unwrap_or_default();
+    crate::fs_util::write_atomic(path, body.as_bytes(), crate::fs_util::AtomicOpts::default())
 }
 
 #[cfg(test)]

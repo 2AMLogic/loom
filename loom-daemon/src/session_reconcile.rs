@@ -16,6 +16,7 @@
 //! |-----------|--------|
 //! | held (operator `stop`) | nothing — skipped before any `docker` call |
 //! | running, mounts match the registry | nothing |
+//! | running, private-clone, on a stock image other than the daemon's release image | recreated from the release image against its own volume and profile once idle, deferred while a job uses it; the pass keeps recorded overrides and images outside the stock repositories ([`skew`], #14112) |
 //! | running, mount drift, idle | stop + rm, then recreate ([`recreate_container`]) with the current registry roots (#10364; see [`drift`]) |
 //! | running, mount drift, in-flight exec | defer and re-check next pass — never killed |
 //! | running, mounts a positively denied path, idle, and no start would be accepted | stop + rm, not recreated, recorded on disk; never repeated (fails closed) |
@@ -36,9 +37,11 @@
 //!
 //! * **Never interrupts work.** The `docker` mutations are `docker start` of
 //!   a *stopped* container, `docker run` of a *missing* one, and, for mount
-//!   drift only, a graceful `docker stop` + `rm` + `run` of a *running*
-//!   container that `docker top` shows idle and whose dispatch lock no
-//!   dispatch holds ([`drift`], [`session_dispatch_lock`]). A container with
+//!   drift, the version-skew recreate and a private seat's image roll only, a
+//!   graceful `docker stop` + `rm` + `run` of a *running* container that
+//!   `docker top` shows idle and whose dispatch lock no dispatch holds
+//!   ([`drift`], [`session_dispatch_lock`]) — and, for a private seat, that
+//!   no job holds the account lease of. A container with
 //!   an in-flight `docker exec` (the #5119 contract), or a dispatch that is
 //!   only starting, is never stopped. A restarting container is not touched either: `stop` without
 //!   `--force` cannot judge one (its `docker top` in-flight check fails while
@@ -124,22 +127,24 @@
 //! drift-recreated.
 
 use crate::script_helpers::now_epoch_secs;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::tokens_pool::account_registry::{
-    account_inventory_quiet, AccountDescriptor, AccountProvider,
+    codex_inventory_observed, AccountDescriptor, AccountProvider,
 };
 use crate::tokens_pool::docker_cli::DockerTimedOut;
-use crate::tokens_pool::private_workspace;
+use crate::tokens_pool::private_workspace::{self, BindingReadiness, Rolled};
 use crate::tokens_pool::session_hold::{self, LastStart, OperatorHeld};
+use crate::tokens_pool::session_image::SessionImageConfig;
 use crate::tokens_pool::session_lifecycle::{
     container_name, is_session_managed, refresh_session_health_uncached, ContainerRunner,
     ContainerState, ProcessContainerRunner, SessionLifecycle, SessionStatus, UndoLock,
-    SESSION_POSTURE, SESSION_POSTURE_LABEL,
+    EXTRA_MOUNTS_LABEL, SESSION_POSTURE, SESSION_POSTURE_LABEL,
 };
-use crate::tokens_pool::session_state::{self, DriftInputs, MountDrift, Snapshot};
+use crate::tokens_pool::session_state::{self, BindingSnapshot, DriftInputs, MountDrift, Snapshot};
 use crate::tokens_pool::{session_dispatch_lock, session_hold_roots, session_mount_gate};
 use crate::workspace_registry::WorkspaceRegistry;
 use serde_json::Value;
@@ -147,6 +152,8 @@ use serde_json::Value;
 #[path = "session_reconcile_drift.rs"]
 pub mod drift;
 pub use drift::DeferReason;
+#[path = "session_reconcile_bindings.rs"]
+pub mod bindings;
 #[path = "session_reconcile_skew.rs"]
 pub mod skew;
 
@@ -204,7 +211,7 @@ pub fn resolve_enabled(config: &SessionReconcileConfig) -> bool {
 
 fn resolve_enabled_from(env: Option<&str>, config: &SessionReconcileConfig) -> bool {
     match env {
-        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Some(v) => crate::env_flag::parse_truthy(v),
         None => config.enabled.unwrap_or(true),
     }
 }
@@ -212,10 +219,7 @@ fn resolve_enabled_from(env: Option<&str>, config: &SessionReconcileConfig) -> b
 /// env > config > default; a zero/unparseable env value falls through.
 #[must_use]
 pub fn resolve_interval(config: &SessionReconcileConfig) -> Duration {
-    let secs = std::env::var(SESSION_RECONCILE_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(SESSION_RECONCILE_INTERVAL_ENV)
         .or(config.interval_secs)
         .unwrap_or(DEFAULT_SESSION_RECONCILE_INTERVAL_SECS);
     Duration::from_secs(secs)
@@ -371,6 +375,19 @@ pub enum Outcome {
         from: skew::DaemonVersion,
         to: skew::DaemonVersion,
     },
+    /// Running, private-clone, on a stock image other than the daemon's
+    /// release image, but not rolled this pass (busy, changed); re-checked on
+    /// the next one (#14112).
+    PrivateImageDeferred {
+        reason: DeferReason,
+    },
+    /// Running, private-clone, idle, on a stock image other than the daemon's
+    /// release image: recreated from the release image against its existing
+    /// volume and profile (#14112).
+    PrivateImageRecreated {
+        from: String,
+        to: String,
+    },
     /// Skipped without any `docker` call until `retry_at` (unix secs).
     BackingOff {
         retry_at: u64,
@@ -398,6 +415,7 @@ impl Outcome {
                 | Self::Recreated { .. }
                 | Self::DriftRecreated { .. }
                 | Self::SkewRecreated { .. }
+                | Self::PrivateImageRecreated { .. }
         )
     }
 }
@@ -443,6 +461,8 @@ pub struct ReconcileState {
     docker_failures: u32,
     docker_retry_at: u64,
     docker_last_error: Option<String>,
+    /// Declared private-clone bindings: backoff and what was already WARNed.
+    bindings: bindings::State,
 }
 
 /// The container read failed: the runtime, not the account, is the problem.
@@ -465,6 +485,10 @@ impl std::error::Error for DockerUnavailable {}
 pub struct AccountIndex {
     disabled: HashSet<String>,
     profiles: HashMap<String, Vec<PathBuf>>,
+    /// ASCII-lowercased account email → `id.name` (first inventory wins, the
+    /// order `converge_bindings::root_of` resolves in), so a lookup accepts
+    /// every spelling `account_matches_reference` does (#14287).
+    emails: HashMap<String, String>,
 }
 
 impl AccountIndex {
@@ -479,6 +503,12 @@ impl AccountIndex {
             if !account.enabled {
                 index.disabled.insert(name.clone());
             }
+            if let Some(email) = account.email.as_deref() {
+                index
+                    .emails
+                    .entry(email.to_ascii_lowercase())
+                    .or_insert_with(|| name.clone());
+            }
             let profiles = index.profiles.entry(name).or_default();
             if !profiles.contains(&account.credential_reference) {
                 profiles.push(account.credential_reference.clone());
@@ -487,14 +517,28 @@ impl AccountIndex {
         index
     }
 
-    fn profiles(&self, name: &str) -> &[PathBuf] {
-        self.profiles.get(name).map_or(&[], Vec::as_slice)
+    /// The canonical `id.name` for an account reference: the name itself, or —
+    /// as in `account_matches_reference` — an `@` reference matching an email.
+    /// An unknown reference comes back unchanged (and so matches nothing).
+    fn canonical<'a>(&'a self, reference: &'a str) -> &'a str {
+        if self.profiles.contains_key(reference) || !reference.contains('@') {
+            return reference;
+        }
+        self.emails
+            .get(&reference.to_ascii_lowercase())
+            .map_or(reference, String::as_str)
     }
 
-    /// `enabled=false` in at least one root.
+    fn profiles(&self, reference: &str) -> &[PathBuf] {
+        self.profiles
+            .get(self.canonical(reference))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// `enabled=false` in at least one root. `name` may be an email reference.
     #[must_use]
     pub fn is_disabled(&self, name: &str) -> bool {
-        self.disabled.contains(name)
+        self.disabled.contains(self.canonical(name))
     }
 
     /// An operator hold is in force (read from disk on every call).
@@ -514,6 +558,14 @@ impl AccountIndex {
 pub type PrivateRecovery<'a> =
     dyn Fn(&AccountDescriptor, Option<&str>, &dyn Fn() -> bool) -> anyhow::Result<()> + 'a;
 
+/// Move a running private session onto the image the daemon's release
+/// expects (#14112): given the account, that image, and the same hold probe
+/// [`PrivateRecovery`] takes; what it did comes back as
+/// [`private_workspace::Rolled`]. Typed errors the pass acts on: busy
+/// (deferred), held, image not obtainable (the pull is retried on a backoff).
+pub type PrivateRoll<'a> =
+    dyn Fn(&AccountDescriptor, &str, &dyn Fn() -> bool) -> anyhow::Result<Rolled> + 'a;
+
 pub struct PassInputs<'a> {
     /// Holds and `enabled=false` across every registered root.
     pub index: &'a AccountIndex,
@@ -524,6 +576,10 @@ pub struct PassInputs<'a> {
     /// account, the last recorded image (`None`: unknown) and a hold probe it
     /// must call at the mutation boundary. Never provisions or resets work.
     pub recover_private: &'a PrivateRecovery<'a>,
+    /// Roll a running configured private session onto the daemon's release
+    /// image (#14112): [`private_workspace::roll`], given the account, the
+    /// expected image and a hold probe it must call at the mutation boundary.
+    pub roll_private: &'a PrivateRoll<'a>,
     /// The guessed workspace for a missing container with no recorded start.
     pub fallback_workspace: &'a Path,
     /// The workspace registry's roots **now**: what a drifted container's
@@ -548,22 +604,29 @@ pub struct PassInputs<'a> {
     /// The host daemon's version; `None` when it could not be read, which
     /// disables every version-coupling decision (#11727).
     pub host_version: Option<skew::DaemonVersion>,
+    /// The resolved `accounts.session` settings (issue #14019): an override
+    /// seat is never recreated by the skew pass, and a missing seat is
+    /// recreated from the configured image rather than a stale recorded
+    /// pin. `None`: unset (or unreadable — the pass warns once and carries
+    /// on; the CLI refuses the start outright, so nothing can be *created*
+    /// with a broken override).
+    pub session_config: Option<&'a SessionImageConfig>,
 }
 
 /// The pass's single container read: one [`Snapshot`] from `take`, taken on
 /// first use and reused for every account after that (issue #10364 Part B).
-pub struct PassSnapshot<'a> {
-    take: &'a mut dyn FnMut() -> Snapshot,
-    taken: Option<Snapshot>,
+pub struct PassSnapshot<'a, S = Snapshot> {
+    take: &'a mut dyn FnMut() -> S,
+    taken: Option<S>,
 }
 
-impl<'a> PassSnapshot<'a> {
-    pub fn new(take: &'a mut dyn FnMut() -> Snapshot) -> Self {
+impl<'a, S> PassSnapshot<'a, S> {
+    pub fn new(take: &'a mut dyn FnMut() -> S) -> Self {
         Self { take, taken: None }
     }
 
     /// The pass's snapshot, taking it on the first call.
-    pub fn get(&mut self) -> &Snapshot {
+    pub fn get(&mut self) -> &S {
         self.taken.get_or_insert_with(|| (self.take)())
     }
 }
@@ -585,11 +648,11 @@ fn will_read(state: &ReconcileState, index: &AccountIndex, name: &str, now: u64)
 /// longer lists (`extra` drift, a containment gap) are handled first, then
 /// those only missing a mount, then the rest, so a pass spent waiting on
 /// `docker stop`/`run` closes the gap before anything else.
-pub fn reconcile_accounts<R: ContainerRunner>(
+pub fn reconcile_accounts<R: ContainerRunner, S: Borrow<Snapshot>>(
     lifecycle: &mut SessionLifecycle<R>,
     accounts: &[AccountDescriptor],
     inputs: &PassInputs<'_>,
-    observe: &mut PassSnapshot<'_>,
+    observe: &mut PassSnapshot<'_, S>,
     state: &mut ReconcileState,
     now: u64,
 ) -> Vec<AccountOutcome> {
@@ -607,7 +670,7 @@ pub fn reconcile_accounts<R: ContainerRunner>(
         .iter()
         .any(|a| will_read(state, index, &a.id.name, now))
     {
-        let snapshot = observe.get();
+        let snapshot = observe.get().borrow();
         let class =
             |a: &&AccountDescriptor| drift::priority(snapshot, &container_name(&a.id.name), inputs);
         match inputs.class {
@@ -639,7 +702,8 @@ pub fn reconcile_accounts<R: ContainerRunner>(
             }
         } else {
             mem.held_reported = false;
-            match reconcile_one(lifecycle, account, &container, inputs, observe.get(), mem) {
+            match reconcile_one(lifecycle, account, &container, inputs, observe.get().borrow(), mem)
+            {
                 Ok(outcome) => {
                     if outcome == Outcome::Running {
                         if mem.failures > 0 {
@@ -771,6 +835,10 @@ pub fn observe_container<'s>(
 #[must_use]
 pub fn container_state(inspect: &Value) -> ContainerState {
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let extra_mounts = inspect["Config"]["Labels"][EXTRA_MOUNTS_LABEL]
+        .as_str()
+        .map(crate::tokens_pool::session_image::parse_extra_mounts_label)
+        .unwrap_or_default();
     ContainerState {
         id: inspect["Id"].as_str().unwrap_or_default().to_string(),
         running: session_state::container_running(inspect),
@@ -778,6 +846,7 @@ pub fn container_state(inspect: &Value) -> ContainerState {
         started_at: text(&inspect["State"]["StartedAt"]),
         image: text(&inspect["Config"]["Image"]),
         workspace: session_state::workspace_label(inspect).map(Path::to_path_buf),
+        extra_mounts,
     }
 }
 
@@ -903,7 +972,8 @@ fn reconcile_one<R: ContainerRunner>(
             Some(inspect) => {
                 let outcome = drift::reconcile_running(lifecycle, account, inspect, ctx, mem)?;
                 if outcome == Outcome::Running {
-                    skew::reconcile_skew(lifecycle, account, inspect, ctx, mem)?.unwrap_or(outcome)
+                    skew::reconcile_skew(lifecycle, account, inspect, snapshot, ctx, mem)?
+                        .unwrap_or(outcome)
                 } else {
                     outcome
                 }
@@ -911,11 +981,13 @@ fn reconcile_one<R: ContainerRunner>(
             None => Outcome::Running,
         },
         Decision::Restarting => {
+            skew::settle_interrupted_roll(account, snapshot, ctx)?;
             mem.restarting_streak += 1;
             log::debug!("session_reconcile: {container}: restarting (Docker is retrying it)");
             Outcome::Restarting
         }
         Decision::CrashLoop => {
+            skew::settle_interrupted_roll(account, snapshot, ctx)?;
             mem.restarting_streak += 1;
             if mem.crash_loop_reported {
                 log::debug!(
@@ -990,6 +1062,15 @@ fn reconcile_one<R: ContainerRunner>(
                     workspace.display()
                 );
             }
+            // The configured override image (issue #14019) beats a recorded
+            // start's image: the config is what the seat should run now, and
+            // a stale recorded digest pin would recreate it on an image the
+            // operator has since replaced. It is bundle-verified inside the
+            // start (a refusal leaves the seat down, not on the stock image).
+            let recreate_image = ctx
+                .session_config
+                .and_then(|config| config.image.clone())
+                .or(recreate_image);
             skew::guard_image(ctx, recreate_image.as_deref())?;
             let undo = UndoLock::Take(ctx.dispatch_locks);
             recreate_container(lifecycle, name, &workspace, recreate_image, &is_held, undo)?;
@@ -1047,29 +1128,69 @@ pub fn run_tick(fallback_root: &Path, state: &mut ReconcileState, now: u64) -> V
     // Holds and `enabled=false` count across every root before any root
     // acts: the one hold root set the CLI also uses (#10661), a superset of
     // the roots the pass acts in.
-    let hold_inventories: Vec<(PathBuf, Vec<AccountDescriptor>)> =
-        session_hold_roots::hold_roots(&registered, Some(fallback_root))
-            .into_iter()
-            .filter_map(|root| {
-                let inventory = account_inventory_quiet(&root, AccountProvider::Codex).ok()?;
-                Some((root, inventory))
-            })
-            .collect();
+    let hold_inventories: Vec<_> = session_hold_roots::hold_roots(&registered, Some(fallback_root))
+        .into_iter()
+        .filter_map(|root| {
+            let (inventory, complete) = codex_inventory_observed(&root).ok()?;
+            Some((root, inventory, complete))
+        })
+        .collect();
     let index = AccountIndex::from_inventories(
         &hold_inventories
             .iter()
-            .map(|(_, inv)| inv.as_slice())
+            .map(|(_, inv, _)| inv.as_slice())
             .collect::<Vec<_>>(),
     );
     let acting = registry.effective_roots(fallback_root);
-    let inventories = hold_inventories
+    // The resolved `accounts.session` settings (issue #14019), read once per
+    // pass against the daemon's own root (its tier chain covers the host
+    // defaults and the per-repo tiers). An unreadable block warns and is
+    // treated as unset: the CLI refuses a *start* with the same block, so a
+    // broken override cannot silently put a fresh seat on the stock image —
+    // but an already-running seat keeps its reconcile care.
+    let session_config =
+        match crate::tokens_pool::session_image::read_session_image_config(fallback_root) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                log::warn!(
+                    "session_reconcile: the accounts.session config cannot be read ({error:#}); \
+                 extra mounts and the image override are ignored this pass"
+                );
+                None
+            }
+        };
+    let acting_inventory_complete = readable
+        && acting.iter().all(|root| {
+            hold_inventories
+                .iter()
+                .any(|(observed, _, complete)| observed == root && *complete)
+        });
+    let acting_inventories: Vec<_> = hold_inventories
         .into_iter()
-        .filter(|(root, _)| acting.contains(root));
+        .filter(|(root, _, _)| acting.contains(root))
+        .map(|(root, inventory, _)| (root, inventory))
+        .collect();
+    let inventories = acting_inventories.iter().cloned();
+    let declared = bindings::read(fallback_root);
+    let attest_engine =
+        bindings::needs_seat_observation(&declared, &index, state, now, |reference| {
+            binding_account(&acting_inventories, reference).is_some()
+        });
     // One container read for the whole pass (every root), taken lazily,
-    // classified with the shared drift definition (#10600).
+    // classified with the shared drift definition (#10600). The program is
+    // the shared lookup (#14885); an unresolvable docker stays unlaunchable,
+    // so the read is Unavailable and the pass ends without marking anything
+    // down (fail open).
+    let docker = crate::docker_bin::scoped_or_fail_open(None);
     let drift_inputs = DriftInputs::new(readable.then_some(registered.as_slice()));
-    let read =
-        || session_state::snapshot("docker", &drift_inputs, session_state::SNAPSHOT_DEADLINE);
+    let read = || {
+        session_state::binding_snapshot(
+            &docker,
+            &drift_inputs,
+            session_state::SNAPSHOT_DEADLINE,
+            attest_engine,
+        )
+    };
     let mut take = read;
     let mut observe = PassSnapshot::new(&mut take);
     let dispatch_locks = session_dispatch_lock::lock_dir();
@@ -1103,7 +1224,8 @@ pub fn run_tick(fallback_root: &Path, state: &mut ReconcileState, now: u64) -> V
             if accounts.is_empty() {
                 continue;
             }
-            let mut lifecycle = SessionLifecycle::new(root.clone(), ProcessContainerRunner, None);
+            let mut lifecycle = SessionLifecycle::new(root.clone(), ProcessContainerRunner, None)
+                .with_session_config(session_config.clone());
             let is_private_clone =
                 |a: &AccountDescriptor| private_workspace::configured(root, &a.id.name);
             let recover_private =
@@ -1117,10 +1239,20 @@ pub fn run_tick(fallback_root: &Path, state: &mut ReconcileState, now: u64) -> V
                     })
                     .map(drop)
                 };
+            let roll_private = |a: &AccountDescriptor, image: &str, held: &dyn Fn() -> bool| {
+                private_workspace::roll(root, &a.id.name, image, &|| {
+                    if held() {
+                        Err(OperatorHeld.into())
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
             let inputs = PassInputs {
                 index: &index,
                 is_private_clone: &is_private_clone,
                 recover_private: &recover_private,
+                roll_private: &roll_private,
                 fallback_workspace: &fallback_workspace,
                 registered: readable.then_some(registered.as_slice()),
                 denials_for: &drift::Denials::load,
@@ -1132,6 +1264,7 @@ pub fn run_tick(fallback_root: &Path, state: &mut ReconcileState, now: u64) -> V
                 host_version: skew::DaemonVersion::from_version_output(
                     crate::self_update::BUILD_IDENTITY,
                 ),
+                session_config: session_config.as_ref(),
             };
             let outcomes =
                 reconcile_accounts(&mut lifecycle, &accounts, &inputs, &mut observe, state, now);
@@ -1151,13 +1284,162 @@ pub fn run_tick(fallback_root: &Path, state: &mut ReconcileState, now: u64) -> V
             all.extend(outcomes);
         }
     }
+    let mut take_after = read;
+    let mut after = PassSnapshot::new(&mut take_after);
+    let mut seat_ready =
+        |account: &AccountDescriptor, seat: &private_workspace::ConfiguredSeatMissing| {
+            let snapshot = binding_snapshot(&account.id.name, &all, &mut observe, &mut after);
+            seat.observe(account, snapshot)
+        };
+    converge_bindings(
+        &declared,
+        &index,
+        &acting_inventories,
+        acting_inventory_complete,
+        &mut seat_ready,
+        state,
+        now,
+    );
     if all.iter().any(|o| o.outcome.started()) {
         // Selection reads the published snapshot: show it the start now.
         let started = std::time::Instant::now();
-        session_state::publish(std::sync::Arc::new(read()), started);
+        let published =
+            session_state::snapshot(&docker, &drift_inputs, session_state::SNAPSHOT_DEADLINE);
+        session_state::publish(std::sync::Arc::new(published), started);
     }
     crate::session_status::record_pass(&all, now);
     all
+}
+
+/// A lifecycle action may have changed this seat since the original snapshot.
+/// Refresh at most once, only when an affected binding needs the newer view.
+fn binding_snapshot<'a>(
+    account: &str,
+    outcomes: &[AccountOutcome],
+    before: &'a mut PassSnapshot<'_, BindingSnapshot>,
+    after: &'a mut PassSnapshot<'_, BindingSnapshot>,
+) -> &'a BindingSnapshot {
+    if outcomes.iter().any(|item| {
+        item.name == account
+            && (item.outcome.started()
+                || matches!(item.outcome, Outcome::DriftRemoved { .. } | Outcome::Failed { .. }))
+    }) {
+        after.get()
+    } else {
+        before.get()
+    }
+}
+
+/// The first acting root and Codex account matching a declaration's name or
+/// email. The same decision drives readiness, convergence and drift.
+fn binding_account<'a>(
+    inventories: &'a [(PathBuf, Vec<AccountDescriptor>)],
+    reference: &str,
+) -> Option<(&'a Path, &'a AccountDescriptor)> {
+    inventories.iter().find_map(|(root, inventory)| {
+        inventory
+            .iter()
+            .find(|account| {
+                account.id.provider == AccountProvider::Codex
+                    && crate::tokens_pool::account_registry::account_matches_reference(
+                        account, reference,
+                    )
+            })
+            .map(|account| (root.as_path(), account))
+    })
+}
+
+/// Make the declared private-clone bindings true ([`bindings`], #14111), after
+/// every account's own recovery so a dead container is restored first. Costs a
+/// config read when nothing is declared; skipped while Docker is backing off.
+fn converge_bindings(
+    declared: &bindings::Declared,
+    index: &AccountIndex,
+    inventories: &[(PathBuf, Vec<AccountDescriptor>)],
+    inventory_complete: bool,
+    seat_ready: &mut dyn FnMut(
+        &AccountDescriptor,
+        &private_workspace::ConfiguredSeatMissing,
+    ) -> BindingReadiness,
+    state: &mut ReconcileState,
+    now: u64,
+) -> bindings::Pass {
+    if declared.bindings.is_empty() && declared.invalid.is_empty() {
+        return bindings::Pass::default();
+    }
+    if state.docker_retry_at > now {
+        return bindings::Pass::default();
+    }
+    // Host mirrors refreshed so far this pass: a repository several idle
+    // seats all just registered is fetched into its shared store once.
+    let refreshed_mirrors = std::cell::RefCell::new(HashSet::new());
+    // The hold index includes fallback-only inventories. Resolve each declared
+    // spelling against the acting roots before deciding which seat it can use.
+    let mut routes = HashMap::new();
+    for binding in &declared.bindings {
+        let reference = binding.account.as_str();
+        routes
+            .entry(reference)
+            .or_insert_with(|| binding_account(inventories, reference));
+    }
+    let route = |reference: &str| routes.get(reference).copied().flatten();
+    let converge_account =
+        |account: &str, due: &[&bindings::Binding], hold: &dyn Fn() -> anyhow::Result<()>| {
+            let Some((root, descriptor)) = route(account) else {
+                // No profile exists to read registrations from: every due
+                // binding reports the absence and keeps its early retry.
+                return due
+                    .iter()
+                    .map(|_| Err(private_workspace::AccountAbsent::ActingRoots.into()))
+                    .collect();
+            };
+            let requested: Vec<(&str, &str)> = due
+                .iter()
+                .map(|binding| (binding.repository.as_str(), binding.base.as_str()))
+                .collect();
+            private_workspace::converge_batch_on_profile(
+                root,
+                account,
+                Some(descriptor),
+                &requested,
+                hold,
+                Some(&mut refreshed_mirrors.borrow_mut()),
+            )
+        };
+    let registered = |account: &str| {
+        route(account)
+            .map_or(Ok(None), |(root, _)| private_workspace::registered_repositories(root, account))
+    };
+    let mut observed = HashMap::new();
+    let mut ready = |reference: &str, wait: &bindings::WaitReason| {
+        let Some((_, account)) = route(reference) else {
+            return if inventory_complete {
+                BindingReadiness::Missing
+            } else {
+                BindingReadiness::Unverified
+            };
+        };
+        match wait {
+            bindings::WaitReason::AccountAbsent => BindingReadiness::Ready,
+            bindings::WaitReason::ConfiguredSeatMissing(seat) => *observed
+                .entry((&account.id.name, &account.credential_reference, seat.clone()))
+                .or_insert_with(|| seat_ready(account, seat)),
+        }
+    };
+    bindings::converge_pass(
+        declared,
+        &mut bindings::Inputs {
+            index,
+            seat: &|reference| {
+                route(reference).map(|(root, a)| (root, a.credential_reference.as_path()))
+            },
+            converge_account: &converge_account,
+            ready: &mut ready,
+            registered: &registered,
+        },
+        state,
+        now,
+    )
 }
 
 /// Spawn the loop on the shared runtime. The first tick fires immediately, so

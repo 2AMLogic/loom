@@ -16,6 +16,7 @@ use super::{DrawConfig, Layer};
 use crate::runtime_preference::resolve::{SkipReason, Tap};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::SystemTime;
 
 /// The stages a table can name, in display order.
 pub const STAGES: &[&str] = &[
@@ -32,11 +33,18 @@ pub const STAGES: &[&str] = &[
     "sweep-lifecycle",
 ];
 
-/// One candidate's admission verdict as the explain view records it.
-fn verdict_fields(verdict: &Result<(), SkipReason>) -> (bool, Option<String>) {
+/// One candidate's admission verdict as the explain view records it: whether
+/// it was admitted, the refusal reason when not, and — when the real
+/// containment walk admitted it — the account the launch would have run on,
+/// so a row names the seat its verdict was measured against (#14578).
+fn verdict_fields(
+    verdict: &Result<Option<String>, SkipReason>,
+) -> (bool, Option<String>, Option<String>) {
     match verdict {
-        Ok(()) => (true, None),
-        Err(reason) => (false, Some(format!("{}({})", reason.kind(), reason.summary_capped(None)))),
+        Ok(account) => (true, None, account.clone()),
+        Err(reason) => {
+            (false, Some(format!("{}({})", reason.kind(), reason.summary_capped(None))), None)
+        }
     }
 }
 
@@ -53,7 +61,16 @@ fn verdict_fields(verdict: &Result<(), SkipReason>) -> (bool, Option<String>) {
 /// never takes the prepared selection, and [`probe_candidate`] releases after
 /// every candidate, so every selection is dropped — finishing its lease and
 /// rolling back its admission record — before the view returns.
-fn probe_on_this_host(root: &Path, role: &str, tap: &Tap, tier: usize) -> Result<(), SkipReason> {
+///
+/// Returns the account the admission selected (#14578), so the row can name
+/// the seat its verdict was measured against; `None` when the runtime is
+/// admitted without a managed seat.
+fn probe_on_this_host(
+    root: &Path,
+    role: &str,
+    tap: &Tap,
+    tier: usize,
+) -> Result<Option<String>, SkipReason> {
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
     let mut preparer = admission_preparer(root, role);
     crate::runtime_preference::probe_candidate(
@@ -65,10 +82,16 @@ fn probe_on_this_host(root: &Path, role: &str, tap: &Tap, tier: usize) -> Result
         crate::runtime_preference::DispatchContext {
             intent: crate::runtime_preference::Intent::Probe,
             role_tick: false,
+            escalation: None,
         },
         &mut preparer,
     )
-    .map(|_| ())
+    .map(|admitted| {
+        admitted
+            .execution
+            .as_ref()
+            .map(|execution| execution.account.clone())
+    })
 }
 
 /// The real spawn path's containment preparer, built for one stage's probe.
@@ -114,13 +137,35 @@ pub fn explain_json(root: &Path) -> Value {
     })
 }
 
+/// One candidate's admission question: does the spawn walk admit and serve
+/// this candidate on this host — with the walk's own skip reason when not,
+/// and the account a real admission selected when it does (#14578).
+pub(crate) type AdmissionProbe<'a> =
+    dyn FnMut(&str, &Tap, usize) -> Result<Option<String>, SkipReason> + 'a;
+
 /// [`explain_json`] with the per-candidate admission question injected
 /// (tests): `probe(role, tap, tier)` answers whether the spawn walk would
 /// admit and serve that candidate on this host, with the walk's own skip
-/// reason when not.
-pub(crate) fn explain_json_with(
+/// reason when not and the selected account when admitted.
+pub(crate) fn explain_json_with(root: &Path, probe: &mut AdmissionProbe<'_>) -> Value {
+    explain_doc(root, probe, writer_of(root, SystemTime::now()))
+}
+
+/// The seat writer state the view reports (#14936): by the same lookup a
+/// seat preparation runs, so a row's refusal and the view's writer line
+/// cannot disagree.
+fn writer_of(
     root: &Path,
-    probe: &mut dyn FnMut(&str, &Tap, usize) -> Result<(), SkipReason>,
+    now: SystemTime,
+) -> crate::tokens_pool::private_workspace::dispatch::WriterView {
+    crate::tokens_pool::private_workspace::dispatch::writer_state(root, now)
+}
+
+/// The view's document over an already-measured writer state.
+fn explain_doc(
+    root: &Path,
+    probe: &mut AdmissionProbe<'_>,
+    writer: crate::tokens_pool::private_workspace::dispatch::WriterView,
 ) -> Value {
     let config = DrawConfig::load(root);
     let effective = crate::config_resolver::resolve_effective_config(root);
@@ -143,7 +188,7 @@ pub(crate) fn explain_json_with(
             .map(|table| {
                 let eff = config.effective(table);
                 let total = eff.total();
-                let verdicts: Vec<Result<(), SkipReason>> = eff
+                let verdicts: Vec<Result<Option<String>, SkipReason>> = eff
                     .active
                     .iter()
                     .enumerate()
@@ -156,13 +201,14 @@ pub(crate) fn explain_json_with(
                     .map(|(i, (c, w))| {
                         #[allow(clippy::cast_precision_loss)]
                         let p = *w as f64 / total as f64;
-                        let (admitted, reason) = verdict_fields(&verdicts[i]);
+                        let (admitted, reason, account) = verdict_fields(&verdicts[i]);
                         json!({
                             "candidate": c.key,
                             "weight": w,
                             "p": p,
                             "admitted": admitted,
                             "reason": reason,
+                            "account": account,
                         })
                     })
                     .collect();
@@ -211,6 +257,9 @@ pub(crate) fn explain_json_with(
         "excludeProviders": config.exclude,
         "excludeLayer": config.exclude_layer.map(Layer::as_str),
         "warnings": config.warnings,
+        // #14936: which writer a seat of this workspace would carry, and
+        // where the refresh should have published it.
+        "writer": writer.to_json(),
         "stages": stages,
     })
 }
@@ -225,11 +274,12 @@ pub fn explain_text(root: &Path) -> String {
 
 /// [`explain_text`] with the per-candidate admission question injected
 /// (tests), mirroring [`explain_json_with`].
-pub(crate) fn explain_text_with(
-    root: &Path,
-    probe: &mut dyn FnMut(&str, &Tap, usize) -> Result<(), SkipReason>,
-) -> String {
-    let doc = explain_json_with(root, probe);
+pub(crate) fn explain_text_with(root: &Path, probe: &mut AdmissionProbe<'_>) -> String {
+    explain_text_of(explain_doc(root, probe, writer_of(root, SystemTime::now())))
+}
+
+/// The text view of an already-built document.
+fn explain_text_of(doc: Value) -> String {
     let mut out = format!("Role draw tables for {}\n", doc["workspace"].as_str().unwrap_or(""));
     let excluded: Vec<&str> = doc["excludeProviders"]
         .as_array()
@@ -243,6 +293,17 @@ pub(crate) fn explain_text_with(
             excluded.join(", "),
             doc["excludeLayer"].as_str().unwrap_or("?")
         ));
+    }
+    // #14936: the writer a seat of this workspace would carry, measured by
+    // the lookup a launch runs. A Builder or Doctor row refused below names
+    // this state; an admitted writer is described with its age.
+    if let Some(detail) = doc["writer"]["detail"].as_str() {
+        let admitted = if doc["writer"]["admitted"].as_bool() == Some(true) {
+            "a writer job can be admitted"
+        } else {
+            "a Builder or Doctor seat cannot be admitted until this is resolved"
+        };
+        out.push_str(&format!("{detail} ({admitted})\n"));
     }
     for stage in doc["stages"].as_array().into_iter().flatten() {
         let name = stage["stage"].as_str().unwrap_or("?");
@@ -279,7 +340,10 @@ pub(crate) fn explain_text_with(
             ));
             for c in attempt["candidates"].as_array().into_iter().flatten() {
                 let mark = if c["admitted"].as_bool() == Some(true) {
-                    "admitted".to_string()
+                    match c["account"].as_str() {
+                        Some(account) => format!("admitted (on {account})"),
+                        None => "admitted".to_string(),
+                    }
                 } else {
                     format!("not admitted: {}", c["reason"].as_str().unwrap_or("?"))
                 };

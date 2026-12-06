@@ -171,22 +171,9 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_github_events_pr_number ON github_events(pr_number);
             CREATE INDEX IF NOT EXISTS idx_github_events_issue_number ON github_events(issue_number);
 
-            -- Per-prompt git change tracking
-            -- Links individual prompts to the git changes they caused
-            CREATE TABLE IF NOT EXISTS prompt_changes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                input_id INTEGER REFERENCES agent_inputs(id),
-                before_commit TEXT,
-                after_commit TEXT,
-                files_changed INTEGER DEFAULT 0,
-                lines_added INTEGER DEFAULT 0,
-                lines_removed INTEGER DEFAULT 0,
-                tests_added INTEGER DEFAULT 0,
-                tests_modified INTEGER DEFAULT 0
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_prompt_changes_input_id ON prompt_changes(input_id);
-            CREATE INDEX IF NOT EXISTS idx_prompt_changes_after_commit ON prompt_changes(after_commit);
+            -- NOTE (#13776): the write-only `prompt_changes` table is no longer
+            -- created or written. It is intentionally left in already-deployed
+            -- DBs (no destructive migration).
 
             -- Prompt-forge correlation table for linking prompts to forge actions
             -- NOTE: table name kept as 'prompt_github' for migration compatibility
@@ -318,26 +305,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
 
             CREATE INDEX IF NOT EXISTS idx_budget_config_period ON budget_config(period);
             CREATE INDEX IF NOT EXISTS idx_budget_config_active ON budget_config(is_active);
-
-            -- Issue claim registry for reliable work distribution (Issue #1159)
-            -- Tracks which agent/terminal has claimed which issue/PR
-            -- Prevents race conditions and enables crash recovery
-            CREATE TABLE IF NOT EXISTS issue_claims (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                number INTEGER NOT NULL,
-                claim_type TEXT NOT NULL CHECK(claim_type IN ('issue', 'pr')),
-                terminal_id TEXT NOT NULL,
-                claimed_at DATETIME NOT NULL,
-                last_heartbeat DATETIME NOT NULL,
-                label TEXT,
-                agent_role TEXT,
-                -- Unique constraint: only one claim per issue/PR type combo
-                UNIQUE(number, claim_type)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_issue_claims_terminal ON issue_claims(terminal_id);
-            CREATE INDEX IF NOT EXISTS idx_issue_claims_heartbeat ON issue_claims(last_heartbeat);
-            CREATE INDEX IF NOT EXISTS idx_issue_claims_type ON issue_claims(claim_type);
 
             -- Daily weekly-limit-point samples (Issue #8347, part of #8063)
             -- One row per UTC calendar day holding that day's HIGH-WATER MARK
@@ -666,7 +633,53 @@ fn migrate_transcript_archive_table(conn: &Connection) {
 #[allow(clippy::panic, clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::activity::ActivityDb;
     use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    const LEGACY_ISSUE_CLAIMS_DDL: &str = "
+        CREATE TABLE issue_claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            number INTEGER NOT NULL,
+            claim_type TEXT NOT NULL CHECK(claim_type IN ('issue', 'pr')),
+            terminal_id TEXT NOT NULL,
+            claimed_at DATETIME NOT NULL,
+            last_heartbeat DATETIME NOT NULL,
+            label TEXT,
+            agent_role TEXT,
+            UNIQUE(number, claim_type)
+        );
+
+        CREATE INDEX idx_issue_claims_terminal ON issue_claims(terminal_id);
+        CREATE INDEX idx_issue_claims_heartbeat ON issue_claims(last_heartbeat);
+        CREATE INDEX idx_issue_claims_type ON issue_claims(claim_type);
+    ";
+
+    const LEGACY_ISSUE_CLAIMS_OBJECTS: [&str; 4] = [
+        "issue_claims",
+        "idx_issue_claims_terminal",
+        "idx_issue_claims_heartbeat",
+        "idx_issue_claims_type",
+    ];
+
+    fn issue_claims_schema_objects(conn: &Connection) -> Vec<(String, String, Option<String>)> {
+        conn.prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE tbl_name = 'issue_claims' OR name = 'issue_claims'
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
 
     #[test]
     fn test_init_schema_fresh_database() {
@@ -686,6 +699,66 @@ mod tests {
             .exists([])
             .unwrap();
         assert!(index_exists, "idx_token_usage_provider should exist");
+
+        for name in LEGACY_ISSUE_CLAIMS_OBJECTS {
+            let exists: bool = conn
+                .prepare("SELECT 1 FROM sqlite_master WHERE name = ?1")
+                .unwrap()
+                .exists([name])
+                .unwrap();
+            assert!(!exists, "{name} should not exist on a fresh database");
+        }
+    }
+
+    #[test]
+    fn legacy_issue_claims_table_indexes_and_stale_rows_survive_open() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_activity.db");
+        let legacy = Connection::open(&db_path).unwrap();
+        legacy.execute_batch(LEGACY_ISSUE_CLAIMS_DDL).unwrap();
+        legacy
+            .execute(
+                "INSERT INTO issue_claims
+                    (number, claim_type, terminal_id, claimed_at, last_heartbeat, label, agent_role)
+                 VALUES
+                    (123, 'issue', 'terminal-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:10Z',
+                     'loom:building', 'builder')",
+                [],
+            )
+            .unwrap();
+        let before = issue_claims_schema_objects(&legacy);
+        let before_names: Vec<&str> = before.iter().map(|(_, name, _)| name.as_str()).collect();
+        for expected in LEGACY_ISSUE_CLAIMS_OBJECTS {
+            assert!(before_names.contains(&expected), "fixture is missing {expected}");
+        }
+        drop(legacy);
+
+        let db = ActivityDb::new(db_path).unwrap();
+
+        assert_eq!(issue_claims_schema_objects(&db.conn), before);
+
+        let row: (i32, String, String, String) = db
+            .conn
+            .query_row(
+                "SELECT number, claim_type, terminal_id, last_heartbeat FROM issue_claims",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                123,
+                "issue".to_string(),
+                "terminal-1".to_string(),
+                "2026-01-01T00:00:10Z".to_string()
+            )
+        );
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM issue_claims", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

@@ -13,9 +13,19 @@
 //! and the tick takes it ([`take_post`]). The tick runs after both, so the
 //! order of the end and the release does not matter (the reaper releases
 //! then ends; startup adoption ends then releases).
-//! A step whose claim was not released (another claimant holds the item, a
-//! merge step with no claim label) has no noted read; the tick reads the
-//! item itself. The queue is per workspace root and
+//! The release notes its read before it decides anything: for the role
+//! steps (`restore_role_step`) `note_step_post` precedes the release plan,
+//! so the post-state is noted even when the plan then leaves the claim
+//! untouched (its `Nothing` plan fires when the claim label is already
+//! gone — the step released it, or another role advanced the item — or
+//! when the item is frozen); the Builder's `restore_builder_step` notes
+//! its read unconditionally too. The steps with no noted read are three:
+//! the `skip_label_flip` early return, a `ChampionMerge` step (no claim
+//! label), and a step whose item is held elsewhere — the reaper and startup
+//! adoption check `step_claim_held_elsewhere` before `restore_step_claim`.
+//! In these cases the tick reads the item itself. The guarded release for
+//! a daemon roll records its Forge results in the pause manifest.
+//! The queue is per workspace root and
 //! in-memory: a step that ended just before a restart is not recorded, which
 //! costs at most one cooldown the ledger would have armed.
 
@@ -25,6 +35,130 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::step_role::StepRole;
+
+/// How the step's process ended, as the reaper observed it (#15413).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Termination {
+    /// It exited with this status. A signal death arrives here as the
+    /// reaper's `128 + signal`; no signal is inferred from an ordinary
+    /// numeric exit.
+    Status(i32),
+    /// It exited but no status was observed (for example after adoption).
+    #[default]
+    StatusUnavailable,
+    /// Killed at its role's timeout.
+    TimedOut,
+    /// Cancelled by an operator or a roll.
+    Cancelled,
+}
+
+impl From<super::capture::StepEnd> for Termination {
+    fn from(end: super::capture::StepEnd) -> Self {
+        use super::capture::StepEnd;
+        match end {
+            StepEnd::Exited(Some(code)) => Self::Status(code),
+            StepEnd::Exited(None) => Self::StatusUnavailable,
+            StepEnd::TimedOut => Self::TimedOut,
+            StepEnd::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// What is known about one attempt's end and where its output lives
+/// (#15413), carried with the queued step to the failed-Builder notice.
+/// Never a transcript: a raw log can hold credentials, so the notice points
+/// at it instead.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttemptEvidence {
+    pub termination: Termination,
+    /// The worker host the step ran on (`host_identity`).
+    pub host: String,
+    /// How long the process ran, sampled when it ended (before any forge
+    /// call), so a slow forge does not inflate the displayed runtime.
+    pub ran_for: Duration,
+    /// The step's log, relative to the workspace root when it is under it.
+    pub log: String,
+    /// An untyped fast exit 78 with no outcome line
+    /// ([`super::capture::never_started_reason`] answered `launch_rejected`):
+    /// the coarse launch rejection, when no typed reason was reported.
+    pub launch_rejected: bool,
+    /// The step died at its scope's memory ceiling (#16273): the scope's
+    /// peak, limit and `memory.events` at the death, read by the end
+    /// ([`super::capture::step_memory_ceiling`]). The ledger names the
+    /// ceiling and the peak from it, in its reason and in the park comment.
+    pub memory_ceiling: Option<crate::ram_peaks::ScopeMemory>,
+    /// The runtime the step's launch reported (`# LOOM_RUNTIME_RESOLVED`):
+    /// which route the attempt ran on. `None` when none was reported, so a
+    /// launch that never started is attributed to no route (#16802).
+    pub runtime: Option<String>,
+}
+
+/// Why a step's launch was refused by its provider, as its exit-time
+/// feedback classified it (#13966, #16599). One value, and every token the
+/// ledger, the captain, the lease reap and the role attempt record for it
+/// comes from here, so no two of them can disagree about one step. The
+/// step's `loom.sweep` close reads the same value (`span::step_failure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderRefusal {
+    /// The seat's allowance is used up to its reset: the launch died on an
+    /// empty credential (#13966).
+    Exhausted,
+    /// The provider's transient request limit ended the launch — the
+    /// harness retried it and never recovered (#16599).
+    RateLimited,
+}
+
+impl ProviderRefusal {
+    /// The word the daemon log and the failure detail carry.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exhausted => "exhausted",
+            Self::RateLimited => "rate-limited",
+        }
+    }
+
+    /// The ledger's refusal reason ([`crate::step_dispatch::outcome_ledger`]):
+    /// an uncharged refusal for both.
+    #[must_use]
+    pub fn ledger_reason(self) -> &'static str {
+        match self {
+            Self::Exhausted => crate::step_dispatch::outcome_ledger::PROVIDER_EXHAUSTED,
+            Self::RateLimited => crate::step_dispatch::outcome_ledger::RATE_LIMITED,
+        }
+    }
+
+    /// The captain release outcome ([`crate::fleet_dispatch::table`]): the
+    /// row ends and nothing is held.
+    #[must_use]
+    pub fn release_outcome(self) -> &'static str {
+        match self {
+            Self::Exhausted => crate::fleet_dispatch::table::PROVIDER_EXHAUSTED_OUTCOME,
+            Self::RateLimited => crate::fleet_dispatch::table::RATE_LIMITED_OUTCOME,
+        }
+    }
+
+    /// The lease reap reason ([`crate::pr_lease_reap`]): the run died on the
+    /// provider, not on the PR.
+    #[must_use]
+    pub fn reap_reason(self) -> &'static str {
+        match self {
+            Self::Exhausted => crate::pr_lease_reap::REASON_PROVIDER_EXHAUSTED,
+            Self::RateLimited => crate::pr_lease_reap::REASON_RATE_LIMITED,
+        }
+    }
+
+    /// The role attempt's failure site
+    /// ([`crate::observability::lifecycle::step`]).
+    #[must_use]
+    pub fn step_site(self) -> crate::observability::lifecycle::step::StepSite {
+        use crate::observability::lifecycle::step;
+        match self {
+            Self::Exhausted => step::PROVIDER_EXHAUSTED,
+            Self::RateLimited => step::RATE_LIMITED,
+        }
+    }
+}
 
 /// One ended step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,10 +171,28 @@ pub struct EndedStep {
     pub ran_for: Duration,
     /// Killed at its role's timeout.
     pub timed_out: bool,
-    /// The exit-time provider feedback classified its failure `Exhausted`
-    /// (#13966): the launch died on an empty api-key seat, so the ledger
-    /// records a refusal (`provider_exhausted`), never a run or a cooldown.
-    pub provider_exhausted: bool,
+    /// The exit-time provider feedback classified the launch's failure as a
+    /// provider refusal (#13966, #16599): the launch died on its api-key
+    /// seat, so the ledger records a refusal, never a run or a cooldown.
+    /// Whether the model was reached first does not matter — the provider,
+    /// not the item, ended the run.
+    pub provider_refusal: Option<ProviderRefusal>,
+    /// The launcher's own typed preflight-rejection reason for THIS attempt
+    /// (#14634): a `preflight_<stage>` token from the worker launcher's
+    /// per-spawn socket (or the coarse `preflight_rejected`), accepted only
+    /// when the worker exited 78 and wrote no outcome line. The step-log
+    /// marker is diagnostic, never the classifier input. The report is
+    /// spent only where the ledger would otherwise have recorded
+    /// `unclassified`; ownership release, the `failed` class and the
+    /// fast-fail ladder are unchanged.
+    pub launch_rejection: Option<&'static str>,
+    /// The step's own Codex terminal record said the runtime's sandbox
+    /// refused every tool call (`SANDBOX_UNAVAILABLE`, #14455): nothing ran,
+    /// so the ledger records `failed` / `sandbox_unavailable` and charges the
+    /// item nothing.
+    pub sandbox_unavailable: bool,
+    /// The termination and log pointer the failed-Builder notice shows (#15413).
+    pub attempt: AttemptEvidence,
 }
 
 type Queue = HashMap<PathBuf, Vec<EndedStep>>;
@@ -69,6 +221,9 @@ pub(crate) fn note_post(
 
 /// The post-state noted for `sweep_id`: `Some(read)` when its release took
 /// one (`read` is `None` for a failed read), `None` when none was noted.
+/// A noted failed read is not final (#14899): `step_end::settle` reads the
+/// item itself when the note is absent *or* failed, so only no successful
+/// read at all classifies `probe_failed`.
 #[must_use]
 pub fn take_post(
     root: &Path,
@@ -78,6 +233,21 @@ pub fn take_post(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&(root.to_path_buf(), sweep_id.to_string()))
+}
+
+/// As [`take_post`], but leaves the noted post-state for the tick (#14234):
+/// the step's span close reads it before the classifier runs, and
+/// [`take_post`] must still hand it to `step_end::settle` afterwards.
+#[must_use]
+pub(crate) fn peek_post(
+    root: &Path,
+    sweep_id: &str,
+) -> Option<Option<crate::step_dispatch::outcome_ledger::PostState>> {
+    posts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(root.to_path_buf(), sweep_id.to_string()))
+        .copied()
 }
 
 fn queue() -> &'static Mutex<Queue> {

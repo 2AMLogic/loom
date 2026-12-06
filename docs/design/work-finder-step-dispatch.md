@@ -92,13 +92,29 @@ The design builds on these and must not duplicate them.
 
 ### 4.1 Items and steps
 
-An **item** is an open issue joined to its linked open PR, using the link rules of `worktree_ops/linked_pr_listing.rs`. A PR with no issue is its own item. A **step** is one role session that advances one item by one stage, in one slot, under one claim.
+An **item** is an open issue joined to its linked open PR, using the link
+rules of `worktree_ops/linked_pr_listing.rs`. A PR with no issue is its own
+item. A **step** is one role session that advances one item by one stage, in
+one slot, under one claim.
+
+A non-closing `Part of` or `Contributes to` reference can group a PR with an
+issue even without a closing or same-repo Builder branch join. The reference
+alone gives the issue no authority to hold the PR. Each confirmed closing
+link can bind a hold, and an operator label on the PR binds directly.
+
+A gated review or changes-requested PR uses its own PR number in
+`eta.dispatch_state`. For `exclusion=operator`, the JSON body includes
+`operator_hold_issue` when an issue supplied the hold. A direct hold uses the
+PR alone.
 
 The classifier (`work_finder/step_item.rs`, `classify`) checks these rows in order; the first that matches decides.
 
 | Item state | Step |
 |---|---|
-| `loom:frozen`, `loom:operator`, `external`, or a claim label (on the PR or any open issue it links) | none |
+| `loom:frozen` (on the PR or any open issue it links) | none |
+| `loom:operator` on the artifact itself, or an open issue the PR closes or builds | none (`operator`) |
+| Operator-held issue referenced by a PR whose branch metadata could not be verified | none (`operator_link_unverified`) |
+| `external`, host skip, or claim label (on the PR or any open issue it links) | none |
 | PR in GitHub's merge queue (`queued`) | none |
 | the issue's open PR is another item's (`shared_pr`) | none |
 | PR `loom:sequenced` | none |
@@ -129,6 +145,14 @@ Notes on the table:
 - Revise and verdict markers are read through `comment_trust`.
 - Red-main fixes keep their lane (`work_finder/main_red_fix.rs`).
 - A capability-parked item has weight 0 on a host without the capability (`capability_missing`).
+
+Run `loom-daemon forge operator-holds --fleet-json /path/to/fleet.json` to
+audit a compiled fleet roster. The JSON report lists each staged PR and issue
+number as a pair in `non_closing_only` or `held_via_join`. The inventory reads
+positive-weight GitHub repos, excludes PRs with their own park label, and
+marks unavailable or capped listings incomplete. It classifies the operator
+link gate from forge labels and linkage; live CI, claims and host gates can
+still affect dispatch.
 
 ### 4.2 The tick
 
@@ -191,7 +215,9 @@ The stage-entry provider is a three-source adapter, tried in order:
 
 A Builder restore with a verified open linked PR writes no label: the issue keeps `loom:building` while its PR is open, through the existing open-PR release hold (`ClaimRelease::HeldByOpenPr`). A step's restore keeps that hold even when `LOOM_RELEASE_OPEN_PR_VETO=0` switches the hold off for sweeps. The item join then classifies the item by its PR.
 
-**Post-state.** The ledger's post-state comes from the one read the claim release takes, before its restore write; a read after the write would always see the claim gone. A step whose claim was not released (another claimant holds the item, a merge step) is read once at the next tick (`step_dispatch::step_end`).
+**Post-state.** The reaper and startup adoption record the item's state before restoring its claim. The release records that read even when its `Nothing` plan leaves the item untouched, such as when the claim label is absent or the item is frozen. With `skip_label_flip`, a lease-only `ChampionMerge` step, or a peer claim detected by `step_claim_held_elsewhere`, the next tick reads the item itself (`step_dispatch::step_end`).
+
+During a daemon roll, H4 and H5 use the shared `roll_step_release` guard for recorded issue and PR steps. The guard checks the role, item and old lease before release, and the pause manifest records verified Forge actions and pending retries.
 
 No restore runs when the item is held elsewhere. For a Builder step that means `loom:building` re-applied more than 60 s after the step started. For every other step it means either of two things. The first is that the role's earliest live lease belongs to another sweep. The second is that the claim label was applied more than 60 s after the step started and outside the step's own lease (#11969): after that lease was released, yielded or aged out, or when the step has no lease. That second case is an attended session that claims by label alone, such as Doctor or the Curator path. A label applied while the step's own lease was live belongs to the step, because the role prompt applies it after the daemon's lease.
 
@@ -204,7 +230,7 @@ A step that wrote its verdict and died still holding its claim only loses the cl
 | landed (`verdict:closed`) | Reclassify the item. No more Builder steps. |
 | `noop` | Cooldown per `(item, step)` |
 | fast `failed` | Builder: the #11872 ladder. Every other step (Curator, Champion promote, Judge, Doctor, Champion merge): a ledger-local doubling window capped at 24 h, never the issue quarantine, whose release restores `loom:issue` (#11969) |
-| Champion re-evaluation left the item held or blocked | Ladder of 1, 1, 1, 2, 4, 8, 24, 48, 96 h, then 7 d (#12513; 6 h → 7 d before it), **stored on the forge**: a `<!-- loom:reeval step=… rung=… next=… -->` line in the item's body, beside its park record or under its hold marker. A marker whose `next=` is further off than its rung's delay (written under the old ladder) is due now, once. Not counted toward the repeat cap, unless the forge write failed: then the rung's window is held locally (restored after a restart) and the run counts (#12516) |
+| Champion re-evaluation left the item held or blocked | Ladder of 1, 1, 1, 2, 4, 8, 24, 48, 96 h, then 7 d (#12513; 6 h → 7 d before it), **stored on the forge**: a `<!-- loom:reeval step=… rung=… next=… -->` line in the item's body, beside its park record or under its hold marker. A marker whose `next=` is further off than its rung's delay (written under the old ladder) is due now, once. A PR's rung records the SHA from Champion's `held` decision (`head=<sha>`, #16798). After a push the draw ignores markers and mirrors for earlier heads, keeps the latest applicable deadline and any independent cooldown, and logs the final dispatch or the reason for deferral when it changes. Outcomes without a SHA retain the time-based delay. The repeat cap applies only when the forge write fails: then the rung's window is held locally (restored after a restart) and the run counts (#12516) |
 | `refused`, `pool_gate` or `claimed` | A short cooldown per `(item, step)`, in force before the next tick |
 | `refused`, `claim_lost` | Redraw; counted. A second in a row on the same `(item, step)` arms the refusal cooldown, doubling to 24 h (#11969) |
 | any other `refused` | Reclassify the item |
@@ -292,7 +318,7 @@ Each owner doc carries a short pointer to this section. Since #11909 every depar
 |---|---|
 | `defaults/docs/priority-model.md` | The within-workspace pick (`main_red_fix → level → created_at → number`) is the seeded weighted item draw (§4.2) |
 | `defaults/docs/promotion-throughput.md` | Promotion is a per-item, terminal Champion step. `prSlice`, `promotionSlice` and `tier2Cap` don't drive it. |
-| `defaults/docs/dispatch-plan.md` | Every plan row carries its `step`; the fleet merge folds by `repo#issue` + `step`, pinned by the shared fixture |
+| `defaults/docs/dispatch-plan.md` | Every plan row carries its `step`; the fleet merge rule folds by `repo#issue` + `step` |
 | `defaults/docs/telemetry-kind-pick-decision.md` | Work-finder records carry `item_draw` (step, weight terms, `age_source`). The per-role cadence volume table does not hold for item roles. |
 | `defaults/docs/daemon-reference.md` (role runner) | The item roles do not run on intervals and `demandWidth` doesn't apply to them; Champion runs `--non-item`. The two concurrency budgets merge in #11911. |
 | `defaults/docs/label-state-machine.md` | The `queued` item state. `stale_after_minutes` is live (curating, evaluating and reviewing 45 min). Per-role restore. |

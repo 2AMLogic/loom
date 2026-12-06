@@ -28,6 +28,14 @@
 //! memory and written only into the profile's `hosts.yml` (0600, in a 0700
 //! directory). An owner with no key ref keeps today's routing.
 //!
+//! `forge.gateway.git.keyRefs` (`key_refs` accepted too) names, per owner,
+//! where that owner's **Git-read** key is read (#14935): the key of a
+//! Git-enabled read profile on the relay's git transport (a routed `read`
+//! profile with a `repos` list — the relay API profiles of `keyRefs` have
+//! no Git access). Private-seat preparation clones and fetches through it
+//! ([`crate::tokens_pool::private_workspace`]); an owner with no entry
+//! keeps today's direct Git path.
+//!
 //! # What changes when it is set
 //!
 //! [`refresh`] (every [`CHECK_INTERVAL`]) publishes one read profile per
@@ -58,9 +66,25 @@
 //! `.loom/gh-config-gateway/` is removed on the next pass, agents are not told
 //! about it, and [`route_read`] is exactly [`crate::forge_identity::route_read`].
 //! Below gh 2.100.0 the same holds (logged once): `api_host` would be
-//! ignored and the gateway key sent to `api.github.com`. The fleet store
-//! fetch ([`crate::fleet_store`]) never uses the gateway, so `fleet.json` can
-//! always be read to unset it.
+//! ignored and the gateway key sent to `api.github.com`.
+//!
+//! The fleet store ([`crate::fleet_store`]) never *depends* on the gateway
+//! (2am#15098, which replaced "never uses"): its cacheable reads (`fleet.json`
+//! and the other tree/blob reads, with their `If-None-Match`) try the gateway
+//! first so the relay can answer an unchanged file from its ETag cache, and a
+//! gateway that is down, refuses or cannot see the repository falls back to
+//! the reader pool, then the writer, so `fleet.json` can always be read to
+//! unset it. Still exempt, and never routed through the gateway: the fresh
+//! claim read (a claim must not be answered from a relay cache), every store
+//! write, and the repository-visibility probe.
+//!
+//! Residual risk: fallback covers a gateway that is *down*, not one that
+//! answers *wrongly*. `forge.gateway` can be set in the per-repo fleet tier,
+//! which is materialized from this very store's `fleet.json`, so a gateway
+//! serving a stale `fleet.json` that still says it is on cannot be unset by
+//! editing the store alone. The store-independent unset is the host-local
+//! `.loom-local/local.json` (`"forge": {"gateway": null}`), which outranks
+//! the fleet tier ([`crate::config_resolver::resolve_effective_config`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -76,6 +100,8 @@ use crate::forge_identity::{ExhaustCause, Placement, RouteDecision, RouteRequest
 pub mod outage;
 #[path = "forge_gateway/publish.rs"]
 mod publish;
+#[path = "forge_gateway/session.rs"]
+pub mod session;
 pub use publish::{
     gateway_hosts_yaml, parse_gh_version, profile_api_host, publish_profile, refresh,
     spawn_refresh, teardown, Deps, GhVersion, PassOutcome, Refresher, GATEWAY_CONFIG_YAML,
@@ -130,6 +156,11 @@ pub struct GatewayConfig {
     pub api_host: String,
     /// Owner (lowercased) → where its key is read.
     pub key_refs: BTreeMap<String, KeyRef>,
+    /// Owner (lowercased) → where its **Git-read** key is read
+    /// (`forge.gateway.git.keyRefs`, #14935): a Git-enabled read profile's
+    /// key, apart from the relay API keys of `key_refs`, which have no Git
+    /// access. An owner with no entry keeps today's direct Git path.
+    pub git_key_refs: BTreeMap<String, KeyRef>,
     /// `forge.gateway.region`: the AWS region `ssm://` refs are read in,
     /// when set (else the environment's, [`resolve_region`]).
     pub region: Option<String>,
@@ -144,7 +175,10 @@ impl GatewayConfig {
     /// A stable digest of what the profiles depend on, keys excluded.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        format!("{}|{:?}|{:?}|{:?}", self.api_host, self.key_refs, self.region, self.aws_profile)
+        format!(
+            "{}|{:?}|{:?}|{:?}|{:?}",
+            self.api_host, self.key_refs, self.git_key_refs, self.region, self.aws_profile
+        )
     }
 }
 
@@ -212,6 +246,7 @@ pub fn parse(effective: &Value) -> (Option<GatewayConfig>, Vec<String>) {
         warnings.push(format!("{CONFIG_KEY}.keyRefs names no usable owner; the gateway stays off"));
         return (None, warnings);
     }
+    let git_key_refs = parse_git_key_refs(block, &mut warnings);
     let region = match block.get("region") {
         None | Some(Value::Null) => None,
         Some(Value::String(r)) if valid_region(r.trim()) => Some(r.trim().to_string()),
@@ -227,11 +262,69 @@ pub fn parse(effective: &Value) -> (Option<GatewayConfig>, Vec<String>) {
         Some(GatewayConfig {
             api_host,
             key_refs,
+            git_key_refs,
             region,
             aws_profile,
         }),
         warnings,
     )
+}
+
+/// The config key the Git-read key refs are named by in errors.
+pub const GIT_REFS_KEY: &str = "forge.gateway.git.keyRefs";
+
+/// `forge.gateway.git.keyRefs` (`key_refs` accepted): owner → where that
+/// owner's **Git-read** key is read (#14935). The Git-enabled read profile
+/// of the relay's git transport is a profile edit and a key apart from the
+/// relay API keys, so its refs live in their own sub-block; an empty or
+/// absent block leaves every owner on today's direct Git path. The gateway
+/// as a whole stays on for API reads either way.
+fn parse_git_key_refs(
+    block: &serde_json::Map<String, Value>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, KeyRef> {
+    let Some(git) = block.get("git") else {
+        return BTreeMap::new();
+    };
+    let refs = match git {
+        Value::Null => return BTreeMap::new(),
+        Value::Object(git) => git.get("keyRefs").or_else(|| git.get("key_refs")),
+        other => {
+            warnings.push(format!(
+                "{CONFIG_KEY}.git must be an object, not {other}; Git reads keep today's direct path"
+            ));
+            return BTreeMap::new();
+        }
+    };
+    let Some(Value::Object(refs)) = refs else {
+        warnings.push(format!(
+            "{GIT_REFS_KEY} must map owner -> key ref; Git reads keep today's direct path"
+        ));
+        return BTreeMap::new();
+    };
+    let mut key_refs = BTreeMap::new();
+    for (owner, spec) in refs {
+        if owner.starts_with('_') {
+            continue; // a `_note` key
+        }
+        if !crate::forge_bucket_book::valid_owner(owner) {
+            warnings.push(format!("{GIT_REFS_KEY}: {owner} is not an owner; dropped"));
+            continue;
+        }
+        match spec.as_str().map(KeyRef::parse) {
+            Some(Ok(r)) => {
+                key_refs.insert(owner.to_ascii_lowercase(), r);
+            }
+            Some(Err(e)) => warnings.push(format!("{GIT_REFS_KEY}.{owner}: {e}; dropped")),
+            None => warnings.push(format!("{GIT_REFS_KEY}.{owner} must be a string; dropped")),
+        }
+    }
+    if key_refs.is_empty() {
+        warnings.push(format!(
+            "{GIT_REFS_KEY} names no usable owner; Git reads keep today's direct path"
+        ));
+    }
+    key_refs
 }
 
 /// `<workspace>/.loom/gh-config-gateway`.
@@ -350,6 +443,18 @@ static CLI_READER_ONLY: OnceLock<bool> = OnceLock::new();
 #[must_use]
 pub fn cli_reads_reader_only() -> bool {
     CLI_READER_ONLY.get().copied().unwrap_or(false)
+}
+
+/// A tools CLI in explicit fleet mode still expects a reader when a configured
+/// gateway is unavailable or its reader pool cannot serve this repository.
+static REQUIRE_CLI_READER: OnceLock<()> = OnceLock::new();
+
+pub(crate) fn require_cli_read_route() {
+    let _ = REQUIRE_CLI_READER.set(());
+}
+
+pub(crate) fn cli_read_route_required() -> bool {
+    REQUIRE_CLI_READER.get().is_some()
 }
 
 /// [`enable_cli`]'s decision: `program` is a path or a bare name looked up
@@ -501,12 +606,54 @@ pub fn route_read(req: &RouteRequest<'_>, now: SystemTime) -> RouteDecision {
     }
     let pool = crate::forge_identity::route_read(req, now);
     let owner = crate::credential_preflight::owner_of_nwo(req.owner_repo).to_ascii_lowercase();
-    let gateway_until = if owner.is_empty() || profile_for(&owner).is_none() {
-        None
-    } else {
-        withdrawn_until(&owner, req, now)
+    let gateway_configured = !owner.is_empty() && profile_for(&owner).is_some();
+    let gateway_until = gateway_configured
+        .then(|| withdrawn_until(&owner, req, now))
+        .flatten();
+    let pool = match pool {
+        // The gateway was part of this route. A non-primary gateway hold
+        // must veto the stronger proof from the readers behind it.
+        RouteDecision::Exhausted {
+            until,
+            cause: ExhaustCause::GraphqlPrimaryBudget,
+        } if gateway_configured
+            && (crate::forge_read_pool::is_withdrawn_at(GATEWAY_APP_ID, now)
+                || crate::forge_identity::repo_withdrawn_at(
+                    GATEWAY_APP_ID,
+                    req.owner_repo,
+                    now,
+                )
+                || !crate::forge_identity::route::primary_graphql_withdrawn_at(
+                    GATEWAY_APP_ID,
+                    &owner,
+                    now,
+                )) =>
+        {
+            RouteDecision::Exhausted {
+                until,
+                cause: ExhaustCause::Budget,
+            }
+        }
+        decision => decision,
     };
-    past_withdrawn_gateway(pool, gateway_until)
+    match (req.cooldown(GATEWAY_APP_ID, now), gateway_until, &pool) {
+        (Some(_), Some(gateway_until), RouteDecision::Exhausted { until, .. })
+            if gateway_until < *until =>
+        {
+            return RouteDecision::Exhausted {
+                until: gateway_until,
+                cause: ExhaustCause::Withdrawn,
+            };
+        }
+        _ => {}
+    }
+    match past_withdrawn_gateway(pool, gateway_until) {
+        RouteDecision::NoPool if cli_read_route_required() => RouteDecision::Exhausted {
+            until: now + crate::forge_read_pool::DEFAULT_WITHDRAWAL,
+            cause: ExhaustCause::Unavailable,
+        },
+        decision => decision,
+    }
 }
 
 /// The reader pool's answer `pool`, unless it is [`RouteDecision::NoPool`]
@@ -530,6 +677,7 @@ pub fn past_withdrawn_gateway(
 /// is live (a coverage withdrawal from one repo is not counted).
 fn withdrawn_until(owner: &str, req: &RouteRequest<'_>, now: SystemTime) -> Option<SystemTime> {
     [
+        req.cooldown(GATEWAY_APP_ID, now),
         crate::forge_read_pool::withdrawn_until(GATEWAY_APP_ID, now),
         crate::forge_read_pool::scoped_withdrawal_until(GATEWAY_APP_ID, owner, req.resource, now),
     ]
@@ -584,7 +732,8 @@ pub fn past_gateway(
 /// A gateway failure withdraws it through the reader tables
 /// ([`crate::forge_identity::withdraw_after`]); honour every scope.
 fn is_withdrawn(owner: &str, req: &RouteRequest<'_>, now: SystemTime) -> bool {
-    crate::forge_read_pool::is_withdrawn_at(GATEWAY_APP_ID, now)
+    req.cooldown(GATEWAY_APP_ID, now).is_some()
+        || crate::forge_read_pool::is_withdrawn_at(GATEWAY_APP_ID, now)
         || crate::forge_identity::repo_withdrawn_at(GATEWAY_APP_ID, req.owner_repo, now)
         || crate::forge_read_pool::is_withdrawn_scoped_at(GATEWAY_APP_ID, owner, req.resource, now)
 }

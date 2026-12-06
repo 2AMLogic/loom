@@ -4,9 +4,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::capture::{
-    emit_step_capture, parse_outcome_line, read_outcome_line, release_class_fallback,
-    release_class_of_line, step_failure, tick_outcome, StepCapture, StepEnd, StepOutcomeClass,
+    emit_step_capture, launch_rejection_of, never_started_reason, parse_outcome_line,
+    read_outcome_line, release_class_fallback, release_class_of_line, sandbox_unavailable_in,
+    section_outcome, section_release_class, step_exit_evidence, step_failure,
+    step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
+    StepOutcomeClass, StepOutcomeLine,
 };
+use super::ended::ProviderRefusal;
 use super::lease::{claim_args, claim_verdict, ClaimRun};
 use super::timeout::timed_out;
 use super::*;
@@ -135,9 +139,507 @@ fn a_held_item_is_refused_as_claimed() {
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
 }
 
+/// A fake `gh` for the Judge spawn gate: `repo view` answers, `pulls/N` is
+/// PR 7 at `HEAD` while `pr.json` exists, check runs come from `checks.json`
+/// and the combined status is empty. Every call is logged to `calls`.
+fn fake_ci_gh(dir: &Path) -> (PathBuf, PathBuf) {
+    let calls = dir.join("gh-calls.log");
+    let gh = dir.join("fake-gh-ci.sh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/usr/bin/env bash\necho \"$*\" >> '{calls}'\n\
+             if [[ \"$1\" == \"repo\" && \"$2\" == \"view\" ]]; then printf 'acme/widgets\\n'; exit 0; fi\n\
+             printf 'HTTP/2 200 OK\\r\\n\\r\\n'\n\
+             case \"$*\" in\n\
+             *check-runs*) cat '{dir}/checks.json';;\n\
+             */status*) if [ -f '{dir}/status.json' ]; then cat '{dir}/status.json'; else printf '%s\\n' '{{\"state\":\"pending\",\"statuses\":[]}}'; fi;;\n\
+             *pulls/*) if [ -f '{dir}/pr.json' ]; then cat '{dir}/pr.json'; else exit 1; fi;;\n\
+             *rules/branches/*) if [ -f '{dir}/rules.json' ]; then cat '{dir}/rules.json'; else exit 1; fi;;\n\
+             *) exit 1;;\n\
+             esac\n",
+            calls = calls.display(),
+            dir = dir.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&gh, perms).unwrap();
+    (gh, calls)
+}
+
+/// A registry whose Judge spawn asks the fake forge: the role command is
+/// installed, and `skip_label_flip` is off so the step has a forge target.
+fn judge_spawn_registry(dir: &Path, gh: PathBuf) -> (SweepRegistry, PathBuf) {
+    // Launch admission needs a credential pool; callers hold `SharedTokenPool`.
+    let (mut reg, record) = fixture_registry(dir);
+    // Launch admission (`resolve_step_launch`) runs before the CI gate.
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    for sub in ["roles", "runtimes"] {
+        let to = dir.join(".loom").join(sub);
+        std::fs::create_dir_all(&to).unwrap();
+        for entry in std::fs::read_dir(defaults.join(sub)).unwrap().flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    std::fs::copy(
+        dir.join(".loom/scripts/spawn-claude.sh"),
+        dir.join(".loom/scripts/spawn-codex.sh"),
+    )
+    .unwrap();
+    let commands = dir.join(".claude/commands/loom");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("judge.md"), "# /loom:judge (test fixture)\n").unwrap();
+    std::fs::write(
+        dir.join("pr.json"),
+        format!(
+            r#"{{"number":7,"head":{{"sha":"{HEAD}"}}}}"#,
+            HEAD = "0123456789abcdef0123456789abcdef01234567"
+        ),
+    )
+    .unwrap();
+    reg.config.gh_bin = Some(gh);
+    reg.config.skip_label_flip = false;
+    (reg, record)
+}
+
+fn set_ci(dir: &Path, status: &str, hours_ago: i64) {
+    let started = (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339();
+    std::fs::write(
+        dir.join("checks.json"),
+        format!(r#"{{"total_count":1,"check_runs":[{{"name":"ci","status":"{status}","started_at":"{started}"}}]}}"#),
+    )
+    .unwrap();
+}
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn set_checks(dir: &Path, checks: serde_json::Value) {
+    std::fs::write(dir.join("checks.json"), checks.to_string()).unwrap();
+}
+
+fn settled_red_checks() -> serde_json::Value {
+    let ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let job = "https://github.com/acme/widgets/actions/runs/46261570701/job/141612323651";
+    serde_json::json!({"total_count": 2, "check_runs": [
+        {"name": "m5a-fast", "status": "completed", "conclusion": "failure", "started_at": ago,
+         "html_url": job, "details_url": job},
+        {"name": "tools", "status": "in_progress", "started_at": ago}]})
+}
+
+fn ci_gate_attrs(spans: &[crate::telemetry::trace::SpanRecord]) -> Vec<(String, String)> {
+    let span = spans
+        .iter()
+        .find(|s| s.name.as_str() == "loom.dispatch.step")
+        .expect("one step span");
+    let mut attrs: Vec<(String, String)> = span
+        .clone()
+        .bounded()
+        .attributes
+        .iter()
+        .filter(|(k, _)| k.starts_with("loom.step.ci_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    attrs.sort();
+    attrs
+}
+
+fn ci_attrs(
+    cache_hit: bool,
+    settled_red: bool,
+    check_runs: usize,
+    statuses: usize,
+    pending_rows: usize,
+) -> Vec<(String, String)> {
+    let mut attrs: Vec<(String, String)> = [
+        ("loom.step.ci_cache_hit", cache_hit.to_string()),
+        ("loom.step.ci_check_runs", check_runs.to_string()),
+        ("loom.step.ci_head_sha", HEAD.to_string()),
+        ("loom.step.ci_pending_rows", pending_rows.to_string()),
+        ("loom.step.ci_settled_red", settled_red.to_string()),
+        ("loom.step.ci_state", "young".to_string()),
+        ("loom.step.ci_statuses", statuses.to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    attrs.sort();
+    attrs
+}
+
+/// #15972: a Judge step whose head's CI is still running is refused at spawn,
+/// before any claim or launch. The draw's per-tick hold reads only the first
+/// few Judge heads in item order and draws the rest unread, so this read is
+/// the one that saves the session.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_ci(dir.path(), "in_progress", 1);
+    let (result, signals) =
+        capture(|| reg.begin_step_spawn(&StepSpawnRequest::new(7, StepRole::Judge)));
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("a Judge step whose head's CI is running must not spawn"),
+    };
+    assert_eq!(refusal.reason, CI_PENDING_REASON, "{}", refusal.detail);
+    assert_eq!(CI_PENDING_REASON, "ci_pending");
+    assert!(
+        refusal.detail.contains("0123456789ab"),
+        "the refusal names the head: {}",
+        refusal.detail
+    );
+    assert!(reg.entries.is_empty());
+    assert!(!record.exists(), "nothing launched");
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0, 1));
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("pulls/7"), "the head was read: {log}");
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+    assert!(!log.contains("comments"), "no claim ran: {log}");
+}
+
+/// #15972: the production entrypoint (`spawn_step_unlocked`) holds the same
+/// gate: a Judge head with CI running is refused before any claim or launch.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_ci(dir.path(), "in_progress", 1);
+    let registry = Arc::new(Mutex::new(reg));
+    let (result, signals) = capture(|| {
+        SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
+    });
+    let refusal = result
+        .expect_err("a Judge step whose head's CI is running must not spawn")
+        .downcast::<StepRefusal>()
+        .unwrap();
+    assert_eq!(refusal.reason, CI_PENDING_REASON);
+    assert!(registry.lock().unwrap().entries.is_empty());
+    assert!(!record.exists(), "nothing launched");
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0, 1));
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+    assert!(!log.contains("comments"), "no claim ran: {log}");
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_locked_path() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_checks(dir.path(), settled_red_checks());
+    std::fs::create_dir_all(reg.config.locks_dir().join("pr-7")).unwrap();
+    let (result, signals) =
+        capture(|| reg.begin_step_spawn(&StepSpawnRequest::new(7, StepRole::Judge)));
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("the held PR lock refuses the step past the gate"),
+    };
+    assert_eq!(refusal.reason, "claimed", "{}", refusal.detail);
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_unlocked_path() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_checks(dir.path(), settled_red_checks());
+    std::fs::create_dir_all(reg.config.locks_dir().join("pr-7")).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let (result, signals) = capture(|| {
+        SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
+    });
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("the held PR lock refuses the step past the gate"),
+    };
+    assert_eq!(refusal.reason, "claimed", "{}", refusal.detail);
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+}
+
+#[test]
+#[serial]
+fn a_spawned_judge_step_span_carries_the_gates_reading() {
+    let dir = tempdir().unwrap();
+    let (mut reg, record) = fixture_registry(dir.path());
+    let reading = crate::pr_planning::CiGateReading {
+        head: Some(HEAD.to_string()),
+        facts: crate::pr_planning::CiGateFacts {
+            state: Some(crate::judge_backstop::CiState::Young),
+            settled_red: true,
+            check_runs: 2,
+            statuses: 0,
+            pending_rows: 1,
+            cache_hit: false,
+            ..crate::pr_planning::CiGateFacts::default()
+        },
+    };
+    let request = StepSpawnRequest::new(9_104, StepRole::Judge);
+    let (outcome, signals) = capture(|| {
+        let launch = SweepRegistry::resolve_step_launch(
+            &reg.config,
+            StepRole::Judge,
+            &request.kind(),
+            None,
+        )?;
+        let mut prepared = reg.claim_and_launch_step(&request, launch, Some(Box::new(reading)))?;
+        let (token_name, runtime, death) = poll_and_classify_spawned_child(
+            &mut prepared.child,
+            &prepared.log_path,
+            &prepared.header_anchor,
+        );
+        reg.finish_step_spawn(prepared, token_name, runtime, death)
+    });
+    let outcome = outcome.unwrap();
+    let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", outcome.sweep_id));
+    assert!(recorded.contains("arg: /loom:judge 9104"), "{recorded}");
+    assert_eq!(step_span_reason(&signals.spans), vec![("spawned".into(), "ok".into())]);
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
+    cancel_all(&mut reg);
+}
+
+#[test]
+#[serial]
+fn a_judge_step_the_gate_never_asked_the_forge_about_reads_unread() {
+    let dir = tempdir().unwrap();
+    let (mut reg, _) = fixture_registry(dir.path());
+    let (_, signals) = capture(|| reg.spawn_step(&StepSpawnRequest::new(9_105, StepRole::Judge)));
+    cancel_all(&mut reg);
+    assert_eq!(
+        ci_gate_attrs(&signals.spans),
+        vec![
+            ("loom.step.ci_cache_hit".to_string(), "false".to_string()),
+            ("loom.step.ci_check_runs".to_string(), "0".to_string()),
+            ("loom.step.ci_pending_rows".to_string(), "0".to_string()),
+            ("loom.step.ci_settled_red".to_string(), "false".to_string()),
+            ("loom.step.ci_state".to_string(), "unread".to_string()),
+            ("loom.step.ci_statuses".to_string(), "0".to_string()),
+        ]
+    );
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_second_ask_within_the_cache_ttl_is_a_hit_with_the_original_reading() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, _) = judge_spawn_registry(dir.path(), gh);
+    let ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    set_checks(
+        dir.path(),
+        serde_json::json!({"total_count": 1, "check_runs": [
+            {"name": "ci", "status": "completed", "conclusion": "success", "started_at": ago}]}),
+    );
+    std::fs::write(
+        dir.path().join("status.json"),
+        serde_json::json!({"state": "pending", "statuses": [
+            {"state": "pending", "created_at": ago}, {"state": "success", "created_at": ago}]})
+        .to_string(),
+    )
+    .unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let ask = || {
+        capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                &registry,
+                &StepSpawnRequest::new(7, StepRole::Judge),
+            )
+        })
+        .1
+        .spans
+    };
+    assert_eq!(ci_gate_attrs(&ask()), ci_attrs(false, false, 1, 2, 1));
+    assert_eq!(
+        ci_gate_attrs(&ask()),
+        ci_attrs(true, false, 1, 2, 1),
+        "a cache hit carries the original state and counts"
+    );
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(log.matches("check-runs").count(), 1, "CI was read once: {log}");
+    assert_eq!(log.matches("/status").count(), 1, "the status was read once: {log}");
+}
+
+/// The gate holds only young running CI (#15972, the draw's rule): CI
+/// concluded, CI stuck past the 6 h cap, and an unreadable read all answer
+/// `None`, so the step spawns as before — and so does a head whose only
+/// young pending check runs beside a completed failure a Judge can read
+/// mid-run (#15946): its snapshot settles RED and the verdict reads that
+/// job's log through the API, so the step spawns instead of waiting the
+/// sibling out.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn the_judge_spawn_gate_fails_open_like_the_draw() {
+    let ago = |h: i64| (chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339();
+    let running = serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "in_progress",
+        "started_at": ago(1)}]});
+    let job = "https://github.com/acme/widgets/actions/runs/46261570701/job/141612323651";
+    for (why, checks, pr_page, held, state) in [
+        ("CI running at the head", running.clone(), true, true, "young"),
+        (
+            "CI concluded",
+            serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "completed",
+                "started_at": ago(1)}]}),
+            true,
+            false,
+            "settled",
+        ),
+        (
+            "CI stuck past the cap",
+            serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "queued",
+                "started_at": ago(7)}]}),
+            true,
+            false,
+            "stuck",
+        ),
+        ("an unreadable read", running, false, false, "unread"),
+        (
+            "a completed failure beside running CI",
+            serde_json::json!({"total_count": 2, "check_runs": [
+                {"name": "m5a-fast", "status": "completed", "conclusion": "failure", "started_at": ago(1),
+                 "html_url": job, "details_url": job},
+                {"name": "tools", "status": "in_progress", "started_at": ago(1)}]}),
+            true,
+            false,
+            "young",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let (gh, calls) = fake_ci_gh(dir.path());
+        let (reg, _) = judge_spawn_registry(dir.path(), gh.clone());
+        std::fs::write(dir.path().join("checks.json"), checks.to_string()).unwrap();
+        if !pr_page {
+            std::fs::remove_file(dir.path().join("pr.json")).unwrap();
+        }
+        let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
+        let asked = ci_pending_at_spawn(&target, 7);
+        assert_eq!(asked.pending_head().is_some(), held, "{why}: {asked:?}");
+        assert_eq!(asked.head.is_some(), pr_page, "{why}: the head, once resolved, is kept");
+        assert_eq!(asked.facts.state_token(), state, "{why}");
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(log.matches("pulls/7").count(), 1, "{why}: one head read: {log}");
+        drop(reg);
+    }
+}
+
+/// #16721: a head where a context the base branch requires has not
+/// registered is what the Judge's `wait-checks` snapshot reads as pending
+/// (sky130-ble-baseband PR #301: only CodeQL ran, `sim` never did, and 46
+/// Judge steps a day each ended `ci_pending`). The production entrypoint
+/// refuses it before any claim while CI on the head is young, and draws it
+/// once the context registers, once CI began past the 6 h cap, and when the
+/// base's rules cannot be read.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_judge_step_whose_required_context_never_registered_is_refused_then_drawn() {
+    let checks = |name: &str, hours: i64| {
+        let at = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        format!(
+            r#"{{"total_count":1,"check_runs":[{{"name":"{name}","status":"completed","conclusion":"success","started_at":"{at}"}}]}}"#
+        )
+    };
+    let rules = r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"sim"}]}}]"#;
+    let setup = |dir: &Path, checks_json: String, with_rules: bool| {
+        let (gh, calls) = fake_ci_gh(dir);
+        let (reg, record) = judge_spawn_registry(dir, gh.clone());
+        std::fs::write(
+            dir.join("pr.json"),
+            r#"{"number":7,"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"base":{"ref":"main"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("checks.json"), checks_json).unwrap();
+        if with_rules {
+            std::fs::write(dir.join("rules.json"), rules).unwrap();
+        }
+        (gh, calls, reg, record)
+    };
+
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (_, calls, reg, record) = setup(dir.path(), checks("CodeQL", 1), true);
+    let registry = Arc::new(Mutex::new(reg));
+    let (result, signals) = capture(|| {
+        SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
+    });
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("a head missing a required context must not spawn a Judge"),
+    };
+    assert_eq!(refusal.reason, CI_PENDING_REASON);
+    assert!(registry.lock().unwrap().entries.is_empty());
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("rules/branches/main"), "the base's rules were read: {log}");
+    assert!(!log.contains("comments"), "no claim ran: {log}");
+    assert_eq!(
+        ci_gate_attrs(&signals.spans),
+        ci_attrs(false, false, 1, 0, 0),
+        "young with no pending row: a required context that never registered"
+    );
+
+    for (why, checks_json, with_rules) in [
+        ("the context registered", checks("sim", 1), true),
+        ("CI began past the cap", checks("CodeQL", 7), true),
+        ("the rules are unreadable", checks("CodeQL", 1), false),
+    ] {
+        let dir = tempdir().unwrap();
+        let (gh, _, reg, _) = setup(dir.path(), checks_json, with_rules);
+        let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
+        let asked = ci_pending_at_spawn(&target, 7);
+        assert_eq!(asked.pending_head(), None, "{why}: drawn");
+        assert_eq!(asked.head.as_deref(), Some(HEAD), "{why}: the head is kept");
+        assert!(!asked.facts.cache_hit, "{why}: a fresh read");
+        drop(reg);
+    }
+}
+
+/// The refusal's shape: the reason token, and the head abbreviated to 12.
+#[test]
+fn a_running_ci_refusal_names_its_reason_and_head() {
+    let refusal = ci_pending_refusal(7, "0123456789abcdef0123456789abcdef01234567");
+    assert_eq!(refusal.reason, "ci_pending");
+    assert_eq!(
+        refusal.to_string(),
+        "step refused (ci_pending): CI is still running at PR #7's head 0123456789ab (#15972); \
+         the step is drawn once it concludes"
+    );
+    assert_eq!(
+        ci_pending_refusal(7, "abc").detail,
+        "CI is still running at PR #7's head abc (#15972); the step is drawn once it concludes"
+    );
+}
+
 /// The step child's own environment: its lease file (so its leases are
 /// reaped), and the Curator's curation provenance.
 #[test]
+#[serial]
 fn a_step_child_lists_its_leases_and_a_curator_names_its_launch() {
     let root = Path::new("/ws");
     let env = |cmd: &Command, key: &str| {
@@ -173,10 +675,177 @@ fn a_step_child_lists_its_leases_and_a_curator_names_its_launch() {
     assert_eq!(env(&cmd, "LOOM_CURATION_MODEL"), None);
 }
 
+/// #16588: a `champion_merge` step child of a queue-mode, broker-routed
+/// workspace carries its target's slug — and nothing else about the broker —
+/// into its session, so a checkout that cannot see the requirement refuses
+/// before any grant. Another role's child, a direct-mode workspace and one
+/// that never configured a broker carry none, and a stale inherited value is
+/// removed rather than forwarded.
+#[test]
+#[serial]
+fn a_champion_merge_child_carries_its_targets_broker_requirement() {
+    use crate::forge_merge_queue::status_route::BROKER_REQUIRED_ENV;
+    use crate::workspace_registry::REGISTRY_PATH_ENV;
+    let tmp = tempdir().unwrap();
+    // No registered workspace: the checkout vouches for itself.
+    std::env::set_var(REGISTRY_PATH_ENV, tmp.path().join("absent-workspaces.json"));
+    let checkout = |config: &str| {
+        let dir = tempdir().unwrap();
+        crate::test_git_helpers::run(dir.path(), &["init", "-q"]);
+        crate::test_git_helpers::run(
+            dir.path(),
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        std::fs::create_dir(dir.path().join(".loom")).unwrap();
+        std::fs::write(dir.path().join(".loom/config.json"), config).unwrap();
+        dir
+    };
+    let env = |cmd: &Command, key: &str| {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+    };
+    let broker = checkout(
+        r#"{"champion":{"mergeMode":"queue"},"forge":{"mergeQueue":{"statusCommand":["true"]}}}"#,
+    );
+    let mut cmd = Command::new("true");
+    apply_step_env(
+        &mut cmd,
+        broker.path(),
+        "step-champion_merge-7-1",
+        StepRole::ChampionMerge,
+        None,
+        None,
+    );
+    assert_eq!(env(&cmd, BROKER_REQUIRED_ENV).as_deref(), Some("o/r"));
+    assert_eq!(
+        cmd.get_envs()
+            .filter(|(k, _)| k.to_string_lossy().contains("mergeQueue"))
+            .count(),
+        0,
+        "the command's argv is never part of the declaration"
+    );
+    // A stale inherited value never reaches another role's child.
+    let mut cmd = Command::new("true");
+    cmd.env(BROKER_REQUIRED_ENV, "stale/other");
+    apply_step_env(&mut cmd, broker.path(), "step-judge-7-1", StepRole::Judge, None, None);
+    assert_eq!(env(&cmd, BROKER_REQUIRED_ENV), None);
+    for config in [
+        r#"{"champion":{"mergeMode":"direct"},"forge":{"mergeQueue":{"statusCommand":["true"]}}}"#,
+        r#"{"champion":{"mergeMode":"queue"}}"#,
+    ] {
+        let plain = checkout(config);
+        let mut cmd = Command::new("true");
+        apply_step_env(
+            &mut cmd,
+            plain.path(),
+            "step-champion_merge-7-1",
+            StepRole::ChampionMerge,
+            None,
+            None,
+        );
+        assert_eq!(env(&cmd, BROKER_REQUIRED_ENV), None, "{config}");
+    }
+    std::env::remove_var(REGISTRY_PATH_ENV);
+}
+
+/// #16588: a `champion_merge` launch whose target requires the host's status
+/// broker prepares no private clone — `contain` refuses with the broker
+/// obligation — and a walk left with no host-checkout runtime refuses the
+/// step `broker_unavailable`, never a generic `runtime_rejected`.
+#[test]
+fn a_broker_required_champion_merge_launch_refuses_containment_and_types_its_refusal() {
+    use crate::forge_merge_queue::status_route::{
+        BROKER_UNAVAILABLE_REASON, HOST_BROKER_CONTAINMENT_NOTE,
+    };
+    use crate::runtime_admission::{RuntimeRejection, RuntimeSource, CONTAINMENT_SATISFIES};
+    use crate::runtime_preference::ContainmentPreparer;
+    use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
+
+    let rejection = RuntimeRejection {
+        role: "champion".into(),
+        runtime: "codex".into(),
+        source: RuntimeSource::Preference,
+        unmet_capabilities: vec![CONTAINMENT_SATISFIES.into()],
+        reason: "unmet capabilities: worktreeIsolation".into(),
+        exhausted_summary_line: None,
+    };
+    assert!(rejection.containment_eligible());
+    let mut preparer = Preparer::new(
+        Path::new("/ws"),
+        JobKind::Role,
+        None,
+        "step-champion_merge-x".into(),
+        Box::new(|_, _| None),
+    );
+    preparer.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
+    let refused = preparer
+        .contain("champion", None, None, rejection.clone())
+        .unwrap_err();
+    assert!(
+        refused
+            .refusal_line()
+            .contains(HOST_BROKER_CONTAINMENT_NOTE),
+        "{refused}"
+    );
+    assert_eq!(refused.unmet_capabilities, vec![CONTAINMENT_SATISFIES]);
+    assert!(preparer.take().is_none(), "no private clone was prepared");
+    assert_eq!(launch_refusal(&refused, Some("o/r")).reason, BROKER_UNAVAILABLE_REASON);
+    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, Some("o/r")).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&refused, Some("o/r")).detail, refused.refusal_line());
+}
+
 #[test]
 fn a_pool_or_runtime_gate_refuses_with_its_own_reason() {
     assert_eq!(refusal_of(&RoleTickOutcome::NoTokenPool).reason, "no_token_pool");
     assert_eq!(refusal_of(&RoleTickOutcome::Failure("x".into())).reason, "admission_refused");
+}
+
+/// #14026 acceptance criterion 3, at the refusal boundary: a preference-path
+/// exhaustion longer than the marker's 160-char cap reaches the step refusal
+/// — the text `begin_step_spawn` logs after its `sweep_registry:` prefix —
+/// as ONE line carrying the full untruncated reason, never the multi-line
+/// operator diagnostic.
+#[test]
+fn a_runtime_rejected_refusal_carries_the_one_line_candidate_rendering() {
+    let obligation = "owned account lease plus durable workspace preparation for model \
+                      claude/sonnet on profile zai-metered is still outstanding (#13916)";
+    let rejection = crate::runtime_admission::RuntimeRejection {
+        role: "curator".into(),
+        runtime: String::new(),
+        source: crate::runtime_admission::RuntimeSource::Preference,
+        unmet_capabilities: vec![],
+        reason: format!(
+            "No runtime in the preference list can serve role \"curator\" right now\n  \
+             codex -> not-admitted(unmet capabilities: worktreeIsolation; {obligation})"
+        ),
+        exhausted_summary_line: Some(
+            format!(
+                "runtime_rejected role=curator: codex -> not-admitted(unmet capabilities: \
+             worktreeIsolation; {obligation})"
+            )
+            .into_boxed_str(),
+        ),
+    };
+    let refusal = refusal_of(&RoleTickOutcome::RuntimeRejected(rejection));
+    assert_eq!(refusal.reason, "runtime_rejected");
+    assert!(!refusal.detail.contains('\n'), "one line: {}", refusal.detail);
+    assert!(refusal.detail.contains(obligation), "{}", refusal.detail);
+    assert!(!refusal.detail.contains('\u{2026}'), "{}", refusal.detail);
+    // A rejection without the one-line rendering (the static path) falls back
+    // to its own reason, byte-identical to the pre-#14026 refusal text.
+    let static_rejection = crate::runtime_admission::RuntimeRejection {
+        role: "builder".into(),
+        runtime: "codex".into(),
+        source: crate::runtime_admission::RuntimeSource::RoleConfig,
+        unmet_capabilities: vec!["worktreeIsolation".into()],
+        reason: "unmet capabilities: worktreeIsolation".into(),
+        exhausted_summary_line: None,
+    };
+    let refusal = refusal_of(&RoleTickOutcome::RuntimeRejected(static_rejection));
+    assert_eq!(refusal.detail, "unmet capabilities: worktreeIsolation");
 }
 
 // ---- B1: the claim --------------------------------------------------------
@@ -186,15 +855,67 @@ fn a_pool_or_runtime_gate_refuses_with_its_own_reason() {
 #[test]
 fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
     let root = Path::new("/ws");
-    let args = claim_args(root, 42, StepRole::ChampionPromote, "step-champion_promote-42-1", None);
+    let args = claim_args(
+        root,
+        42,
+        StepRole::ChampionPromote,
+        "step-champion_promote-42-1",
+        None,
+        Some("codex"),
+    );
+    // #16709: only a Judge step's lease records the admitted runtime.
     assert_eq!(
         args.join(" "),
         "lease pr claim 42 --role champion --step champion_promote --sweep-id \
          step-champion_promote-42-1 --workspace /ws"
     );
-    let renew = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some(777));
+    let renew = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some(777), Some("codex"));
     assert!(renew.join(" ").starts_with("lease pr attach 42 "), "renew-only");
     assert!(renew.join(" ").contains("--watch-pid 777"));
+    assert!(renew.join(" ").contains("--runtime codex"), "the renewal keeps the runtime");
+    let pre = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", None, Some("claude"));
+    assert_eq!(
+        pre.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         claude --workspace /ws"
+    );
+}
+
+/// #16709: an independent second-review Judge step refuses a launch on a
+/// runtime that already approved the head, and one with no admitted runtime.
+#[test]
+fn a_second_review_refuses_an_excluded_runtime() {
+    use crate::runtime_preference::DispatchAdmission;
+    let launch = |runtime: Option<&str>| StepLaunch {
+        admission: DispatchAdmission {
+            admitted: runtime.map(|r| crate::runtime_admission::ResolvedRuntime {
+                role: "judge".into(),
+                runtime: r.into(),
+                source: crate::runtime_admission::RuntimeSource::Preference,
+                adapter: std::path::PathBuf::from("/adapter"),
+                role_manifest: std::path::PathBuf::from("/role.json"),
+                runtime_manifest: std::path::PathBuf::from("/runtime.json"),
+                suggested_worker_type: None,
+                preference: None,
+                execution: None,
+            }),
+            ..DispatchAdmission::none()
+        },
+        model: None,
+        effort: None,
+        model_configured: None,
+        model_fallback: None,
+        profile_model: None,
+        selection: None,
+        escalation: None,
+    };
+    let mut req = StepSpawnRequest::new(7, StepRole::Judge);
+    assert!(super::excluded_runtime_refusal(&req, &launch(Some("claude"))).is_none());
+    req.exclude_runtimes = vec!["claude".into()];
+    let r = super::excluded_runtime_refusal(&req, &launch(Some("claude"))).unwrap();
+    assert_eq!(r.reason, "runtime_excluded");
+    assert!(super::excluded_runtime_refusal(&req, &launch(Some("codex"))).is_none());
+    assert!(super::excluded_runtime_refusal(&req, &launch(None)).is_some());
 }
 
 #[test]
@@ -288,27 +1009,18 @@ fn a_step_past_its_timeout_is_reaped_and_its_claim_restored() {
         reg.entries.insert(
             id.clone(),
             SweepInfo {
-                sweep_id: id.clone(),
-                kind: SweepKind::Step {
-                    item,
-                    role: StepRole::Judge,
-                },
-                pid,
                 pgid: Some(pid),
-                token_name: "unknown".into(),
                 runtime: "claude".into(),
-                runtime_source: None,
-                log_path: reg.compute_step_log_path(item, StepRole::Judge),
-                idempotency_key: None,
                 started_at: Utc::now() - chrono::Duration::from_std(age).unwrap(),
-                state: SweepState::Running,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                repo: None,
-                overflow: false,
+                ..SweepInfo::test_fixture(
+                    id.clone(),
+                    SweepKind::Step {
+                        item,
+                        role: StepRole::Judge,
+                    },
+                    pid,
+                    reg.compute_step_log_path(item, StepRole::Judge),
+                )
             },
         );
         (id, pid)
@@ -356,6 +1068,71 @@ fn an_outcome_line_parses_and_the_prompts_template_does_not() {
     .is_none());
 }
 
+/// #14168: the three framings runtimes put on the line — bare, backticked,
+/// inside a JSON text event (the wrapper's `"}` or literal `\n` escape
+/// glued to the last token) — parse to the identical `StepOutcomeLine`.
+#[test]
+fn the_three_outcome_line_framings_parse_identically() {
+    let expected = StepOutcomeLine {
+        role: "judge".into(),
+        target: 7,
+        class: StepOutcomeClass::Verdict,
+        reason: "ci_pending".into(),
+    };
+    let bare = "LOOM_STEP_OUTCOME role=judge target=7 class=verdict reason=ci-pending";
+    let backticked = "`LOOM_STEP_OUTCOME role=judge target=7 class=`verdict` reason=`ci-pending`";
+    let json_event = concat!(
+        r#"{"type":"text","text":"LOOM_STEP_OUTCOME role=judge target=7 "#,
+        r#"class=verdict reason=ci-pending\n"}"#,
+    );
+    for (framing, raw) in [
+        ("bare", bare),
+        ("backticked", backticked),
+        ("json-text-event", json_event),
+    ] {
+        assert_eq!(parse_outcome_line(raw).unwrap(), expected, "{framing}");
+    }
+    // A quoted value inside the JSON framing ends at its closing quote, and
+    // the JSON keys around it never read as outcome fields.
+    let quoted = r#"{"role":"assistant","text":"LOOM_STEP_OUTCOME role=judge target=7 class=verdict reason=ci-pending"}"#;
+    assert_eq!(parse_outcome_line(quoted).unwrap(), expected);
+}
+
+/// #14168: a recorded `reason` is the reason as written (its `-` folded),
+/// truncated to a fixed bound so a runaway line cannot pin an unbounded
+/// attribute value.
+#[test]
+fn a_reason_is_recorded_bounded() {
+    let long = "r".repeat(500);
+    let line = parse_outcome_line(&format!(
+        "LOOM_STEP_OUTCOME role=judge target=1 class=noop reason={long}"
+    ))
+    .unwrap();
+    assert_eq!(line.reason.chars().count(), 64);
+    assert!(line.reason.chars().all(|c| c == 'r'));
+    let short =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=1 class=noop reason=ci-pending")
+            .unwrap();
+    assert_eq!(short.reason, "ci_pending", "as written, folded");
+}
+
+/// #14168: an unknown class is not a parseable line, so the step records
+/// `none` — the countable no-outcome value — on the span and the record.
+#[test]
+fn an_unknown_class_yields_none() {
+    assert!(
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=1 class=banana reason=x").is_none()
+    );
+    assert_eq!(step_outcome_projection(None), ("none".to_string(), String::new()));
+    assert_eq!(
+        step_outcome_projection(Some(
+            &parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=1 class=noop reason=x")
+                .unwrap()
+        )),
+        ("noop".to_string(), "x".to_string())
+    );
+}
+
 /// #12541: a Champion step writes only its `CHAMPION-STEP` line, so the
 /// captain release takes that line's class, not `failed`.
 #[test]
@@ -378,6 +1155,21 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
         std::fs::write(&log, body).unwrap();
         assert_eq!(release_class_fallback(&log, "s-1", role, 7), class, "{outcome}");
     }
+    // #16588: the typed placement stop releases as its own neutral outcome,
+    // never the `ci_wait` a bare `requeued` reads as nor a ladder-climbing
+    // `noop`.
+    for outcome in ["requeued", "skipped"] {
+        let body = format!(
+            "{}CHAMPION-STEP mode=pr item=7 outcome={outcome} reason=broker_unavailable\n",
+            header("s-1")
+        );
+        std::fs::write(&log, body).unwrap();
+        assert_eq!(
+            release_class_fallback(&log, "s-1", role, 7),
+            crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME,
+            "{outcome}"
+        );
+    }
     // Another item's line, an earlier run's line, or no line: `failed`.
     let other = format!("{}CHAMPION-STEP mode=pr item=8 outcome=merged\n", header("s-1"));
     std::fs::write(&log, other).unwrap();
@@ -392,6 +1184,159 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
     assert_eq!(release_class_fallback(&dir.path().join("none.log"), "s-1", role, 7), "failed");
 }
 
+/// #16720: the section outcome the release and the span close share. A
+/// stop's gate is bounded; a non-stop, a placement stop and every
+/// unreadable shape carry none, and a missing line is `None`, never a
+/// fabricated `failed`.
+#[test]
+fn a_champion_section_outcome_carries_its_bounded_gate() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let header = "==== loom-daemon dispatch: t sweep_id=s-1 item=7 step=champion_merge ====\n";
+    let read = |body: &str| {
+        std::fs::write(&log, format!("{header}{body}")).unwrap();
+        section_outcome(&log, "s-1", StepRole::ChampionMerge, 7)
+            .map(|o| (o.outcome.class.as_str(), o.outcome.reason, o.gate))
+    };
+    let some = |class, reason: &str, gate: Option<&str>| {
+        Some((class, reason.to_string(), gate.map(str::to_string)))
+    };
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=merged\n"),
+        some("verdict", "merged", None)
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7\n"),
+        some("noop", "requeued", Some("merge_rc7"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=ci_pending\n"),
+        some("noop", "skipped", Some("ci_pending"))
+    );
+    // Free text from the line never reaches the gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=whatever_you_like\n"),
+        some("noop", "skipped", Some("unspecified"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued\n"),
+        some("noop", "requeued", Some("unspecified"))
+    );
+    // The placement stop's reason already is its gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=broker_unavailable\n"),
+        some("noop", "broker_unavailable", None)
+    );
+    // A runtime's JSON text event wraps the line; the prefix is still found.
+    assert_eq!(
+        read("{\"type\":\"text\",\"text\":\"CHAMPION-STEP mode=pr item=7 outcome=held\"}\n"),
+        some("noop", "held", None)
+    );
+    for not_this_step in [
+        "CHAMPION-STEP mode=pr item=8 outcome=merged\n",
+        "CHAMPION-STEP mode=issue item=7 outcome=promoted\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=banana\n",
+        "",
+    ] {
+        assert_eq!(read(not_this_step), None, "{not_this_step:?}");
+        assert_eq!(section_release_class(None), "failed");
+    }
+    // A headerless log has no section of this sweep.
+    std::fs::write(&log, "CHAMPION-STEP mode=pr item=7 outcome=merged\n").unwrap();
+    assert_eq!(section_outcome(&log, "s-1", StepRole::ChampionMerge, 7), None);
+    // An issue-mode Champion step reads its own mode.
+    std::fs::write(
+        &log,
+        "==== loom-daemon dispatch: t sweep_id=s-1 item=8 step=champion_promote ====\n\
+         CHAMPION-STEP mode=issue item=8 outcome=promoted\n",
+    )
+    .unwrap();
+    let promoted = section_outcome(&log, "s-1", StepRole::ChampionPromote, 8).unwrap();
+    assert_eq!(
+        (promoted.outcome.class.as_str(), promoted.outcome.reason.as_str(), promoted.gate),
+        ("verdict", "promoted", None)
+    );
+}
+
+/// #14874: the release fallback reads only the requested dispatch's own
+/// section. A `requeued` line of a later dispatch is not this step's
+/// `ci_wait`; a requested section that wrote no line releases `failed`, and
+/// so does a sweep the log's headers do not name.
+#[test]
+fn the_release_fallback_reads_only_the_requested_dispatchs_section() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let header = |id: &str| {
+        format!("==== loom-daemon dispatch: t sweep_id={id} item=7 step=champion_merge ====\n")
+    };
+    let role = StepRole::ChampionMerge;
+    std::fs::write(
+        &log,
+        format!(
+            "{}CHAMPION-STEP mode=pr item=7 outcome=merged\n\
+             {}CHAMPION-STEP mode=pr item=7 outcome=requeued\n",
+            header("c-7-1"),
+            header("c-7-2"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(release_class_fallback(&log, "c-7-1", role, 7), "verdict");
+    assert_eq!(release_class_fallback(&log, "c-7-2", role, 7), "ci_wait");
+    // The `requeued` line only in the later dispatch, the requested section
+    // empty: not this step's `ci_wait` — `failed`, the no-line release.
+    std::fs::write(
+        &log,
+        format!(
+            "{}{}CHAMPION-STEP mode=pr item=7 outcome=requeued\n",
+            header("c-7-1"),
+            header("c-7-2"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(release_class_fallback(&log, "c-7-1", role, 7), "failed");
+    assert_eq!(release_class_fallback(&log, "c-7-3", role, 7), "failed");
+}
+
+/// #15818: a Builder step that concluded with its `.no-changes-needed`
+/// marker alone wrote no line. The captain is told `noop`, so however fast
+/// the pass was it is never a `fast_fail` on the fleet-wide streak (#13919);
+/// every other lineless step releases what its log gives.
+#[test]
+fn a_marker_only_builder_releases_noop_to_the_captain() {
+    assert_eq!(unlined_release_class(true, "failed"), "noop");
+    assert_eq!(unlined_release_class(false, "failed"), "failed");
+    assert_eq!(unlined_release_class(false, "ci_wait"), "ci_wait");
+    let fast = std::time::Duration::from_secs(40);
+    let captain =
+        |class| super::capture::fast_fail_release_class(StepRole::Builder, class, None, fast, 60);
+    assert_eq!(captain(unlined_release_class(true, "failed")), "noop");
+    assert_eq!(
+        captain(unlined_release_class(false, "failed")),
+        crate::fleet_dispatch::table::FAST_FAIL_OUTCOME
+    );
+}
+
+/// #14874 + #14168: a bare, backticked and JSON-framed current-dispatch
+/// outcome line all reach trace capture with the same class and reason.
+#[test]
+fn wrapped_outcome_lines_read_through_capture() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let header = "==== loom-daemon dispatch: t sweep_id=j-2-1 item=2 step=judge ====\n";
+    for line in [
+        "LOOM_STEP_OUTCOME role=judge target=2 class=noop reason=ci-pending",
+        "`LOOM_STEP_OUTCOME role=judge target=2 class=noop reason=ci_pending`",
+        "{\"type\":\"text\",\"text\":\"LOOM_STEP_OUTCOME role=judge target=2 class=noop \
+         reason=ci_pending\\n\"}",
+    ] {
+        std::fs::write(&log, format!("{header}{line}\n")).unwrap();
+        let read = read_outcome_line(&log, "j-2-1", StepRole::Judge, 2)
+            .unwrap_or_else(|| panic!("no line read: {line}"));
+        assert_eq!(read.class, StepOutcomeClass::Noop, "{line}");
+        assert_eq!(read.reason, "ci_pending", "{line}");
+    }
+}
+
 #[test]
 fn the_outcome_line_is_read_after_this_steps_own_header_only() {
     let dir = tempdir().unwrap();
@@ -404,13 +1349,301 @@ fn the_outcome_line_is_read_after_this_steps_own_header_only() {
          LOOM_STEP_OUTCOME role=judge target=4 class=noop reason=already_judged\n",
     )
     .unwrap();
-    assert_eq!(read_outcome_line(&log, "step-judge-4-2").unwrap().class, StepOutcomeClass::Noop);
-    assert_eq!(
-        read_outcome_line(&log, "step-judge-4-1").unwrap().class,
-        StepOutcomeClass::Noop,
-        "the earlier run's anchor reads to the end of the log"
+    let read = |id: &str| read_outcome_line(&log, id, StepRole::Judge, 4);
+    assert_eq!(read("step-judge-4-2").unwrap().class, StepOutcomeClass::Noop);
+    // #14874: the earlier run's own dispatch section bounds its read — a
+    // later dispatch's result for the same item is not its (this was the
+    // defect: the earlier sweep read the later `noop`).
+    assert_eq!(read("step-judge-4-1").unwrap().class, StepOutcomeClass::Failed);
+    assert!(read("step-judge-4-3").is_none());
+}
+
+/// #14874: trace capture takes only its own dispatch's section — bounded by
+/// the next dispatch header, its `sweep_id` matched as a complete field (an
+/// id that is a prefix of another's is not a match), never a transcript
+/// mention of one — and within it the last line naming this step's role and
+/// item.
+#[test]
+fn trace_capture_reads_only_its_own_dispatch_and_target() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    std::fs::write(
+        &log,
+        "==== loom-daemon dispatch: t sweep_id=judge-9-1 item=9 step=judge ====\n\
+         LOOM_STEP_OUTCOME role=judge target=9 class=failed reason=crash\n\
+         ==== loom-daemon dispatch: t sweep_id=judge-9-2 item=9 step=judge ====\n\
+         the transcript mentions sweep_id=judge-9-2 scheduling a rerun\n\
+         LOOM_STEP_OUTCOME role=curator target=9 class=verdict reason=curated\n\
+         LOOM_STEP_OUTCOME role=judge target=8 class=verdict reason=reviewed\n\
+         LOOM_STEP_OUTCOME role=judge target=9 class=refused reason=claimed\n\
+         ==== loom-daemon dispatch: t sweep_id=judge-9-21 item=9 step=judge ====\n\
+         LOOM_STEP_OUTCOME role=judge target=9 class=noop reason=already_judged\n",
+    )
+    .unwrap();
+    // The requested section's own last matching line: the mention of
+    // `sweep_id=judge-9-2` in the transcript is not a header, the lines for
+    // another role or target are not this step's, and the later dispatch's
+    // `noop` is beyond the section bound.
+    let line = read_outcome_line(&log, "judge-9-2", StepRole::Judge, 9).unwrap();
+    assert_eq!((line.class.as_str(), line.reason.as_str()), ("refused", "claimed"));
+    // `judge-9-2` is a prefix of `judge-9-21`: each reads its own section.
+    let later = read_outcome_line(&log, "judge-9-21", StepRole::Judge, 9).unwrap();
+    assert_eq!(later.reason, "already_judged");
+    assert!(read_outcome_line(&log, "judge-9-3", StepRole::Judge, 9).is_none());
+}
+
+#[test]
+fn a_launch_rejection_is_spent_only_on_a_genuine_exit_78_without_a_line() {
+    let reported = Some("preflight_role_admission");
+    let end = StepEnd::Exited(Some(78));
+    assert_eq!(launch_rejection_of(end, None, reported), reported);
+    let line =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=builder target=2 class=failed reason=no_pr");
+    assert_eq!(launch_rejection_of(end, line.as_ref(), reported), None);
+    assert_eq!(launch_rejection_of(end, None, None), None);
+    for other in [
+        StepEnd::TimedOut,
+        StepEnd::Cancelled,
+        StepEnd::Exited(None),
+        StepEnd::Exited(Some(1)),
+    ] {
+        assert_eq!(launch_rejection_of(other, None, reported), None);
+    }
+}
+
+/// #14951: each way a Judge step ends without ever reaching the model reaps
+/// with a reason that writes no no-verdict record; a Judge that ran and ended
+/// without a verdict still records (`exited`, `timeout`). #16163: a step
+/// whose seat's sandbox refused every tool call is one of them — it exited 0
+/// having reviewed nothing, which the captain release (#14506) and the ledger
+/// (#14455) already charge the item nothing for. #16599: so does a step its
+/// provider ended on a rate limit, before any model step or after one — the
+/// run died on the provider, not on the PR — reaping under its own token.
+#[test]
+fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
+    use crate::cli::pr_lease::backstop::reaped_release_fields;
+    use crate::cli::pr_lease::Role;
+    use crate::pr_lease_reap::{
+        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED,
+        REASON_SANDBOX_UNAVAILABLE, REASON_TIMEOUT,
+    };
+    use crate::step_dispatch::outcome_ledger::{self, SANDBOX_UNAVAILABLE};
+    use std::time::Duration;
+
+    let window = Duration::from_secs(120);
+    let fast = Duration::from_secs(1);
+    let slow = Duration::from_secs(900);
+    let exit78 = StepEnd::Exited(Some(78));
+    let line = parse_outcome_line(
+        "LOOM_STEP_OUTCOME role=judge target=7 class=noop reason=already_judged",
     );
-    assert!(read_outcome_line(&log, "step-judge-4-3").is_none());
+    // The line `end_step` synthesizes for a sandbox refusal.
+    let refused = parse_outcome_line(&format!(
+        "LOOM_STEP_OUTCOME role=judge target=7 class=failed reason={SANDBOX_UNAVAILABLE}"
+    ));
+
+    // The reap reason `end_step` picks, as it picks it.
+    let reason = |end, line, typed, refusal, sandbox, ran_for| {
+        never_started_reason(end, line, typed, refusal, sandbox, ran_for, window).unwrap_or(
+            match end {
+                StepEnd::TimedOut => REASON_TIMEOUT,
+                StepEnd::Cancelled => "cancelled",
+                StepEnd::Exited(_) => "exited",
+            },
+        )
+    };
+    let state = || {
+        Some((
+            true,
+            "3".repeat(40),
+            vec![
+                "loom:review-requested".to_string(),
+                "loom:reviewing".to_string(),
+            ],
+        ))
+    };
+    let recorded =
+        |reason: &str| !reaped_release_fields(Role::Judge, state(), reason, None).is_empty();
+
+    // A typed rejection (exit 78 + the launcher's report), however long it took.
+    assert_eq!(reason(exit78, None, true, None, false, slow), REASON_LAUNCH_REJECTED);
+    // Codex hook trust / empty Claude pool: a spawn script's own `exit 78`,
+    // untyped, inside the window (the incident's sub-second exits).
+    assert_eq!(reason(exit78, None, false, None, false, fast), REASON_LAUNCH_REJECTED);
+    // A provider-exhausted run, whatever its exit.
+    assert_eq!(
+        reason(
+            StepEnd::Exited(Some(1)),
+            None,
+            false,
+            Some(ProviderRefusal::Exhausted),
+            false,
+            slow
+        ),
+        REASON_PROVIDER_EXHAUSTED
+    );
+    // Typed rejection wins over exhaustion.
+    assert_eq!(
+        reason(exit78, None, true, Some(ProviderRefusal::Exhausted), false, fast),
+        REASON_LAUNCH_REJECTED
+    );
+    // #16163: a sandbox refusal, exit 0 with the synthesized line. The token
+    // is the ledger's, and its reap records nothing.
+    assert_eq!(
+        reason(StepEnd::Exited(Some(0)), refused.as_ref(), false, None, true, fast),
+        REASON_SANDBOX_UNAVAILABLE
+    );
+    assert_eq!(REASON_SANDBOX_UNAVAILABLE, SANDBOX_UNAVAILABLE);
+    // A typed rejection or an exhausted seat still wins over the sandbox.
+    assert_eq!(reason(exit78, None, true, None, true, slow), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, false, None, true, fast), REASON_LAUNCH_REJECTED);
+    assert_eq!(
+        reason(
+            StepEnd::Exited(Some(1)),
+            None,
+            false,
+            Some(ProviderRefusal::Exhausted),
+            true,
+            slow
+        ),
+        REASON_PROVIDER_EXHAUSTED
+    );
+    // #16599: a launch that ended on a rate limit the harness never recovered
+    // from — before any model step, or after one that made edits — reaps as
+    // `rate_limited`, its own token (never `launch_rejected`: the step may
+    // well have started work), and records nothing either: the provider, not
+    // the PR, ended the run. It ranks exactly like an exhausted seat.
+    use ProviderRefusal::RateLimited;
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), None, false, Some(RateLimited), false, fast),
+        REASON_RATE_LIMITED
+    );
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), None, false, Some(RateLimited), false, slow),
+        REASON_RATE_LIMITED
+    );
+    assert_eq!(REASON_RATE_LIMITED, outcome_ledger::RATE_LIMITED);
+    assert_eq!(
+        reason(exit78, None, true, Some(RateLimited), false, fast),
+        REASON_LAUNCH_REJECTED
+    );
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), None, false, Some(RateLimited), true, slow),
+        REASON_RATE_LIMITED
+    );
+    assert_eq!(
+        reason(StepEnd::TimedOut, None, false, Some(RateLimited), false, slow),
+        REASON_TIMEOUT
+    );
+    assert_eq!(
+        reason(StepEnd::Cancelled, None, false, Some(RateLimited), false, fast),
+        "cancelled"
+    );
+    for r in [
+        REASON_LAUNCH_REJECTED,
+        REASON_PROVIDER_EXHAUSTED,
+        REASON_RATE_LIMITED,
+        REASON_SANDBOX_UNAVAILABLE,
+    ] {
+        assert!(!recorded(r), "{r} must not stamp a record");
+    }
+
+    // A Judge that ran stays bounded: a late exit 78, an exit 78 that wrote a
+    // line, any other fast exit, a timeout (even a flagged one) and a cancel.
+    assert_eq!(reason(exit78, None, false, None, false, slow), "exited");
+    assert_eq!(reason(exit78, line.as_ref(), false, None, false, fast), "exited");
+    assert_eq!(reason(StepEnd::Exited(Some(1)), None, false, None, false, fast), "exited");
+    assert_eq!(reason(StepEnd::Exited(Some(0)), None, false, None, false, fast), "exited");
+    assert_eq!(
+        reason(StepEnd::TimedOut, None, false, Some(ProviderRefusal::Exhausted), false, slow),
+        REASON_TIMEOUT
+    );
+    assert_eq!(
+        reason(StepEnd::Cancelled, None, true, Some(ProviderRefusal::Exhausted), false, fast),
+        "cancelled"
+    );
+    // A sandbox flag never rewrites a timeout or a cancel: those spent the
+    // ceiling or were the operator's act, and still record.
+    assert_eq!(reason(StepEnd::TimedOut, None, false, None, true, slow), REASON_TIMEOUT);
+    assert_eq!(reason(StepEnd::Cancelled, None, false, None, true, fast), "cancelled");
+    for r in ["exited", REASON_TIMEOUT] {
+        assert!(recorded(r), "{r} must still stamp a record");
+    }
+}
+
+#[test]
+fn a_sandbox_unavailable_terminal_record_is_read_from_this_steps_own_region() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let record = |category: &str| {
+        format!(
+            "# LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-4 category={category} \
+             exit_code=0 model=none\n"
+        )
+    };
+    let header =
+        |id: &str| format!("==== loom-daemon dispatch: t sweep_id={id} item=4 step=curator ====\n");
+    std::fs::write(
+        &log,
+        format!(
+            "{}{}{}{}",
+            header("step-curator-4-1"),
+            record("SANDBOX_UNAVAILABLE"),
+            header("step-curator-4-2"),
+            record("SUCCESS")
+        ),
+    )
+    .unwrap();
+    assert!(!sandbox_unavailable_in(&log, "step-curator-4-2"));
+    assert!(sandbox_unavailable_in(&log, "step-curator-4-1"));
+
+    // A prefix match or a transcript mention of the earlier id cannot lend
+    // it the next dispatch's refusal.
+    std::fs::write(
+        &log,
+        format!(
+            "{}{}sweep_id=step-curator-4-1\n{}",
+            header("step-curator-4-1"),
+            header("step-curator-4-10"),
+            record("SANDBOX_UNAVAILABLE")
+        ),
+    )
+    .unwrap();
+    assert!(!sandbox_unavailable_in(&log, "step-curator-4-1"));
+    assert!(sandbox_unavailable_in(&log, "step-curator-4-10"));
+    // Prose about a sandbox with no record is no verdict, and neither is an
+    // unreadable log.
+    std::fs::write(
+        &log,
+        format!(
+            "{}bwrap: No permissions to create a new namespace\n",
+            header("step-curator-4-1")
+        ),
+    )
+    .unwrap();
+    assert!(!sandbox_unavailable_in(&log, "step-curator-4-1"));
+    assert!(!sandbox_unavailable_in(&dir.path().join("none.log"), "step-curator-4-1"));
+}
+
+#[test]
+fn a_typed_launcher_receipt_skips_the_sandbox_fallback() {
+    let reported = Some("preflight_role_admission");
+    let rejected = StepEnd::Exited(Some(78));
+    let typed = step_exit_evidence(rejected, None, reported, || {
+        panic!("an authoritative launcher report must skip the terminal fallback")
+    });
+    assert_eq!(typed, (reported, false));
+
+    let clean_exit = StepEnd::Exited(Some(0));
+    assert_eq!(step_exit_evidence(clean_exit, None, reported, || true), (None, true));
+
+    let recorded = StepOutcomeLine {
+        role: "curator".into(),
+        target: 2,
+        class: StepOutcomeClass::Noop,
+        reason: "no_changes".into(),
+    };
+    assert_eq!(step_exit_evidence(rejected, Some(&recorded), reported, || false), (None, false));
 }
 
 #[test]
@@ -463,13 +1696,13 @@ fn a_builder_that_opens_no_pr_reports_no_pr_with_its_reason() {
         RoleTickOutcome::Failure("no_pr: ci_pending".to_string())
     );
     let class = |line: Option<&_>| {
-        step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), line, false)
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), line, None)
             .map(|f| f.class().to_string())
     };
     assert_eq!(class(noop.as_ref()).as_deref(), Some("step-no-pr"));
     assert_eq!(class(None).as_deref(), Some("step-no-outcome-line"));
     assert_eq!(
-        step_failure(StepRole::Judge, StepEnd::Exited(Some(0)), noop.as_ref(), false)
+        step_failure(StepRole::Judge, StepEnd::Exited(Some(0)), noop.as_ref(), None)
             .map(|f| f.class().to_string()),
         None
     );
@@ -482,9 +1715,8 @@ fn a_failed_steps_end_maps_to_its_own_class() {
     let noop = parse_outcome_line("LOOM_STEP_OUTCOME role=c target=1 class=noop reason=x");
     let failed = parse_outcome_line("LOOM_STEP_OUTCOME role=c target=1 class=failed reason=a b");
     let judge = StepRole::Judge;
-    let class = |end, line: Option<&_>| {
-        step_failure(judge, end, line, false).map(|f| f.class().to_string())
-    };
+    let class =
+        |end, line: Option<&_>| step_failure(judge, end, line, None).map(|f| f.class().to_string());
     assert_eq!(class(StepEnd::TimedOut, noop.as_ref()).as_deref(), Some("step-timed-out"));
     assert_eq!(class(StepEnd::Cancelled, None).as_deref(), Some("step-cancelled"));
     assert_eq!(
@@ -493,7 +1725,7 @@ fn a_failed_steps_end_maps_to_its_own_class() {
     );
     assert_eq!(class(StepEnd::Exited(Some(7)), None).as_deref(), Some("step-exit-nonzero"));
     assert_eq!(
-        step_failure(judge, StepEnd::Exited(Some(7)), None, false)
+        step_failure(judge, StepEnd::Exited(Some(7)), None, None)
             .unwrap()
             .exit_code(),
         Some(7)
@@ -511,7 +1743,7 @@ fn a_failed_steps_end_maps_to_its_own_class() {
         ] {
             for line in [None, noop.as_ref(), failed.as_ref()] {
                 assert_eq!(
-                    step_failure(role, end, line, false).is_some(),
+                    step_failure(role, end, line, None).is_some(),
                     matches!(tick_outcome(role, end, line), RoleTickOutcome::Failure(_)),
                     "{role:?} {end:?} {line:?}"
                 );
@@ -523,59 +1755,142 @@ fn a_failed_steps_end_maps_to_its_own_class() {
 /// #13966: a step whose provider feedback said its api-key seat was
 /// exhausted carries the exhaustion class instead of its exit shape — the
 /// launch never had a working credential — but a cancelled step keeps the
-/// operator's own class, and a successful end stays successful.
+/// operator's own class, and a successful end stays successful. #16599: a
+/// step whose launch ended on a rate limit carries `step-rate-limited`, with
+/// the same precedence.
 #[test]
 fn a_provider_exhausted_step_carries_the_exhaustion_class() {
-    let class = |exhausted, end, line: Option<&_>| {
-        step_failure(StepRole::Builder, end, line, exhausted).map(|f| f.class().to_string())
+    use ProviderRefusal::{Exhausted, RateLimited};
+    let class = |refusal, end, line: Option<&_>| {
+        step_failure(StepRole::Builder, end, line, refusal).map(|f| f.class().to_string())
     };
     assert_eq!(
-        class(true, StepEnd::Exited(Some(1)), None).as_deref(),
+        class(Some(Exhausted), StepEnd::Exited(Some(1)), None).as_deref(),
         Some("step-provider-exhausted")
+    );
+    assert_eq!(
+        class(Some(RateLimited), StepEnd::Exited(Some(1)), None).as_deref(),
+        Some("step-rate-limited")
     );
     // The exit code still rides `exit_code`, never the class.
     assert_eq!(
-        step_failure(StepRole::Builder, StepEnd::Exited(Some(1)), None, true)
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(1)), None, Some(Exhausted))
+            .unwrap()
+            .exit_code(),
+        Some(1)
+    );
+    assert_eq!(
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(1)), None, Some(RateLimited))
             .unwrap()
             .exit_code(),
         Some(1)
     );
     // Even a line the session did write, and a timeout, reclass to it.
     let failed = parse_outcome_line("LOOM_STEP_OUTCOME role=builder target=1 class=failed");
-    assert_eq!(
-        class(true, StepEnd::Exited(Some(1)), failed.as_ref()).as_deref(),
-        Some("step-provider-exhausted")
-    );
-    assert_eq!(class(true, StepEnd::TimedOut, None).as_deref(), Some("step-provider-exhausted"));
-    // A cancel is the operator's act; a Judge's clean exit is not a failure
-    // (a Builder's clean exit without a line is one, #12500, and reclasses).
-    assert_eq!(class(true, StepEnd::Cancelled, None).as_deref(), Some("step-cancelled"));
-    let judge_class = |exhausted, end| {
-        super::capture::step_failure(StepRole::Judge, end, None, exhausted)
-            .map(|f| f.class().to_string())
-    };
-    assert_eq!(judge_class(true, StepEnd::Exited(Some(0))), None);
-    assert_eq!(
-        class(true, StepEnd::Exited(Some(0)), None).as_deref(),
-        Some("step-provider-exhausted")
-    );
+    for (refusal, expected) in [
+        (Exhausted, "step-provider-exhausted"),
+        (RateLimited, "step-rate-limited"),
+    ] {
+        assert_eq!(
+            class(Some(refusal), StepEnd::Exited(Some(1)), failed.as_ref()).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(class(Some(refusal), StepEnd::TimedOut, None).as_deref(), Some(expected));
+        // A cancel is the operator's act.
+        assert_eq!(
+            class(Some(refusal), StepEnd::Cancelled, None).as_deref(),
+            Some("step-cancelled")
+        );
+        // A Judge's clean exit is not a failure (a Builder's clean exit
+        // without a line is one, #12500, and reclasses).
+        let judge_class = |refusal, end| {
+            step_failure(StepRole::Judge, end, None, refusal).map(|f| f.class().to_string())
+        };
+        assert_eq!(judge_class(Some(refusal), StepEnd::Exited(Some(0))), None);
+        assert_eq!(class(Some(refusal), StepEnd::Exited(Some(0)), None).as_deref(), Some(expected));
+    }
     // Without the evidence the shapes are unchanged.
     assert_eq!(
-        class(false, StepEnd::Exited(Some(1)), None).as_deref(),
+        class(None, StepEnd::Exited(Some(1)), None).as_deref(),
         Some("step-exit-nonzero")
     );
 }
 
-/// #13966: the bridge-to-end hand-off is a take-once read of a bounded map.
+/// #16273: only a SIGKILL-shaped end (137) whose scope hit its memory
+/// #16273: only a SIGKILL-shaped end (137) whose scope hit its memory
+/// ceiling is a memory-ceiling death; a timeout, a cancel, any other exit,
+/// or a plain SIGKILL with no ceiling behind it keeps its class.
 #[test]
-fn a_noted_provider_exhaustion_is_taken_once() {
-    let id = "step-builder-13966-take-once";
-    assert!(!super::capture::take_step_provider_exhaustion(id), "nothing noted yet");
-    super::capture::note_step_provider_exhaustion(id);
-    assert!(super::capture::take_step_provider_exhaustion(id), "the end reads it once");
-    assert!(!super::capture::take_step_provider_exhaustion(id), "and it is gone");
+fn a_sigkill_behind_a_scope_at_its_ceiling_is_a_memory_ceiling_death() {
+    use crate::ram_peaks::{MemoryEvents, ScopeMemory};
+    let killed = ScopeMemory {
+        peak_bytes: 8,
+        limit_bytes: Some(8),
+        events: MemoryEvents {
+            max: 2,
+            oom_kill: 1,
+        },
+    };
+    let plain = ScopeMemory {
+        events: MemoryEvents::default(),
+        ..killed
+    };
+    let ceiling = |end, memory| super::capture::step_memory_ceiling(end, memory);
+    assert_eq!(
+        ceiling(StepEnd::Exited(Some(137)), Some(&killed)),
+        Some(killed),
+        "the kernel's kill at the ceiling"
+    );
+    let touched = ScopeMemory {
+        events: MemoryEvents {
+            max: 1,
+            oom_kill: 0,
+        },
+        ..killed
+    };
+    assert_eq!(
+        ceiling(StepEnd::Exited(Some(137)), Some(&touched)),
+        Some(touched),
+        "a limit touched, no kill counted at the last read"
+    );
+    assert_eq!(ceiling(StepEnd::Exited(Some(137)), Some(&plain)), None, "a plain SIGKILL");
+    assert_eq!(ceiling(StepEnd::Exited(Some(137)), None), None, "no scope to read");
+    for end in [
+        StepEnd::Exited(Some(1)),
+        StepEnd::Exited(None),
+        StepEnd::TimedOut,
+        StepEnd::Cancelled,
+    ] {
+        assert_eq!(ceiling(end, Some(&killed)), None, "{end:?} is not the kill's shape");
+    }
+    assert_eq!(super::capture::exit_code_of(StepEnd::Exited(Some(137))), Some(137));
+    assert_eq!(super::capture::exit_code_of(StepEnd::TimedOut), None);
+    assert_eq!(super::capture::exit_code_of(StepEnd::Cancelled), None);
+    // The end's fold: the sized failure replaces the exit shape on both
+    // vocabularies, and carries the code and the two sizes.
+    let failure = crate::observability::lifecycle::RoleFailure::memory_ceiling(
+        &killed,
+        super::capture::exit_code_of(StepEnd::Exited(Some(137))),
+    );
+    assert_eq!(failure.class(), crate::observability::lifecycle::MEMORY_CEILING_CLASS);
+    assert_eq!(failure.exit_code(), Some(137));
+    assert_eq!(failure.scope(), Some((8, Some(8))));
 }
 
+/// #13966 / #16599: the bridge-to-end hand-off is a take-once read of a
+/// bounded map, and it carries the cause.
+#[test]
+fn a_noted_provider_refusal_is_taken_once() {
+    let id = "step-builder-13966-take-once";
+    let take = super::capture::take_step_provider_refusal;
+    assert_eq!(take(id), None, "nothing noted yet");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::Exhausted);
+    assert_eq!(take(id), Some(ProviderRefusal::Exhausted), "the end reads it once");
+    assert_eq!(take(id), None, "and it is gone");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
+    assert_eq!(take(id), Some(ProviderRefusal::RateLimited), "the cause rides along");
+    assert_eq!(take(id), None, "taken once, whatever the cause");
+}
 /// Capture parity with role ticks (#11877): a step's end writes the same
 /// `role_tick.outcome` record a role tick of that role writes.
 #[test]
@@ -584,16 +1899,20 @@ fn a_steps_end_writes_the_role_ticks_outcome_record() {
     let dir = tempdir().unwrap();
     std::env::remove_var(crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV);
     emit_step_capture(&StepCapture {
+        runtime: None,
         root: dir.path().to_path_buf(),
         role: StepRole::ChampionMerge,
         item: 8,
         sweep_id: "step-champion_merge-8-1".into(),
+        trace_context: None,
         started_at: Utc::now() - chrono::Duration::seconds(30),
         outcome: RoleTickOutcome::Success,
         step_outcome: Some(("noop".into(), "already_judged".into())),
         failure: None,
         model: "opus".into(),
         effort: "high".into(),
+        stage: "champion_merge".into(),
+        log_path: dir.path().join("step-champion_merge-8.log"),
     });
     let journal = crate::sweep_outcomes::default_role_tick_telemetry_path(dir.path());
     let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
@@ -608,6 +1927,37 @@ fn a_steps_end_writes_the_role_ticks_outcome_record() {
     assert_eq!(records[0].result, crate::telemetry::RoleTickResult::Success);
 }
 
+/// #14168: a step that wrote no parseable outcome line records
+/// `step_class="none"` on its `role_tick.outcome` record — "no outcome" is
+/// countable, not an absence — with no `step_reason`.
+#[test]
+#[serial]
+fn a_step_with_no_outcome_line_records_none_on_its_record() {
+    let dir = tempdir().unwrap();
+    std::env::remove_var(crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV);
+    emit_step_capture(&StepCapture {
+        runtime: None,
+        root: dir.path().to_path_buf(),
+        role: StepRole::Judge,
+        item: 9,
+        sweep_id: "step-judge-9-1".into(),
+        trace_context: None,
+        started_at: Utc::now() - chrono::Duration::seconds(30),
+        outcome: RoleTickOutcome::Success,
+        step_outcome: Some(step_outcome_projection(None)),
+        failure: None,
+        model: "opus".into(),
+        effort: "high".into(),
+        stage: "judge".into(),
+        log_path: dir.path().join("step-judge-9.log"),
+    });
+    let journal = crate::sweep_outcomes::default_role_tick_telemetry_path(dir.path());
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+    assert_eq!(records.len(), 1, "{journal:?}");
+    assert_eq!(records[0].step_class.as_deref(), Some("none"));
+    assert_eq!(records[0].step_reason.as_deref(), None);
+}
+
 /// Review item 4: a step found dead at startup runs the step end too, so the
 /// leases it listed are reaped and its lease file is not left behind.
 #[test]
@@ -620,10 +1970,253 @@ fn a_step_found_dead_at_startup_runs_its_end() {
     let file = crate::pr_lease_reap::path_for(dir.path(), id);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, format!("31 judge host-a {id}\n")).unwrap();
-    reg.restore_dead_step_at_startup(31, StepRole::Judge, id, Utc::now());
+    let owner = crate::sweep_registry::LockOwner::new(31, 1, id);
+    reg.restore_dead_step_at_startup(31, StepRole::Judge, &owner);
     assert!(
         crate::sweep_registry::test_support::wait_for_condition(30_000, || !file.exists()),
         "the dead step's lease file is reaped and removed"
+    );
+}
+
+/// #16163: a Judge step whose seat's sandbox refused every tool call exits 0
+/// having reviewed nothing (`SANDBOX_UNAVAILABLE`, #14455). `end_step` reaps
+/// the lease the daemon preclaimed for it as `sandbox_unavailable` — the token
+/// the ledger charges the item nothing for — so `lease pr reap` writes no
+/// no-verdict record and no host's next Judge is held for the seat's fault.
+/// The reason is read off the reap child's own argv, so a `never_started_reason`
+/// that `end_step` forgot to feed shows up here as `exited`. A record left by
+/// an earlier dispatch of the same item grants nothing: that step ran, and its
+/// reap stays `exited`.
+#[test]
+#[serial]
+fn a_sandbox_unavailable_judge_step_reaps_its_lease_as_sandbox_unavailable() {
+    use crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE;
+    use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+    const ITEM: u32 = 16_163;
+    let id = "step-judge-16163-1";
+    for (recorded_by, expected) in [
+        (id, REASON_SANDBOX_UNAVAILABLE),
+        ("step-judge-16163-0", "exited"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut reg =
+            crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+        // The adapter's terminal record in the step's log: the sandbox refused
+        // every tool call, and that session exited 0 having run nothing. No
+        // `LOOM_STEP_OUTCOME` line of its own — the per-item log carries the
+        // record under `recorded_by`'s dispatch header, this step's or an
+        // earlier one's.
+        let log = reg.compute_step_log_path(ITEM, StepRole::Judge);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={recorded_by} item={ITEM} step=judge ====\n\
+                 # LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-1 \
+                 category=SANDBOX_UNAVAILABLE exit_code=0 model=none\n"
+            ),
+        )
+        .unwrap();
+        // The Judge lease the daemon preclaimed at spawn, still listed.
+        let file = crate::pr_lease_reap::path_for(dir.path(), id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{ITEM} judge host-a {id}\n")).unwrap();
+        // A stand-in for `loom-daemon lease pr reap`, recording its argv.
+        let argv_log = dir.path().join("reap-argv.log");
+        let fake_daemon = dir.path().join("fake-loom-daemon.sh");
+        std::fs::write(
+            &fake_daemon,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_daemon).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_daemon, perms).unwrap();
+        let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
+
+        let line =
+            reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
+        let own = recorded_by == id;
+        assert_eq!(
+            line.is_some(),
+            own,
+            "only the step's own record synthesizes the failed line: {line:?}"
+        );
+        if let Some(line) = &line {
+            assert_eq!(
+                (line.class, line.reason.as_str()),
+                (StepOutcomeClass::Failed, SANDBOX_UNAVAILABLE)
+            );
+        }
+        assert!(
+            crate::sweep_registry::test_support::wait_for_condition(30_000, || {
+                std::fs::read_to_string(&argv_log).unwrap_or_default().contains(&format!(
+                    "lease pr reap {ITEM} --role judge --host host-a --sweep-id {id} --reason {expected} "
+                ))
+            }),
+            "record from {recorded_by}: the reap must carry `{expected}`: {}",
+            std::fs::read_to_string(&argv_log).unwrap_or_default()
+        );
+        assert!(
+            crate::sweep_registry::test_support::wait_for_condition(30_000, || !file.exists()),
+            "the lease is reaped and its file removed, as for any other end"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn a_pool_refusal_clears_the_previous_model_limit_step_down() {
+    use crate::sweep_registry::model_limit_kill::{observe_step_end, step_down, EndKind};
+
+    let dir = tempdir().unwrap();
+    let (mut reg, _) = fixture_registry(dir.path());
+    let root = reg.config.workspace_root.clone();
+    write_config(&root, r#"{"autonomous":{"modelFallback":{"enabled":true}}}"#);
+    let item = 16_599;
+    let log = dir.path().join("previous.log");
+    std::fs::write(&log, "You've hit your Fable limit.").unwrap();
+    assert!(observe_step_end(&root, item, "builder", &log, EndKind::Died));
+    assert!(step_down(&root, item, "builder", "fable", "fable").is_some());
+
+    let id = "step-builder-16599-model-redraw";
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
+    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
+    assert!(step_down(&root, item, "builder", "fable", "fable").is_none());
+    let _ = super::ended::take(&root);
+}
+
+/// #16599: a Judge step that read the PR and then died on the captured Z.ai
+/// `1302` — its provider's transient request limit — ends on `rate_limited`
+/// all the way through. The exit-time feedback hands the refusal to the
+/// step's own end, which reaps the lease under that token (so `lease pr reap`
+/// writes no no-verdict record: the run died on the provider, not on the PR)
+/// and queues the step for the ledger as the uncharged refusal — though the
+/// Judge did start work, so it is no launch rejection. The reason is read
+/// off the reap child's own argv and the queued step, so a bridge or a
+/// `never_started_reason` that dropped the cause shows up here.
+#[test]
+#[serial]
+fn a_judge_step_ending_on_a_rate_limit_reaps_and_queues_as_rate_limited() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths, registry as keys};
+    use crate::pr_lease_reap::REASON_RATE_LIMITED;
+    use crate::step_dispatch::outcome_ledger::{self, OutcomeClass};
+    const ITEM: u32 = 16_599;
+    let id = "step-judge-16599-1";
+    let dir = tempdir().unwrap();
+    let mut reg =
+        crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+    // The pool seat, and the step's log: a pool launch that read the PR (one
+    // completed model step) and then got the 1302 on its next request.
+    let pool = paths::per_repo_api_keys_dir(&reg.config.workspace_root);
+    keys::add(&pool, "loomtest", "rate-seat", "LOOM_TEST_KEY_16599", "fake-key", false).unwrap();
+    let launch = serde_json::json!({
+        "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+        "credentialSource": "pool", "credentialProvider": "loomtest",
+        "credentialAccount": "rate-seat",
+    });
+    let step = [
+        r#"{"type":"text","text":"Reviewing the diff"}"#,
+        r#"{"type":"tool_use","tool":"loom_read","input":{"path":"span.rs"}}"#,
+        r#"{"type":"tool_result","tool":"loom_read","output":"…"}"#,
+        r#"{"type":"step_finish","tool":"loom_read"}"#,
+    ]
+    .join("\n");
+    let log = reg.compute_step_log_path(ITEM, StepRole::Judge);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "==== loom-daemon dispatch: t sweep_id={id} item={ITEM} step=judge ====\n\
+             {LAUNCH_RECORD_PREFIX}{launch}\n# LOOM_CLI_START runtime=opencode\n\
+             {step}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"
+        ),
+    )
+    .unwrap();
+    reg.entries.insert(
+        id.to_string(),
+        SweepInfo {
+            token_name: UNKNOWN_TOKEN_NAME.to_string(),
+            runtime: "opencode".into(),
+            ..SweepInfo::test_fixture(
+                id.to_string(),
+                SweepKind::Step {
+                    item: ITEM,
+                    role: StepRole::Judge,
+                },
+                2_147_483_640,
+                log,
+            )
+        },
+    );
+    // The Judge lease the daemon preclaimed at spawn, still listed.
+    let file = crate::pr_lease_reap::path_for(dir.path(), id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, format!("{ITEM} judge host-a {id}\n")).unwrap();
+    // A stand-in for `loom-daemon lease pr reap`, recording its argv.
+    let argv_log = dir.path().join("reap-argv.log");
+    let fake_daemon = dir.path().join("fake-loom-daemon.sh");
+    std::fs::write(
+        &fake_daemon,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            argv_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_daemon).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_daemon, perms).unwrap();
+    let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
+
+    // The reaper's death pass: the exit-time provider feedback, then the end.
+    reg.apply_provider_health_feedback(&id.to_string(), Some(1));
+    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)), None);
+    assert!(line.is_none(), "the provider ended the session before it wrote a line");
+
+    // The ledger's input: the refusal, under its own token, and no claim
+    // that the step never started.
+    let queued = super::ended::take(&reg.config.workspace_root);
+    let [ended] = queued
+        .try_into()
+        .expect("one ended step queued for the ledger");
+    assert_eq!(ended.provider_refusal, Some(ProviderRefusal::RateLimited));
+    assert!(!ended.attempt.launch_rejected, "the Judge did start work");
+    let run = crate::step_dispatch::step_end::run_of(&ended, None, None);
+    assert_eq!(run.outcome.class, OutcomeClass::Refused);
+    assert_eq!(run.outcome.reason, outcome_ledger::RATE_LIMITED);
+    assert_eq!(REASON_RATE_LIMITED, outcome_ledger::RATE_LIMITED);
+    assert_eq!(
+        outcome_ledger::effect_of(
+            StepRole::Judge,
+            &run.outcome,
+            run.ran_for,
+            &outcome_ledger::LedgerConfig::default(),
+        ),
+        outcome_ledger::Effect::Uncharged
+    );
+
+    // The lease reap carries the token, so the backstop records nothing.
+    assert!(
+        crate::sweep_registry::test_support::wait_for_condition(30_000, || {
+            std::fs::read_to_string(&argv_log)
+                .unwrap_or_default()
+                .contains(&format!(
+                    "lease pr reap {ITEM} --role judge --host host-a --sweep-id {id} --reason {REASON_RATE_LIMITED} "
+                ))
+        }),
+        "the reap must carry `{REASON_RATE_LIMITED}`: {}",
+        std::fs::read_to_string(&argv_log).unwrap_or_default()
+    );
+    assert!(
+        !std::fs::read_to_string(&argv_log)
+            .unwrap_or_default()
+            .contains("--reason exited"),
+        "the step's own token, never the plain exit"
     );
 }
 
@@ -716,7 +2309,7 @@ const PEER_LEASE: &str = "<!-- loom:lease host=peer-host sweep=sweep-peer -->";
 fn builder_claim(reg: &mut SweepRegistry, sweep: &str) -> std::result::Result<(), StepRefusal> {
     // A Builder's claim is a label flip and a lease comment: it has no
     // `lease pr claim` facts to carry (#12183).
-    reg.pre_claim_step(BUILDER_ITEM, StepRole::Builder, sweep)
+    reg.pre_claim_step(BUILDER_ITEM, StepRole::Builder, sweep, None)
         .map(|claim| assert!(claim.is_none(), "a Builder claim carries no facts"))
 }
 
@@ -952,6 +2545,474 @@ fn a_failed_rollback_still_returns_the_original_refusal() {
     assert_eq!(rollback_of(&refusal), Some("failed"));
 }
 
+// ---- #14482: a terminal Builder yields only its own issue lease -----------
+
+mod builder_terminal_cleanup {
+    use super::*;
+    use crate::forge_check_claim::{self as guard, BranchLeg, ClaimEvidence};
+    use crate::worktree_ops::gh::MergedBranchPrProbe;
+
+    const MINE: &str = "step-builder-12133-terminal";
+
+    /// Extend the existing claim fixture with persisted labels and yield reads.
+    /// The cleanup and admission readers consume the same forge state.
+    fn fixture(ws: &Path) -> (SweepRegistry, PathBuf) {
+        let (reg, _, _, store) =
+            crate::sweep_registry::test_support::lease_order_dispatch_registry(ws, &[]);
+        std::fs::write(ws.join("labels.json"), r#"["loom:issue"]"#).unwrap();
+        let fake = ws.join("fake-gh.sh");
+        let script = std::fs::read_to_string(&fake).unwrap();
+        let prefix = format!(
+            r#"#!/usr/bin/env bash
+labels='{root}/labels.json'
+if [[ "$1 $2" == 'api graphql' && -f '{root}/open-pr' ]]; then
+  echo '{{"data":{{"repository":{{"issue":{{"closedByPullRequestsReferences":{{"nodes":[{{"number":999,"state":"OPEN"}}]}}}}}}}}}}'
+  exit 0
+fi
+if [[ "$1 $2" == 'issue edit' ]]; then
+  printf '%s\n' "$*" >> '{root}/gh-invocations.log'
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --remove-label) shift; jq --arg l "$1" 'map(select(. != $l))' "$labels" > "$labels.next"; mv "$labels.next" "$labels" ;;
+      --add-label) shift; jq --arg l "$1" '. + [$l] | unique' "$labels" > "$labels.next"; mv "$labels.next" "$labels" ;;
+    esac
+    shift
+  done
+  exit 0
+fi
+if [[ "$1 $2" == 'issue view' ]]; then
+  [[ -f '{root}/unreadable' ]] && exit 1
+  jq '{{state:"OPEN",url:"https://github.com/rjwalters/loom/issues/12133",body:"",labels:map({{name:.}})}}' "$labels"
+  exit 0
+fi
+if [[ "$1" == api && "$*" == *closed_at* ]]; then
+  [[ -f '{root}/unreadable' ]] && exit 1
+  jq '{{state:"open",body:"",closed_at:null,labels:.}}' "$labels"
+  exit 0
+fi
+if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'* ]]; then echo false; exit 0; fi
+"#,
+            root = ws.display(),
+        );
+        std::fs::write(fake, prefix + &script).unwrap();
+        (reg, store)
+    }
+
+    /// The public check-claim verdict, using its real label/lease readers and
+    /// the registry's linked-PR probe. This fixture has no merged PR or branch.
+    fn admission(reg: &SweepRegistry) -> guard::Verdict {
+        let root = &reg.config.workspace_root;
+        let gh = reg.resolved_gh();
+        guard::decide(
+            BUILDER_ITEM,
+            &ClaimEvidence {
+                open_pr: reg.probe_open_linked_pr(BUILDER_ITEM),
+                merged_pr: Some(MergedBranchPrProbe::NoneMerged),
+                labels: Some(guard::read_claim_labels(&gh, root, BUILDER_ITEM)),
+                lease: Some(guard::read_freshest_live_lease(
+                    &gh,
+                    root,
+                    BUILDER_ITEM,
+                    Utc::now(),
+                    15.0,
+                )),
+                branch: Some(BranchLeg::Absent),
+            },
+            false,
+        )
+    }
+
+    fn finish(reg: &mut SweepRegistry) {
+        reg.release_dead_step(
+            MINE,
+            BUILDER_ITEM,
+            StepRole::Builder,
+            Utc::now(),
+            StepEnd::Exited(Some(1)),
+        );
+    }
+
+    fn released_peer_history(author: &str, host: &str, sweep: &str, renewed: bool) -> String {
+        let now = Utc::now();
+        let started = now - chrono::Duration::seconds(164);
+        let terminal = now - chrono::Duration::seconds(56);
+        let lease = serde_json::json!({
+            "id": 1, "created_at": started, "updated_at": if renewed { now } else { started },
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": "<!-- loom:lease host=peer-host sweep=peer-old -->"
+        });
+        let release = serde_json::json!({
+            "id": 2, "created_at": terminal, "updated_at": terminal,
+            "user": {"login": author, "type": "Bot"},
+            "body": format!("<!-- loom:lease-yield host={host} sweep={sweep} earliest_host=terminal earliest_sweep=terminal -->")
+        });
+        format!("{lease}\n{release}\n")
+    }
+
+    #[test]
+    #[serial]
+    fn a_builder_proceeds_after_another_hosts_terminal_yield() {
+        let (peer, later) = (tempdir().unwrap(), tempdir().unwrap());
+        let (_, shared_store) = fixture(peer.path());
+        let (mut registry, later_store) = fixture(later.path());
+        let history =
+            released_peer_history("loom-fleet-dispatch[bot]", "peer-host", "peer-old", false);
+        std::fs::write(&shared_store, &history).unwrap();
+        let labels = peer.path().join("labels.json");
+        let later_fake = later.path().join("fake-gh.sh");
+        let script = std::fs::read_to_string(&later_fake)
+            .unwrap()
+            .replace(later_store.to_str().unwrap(), shared_store.to_str().unwrap())
+            .replace(later.path().join("labels.json").to_str().unwrap(), labels.to_str().unwrap());
+        std::fs::write(later_fake, script).unwrap();
+        let result = builder_claim(&mut registry, MINE);
+        let stored = stored_comments(&shared_store);
+        assert!(result.is_ok(), "later claim refused: {result:?}; {stored}");
+        let labels: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(labels).unwrap()).unwrap();
+        assert_eq!(labels, ["loom:building"]);
+        assert!(stored
+            .contains(&format!("loom:lease host={} sweep={MINE}", registry.published_host_id())));
+        assert!(!stored.contains(&format!(
+            "loom:lease-yield host={} sweep={MINE}",
+            registry.published_host_id()
+        )));
+    }
+
+    #[test]
+    #[serial]
+    fn a_released_peer_appearing_during_confirmation_cannot_win_by_late_renewal() {
+        let dir = tempdir().unwrap();
+        let (mut registry, store) = fixture(dir.path());
+        let history = dir.path().join("late-comments");
+        std::fs::write(
+            &history,
+            released_peer_history("loom-fleet-dispatch[bot]", "peer-host", "peer-old", true),
+        )
+        .unwrap();
+        let fake = dir.path().join("fake-gh.sh");
+        let script = std::fs::read_to_string(&fake).unwrap().replacen(
+            COMMENT_READ_ARM,
+            &format!(
+                "{COMMENT_READ_ARM}if [[ -f '{first}' && ! -f '{added}' ]]; then\n\
+                 cat '{history}' >> '{store}'\n\
+                 touch '{added}'\n\
+                 fi\n\
+                 touch '{first}'\n",
+                first = dir.path().join("first-read").display(),
+                added = dir.path().join("peer-added").display(),
+                history = history.display(),
+                store = store.display(),
+            ),
+            1,
+        );
+        std::fs::write(fake, script).unwrap();
+        // Reserve the earlier IDs without exposing either peer marker.
+        std::fs::write(&store, "{\"body\":\"\"}\n{\"body\":\"\"}\n").unwrap();
+        assert!(builder_claim(&mut registry, MINE).is_ok());
+        assert!(dir.path().join("peer-added").is_file(), "peer must appear in confirmation");
+    }
+
+    #[test]
+    #[serial]
+    fn an_untrusted_or_nonmatching_yield_cannot_exclude_a_live_peer() {
+        for (author, host, sweep) in [
+            ("untrusted[bot]", "peer-host", "peer-old"),
+            ("loom-fleet-dispatch[bot]", "other-host", "peer-old"),
+            ("loom-fleet-dispatch[bot]", "peer-host", "other-sweep"),
+        ] {
+            let dir = tempdir().unwrap();
+            let (mut registry, store) = fixture(dir.path());
+            std::fs::write(&store, released_peer_history(author, host, sweep, false)).unwrap();
+            let refusal = builder_claim(&mut registry, MINE).unwrap_err();
+            assert_eq!(refusal.reason, "claim_lost");
+            assert!(stored_comments(&store).contains("earliest_sweep=peer-old"));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn unverified_builder_claim_restores_label_behind_only_a_released_peer() {
+        let dir = tempdir().unwrap();
+        let (mut registry, store) = fixture(dir.path());
+        std::fs::write(
+            &store,
+            released_peer_history("loom-fleet-dispatch[bot]", "peer-host", "peer-old", false),
+        )
+        .unwrap();
+        break_gh_arm(dir.path(), COMMENT_WRITE_ARM);
+        let refusal = builder_claim(&mut registry, MINE).unwrap_err();
+        assert_eq!(refusal.reason, "claim_unverified");
+        assert_eq!(rollback_of(&refusal), Some("label_restored"));
+        assert_eq!(admission(&registry).code, guard::EX_SAFE_TO_CLAIM);
+    }
+
+    #[test]
+    #[serial]
+    fn terminal_builder_is_immediately_admissible_and_cleanup_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let (mut reg, store) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        assert_eq!(admission(&reg).stdout, "BUILDING");
+        // Retain a real exited child, using the existing reaper fixture.
+        let old_id = crate::sweep_registry::test_support::insert_clean_exit_running(
+            &mut reg,
+            BUILDER_ITEM,
+            1,
+        );
+        let mut entry = reg.entries.remove(&old_id).unwrap();
+        entry.sweep_id = MINE.into();
+        entry.kind = SweepKind::Step {
+            item: BUILDER_ITEM,
+            role: StepRole::Builder,
+        };
+        entry.log_path = reg.compute_step_log_path(BUILDER_ITEM, StepRole::Builder);
+        reg.entries.insert(MINE.into(), entry);
+        let child = reg.children.remove(&old_id).unwrap();
+        reg.children.insert(MINE.into(), child);
+        assert_eq!(reg.reap_once(), 1);
+        assert!(reg.entries[MINE].state.is_terminal());
+        let verdict = admission(&reg);
+        assert_eq!(verdict.code, guard::EX_SAFE_TO_CLAIM, "{verdict:?}");
+        let comments = stored_comments(&store);
+        assert!(comments
+            .contains(&format!("loom:lease-yield host={} sweep={MINE}", reg.published_host_id())));
+        finish(&mut reg);
+        assert_eq!(stored_comments(&store), comments, "repeat cleanup posts no duplicate yield");
+        assert_eq!(reg.reap_once(), 0);
+        assert_eq!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM);
+    }
+
+    #[test]
+    #[serial]
+    fn terminal_builder_reads_the_canonical_repo_without_ambient_routing() {
+        use crate::forge_identity::{Placement, RouteDecision};
+        use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+        use crate::gh_invocation::test_routing::{install, seen, TestRouting};
+
+        let dir = tempdir().unwrap();
+        let (mut reg, store) = fixture(dir.path());
+        // The router knows this checkout has a pool, but cannot derive its
+        // reader route from ambient facts. The registry has the canonical repo.
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/rjwalters/loom",
+            ],
+        ] {
+            let out = crate::test_git_helpers::git_out(dir.path(), args);
+            assert!(out.status.success());
+        }
+        builder_claim(&mut reg, MINE).unwrap();
+        // The ordinary reaper restores the label before attempting the yield.
+        reg.restore_step_claim(BUILDER_ITEM, StepRole::Builder, MINE, Utc::now())
+            .unwrap();
+        let before = admission(&reg);
+        assert!(before.stdout.starts_with("LEASE_ALREADY_HELD "), "{before:?}");
+        let reader = dir.path().join("reader");
+        std::fs::create_dir(&reader).unwrap();
+        {
+            let _router = install(TestRouting {
+                decision: RouteDecision::Reader {
+                    dir: reader,
+                    app_id: "fixture-reader".into(),
+                    placement: Placement::Home,
+                },
+                env: DeriveEnv::default(),
+                checkout: CwdAnswer::Unresolved,
+            })
+            .with_program(&reg.resolved_gh());
+            assert!(reg.read_order_lease_comments(BUILDER_ITEM).is_some());
+            let yielded = reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited");
+            let calls = seen();
+            for op in ["guard.lease_comments", "guard.finished_builder_lease"] {
+                let call = calls.iter().find(|call| call.op == op).unwrap();
+                assert_eq!(call.route_slug.as_deref(), Some("rjwalters/loom"), "{call:?}");
+                assert!(!call.shed, "{call:?}");
+            }
+            assert!(yielded, "{calls:?}");
+        }
+        assert!(stored_comments(&store)
+            .contains(&format!("loom:lease-yield host={} sweep={MINE}", reg.published_host_id())));
+        assert_eq!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM);
+    }
+
+    #[test]
+    #[serial]
+    fn exhausted_reader_keeps_the_terminal_builder_lease_without_a_forge_call() {
+        use crate::forge_identity::{ExhaustCause, RouteDecision};
+        use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+        use crate::gh_invocation::test_routing::{install, seen, TestRouting};
+
+        let dir = tempdir().unwrap();
+        let (mut reg, store) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        reg.restore_step_claim(BUILDER_ITEM, StepRole::Builder, MINE, Utc::now())
+            .unwrap();
+        let log = dir.path().join("gh-invocations.log");
+        let before = std::fs::read(&log).unwrap();
+        {
+            let _router = install(TestRouting {
+                decision: RouteDecision::Exhausted {
+                    until: std::time::SystemTime::now() + Duration::from_secs(60),
+                    cause: ExhaustCause::Budget,
+                },
+                env: DeriveEnv::default(),
+                checkout: CwdAnswer::Unresolved,
+            })
+            .with_program(&reg.resolved_gh());
+            assert!(!reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
+            let calls = seen();
+            let [call] = calls.as_slice() else {
+                panic!("expected one cleanup read, got {calls:?}");
+            };
+            assert_eq!(call.op, "guard.finished_builder_lease");
+            assert_eq!(call.route_slug.as_deref(), Some("rjwalters/loom"));
+            assert!(call.shed, "{call:?}");
+        }
+        assert_eq!(std::fs::read(&log).unwrap(), before, "no writer fallback");
+        assert!(!stored_comments(&store).contains("loom:lease-yield"));
+        assert!(admission(&reg).stdout.ends_with(MINE));
+    }
+
+    #[test]
+    #[serial]
+    fn unresolved_terminal_builder_repo_never_reads_or_yields_a_lease() {
+        let dir = tempdir().unwrap();
+        let (reg, store) = fixture(dir.path());
+        break_gh_arm(dir.path(), "if [[ \"$1\" == \"repo\" && \"$2\" == \"view\" ]]; then\n");
+
+        assert!(!reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
+
+        let calls = std::fs::read_to_string(dir.path().join("gh-invocations.log")).unwrap();
+        assert!(calls.starts_with("repo view "), "{calls}");
+        assert!(!calls.contains("/comments"), "{calls}");
+        assert!(stored_comments(&store).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn won_builder_claim_spawn_failure_yields_its_lease() {
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        reg.unwind_step_claim(BUILDER_ITEM, StepRole::Builder, MINE, true);
+        let verdict = admission(&reg);
+        assert_eq!(verdict.code, guard::EX_SAFE_TO_CLAIM, "{verdict:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn terminal_builder_never_yields_a_newer_peer_lease() {
+        let dir = tempdir().unwrap();
+        let (mut reg, store) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        let original = stored_comments(&store);
+        let peer = original
+            .lines()
+            .next()
+            .unwrap()
+            .replace(MINE, "new-peer")
+            .replace(&reg.published_host_id(), "peer-host");
+        std::fs::write(&store, format!("{original}{peer}\n")).unwrap();
+        finish(&mut reg);
+        let verdict = admission(&reg);
+        assert_eq!(verdict.code, 0, "{verdict:?}");
+        assert!(verdict.stdout.ends_with(" new-peer"), "{verdict:?}");
+        assert!(!stored_comments(&store).contains("lease-yield host=peer-host sweep=new-peer"));
+    }
+
+    #[test]
+    #[serial]
+    fn failed_terminal_yield_keeps_the_fresh_lease_effective() {
+        let dir = tempdir().unwrap();
+        let (mut reg, store) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        break_gh_arm(dir.path(), COMMENT_WRITE_ARM);
+        finish(&mut reg);
+        let verdict = admission(&reg);
+        assert_eq!(verdict.code, 0, "{verdict:?}");
+        assert!(verdict.stdout.ends_with(MINE), "{verdict:?}");
+        assert!(!stored_comments(&store).contains("loom:lease-yield"));
+        let calls = std::fs::read_to_string(dir.path().join("gh-invocations.log")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with("issue comment") && l.contains("loom:lease-yield")),
+            "the failed write was attempted"
+        );
+        assert!(
+            !reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"),
+            "the failed yield is reported, not treated as success"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn unreadable_terminal_lease_history_is_not_a_successful_yield() {
+        let dir = tempdir().unwrap();
+        let (mut reg, store) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        break_gh_arm(dir.path(), COMMENT_READ_ARM);
+        assert!(!reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
+        finish(&mut reg);
+        assert!(!stored_comments(&store).contains("loom:lease-yield"));
+        assert_eq!(admission(&reg).code, guard::EX_PROBE_FAILED);
+    }
+
+    #[test]
+    #[serial]
+    fn an_untrusted_yield_does_not_suppress_terminal_cleanup() {
+        let dir = tempdir().unwrap();
+        let (mut reg, store) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        let original = stored_comments(&store);
+        let mut forged: serde_json::Value =
+            serde_json::from_str(original.lines().next().unwrap()).unwrap();
+        forged["user"] = serde_json::json!({"login":"outsider", "type":"User"});
+        forged["body"] =
+            format!("<!-- loom:lease-yield host={} sweep={MINE} -->", reg.published_host_id())
+                .into();
+        std::fs::write(&store, format!("{original}{forged}\n")).unwrap();
+        finish(&mut reg);
+        assert_eq!(stored_comments(&store).matches("loom:lease-yield").count(), 2);
+        assert_eq!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM);
+    }
+
+    #[test]
+    #[serial]
+    fn terminal_cleanup_preserves_open_pr_hold_and_unreadable_vetoes() {
+        for (veto, spawn_failed) in ["open-pr", "loom:frozen", "loom:operator", "unreadable"]
+            .into_iter()
+            .flat_map(|veto| [(veto, false), (veto, true)])
+        {
+            let dir = tempdir().unwrap();
+            let (mut reg, _) = fixture(dir.path());
+            builder_claim(&mut reg, MINE).unwrap();
+            match veto {
+                "open-pr" => std::fs::write(dir.path().join("open-pr"), "").unwrap(),
+                "unreadable" => std::fs::write(dir.path().join("unreadable"), "").unwrap(),
+                label => std::fs::write(
+                    dir.path().join("labels.json"),
+                    format!(r#"["loom:building","{label}"]"#),
+                )
+                .unwrap(),
+            }
+            if spawn_failed {
+                reg.unwind_step_claim(BUILDER_ITEM, StepRole::Builder, MINE, true);
+            } else {
+                finish(&mut reg);
+            }
+            let labels = std::fs::read_to_string(dir.path().join("labels.json")).unwrap();
+            assert!(!labels.contains("loom:issue"), "{veto}: {labels}");
+            assert_ne!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM, "{veto}");
+        }
+    }
+}
+
 // ---- #12450: the captain's claim ------------------------------------------
 
 mod captain {
@@ -1095,11 +3156,65 @@ mod captain {
             StepRole::Judge,
             Utc::now(),
             StepEnd::Exited(Some(0)),
+            None,
         );
         let released = server.wait_for(RELEASE_PATH, 1);
         assert_eq!(released.len(), 1);
         assert_eq!(released[0]["assignment_id"], "a-12450");
         assert_eq!(released[0]["outcome"], "failed", "no outcome line reads as failed");
+        cancel_all(&mut reg);
+    }
+
+    /// #14506: the sandbox refusal `end_step` reads off the step's own
+    /// terminal record (#14455) reaches the captain as its own outcome — not
+    /// as the `fast_fail` the same step was told before, which charged the
+    /// item for the seat's fault on the fleet-wide streak. The step is a fast
+    /// Builder failure in every other respect: no outcome line, well inside
+    /// the fast-fail window.
+    #[test]
+    #[serial]
+    fn a_sandbox_unavailable_step_releases_its_own_outcome_to_the_captain() {
+        use crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME;
+        use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+        crate::fleet_dispatch::worker::reset_for_test();
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        let server = granted();
+        enable(dir.path(), &server.url());
+        const ITEM: u32 = 9_454;
+        let (outcome, _) =
+            capture(|| reg.spawn_step(&StepSpawnRequest::new(ITEM, StepRole::Builder)));
+        let outcome = outcome.unwrap();
+        let sweep_id = outcome.sweep_id.to_string();
+        // The adapter's terminal record, in this dispatch's own section of
+        // the step's log: the sandbox refused every tool call.
+        let log = &outcome.log_path;
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={sweep_id} item={ITEM} step=builder ====\n\
+                 # LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-1 \
+                 category=SANDBOX_UNAVAILABLE exit_code=0 model=none\n"
+            ),
+        )
+        .unwrap();
+        let line = reg
+            .end_step(
+                &sweep_id,
+                ITEM,
+                StepRole::Builder,
+                Utc::now(),
+                StepEnd::Exited(Some(0)),
+                None,
+            )
+            .expect("the synthetic outcome line");
+        assert_eq!(line.class, StepOutcomeClass::Failed);
+        assert_eq!(line.reason, SANDBOX_UNAVAILABLE);
+        let released = server.wait_for(RELEASE_PATH, 1);
+        assert_eq!(released.len(), 1, "{:?}", server.requests());
+        assert_eq!(released[0]["assignment_id"], "a-12450");
+        assert_eq!(released[0]["outcome"], SANDBOX_UNAVAILABLE_OUTCOME);
         cancel_all(&mut reg);
     }
 
@@ -1174,6 +3289,22 @@ mod captain {
     }
 }
 
+#[test]
+fn the_late_seat_busy_release_requires_the_matching_exit_and_outcome() {
+    use super::capture::seat_busy_exit_reason;
+    use crate::session_exec::refusal::{REFUSAL_EXIT_CODE, SEAT_BUSY_REASON};
+
+    let busy =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=refused reason=seat_busy");
+    let refused = StepEnd::Exited(Some(REFUSAL_EXIT_CODE));
+    let classified = |role, item, end| seat_busy_exit_reason(role, item, end, busy.as_ref());
+    assert_eq!(classified(StepRole::Judge, 7, refused), Some(SEAT_BUSY_REASON));
+    assert_eq!(classified(StepRole::Judge, 7, StepEnd::Exited(Some(1))), None);
+    assert_eq!(classified(StepRole::Judge, 7, StepEnd::TimedOut), None);
+    assert_eq!(classified(StepRole::Judge, 8, refused), None);
+    assert_eq!(classified(StepRole::Curator, 7, refused), None);
+}
+
 /// #12551: a step that ended waiting on CI releases as `ci_wait`, not `noop`.
 #[test]
 fn a_ci_pending_noop_line_releases_as_ci_wait() {
@@ -1218,6 +3349,52 @@ fn a_champion_requeued_noop_line_releases_as_ci_wait_for_any_gate() {
     assert_eq!(rel(&line("skipped")), "noop");
 }
 
+/// #14506: a step whose seat's sandbox refused every tool call ends
+/// `failed` / `sandbox_unavailable` (#14455). The ledger charges the item
+/// nothing for it, and the captain is told the same: the line releases as its
+/// own seat-fault outcome and is never a `fast_fail`, however fast the Builder
+/// step was. Before, the same step reached the captain as `fast_fail`, so a
+/// broken seat parked whatever issues were drawn onto it.
+#[test]
+fn a_sandbox_unavailable_failure_releases_as_its_own_outcome_never_fast_fail() {
+    use crate::fleet_dispatch::table::{FAST_FAIL_OUTCOME, SANDBOX_UNAVAILABLE_OUTCOME};
+    use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+    let parsed = |class: &str, reason: &str| {
+        parse_outcome_line(&format!(
+            "LOOM_STEP_OUTCOME role=builder target=7 class={class} reason={reason}"
+        ))
+        .unwrap()
+    };
+    let line = parsed("failed", SANDBOX_UNAVAILABLE);
+    assert_eq!(release_class_of_line(&line), SANDBOX_UNAVAILABLE_OUTCOME);
+    // The captain's release as `end_step` composes it: the line's token, then
+    // the fast-fail window — which no longer sees a `failed`.
+    let fast = Duration::from_secs(10);
+    let captain = |role: StepRole, line: &StepOutcomeLine| {
+        super::capture::fast_fail_release_class(
+            role,
+            release_class_of_line(line),
+            Some(line.reason.as_str()),
+            fast,
+            60,
+        )
+    };
+    assert_eq!(captain(StepRole::Builder, &line), SANDBOX_UNAVAILABLE_OUTCOME);
+    assert_eq!(captain(StepRole::Judge, &line), SANDBOX_UNAVAILABLE_OUTCOME);
+    // A hyphenated spelling folds to the same token, like `ci-pending` (#13500).
+    let hyphenated = parsed("failed", "sandbox-unavailable");
+    assert_eq!(captain(StepRole::Builder, &hyphenated), SANDBOX_UNAVAILABLE_OUTCOME);
+    // Only that class and reason: any other fast Builder failure is still the
+    // item's, and the reason on another class is an ordinary token.
+    for reason in ["exit_1", "crash", "unclassified", "seat_dirty"] {
+        let other = parsed("failed", reason);
+        assert_eq!(release_class_of_line(&other), "failed", "{reason}");
+        assert_eq!(captain(StepRole::Builder, &other), FAST_FAIL_OUTCOME, "{reason}");
+    }
+    assert_eq!(captain(StepRole::Builder, &parsed("refused", SANDBOX_UNAVAILABLE)), "refused");
+    assert_eq!(captain(StepRole::Builder, &parsed("noop", SANDBOX_UNAVAILABLE)), "noop");
+}
+
 /// #13176: a Builder that opens a PR ends on the prompt's `## Completion`
 /// section. If that section does not tell it to write the outcome line, the
 /// step exits 0 with no line and is recorded `no-outcome-line`.
@@ -1240,10 +3417,408 @@ fn builders_completion_section_requires_a_parseable_outcome_line() {
 /// #13521: the capture-side class splits the same way, and only for it.
 #[test]
 fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
-    let base = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, false).unwrap();
+    let base = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, None).unwrap();
     let split = super::capture::no_outcome_line_with_pr(base);
     assert_eq!(split.class(), "step-no-outcome-line-pr-opened");
     assert_eq!(split.exit_code(), Some(0));
-    let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, false).unwrap();
+    let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
     assert_eq!(super::capture::no_outcome_line_with_pr(other).class(), "step-exit-nonzero");
+}
+
+// ---- selection-time model fallback (#13873) -------------------------------
+
+/// #13873, end-to-end on the step engine: with `roleModels.judge = fable`,
+/// `modelFallback.enabled` and every pool account bad-marked
+/// `[model-class:fable]`, a Judge step launches `/loom:judge` on the `opus`
+/// rung — and its `loom.dispatch.step` span records
+/// `model_configured=fable`, `model_launched=opus`,
+/// `model_fallback_from=fable` / `_reason=no-account-for-class`.
+#[test]
+#[serial]
+fn a_step_falls_back_a_model_rung_when_the_configured_class_is_exhausted() {
+    let dir = tempdir().unwrap();
+    let (mut reg, record) = fixture_registry(dir.path());
+    write_config(
+        dir.path(),
+        r#"{"autonomous": {"roleRunner": {"roleModels": {"judge": "fable"}},
+            "modelFallback": {"enabled": true}}}"#,
+    );
+    // The fixture workspace is not a git worktree, so its per-repo pool is
+    // the one selection resolves: two accounts, every one fable-marked —
+    // fable has nothing to select, opus still does.
+    let tokens = dir.path().join(".loom").join("tokens");
+    std::fs::create_dir_all(&tokens).unwrap();
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let mut marks = String::new();
+    for account in ["alpha", "beta"] {
+        std::fs::write(tokens.join(format!("{account}.token")), "sk-ant-oat01-fake").unwrap();
+        marks.push_str(&format!(
+            "{now} {account} exhausted: hit your Fable limit [model-class:fable]\n"
+        ));
+    }
+    std::fs::write(tokens.join(".bad_tokens"), marks).unwrap();
+
+    let request = StepSpawnRequest::new(9_101, StepRole::Judge);
+    let (outcome, signals) = capture(|| reg.spawn_step(&request));
+    let outcome = outcome.unwrap();
+    let recorded = assert_child_wrote(&record, "--model");
+    let lines: Vec<&str> = recorded.lines().collect();
+    let idx = lines
+        .iter()
+        .position(|l| *l == "arg: --model")
+        .expect("--model pinned");
+    assert_eq!(lines[idx + 1], "arg: opus", "launched model must be the rung: {recorded}");
+
+    let span = signals
+        .spans
+        .iter()
+        .find(|s| s.name.as_str() == "loom.dispatch.step")
+        .unwrap();
+    assert_eq!(span.attributes["loom.step.model_configured"], "fable");
+    assert_eq!(span.attributes["loom.step.model_launched"], "opus");
+    assert_eq!(span.attributes["loom.step.model_fallback_from"], "fable");
+    assert_eq!(span.attributes["loom.step.model_fallback_reason"], "no-account-for-class");
+    assert_eq!(span.attributes["loom.dispatch.admission_result"], "spawned");
+    cancel_all(&mut reg);
+    let _ = outcome;
+}
+
+/// #13873 AC: with the block absent, the same exhausted-for-fable pool is
+/// byte-identical to today — the step still launches on `fable` (and the
+/// real wrapper's selection is what fails later), with no fallback keys on
+/// the span.
+#[test]
+#[serial]
+fn a_step_without_the_fallback_block_launches_the_configured_model() {
+    let dir = tempdir().unwrap();
+    let (mut reg, record) = fixture_registry(dir.path());
+    write_config(
+        dir.path(),
+        r#"{"autonomous": {"roleRunner": {"roleModels": {"judge": "fable"}}}}"#,
+    );
+    let tokens = dir.path().join(".loom").join("tokens");
+    std::fs::create_dir_all(&tokens).unwrap();
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let mut marks = String::new();
+    for account in ["alpha", "beta"] {
+        std::fs::write(tokens.join(format!("{account}.token")), "sk-ant-oat01-fake").unwrap();
+        marks.push_str(&format!(
+            "{now} {account} exhausted: hit your Fable limit [model-class:fable]\n"
+        ));
+    }
+    std::fs::write(tokens.join(".bad_tokens"), marks).unwrap();
+
+    let request = StepSpawnRequest::new(9_102, StepRole::Judge);
+    let (outcome, signals) = capture(|| reg.spawn_step(&request));
+    outcome.unwrap();
+    let recorded = assert_child_wrote(&record, "--model");
+    let lines: Vec<&str> = recorded.lines().collect();
+    let idx = lines
+        .iter()
+        .position(|l| *l == "arg: --model")
+        .expect("--model pinned");
+    assert_eq!(lines[idx + 1], "arg: fable", "no fallback may fire: {recorded}");
+    let span = signals
+        .spans
+        .iter()
+        .find(|s| s.name.as_str() == "loom.dispatch.step")
+        .unwrap();
+    assert_eq!(span.attributes["loom.step.model_configured"], "fable");
+    assert!(!span
+        .attributes
+        .contains_key("loom.step.model_fallback_from"));
+    cancel_all(&mut reg);
+}
+
+/// #15413: the observed end maps onto the evidence the failed-Builder notice
+/// shows: a status (a signal death is the reaper's `128 + signal`, carried as
+/// the number), an unavailable status, a timeout, a cancel.
+#[test]
+fn a_step_end_becomes_its_termination_evidence() {
+    use super::ended::Termination;
+    assert_eq!(Termination::from(StepEnd::Exited(Some(1))), Termination::Status(1));
+    assert_eq!(Termination::from(StepEnd::Exited(Some(137))), Termination::Status(137));
+    assert_eq!(Termination::from(StepEnd::Exited(None)), Termination::StatusUnavailable);
+    assert_eq!(Termination::from(StepEnd::TimedOut), Termination::TimedOut);
+    assert_eq!(Termination::from(StepEnd::Cancelled), Termination::Cancelled);
+}
+
+// ---- #16802: a Builder draw escalated to Codex ------------------------------
+
+mod glm_escalation {
+    use super::*;
+    use crate::observability::ops::capture::capture;
+    use crate::step_dispatch::glm_escalation::{self, Escalation, Inputs};
+    use crate::step_dispatch::outcome_ledger::{OutcomeClass, StepOutcome, PROVIDER_EXHAUSTED};
+    use crate::sweep_registry::step_ledger::StepRun;
+    use crate::sweep_registry::test_support::{lease_order_dispatch_registry, seed_token_pool};
+
+    const ESCALATED_ITEM: u32 = 16_802;
+    const OTHER_ITEM: u32 = 16_803;
+
+    /// A non-hermetic Builder registry on a host with a healthy Claude pool
+    /// and no Codex seat. Its fake `gh` logs every call.
+    fn registry(ws: &Path) -> (SweepRegistry, PathBuf) {
+        let (reg, gh_log, ..) = lease_order_dispatch_registry(ws, &[]);
+        let commands = ws.join(".claude").join("commands").join("loom");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("builder.md"), "# builder").unwrap();
+        seed_token_pool(ws, "agent-1");
+        // An ordinary Builder draw walks this list onto Claude, so the launch
+        // names its runtime on its span.
+        write_config(ws, r#"{"runtimes":{"rolePreference":{"builder":["claude"]}}}"#);
+        (reg, gh_log)
+    }
+
+    /// A Builder step that ran on the GLM route and failed, recorded the way
+    /// `settle` records it: a slow failure, so the fast-fail ladder stays out.
+    fn glm_failure(reg: &mut SweepRegistry, item: u32, outcome: StepOutcome) {
+        struct NoForge;
+        impl crate::step_dispatch::reeval_ladder::BodyForge for NoForge {
+            fn body(&mut self, _: u64) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn set_body(&mut self, _: u64, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let run = StepRun {
+            item,
+            step: StepRole::Builder,
+            sweep_id: format!("step-builder-{item}-1"),
+            outcome,
+            ran_for: Duration::from_secs(900),
+            failure_class: None,
+            attempt: Some(super::ended::AttemptEvidence {
+                runtime: Some(glm_escalation::GLM_ROUTE.to_string()),
+                ..Default::default()
+            }),
+            inputs: Some(Inputs {
+                body: Some("body-a".to_string()),
+                pr_head: None,
+            }),
+        };
+        reg.record_step_outcome(&run, &mut NoForge);
+    }
+
+    fn spawn(
+        registry: &Arc<std::sync::Mutex<SweepRegistry>>,
+        item: u32,
+    ) -> (Result<DispatchOutcome>, Vec<crate::telemetry::trace::SpanRecord>) {
+        let (result, signals) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                registry,
+                &StepSpawnRequest::new(item, StepRole::Builder),
+            )
+        });
+        (result, signals.spans)
+    }
+
+    /// Whether the forge log shows the two reads of `item`'s inputs.
+    fn inputs_read(calls: &str, item: u32) -> bool {
+        calls.contains(&format!("api repos/rjwalters/loom/issues/{item}"))
+            && calls.contains(&format!(
+                "api repos/rjwalters/loom/pulls?state=open&head=rjwalters:feature/issue-{item}&per_page=1"
+            ))
+    }
+
+    /// An ordinary Builder draw on this host: launched, on Claude, not escalated.
+    fn assert_ordinary_draw(spans: &[crate::telemetry::trace::SpanRecord]) {
+        let span = step_span(spans);
+        assert_eq!(span.attributes["loom.dispatch.admission_result"], "spawned");
+        assert_eq!(span.attributes["loom.runtime"], "claude");
+        assert!(!span.attributes.contains_key("loom.role_draw.escalated"));
+    }
+
+    fn step_span(
+        spans: &[crate::telemetry::trace::SpanRecord],
+    ) -> &crate::telemetry::trace::SpanRecord {
+        spans
+            .iter()
+            .find(|s| s.name.as_str() == "loom.dispatch.step")
+            .expect("the attempt's span")
+    }
+
+    /// Two failed GLM Builder attempts on an issue, then no Codex headroom:
+    /// the issue's next Builder draw is refused before any claim and waits,
+    /// while Claude is healthy and listed for the role. Its span says the
+    /// draw was escalated, from OpenCode, on two failures. A second issue
+    /// follows its ordinary draw onto Claude, and the forge is asked for the
+    /// inputs of the escalated issue alone.
+    #[test]
+    #[serial]
+    fn an_issue_with_two_glm_failures_waits_for_codex_and_never_takes_claude() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Failed, "unclassified"),
+        );
+        assert!(reg.builder_escalation_pending(ESCALATED_ITEM));
+        assert!(!reg.builder_escalation_pending(OTHER_ITEM));
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+
+        let (result, spans) = spawn(&registry, ESCALATED_ITEM);
+        let refusal = result.unwrap_err().downcast::<StepRefusal>().unwrap();
+        assert_eq!(refusal.reason, glm_escalation::WAIT_REASON, "{refusal}");
+        assert_eq!(
+            refusal.escalation.as_deref(),
+            Some(&Escalation {
+                from: "opencode".to_string(),
+                failures: 2,
+            })
+        );
+        let span = step_span(&spans);
+        assert_eq!(span.attributes["loom.dispatch.admission_result"], "refused");
+        assert_eq!(span.attributes["loom.dispatch.reason"], glm_escalation::WAIT_REASON);
+        assert!(!span.attributes.contains_key("loom.runtime"), "no runtime served it");
+        assert_eq!(span.attributes["loom.role_draw.escalated"], "true");
+        assert_eq!(span.attributes["loom.role_draw.escalated_from"], "opencode");
+        assert_eq!(span.attributes["loom.role_draw.escalated_failures"], "2");
+        // The refusal came before any claim: no lock, no spawn.
+        let reg = registry.lock().unwrap();
+        assert!(!reg
+            .config
+            .locks_dir()
+            .join(format!("issue-{ESCALATED_ITEM}"))
+            .exists());
+        assert!(!dir.path().join("spawn-invocations.log").exists(), "never Claude");
+        // The streak stands: the next draw is still escalated.
+        assert!(reg.builder_escalation_pending(ESCALATED_ITEM));
+        drop(reg);
+
+        // The forge was asked for the escalated issue's inputs, once.
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        let issue_reads = calls
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("api repos/rjwalters/loom/issues/{ESCALATED_ITEM}"))
+            })
+            .count();
+        assert_eq!(issue_reads, 1, "{calls}");
+        assert!(inputs_read(&calls, ESCALATED_ITEM), "{calls}");
+
+        // A second issue follows its ordinary draw: it launches, on Claude.
+        let (result, spans) = spawn(&registry, OTHER_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        assert_child_wrote(&dir.path().join("spawn-invocations.log"), "spawned");
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(!inputs_read(&calls, OTHER_ITEM), "no streak: no inputs read\n{calls}");
+
+        let mut reg = registry.lock().unwrap();
+        cancel_all(&mut reg);
+    }
+
+    /// One GLM failure is not enough: the issue's next Builder draw follows
+    /// its ordinary route.
+    #[test]
+    #[serial]
+    fn one_glm_failure_leaves_the_draw_ordinary() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        glm_failure(
+            &mut reg,
+            OTHER_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+        let (result, spans) = spawn(&registry, OTHER_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        let mut reg = registry.lock().unwrap();
+        cancel_all(&mut reg);
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(!inputs_read(&calls, OTHER_ITEM), "{calls}");
+    }
+
+    /// A changed issue body unpins the draw at the decision: the forge says
+    /// the body moved since the failures, the streak is reset, and the draw
+    /// follows its ordinary route onto Claude.
+    #[test]
+    #[serial]
+    fn a_moved_issue_body_unpins_the_draw() {
+        let dir = tempdir().unwrap();
+        let (mut reg, gh_log) = registry(dir.path());
+        // The streak was recorded against the digest of another body: the
+        // fixture's `gh` answers the issue read with a blank line, which is
+        // the body the failures saw.
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        glm_failure(
+            &mut reg,
+            ESCALATED_ITEM,
+            StepOutcome::new(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+        );
+        let registry = Arc::new(std::sync::Mutex::new(reg));
+        // Now the body reads differently.
+        let fake_gh = registry.lock().unwrap().config.gh_bin.clone().unwrap();
+        let original = std::fs::read_to_string(&fake_gh).unwrap();
+        let with_body = original.replace(
+            "if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then",
+            "if [[ \"$1\" == \"api\" && \"$2\" == repos/* && \"$2\" != *pulls* ]]; then printf '{\"body\":\"edited\"}\\n'; exit 0; fi\n             if [[ \"$1\" == \"api\" && \"$2\" == repos/* ]]; then",
+        );
+        std::fs::write(&fake_gh, with_body).unwrap();
+        let (result, spans) = spawn(&registry, ESCALATED_ITEM);
+        result.unwrap();
+        assert_ordinary_draw(&spans);
+        let mut reg = registry.lock().unwrap();
+        assert!(!reg.builder_escalation_pending(ESCALATED_ITEM), "the streak was reset");
+        cancel_all(&mut reg);
+        let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+        assert!(inputs_read(&calls, ESCALATED_ITEM), "{calls}");
+    }
+
+    /// The escalation a launch was pinned by rides to its `loom.sweep` close:
+    /// stored at the spawn, spent at the end.
+    #[test]
+    #[serial]
+    fn a_steps_escalation_rides_to_its_close_and_is_spent_there() {
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        let escalation = Escalation {
+            from: "opencode".to_string(),
+            failures: 2,
+        };
+        let request = StepSpawnRequest::new(9_168, StepRole::Builder);
+        let launch = StepLaunch {
+            admission: crate::runtime_preference::DispatchAdmission::none(),
+            model: None,
+            effort: None,
+            model_configured: None,
+            model_fallback: None,
+            profile_model: None,
+            selection: None,
+            escalation: Some(escalation.clone()),
+        };
+        let sweep_id = "step-builder-9168-1".to_string();
+        let prepared = reg
+            .spawn_prepared_step(&request, &sweep_id, launch, false)
+            .unwrap();
+        assert!(reg.step_escalations.is_empty(), "nothing stored before the spawn is recorded");
+        let outcome = reg
+            .finish_step_spawn(prepared, "agent-1".to_string(), "codex".to_string(), None)
+            .unwrap();
+        assert_eq!(outcome.sweep_id, sweep_id);
+        assert_eq!(reg.step_escalations.get(&sweep_id), Some(&escalation));
+        // An ordinary step stores nothing.
+        reg.end_step(
+            &sweep_id,
+            9_168,
+            StepRole::Builder,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+            None,
+        );
+        assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
+    }
 }

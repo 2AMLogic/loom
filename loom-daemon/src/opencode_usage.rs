@@ -27,23 +27,42 @@
 //! opened `?mode=ro` **and** with `SQLITE_OPEN_READ_ONLY`, so even a mistaken
 //! statement could not write to a store a live OpenCode process owns.
 //!
+//! # Rotation archives (Issue #16376)
+//!
+//! [`crate::opencode_db_rotation`] bounds the per-host store's disk footprint
+//! by periodically snapshotting the live file into a self-contained
+//! `opencode.db.<timestamp>.archive` beside it ([`ARCHIVE_SUFFIX`]) and
+//! replacing the live file with a fresh one. [`discover_opencode_dbs`]
+//! therefore returns each Loom-managed store's live file **and** its
+//! archive, and the reader folds every session id **once** across them: a
+//! session created before the rotation lives only in the archive, one created
+//! after it only in the live file, and a pair that overlaps (a swap
+//! interrupted between finalising the archive and removing the old live
+//! file) still counts each session once. An archive is a plain rollback-mode
+//! database, so the read-only open needs no `-shm` beside it.
+//!
 //! # Session identification
 //!
-//! A sweep's or role tick's own OpenCode sessions are identified by
-//! `session.directory` (the working directory OpenCode was invoked from,
-//! matched against an explicit caller-supplied set — see
-//! [`crate::usage_source`] for how a sweep's set gains its worktree and a role
-//! tick's does not) plus the caller's own wall-clock window. That is the same
-//! two-part key [`crate::role_tick_telemetry`]'s Claude-transcript attribution
-//! already uses for a tick with no per-invocation id to key on.
+//! A sweep's own OpenCode sessions are identified by `session.directory` (the
+//! working directory OpenCode was invoked from, matched against an explicit
+//! caller-supplied set — see [`crate::usage_source`] for how a sweep's set
+//! gains its worktree) plus the caller's own wall-clock window. That is the
+//! same two-part key [`crate::role_tick_telemetry`]'s Claude-transcript
+//! attribution already uses for a tick with no per-invocation id to key on.
 //!
 //! The issue's own design note observes that a launch's native JSON event
-//! stream carries the exact `sessionID`s used, which would be a *more* precise
-//! key than directory+window. That refinement is deliberately left as
-//! follow-up: it requires the event stream to be captured and correlated per
-//! launch, which no consumer does today, and directory+window already
-//! attributes correctly for every launch shape the fleet actually runs (one
-//! runtime process per directory at a time).
+//! stream carries the exact `sessionID`s used, which is a *more* precise key
+//! than directory+window — and #14048 delivers exactly that for the consumers
+//! that have the stream: a step's log holds its launch's whole event output,
+//! so [`crate::usage_source::native_session_ids`] parses the ids out of it,
+//! and [`tokens_by_model_for_ids`] selects the rows by identity. This matters
+//! most where directory+window provably cannot separate work: two concurrent
+//! same-role steps dispatched in one workspace overlap in time by
+//! construction. Directory+window remains the key for a sweep, for a step
+//! whose log named no id, and for the backfill CLI — but never for a **role
+//! tick** (Issue #16307): the store is host-wide, the key is not the tick's,
+//! and a tick that named no session id is read not at all rather than through
+//! a concurrent session at the same root.
 //!
 //! # Mapping to [`ModelUsageTotals`]
 //!
@@ -89,9 +108,13 @@ pub const OPENCODE_DB_ENV: &str = "LOOM_OPENCODE_DB";
 
 /// The ONLY query this module ever issues (see the module doc's "Security"
 /// section). Names `session` alone — never `credential`/`account`, which live
-/// in the same file.
-const SESSION_QUERY: &str = "SELECT model, tokens_input, tokens_output, tokens_reasoning, \
+/// in the same file. `id` is selected (#14048) so a caller holding the exact
+/// session ids a launch's own log names can attribute by them; it remains one
+/// statement over one table.
+const SESSION_QUERY: &str = "SELECT id, model, tokens_input, tokens_output, tokens_reasoning, \
      tokens_cache_read, tokens_cache_write, directory, time_created FROM session";
+
+pub use crate::session_filter::SessionFilter;
 
 /// Bounded wait for a lock held by a live OpenCode process, mirroring
 /// `crate::tokens_pool::monitor_db`'s own budget for the same reason: a held
@@ -101,7 +124,10 @@ const SQLITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Every `opencode.db` on this host: the operator's own OpenCode store at the
 /// XDG default `${XDG_DATA_HOME:-~/.local/share}/opencode/opencode.db`, plus one
 /// per Loom-managed OpenCode version under
-/// `~/.loom/opt/opencode-<ver>/xdg/data/opencode/opencode.db`. More than one
+/// `~/.loom/opt/opencode-<ver>/xdg/data/opencode/opencode.db` — and, beside
+/// each Loom-managed live file, its rotation archive(s)
+/// (`opencode.db.<timestamp>.archive`, see the module doc's "Rotation
+/// archives" section; matched by `loom_managed_dbs`). More than one
 /// version routinely coexists, and a sweep or role tick may have run against
 /// any of them — including the operator's own install, which is where live
 /// Z.ai GLM usage lands on a host with no Loom-managed store (Issue #8965) —
@@ -121,19 +147,23 @@ const SQLITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Loom-managed stores come first, sorted, then the XDG default, then the
 /// per-launch stores (most recently written first).
 ///
-/// [`OPENCODE_DB_ENV`] short-circuits the scan entirely when set (tests, and
-/// an operator pinning an exact path). `home` is injectable for tests;
+/// [`OPENCODE_DB_ENV`] short-circuits the scan when set (tests, and an
+/// operator pinning an exact path): the pinned file plus any rotation archive
+/// beside it, nothing else. `home` is injectable for tests;
 /// production passes `None` (resolves via `dirs::home_dir`). `XDG_DATA_HOME`,
 /// when set and non-empty, wins over `home` for the XDG default, as it does
 /// for OpenCode itself.
 #[must_use]
 pub fn discover_opencode_dbs(home: Option<&Path>) -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os(OPENCODE_DB_ENV).map(PathBuf::from) {
-        return if path.is_file() {
-            vec![path]
-        } else {
-            Vec::new()
-        };
+        // The pin names the live file; its rotation archives sit beside it
+        // and are read too, so a pinned store survives a rotation intact.
+        if !path.is_file() {
+            return Vec::new();
+        }
+        let mut found = vec![path.clone()];
+        found.extend(path.parent().map(archives_beside).unwrap_or_default());
+        return found;
     }
     // The native-tools base: an injected `home` (tests) derives it, so a test
     // never scans the host's real launch state; production honours
@@ -159,6 +189,27 @@ pub fn discover_opencode_dbs(home: Option<&Path>) -> Vec<PathBuf> {
 /// The default native-tools base relative to a home directory — the same
 /// path `native_tools::provision::state::create` falls back to.
 const NATIVE_TOOLS_SUBDIR: &str = ".local/state/loom/native-tools";
+
+/// The live store's file name under `<version>/xdg/data/opencode/`.
+pub const LIVE_DB_FILE: &str = "opencode.db";
+
+/// Suffix of a rotation archive (see [`crate::opencode_db_rotation`]): a
+/// self-contained, integrity-checked `VACUUM INTO` snapshot of the live
+/// store, finalised under `opencode.db.<timestamp>.archive` just before the
+/// live file is replaced by a fresh one. Plain rollback-journal mode, so it
+/// needs no `-wal`/`-shm` beside it to be read.
+pub const ARCHIVE_SUFFIX: &str = ".archive";
+
+/// Whether `name` is a rotation archive of the live store — exactly
+/// `opencode.db.<something>.archive`, nothing else. The in-progress
+/// `opencode.db.archive.partial` a rotation is still writing is deliberately
+/// not matched: until the rotation renames it, it is not a database.
+#[must_use]
+pub fn is_archive_name(name: &str) -> bool {
+    name.strip_prefix(LIVE_DB_FILE)
+        .and_then(|rest| rest.strip_suffix(ARCHIVE_SUFFIX))
+        .is_some_and(|middle| !middle.is_empty())
+}
 
 /// Most per-workspace directories [`native_launch_dbs`] enumerates.
 pub const MAX_NATIVE_WORKSPACES: usize = 256;
@@ -194,8 +245,51 @@ pub fn native_launch_dbs(base: &Path) -> Vec<PathBuf> {
     native_launch_dbs_bounded(base, MAX_NATIVE_LAUNCH_ENTRIES)
 }
 
+/// Every guarded per-launch `data/opencode/log/opencode.log` under `base` —
+/// the same bounded enumeration [`native_launch_dbs`] inspects, mapped to the
+/// log beside each store (Issue #16377). A launch whose run never created a
+/// store is still here when it wrote a log.
+#[must_use]
+pub fn native_launch_logs(base: &Path) -> Vec<PathBuf> {
+    let mut logs: Vec<PathBuf> = launch_dirs(base, MAX_NATIVE_LAUNCH_ENTRIES)
+        .into_iter()
+        .map(|launch| {
+            launch
+                .join("data")
+                .join("opencode")
+                .join("log")
+                .join("opencode.log")
+        })
+        .filter(|log| log.is_file())
+        .collect();
+    // `launch_dirs` yields raw `read_dir` order; sort so the sampler sees a
+    // stable, filesystem-independent order.
+    logs.sort();
+    logs
+}
+
 /// [`native_launch_dbs`] with the inspection bound injectable (tests).
 fn native_launch_dbs_bounded(base: &Path, max_entries: usize) -> Vec<PathBuf> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = launch_dirs(base, max_entries)
+        .into_iter()
+        .filter_map(|launch| {
+            let db = launch.join("data").join("opencode").join("opencode.db");
+            last_written(&db).map(|written| (written, db))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+        .into_iter()
+        .take(MAX_NATIVE_LAUNCH_DBS)
+        .map(|(_, db)| db)
+        .collect()
+}
+
+/// Per-launch directories under `base`, at most `max_entries`, ranked by their
+/// own mtime (newest first) when more than that exist — so a live launch is
+/// never lost to arbitrary directory order. An unreadable base or workspace
+/// contributes nothing.
+fn launch_dirs(base: &Path, max_entries: usize) -> Vec<PathBuf> {
     let Ok(workspaces) = std::fs::read_dir(base) else {
         return Vec::new();
     };
@@ -211,35 +305,21 @@ fn native_launch_dbs_bounded(base: &Path, max_entries: usize) -> Vec<PathBuf> {
             launches.push(launch.path());
         }
     }
-    if launches.len() > max_entries {
-        // A backlog: rank by the launch directory's own mtime so the live
-        // launch is not lost to arbitrary directory order.
-        let mut ranked: Vec<(Option<std::time::SystemTime>, PathBuf)> = launches
-            .into_iter()
-            .map(|dir| {
-                let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
-                (modified, dir)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        launches = ranked
-            .into_iter()
-            .take(max_entries)
-            .map(|(_, dir)| dir)
-            .collect();
+    if launches.len() <= max_entries {
+        return launches;
     }
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = launches
+    let mut ranked: Vec<(Option<std::time::SystemTime>, PathBuf)> = launches
         .into_iter()
-        .filter_map(|launch| {
-            let db = launch.join("data").join("opencode").join("opencode.db");
-            last_written(&db).map(|written| (written, db))
+        .map(|dir| {
+            let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            (modified, dir)
         })
         .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    candidates
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
         .into_iter()
-        .take(MAX_NATIVE_LAUNCH_DBS)
-        .map(|(_, db)| db)
+        .take(max_entries)
+        .map(|(_, dir)| dir)
         .collect()
 }
 
@@ -258,9 +338,13 @@ fn last_written(db: &Path) -> Option<std::time::SystemTime> {
     Some(wal.map_or(main, |wal| wal.max(main)))
 }
 
-/// Every `~/.loom/opt/opencode-<ver>/xdg/data/opencode/opencode.db` that
-/// exists, unsorted.
-fn loom_managed_dbs(home: &Path) -> Vec<PathBuf> {
+/// Every `~/.loom/opt/opencode-<ver>/xdg/data/opencode` directory that
+/// exists, unsorted — the per-version store directories both the reader
+/// (`loom_managed_dbs`) and the rotator (`crate::opencode_db_rotation`) walk.
+/// A directory is enumerated whether or not its live `opencode.db` exists:
+/// right after a rotation the live file is absent until the next OpenCode
+/// launch recreates it.
+pub(crate) fn loom_managed_store_dirs(home: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(home.join(".loom").join("opt")) else {
         return Vec::new();
     };
@@ -272,15 +356,44 @@ fn loom_managed_dbs(home: &Path) -> Vec<PathBuf> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("opencode-"))
         })
-        .map(|version_dir| {
-            version_dir
-                .join("xdg")
-                .join("data")
-                .join("opencode")
-                .join("opencode.db")
-        })
-        .filter(|db| db.is_file())
+        .map(|version_dir| version_dir.join("xdg").join("data").join("opencode"))
+        .filter(|dir| dir.is_dir())
         .collect()
+}
+
+/// Every rotation archive in `dir` that is a regular file
+/// (`opencode.db.<timestamp>.archive`, see [`is_archive_name`]), unsorted.
+/// The in-progress `.archive.partial` is never one. Shared with
+/// [`crate::opencode_db_rotation`], whose retention deletes what this lists.
+pub(crate) fn archives_beside(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_archive_name)
+                })
+                .filter(|path| path.is_file())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every Loom-managed store's live `opencode.db` plus its rotation archives,
+/// unsorted.
+fn loom_managed_dbs(home: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in loom_managed_store_dirs(home) {
+        let live = dir.join(LIVE_DB_FILE);
+        if live.is_file() {
+            found.push(live);
+        }
+        found.extend(archives_beside(&dir));
+    }
+    found
 }
 
 /// `${XDG_DATA_HOME:-<home>/.local/share}/opencode/opencode.db` — the store an
@@ -329,6 +442,9 @@ fn parse_provider_id(raw: &str) -> Option<String> {
 /// [`tokens_by_model`] and [`sessions_in`] fold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpencodeSessionUsage {
+    /// `session.id` — the `sessionID` the launch's own event stream names
+    /// (#14048), and the join key a step's log-parsed id set selects by.
+    pub session_id: Option<String>,
     /// `session.model.id`, e.g. `zai-org/GLM-5.3`.
     pub model: String,
     /// `session.model.providerID`, e.g. `friendli`. `None` when the JSON
@@ -362,7 +478,7 @@ impl OpencodeSessionUsage {
 }
 
 /// Decode and filter one `opencode.db`'s `session` rows: only those whose
-/// `directory` is in `directories` (exact string match) and, when `window` is
+/// `id` / `directory` pass `filter` ([`SessionFilter`]) and, when `window` is
 /// given, whose `time_created` falls inside it inclusively.
 ///
 /// `None` — never `Some(vec![])` — when the database cannot be opened or read
@@ -370,9 +486,25 @@ impl OpencodeSessionUsage {
 /// distinct, and only the caller knows which of them to collapse.
 pub fn sessions_in(
     db_path: &Path,
-    directories: &[PathBuf],
+    filter: &SessionFilter,
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
 ) -> Option<Vec<OpencodeSessionUsage>> {
+    read_sessions_in(db_path, filter, window).map(|read| read.rows)
+}
+
+#[derive(Default)]
+struct SessionRead {
+    rows: Vec<OpencodeSessionUsage>,
+    matched: bool,
+    undecodable_match: bool,
+    unreadable: bool,
+}
+
+fn read_sessions_in(
+    db_path: &Path,
+    filter: &SessionFilter,
+    window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> Option<SessionRead> {
     if !db_path.is_file() {
         return None;
     }
@@ -384,35 +516,59 @@ pub fn sessions_in(
     .ok()?;
     conn.busy_timeout(SQLITE_TIMEOUT).ok()?;
 
-    let wanted: Vec<&str> = directories
-        .iter()
-        .filter_map(|d| d.to_str())
-        .filter(|d| !d.is_empty())
-        .collect();
-
     let mut stmt = conn.prepare(SESSION_QUERY).ok()?;
     let rows = stmt
         .query_map([], |row| {
-            Ok(RawSessionRow {
-                model: row.get(0)?,
-                input: row.get(1)?,
-                output: row.get(2)?,
-                reasoning: row.get(3)?,
-                cache_read: row.get(4)?,
-                cache_write: row.get(5)?,
-                directory: row.get(6)?,
-                time_created: row.get(7)?,
-            })
+            let id: Option<String> = row.get(0)?;
+            let matched = id.as_ref().is_some_and(|id| filter.ids.contains(id));
+            let raw = || -> rusqlite::Result<RawSessionRow> {
+                Ok(RawSessionRow {
+                    id,
+                    model: row.get(1)?,
+                    input: row.get(2)?,
+                    output: row.get(3)?,
+                    reasoning: row.get(4)?,
+                    cache_read: row.get(5)?,
+                    cache_write: row.get(6)?,
+                    directory: row.get(7)?,
+                    time_created: row.get(8)?,
+                })
+            };
+            Ok((matched, raw().ok().and_then(|raw| raw.decode(filter, window))))
         })
-        .ok()?
-        .flatten()
-        .filter_map(|raw| raw.decode(&wanted, window))
-        .collect();
-    Some(rows)
+        .ok()?;
+    let mut read = SessionRead::default();
+    for row in rows {
+        match row {
+            Ok((_, Some(row))) => {
+                read.matched = true;
+                read.rows.push(row);
+            }
+            Ok((true, None)) => read.undecodable_match = true,
+            Ok((false, None)) => {}
+            Err(_) => read.unreadable = true,
+        }
+    }
+    Some(read)
+}
+
+/// [`sessions_in`] keyed on **session id** instead of directory + window
+/// (#14018): exactly the rows whose `session.id` is in `ids`.
+///
+/// The directory is no key at all under step dispatch — every session in the
+/// repo shares the workspace root — so a launch's own id, read off its step
+/// log, is the only attribution that cannot pick up a neighbour's tokens.
+pub fn sessions_by_id_in(
+    db_path: &Path,
+    ids: &std::collections::HashSet<&str>,
+) -> Option<Vec<OpencodeSessionUsage>> {
+    let owned: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
+    sessions_in(db_path, &SessionFilter::ids(&owned), None)
 }
 
 /// A `session` row exactly as [`SESSION_QUERY`] returns it, before decoding.
 struct RawSessionRow {
+    id: Option<String>,
     model: Option<String>,
     input: Option<i64>,
     output: Option<i64>,
@@ -424,29 +580,43 @@ struct RawSessionRow {
 }
 
 impl RawSessionRow {
-    /// `None` when the row is not attributable to `wanted`/`window`, or when
+    /// `None` when the row is not attributable to `filter`/`window`, or when
     /// it carries no usable model id — never a guessed substitute.
     fn decode(
         self,
-        wanted: &[&str],
+        filter: &SessionFilter,
         window: Option<(DateTime<Utc>, DateTime<Utc>)>,
     ) -> Option<OpencodeSessionUsage> {
         let directory = self.directory?;
-        if !wanted.iter().any(|w| *w == directory) {
+        if !filter.matches(&directory, self.id.as_deref()) {
             return None;
         }
-        // `time_created` is NOT NULL in the real schema; a row without a
-        // decodable one is unattributable to a window, so it is dropped rather
-        // than assumed to be inside it.
-        let created_at = DateTime::<Utc>::from_timestamp_millis(self.time_created?)?;
-        if let Some((start, end)) = window {
-            if created_at < start || created_at > end {
-                return None;
+        // An id-keyed filter (#14048) selects the row by identity: the window
+        // is then redundant — the id cannot name another launch's session —
+        // and applying it would only drop a session that started earlier.
+        let created_at = if filter.ids.is_empty() {
+            // `time_created` is NOT NULL in the real schema; a row without a
+            // decodable one is unattributable to a window, so it is dropped
+            // rather than assumed to be inside it.
+            let created_at = DateTime::<Utc>::from_timestamp_millis(self.time_created?)?;
+            if let Some((start, end)) = window {
+                if created_at < start || created_at > end {
+                    return None;
+                }
             }
-        }
+            created_at
+        } else {
+            // The id is the whole key, so a NULL or undecodable `time_created`
+            // must not drop the row: `created_at` is only an ordering hint
+            // here, and `Utc::now()` stands in for it.
+            self.time_created
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .unwrap_or_else(Utc::now)
+        };
         let model_json = self.model?;
         let model = parse_model_id(&model_json)?;
         Some(OpencodeSessionUsage {
+            session_id: self.id,
             model,
             provider: parse_provider_id(&model_json),
             directory,
@@ -472,18 +642,83 @@ pub fn sessions(
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
     home: Option<&Path>,
 ) -> Vec<OpencodeSessionUsage> {
-    let mut all: Vec<OpencodeSessionUsage> = discover_opencode_dbs(home)
-        .into_iter()
-        .filter_map(|db| sessions_in(&db, directories, window))
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect();
-    all.sort_by(|a, b| {
+    sessions_selected(&SessionFilter::directories(directories), window, home)
+}
+
+/// Every session with exactly one of `ids`, across EVERY installed OpenCode
+/// version's store — the by-id counterpart of [`sessions`] (#14048). The ids
+/// come from a launch's own event stream (its log's `sessionID` values), so
+/// no directory or window constraint applies: the id is the whole key, and a
+/// session the store holds under a DIFFERENT directory than the caller's
+/// workspace is still this launch's and still counts.
+#[must_use]
+pub fn sessions_for_ids(ids: &[String], home: Option<&Path>) -> Vec<OpencodeSessionUsage> {
+    sessions_selected(&SessionFilter::ids(ids), None, home)
+}
+
+/// The one selector every public listing and by-id total routes through:
+/// filter every discovered store with `filter`, drop usage-free rows, sort
+/// oldest-first.
+///
+/// Every row is also deduplicated by session id across stores, whichever key
+/// selected it — a session reachable through two stores (a cross-version
+/// store copy, or a live file overlapping its rotation archive after an
+/// interrupted swap, #16376) is one session, not two, so its tokens are never
+/// counted twice. A row without an id has nothing to deduplicate on and is
+/// kept as-is. The dedupe runs over usage-bearing rows only: an all-zero
+/// creation row (see [`OpencodeSessionUsage::is_empty`]) in the
+/// first-discovered store must not claim the id and shadow the copy that
+/// holds the usage — and the live file is always discovered before its own
+/// archive, so the newer copy wins.
+///
+/// An empty `filter` (no directories and no ids) matches nothing, so this
+/// returns before [`discover_opencode_dbs`] walks the native-tools base and
+/// before any store is opened — the common case for a PR whose steps all ran on
+/// Claude, where no OpenCode session id exists.
+fn sessions_selected(
+    filter: &SessionFilter,
+    window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    home: Option<&Path>,
+) -> Vec<OpencodeSessionUsage> {
+    read_selected_sessions(filter, window, home).rows
+}
+
+fn read_selected_sessions(
+    filter: &SessionFilter,
+    window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    home: Option<&Path>,
+) -> SessionRead {
+    if filter.directories.is_empty() && filter.ids.is_empty() {
+        return SessionRead::default();
+    }
+    let stores = discover_opencode_dbs(home);
+    let mut read = SessionRead {
+        unreadable: stores.is_empty(),
+        ..SessionRead::default()
+    };
+    for db in stores {
+        if let Some(store) = read_sessions_in(&db, filter, window) {
+            read.matched |= store.matched;
+            read.undecodable_match |= store.undecodable_match;
+            read.unreadable |= store.unreadable;
+            read.rows.extend(store.rows);
+        } else {
+            read.unreadable = true;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    read.rows.retain(|s| {
+        !s.is_empty()
+            && s.session_id
+                .as_ref()
+                .is_none_or(|id| seen.insert(id.clone()))
+    });
+    read.rows.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.model.cmp(&b.model))
     });
-    all
+    read
 }
 
 /// Per-`(model, speed, service_tier)` token totals for `directories` across
@@ -511,6 +746,54 @@ pub fn tokens_by_model(
     home: Option<&Path>,
 ) -> Option<Vec<ModelUsageTotals>> {
     fold_sessions(sessions(directories, window, home))
+}
+
+/// Per-`(model, speed, service_tier)` token totals for exactly `ids` (#14048)
+/// — the by-id counterpart of [`tokens_by_model`], keyed by the `sessionID`
+/// values a launch's own log names rather than by directory+window. `None` —
+/// never `Some(vec![])` — when no store holds any of the ids: unknown is not
+/// zero.
+#[must_use]
+pub fn tokens_by_model_for_ids(
+    ids: &[String],
+    home: Option<&Path>,
+) -> Option<Vec<ModelUsageTotals>> {
+    fold_sessions(sessions_for_ids(ids, home))
+}
+
+/// The usage rows or the reason a by-id read could not produce them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdLookup {
+    /// The named sessions' attributable per-model rows, deduplicated by id.
+    Found(Vec<ModelUsageTotals>),
+    /// The search had no stores or some candidate data could not be read.
+    NoStore,
+    /// Every candidate store was read and none held any of the ids.
+    NotFound,
+    /// A named session recorded no tokens.
+    NoUsage,
+    /// A named session was present but could not be decoded for attribution.
+    Unattributable,
+}
+
+/// Read named sessions once and preserve the evidence for a missing result.
+#[must_use]
+pub fn lookup_ids(ids: &[String], home: Option<&Path>) -> IdLookup {
+    if ids.is_empty() {
+        return IdLookup::NotFound;
+    }
+    let read = read_selected_sessions(&SessionFilter::ids(ids), None, home);
+    if let Some(rows) = fold_sessions(read.rows) {
+        IdLookup::Found(rows)
+    } else if read.unreadable {
+        IdLookup::NoStore
+    } else if read.undecodable_match {
+        IdLookup::Unattributable
+    } else if read.matched {
+        IdLookup::NoUsage
+    } else {
+        IdLookup::NotFound
+    }
 }
 
 /// Fold already-selected sessions into per-model totals — the whole of

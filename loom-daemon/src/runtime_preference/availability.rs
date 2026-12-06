@@ -167,7 +167,20 @@ pub fn availability_in(
         "claude" => claude(root),
         "codex" => codex(root, admitted, now),
         runtime if crate::worker_spawn::is_native(runtime) => native(root, tap, runtime),
-        runtime => generic(root, runtime, admitted, binary_env),
+        // #14945: a tier-3 manifest may declare a mandatory credential pool
+        // (`agy`, the Antigravity pilot). Such a tap composes the binary
+        // gate with the shared pool check — the SAME `api_keys:<provider>`
+        // source a native tap with a pooled profile reports, so one account
+        // cap governs both routes and `hold_pool_slot` reserves either.
+        // A declaration that does not parse stays ungated here and fails
+        // loudly at launch, the split `native()` already gives an
+        // unresolvable profile.
+        runtime => match crate::runtime_launch::pooled_tier3(root, runtime) {
+            Ok(Some(declaration)) => {
+                pooled_tier3(root, runtime, admitted, binary_env, &declaration)
+            }
+            _ => generic(root, runtime, admitted, binary_env),
+        },
     }
 }
 
@@ -222,25 +235,84 @@ fn generic(
     if admitted.execution.is_some() {
         return ungated(CredentialSource::Unobservable);
     }
-    let Some(bin) = crate::runtime_launch::cli_bin_with(root, runtime, env.cli_bin.as_deref())
-    else {
-        return ungated(CredentialSource::Unobservable);
-    };
+    binary_gate(root, runtime, env).unwrap_or_else(|| ungated(CredentialSource::Unobservable))
+}
+
+/// The tier-3 binary gate on its own (#9368, factored out of [`generic`] for
+/// the pooled pilot's composition, #14945): `Some(Exhausted)` when a known
+/// binary name provably does not resolve, `None` when it resolves or cannot
+/// be checked (fail-open, per the module's one rule).
+fn binary_gate(root: &Path, runtime: &str, env: &BinaryEnv) -> Option<Availability> {
+    let bin = crate::runtime_launch::cli_bin_with(root, runtime, env.cli_bin.as_deref())?;
     if binary_resolves(&bin, env.path.as_deref()) != Some(false) {
-        return ungated(CredentialSource::Unobservable);
+        return None;
     }
     let detail = if Path::new(&bin).is_absolute() {
         format!("'{bin}' is not an executable file")
     } else {
         format!("'{bin}' not found in PATH")
     };
-    Availability::Exhausted {
+    Some(Availability::Exhausted {
         source: CredentialSource::Binary,
         hold: PoolHold::Unprovisioned,
         detail: format!(
             "{detail} — install the CLI or drop tier-3 runtime {runtime} from the preference \
              list; #9368"
         ),
+    })
+}
+
+/// A tier-3 tap whose manifest declares a mandatory credential pool (#14945,
+/// the Antigravity `agy` pilot): the binary gate composed with the shared
+/// pool check.
+///
+/// The binary is asked first — an uninstalled CLI is unavailable whatever
+/// the pool says, and its `Unprovisioned` hold names the install step, not
+/// the pool. The pool is asked second and, unlike the native ladder, has no
+/// exported-variable or auth-file escape: the declaration made it mandatory,
+/// so an ambient `GEMINI_API_KEY` cannot make this tap spawnable, and a dry
+/// pool is the wall in every state the native ladder's step 3 already
+/// defines. The reported source is the shared `api_keys:<provider>` one, so
+/// one account's cap governs this route and a native route on the same
+/// namespace (OpenCode's `quick-flash`) alike.
+fn pooled_tier3(
+    root: &Path,
+    runtime: &str,
+    admitted: &ResolvedRuntime,
+    env: &BinaryEnv,
+    declaration: &crate::runtime_launch::PooledTier3,
+) -> Availability {
+    // A contained launch (#8787) execs inside its own environment; neither
+    // the host's PATH nor the host's pool says what it could use.
+    if admitted.execution.is_some() {
+        return ungated(CredentialSource::Unobservable);
+    }
+    if let Some(exhausted) = binary_gate(root, runtime, env) {
+        return exhausted;
+    }
+    let source = CredentialSource::ApiKeys {
+        provider: declaration.provider.clone(),
+    };
+    match crate::api_keys_pool::is_pooled(root, &declaration.provider) {
+        Ok(false) => Availability::Exhausted {
+            source,
+            hold: PoolHold::Unprovisioned,
+            detail: format!(
+                "runtime {runtime} requires the {} API-key pool (manifest credentialPool) and \
+                 none is registered on this host; an ambient {} cannot substitute — loom-daemon \
+                 api-keys add {} <account>; #14945",
+                declaration.provider, declaration.env_var, declaration.provider
+            ),
+        },
+        Err(error) => Availability::Exhausted {
+            source,
+            hold: PoolHold::Unreadable(PoolStateFile::Inventory),
+            detail: format!(
+                "the API-key pool for provider {:?} could not be read: {error}",
+                declaration.provider
+            ),
+        },
+        Ok(true) => api_keys_pool_availability(root, &declaration.provider, source),
     }
 }
 
@@ -301,7 +373,20 @@ fn claude(root: &Path) -> Availability {
                 .to_string(),
         };
     }
-    let pool = crate::tokens_pool::select::spawnable_pool_state(root);
+    // #13873: `model_fallback::preflight_pool_state` shares the gate's
+    // scans but asks the pool-level question — account-wide unless the
+    // fallback block is enabled, in which case an account counts while
+    // some known model class stays unmarked for it, so this mapping holds
+    // only when no class could serve any spawn the pool would receive.
+    // `claude_gate` (`exhausted_for_launch`) keeps its finer per-launch
+    // scope: the resolved model's own rung chain, or the account-wide read
+    // when no model resolves. The two agree at the states the preference
+    // walk decides on — a pool no class can serve is Exhausted here and
+    // skipped there; anything else is Spawnable here and gated only
+    // per-launch — which is what
+    // `claude_availability_agrees_with_the_preflight_gate` pins, toggle
+    // included.
+    let pool = crate::sweep_registry::model_fallback::preflight_pool_state(root);
     if pool.total > 0 && pool.usable == 0 {
         return Availability::Exhausted {
             source,
@@ -326,7 +411,8 @@ fn claude(root: &Path) -> Availability {
 /// availability mapping" direction on #8436.
 ///
 /// **Known blind spot (#8443).** Role ticks do not record `TOKEN_EXHAUSTED`
-/// health holds — only the sweep reaper calls `record_terminal_for_model` —
+/// health holds — only the sweep reaper calls
+/// `record_terminal_for_model_with_reset` —
 /// so an account whose *usage* is capped can still read as spawnable here.
 /// That is a defect in the health feed this function consumes, not in the
 /// mapping; it makes the Codex tier read as available more often than it is,
@@ -360,36 +446,17 @@ fn codex(root: &Path, admitted: &ResolvedRuntime, now: u64) -> Availability {
     if !crate::role_runner::runtime_preflight::codex_pool_is_the_wall(root, admitted) {
         return ungated(CredentialSource::Unobservable);
     }
-    let state = crate::role_runner::runtime_preflight::codex_pool_state(root, now);
+    let state = crate::role_runner::runtime_preflight::codex_pool_state(
+        root,
+        now,
+        admitted.execution.is_none() && super::codex_guard::guarded(&admitted.role),
+    );
     if let Some((file, error)) = &state.read_error {
         return Availability::Exhausted {
             source,
             hold: PoolHold::Unreadable(*file),
             detail: format!("{} could not be read: {error}", file.as_str()),
         };
-    }
-    // A merging role may draw a Codex seat only when every seat it could draw
-    // runs Loom's guard hook (#9390 follow-up; see `codex_guard`). Otherwise
-    // the walk falls through to the next tap instead of selecting Codex and
-    // failing the tick in spawn-codex.sh's own fail-closed check.
-    if state.spawnable > 0 && super::codex_guard::guarded(&admitted.role) {
-        let unready = super::codex_guard::unready_profiles(root);
-        if unready.as_ref().map_or(true, |names| !names.is_empty()) {
-            return Availability::Exhausted {
-                source,
-                hold: PoolHold::Unprovisioned,
-                detail: match unready {
-                    Ok(names) => format!(
-                        "Loom's guard hook is not ready on Codex profile(s) {} for this \
-                         merging role ({}) — provision-codex-hooks.sh verify --all-profiles \
-                         --workspace <repo>; #9390",
-                        names.join(", "),
-                        admitted.role
-                    ),
-                    Err(reason) => format!("{reason} ({}) — #9390", admitted.role),
-                },
-            };
-        }
     }
     if state.spawnable > 0 {
         return Availability::Spawnable {
@@ -398,7 +465,7 @@ fn codex(root: &Path, admitted: &ResolvedRuntime, now: u64) -> Availability {
             total: Some(state.enabled),
         };
     }
-    let hold = if state.enabled == 0 {
+    let hold = if state.untrusted.len() == state.enabled {
         PoolHold::Unprovisioned
     } else {
         PoolHold::SelfHealing
@@ -434,6 +501,12 @@ fn codex(root: &Path, admitted: &ResolvedRuntime, now: u64) -> Availability {
 ///
 /// An unreadable pool directory is fail-closed too, matching the ladder's
 /// step 3 refusal.
+///
+/// A pooled provider counts only accounts **under their concurrency cap**
+/// (#14944): one that is selectable but already holds `maxConcurrent` live
+/// spawns would be refused by the ladder's tier 0, so a pool with nothing else
+/// is [`PoolHold::SelfHealing`] and the walk moves on. So is one whose free
+/// slots are all held by other draws' reservations (#14983).
 fn native(root: &Path, tap: &Tap, runtime: &str) -> Availability {
     let config = crate::config_resolver::resolve_effective_config(root);
     // An unresolvable profile is not this function's error to report: the
@@ -506,7 +579,14 @@ fn native(root: &Path, tap: &Tap, runtime: &str) -> Availability {
             }
         }
     }
-    let health = match crate::api_keys_pool::select::health(root, Some(&provider)) {
+    let health = match crate::api_keys_pool::select::health_in(
+        &crate::api_keys_pool::paths::pool_roots(root),
+        Some(&provider),
+        // #14932: a cap the workspace's `runtimes.apiKeyLimits` block declares
+        // counts here exactly as a file-declared one. The config is already
+        // resolved above; handing it over reads the tiers once per pass.
+        &crate::api_keys_pool::limits::ConfiguredLimits::from_config(&config),
+    ) {
         Ok(health) => health,
         Err(error) => {
             return Availability::Exhausted {
@@ -518,6 +598,27 @@ fn native(root: &Path, tap: &Tap, runtime: &str) -> Availability {
             }
         }
     };
+    api_keys_pool_availability_with(health, &provider, source)
+}
+
+/// The health-counting half of a pooled tap's availability, shared by the
+/// native ladder mirror above and the tier-3 pooled pilot (#14945): one
+/// implementation of "would the selection ladder offer this walk a
+/// credential?" over a provider's already-read health snapshot.
+///
+/// #14944: count what the selection ladder would offer, i.e. accounts under
+/// their declared `maxConcurrent`. `selectable` ignores the cap, so a pool
+/// whose every account was at it read as spawnable here, the draw picked
+/// it, and the launch was refused at 78 (`stage=credential`) with the tick
+/// lost. #14983: slots other draws have reserved count as taken too. This
+/// read holds nothing; a dispatching role tick takes its slot in
+/// `gate_admitted_candidate` (`api_keys_pool::reservation`), and the ladder
+/// stays the enforcement point.
+fn api_keys_pool_availability_with(
+    health: Vec<crate::api_keys_pool::select::ProviderHealth>,
+    provider: &str,
+    source: CredentialSource,
+) -> Availability {
     let Some(entry) = health.into_iter().find(|h| h.provider == provider) else {
         return ungated(CredentialSource::Unobservable);
     };
@@ -530,11 +631,30 @@ fn native(root: &Path, tap: &Tap, runtime: &str) -> Availability {
             ),
         };
     }
-    if entry.selectable > 0 {
+    let reserved_out = entry.unreserved_slots == Some(0);
+    if entry.selectable_under_cap > 0 && !reserved_out {
         return Availability::Spawnable {
             source,
-            spawnable: Some(entry.selectable),
+            spawnable: Some(entry.selectable_under_cap),
             total: Some(entry.total),
+        };
+    }
+    if entry.selectable_under_cap > 0 {
+        return Availability::Exhausted {
+            source,
+            hold: PoolHold::SelfHealing,
+            detail: reserved_detail(provider),
+        };
+    }
+    if entry.selectable > 0 {
+        return Availability::Exhausted {
+            source,
+            hold: PoolHold::SelfHealing,
+            detail: format!(
+                "pool {provider} at cap: 0/{} selectable account(s) under maxConcurrent ({} at \
+                 capacity); clears when a spawn exits — #14944",
+                entry.selectable, entry.at_capacity
+            ),
         };
     }
     Availability::Exhausted {
@@ -550,6 +670,39 @@ fn native(root: &Path, tap: &Tap, runtime: &str) -> Availability {
             entry.total, entry.exhausted, entry.disabled, entry.at_capacity
         ),
     }
+}
+
+/// [`api_keys_pool_availability_with`] with the health snapshot read here —
+/// the shape a caller that has not already read the pool uses (the tier-3
+/// pooled pilot, #14945).
+fn api_keys_pool_availability(
+    root: &Path,
+    provider: &str,
+    source: CredentialSource,
+) -> Availability {
+    let health = match crate::api_keys_pool::select::health(root, Some(provider)) {
+        Ok(health) => health,
+        Err(error) => {
+            return Availability::Exhausted {
+                source,
+                hold: PoolHold::Unreadable(PoolStateFile::Inventory),
+                detail: format!(
+                    "the API-key pool for provider {provider:?} could not be read: {error}"
+                ),
+            }
+        }
+    };
+    api_keys_pool_availability_with(health, provider, source)
+}
+
+/// The skip detail for a pool whose last free slot another draw holds
+/// (#14983). Shares its `pool <provider> at cap` prefix with the #14944 skip,
+/// so one grep finds both.
+pub(crate) fn reserved_detail(provider: &str) -> String {
+    format!(
+        "pool {provider} at cap: every free slot under maxConcurrent is reserved by a concurrent \
+         draw; clears when that launch acquires or its reservation expires — #14983"
+    )
 }
 
 /// Whether an external native auth snapshot is configured — the one way a

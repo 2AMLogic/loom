@@ -22,24 +22,13 @@ fn cancelling_an_issue_sweep_stamps_its_claim_check_with_the_sweep_id() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(8802),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(8802),
+            )
         },
     );
 

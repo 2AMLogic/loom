@@ -18,7 +18,9 @@
 //! two consecutive cycles. That last one is the backstop for a claimant that
 //! finished without calling `release`: the label is the projection the role
 //! removes when it is done, and two cycles tolerate a reclaim's
-//! remove-then-add.
+//! remove-then-add. A PATCH the forge refuses — a rate limit (HTTP 403 or
+//! 429) — stops nothing: the next cycle retries it, and the renewal clock
+//! waits for a PATCH that landed ([`after_patch`]).
 //!
 //! ## A renewal never revives an expired lease
 //!
@@ -48,7 +50,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use super::super::lease_renewer::{self, Key, Store};
-use super::{claim_state, lease_body, ClaimState, Ctx, Gh, Identity, Role, Row, GH_TIMEOUT};
+use super::{
+    claim_state, lease_body, ClaimState, Ctx, Gh, Identity, Role, RoleLeaseRow, GH_TIMEOUT,
+};
 
 /// Renewal cadence, shared with the issue renewer's knob.
 const INTERVAL_ENV: &str = "SWEEP_LEASE_RENEW_INTERVAL_SECS";
@@ -98,6 +102,13 @@ pub(crate) struct RenewLoopArgs {
     /// guard ages from here. Default: the loop's own start.
     #[arg(long)]
     pub(crate) leased_at: Option<DateTime<Utc>>,
+    /// A Doctor lease's claim-time head (#15967): kept on the marker at every
+    /// renewal. Absent for every other role.
+    #[arg(long)]
+    pub(crate) head: Option<String>,
+    /// The lease's `runtime=` (#16709): kept on the marker at every renewal.
+    #[arg(long, hide = true)]
+    pub(crate) runtime: Option<String>,
     #[arg(long)]
     pub(crate) workspace: PathBuf,
 }
@@ -171,12 +182,41 @@ pub(crate) fn pre_patch_guard(
     }
 }
 
+/// What one renewal PATCH leaves the loop with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Patched {
+    /// `updated_at` advanced.
+    Renewed,
+    /// Retryable: a rate limit (HTTP 403 or 429), a 5xx, an unrunnable `gh`.
+    Retry,
+    /// The lease comment is gone (HTTP 404).
+    Gone,
+}
+
+/// Apply one PATCH's `result` to the renewal clock. Only a successful PATCH
+/// moves the clock to `attempt` (#16621). A retryable failure keeps the last
+/// successful renewal, so a quota outage that refuses every PATCH lets the
+/// next cycle retry inside the window, and the wall-clock guard stops the
+/// loop at the TTL margin — without a PATCH that could revive the lease.
+/// Pure.
+pub(crate) fn after_patch(
+    result: Result<(), bool>,
+    last_renewed: DateTime<Utc>,
+    attempt: DateTime<Utc>,
+) -> (DateTime<Utc>, Patched) {
+    match result {
+        Ok(()) => (attempt, Patched::Renewed),
+        Err(true) => (last_renewed, Patched::Gone),
+        Err(false) => (last_renewed, Patched::Retry),
+    }
+}
+
 /// The forge state the renewal guard reads: [`claim_state`] at the full TTL
 /// (peers are judged exactly as a fence would judge them), except that this
 /// claimant's own earliest lease must also be live against `TTL - margin`,
 /// or it reads [`ClaimState::Free`]. Pure.
 pub(crate) fn forge_state(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -287,18 +327,18 @@ fn repo_of(root: &Path) -> String {
     lease_renewer::repo_identity(std::env::var("LOOM_REPO").ok().as_deref(), root)
 }
 
-/// Start the detached loop; returns the line to report.
+/// Start the detached loop; returns the line to report. `head` is a Doctor
+/// lease's claim-time head (#15967), kept on the marker at every renewal.
 pub(crate) fn spawn(
     ctx: &Ctx,
     comment_id: u64,
     watch_pid: u32,
     leased_at: DateTime<Utc>,
+    head: Option<&str>,
+    step: Option<crate::step_role::StepRole>,
+    runtime: Option<&str>,
 ) -> String {
-    let interval = std::env::var(INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_INTERVAL_SECS);
+    let interval = crate::env_flag::env_positive(INTERVAL_ENV).unwrap_or(DEFAULT_INTERVAL_SECS);
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return format!("renewer not started ({e}); the lease ages out at the TTL"),
@@ -307,7 +347,7 @@ pub(crate) fn spawn(
     command
         .args(["lease", "pr", "renew-loop", &ctx.common.pr.to_string()])
         .args(["--role", ctx.me.role.as_str()])
-        .args(ctx.me.step.map(|s| format!("--step={s}")))
+        .args(step.map(|s| format!("--step={s}")))
         .args(["--host", &ctx.me.host, "--sweep-id", &ctx.me.sweep])
         .args(["--comment-id", &comment_id.to_string()])
         .args(["--watch-pid", &watch_pid.to_string()])
@@ -316,6 +356,8 @@ pub(crate) fn spawn(
             "--leased-at",
             &leased_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         ])
+        .args(head.map(|h| format!("--head={h}")))
+        .args(runtime.map(|r| format!("--runtime={r}")))
         .arg("--workspace")
         .arg(&ctx.gh.root)
         .stdin(Stdio::null())
@@ -327,13 +369,28 @@ pub(crate) fn spawn(
     }
     super::super::lease_ensure::mark_inherited_fds_cloexec();
     match command.spawn() {
-        Ok(child) => format!(
-            "renewer {} keeps the lease fresh every {interval}s while pid {watch_pid} lives (log: \
-             .loom/logs/pr-lease/pr-{}-{}.log)",
-            child.id(),
-            ctx.common.pr,
-            ctx.me.role.as_str()
-        ),
+        Ok(child) => {
+            // #14100: attribute the renewer's pid — this is the per-step,
+            // long-lived self-spawn the issue's OOM line must be matchable
+            // to. Start line only: the parent returns immediately after the
+            // spawn, so a `Tracked` here would log a misleading `abandoned`
+            // exit at once and stop the sampler.
+            log::info!(
+                "{}",
+                crate::self_spawn_log::start_line(
+                    "pr_lease_renewer",
+                    child.id(),
+                    &crate::fleet_sync::git_spawn_log::argv_of(&command)
+                )
+            );
+            format!(
+                "renewer {} keeps the lease fresh every {interval}s while pid {watch_pid} lives (log: \
+                 .loom/logs/pr-lease/pr-{}-{}.log)",
+                child.id(),
+                ctx.common.pr,
+                ctx.me.role.as_str()
+            )
+        }
         Err(e) => format!("renewer not started ({e}); the lease ages out at the TTL"),
     }
 }
@@ -369,7 +426,9 @@ pub(crate) fn run_loop(args: &RenewLoopArgs) {
         host: args.host.clone(),
         sweep: args.sweep_id.clone(),
         step: args.step,
-    };
+        runtime: None,
+    }
+    .with_runtime(args.runtime.as_deref());
     let say = |line: &str| note(&root, args.pr, args.role, line);
     let store = Store::from_env();
     let key = key(&repo_of(&root), &me, args.pr);
@@ -455,17 +514,17 @@ pub(crate) fn run_loop(args: &RenewLoopArgs) {
                     say(&format!("renewer stopping: {why}"));
                     return;
                 }
-                let body = lease_body(&me, args.pr, Some(attempt));
-                match gh.patch(args.comment_id, &body) {
-                    Ok(()) => {
-                        last_renewed = attempt;
-                        say("renewed");
-                    }
-                    Err(true) => {
+                let body = lease_body(&me, args.pr, Some(attempt), args.head.as_deref());
+                let (clock, patched) =
+                    after_patch(gh.patch(args.comment_id, &body), last_renewed, attempt);
+                last_renewed = clock;
+                match patched {
+                    Patched::Renewed => say("renewed"),
+                    Patched::Gone => {
                         say("renewer stopping: the lease comment is gone");
                         return;
                     }
-                    Err(false) => say("renewal PATCH failed; retrying next cycle"),
+                    Patched::Retry => say("renewal PATCH failed; retrying next cycle"),
                 }
             }
         }

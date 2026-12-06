@@ -23,7 +23,8 @@ pub(super) fn reason_in(contents: &str, tick_anchor: &str) -> Option<String> {
     if tick_anchor.is_empty() {
         return None;
     }
-    let result = crate::sweep_registry::parse_terminal_result_after(contents, tick_anchor)?;
+    let region = super::super::model_resolution::role_log_section(contents, tick_anchor)?;
+    let result = crate::sweep_registry::parse_terminal_result_in(region)?;
     (result.category == TerminalClassification::SessionMountStale).then(|| {
         format!(
             "{REASON_PREFIX}: the Codex session container for account {} does not mount this \
@@ -39,15 +40,28 @@ pub(super) fn reason_in(contents: &str, tick_anchor: &str) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::role_tick_telemetry::{is_session_down_reason, is_session_mount_stale_reason};
+    use crate::role_tick_telemetry::{
+        is_session_down_reason, is_session_mount_stale_reason, session_refusal_account,
+    };
 
-    const ANCHOR: &str = "=== tick 1 ===";
+    const ANCHOR: &str = "2026-10-02T21:04:42.924756Z";
+    const LATER: &str = "2026-10-02T21:05:42.924756Z";
+
+    /// One tick's region of a role log: its header line (carrying `anchor`),
+    /// then `body`.
+    fn tick(anchor: &str, body: &str) -> String {
+        format!("\n==== loom-daemon role_runner: {anchor} role=judge model=default ====\n{body}")
+    }
+
+    fn record(account: &str, category: &str) -> String {
+        format!(
+            "# LOOM_TERMINAL_RESULT v=2 provider=codex account={account} category={category} \
+             exit_code=78 model=none\n"
+        )
+    }
 
     fn log(category: &str) -> String {
-        format!(
-            "{ANCHOR}\n# LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-3 \
-             category={category} exit_code=78 model=none\n"
-        )
+        tick(ANCHOR, &record("agent-3", category))
     }
 
     #[test]
@@ -55,7 +69,7 @@ mod tests {
         let reason = reason_in(&log("SESSION_MOUNT_STALE"), ANCHOR).unwrap();
         assert!(is_session_mount_stale_reason(&reason), "{reason}");
         assert!(!is_session_down_reason(&reason), "{reason}");
-        assert!(reason.contains("agent-3"));
+        assert_eq!(session_refusal_account(&reason), Some("agent-3"), "{reason}");
     }
 
     #[test]
@@ -64,5 +78,31 @@ mod tests {
         assert!(reason_in(&log("RECOVERABLE"), ANCHOR).is_none());
         assert!(reason_in("", ANCHOR).is_none());
         assert!(reason_in(&log("SESSION_MOUNT_STALE"), "").is_none());
+    }
+
+    /// #15491: the read stops at the next tick's header. A tick with no
+    /// terminal record of its own never borrows the next tick's.
+    #[test]
+    fn a_tick_without_a_record_does_not_read_the_next_ticks() {
+        let contents = format!(
+            "{}{}",
+            tick(ANCHOR, "the agent did some work and exited 78\n"),
+            tick(LATER, &record("agent-4", "SESSION_MOUNT_STALE"))
+        );
+        assert!(reason_in(&contents, ANCHOR).is_none());
+    }
+
+    /// #15491: a tick whose own record differs from the next tick's keeps its
+    /// own — neither relabelled by the next tick's `SESSION_MOUNT_STALE` nor
+    /// made ambiguous by it.
+    #[test]
+    fn a_tick_keeps_its_own_record_beside_a_different_later_one() {
+        let later = tick(LATER, &record("agent-4", "SESSION_MOUNT_STALE"));
+        let session_down = format!("{}{later}", tick(ANCHOR, &record("agent-3", "SESSION_DOWN")));
+        assert!(reason_in(&session_down, ANCHOR).is_none());
+
+        let own = format!("{}{later}", tick(ANCHOR, &record("agent-3", "SESSION_MOUNT_STALE")));
+        let reason = reason_in(&own, ANCHOR).unwrap();
+        assert_eq!(session_refusal_account(&reason), Some("agent-3"), "{reason}");
     }
 }

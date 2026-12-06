@@ -9,7 +9,7 @@
 //! `.agents/skills/<name>/SKILL.md`, the cross-vendor skills convention (see
 //! `superset-sh/superset`'s `docs/agent-tooling.md`, whose provisioner this
 //! module's ownership marker mirrors). This is the SECOND single-source
-//! instruction surface alongside `generate-agents-md.sh` (which covers the
+//! instruction surface alongside `scripts/generate-agents-md.sh` (which covers the
 //! top-level repo guide, not the per-role skill files) — see
 //! `runtime-adapters.md` §5.
 //!
@@ -46,10 +46,8 @@ pub struct GeneratedSkill {
 }
 
 /// Discover role/sub-skill names from `<defaults_dir>/roles/*.md`, excluding
-/// `README.md` (a docs index, not a role prompt) — the same set
-/// `scripts/check-markdown-token-budget.sh` already measures as agent-facing
-/// markdown, so the two surfaces never disagree on what counts. Sorted for
-/// deterministic output.
+/// `README.md` (a docs index, not a role prompt). Sorted for deterministic
+/// output.
 pub fn discover_names(defaults_dir: &Path) -> std::io::Result<Vec<String>> {
     let roles_dir = defaults_dir.join("roles");
     let mut names = Vec::new();

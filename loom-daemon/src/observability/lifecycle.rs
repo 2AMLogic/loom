@@ -359,12 +359,14 @@ pub fn admission_attributes(outcome: &crate::role_runner::RoleTickOutcome) -> Tr
             if crate::role_tick_telemetry::is_session_down_reason(reason) =>
         {
             attrs.insert("loom.admission.reason".into(), "session-down".into());
+            insert_refused_seat(&mut attrs, reason);
         }
         // #10364: so is a refusal because the container lacks the workdir mount.
         RoleTickOutcome::Failure(reason)
             if crate::role_tick_telemetry::is_session_mount_stale_reason(reason) =>
         {
             attrs.insert("loom.admission.reason".into(), "session-mount-stale".into());
+            insert_refused_seat(&mut attrs, reason);
         }
         // #10640: any other failure was admitted and launched — no admission
         // reason; its cause is the `loom.failure_class` stamped on the close.
@@ -405,6 +407,13 @@ pub fn admission_attributes(outcome: &crate::role_runner::RoleTickOutcome) -> Tr
         }
     }
     attrs
+}
+
+/// #15291: the seat a Codex session refusal names, beside its admission reason.
+fn insert_refused_seat(attrs: &mut TraceAttributes, reason: &str) {
+    if let Some(seat) = crate::role_tick_telemetry::session_refusal_account(reason) {
+        attrs.insert(super::llm_account::CODEX_KEY.into(), seat.to_owned());
+    }
 }
 
 fn insert_u64(attrs: &mut TraceAttributes, key: &str, value: Option<u64>) {
@@ -705,25 +714,11 @@ pub(crate) fn checkpoint_workspace(root: &Path) -> PathBuf {
     if root.canonicalize().ok().as_ref() == Some(&candidate) {
         return candidate;
     }
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    if let Ok(crate::proc_exec::Completion::Exited(output)) =
-        crate::proc_exec::run_bounded(command, std::time::Duration::from_secs(2))
-    {
-        if output.status.success() {
-            if let Ok(path) = std::str::from_utf8(&output.stdout) {
-                if Path::new(path.trim())
-                    .parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .as_ref()
-                    == Some(&candidate)
-                {
-                    return candidate;
-                }
-            }
-        }
+    let primary = crate::git_utils::git_common_dir_bounded(root, std::time::Duration::from_secs(2))
+        .and_then(|common| common.parent().map(Path::to_path_buf))
+        .and_then(|p| p.canonicalize().ok());
+    if primary.as_ref() == Some(&candidate) {
+        return candidate;
     }
     root.to_owned()
 }
@@ -753,6 +748,32 @@ fn execution_scope(active: &[ActiveSpan], root: &TraceContext, repo: &str) -> Tr
             .or_insert_with(|| repo.to_owned());
     }
     scope
+}
+
+/// The execution scope a spawned child can stamp on its own runtime span
+/// (#14167): the repo, sweep id and item (`loom.issue` / `loom.pr_number`)
+/// its inherited execution root carries, with the repo resolved locally when
+/// tracing is enabled but there is no inherited context, or the root names
+/// none. An unknown item stays absent rather than guessed. With tracing
+/// disabled nothing consumes the attributes (the run span is never created),
+/// so this returns empty without paying the repo-facts resolution cost.
+#[must_use]
+pub fn inherited_scope(root: &Path) -> TraceAttributes {
+    if !super::tracing::enabled(root) {
+        return TraceAttributes::new();
+    }
+    let repo = TraceStore::repo_attribute(root);
+    let Some((journal, root_context, _)) = inherited_context(root) else {
+        let mut attrs = TraceAttributes::new();
+        if !repo.is_empty() {
+            attrs.insert("loom.repo".into(), repo);
+        }
+        return attrs;
+    };
+    let Ok(active) = journal.active() else {
+        return TraceAttributes::new();
+    };
+    execution_scope(&active, &root_context, &repo)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -973,6 +994,20 @@ pub fn prepare_execution(command: &mut Command, root: &Path, execution: &str, ke
     }
 }
 
+/// What a step's end observed about its own `loom.phase` / `loom.role_attempt`
+/// spans (#14407). A step-dispatched attempt is opened by `sweep-checkpoint
+/// begin` and nothing closes it with a result, so the execution's close sweeps
+/// it. When that close *did* observe the step's end, the swept phase and
+/// attempt mirror it instead of reading `exit_unobserved`: the same
+/// `loom.result` as the step's `loom.sweep` root, plus the launch's
+/// `loom.runtime` / `loom.engine`. A failed attempt also mirrors the root's
+/// `loom.failure_class` when the root recorded one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepEndObserved {
+    pub result: String,
+    pub runtime: Option<String>,
+}
+
 /// Reaper closes persisted unfinished work at the time its termination is seen.
 /// Child exit details unavailable after exec/restart remain explicitly unknown.
 pub fn finish_execution(
@@ -980,6 +1015,59 @@ pub fn finish_execution(
     execution: &str,
     result: &str,
     metadata: TraceAttributes,
+) -> Option<TraceContext> {
+    finish_execution_observing(root, execution, result, metadata, None)
+}
+
+/// How a closing execution supplies runtime session evidence (#16652).
+#[derive(Debug, Default)]
+enum SessionClose<'a> {
+    #[default]
+    None,
+    Resolved(role_session::BoundSession),
+    Evidence(&'a role_session::LaunchSessionEvidence<'a>),
+}
+
+/// [`finish_execution`] for a close that observed the step's end (#14407):
+/// `step_end` is what the swept phase/attempt spans mirror. `None` is a close
+/// that observed nothing (a kill, orphan recovery, host loss), which keeps
+/// them `exit_unobserved`, so an unobserved exit never inherits a result.
+pub fn finish_execution_observing(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    metadata: TraceAttributes,
+    step_end: Option<&StepEndObserved>,
+) -> Option<TraceContext> {
+    finish_execution_inner(root, execution, result, metadata, step_end, SessionClose::None)
+}
+
+/// [`finish_execution_observing`] carrying launch-scoped session evidence so
+/// any still-active `loom.runtime.run` (or a `loom.role_attempt` with no run
+/// child) records `loom.runtime.session_id` and `loom.runtime.session_store`
+/// (#16652).
+pub fn finish_execution_observing_with_evidence(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    metadata: TraceAttributes,
+    step_end: Option<&StepEndObserved>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) -> Option<TraceContext> {
+    let source = match evidence {
+        Some(ev) => SessionClose::Evidence(ev),
+        None => SessionClose::None,
+    };
+    finish_execution_inner(root, execution, result, metadata, step_end, source)
+}
+
+fn finish_execution_inner(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    metadata: TraceAttributes,
+    step_end: Option<&StepEndObserved>,
+    session_source: SessionClose<'_>,
 ) -> Option<TraceContext> {
     // #10964: the execution is over, so its relay token stops working —
     // before the tracing gate, which the relay does not depend on.
@@ -997,9 +1085,22 @@ pub fn finish_execution(
     // at the timeout ceiling from a normal completion without having to align
     // the separate ~30 s `host.health` sample against the span's end time.
     let host = host_attributes();
-    for active in journal.active().ok()? {
+    let mut active_spans = journal.active().ok()?;
+    let bound = match session_source {
+        SessionClose::Evidence(ev) => role_session::bind(ev, &active_spans, None),
+        SessionClose::Resolved(bound) => Some(bound),
+        SessionClose::None => None,
+    };
+    // #16652: close still-active `loom.runtime.run` spans before
+    // `loom.role_attempt` so `Journal::finish` copies the run's session
+    // metadata onto its parent attempt via `role_session::by_parent`.
+    active_spans.sort_by_key(|s| match s.record.name {
+        SpanName::RuntimeRun => 0_u8,
+        SpanName::RoleAttempt => 1,
+        _ => 2,
+    });
+    for active in active_spans {
         let root_span = active.record.context == saved.context;
-        let observed = root_span;
         let mut attrs = if root_span {
             metadata.clone()
         } else {
@@ -1018,9 +1119,42 @@ pub fn finish_execution(
                 attrs.insert(git_facts::HEAD_SHA.into(), head);
             }
         }
+        // #14407: a phase/attempt swept by a close that observed the step's end
+        // mirrors that end; every other swept span stays unobserved.
+        let mirrored = step_end.filter(|_| {
+            !root_span && matches!(active.record.name, SpanName::Phase | SpanName::RoleAttempt)
+        });
+        let (observed, result) = match mirrored {
+            Some(end) => (true, end.result.as_str()),
+            None => (root_span, result),
+        };
+        if let Some(class) = mirrored
+            .filter(|end| active.record.name == SpanName::RoleAttempt && end.result == "failure")
+            .and_then(|_| metadata.get(FAILURE_CLASS))
+        {
+            attrs.insert(FAILURE_CLASS.into(), class.clone());
+        }
+        if let Some(runtime) = mirrored
+            .and_then(|end| end.runtime.clone())
+            .filter(|r| !r.is_empty())
+        {
+            // The launch's runtime and engine, never over a span's own.
+            let launch = role_runtime::attributes(&role_runtime::Launch {
+                runtime: Some(runtime),
+                ..Default::default()
+            });
+            for (key, value) in launch {
+                if !active.record.attributes.contains_key(&key) {
+                    attrs.insert(key, value);
+                }
+            }
+        }
+        if let Some(bound) = bound.as_ref().filter(|b| b.target == active.record.context) {
+            bound.session.stamp(&mut attrs);
+        }
         attrs
             .insert("loom.result".into(), if observed { result } else { "exit_unobserved" }.into());
-        if !observed {
+        if !root_span {
             attrs.insert("loom.timing_source".into(), "terminal_observed".into());
         }
         let status = if !observed || result == roll_interruption::RESULT {
@@ -1037,12 +1171,16 @@ pub fn finish_execution(
     Some(saved.context)
 }
 
+/// Spawn `command` through `crate::proc_exec::spawn`, so in `--lib` test
+/// builds a `spawn_bin` script a sibling test thread is still writing is
+/// waited for (#15013) rather than reported here as a failed execution
+/// (#16375); production keeps the plain spawn.
 pub fn spawn_child(
     command: &mut Command,
     root: &Path,
     execution: &str,
 ) -> std::io::Result<std::process::Child> {
-    match command.spawn() {
+    match crate::proc_exec::spawn(command) {
         Ok(child) => {
             child_spawned(root, execution, child.id());
             Ok(child)
@@ -1076,6 +1214,16 @@ pub fn execution_adopted(root: &Path, execution: &str) {
 }
 
 pub fn child_exited(root: &Path, execution: &str, result: &str) {
+    child_exited_with_evidence(root, execution, result, None, None);
+}
+
+pub fn child_exited_with_evidence(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) {
     super::agent_relay::end_execution(execution);
     let store = TraceStore::new(root);
     if let Ok(saved) = TraceStore::load(&store.path(root, execution)) {
@@ -1083,14 +1231,23 @@ pub fn child_exited(root: &Path, execution: &str, result: &str) {
             &Journal::for_context(&store.path(root, execution)),
             &saved.context,
             result,
+            log,
+            evidence,
+            false,
         );
     }
 }
 
-fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
-    let Ok(active) = journal.active() else {
-        return;
-    };
+fn finish_owned_runtime(
+    journal: &Journal,
+    root: &TraceContext,
+    result: &str,
+    log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+    role_tick: bool,
+) -> Option<role_session::BoundSession> {
+    let active = journal.active().ok()?;
+    let bound = evidence.and_then(|ev| role_session::bind(ev, &active, role_tick.then_some(root)));
     let owner = active
         .iter()
         .find(|s| s.record.context == *root)
@@ -1103,26 +1260,82 @@ fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
     for span in active {
         if span.record.name == SpanName::RuntimeRun
             && owner.is_some_and(|pid| pid > 0 && pid == span.owner_pid)
+            && bound
+                .as_ref()
+                .is_none_or(|b| b.target == *root || b.target == span.record.context)
         {
+            let opencode = span
+                .record
+                .attributes
+                .get("loom.runtime")
+                .is_some_and(|r| r == "opencode");
+            if role_tick && result == "timeout" && !opencode {
+                continue;
+            }
             let status = if result == "success" {
                 SpanStatus::Ok
             } else {
                 SpanStatus::Error
             };
+            let exited_at = Utc::now();
             let mut finish = attributes(&[
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
+            if opencode && status == SpanStatus::Error {
+                let class = match result {
+                    "timeout" => "timeout-ceiling",
+                    "signal" => "killed-by-signal",
+                    _ => log
+                        .and_then(|path| opencode::terminal_class(&span.record.context, path))
+                        .unwrap_or(UNCLASSIFIED),
+                };
+                finish.insert(FAILURE_CLASS.into(), class.into());
+            }
             finish.extend(host.clone());
-            let _ = journal.finish(&span, Utc::now(), status, finish);
+            if let Some(bound) = bound.as_ref().filter(|b| b.target == span.record.context) {
+                bound.session.stamp(&mut finish);
+            }
+            let _ = journal.finish(&span, exited_at, status, finish);
         }
     }
+    bound
 }
 
 pub fn role_child_exited(result: &str) {
+    role_child_exited_with_evidence(result, None, None);
+}
+
+pub fn role_child_exited_with_evidence(
+    result: &str,
+    log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) {
     ROLE_CONTEXT.with(|slot| {
         if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
-            finish_owned_runtime(&span.journal, span.context(), result);
+            role_session::note(finish_owned_runtime(
+                &span.journal,
+                span.context(),
+                result,
+                log,
+                evidence,
+                true,
+            ));
+        }
+    });
+}
+
+/// A timeout whose child exit could not be observed still has launch evidence
+/// for the terminal sweep of its spans.
+pub fn role_note_session_evidence(evidence: &role_session::LaunchSessionEvidence<'_>) {
+    ROLE_CONTEXT.with(|slot| {
+        if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
+            let bound = span
+                .journal
+                .active()
+                .ok()
+                .and_then(|active| role_session::bind(evidence, &active, Some(span.context())));
+            role_session::note(bound);
         }
     });
 }
@@ -1393,6 +1606,7 @@ pub fn role_invocation_classified(
     role_failure::clear();
     role_draw::clear();
     role_runtime::clear();
+    role_session::clear();
     role_target::clear();
     ROLE_CONTEXT.with(|slot| {
         *slot.borrow_mut() = Some(RoleSlot::Pending {
@@ -1405,6 +1619,7 @@ pub fn role_invocation_classified(
     let outcome = invoke();
     let noted = role_failure::take();
     let drawn = role_draw::take();
+    let session = role_session::take();
     let resumed_from = roll_interruption::take_resumed_from();
     let pr = role_target::take().or_else(|| role_target::take_handoff(root, &execution));
     let issue = role_target::take_issue();
@@ -1472,22 +1687,37 @@ pub fn role_invocation_classified(
         roll.apply(&mut close);
         roll_interruption::RESULT.to_owned()
     });
-    finish_execution(root, &execution, &result, close);
+    finish_execution_inner(
+        root,
+        &execution,
+        &result,
+        close,
+        None,
+        match session {
+            Some(s) => SessionClose::Resolved(s),
+            None => SessionClose::None,
+        },
+    );
     (outcome, trace, rolled)
 }
 
 pub mod git_facts;
 pub mod judge_tick;
+pub(crate) mod opencode;
 pub mod role_draw;
 mod role_failure;
 pub mod role_runtime;
+pub mod role_session;
 pub mod role_target;
 pub mod roll_interruption;
 pub use role_failure::{
     note_role_failure, pre_launch, step, RoleFailure, EXIT_CODE, FAILURE_CLASS,
-    ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, UNCLASSIFIED, UNCLASSIFIED_PRE_LAUNCH,
-    UNCLASSIFIED_STEP,
+    MEMORY_CEILING_CLASS, ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, SCOPE_LIMIT_BYTES,
+    SCOPE_PEAK_BYTES, UNCLASSIFIED, UNCLASSIFIED_PRE_LAUNCH, UNCLASSIFIED_STEP,
 };
 
+#[cfg(test)]
+#[path = "lifecycle/role_model_tests.rs"]
+mod role_model_tests;
 #[cfg(test)]
 mod tests;

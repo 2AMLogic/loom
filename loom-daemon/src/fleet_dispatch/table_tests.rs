@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::fleet_dispatch::proto::{HeartbeatRequest, LiveStep, RefusalReason};
+use crate::fleet_dispatch::proto::{
+    HeartbeatRequest, LiveStep, ParkEndCause, RefusalReason, REFUSE_CLAIM_LOST, REFUSE_REASONS,
+};
+use crate::sweep_registry::step_spawn::CI_PENDING_REASON;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -30,6 +33,7 @@ fn hb(host: &str, live: Vec<LiveStep>, free: u32) -> HeartbeatRequest {
         live,
         free_slots: free,
         roles_ok: ALL_ROLES.iter().map(|r| (*r).to_string()).collect(),
+        codex_holds: None,
     }
 }
 
@@ -737,6 +741,168 @@ fn exhausted_releases_never_climb_the_ladder_nor_clear_other_holds() {
     assert_eq!(c.streak, 1, "exhaustion is not progress: it cleared nothing");
 }
 
+/// #16599: a step that ended on its provider's rate limit releases
+/// `rate_limited` — like an exhausted seat (#13966), not the item's fault: the
+/// row ends, nothing is held, and the next draw may take the item at once.
+#[test]
+fn a_rate_limited_release_ends_the_row_and_holds_nothing() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
+    assert_eq!(
+        t.release_ordered(at(150), A, &id, RATE_LIMITED_OUTCOME),
+        Released {
+            known: true,
+            park: false
+        }
+    );
+    assert!(t.row("acme/w", 9).is_none(), "the row ends at once");
+    assert!(t.cooldown(at(150), "acme/w", 9, "builder").is_none(), "no hold armed");
+    let next = t.claim(at(151), B, "acme/w", 9, "builder");
+    assert_eq!(
+        lineage_of(&next),
+        Some(Lineage {
+            attempt: 1,
+            prev_assignment_id: id,
+            prev_end: PrevEnd::Released,
+        }),
+        "#12875: the lineage reads the ordinary release"
+    );
+    // It is its own token, never spelled as the exhaustion's.
+    assert_ne!(RATE_LIMITED_OUTCOME, PROVIDER_EXHAUSTED_OUTCOME);
+}
+
+#[test]
+fn padded_seat_refusals_allow_an_immediate_reclaim() {
+    for outcome in [
+        SANDBOX_UNAVAILABLE_OUTCOME,
+        crate::session_exec::refusal::SEAT_BUSY_REASON,
+    ] {
+        let mut t = three_hosts(at(100));
+        let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
+        assert!(t.release_outcome(at(101), A, &id, &format!(" {outcome}\n")));
+        granted_id(&t.claim(at(101), B, "acme/w", 9, "builder"));
+    }
+}
+
+/// #16599: rate-limited releases never climb the no-progress ladder, never
+/// count toward the fleet-wide fast-fail park, and neither reset a streak
+/// another outcome built nor clear a hold another outcome armed.
+#[test]
+fn rate_limited_releases_never_climb_any_ladder_nor_clear_other_holds() {
+    let mut t = three_hosts(at(100));
+    for host in [A, B, C, A] {
+        let released = run_release(&mut t, 100, host, 9, RATE_LIMITED_OUTCOME);
+        assert!(released.known, "{host}");
+        assert!(!released.park, "{host}: never orders the fast-fail park");
+        assert!(
+            t.cooldown(at(100), "acme/w", 9, "builder").is_none(),
+            "no hold after any number of rate-limited releases ({host})"
+        );
+    }
+    assert!(
+        !t.fast_fails.contains_key(&("acme/w".to_string(), 9)),
+        "a rate limit is not an attributable fast failure"
+    );
+
+    // Two fast failures, a rate-limited release in between, and the third:
+    // the streak the two built was neither advanced nor reset by it, so the
+    // third still orders the park. (Each claim is past the hold the previous
+    // fast failure armed, as in the fast-fail tests below.)
+    assert!(!run_release(&mut t, 100, A, 5, FAST_FAIL_OUTCOME).park);
+    assert!(!run_release(&mut t, 2_000, B, 5, FAST_FAIL_OUTCOME).park);
+    assert!(run_release(&mut t, 9_300, C, 5, RATE_LIMITED_OUTCOME).known);
+    assert!(
+        t.fast_fails
+            .get(&("acme/w".to_string(), 5))
+            .is_some_and(|tally| tally.count == 2),
+        "the streak stands as the two fast failures left it"
+    );
+    assert!(
+        run_release(&mut t, 9_301, A, 5, FAST_FAIL_OUTCOME).park,
+        "the third attributable fast failure orders the park"
+    );
+
+    // A noop hold on the item survives a rate-limited release of another
+    // step on it: not progress, so it cleared nothing.
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(101), A, "acme/w", 9, "builder"));
+    assert!(t.release_outcome(at(101), A, &id, "noop"));
+    assert_eq!(t.cooldown(at(102), "acme/w", 9, "builder").unwrap().streak, 1);
+    let id = granted_id(&t.claim(at(102), B, "acme/w", 9, "judge"));
+    assert!(t.release_outcome(at(102), B, &id, RATE_LIMITED_OUTCOME));
+    let c = t
+        .cooldown(at(102), "acme/w", 9, "builder")
+        .expect("the noop hold stands");
+    assert_eq!(c.streak, 1, "a rate limit is not progress: it cleared nothing");
+}
+
+/// #14506: a step whose seat's sandbox refused every tool call releases
+/// `sandbox_unavailable` (#14455) — the seat's fault, like an exhausted seat.
+/// The row ends, nothing is held, and the next draw may take the item at once.
+#[test]
+fn a_sandbox_unavailable_release_ends_the_row_and_holds_nothing() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
+    assert!(t.release_outcome(at(150), A, &id, SANDBOX_UNAVAILABLE_OUTCOME));
+    assert!(t.row("acme/w", 9).is_none(), "the row ends at once");
+    assert!(t.cooldown(at(150), "acme/w", 9, "builder").is_none(), "no hold armed");
+    let next = t.claim(at(151), B, "acme/w", 9, "builder");
+    assert_eq!(
+        lineage_of(&next),
+        Some(Lineage {
+            attempt: 1,
+            prev_assignment_id: id,
+            prev_end: PrevEnd::Released,
+        }),
+        "#12875: the lineage reads the ordinary release"
+    );
+}
+
+/// #16588: a Champion merge step whose session could not reach the status
+/// broker its target requires releases `broker_unavailable` — the placement's
+/// fault, not the item's. The row ends, nothing is held, and the next draw (on
+/// a worker with a host-checkout session) may take the item at once.
+#[test]
+fn a_broker_unavailable_release_ends_the_row_and_holds_nothing() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "champion_merge"));
+    assert!(t.release_outcome(at(150), A, &id, BROKER_UNAVAILABLE_OUTCOME));
+    assert!(t.row("acme/w", 9).is_none(), "the row ends at once");
+    assert!(t.cooldown(at(150), "acme/w", 9, "champion_merge").is_none(), "no hold armed");
+    let next = t.claim(at(151), B, "acme/w", 9, "champion_merge");
+    assert_eq!(
+        lineage_of(&next),
+        Some(Lineage {
+            attempt: 1,
+            prev_assignment_id: id,
+            prev_end: PrevEnd::Released,
+        }),
+        "#12875: the lineage reads the ordinary release"
+    );
+}
+
+/// #16588: a placement miss never climbs the no-progress ladder, and it is not
+/// progress either — an item's fast-fail streak is neither counted nor reset,
+/// so the next failure that *is* the item's is still the third.
+#[test]
+fn broker_unavailable_releases_never_climb_the_ladder_nor_touch_the_streak() {
+    let mut t = three_hosts(at(100));
+    for host in [A, B, C, A] {
+        assert!(!run_release(&mut t, 100, host, 7, BROKER_UNAVAILABLE_OUTCOME).park);
+        assert!(
+            t.cooldown(at(100), "acme/w", 7, "builder").is_none(),
+            "no hold after any number of placement misses"
+        );
+    }
+    run_release(&mut t, 100, A, 5, FAST_FAIL_OUTCOME);
+    run_release(&mut t, 2_000, B, 5, FAST_FAIL_OUTCOME);
+    let key = ("acme/w".to_string(), 5);
+    assert!(!run_release(&mut t, 9_300, C, 5, BROKER_UNAVAILABLE_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 2, "still the two attributable failures");
+    assert!(run_release(&mut t, 20_000, A, 5, FAST_FAIL_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 3);
+}
+
 #[test]
 fn a_release_the_table_does_not_know_arms_nothing() {
     let mut t = three_hosts(at(100));
@@ -812,6 +978,112 @@ fn a_ci_wait_release_keeps_the_streak_and_a_longer_hold() {
     assert!(t.release_outcome(at(1900), B, &id, CI_WAIT_OUTCOME));
     let c = t.cooldown(at(1900), "acme/w", 9, "champion_merge").unwrap();
     assert_eq!((c.until, c.streak), (at(1900 + 300), 1), "streak kept");
+}
+
+// ------------------------------------------- `ci_pending` refuse (#15981)
+
+#[test]
+fn a_ci_pending_refuse_drops_the_row_and_arms_the_flat_ci_wait_hold() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "judge"));
+    // Another host cannot refuse A's assignment, and that arms nothing.
+    assert_eq!(t.refuse(at(101), B, &id, CI_PENDING_REASON), RefuseOutcome::Unknown);
+    assert!(t.row("acme/w", 9).is_some(), "the row is still A's");
+    assert!(t.cooldown(at(101), "acme/w", 9, "judge").is_none());
+    // The owner's refuse drops the row like any stale reason, and arms the
+    // flat `ci_wait` hold for the refused assignment, not a ladder rung.
+    assert_eq!(t.refuse(at(101), A, &id, CI_PENDING_REASON), RefuseOutcome::Dropped);
+    assert!(t.row("acme/w", 9).is_none(), "the row itself is gone");
+    let c = t.cooldown(at(101), "acme/w", 9, "judge").unwrap();
+    assert_eq!(c.until, at(101 + 300));
+    assert_eq!(c.streak, 0);
+    assert_eq!(c.set_by_outcome, CI_WAIT_OUTCOME);
+    assert_eq!(c.set_by_assignment_id, id);
+    // Every host, the refuser included, is refused by the hold itself, with
+    // the remaining time as the retry.
+    for host in [A, B, C] {
+        let (d, cooled) = t.claim_traced(at(200), host, "acme/w", 9, "judge");
+        assert_eq!(refusal(&d), (RefusalReason::Held, None), "{host}");
+        assert_eq!(retry(&d), 201, "{host}");
+        assert_eq!(
+            cooled.as_ref().map(|c| c.set_by_outcome.as_str()),
+            Some(CI_WAIT_OUTCOME),
+            "{host}"
+        );
+    }
+    assert!(matches!(
+        t.claim(at(400), C, "acme/w", 9, "judge"),
+        ClaimDecision::Refused { .. }
+    ));
+    // Another step on the item is free.
+    granted_id(&t.claim(at(400), B, "acme/w", 9, "builder"));
+    let other = t.row("acme/w", 9).unwrap().assignment_id.clone();
+    assert!(t.release(B, &other));
+    // At the hold's end the triple is claimable again.
+    granted_id(&t.claim(at(401), C, "acme/w", 9, "judge"));
+}
+
+#[test]
+fn every_other_refuse_reason_still_drops_the_row_and_arms_nothing() {
+    assert!(REFUSE_REASONS.contains(&CI_PENDING_REASON));
+    let mut t = three_hosts(at(100));
+    let mut item = 0;
+    for reason in REFUSE_REASONS
+        .iter()
+        .filter(|r| **r != REFUSE_CLAIM_LOST && **r != CI_PENDING_REASON)
+    {
+        item += 1;
+        let id = granted_id(&t.claim(at(100), A, "acme/w", item, "judge"));
+        assert_eq!(t.refuse(at(101), A, &id, reason), RefuseOutcome::Dropped, "{reason}");
+        assert!(t.row("acme/w", item).is_none(), "{reason}");
+        assert!(t.cooldown(at(101), "acme/w", item, "judge").is_none(), "{reason}");
+        // Offerable again at once.
+        granted_id(&t.claim(at(102), B, "acme/w", item, "judge"));
+    }
+    assert!(item >= 3, "the reason list shrank: {item}");
+}
+
+#[test]
+fn a_ci_pending_refuse_keeps_the_streak_and_a_longer_hold() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "champion_merge"));
+    assert!(t.release_outcome(at(100), A, &id, "noop"));
+    // The 30 min hold ends at 1900; claim just after and find CI still running.
+    t.heartbeat(at(1900), B, &hb(B, vec![], 8));
+    let id = granted_id(&t.claim(at(1900), B, "acme/w", 9, "champion_merge"));
+    assert_eq!(t.refuse(at(1900), B, &id, CI_PENDING_REASON), RefuseOutcome::Dropped);
+    let c = t.cooldown(at(1900), "acme/w", 9, "champion_merge").unwrap();
+    assert_eq!((c.until, c.streak), (at(1900 + 300), 1), "streak kept");
+
+    // A longer hold already in force is not shortened: a host running the
+    // step outside fleet mode lists it live inside the 30 min hold.
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "judge"));
+    assert!(t.release_outcome(at(100), A, &id, "noop"));
+    t.heartbeat(at(200), B, &hb(B, vec![live("acme/w", 9, "judge", Some("outside-1"))], 8));
+    assert_eq!(t.refuse(at(210), B, "outside-1", CI_PENDING_REASON), RefuseOutcome::Dropped);
+    let c = t.cooldown(at(210), "acme/w", 9, "judge").unwrap();
+    assert_eq!(
+        (c.until, c.streak, c.set_by_outcome.as_str()),
+        (at(1900), 1, "noop"),
+        "the release's hold stands"
+    );
+}
+
+#[test]
+fn a_ci_pending_refuse_arms_nothing_when_ci_wait_is_zero() {
+    let policy = Policy {
+        ci_wait: Duration::ZERO,
+        ..Policy::default()
+    };
+    let mut t = Table::new("epoch-0001", policy, at(0), BTreeSet::new());
+    assert!(!t.in_grace(at(90)));
+    t.heartbeat(at(100), A, &hb(A, vec![], 8));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "judge"));
+    assert_eq!(t.refuse(at(101), A, &id, CI_PENDING_REASON), RefuseOutcome::Dropped);
+    assert!(t.row("acme/w", 9).is_none());
+    assert!(t.cooldown(at(101), "acme/w", 9, "judge").is_none());
+    granted_id(&t.claim(at(102), A, "acme/w", 9, "judge"));
 }
 
 #[test]
@@ -1147,11 +1419,85 @@ fn a_park_that_ended_ends_the_hold_and_the_streak() {
     let mut t = ordered_park();
     let now = 9_300 + FAST_FAIL_PARK_HOLD.as_secs() - 60;
     assert!(order_refuses(&mut t, now));
-    assert!(t.end_fast_fail_park("acme/w", 5), "there was an order to end");
-    assert!(!t.end_fast_fail_park("acme/w", 5), "and it is gone");
-    assert!(!t.end_fast_fail_park("acme/w", 6), "another item had none");
+    assert!(
+        t.end_fast_fail_park("acme/w", 5, ParkEndCause::Expired),
+        "there was an order to end"
+    );
+    assert!(!t.end_fast_fail_park("acme/w", 5, ParkEndCause::Expired), "and it is gone");
+    assert!(
+        !t.end_fast_fail_park("acme/w", 6, ParkEndCause::Expired),
+        "another item had none"
+    );
     assert!(t.fast_fails.is_empty(), "a later streak counts from zero");
     assert!(!order_refuses(&mut t, now), "drawable again, by any host");
+}
+
+/// Whether a `builder` claim for item 5 is refused at `now` (#14047): the
+/// step the three failed Builder releases of `ordered_park` put a no-progress
+/// hold on.
+fn builder_refused(t: &mut Table, now: u64) -> bool {
+    t.heartbeat(at(now), A, &hb(A, vec![], 8));
+    match t.claim(at(now), A, "acme/w", 5, "builder") {
+        ClaimDecision::Refused { reason, .. } => {
+            assert_eq!(reason, RefusalReason::Held);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// #14047: an operator's clear lifts the no-progress hold the failed Builder
+/// releases set, for the item's every step, where it was refused before.
+#[test]
+fn an_operator_clear_lifts_the_no_progress_hold() {
+    let mut t = ordered_park();
+    // Third failure at 9 300 → the 6 h step; well past the park order's hold.
+    let now = 9_300 + FAST_FAIL_PARK_HOLD.as_secs() + 600;
+    assert!(builder_refused(&mut t, now), "refused `held` before the clear");
+    assert!(t.end_fast_fail_park("acme/w", 5, ParkEndCause::Cleared));
+    assert!(!builder_refused(&mut t, now), "granted right after the clear");
+    assert!(
+        !t.end_fast_fail_park("acme/w", 5, ParkEndCause::Cleared),
+        "a second clear finds nothing"
+    );
+}
+
+/// #14047: a TTL expiry ends the park but not the ladder's hold: otherwise an
+/// automatic release would defeat a 6 h/24 h backoff and a hopeless item
+/// would loop.
+#[test]
+fn a_ttl_expiry_leaves_the_no_progress_hold_standing() {
+    let mut t = ordered_park();
+    let now = 9_300 + FAST_FAIL_PARK_HOLD.as_secs() - 60;
+    assert!(order_refuses(&mut t, now), "the order stands");
+    assert!(builder_refused(&mut t, now));
+    assert!(t.end_fast_fail_park("acme/w", 5, ParkEndCause::Expired), "the order ended");
+    assert!(!order_refuses(&mut t, now), "the park order is gone");
+    assert!(builder_refused(&mut t, now), "the no-progress hold stands");
+}
+
+/// #14047 edge cases: a clear on an item with nothing to forget is not an
+/// error; a clear that finds only a hold (no streak) still lifts it; a
+/// fourth-failure 24 h hold goes too; another item and its hold are untouched.
+#[test]
+fn a_clear_with_only_a_hold_or_none_or_a_24h_hold() {
+    let mut t = three_hosts(at(100));
+    assert!(!t.end_fast_fail_park("acme/w", 5, ParkEndCause::Cleared), "nothing to forget");
+    // Four `failed` releases, each past the previous hold (30 min, 2 h, 6 h):
+    // no fast-fail streak, a 24 h builder hold from the fourth.
+    for (at_s, host) in [(100, A), (2_000, B), (9_300, C), (31_000, A)] {
+        run_release(&mut t, at_s, host, 5, "failed");
+    }
+    run_release(&mut t, 31_000, B, 6, "failed");
+    assert!(t.fast_fails.is_empty(), "only a no-progress hold exists");
+    let now = 32_000;
+    assert!(builder_refused(&mut t, now), "the 24 h step outlasts the 6 h one");
+    assert!(t.end_fast_fail_park("acme/w", 5, ParkEndCause::Cleared), "the hold was known");
+    assert!(!builder_refused(&mut t, now));
+    assert!(
+        t.cooldown(at(now), "acme/w", 6, "builder").is_some(),
+        "another item keeps its hold"
+    );
 }
 
 /// A park-ended call that never arrives: the order lapses by itself one
@@ -1229,6 +1575,93 @@ fn ci_wait_and_host_lost_leave_the_streak_alone() {
     // And a provider seat that ran out (#13966): not the item's fault.
     assert!(!run_release(&mut t, 15_000, C, 5, PROVIDER_EXHAUSTED_OUTCOME).park);
     assert!(run_release(&mut t, 20_000, A, 5, FAST_FAIL_OUTCOME).park);
+}
+
+/// #14506: a seat whose sandbox refused every tool call is not the item's
+/// failure, so its release (`sandbox_unavailable`, #14455) leaves an existing
+/// fast-fail streak exactly as it was — never counted, never reset — and the
+/// next failure that *is* the item's is still the third. The ledger already
+/// charges such a step nothing; before this the captain counted it a
+/// `fast_fail`, and a broken seat parked whatever issues were drawn onto it.
+#[test]
+fn a_sandbox_unavailable_release_leaves_the_streak_for_the_next_real_fast_fail() {
+    let mut t = three_hosts(at(100));
+    run_release(&mut t, 100, A, 5, FAST_FAIL_OUTCOME);
+    run_release(&mut t, 2_000, B, 5, FAST_FAIL_OUTCOME);
+    let key = ("acme/w".to_string(), 5);
+    // The third draw lands on a seat whose sandbox refuses: nothing counted.
+    assert!(!run_release(&mut t, 9_300, C, 5, SANDBOX_UNAVAILABLE_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 2, "the streak is the two attributable failures");
+    // However many seats refuse in a row: still nothing counted, never a park.
+    for (now, host) in [(9_400, A), (9_500, B), (9_600, C)] {
+        assert!(!run_release(&mut t, now, host, 5, SANDBOX_UNAVAILABLE_OUTCOME).park);
+        assert_eq!(t.fast_fails[&key].count, 2, "at {now}");
+    }
+    // The next item-attributable fast failure is the third: ordered, once,
+    // and the order refuses the item like any park.
+    assert!(run_release(&mut t, 20_000, A, 5, FAST_FAIL_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 3);
+    assert!(order_refuses(&mut t, 20_001), "the park order stands");
+}
+
+/// #14506: a sandbox refusal never climbs the no-progress ladder, and it is
+/// not progress either — a hold another outcome armed on the item stands
+/// untouched, rung for rung.
+#[test]
+fn sandbox_releases_never_climb_the_ladder_nor_clear_other_holds() {
+    let mut t = three_hosts(at(100));
+    for host in [A, B, C, A] {
+        assert!(!run_release(&mut t, 100, host, 7, SANDBOX_UNAVAILABLE_OUTCOME).park);
+        assert!(
+            t.cooldown(at(100), "acme/w", 7, "builder").is_none(),
+            "no hold after any number of sandbox refusals"
+        );
+    }
+    // A noop hold on the item's Builder step, then a sandbox refusal of a
+    // Judge step on the same item: the noop hold survives exactly as it was.
+    let id = granted_id(&t.claim(at(101), A, "acme/w", 7, "builder"));
+    assert!(t.release_outcome(at(101), A, &id, "noop"));
+    let before = t.cooldown(at(102), "acme/w", 7, "builder").unwrap();
+    assert_eq!(before.streak, 1);
+    let id = granted_id(&t.claim(at(102), B, "acme/w", 7, "judge"));
+    assert!(t.release_outcome(at(102), B, &id, SANDBOX_UNAVAILABLE_OUTCOME));
+    assert_eq!(t.cooldown(at(102), "acme/w", 7, "builder"), Some(before));
+    assert!(
+        t.cooldown(at(102), "acme/w", 7, "judge").is_none(),
+        "the Judge step is held by nothing"
+    );
+}
+
+/// #14506, a mixed-version fleet: a captain older than the
+/// `sandbox_unavailable` outcome reads it as an unknown token — a plain
+/// non-progress release, which ends the fast-fail streak and climbs the
+/// ladder. That is the degradation `provider_exhausted` already accepted
+/// (#13966), and it is no worse than the `fast_fail` a current worker used to
+/// send for the same step: that climbed the ladder too, and counted the
+/// seat's fault toward the park besides. An older worker is unaffected: it
+/// still sends `fast_fail`, which this captain counts as before.
+#[test]
+fn an_unknown_outcome_is_a_plain_no_progress_release_to_an_older_captain() {
+    let mut t = three_hosts(at(100));
+    run_release(&mut t, 100, A, 5, FAST_FAIL_OUTCOME);
+    run_release(&mut t, 2_000, B, 5, FAST_FAIL_OUTCOME);
+    let older_captain_reads = "some_outcome_this_captain_predates";
+    assert_eq!(
+        run_release(&mut t, 9_300, C, 5, older_captain_reads),
+        Released {
+            known: true,
+            park: false
+        }
+    );
+    assert!(
+        !t.fast_fails.contains_key(&("acme/w".to_string(), 5)),
+        "an unknown token ends the streak"
+    );
+    let c = t
+        .cooldown(at(9_300), "acme/w", 5, "builder")
+        .expect("an unknown token climbs the ladder like a plain failed");
+    assert_eq!(c.streak, 3);
+    assert_eq!(c.set_by_outcome, older_captain_reads);
 }
 
 #[test]

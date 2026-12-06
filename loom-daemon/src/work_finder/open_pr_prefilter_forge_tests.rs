@@ -23,6 +23,7 @@ use serial_test::serial;
 
 use super::super::*;
 use crate::claim_reconciliation::open_pr_listing::test_support::{listing, row, Row};
+use crate::env_test_support::EnvGuard;
 use crate::sweep_registry::test_support::{
     fake_gh_graphql_arm, fake_gh_pulls_state_arm, fake_gh_timeline_rest_arm, state_probe_json,
     touch_sweep_command,
@@ -47,52 +48,34 @@ fn source(numbers: &[u32]) -> OneShotSource {
     ))
 }
 
+const CLEARED: [&str; 9] = [
+    "LOOM_REPO",
+    "GH_REPO",
+    "LOOM_RUNTIME",
+    "LOOM_RUNTIME_BUILDER",
+    "LOOM_MODEL",
+    "LOOM_MODEL_PROFILE",
+    "LOOM_MODEL_EXPERIMENT",
+    "LOOM_BACKSTOP_LEASE_DIR",
+    "LOOM_OPEN_PR_MEMO",
+];
+const EMPTIED: [&str; 3] = [
+    "LOOM_CONFIG_DEFAULTS_FILE",
+    "LOOM_SHARED_TOKENS_DIR",
+    "LOOM_SHARED_API_KEYS_DIR",
+];
+
 /// Process environment a dispatch reads, cleared for the test and restored
 /// after it.
-struct Env(Vec<(&'static str, Option<std::ffi::OsString>)>);
+struct Env(#[allow(dead_code)] EnvGuard);
 
 impl Env {
     fn isolated(root: &Path) -> Self {
-        let cleared = [
-            "LOOM_REPO",
-            "GH_REPO",
-            "LOOM_RUNTIME",
-            "LOOM_RUNTIME_BUILDER",
-            "LOOM_MODEL",
-            "LOOM_MODEL_PROFILE",
-            "LOOM_MODEL_EXPERIMENT",
-            "LOOM_BACKSTOP_LEASE_DIR",
-            "LOOM_OPEN_PR_MEMO",
-        ];
-        let emptied = [
-            "LOOM_CONFIG_DEFAULTS_FILE",
-            "LOOM_SHARED_TOKENS_DIR",
-            "LOOM_SHARED_API_KEYS_DIR",
-        ];
-        let prior = cleared
-            .into_iter()
-            .chain(emptied)
-            .map(|key| (key, std::env::var_os(key)))
-            .collect();
-        for key in cleared {
-            std::env::remove_var(key);
+        let mut env = EnvGuard::clear(&CLEARED);
+        for key in EMPTIED {
+            env = env.and_set(key, Some(std::ffi::OsStr::new("")));
         }
-        for key in emptied {
-            std::env::set_var(key, "");
-        }
-        std::env::set_var("LOOM_BACKSTOP_LEASE_DIR", root.join("backstop"));
-        Self(prior)
-    }
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        for (key, value) in self.0.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
+        Self(env.and_set("LOOM_BACKSTOP_LEASE_DIR", Some(root.join("backstop").as_os_str())))
     }
 }
 
@@ -265,9 +248,7 @@ fn only_the_pull_read_answers() -> String {
 }
 
 fn write_executable(path: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_test_support::write_executable(path, script);
     if let Ok(f) = std::fs::File::open(path) {
         let _ = f.sync_all();
     }
@@ -344,9 +325,6 @@ impl WorkDispatcher for BeforePrefilter {
     }
     fn dispatch(&mut self, issue: u32) -> Result<bool> {
         self.0.dispatch(issue)
-    }
-    fn dispatch_with(&mut self, issue: u32, overflow: bool) -> Result<bool> {
-        self.0.dispatch_with(issue, overflow)
     }
 }
 

@@ -6,6 +6,7 @@ license.workspace = true
 edition = "2021"
 
 [dependencies]
+graphql-parser = "0.4"
 # `taskdump` backs the SIGUSR1 task dump (#12079). It is enabled for Linux
 # only (see the target table below): tokio refuses to compile `taskdump` on any
 # other OS, which broke the aarch64-apple-darwin build. task_dump.rs already
@@ -13,6 +14,11 @@ edition = "2021"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
+# YAML parsing: Champion reads workflow permission values without interpreting
+# arbitrary workflow text (cli/forge_workflow_permissions.rs), and workflow-lint
+# parses each file through a duplicate-key-rejecting visitor
+# (workflow_lint.rs, #13896) — one maintained parser for both (#14946).
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 anyhow = { workspace = true }
 log = "0.4"
 env_logger = "0.11"
@@ -20,12 +26,7 @@ uuid = { version = "1.23", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"
 base64 = "0.23"
-# `functions` enables `create_scalar_function`, which the landed-size
-# execution test (`tests/landed_size_sqlite.rs`) uses to provide the `ln`/`exp`
-# math functions D1 ships and the bundled build does not (#9934). `limits`
-# enables `set_limit`, which the D1 execution tests use to apply D1's 5-term
-# compound-SELECT ceiling (`tests/support/d1_sqlite.rs`, #10066).
-rusqlite = { version = "0.41", features = ["bundled", "functions", "limits"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 regex = "1.12"
 clap = { version = "4.6", features = ["derive", "env"] }
 sha2 = "0.11.0"
@@ -70,6 +71,13 @@ zstd = "0.14.0"
 # `display`); `serde` is deliberately off — the provisioner walks the document
 # tree directly rather than deserializing a profile's config into typed structs.
 toml_edit = "0.25"
+# Ed25519 verification of client-issued operator-decision attestations
+# (#15384): `operator-decision resolve --confirmation` trusts a signature the
+# daemon checks against a public key named in config; it never holds the
+# signing key. Pure Rust, so neither the glibc floor nor the bundled-native
+# pattern above is touched. Verification only — key generation needs no
+# `rand_core` feature here.
+ed25519-dalek = "3.0"
 
 [build-dependencies]
 # The install payload (#10717): `build.rs` packs the tracked `defaults/` tree
@@ -84,10 +92,29 @@ zstd = "0.14.0"
 # it also needs `--cfg tokio_unstable` (.cargo/config.toml).
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["taskdump"] }
+# jemalloc as the daemon binary's global allocator on Linux (#16587, #16591).
+# Under glibc malloc the long-lived, many-threaded daemon fragmented its
+# per-thread arenas: RSS grew ~100 MB/min to 7-9 GB, while the same build under
+# a jemalloc LD_PRELOAD grew ~11 MB/min. Prefixed symbols (the crate default),
+# so it coexists with a host-level jemalloc preload. `stats` compiles jemalloc
+# with `--enable-stats` so `allocator::jemalloc` can read fresh `stats.*`
+# counters via `tikv_jemalloc_sys::mallctl` (#16591). macOS keeps the system
+# allocator.
+tikv-jemallocator = { version = "0.6", features = ["stats"] }
+tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tokio-test = "0.4"
 serial_test = "4.0"
+# `functions` enables `create_scalar_function`, which the landed-size
+# execution test (`tests/landed_size_sqlite.rs`) uses to provide the `ln`/`exp`
+# math functions D1 ships and the bundled build does not (#9934). `limits`
+# enables `set_limit`, which the D1 execution tests use to apply D1's 5-term
+# compound-SELECT ceiling (`tests/support/d1_sqlite.rs`, #10066).
+rusqlite = { version = "0.43", features = ["functions", "limits"] }
 
 # Explicit so `loom-daemon` keeps its name and path now that a second bin exists.
 [[bin]]
@@ -114,3 +141,10 @@ otlp = []
 # `tokio_unstable` is set via `--cfg` in `.cargo/config.toml` for the SIGUSR1
 # task dump (#12079); declare it so `-D warnings` does not trip unexpected_cfgs.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[lints.clippy]
+# A guard created in a `match`/`if let` scrutinee lives to the end of the
+# `match`, so an arm that locks the same `std::sync::Mutex` again waits on
+# itself forever (hold_release.rs, #16431). `deny`, not `warn`, so a bare local
+# `cargo clippy` fails the same way CI's `-D warnings` does.
+significant_drop_in_scrutinee = "deny"

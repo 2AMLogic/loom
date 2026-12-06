@@ -1,9 +1,9 @@
 //! The self-update loop's runtime wiring: one tick ([`run_tick`]) and the
 //! spawned loop around it ([`spawn_auto_update_task`]).
 //!
-//! Moved out of `auto_update.rs` (over the file-size ratchet threshold) by
-//! Issue #10414, which also hardened the loop. On 2026-10-05 both AWS workers
-//! stopped rolling at ~01:30Z with the daemon still up, and nothing said why:
+//! Moved out of `auto_update.rs` by Issue #10414, which also hardened the
+//! loop. On 2026-10-05 both AWS workers stopped rolling at ~01:30Z with the
+//! daemon still up, and nothing said why:
 //!
 //! - **A panicking tick no longer ends the loop.** Before #10414 a panic inside
 //!   `run_tick` reached the loop as a `JoinError`. The loop logged one `error!`
@@ -159,11 +159,17 @@ pub(super) fn run_tick<P: AutoUpdateProbe, T: RollTrigger>(
         log::warn!("auto_update: {warning}");
     }
 
+    // #14224: what the tick asked, for the below-floor no-release WARN. One
+    // probe call, shared with `resolve_artifact`'s own resolution inputs.
+    let repo_pair = probe.resolved_repo();
     let inputs = TickInputs {
         artifact: &artifact,
         check: &check,
         tree_clean,
         in_flight,
+        repo_source: repo_pair
+            .as_ref()
+            .map(|(repo, source)| (repo.as_str(), *source)),
     };
     let decision = state.decide(now, &inputs, settle, defer_deadline);
     // #11042: an unsupervised host does not re-fetch a target it already
@@ -484,9 +490,28 @@ pub(super) fn guarded_tick<P: AutoUpdateProbe, T: RollTrigger>(
     let idle = loop_mode::idle_reason(tuning.chase_enabled, state.floor.fleet_host());
     let is_idle = idle.is_some();
     state.freshness.set_tuning(tuning.freshness, started_at);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match idle {
-        Some(note) => idle_tick(state, status, note),
-        None => run_tick(state, status, probe, trigger, tuning.settle, tuning.defer_deadline),
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut summary = match idle {
+            Some(note) => idle_tick(state, status, note),
+            None => run_tick(state, status, probe, trigger, tuning.settle, tuning.defer_deadline),
+        };
+        // A version or config roll already supplies the supervised restart.
+        // Only a tick that would otherwise skip or defer needs its own RSS roll.
+        let restart = match summary.decision {
+            TickDecisionKind::Skip | TickDecisionKind::Defer | TickDecisionKind::StaleRepo => {
+                request_rss_restart(state, probe, trigger, tuning)
+            }
+            _ => None,
+        };
+        if let Some(note) = restart {
+            summary.decision = TickDecisionKind::RssRestart;
+            summary.roll_armed = true;
+            summary.note = format!("{note}. {}", summary.note);
+            let mut snapshot = status.snapshot();
+            snapshot.note = Some(summary.note.clone());
+            status.publish(snapshot);
+        }
+        summary
     }));
     let mut summary = result.unwrap_or_else(|payload| {
         let note = format!(
@@ -521,6 +546,30 @@ pub(super) fn guarded_tick<P: AutoUpdateProbe, T: RollTrigger>(
     state.persist_state();
     tick_telemetry::emit(&summary, state.consecutive_failures, started_at, started.elapsed());
     summary
+}
+
+/// Request a same-version restart when RSS alone calls for one. The pause path
+/// arbitrates a concurrent drain and refuses an unsupervised restart.
+fn request_rss_restart(
+    state: &AutoUpdateState,
+    probe: &impl AutoUpdateProbe,
+    trigger: &impl RollTrigger,
+    tuning: &TickTuning,
+) -> Option<String> {
+    let threshold = tuning.restart_above_rss_bytes?;
+    if trigger.roll_in_progress() {
+        return None;
+    }
+    let rss = probe.current_rss_bytes().filter(|&rss| rss > threshold)?;
+    state.persist_before_arm(&RebuildOutcome::Success);
+    let target = RollTarget::rss_restart(env!("CARGO_PKG_VERSION"));
+    if !trigger.trigger_pause_roll(&target) {
+        return None;
+    }
+    let note =
+        format!("daemon RSS {rss} bytes exceeds {threshold} bytes; requested a supervised restart");
+    log::warn!("auto_update: {note}");
+    Some(note)
 }
 
 /// A tick that checks nothing (#10954, [`loop_mode::idle_reason`]): no
@@ -654,7 +703,9 @@ impl FloorFeed {
 ///
 /// #12072: while the floor is unsatisfiable the next tick is
 /// [`stall_recheck::STALL_RECHECK`] away, not `tuning.interval`, for the first
-/// [`stall_recheck::STALL_WINDOW`] of the stall.
+/// [`stall_recheck::STALL_WINDOW`] of the stall. #14016: and after a
+/// retryable failure the next tick is `min(interval, backoff_until - now)`
+/// away, so the retry happens at the back-off the tick's log line stated.
 pub(super) async fn run_loop<P, T>(
     mut state: AutoUpdateState,
     mut probe: P,
@@ -695,8 +746,14 @@ pub(super) async fn run_loop<P, T>(
                 task_liveness::beat(AUTO_UPDATE, tuning.interval);
                 // #12072: a standing unsatisfiable floor is re-checked soon,
                 // so the roll starts minutes after the asset lands.
-                let delay =
-                    stall_recheck::delay_after_tick(&state.floor, Utc::now(), tuning.interval);
+                // #14016: and a retryable failure is retried when its log
+                // line said, not a full interval later.
+                let delay = stall_recheck::delay_after_tick_with_backoff(
+                    &state.floor,
+                    state.backoff_remaining(Instant::now()),
+                    Utc::now(),
+                    tuning.interval,
+                );
                 if delay < tuning.interval {
                     ticker = tokio::time::interval_at(
                         tokio::time::Instant::now() + delay,

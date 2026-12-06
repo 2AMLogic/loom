@@ -11,7 +11,8 @@
 //!
 //! A PR joins the issue it **closes**: its lowest-numbered closing link (a
 //! closing keyword, or the Builder branch), and only when it has none, its
-//! lowest link of any kind. So a phase PR (`Closes #child`, `Part of #epic`)
+//! lowest link of any kind for grouping. Only a closing link can carry
+//! operator authority to a PR; a non-closing fallback does not. So a phase PR (`Closes #child`, `Part of #epic`)
 //! joins the child even when the epic has the lower number. An issue joins
 //! the lowest-numbered PR that joined it. A PR that joins no listed issue, or
 //! a second PR joining an issue that already has one, is its own item. An
@@ -45,13 +46,15 @@
 //! | Item state | Verdict |
 //! |---|---|
 //! | `loom:frozen` (the PR or **any** open issue it links) | pass `frozen` |
-//! | `loom:operator`, or a retired name that folds into it (the same) | pass `operator` |
+//! | `loom:operator` (the artifact itself, or an open issue a PR closes or builds) | pass `operator` |
+//! | a linked operator hold whose PR branch could not be verified | pass `operator_link_unverified` |
 //! | another hard exclusion (`external`) | pass `hard_exclusion` |
 //! | a label in this host's `extraSkipLabels` (the PR or any open issue it links; #13891) | pass `host_skip_label` |
 //! | a claim label (see below), on the PR or any open issue it links | pass `claimed` |
 //! | PR in GitHub's merge queue | pass `queued` |
 //! | issue's linked PR is another item's | pass `shared_pr` |
-//! | PR `loom:sequenced` | pass `sequenced` |
+//! | PR `loom:sequenced` without both `loom:changes-requested` and `loom:merge-conflict` | pass `sequenced` |
+//! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, the newest verdict an approval one runtime short of the two-runtime proof (#16709) | Judge (independent second review, on another runtime) |
 //! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker | Champion hold re-evaluation |
 //! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped | Doctor |
 //! | PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
@@ -285,6 +288,10 @@ pub struct PullInput {
     /// The author is known and untrusted (the H14 rule, #9548).
     #[serde(default)]
     pub author_untrusted: bool,
+    /// The PR branch was missing from the current complete listing. A
+    /// non-closing reference to a held issue may still be the Builder join.
+    #[serde(default)]
+    pub linkage_unverified: bool,
     /// The PR is in GitHub's merge queue: it is never drawn again for merge.
     #[serde(default)]
     pub queued: bool,
@@ -315,7 +322,14 @@ pub struct PullMarkers {
     /// (#12933); `None` for a legacy hold, which is redrawn once.
     #[serde(default)]
     pub hold_auth: Option<String>,
+    /// The independent second review the verdict record still asks for
+    /// (#16709, [`crate::verdict_gate::independent::second_review_wanted`]):
+    /// the approved head and the runtimes that already approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_review: Option<SecondReview>,
 }
+
+pub use crate::verdict_gate::independent::SecondReview;
 
 /// One repository's lanes this tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +382,23 @@ pub struct Item {
     /// ([`PullMarkers::hold_auth`]); telemetry only (#13029), never a draw term.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_auth: Option<String>,
+    /// This item's PR is in the Judge or Doctor lane, even if it passes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pr_review: bool,
+    /// The issue that supplied a binding operator hold on this PR.
+    /// Absent when the label is on the PR itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_hold_issue: Option<u32>,
+    /// What the draw saw of the step's PR (#16722): set by the step tick's
+    /// gather for a step compared by input, from reads it already made, and
+    /// sent with the captain claim. Never a draw term; not serialized.
+    #[serde(skip)]
+    pub inputs: Option<crate::step_dispatch::input_fingerprint::InputFingerprint>,
+    /// #16709: set on a Judge step drawn as an independent second review;
+    /// the spawn refuses the runtimes it names. The step path re-checks its
+    /// head against the PR's live head (`step_dispatch::gather`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_review: Option<SecondReview>,
 }
 
 impl Item {
@@ -502,12 +533,15 @@ impl Step {
 pub enum PassReason {
     Frozen,
     Operator,
+    OperatorLinkUnverified,
     HardExclusion,
     /// A label in this host's `extraSkipLabels` (#13891): the host opted out
     /// of the item, e.g. a pilot issue reserved for another worker.
     HostSkipLabel,
     Claimed,
     Queued,
+    /// A merge candidate whose live queue membership could not be verified this tick.
+    QueueMembershipUnknown,
     SharedPr,
     Sequenced,
     Blocked,
@@ -523,6 +557,13 @@ pub enum PassReason {
     /// forge read (`step_dispatch::gather::hold_ci_pending`), the step path's
     /// copy of the #12003 Judge gate.
     CiPending,
+    /// A Judge step whose PR the no-verdict backstop holds (#11855, #15097):
+    /// its passes at this head and label set already ended without a verdict
+    /// often enough. The classifier never answers it: the step tick's gather
+    /// applies it (`step_dispatch::gather::hold_judge_backstop`), the step
+    /// path's copy of `pr_planning`'s `backstop_holds` rule, so the PR stops
+    /// spending draw slots only to be refused by the pre-claim.
+    BackstopHeld,
     /// A Champion-held PR still at the head its hold recorded, with no
     /// release signal (#12900). The classifier never answers it: the step
     /// tick's gather applies it (`step_dispatch::gather::hold_at_recorded_head`),
@@ -552,10 +593,12 @@ impl PassReason {
         match self {
             Self::Frozen => "frozen",
             Self::Operator => "operator",
+            Self::OperatorLinkUnverified => "operator_link_unverified",
             Self::HardExclusion => "hard_exclusion",
             Self::HostSkipLabel => "host_skip_label",
             Self::Claimed => "claimed",
             Self::Queued => "queued",
+            Self::QueueMembershipUnknown => "queue_membership_unknown",
             Self::SharedPr => "shared_pr",
             Self::Sequenced => "sequenced",
             Self::Blocked => "blocked",
@@ -566,6 +609,7 @@ impl PassReason {
             Self::NoStage => "no_stage",
             Self::Draft => "draft",
             Self::CiPending => "ci_pending",
+            Self::BackstopHeld => "backstop_held",
             Self::HeldAtHead => "held_at_head",
             Self::AuthorGateHeld => "author_gate_held",
             Self::Conflicting => "conflicting",
@@ -652,14 +696,21 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
             let mut linked = linked_of(pr);
             linked.retain(|i| i.number != n);
             linked.insert(0, issue);
-            let item = classify_item(Some(issue), Some(pr), false, &linked, inputs);
+            let item = classify_item(
+                Some(issue),
+                Some(pr),
+                false,
+                &linked,
+                Some(&links[&pr.number]),
+                inputs,
+            );
             (item, closes_of(pr))
         } else if let Some(pr) = linking.get(&n).and_then(|&p| pr_of(p)) {
             // Another item's PR: this item is still its own issue.
-            let item = classify_item(Some(issue), Some(pr), true, &[issue], inputs);
+            let item = classify_item(Some(issue), Some(pr), true, &[issue], None, inputs);
             (item, Some(issue))
         } else {
-            let item = classify_item(Some(issue), None, false, &[issue], inputs);
+            let item = classify_item(Some(issue), None, false, &[issue], None, inputs);
             (item, Some(issue))
         };
         item.story_points = sized.and_then(story_points);
@@ -667,7 +718,14 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
     }
     for pr in &pulls {
         if !primary.contains(&pr.number) {
-            let mut item = classify_item(None, Some(pr), false, &linked_of(pr), inputs);
+            let mut item = classify_item(
+                None,
+                Some(pr),
+                false,
+                &linked_of(pr),
+                Some(&links[&pr.number]),
+                inputs,
+            );
             item.story_points = closes_of(pr).and_then(story_points);
             items.push(item);
         }
@@ -710,14 +768,52 @@ fn join_target(l: &BTreeMap<u32, LinkageKind>) -> Option<u32> {
         .map(|(n, _)| *n)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkedOperatorHold {
+    JoinedIssue(u32),
+    Unverified,
+    Mention(u32),
+}
+
+/// Check every confirmed join, including a second closing link. A mere
+/// mention, including when there is no actual join, has no hold authority.
+pub(crate) fn linked_operator_hold(
+    links: &BTreeMap<u32, LinkageKind>,
+    linkage_unverified: bool,
+    held: impl Fn(u32) -> bool,
+) -> Option<LinkedOperatorHold> {
+    let mut mention = None;
+    for (&number, &kind) in links {
+        if !held(number) {
+            continue;
+        }
+        if kind == LinkageKind::Closes {
+            return Some(LinkedOperatorHold::JoinedIssue(number));
+        }
+        mention.get_or_insert(number);
+    }
+    mention.map(|number| {
+        if linkage_unverified {
+            LinkedOperatorHold::Unverified
+        } else {
+            LinkedOperatorHold::Mention(number)
+        }
+    })
+}
+
+pub(crate) fn is_review_pr(labels: &[String]) -> bool {
+    has(labels, CHANGES_REQUESTED) || has(labels, REVIEW_REQUESTED)
+}
+
 /// Classify one joined item. `shared`: the PR is another issue's item.
-/// `linked`: every open issue whose holds and claims bind the item (its own
-/// issue, and every other open issue its PR links).
+/// `linked` carries the open issues read by the frozen and claim gates.
+/// `pr_links` is present only on the item that owns the PR.
 fn classify_item(
     issue: Option<&IssueInput>,
     pr: Option<&PullInput>,
     shared: bool,
     linked: &[&IssueInput],
+    pr_links: Option<&BTreeMap<u32, LinkageKind>>,
     inputs: &Inputs,
 ) -> Item {
     let issue_labels = issue
@@ -731,7 +827,23 @@ fn classify_item(
     } else {
         Lane::Normal
     };
+    let linked_hold = pr_links.and_then(|links| {
+        linked_operator_hold(links, pr.is_some_and(|p| p.linkage_unverified), |n| {
+            linked
+                .iter()
+                .any(|i| i.number == n && super::is_operator_hold(&i.labels))
+        })
+    });
+    let operator_on_pr = super::is_operator_hold(&pr_labels);
+    let holding_issue = match linked_hold {
+        Some(LinkedOperatorHold::JoinedIssue(number)) if !operator_on_pr => Some(number),
+        _ => None,
+    };
     let labels = Labels {
+        operator_held: operator_on_pr
+            || (pr_links.is_none() && super::is_operator_hold(&issue_labels))
+            || holding_issue.is_some(),
+        operator_link_unverified: linked_hold == Some(LinkedOperatorHold::Unverified),
         issue: &issue_labels,
         linked: &linked_labels,
         pr: &pr_labels,
@@ -750,6 +862,16 @@ fn classify_item(
         send_back: issue.is_some_and(|i| i.markers.send_back),
         story_points: None,
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
+        pr_review: !shared && is_review_pr(&pr_labels),
+        inputs: None,
+        operator_hold_issue: if verdict == Verdict::Pass(PassReason::Operator) {
+            holding_issue
+        } else {
+            None
+        },
+        second_review: pr
+            .filter(|_| state == ItemState::Held && verdict == Verdict::Step(Step::Judge))
+            .and_then(|p| p.markers.second_review.clone()),
     }
 }
 
@@ -757,8 +879,10 @@ fn classify_item(
 struct Labels<'a> {
     /// The item's own issue.
     issue: &'a [String],
-    /// Every open issue whose holds and claims bind the item.
+    /// The open issues read by the frozen, hard exclusion and claim gates.
     linked: &'a [Vec<String>],
+    operator_held: bool,
+    operator_link_unverified: bool,
     /// The item's PR.
     pr: &'a [String],
 }
@@ -778,8 +902,11 @@ fn decide(
     if any(&|l| has(l, FROZEN)) {
         return pass(ItemState::Frozen, P::Frozen);
     }
-    if any(&|l| super::is_operator_hold(l)) {
+    if labels.operator_held {
         return pass(ItemState::Operator, P::Operator);
+    }
+    if labels.operator_link_unverified {
+        return pass(ItemState::Operator, P::OperatorLinkUnverified);
     }
     if any(&crate::hard_exclusion::is_hard_excluded) {
         return pass(ItemState::Excluded, P::HardExclusion);
@@ -810,12 +937,23 @@ fn decide(
 /// The PR rows of the table.
 fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     let step = |s: ItemState, st: Step| (s, Verdict::Step(st));
-    if has(labels, SEQUENCED) {
+    let changes_requested = has(labels, CHANGES_REQUESTED);
+    let conflict_repair = changes_requested && has(labels, MERGE_CONFLICT);
+    // A conflict repair can update the follower against its base while the
+    // sequencing label continues to fence the merge (#14812).
+    if has(labels, SEQUENCED) && !conflict_repair {
         return (ItemState::Sequenced, Verdict::Pass(PassReason::Sequenced));
     }
     if super::is_blocked_hold(labels) {
         let hold = pr.markers.champion_hold;
-        if hold && has(labels, APPROVED) && !has(labels, CHANGES_REQUESTED) {
+        if hold && has(labels, APPROVED) && !changes_requested {
+            // #16709: a protected PR one runtime short of its two-runtime
+            // proof gets the independent second Judge first; once that
+            // verdict lands (a release signal for the hold), Champion
+            // re-evaluates as before.
+            if pr.markers.second_review.is_some() && !has(labels, REVIEW_REQUESTED) {
+                return step(ItemState::Held, Step::Judge);
+            }
             return step(ItemState::Held, Step::ChampionHoldReevaluate);
         }
         if hold && !pr.markers.doctor_cycle_capped && crate::champion_hold::doctor_shape(labels) {
@@ -828,7 +966,7 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     }
     // Verdict-label precedence: `loom:pr` always loses to the other verdicts
     // (Champion's Verdict-State Janitor), so a contradictory PR is never merged.
-    if has(labels, CHANGES_REQUESTED) {
+    if changes_requested {
         step(ItemState::ChangesRequested, Step::Doctor)
     } else if has(labels, REVIEW_REQUESTED) {
         step(ItemState::ReviewRequested, Step::Judge)
@@ -1039,7 +1177,7 @@ pub fn declared_capabilities(body: &str) -> Vec<String> {
 /// constructors take this type, so a marker from an untrusted author (prose,
 /// not state) cannot reach the classifier by accident.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TrustedComments(Vec<String>);
+pub struct TrustedComments(Vec<String>, Vec<serde_json::Value>);
 
 impl TrustedComments {
     /// The bodies of the comments in `comments` (REST or GraphQL comment
@@ -1049,7 +1187,15 @@ impl TrustedComments {
         policy: &crate::comment_trust::TrustPolicy,
         comments: Vec<serde_json::Value>,
     ) -> Self {
-        Self(crate::comment_trust::records::bodies(&policy.filter(comments)))
+        let records = policy.filter(comments);
+        Self(crate::comment_trust::records::bodies(&records), records)
+    }
+
+    /// The trusted comment objects themselves (ids and authors kept), oldest
+    /// first: the two-runtime proof's binding reads them (#16709).
+    #[must_use]
+    pub fn records(&self) -> &[serde_json::Value] {
+        &self.1
     }
 
     /// The trusted bodies, oldest first.
@@ -1105,16 +1251,28 @@ impl IssueMarkers {
 impl PullMarkers {
     /// From a PR's trusted comments.
     #[must_use]
-    pub fn from_trusted(trusted: &TrustedComments) -> Self {
+    pub fn from_trusted(trusted: &TrustedComments, nwo: &str, pr: u32) -> Self {
+        use crate::champion_hold;
         let bodies = trusted.bodies();
-        let (hold_head, hold_auth) = crate::champion_hold::unreleased_hold(bodies).unzip();
+        let standing = champion_hold::standing_hold(bodies);
+        let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
+        let (hold_head, hold_auth) = record.unzip();
         Self {
-            champion_hold: crate::champion_hold::standing_hold(bodies).is_some(),
+            champion_hold: standing.is_some(),
             doctor_cycle_capped: crate::champion_hold::doctor_cycle_capped(bodies),
             hold_head,
             hold_auth: hold_auth.flatten(),
+            second_review: crate::verdict_gate::independent::second_review_wanted(
+                trusted.records(),
+            ),
         }
     }
+}
+
+/// Without both fields the pull listing cannot confirm or rule out a
+/// same-repository Builder branch join.
+pub(crate) fn branch_metadata_unverified(row: &crate::forge_pull_listing::RestPull) -> bool {
+    row.head_ref.is_none() || row.head_repo.is_none()
 }
 
 impl PullInput {
@@ -1138,6 +1296,7 @@ impl PullInput {
             base_ref: row.base_ref.clone(),
             same_repo,
             author_untrusted,
+            linkage_unverified: branch_metadata_unverified(row),
             queued,
             draft: row.draft,
             markers,

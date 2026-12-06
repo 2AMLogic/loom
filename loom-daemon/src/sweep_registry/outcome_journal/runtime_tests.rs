@@ -117,7 +117,7 @@ fn an_opencode_launch_sources_tokens_by_model_from_the_session_db() {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE session (
-                 model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+                 id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
                  tokens_reasoning INTEGER, tokens_cache_read INTEGER,
                  tokens_cache_write INTEGER, directory TEXT, time_created INTEGER
              );",
@@ -130,8 +130,9 @@ fn an_opencode_launch_sources_tokens_by_model_from_the_session_db() {
             .into_owned();
         let now_ms = Utc::now().timestamp_millis();
         conn.execute(
-            "INSERT INTO session VALUES (?1, 1000, 200, 0, 50, 10, ?2, ?3)",
+            "INSERT INTO session VALUES (?1, ?2, 1000, 200, 0, 50, 10, ?3, ?4)",
             rusqlite::params![
+                "ses_sweep",
                 serde_json::json!({"id": "zai-org/GLM-5.3", "providerID": "friendli"}).to_string(),
                 directory,
                 now_ms,
@@ -139,7 +140,8 @@ fn an_opencode_launch_sources_tokens_by_model_from_the_session_db() {
         )
         .unwrap();
     }
-    std::env::set_var(crate::opencode_usage::OPENCODE_DB_ENV, &db_path);
+    // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held to the end of the test.
+    let _db_env = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db_path);
 
     insert_dead_running_with_log(
         &mut registry,
@@ -150,8 +152,6 @@ fn an_opencode_launch_sources_tokens_by_model_from_the_session_db() {
     );
     registry.entries.get_mut(&sweep_id).unwrap().started_at = Utc::now() - Duration::from_secs(60);
     registry.reap_once();
-
-    std::env::remove_var(crate::opencode_usage::OPENCODE_DB_ENV);
 
     let path = registry.config().resolve_outcome_telemetry_path();
     let records = sweep_outcomes::read_all_sweep_outcomes(&path);
@@ -181,7 +181,7 @@ fn an_opencode_launch_with_no_matching_session_omits_tokens_by_model() {
     let issue = 8510;
     let sweep_id = format!("sweep-issue-{issue}-0");
 
-    std::env::remove_var(crate::opencode_usage::OPENCODE_DB_ENV);
+    let _db_env = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::unset();
     insert_dead_running_with_log(
         &mut registry,
         issue,

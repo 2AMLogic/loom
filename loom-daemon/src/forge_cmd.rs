@@ -50,7 +50,10 @@
 //!
 //! For **Gitea** the subcommands *decline* with [`EX_FORGE_DECLINED`] so the
 //! caller's existing shell fallback carries the query path (the read scripts
-//! degrade to `gh`). `auto-merge` has no Gitea implementation at all: the
+//! degrade to `gh`), with one exception: a numeric `view --json` is served
+//! from the Gitea API (`forge_gitea_view`, #14939), because neither
+//! the decline's shell path nor `gh` can read a Gitea remote. `auto-merge`
+//! has no Gitea implementation at all: the
 //! shell `forge_auto_merge` Gitea poll-and-merge it used to decline to was
 //! retired by #8427, and a pre-#8410 installed `merge-pr.sh` still carries
 //! its own copy in its own `lib/forge-helpers.sh`. This keeps the daemon's zero-HTTP-client house style
@@ -71,12 +74,11 @@
 //!   username and refuses `http://` unless `LOOM_ALLOW_INSECURE_BASIC_AUTH=1`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
-use crate::cmd_out::{run_command, CmdOutcome};
+use crate::cmd_out::CmdOutcome;
 use crate::config_resolver::{get_path, resolve_effective_config};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 
@@ -138,10 +140,10 @@ impl ForgeType {
 ///
 /// Forge credentials (`forge.gitea.url` / token / detected type) are a
 /// per-repo fact, not a per-worktree one — the same reasoning #3938 applied to
-/// the `.loom/tokens/` pool. Runs `git rev-parse --git-common-dir` relative to
-/// `cwd` (or the process cwd when `cwd` is `None`), makes it absolute, and
-/// takes its parent — the canonical repo root whether invoked from the main
-/// checkout or a linked worktree.
+/// the `.loom/tokens/` pool. Runs `git rev-parse --path-format=absolute
+/// --git-common-dir` relative to `cwd` (or the process cwd when `cwd` is
+/// `None`) and takes its parent — the canonical repo root whether invoked from
+/// the main checkout or a linked worktree.
 ///
 /// Falls back to `cwd` (or the process cwd) unchanged — never fails — when git
 /// is unavailable or `cwd` is not inside a git repository at all.
@@ -151,36 +153,17 @@ pub fn canonical_repo_root(cwd: Option<&Path>) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let mut command = Command::new("git");
-    command.args(["rev-parse", "--git-common-dir"]);
-    command.current_dir(&base);
-    command.stdin(Stdio::null());
-
     // #7810 PR 2: bounded, and every non-success path falls back to `base`
     // exactly as before — "git is absent", "not a repo", and "timed out" all
     // mean the same thing to this function (use the directory we were given),
     // which is why collapsing them here is safe and stated rather than implicit.
-    let outcome = run_command(command, FORGE_CMD_TIMEOUT);
-    let Some(out) = outcome.ok_output() else {
+    let Some(common_dir) = crate::git_utils::git_common_dir_bounded(&base, FORGE_CMD_TIMEOUT)
+    else {
         return base;
-    };
-    let raw = match std::str::from_utf8(&out.stdout) {
-        Ok(s) => s.trim().to_string(),
-        Err(_) => return base,
-    };
-    if raw.is_empty() {
-        return base;
-    }
-
-    let common_dir = PathBuf::from(&raw);
-    let abs = if common_dir.is_absolute() {
-        common_dir
-    } else {
-        base.join(common_dir)
     };
     // Canonicalize best-effort; fall back to the joined path if it can't be
     // canonicalized (e.g. a symlinked tmp path in a test).
-    let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let abs = common_dir.canonicalize().unwrap_or(common_dir);
 
     abs.parent().map(Path::to_path_buf).unwrap_or(base)
 }
@@ -226,7 +209,7 @@ pub(crate) fn parse_host(url: &str) -> Option<String> {
 }
 
 mod remote_url;
-pub(crate) use remote_url::get_remote_url;
+pub(crate) use remote_url::{get_remote_url, parse_remote_url};
 
 /// Determine forge type from a hostname, consulting the configured Gitea URL.
 fn detect_from_host(host: &str, forge_config: &Value) -> ForgeType {
@@ -395,6 +378,18 @@ fn forge_inv(op: &'static str, intent: AccessIntent, gh: &str) -> GhInvocation {
 /// so `forge_cmd::gh_bin` callers and the facade can never disagree.
 pub(crate) use crate::gh_invocation::gh_bin;
 
+/// Return control to the caller's Gitea adapter before any GitHub I/O.
+pub(crate) fn decline_gitea(cwd: Option<&Path>) {
+    let ft = detect_forge(cwd);
+    if ft == ForgeType::Gitea {
+        eprintln!(
+            "loom-daemon forge: gitea is not handled natively; falling back to the \
+             caller's shell path"
+        );
+        std::process::exit(EX_FORGE_DECLINED);
+    }
+}
+
 /// Passthrough the given `gh` args (entity prepended), inheriting stdio and
 /// propagating the exit code. On GitHub this is byte-identical to the scripts'
 /// `FORGE=gh` fallback. Never returns on success/failure of `gh` (calls
@@ -405,15 +400,12 @@ fn is_issue_create(entity: &str, args: &[String]) -> bool {
     entity == "issue" && args.first().is_some_and(|a| a == "create")
 }
 
+mod passthrough_output;
+
 fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
-    let ft = detect_forge(None);
-    if ft == ForgeType::Gitea {
-        eprintln!(
-            "loom-daemon forge: gitea is not handled natively; falling back to the \
-             caller's shell path"
-        );
-        std::process::exit(EX_FORGE_DECLINED);
-    }
+    use std::io::{IsTerminal, Write};
+
+    decline_gitea(None);
 
     // #5047: `forge issue` is a byte-identical passthrough to `gh issue`, so
     // `forge issue create` inherits `gh issue create`'s GraphQL cost and dies
@@ -431,6 +423,37 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
         );
     }
 
+    // #16653: for non-interactive `issue create` / `pr create`, capture stdout
+    // and replay it verbatim so we observe the created item number for the
+    // attempt's `loom.output.*` telemetry. Interactive TTYs keep raw passthrough.
+    let capture_create = matches!(entity, "issue" | "pr")
+        && args.first().is_some_and(|a| a == "create")
+        && !std::io::stdout().is_terminal();
+    if capture_create {
+        let outcome = crate::gh_invocation::GhInvocation::new(
+            crate::gh_invocation::Operation::new("forge.passthrough"),
+            crate::gh_invocation::AccessIntent::Write,
+            crate::gh_invocation::GhTarget::None,
+            FORGE_CMD_TIMEOUT,
+        )
+        .args(std::iter::once(entity).chain(args.iter().map(String::as_str)))
+        .inherit_stdin()
+        .run();
+        match outcome {
+            CmdOutcome::Ran(out) => {
+                let _ = std::io::stdout().write_all(&out.stdout);
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().write_all(&out.stderr);
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    passthrough_output::record_simple(entity, args, Some(&stdout));
+                }
+                std::process::exit(out.status.code().unwrap_or(1));
+            }
+            CmdOutcome::Unavailable(u) => return Err(anyhow!("failed to exec gh: {u}")),
+        }
+    }
+
     // NOT migrated to the shared bounded runner (#7810 PR 2), deliberately.
     //
     // This is an exec-passthrough: `.status()` inherits stdin/stdout/stderr so
@@ -442,6 +465,7 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     //
     // #10089: it is still a facade invocation (`.passthrough()` = inherited
     // stdio, no deadline) so the call is counted under `forge.passthrough`.
+    let before = passthrough_output::before_write(entity, args);
     let completion = crate::gh_invocation::GhInvocation::new(
         crate::gh_invocation::Operation::new("forge.passthrough"),
         crate::gh_invocation::AccessIntent::Write,
@@ -455,6 +479,10 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     let crate::gh_invocation::GhCompletion::Passthrough(status) = completion else {
         return Err(anyhow!("failed to exec gh: unexpected captured completion"));
     };
+    if status.success() {
+        passthrough_output::record_simple(entity, args, None);
+    }
+    passthrough_output::record_changes(entity, args, before, status.success());
     std::process::exit(status.code().unwrap_or(1));
 }
 
@@ -669,17 +697,11 @@ pub(crate) fn repo_nwo_in(gh: &str, cwd: Option<&Path>) -> Option<String> {
     parse_nwo_from_remote_url(&remote_url)
 }
 
-/// Extract `owner/repo` from a git remote URL (SSH `git@host:owner/repo.git`
-/// or HTTPS `https://host/owner/repo(.git)` form), mirroring the shell sed in
-/// `forge_get_repo_nwo` (`defaults/scripts/lib/forge-helpers.sh`).
+/// Extract `owner/repo` from a git remote URL (any form
+/// [`parse_remote_url`] accepts). A single-segment, 3+-segment or local-path
+/// remote is `None` rather than an invented owner (#15624).
 pub(crate) fn parse_nwo_from_remote_url(url: &str) -> Option<String> {
-    let trimmed = url.strip_suffix(".git").unwrap_or(url);
-    let mut parts: Vec<&str> = trimmed.rsplit(['/', ':']).take(2).collect();
-    if parts.len() != 2 || parts.iter().any(|p| p.is_empty()) {
-        return None;
-    }
-    parts.reverse();
-    Some(parts.join("/"))
+    parse_remote_url(url).map(|(_, nwo)| nwo)
 }
 
 /// Handle `loom-daemon forge auto-merge` (operator-only since #8410/#8427 —
@@ -752,7 +774,11 @@ pub enum ForgeCmd {
     /// [`crate::forge_check_claim`]; see that module for the exit-code
     /// contract and the `--force-claim` rule (legs 2–4 only, never
     /// `OPEN_PR`).
-    CheckClaim { issue: u32, force_claim: bool },
+    CheckClaim {
+        issue: u32,
+        force_claim: bool,
+        attended_claim: bool,
+    },
     /// `forge check-branch <issue>` — the #9447 branch-collision hard-stop
     /// probe (#9453 Phase 4): does `feature/issue-N` already exist on
     /// `origin`? Implemented in [`crate::forge_check_branch`]; see that
@@ -845,6 +871,15 @@ pub enum ForgeCmd {
 /// a child process cannot be spawned.
 pub fn dispatch(cmd: ForgeCmd) -> Result<()> {
     match cmd {
+        // #14939: on a Gitea checkout a numeric `view --json` is served from
+        // the Gitea API. Every other `forge <issue|pr>` read on Gitea still
+        // declines (exit 3) to the caller's shell path.
+        ForgeCmd::Issue(args) if crate::forge_gitea_view::serves(&args) => {
+            crate::forge_gitea_view::handle("issue", &args)
+        }
+        ForgeCmd::Pr(args) if crate::forge_gitea_view::serves(&args) => {
+            crate::forge_gitea_view::handle("pr", &args)
+        }
         // `forge <issue|pr> list --cached …` routes to the agent-facing ETag
         // cache (#5056); it serves-and-exits(0) or declines-and-exits(3) so the
         // caller falls back to plain `gh`. Everything else is the byte-identical
@@ -871,9 +906,11 @@ pub fn dispatch(cmd: ForgeCmd) -> Result<()> {
             max_open,
             max_points,
         } => crate::forge_pr_congestion::handle(json, max_open, max_points),
-        ForgeCmd::CheckClaim { issue, force_claim } => {
-            crate::forge_check_claim::handle(issue, force_claim)
-        }
+        ForgeCmd::CheckClaim {
+            issue,
+            force_claim,
+            attended_claim,
+        } => crate::forge_check_claim::handle(issue, force_claim, attended_claim),
         ForgeCmd::CheckBranch(args) => crate::forge_check_branch::handle(args),
         ForgeCmd::AutoMerge {
             pr,
@@ -1347,6 +1384,26 @@ mod tests {
             Some("acme/widgets")
         );
         assert_eq!(parse_nwo_from_remote_url("not-a-remote"), None);
+        // #15372: the unique URL cases `dep_classify`'s local copy of this
+        // parser used to pin — now covered once, beside the shared parser.
+        // A self-hosted remote with a port still yields the last two
+        // segments.
+        assert_eq!(
+            parse_nwo_from_remote_url("https://git.example.com/acme/widgets.git").as_deref(),
+            Some("acme/widgets")
+        );
+        // A URL that cannot name both halves is `None`, not a guess — the
+        // caller falls through to `gh repo view` rather than inventing an
+        // owner.
+        assert_eq!(parse_nwo_from_remote_url(""), None);
+        assert_eq!(parse_nwo_from_remote_url("https://github.com/"), None);
+        // #15624: no invented owner from the hostname or a local path.
+        assert_eq!(parse_nwo_from_remote_url("https://github.com/only-owner"), None);
+        assert_eq!(parse_nwo_from_remote_url("/srv/git/widgets.git"), None);
+        assert_eq!(
+            parse_nwo_from_remote_url("ssh://git@github.com:22/acme/widgets.git").as_deref(),
+            Some("acme/widgets")
+        );
     }
 
     // ===== #5589: is_head_mismatch_response() classifier =====

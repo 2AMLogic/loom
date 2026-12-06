@@ -100,7 +100,8 @@ fn check_honours_ownership_before_state() {
     assert_eq!(check(&s, &k, "t1", Some("open")).0, EXIT_RENEW);
     claim(&s, &k, 100, "t1", &ident, &all_live).unwrap();
     assert_eq!(check(&s, &k, "t1", None).0, EXIT_RENEW);
-    let (code, why) = check(&s, &k, "t-other", Some("open"));
+    let (code, why, context) = check_with_receipt(&s, &k, "t-other", Some("open"));
+    assert_eq!(context, Some("superseded"));
     assert_eq!(code, EXIT_STOP);
     assert!(why.unwrap().contains("pid 100"));
 }
@@ -198,15 +199,7 @@ fn parse_state_rejects_anything_but_open_or_closed() {
 fn repo_identity_prefers_loom_repo_then_origin_slug() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(repo_identity(Some(" Acme/Widget "), dir.path()), "acme/widget");
-    let git = |args: &[&str]| {
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
-    };
+    let git = |args: &[&str]| crate::test_git_helpers::run(dir.path(), args);
     git(&["init", "-q"]);
     git(&["remote", "add", "origin", "git@github.com:Acme/Widget.git"]);
     assert_eq!(repo_identity(None, dir.path()), "acme/widget");
@@ -242,6 +235,9 @@ fn renewer_argv_matches_only_this_toolings_renewers() {
     )));
     assert!(is_renewer_argv(&argv("/bin/bash sweep-lease-renew.sh start 7")));
     assert!(is_renewer_argv(&argv("/usr/bin/loom-daemon lease renewer claim 7")));
+    assert!(is_renewer_argv(&argv("/usr/bin/loom-tools lease renewer claim 7")));
+    assert!(!is_renewer_argv(&argv("/usr/bin/loom-tools lease ensure 7")));
+    assert!(!is_renewer_argv(&argv("/usr/bin/loom-tools forge lease renewer")));
     assert!(!is_renewer_argv(&argv("sleep 30")));
     assert!(!is_renewer_argv(&argv("claude --resume start")));
     assert!(!is_renewer_argv(&argv("bash sweep-lease-renew.sh renew-once 7")));

@@ -10,6 +10,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// #16148: the model a closing `loom.role_attempt` carries, off its run spans.
+pub mod role_model;
+/// #16652: the runtime session identity a closing `loom.role_attempt` carries,
+/// off its run spans.
+pub mod role_session;
+
+/// #16653: the forge outputs a closing `loom.role_attempt` carries.
+pub mod forge_output;
+
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
@@ -76,37 +85,71 @@ impl Journal {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// How many times [`Self::lock`] reopens a journal that was retired out
+    /// from under the descriptor it had just locked (#15911).
+    const LINK_RETRIES: usize = 3;
     fn lock(&self) -> Result<File> {
         let parent = self.path.parent().context("journal has no parent")?;
         std::fs::create_dir_all(parent)?;
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
+        // #15911: `retire_if_drained` unlinks a drained journal while holding
+        // its lock. A writer that opened the path inside that window then
+        // locks an inode nothing links to, and its append — a run's usage
+        // span, written just after the backfill retired the journal —
+        // vanishes with the descriptor, having reported success. So the
+        // locked file is checked against the path and reopened when it is
+        // no longer the one there.
+        for _ in 0..Self::LINK_RETRIES {
+            let mut options = OpenOptions::new();
+            options.create(true).truncate(false).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(&self.path)?;
+            Self::try_lock_for(&file, "trace journal busy")?;
+            if !Self::is_at_path(&file, &self.path) {
+                continue;
+            }
+            let len = file.metadata()?.len();
+            // A parent-directory fsync durably links a *newly created* journal;
+            // once the file holds a record that link is already stable, so
+            // repeating it on every lock spends a barrier and buys nothing
+            // (Issue #8643). The condition is "the journal is still empty", not
+            // "this call created the file", and that difference is what keeps the
+            // skip durability-neutral: creation happens before the lock is held,
+            // so another process can legitimately open a file this one created and
+            // has not yet fsynced. Whoever appends the FIRST record necessarily
+            // holds the lock on a zero-length journal and therefore fsyncs the
+            // directory before that record exists — no record is ever made durable
+            // ahead of the directory entry a reader has to reach it through.
+            if len == 0 {
+                File::open(parent)?.sync_all()?;
+                #[cfg(test)]
+                count_barrier(&PARENT_DIR_SYNCS);
+            }
+            anyhow::ensure!(len <= MAX_JOURNAL_BYTES, "trace journal full");
+            return Ok(file);
+        }
+        anyhow::bail!("trace journal retired while being locked")
+    }
+    /// Whether `file` is still the inode named at `path` — false once a retire
+    /// unlinked it. Not asked where an inode has no identity to compare.
+    fn is_at_path(file: &File, path: &Path) -> bool {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            use std::os::unix::fs::MetadataExt;
+            let Ok(open) = file.metadata() else {
+                return false;
+            };
+            std::fs::metadata(path)
+                .is_ok_and(|at_path| at_path.dev() == open.dev() && at_path.ino() == open.ino())
         }
-        let file = options.open(&self.path)?;
-        Self::try_lock_for(&file, "trace journal busy")?;
-        let len = file.metadata()?.len();
-        // A parent-directory fsync durably links a *newly created* journal;
-        // once the file holds a record that link is already stable, so
-        // repeating it on every lock spends a barrier and buys nothing
-        // (Issue #8643). The condition is "the journal is still empty", not
-        // "this call created the file", and that difference is what keeps the
-        // skip durability-neutral: creation happens before the lock is held,
-        // so another process can legitimately open a file this one created and
-        // has not yet fsynced. Whoever appends the FIRST record necessarily
-        // holds the lock on a zero-length journal and therefore fsyncs the
-        // directory before that record exists — no record is ever made durable
-        // ahead of the directory entry a reader has to reach it through.
-        if len == 0 {
-            File::open(parent)?.sync_all()?;
-            #[cfg(test)]
-            count_barrier(&PARENT_DIR_SYNCS);
+        #[cfg(not(unix))]
+        {
+            let _ = (file, path);
+            true
         }
-        anyhow::ensure!(len <= MAX_JOURNAL_BYTES, "trace journal full");
-        Ok(file)
     }
     fn entries(file: &mut File) -> Result<Vec<Entry>> {
         file.seek(SeekFrom::Start(0))?;
@@ -182,7 +225,23 @@ impl Journal {
         super::provenance::stamp(&mut attributes);
         if name == SpanName::RoleAttempt {
             let role = attributes.get("loom.role");
-            let attempt = entries.iter().filter(|e| matches!(e, Entry::Started(s) if s.record.name == name && s.record.attributes.get("loom.role") == role)).count() + 1;
+            // Count distinct attempt spans: a span's `Started` record is
+            // re-appended on every annotation / recorded forge output (#16653),
+            // so counting entries would skip attempt numbers.
+            let attempt = entries
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Started(s)
+                        if s.record.name == name
+                            && s.record.attributes.get("loom.role") == role =>
+                    {
+                        Some(s.record.context.span_id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                + 1;
             attributes
                 .entry("loom.attempt".into())
                 .or_insert_with(|| attempt.to_string());
@@ -225,7 +284,8 @@ impl Journal {
         attributes: TraceAttributes,
     ) -> Result<()> {
         let mut file = self.lock()?;
-        if Self::entries(&mut file)?
+        let entries = Self::entries(&mut file)?;
+        if entries
             .iter()
             .any(|e| matches!(e, Entry::Completed(r) if r.context == active.record.context))
         {
@@ -234,8 +294,37 @@ impl Journal {
         let mut record = active.record.clone();
         record.ended_at = at.max(record.started_at);
         record.status = status;
+        if active.record.name == SpanName::RoleAttempt {
+            forge_output::carry_recorded(&mut record, &entries);
+        }
         record.attributes.extend(attributes);
+        if active.record.name == SpanName::RoleAttempt {
+            Self::carry_launched(&mut record, &role_model::by_parent(&entries));
+            Self::carry_launched_session(&mut record, &role_session::by_parent(&entries));
+        }
         Self::append(&mut file, &Entry::Completed(record.bounded()))
+    }
+    /// Fold one [`forge_output::ForgeOutput`] into the active enclosing
+    /// `loom.role_attempt` span for `caller` (#16653).
+    ///
+    /// Uses the same `Entry::Started` re-append as [`Self::annotate_active`]
+    /// so no new journal entry variant is introduced; returns `false` when no
+    /// active `RoleAttempt` ancestor exists in `caller`'s trace.
+    pub fn record_forge_output(
+        &self,
+        caller: &TraceContext,
+        output: &forge_output::ForgeOutput,
+    ) -> Result<bool> {
+        let mut file = self.lock()?;
+        let Some(mut attempt) =
+            forge_output::find_active_role_attempt(Self::entries(&mut file)?, caller)
+        else {
+            return Ok(false);
+        };
+        forge_output::fold(&mut attempt.record.attributes, output);
+        attempt.record = attempt.record.bounded();
+        Self::append(&mut file, &Entry::Started(attempt))?;
+        Ok(true)
     }
     pub fn set_owner(&self, context: &TraceContext, pid: u32) -> Result<()> {
         let mut file = self.lock()?;
@@ -261,6 +350,42 @@ impl Journal {
                 observed_at: Utc::now(),
             },
         )
+    }
+    /// Add `attributes` to the open span `context` names, when it is still
+    /// open and is `name` (Issue #15418: a seat drawn inside the adapter
+    /// reaches the `loom.runtime.run` span the launcher opened before it).
+    ///
+    /// A span's `Started` entry is its mutable state until it completes, so
+    /// this appends that entry again with the attributes folded in — the same
+    /// record shape every reader already handles, with no new entry type an
+    /// older binary would choke on. Readers fold a span's entries in order
+    /// ([`Self::active_entries`]) and [`Self::drain`] exports only
+    /// completions, so the re-appended entry is invisible to export and the
+    /// next [`Self::finish`] of the span carries the attributes.
+    ///
+    /// A completed span is final: it is left alone and `false` is returned, as
+    /// for a span this journal does not hold open under that name.
+    pub fn annotate_active(
+        &self,
+        context: &TraceContext,
+        name: SpanName,
+        attributes: &TraceAttributes,
+    ) -> Result<bool> {
+        let mut file = self.lock()?;
+        let Some(mut span) = Self::active_entries(Self::entries(&mut file)?)
+            .into_iter()
+            .find(|span| span.record.context == *context && span.record.name == name)
+        else {
+            return Ok(false);
+        };
+        span.record.attributes.extend(
+            attributes
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        span.record = span.record.bounded();
+        Self::append(&mut file, &Entry::Started(span))?;
+        Ok(true)
     }
     /// Every completed span still in the journal (drained or not), oldest
     /// first.
@@ -338,7 +463,10 @@ impl Journal {
         attributes: TraceAttributes,
     ) -> Result<()> {
         let mut file = self.lock()?;
-        let active = Self::active_entries(Self::entries(&mut file)?);
+        let entries = Self::entries(&mut file)?;
+        let launched = role_model::by_parent(&entries);
+        let launched_sessions = role_session::by_parent(&entries);
+        let active = Self::active_entries(entries);
         if active.is_empty() || !active.iter().all(abandoned) {
             return Ok(());
         }
@@ -348,9 +476,57 @@ impl Journal {
             record.ended_at = now.max(record.started_at);
             record.status = SpanStatus::Unset;
             record.attributes.extend(attributes.clone());
+            if record.name == SpanName::RoleAttempt {
+                Self::carry_launched(&mut record, &launched);
+                Self::carry_launched_session(&mut record, &launched_sessions);
+            }
             Self::append(&mut file, &Entry::Completed(record.bounded()))?;
         }
         Ok(())
+    }
+    /// #16148 / #16598: a closing `loom.role_attempt` carries what its own
+    /// `loom.runtime.run` spans agree on — `loom.model`, and `loom.pool.key`
+    /// beside it — read off the entries the close already holds, so whichever
+    /// code closes the attempt (the role runner, a step's sweep close, a
+    /// rejected launch, recovery) the facts land, with no second read of the
+    /// journal. `launched` is [`role_model::by_parent`] over those entries,
+    /// taken before a fold consumes them. Each key is copied on its own
+    /// terms: a close that already names one keeps its own, and a launch that
+    /// named none leaves that key absent. Every other span closes as it was.
+    fn carry_launched(record: &mut SpanRecord, launched: &BTreeMap<String, role_model::Launched>) {
+        let Some(launched) = launched.get(record.context.span_id.as_str()) else {
+            return;
+        };
+        if let Some(model) = &launched.model {
+            record
+                .attributes
+                .entry(role_model::MODEL.to_owned())
+                .or_insert_with(|| model.clone());
+        }
+        if let Some(label) = &launched.pool_key {
+            record
+                .attributes
+                .entry(role_model::POOL_KEY.to_owned())
+                .or_insert_with(|| label.clone());
+        }
+    }
+    /// #16652: mirror of [`Self::carry_launched`] for runtime session
+    /// metadata (`loom.runtime.session_id` and `loom.runtime.session_store`).
+    fn carry_launched_session(
+        record: &mut SpanRecord,
+        sessions: &BTreeMap<String, Option<role_session::RuntimeSession>>,
+    ) {
+        // Make this decision under the same lock as the close. Only a
+        // childless attempt can supply its own identity.
+        match sessions.get(record.context.span_id.as_str()) {
+            Some(Some(session)) => session.stamp(&mut record.attributes),
+            Some(None) => {
+                for key in role_session::KEYS {
+                    record.attributes.remove(key);
+                }
+            }
+            None => {}
+        }
     }
     fn drain_lock(&self) -> Result<File> {
         let mut options = OpenOptions::new();

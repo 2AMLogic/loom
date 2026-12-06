@@ -1,13 +1,10 @@
-//! Activity tracking module for agent inputs, outputs, and metrics.
+//! Activity tracking module for agent inputs and metrics.
 //!
 //! This module provides functionality for tracking and persisting agent
 //! activity data, including:
 //!
 //! - Agent inputs (commands sent to terminals)
-//! - Agent outputs (terminal responses)
 //! - Resource usage and cost analytics
-//! - Quality metrics parsed from terminal output
-//! - Activity history for UI display
 //!
 //! Aggregate productivity/effectiveness queries are served by [`stats::StatsQueries`],
 //! not by per-metric CRUD methods on [`ActivityDb`] (the older API this module
@@ -18,7 +15,7 @@
 //! - [`models`]: Type definitions for activity data structures
 //! - [`schema`]: Database schema and migrations
 //! - [`db`]: Database operations and queries
-//! - [`test_parser`]: Parse test/lint output from terminal
+//! - [`stats`]: Aggregate metrics queries
 //!
 //! # Example
 //!
@@ -40,41 +37,25 @@
 //! db.record_input(&input)?;
 //! ```
 
-mod claims;
 pub mod codex_summary;
-mod cost_analytics;
 mod db;
 mod models;
 pub mod pricing_card;
-mod prompts;
-mod quality;
 pub mod resource_usage;
 mod schema;
 pub mod session_analysis;
 pub mod session_context;
 pub mod session_summary;
 pub mod stats;
-pub mod test_parser;
 pub mod transcript_archive;
 pub mod transcript_ingest;
 pub mod transcript_parse;
 mod usage_report;
-pub mod weekly_point_calibration;
 pub mod weekly_point_history;
 
 // Re-export public types from models
 // Only export types that are used by other modules
-pub use models::{ActivityEntry, AgentInput, AgentOutput, InputContext, InputType};
-
-// These types are available for future use but not currently imported elsewhere
-#[allow(unused_imports)]
-pub use models::{
-    LintResults, PromptChanges, PromptForgeEvent, PromptForgeEventType, QualityMetrics, TestResults,
-};
-
-// Cost analytics types (Issue #1064)
-#[allow(unused_imports)]
-pub use models::CostByIssue;
+pub use models::{AgentInput, InputContext, InputType};
 
 // Re-export the database struct
 pub use db::ActivityDb;
@@ -125,12 +106,11 @@ pub fn start_maintenance_threads(
     )
 }
 
-// Re-export resource usage parsing and cost calculation
-// Used internally by db.rs for terminal output parsing
+// Re-export provider detection and cost calculation
 // Note: db.rs accesses these via super::resource_usage, so these re-exports
 // are provided for external crate access (future MCP servers, etc.)
 #[allow(unused_imports)]
-pub use resource_usage::{detect_provider, parse_resource_usage, ModelPricing, ResourceUsage};
+pub use resource_usage::{detect_provider, ModelPricing, ResourceUsage};
 
 // Re-export the runtime-loadable rate card (#8177) alongside the pricing type
 // it feeds, so a consumer can inspect which card is in effect.
@@ -142,24 +122,16 @@ pub use pricing_card::{PricingCard, PricingCardError};
 #[allow(unused_imports)]
 pub use stats::{CostRow, EffectivenessRow, StatsQueries, SummaryMetrics, VelocityRow};
 
-// Issue claim registry types (Issue #1159)
-// Used for reliable work distribution and crash recovery
-pub use models::{ClaimResult, ClaimType, ClaimsSummary, IssueClaim};
-
 // Token/cost usage report types (Issue #8062) — `loom-daemon usage-report`.
 pub use usage_report::{UsageReportGroupBy, UsageReportRow};
-
-// $-eq-per-weekly-limit-point calibration (Issue #8348, part of #8063) — the
-// pure join + step-change detector; its `loom-daemon health` wiring is a
-// separate sub-issue.
-pub use weekly_point_calibration::{
-    calibrate, CalibrationSeries, DailyValue, DayCalibration, StepChangeDirection, BASELINE_DAYS,
-    STEP_CHANGE_FOLD_THRESHOLD,
-};
 
 // Daily weekly-limit-point history (Issue #8347, part of #8063) — the sampling
 // side is written best-effort by `loom-daemon tokens check --ranking`; the read
 // side is the daily series #8063 joins against `usage-report --by day`.
+// `default_activity_db_path` is the one shared resolution of the activity
+// database location (#15372): `LOOM_ACTIVITY_DB`, else `~/.loom/activity.db` —
+// `limit_calibration` re-exports it to keep its historical import path alive.
 pub use weekly_point_history::{
-    record_daily_sample_best_effort, sum_account_points, WeeklyPointSample,
+    default_activity_db_path, record_daily_sample_best_effort, sum_account_points,
+    WeeklyPointSample,
 };

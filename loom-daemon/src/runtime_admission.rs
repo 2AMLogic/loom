@@ -31,9 +31,23 @@ pub enum RuntimeSource {
     BuiltIn,
 }
 
+impl RuntimeSource {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::RoleEnvironment => "role-environment",
+            Self::GlobalEnvironment => "global-environment",
+            Self::RoleConfig => "role-config",
+            Self::DefaultConfig => "default-config",
+            Self::Preference => "preference",
+            Self::BuiltIn => "built-in",
+        }
+    }
+}
+
 impl fmt::Display for RuntimeSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", serde_json::to_value(self).unwrap().as_str().unwrap())
+        f.write_str(self.as_str())
     }
 }
 
@@ -179,6 +193,17 @@ pub struct RuntimeRejection {
     pub source: RuntimeSource,
     pub unmet_capabilities: Vec<String>,
     pub reason: String,
+    /// One-line rendering of a preference-path exhaustion (#14026): every
+    /// skipped candidate and its full, uncapped reason on ONE line, built by
+    /// [`crate::runtime_preference::Resolution::exhausted_summary_line`] at
+    /// the construction site that holds the structured walk. `reason` stays
+    /// the multi-line operator diagnostic; this is what the daemon log's
+    /// refusal line renders. `None` for every other rejection, whose `reason`
+    /// is already one line. (`Box<str>`, not `String`: this rejection rides
+    /// as the `Err` of many admission functions, and clippy's
+    /// `result_large_err` bounds its size.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted_summary_line: Option<Box<str>>,
 }
 
 impl fmt::Display for RuntimeRejection {
@@ -219,11 +244,47 @@ impl RuntimeRejection {
     /// unmet for this launch, and the caller must keep failing closed.
     #[must_use]
     pub fn with_containment_failure(mut self, obligation: &str) -> Self {
-        self.reason = format!(
-            "{}; verified private-clone containment could not satisfy it: {obligation}",
-            self.reason
-        );
+        let clause =
+            format!("; verified private-clone containment could not satisfy it: {obligation}");
+        self.reason.push_str(&clause);
+        // Keep the one-line refusal rendering coherent with `reason`
+        // (#14026). A containment obligation can only be appended to a
+        // static-path rejection today (`containment_eligible` needs named
+        // unmet capabilities, the preference path carries none), so the line
+        // is normally `None` here — appending is what keeps the invariant
+        // if that ever changes.
+        self.exhausted_summary_line = self
+            .exhausted_summary_line
+            .map(|line| format!("{line}{clause}").into_boxed_str());
         self
+    }
+
+    /// The text a daemon-log refusal line renders (#14026): the one-line
+    /// candidate summary for a preference-path exhaustion, the static path's
+    /// own single-line `reason` otherwise. Single-line by construction in
+    /// both arms, so a `log::` call prefixing this line never splits it.
+    #[must_use]
+    pub fn refusal_line(&self) -> &str {
+        self.exhausted_summary_line
+            .as_deref()
+            .unwrap_or(&self.reason)
+    }
+
+    /// The whole daemon-log refusal line (#14026): `Display`'s
+    /// `role=`/`runtime=`/`source=` framing with [`Self::refusal_line`] as
+    /// the detail, so a `log::` call interpolating this string never splits
+    /// across lines. `Display` itself keeps rendering the multi-line
+    /// operator `reason` — that is the CLI/IPC diagnostic shape; every
+    /// `log::` call site renders this instead.
+    #[must_use]
+    pub fn refusal_log_line(&self) -> String {
+        format!(
+            "runtime admission rejected role={} runtime={} source={}: {}",
+            self.role,
+            self.runtime,
+            self.source,
+            self.refusal_line()
+        )
     }
 
     /// Operator-facing, multi-line diagnostic naming the role/lifecycle, the
@@ -550,6 +611,7 @@ const BUNDLED_RUNTIME_MANIFESTS: &[(&str, &str)] = &[
     ("claude", include_str!("../../defaults/runtimes/claude.json")),
     ("codex", include_str!("../../defaults/runtimes/codex.json")),
     ("aider", include_str!("../../defaults/runtimes/aider.json")),
+    ("agy", include_str!("../../defaults/runtimes/agy.json")),
     ("pi", include_str!("../../defaults/runtimes/pi.json")),
     ("opencode", include_str!("../../defaults/runtimes/opencode.json")),
     ("kimi", include_str!("../../defaults/runtimes/kimi.json")),
@@ -565,6 +627,24 @@ pub(crate) fn bundled_runtime_manifest(runtime: &str) -> Option<&'static str> {
         .iter()
         .find(|(name, _)| *name == runtime)
         .map(|(_, contents)| *contents)
+}
+
+/// Where a repo's role file `<file>` (e.g. `my-role.md` or `my-role.json`) may
+/// live, best first: the consumer-owned `.loom-project/roles/`, then the
+/// Loom-managed `.loom/roles/` (issue #16396).
+///
+/// A custom role belongs in `.loom-project/roles/`: `.loom/roles/` is a
+/// directory a linked install (epic #16387) replaces with a read-only symlink
+/// that cannot hold it. The managed location stays second so a repo that has
+/// not moved its roles yet keeps resolving, and "both present" is
+/// deterministic — the consumer-owned file wins. The same order serves every
+/// reader of a role file (the definition, its `suggestedModel`, its
+/// `toolPolicy`), so a migrated role cannot lose one of them.
+pub fn role_file_candidates(root: &Path, file: &str) -> [PathBuf; 2] {
+    [
+        root.join(".loom-project").join("roles").join(file),
+        root.join(".loom").join("roles").join(file),
+    ]
 }
 
 pub(crate) fn roots(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -606,6 +686,7 @@ pub fn resolve_binding(
         source: RuntimeSource::Explicit,
         unmet_capabilities: vec![],
         reason: "unknown role".into(),
+        exhausted_summary_line: None,
     })?;
     let (role_config, default_config) =
         config_runtime(root, canonical).map_err(|reason| RuntimeRejection {
@@ -614,6 +695,7 @@ pub fn resolve_binding(
             source: RuntimeSource::RoleConfig,
             unmet_capabilities: vec![],
             reason,
+            exhausted_summary_line: None,
         })?;
     let role_env = std::env::var(role_env_var(canonical)).ok();
     let global_env = std::env::var("LOOM_RUNTIME").ok();
@@ -701,6 +783,7 @@ fn resolve_and_admit_with(
             source: RuntimeSource::Explicit,
             unmet_capabilities: vec![],
             reason: format!("unknown role {role:?}"),
+            exhausted_summary_line: None,
         });
     };
     let lookup_role = if canonical == "sweep-lifecycle" {
@@ -709,7 +792,11 @@ fn resolve_and_admit_with(
         canonical
     };
     let (roles, runtimes, scripts) = roots(root);
-    let role_manifest = roles.join(format!("{lookup_role}.json"));
+    let file = format!("{lookup_role}.json");
+    let role_manifest = role_file_candidates(root, &file)
+        .into_iter()
+        .find(|path| path.exists() || path.is_symlink())
+        .unwrap_or_else(|| roles.join(file));
     let role_suggested = role_suggested_worker_type(&role_manifest);
     let (runtime, source) = resolve_binding(root, canonical, explicit)?;
     let runtime_manifest = runtimes.join(format!("{runtime}.json"));
@@ -719,6 +806,7 @@ fn resolve_and_admit_with(
         source: source.clone(),
         unmet_capabilities,
         reason,
+        exhausted_summary_line: None,
     };
     let adapter = if crate::worker_spawn::is_native(&runtime) {
         // Native adapters are compiled into the deciding executable, not shell files.

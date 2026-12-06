@@ -29,14 +29,24 @@
 //!   `loom.dispatch.step` span (`loom.assignment.id`); a refusal further on
 //!   (a pre-check, a forge `claim_lost`) sends [`refuse`] with that refusal's
 //!   token, and the step's end sends [`release`] with its outcome class.
-//! - **refusal** (`held`, `not_eligible`, `cap`): the step is refused with
-//!   no forge call at all, a pass for the tick.
+//! - **refusal** (`held`, `not_eligible`, `cap`, `cooldown`, `unchanged`):
+//!   the step is refused with no forge call at all, a pass for the tick.
 //! - **`grace`** (the server just started): this one claim takes today's
 //!   path, and it does not count toward fallback.
 //! - **no answer** (unreachable, a timeout, a non-2xx, a malformed body):
 //!   this one claim takes today's path, and the failure counts toward
 //!   fallback ([`fallback`]). A `403` (this host's tailnet node is not
 //!   mapped to its `host_id`) is such a failure, logged at ERROR.
+//!
+//! A step compared by input (#16722) sends its kind and the fingerprint its
+//! draw computed with the claim, the grant keeps them, and [`release`] sends
+//! them again when the run ended in one of the no-progress outcomes
+//! [`release_carries_inputs`] lists, so the captain refuses the next claim
+//! whose inputs are equal. A grant the captain offered through `next` still
+//! posts its claim when the step has inputs: a `next` offer carries none,
+//! and only the claim lets the captain compare.
+//!
+//! [`release_carries_inputs`]: crate::step_dispatch::input_fingerprint::release_carries_inputs
 //!
 //! # Work requests
 //!
@@ -51,7 +61,11 @@
 //! ([`on_reaper_tick`]); at most one heartbeat per [`HEARTBEAT_GAP`] goes out
 //! for the whole host, carrying every repo's live steps, the free slots and
 //! the runnable roles the last step tick noted ([`note_capacity`]). In
-//! fallback the heartbeat is the probe that ends it.
+//! fallback the heartbeat is the probe that ends it. The answer may carry the
+//! captain's token-pool probe snapshot (#13942), which the worker stores
+//! beside its pool as the fleet sidecar for the evidence readers
+//! ([`crate::tokens_pool::fleet_probe`]) — absent on an old captain or an
+//! unreachable one, where the worker keeps its own evidence untouched.
 //!
 //! A repo whose live set has not been refreshed for [`live_stale_after`]
 //! (its workspace was deregistered and its reaper aborted, so neither its
@@ -60,6 +74,11 @@
 //! that, every later heartbeat would renew its steps and the captain would
 //! keep their items `held` fleet-wide until this daemon restarts: the
 //! captain's TTL backstop (spec §5.4, §6) only fires on rows nobody renews.
+//!
+//! The heartbeat also carries this host's live Codex account holds upward,
+//! and merges the fleet's back into `account-health.json` under a
+//! never-narrows rule (#15091) — same host-root resolution as the snapshot,
+//! same absent-field tolerance on an old peer.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -73,8 +92,10 @@ use super::client::{self, CallError, CallFacts};
 use super::fallback::{self, Hysteresis, Mode, Transition};
 use super::proto::{
     self, AckResponse, ClaimRequest, ClaimResponse, HeartbeatRequest, HeartbeatResponse, LiveStep,
-    NextRequest, NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest, ReleaseRequest,
+    NextRequest, NextResponse, ParkEndCause, ParkEndedRequest, RefusalReason, RefuseRequest,
+    ReleaseRequest,
 };
+use super::table::Inputs;
 use crate::step_role::StepRole;
 
 /// The flag.
@@ -182,6 +203,9 @@ pub struct Grant {
     /// The assignment this grant replaces, when the captain named one
     /// (#12875).
     pub lineage: Option<GrantLineage>,
+    /// The kind and inputs the claim sent (#16722), for the release. Boxed:
+    /// most grants have none, and [`Ask`] carries a grant by value.
+    inputs: Option<Box<Inputs>>,
 }
 
 /// What a grant says about the attempt it replaces (#12875): the
@@ -226,6 +250,9 @@ pub fn refusal_token(reason: RefusalReason) -> &'static str {
         // worker still reads an older captain in a mixed-version fleet.
         RefusalReason::Cap => "captain_cap",
         RefusalReason::Cooldown => "captain_cooldown",
+        // #16722: the item's inputs equal those of the last no-progress run
+        // of its kind; no session launches.
+        RefusalReason::Unchanged => "skipped_unchanged",
         RefusalReason::Other => "captain_refused",
     }
 }
@@ -261,6 +288,8 @@ struct State {
     live_by_root: HashMap<PathBuf, LiveSet>,
     /// `(free_slots, roles_ok)` at the last step tick.
     capacity: Option<(u32, Vec<String>)>,
+    /// Positive captain retry intervals, shared by every workspace on this worker.
+    local_role_holds: HashMap<&'static str, Instant>,
     last_heartbeat: Option<Instant>,
     /// The `server_epoch` of the last `next` answer (#12817).
     next_epoch: Option<String>,
@@ -285,7 +314,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// is a failure like any other, and it is logged at ERROR: the server does
 /// not map this host's tailnet node to its `host_id`, a fleet config error
 /// that must be loud (#12450 refinement 7).
-fn observe(ok: bool, failure: Option<&CallError>) -> Mode {
+pub(super) fn observe(ok: bool, failure: Option<&CallError>) -> Mode {
     if let Some(CallError::Status(403)) = failure {
         log::error!(
             "fleet_dispatch: the captain refused this host's identity (HTTP 403): its tailnet \
@@ -319,14 +348,14 @@ pub fn mode() -> Mode {
     state().hysteresis.mode()
 }
 
-fn host_id() -> String {
+pub(super) fn host_id() -> String {
     crate::host_identity::host_identity()
 }
 
 /// `owner/name` of `root`, without a forge call.
 fn repo_of(root: &Path) -> String {
     crate::observability::ops::dispatch_facts::repo_for_root(root)
-        .unwrap_or_else(|| crate::peer_claims::repo_slug(root))
+        .unwrap_or_else(|| crate::host_identity::repo_slug(root))
 }
 
 /// A claim answer, typed.
@@ -364,9 +393,10 @@ fn decide(r: &ClaimResponse) -> Option<Decision> {
 }
 
 /// Ask the captain whether this host may claim `item` for `role` in `root`
-/// (module docs). Blocks for at most about [`client::CALL_TIMEOUT`].
+/// (module docs), sending `inputs` when the step has them (#16722). Blocks
+/// for at most about [`client::CALL_TIMEOUT`].
 #[must_use]
-pub fn claim(root: &Path, item: u32, role: StepRole) -> Ask {
+pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>) -> Ask {
     let Some(url) = host_endpoint(root) else {
         return Ask::Off;
     };
@@ -378,13 +408,32 @@ pub fn claim(root: &Path, item: u32, role: StepRole) -> Ask {
         repo: repo_of(root),
         item: u64::from(item),
         step: role.as_str().to_string(),
+        fingerprint: inputs.map(|i| i.fingerprint.clone()),
+        kind: inputs.map(|i| i.kind.clone()),
     };
     // The captain already granted this item in answer to a `next`: the grant
     // stands in for the claim, and the step goes on through the same gates,
-    // live pre-check and forge pre-claim as any other (#12817).
-    if let Some(grant) = take_offered(&request.repo, request.item, &request.step) {
-        return Ask::Granted(grant);
+    // live pre-check and forge pre-claim as any other (#12817). A step with
+    // inputs still asks, so the captain can compare them (#16722); the offer
+    // stands if that ask gets no answer. The captain answers its own row's
+    // re-claim with the same assignment, renewed, or refuses `unchanged` and
+    // ends the row itself.
+    if let Some(mut grant) = take_offered(&request.repo, request.item, &request.step) {
+        if inputs.is_none() {
+            return Ask::Granted(grant);
+        }
+        grant.inputs = inputs.cloned().map(Box::new);
+        return match ask(url, request, role, inputs) {
+            Ask::FailOpen | Ask::Off => Ask::Granted(grant),
+            answered => answered,
+        };
     }
+    ask(url, request, role, inputs)
+}
+
+/// Post `request` to the captain at `url` and read its answer (module docs).
+fn ask(url: String, request: ClaimRequest, role: StepRole, inputs: Option<&Inputs>) -> Ask {
+    let item = request.item;
     let started = Instant::now();
     let answer = client::post_blocking::<_, ClaimResponse>(&url, proto::CLAIM_PATH, &request)
         .and_then(|r| {
@@ -414,6 +463,7 @@ pub fn claim(root: &Path, item: u32, role: StepRole) -> Ask {
                 item: request.item,
                 step: request.step,
                 lineage,
+                inputs: inputs.cloned().map(Box::new),
             })
         }
         Ok((epoch, Decision::Refused(reason, refusal))) => {
@@ -428,7 +478,21 @@ pub fn claim(root: &Path, item: u32, role: StepRole) -> Ask {
             facts.server_epoch = Some(epoch);
             facts.held_by.clone_from(&refusal.held_by);
             facts.retry_after_s = refusal.retry_after_s;
-            facts.hold = reason == RefusalReason::Cooldown;
+            facts.hold = matches!(reason, RefusalReason::Cooldown | RefusalReason::Unchanged);
+            if reason == RefusalReason::NotEligible {
+                if let Some(until) = refusal
+                    .retry_after_s
+                    .filter(|secs| *secs > 0)
+                    .and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)))
+                {
+                    let mut state = state();
+                    let hold = state
+                        .local_role_holds
+                        .entry(role.role_name())
+                        .or_insert(until);
+                    *hold = (*hold).max(until);
+                }
+            }
             if reason == RefusalReason::Grace {
                 Ask::FailOpen
             } else {
@@ -467,7 +531,7 @@ fn send_detached_then<Req, Resp>(
     path: &str,
     body: Req,
     facts: CallFacts,
-    on_ok: impl FnOnce(&Resp) + Send + 'static,
+    on_ok: impl FnOnce(Resp) + Send + 'static,
 ) where
     Req: serde::Serialize + Send + Sync + 'static,
     Resp: serde::de::DeserializeOwned + Send + 'static + Epoch,
@@ -476,11 +540,11 @@ fn send_detached_then<Req, Resp>(
         let mut facts = CallFacts { latency, ..facts };
         match answer {
             Ok(resp) => {
-                on_ok(&resp);
-                observe(true, None);
                 facts.status = Some(200);
                 facts.result = client::RESULT_OK;
                 facts.server_epoch = Some(resp.epoch().to_string());
+                on_ok(resp);
+                observe(true, None);
             }
             Err(e) => {
                 observe(false, Some(&e));
@@ -542,13 +606,37 @@ pub fn note_spawned(root: &Path, sweep_id: &str, grant: Grant) {
     );
 }
 
-/// Step `sweep_id` ended with `outcome` (its outcome class): release its
-/// assignment, if it had one. A no-op for a step the captain never granted.
-pub fn release(sweep_id: &str, outcome: &str) {
+/// Step `sweep_id` ended with `outcome` (its release token) and, when its
+/// outcome line named one, `reason`: release its assignment, if it had one,
+/// with the inputs its claim sent when the outcome is a no-progress one that
+/// carries them ([`release_inputs`], #16722). A no-op for a step the captain
+/// never granted.
+pub fn release(sweep_id: &str, outcome: &str, reason: Option<&str>) {
     let Some(assigned) = state().assignments.remove(sweep_id) else {
         return;
     };
-    send_release(&assigned.grant, outcome, Some(assigned.root));
+    let inputs = release_inputs(assigned.grant.inputs.as_deref(), outcome, reason);
+    send_release(&assigned.grant, outcome, inputs, Some(assigned.root));
+}
+
+/// The inputs a release of `outcome` / `reason` sends: the claim's, only for
+/// a no-progress ending its kind lists
+/// ([`crate::step_dispatch::input_fingerprint::release_carries_inputs`]).
+/// Anything else (a verdict, a failure, a peer's claim, a moved head, an
+/// unknown reason) sends none, so its hold stays time-only. Pure.
+#[must_use]
+pub fn release_inputs(
+    claimed: Option<&Inputs>,
+    outcome: &str,
+    reason: Option<&str>,
+) -> Option<Inputs> {
+    claimed
+        .filter(|i| {
+            crate::step_dispatch::input_fingerprint::release_carries_inputs(
+                &i.kind, outcome, reason,
+            )
+        })
+        .cloned()
 }
 
 /// The items the captain ordered this host to park for the repo at `root`
@@ -561,11 +649,12 @@ pub fn take_park_orders(root: &Path) -> Vec<u32> {
 /// The park of `item` in the repo at `root` ended on this host (its
 /// quarantine TTL ran out, or an operator cleared it), or the captain ordered
 /// one and this host made none (#13919): tell the captain, so it stops
-/// refusing claims for the item and forgets its fast-fail streak. Sent
-/// without waiting. A no-op outside fleet mode; a call that gets no answer
+/// refusing claims for the item and forgets its fast-fail streak. `cause`
+/// says which: only an operator's clear ([`ParkEndCause::Cleared`]) also lifts
+/// the captain's no-progress hold (#14047). Sent without waiting. A no-op outside fleet mode; a call that gets no answer
 /// leaves the captain's own bound on the hold
 /// ([`super::table::FAST_FAIL_PARK_HOLD`]) to end it.
-pub fn park_ended(root: &Path, item: u32) {
+pub fn park_ended(root: &Path, item: u32, cause: ParkEndCause) {
     let Some(url) = host_endpoint(root) else {
         return;
     };
@@ -573,6 +662,7 @@ pub fn park_ended(root: &Path, item: u32) {
         host_id: host_id(),
         repo: repo_of(root),
         item: u64::from(item),
+        cause,
     };
     let facts = CallFacts {
         endpoint: proto::PARK_ENDED_PATH,
@@ -592,16 +682,19 @@ pub fn release_all(outcome: &str) -> usize {
         .map(|a| a.grant)
         .collect();
     for grant in &grants {
-        send_release(grant, outcome, None);
+        send_release(grant, outcome, None, None);
     }
     grants.len()
 }
 
-fn send_release(grant: &Grant, outcome: &str, root: Option<PathBuf>) {
+fn send_release(grant: &Grant, outcome: &str, inputs: Option<Inputs>, root: Option<PathBuf>) {
+    let (fingerprint, kind) = inputs.map(|i| (i.fingerprint, i.kind)).unzip();
     let body = ReleaseRequest {
         host_id: host_id(),
         assignment_id: grant.assignment_id.clone(),
         outcome: outcome.to_string(),
+        fingerprint,
+        kind,
     };
     let facts = CallFacts {
         endpoint: proto::RELEASE_PATH,
@@ -626,15 +719,11 @@ fn send_release(grant: &Grant, outcome: &str, root: Option<PathBuf>) {
     );
 }
 
-/// The step tick's view of this host: its free slots and the roles whose
-/// pools are not exhausted (`exhausted`, role names), for the heartbeat.
-///
-/// Phase 1 reports pool exhaustion only. Spec §5.2's `roles_ok` also leaves
-/// out roles behind the load brake or a disk back-off; those still run
-/// through today's admission after a grant, and the captain does not yet
-/// use `roles_ok` to pick hosts.
-pub fn note_capacity(free_slots: usize, exhausted: &BTreeSet<String>) {
-    state().capacity = Some((u32::try_from(free_slots).unwrap_or(u32::MAX), roles_ok(exhausted)));
+/// Cache the step tick's free slots and host role list for the heartbeat.
+/// The work-request loop uses this same list. Local candidate admission still
+/// checks the workspace's own load, disk, pool and claim gates.
+pub fn note_capacity(free_slots: usize, roles_ok: &[String]) {
+    state().capacity = Some((u32::try_from(free_slots).unwrap_or(u32::MAX), roles_ok.to_vec()));
 }
 
 /// The role names this host can run: every step role's, but `exhausted`.
@@ -651,6 +740,19 @@ pub fn roles_ok(exhausted: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
+/// Roles a normal local draw should skip while the captain asks us to wait.
+/// Work requests and heartbeats still advertise the worker's actual capability.
+pub(crate) fn local_role_holds(root: &Path, now: Instant) -> BTreeSet<&'static str> {
+    let enabled = host_endpoint(root).is_some();
+    let mut state = state();
+    state.local_role_holds.retain(|_, until| *until > now);
+    if enabled && state.hysteresis.mode() == Mode::Normal {
+        state.local_role_holds.keys().copied().collect()
+    } else {
+        BTreeSet::new()
+    }
+}
+
 /// One reaper tick of the registry at `root`, whose live steps are `live`
 /// (`(sweep_id, item, role, started_at)`): record them, release any
 /// assignment whose step is gone without an end, and send the host's
@@ -659,6 +761,15 @@ pub fn roles_ok(exhausted: &BTreeSet<String>) -> Vec<String> {
 /// nothing was ever granted.
 pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>)]) {
     let url = host_endpoint(root);
+    // #13942: the probe sidecar a heartbeat stores is a host-level fact, so
+    // it resolves from the daemon workspace (`host_root`) the same way the
+    // endpoint does, falling back to the ticking repo's root before one is
+    // named. (#15091: the Codex holds are NOT — `account-health.json` is
+    // per-workspace, so they fan out over the registered roots instead.)
+    let probe_root = state()
+        .host_root
+        .clone()
+        .unwrap_or_else(|| root.to_path_buf());
     let (vanished, heartbeat) = {
         let mut s = state();
         if url.is_none() && s.assignments.is_empty() && s.live_by_root.is_empty() {
@@ -717,6 +828,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         .collect(),
                     free_slots: *free_slots,
                     roles_ok: roles_ok.clone(),
+                    codex_holds: None,
                 };
                 s.last_heartbeat = Some(now);
                 Some((url.clone(), request))
@@ -726,14 +838,51 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
         (vanished, heartbeat)
     };
     for grant in &vanished {
-        send_release(grant, "failed", None);
+        send_release(grant, "failed", None, None);
     }
-    if let Some((url, request)) = heartbeat {
+    if let Some((url, mut request)) = heartbeat {
+        // Read registered workspaces outside the worker state mutex.
+        let roots = crate::tokens_pool::health::codex_health_roots(&probe_root);
+        request.codex_holds = crate::tokens_pool::health::live_codex_holds_across(
+            &roots,
+            u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+        );
         let facts = CallFacts {
             endpoint: proto::HEARTBEAT_PATH,
             ..CallFacts::default()
         };
-        send_detached::<_, HeartbeatResponse>(&url, proto::HEARTBEAT_PATH, request, facts);
+        send_detached_then::<_, HeartbeatResponse>(
+            &url,
+            proto::HEARTBEAT_PATH,
+            request,
+            facts,
+            move |resp| {
+                if resp.token_probe.is_none() && resp.codex_holds.is_none() {
+                    return;
+                }
+                // Workspace lock acquisition and file syncs can take seconds.
+                // Keep the fleet client's single network thread available for RPCs.
+                tokio::task::spawn_blocking(move || {
+                    if let Some(snapshot) = &resp.token_probe {
+                        // Overlapping answers must compare and replace the host's
+                        // probe sidecar serially, so the freshest probe stays on disk.
+                        static SIDECAR_WRITE: Mutex<()> = Mutex::new(());
+                        let _guard = SIDECAR_WRITE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let dir = crate::tokens_pool::paths::resolve_tokens_dir(&probe_root);
+                        crate::tokens_pool::fleet_probe::apply_snapshot(&dir, snapshot, Utc::now());
+                    }
+                    if let Some(holds) = &resp.codex_holds {
+                        crate::tokens_pool::health::merge_codex_holds_across(
+                            &crate::tokens_pool::health::codex_health_roots(&probe_root),
+                            holds,
+                            u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+                        );
+                    }
+                });
+            },
+        );
     }
 }
 
@@ -915,6 +1064,7 @@ fn candidates_of(url: &str, resp: &NextResponse) -> Vec<Candidate> {
             item: a.item,
             step: a.step.clone(),
             lineage: None,
+            inputs: None,
         };
         match (a.step.parse::<StepRole>(), a.assignment_id.is_empty()) {
             (Ok(step), false) if u32::try_from(a.item).is_ok() => out.push(Candidate {
@@ -986,6 +1136,11 @@ pub(crate) fn candidates_for_test(url: &str, resp: &NextResponse) -> Vec<Candida
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     *state() = State::default();
+}
+
+#[cfg(test)]
+pub(crate) fn role_hold_deadline_for_test(role: StepRole) -> Option<Instant> {
+    state().local_role_holds.get(role.role_name()).copied()
 }
 
 #[cfg(test)]

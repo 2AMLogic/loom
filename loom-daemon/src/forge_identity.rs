@@ -48,7 +48,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -64,9 +63,9 @@ use crate::forge_read_pool::{self, PoolMember};
 mod withdrawal;
 pub use withdrawal::{
     classify_failure, classify_failure_in, epoch_time, plan_withdrawal, probed_reset,
-    probed_reset_with, withdraw_after, withdraw_after_in, Failure, ProbeReset, ResetSource,
-    RoutingMode, Withdrawal, CREDENTIAL_WITHDRAWAL, MAX_SCOPED_WITHDRAWAL, MIN_SCOPED_WITHDRAWAL,
-    READ_ROUTING_ENV, SECONDARY_WITHDRAWAL,
+    probed_reset_with, scoped_note, withdraw_after, withdraw_after_in, Evidence, Failure,
+    ProbeReset, ResetSource, RoutingMode, Withdrawal, CREDENTIAL_WITHDRAWAL, MAX_SCOPED_WITHDRAWAL,
+    MIN_SCOPED_WITHDRAWAL, READ_ROUTING_ENV, SECONDARY_WITHDRAWAL,
 };
 
 #[path = "forge_identity/served.rs"]
@@ -342,21 +341,27 @@ pub fn from_config(
     roster
 }
 
+/// The `writers[]` entry whose `owners` lists `owner` (case-insensitive),
+/// without the default-writer fallback (`None`: no per-owner writer covers
+/// `owner`). The half of [`writer_for_owner`] the #13929 probe establishment
+/// needs: an owner only the default writer covers must not be minted for, so
+/// its `forge may-write` answer stays today's ambient probe.
+#[must_use]
+pub fn per_owner_writer_for<'a>(roster: &'a Roster, owner: &str) -> Option<&'a Identity> {
+    roster.writers.iter().find(|w| {
+        w.owners
+            .as_ref()
+            .is_some_and(|l| l.iter().any(|o| o.eq_ignore_ascii_case(owner)))
+    })
+}
+
 /// The writer that writes for `owner` (case-insensitive): the first
 /// `writers[]` entry whose `owners` lists it, else the default
 /// [`Roster::writer`] (#12446). Mirrors `github-app-token.sh`, so the daemon
 /// and the scripts mint as the same App for an owner.
 #[must_use]
 pub fn writer_for_owner<'a>(roster: &'a Roster, owner: &str) -> Option<&'a Identity> {
-    roster
-        .writers
-        .iter()
-        .find(|w| {
-            w.owners
-                .as_ref()
-                .is_some_and(|l| l.iter().any(|o| o.eq_ignore_ascii_case(owner)))
-        })
-        .or(roster.writer.as_ref())
+    per_owner_writer_for(roster, owner).or(roster.writer.as_ref())
 }
 
 /// Config problems an operator should see: the writer declared in
@@ -595,11 +600,16 @@ fn writers_warnings_with(effective: &Value, env_override: bool) -> Vec<String> {
 /// `~/…` → `$HOME/…`. `github-app-token.sh` does not expand `~`, so a
 /// tilde path in config silently reads as "key not readable"; expanding it
 /// here keeps the broker's own minting honest about the same config.
+///
+/// Deliberately prefix-only and `HOME`-env-only (issue #15372): a bare `~`
+/// stays literal, and the home must come from `$HOME` — **not**
+/// `dirs::home_dir()`, which would still resolve an account home on a host
+/// with `$HOME` unset and silently change which key file is read.
 fn expand_home(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-        _ => PathBuf::from(path),
+    if !path.starts_with("~/") {
+        return PathBuf::from(path);
     }
+    crate::fs_util::expand_tilde_with_home(path, std::env::var_os("HOME").as_deref().map(Path::new))
 }
 
 /// The roster for `root`, cached for [`ROSTER_TTL`].
@@ -935,19 +945,6 @@ pub fn read_credential_in_for(
     .into_credential()
 }
 
-/// Point `cmd` at a reader for a read of `owner_repo`, returning the reader's
-/// app id when it did. `None` leaves `cmd` untouched for the caller's writer
-/// path (`apply_gh_config_for_*`).
-pub fn apply_read_credential(
-    cmd: &mut Command,
-    owner_repo: &str,
-    host: Option<&str>,
-) -> Option<String> {
-    let (dir, app_id) = read_credential(owner_repo, host)?;
-    cmd.env("GH_CONFIG_DIR", dir);
-    Some(app_id)
-}
-
 /// Which identity served one attempt of a read (#9872): recorded on the
 /// accounting row so `loom-daemon status` can show reads by pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1244,6 +1241,149 @@ fn refresh_pass(ws: &Path, primary: Option<String>) {
         "forge_identity: reader refresh — {ok}/{} reader×owner token(s) fresh — #9537",
         outcomes.len()
     );
+}
+
+/// Mint-and-publish a reader installation token for `owner_repo` on a host
+/// whose daemon has never published one (#14730): the bootstrap a standalone
+/// online store read — `fleet-config render` before the first daemon start —
+/// needs, because nothing else refreshes reader tokens there. Only the
+/// readers the routing would pick for the store's owner are minted
+/// ([`route::eligible_readers`]), through the same `github-app-token.sh`
+/// seam and the same [`reader_dir`] publication [`refresh_reader_credentials`]
+/// uses, so every later process, the daemon included, reuses the token while
+/// it stays fresh.
+///
+/// `Ok(())` asks the caller to retry routing. It returns without minting
+/// when an eligible reader that is not withdrawn already holds a *fresh*
+/// credential ([`dir_is_fresh`], the test routing applies), and when every
+/// eligible reader is withdrawn: a withdrawal is kept, never worked around by
+/// a remint, so the read sheds as before. An expired or missing credential on a
+/// non-withdrawn reader is reminted. `Err` names the reader setup to fix before
+/// starting the daemon, including when the workspace has no mint helper. A mint
+/// failure never withdraws the reader (owner-level coverage, exactly as in
+/// [`refresh_reader_credentials`]) but is remembered for
+/// [`BOOTSTRAP_MINT_BACKOFF`] across callers in this process, so repeated reads
+/// do not re-run the helper each time.
+pub fn provision_bootstrap_reader(
+    workspace_root: &Path,
+    roster: &Roster,
+    owner_repo: &str,
+    make_minter: Option<&impl Fn(&Identity) -> Box<dyn GithubAppMinter>>,
+) -> std::result::Result<(), String> {
+    provision_bootstrap_reader_at(
+        workspace_root,
+        roster,
+        owner_repo,
+        make_minter,
+        SystemTime::now(),
+    )
+}
+
+/// How long a failed bootstrap mint for one workspace and store repo is not
+/// retried (#14730). Short: a fixed key or helper is picked up soon.
+pub const BOOTSTRAP_MINT_BACKOFF: Duration = Duration::from_secs(60);
+
+type BootstrapFailures = std::collections::HashMap<(PathBuf, String), (SystemTime, String)>;
+
+/// `(workspace root, owner/repo)` -> `(retry not before, last failure)`.
+fn bootstrap_failures() -> &'static Mutex<BootstrapFailures> {
+    static MAP: OnceLock<Mutex<BootstrapFailures>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BootstrapFailures::new()))
+}
+
+/// [`provision_bootstrap_reader`] at an explicit `now`.
+pub(crate) fn provision_bootstrap_reader_at(
+    workspace_root: &Path,
+    roster: &Roster,
+    owner_repo: &str,
+    make_minter: Option<&impl Fn(&Identity) -> Box<dyn GithubAppMinter>>,
+    now: SystemTime,
+) -> std::result::Result<(), String> {
+    let owner = crate::credential_preflight::owner_of_nwo(owner_repo);
+    if owner.is_empty() {
+        return Err(format!("{owner_repo} is not OWNER/REPO"));
+    }
+    let eligible: Vec<&Identity> = route::eligible_readers(roster, owner);
+    if eligible.is_empty() {
+        return Err(format!(
+            "no reader in the workspace's pool serves owner {owner} — check the reader's \
+             `owners` list covers the store repository",
+        ));
+    }
+    let mode = RoutingMode::current();
+    let eligible: Vec<&Identity> = eligible
+        .into_iter()
+        .filter(|r| reader_eligible(&r.app_id, owner_repo, Resource::Core, now, mode))
+        .collect();
+    if eligible.is_empty()
+        || eligible
+            .iter()
+            .any(|r| dir_is_fresh(&reader_dir(workspace_root, owner, r), now))
+    {
+        return Ok(());
+    }
+    let key = (workspace_root.to_path_buf(), owner_repo.to_ascii_lowercase());
+    if let Ok(map) = bootstrap_failures().lock() {
+        if let Some((until, reason)) = map.get(&key).filter(|(until, _)| now < *until) {
+            let wait = until.duration_since(now).unwrap_or_default().as_secs();
+            return Err(format!(
+                "{reason} (mint not retried for another {wait}s after that failure)"
+            ));
+        }
+    }
+
+    let Some(make_minter) = make_minter else {
+        return Err(
+            "the workspace's github-app-token.sh is missing (installed and source paths). \
+             Restore the Loom helper and retry"
+                .to_string(),
+        );
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    for reader in eligible {
+        let minted = match make_minter(reader).mint(owner_repo) {
+            GithubAppOutcome::Minted {
+                token,
+                installation_id,
+                expires_at,
+                ..
+            } => {
+                let dir = reader_dir(workspace_root, owner, reader);
+                publish(&dir, &token, reader, owner, &installation_id, &expires_at)
+                    .map_err(|e| format!("could not publish to {}: {e}", dir.display()))
+            }
+            GithubAppOutcome::Error(reason) => Err(reason),
+            GithubAppOutcome::NotConfigured => {
+                Err("github-app-token.sh is not configured for this reader (no app id or private \
+                 key)"
+                    .to_string())
+            }
+        };
+        if let Err(reason) = minted {
+            log::warn!(
+                "forge_identity: bootstrap reader app {} could not mint for {owner_repo} \
+                 ({reason}) — #14730",
+                reader.app_id
+            );
+            failures.push(format!("reader app {}: {reason}", reader.app_id));
+        }
+    }
+    if read_credential_in(workspace_root, roster, owner_repo, now).is_some() {
+        if let Ok(mut map) = bootstrap_failures().lock() {
+            map.remove(&key);
+        }
+        return Ok(());
+    }
+    let reason = if failures.is_empty() {
+        format!("published bootstrap credentials still cannot route a read of {owner_repo}")
+    } else {
+        failures.join("; ")
+    };
+    if let Ok(mut map) = bootstrap_failures().lock() {
+        map.insert(key, (now + BOOTSTRAP_MINT_BACKOFF, reason.clone()));
+    }
+    Err(reason)
 }
 
 /// The production minter factory: [`IdentityMinter`] over the workspace's

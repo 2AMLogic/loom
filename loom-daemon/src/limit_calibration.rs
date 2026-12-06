@@ -33,8 +33,7 @@
 //!   carry the 7-day/weekly utilization axis, only the 5-hour one — see
 //!   [`crate::tokens_pool::check`]'s module doc). Every plausible place to
 //!   add that (`loom-daemon/src/cli/tokens.rs`,
-//!   `loom-daemon/src/tokens_pool/check.rs`) is at or within a few lines of
-//!   this repo's file-size ratchet (`.loom/docs/file-size-policy.md`), and it
+//!   `loom-daemon/src/tokens_pool/check.rs`) is already large, and it
 //!   would still need days to accrue a baseline before it could detect
 //!   anything — a strictly worse starting position than a data source that
 //!   already has months of history.
@@ -49,15 +48,17 @@
 //! when claude-monitor is not installed on this host at all, so a Loom
 //! install with no claude-monitor companion is unaffected.
 //!
-//! # The #8347/#8348 fallback (#8349)
+//! # The #8347/#8349 fallback
 //!
 //! When claude-monitor *is* absent, [`compute_with_fallback`] now reaches for
 //! Loom's own persisted weekly-point series instead: the
 //! `weekly_point_samples` table #8347 started accruing (written best-effort
 //! by every `loom-daemon tokens check --ranking` run), read back through
 //! [`ActivityDb::get_weekly_point_series`] and joined against the same
-//! `get_usage_report(…, Day)` cost series by #8348's pure
-//! [`crate::activity::calibrate`]. That makes the `limit_calibration` health
+//! `get_usage_report(…, Day)` cost series by this module's own
+//! [`join_daily_series`] + [`detect_step_change`] — one engine for both
+//! sources (#16554 retired the parallel #8348 detector the fallback used to
+//! round-trip its dates through). That makes the `limit_calibration` health
 //! section (#8349) work on a claude-monitor-independent host, at the cost of
 //! the cold start #8347's table implies — claude-monitor stays the preferred
 //! source wherever it is installed, because its `usage_history` carries
@@ -91,7 +92,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
-use crate::activity::{calibrate, ActivityDb, DailyValue, UsageReportGroupBy, WeeklyPointSample};
+use crate::activity::{ActivityDb, UsageReportGroupBy, WeeklyPointSample};
 
 /// A step change fires when the current day's $/point ratio differs from its
 /// trailing baseline by more than this factor, in either direction — matches
@@ -156,7 +157,7 @@ pub struct StepChangeWarning {
     pub date: NaiveDate,
     pub baseline_usd_per_point: f64,
     pub current_usd_per_point: f64,
-    /// Always >= [`STEP_CHANGE_RATIO_THRESHOLD`]; the larger of
+    /// Always finite and >= [`STEP_CHANGE_RATIO_THRESHOLD`]; the larger of
     /// `current/baseline` and `baseline/current`, so it reads as a magnitude
     /// regardless of whether the ratio moved up or down.
     pub ratio: f64,
@@ -191,32 +192,61 @@ pub enum CalibrationStatus {
 // Pure logic: join + step-change detection
 // ============================================================================
 
-/// Join a daily cost series against a daily weekly-points-delta series by
-/// date. A day with a non-positive points delta (no accounts probed that day,
-/// or every account's delta clamped to zero) is skipped — dividing by zero or
-/// treating "no signal" as "zero cost per point" would both be misleading.
+/// Whether a value can take part in the ratio: finite and strictly positive.
 ///
-/// Returned sorted by date, ascending.
+/// The strictness is deliberate — a zero is treated as an absent sample
+/// rather than a real one: on a day the fleet genuinely burned no points,
+/// `$/point` is undefined rather than infinite, and a zero cost against
+/// non-zero points is far more likely un-ingested cost data than free work.
+#[must_use]
+fn is_usable(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+/// Fold one daily series into per-date totals, in ascending date order: two
+/// rows carrying the same date are two partial rows of that day's total.
+fn totals_by_date(values: impl IntoIterator<Item = (NaiveDate, f64)>) -> BTreeMap<NaiveDate, f64> {
+    let mut totals: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    for (date, value) in values {
+        *totals.entry(date).or_insert(0.0) += value;
+    }
+    totals
+}
+
+/// Join a daily cost series against a daily weekly-points-delta series by
+/// date.
+///
+/// Neither input needs to be sorted, deduplicated, or the same length as the
+/// other. Repeated entries for one date on either side are summed (both are
+/// per-day totals, so two partial rows for a day are two parts of it). A
+/// day is *skipped* — never defaulted to zero — when only one series carries
+/// it, or when its summed cost, summed points delta, or derived ratio is not
+/// `is_usable`: a non-positive points delta (no accounts probed that day,
+/// or every account's delta clamped to zero) would otherwise divide by zero
+/// or read "no signal" as "zero cost per point", and a `NaN`/`±Infinity`
+/// daily ratio (an input that is not a number, or a sum or quotient that
+/// overflows `f64`) would poison the trailing baseline.
+///
+/// At most one [`CalibrationDay`] per date, sorted ascending.
 #[must_use]
 pub fn join_daily_series(costs: &[DailyCost], points: &[DailyWeeklyPoints]) -> Vec<CalibrationDay> {
-    let cost_by_date: BTreeMap<NaiveDate, f64> =
-        costs.iter().map(|c| (c.date, c.cost_usd)).collect();
+    let cost_by_date = totals_by_date(costs.iter().map(|c| (c.date, c.cost_usd)));
+    let points_by_date = totals_by_date(points.iter().map(|p| (p.date, p.points_delta)));
 
-    let mut out: Vec<CalibrationDay> = points
+    points_by_date
         .iter()
-        .filter(|p| p.points_delta > 0.0)
-        .filter_map(|p| {
-            cost_by_date.get(&p.date).map(|&cost_usd| CalibrationDay {
-                date: p.date,
-                cost_usd,
-                weekly_points_delta: p.points_delta,
-                usd_per_weekly_point: cost_usd / p.points_delta,
-            })
+        .filter_map(|(date, &points_delta)| {
+            let cost_usd = *cost_by_date.get(date)?;
+            let usd_per_weekly_point = cost_usd / points_delta;
+            (is_usable(cost_usd) && is_usable(points_delta) && is_usable(usd_per_weekly_point))
+                .then_some(CalibrationDay {
+                    date: *date,
+                    cost_usd,
+                    weekly_points_delta: points_delta,
+                    usd_per_weekly_point,
+                })
         })
-        .collect();
-
-    out.sort_by_key(|d| d.date);
-    out
+        .collect()
 }
 
 /// Detect a step change in the most recent day of `series` (which must
@@ -227,7 +257,14 @@ pub fn join_daily_series(costs: &[DailyCost], points: &[DailyWeeklyPoints]) -> V
 /// Returns `None` (never a false positive) when:
 /// - `series` has fewer than `BASELINE_WINDOW_DAYS + 1` entries (AC: "fewer
 ///   than 3 days of history should not false-positive").
-/// - the baseline mean is non-positive (degenerate data).
+/// - any baseline-window entry or the current day's ratio is not
+///   `is_usable` (degenerate data).
+/// - the baseline mean is not `is_usable`: three finite ratios can still
+///   overflow `f64` while being summed (`1e308 × 3`), and an infinite
+///   baseline is nothing a current day can be compared against.
+/// - the step ratio is not finite: `current / baseline` overflows when the
+///   two are finite but far apart in magnitude (`1e308 / 1e-308`), and an
+///   infinite multiple is not a reportable magnitude.
 /// - the ratio between the current day and the baseline does not exceed
 ///   [`STEP_CHANGE_RATIO_THRESHOLD`].
 ///
@@ -245,13 +282,20 @@ pub fn detect_step_change(series: &[CalibrationDay]) -> Option<StepChangeWarning
     let n = series.len();
     let current = series[n - 1];
     let baseline_slice = &series[n - 1 - BASELINE_WINDOW_DAYS..n - 1];
+    if !baseline_slice
+        .iter()
+        .all(|d| is_usable(d.usd_per_weekly_point))
+        || !is_usable(current.usd_per_weekly_point)
+    {
+        return None;
+    }
     #[allow(clippy::cast_precision_loss)]
     let baseline = baseline_slice
         .iter()
         .map(|d| d.usd_per_weekly_point)
         .sum::<f64>()
         / BASELINE_WINDOW_DAYS as f64;
-    if baseline <= 0.0 || current.usd_per_weekly_point <= 0.0 {
+    if !is_usable(baseline) {
         return None;
     }
 
@@ -260,6 +304,9 @@ pub fn detect_step_change(series: &[CalibrationDay]) -> Option<StepChangeWarning
     } else {
         baseline / current.usd_per_weekly_point
     };
+    if !ratio.is_finite() {
+        return None;
+    }
 
     if ratio > STEP_CHANGE_RATIO_THRESHOLD {
         Some(StepChangeWarning {
@@ -339,17 +386,12 @@ pub fn default_monitor_db_path() -> PathBuf {
 /// `~/.loom/activity.db`, or `LOOM_ACTIVITY_DB` if set — matches
 /// `loom-daemon usage-report`'s own resolution
 /// (`crate::cli::usage_report_cli`).
-#[must_use]
-pub fn default_activity_db_path() -> PathBuf {
-    std::env::var_os("LOOM_ACTIVITY_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".loom")
-                .join("activity.db")
-        })
-}
+///
+/// Re-export of the one shared implementation in
+/// [`crate::activity::weekly_point_history`] (issue #15372), kept so the
+/// historical `limit_calibration::default_activity_db_path` import path
+/// stays publicly callable.
+pub use crate::activity::default_activity_db_path;
 
 /// Read claude-monitor's `usage_history` table read-only and return the
 /// fleet-wide daily weekly-points-delta series since `since`.
@@ -483,14 +525,7 @@ pub fn compute(
         }
     };
 
-    let series = join_daily_series(&costs, &points);
-    if series.len() < BASELINE_WINDOW_DAYS + 1 {
-        return CalibrationStatus::InsufficientData {
-            joined_days: series.len(),
-        };
-    }
-    let warning = detect_step_change(&series);
-    CalibrationStatus::Ready { series, warning }
+    status_from_series(&costs, &points)
 }
 
 // ============================================================================
@@ -523,7 +558,8 @@ pub fn compute_with_fallback(
 
 /// The #8349 claude-monitor-independent source: #8347's persisted
 /// `weekly_point_samples` (in the activity DB) joined against #8062's daily
-/// cost-equivalent by #8348's pure [`calibrate`].
+/// cost-equivalent by the same [`join_daily_series`] + [`detect_step_change`]
+/// the claude-monitor path uses.
 ///
 /// Degrade-safe exactly like [`compute`]: never panics, never returns `Err` —
 /// an unreadable database becomes [`CalibrationStatus::Unavailable`], which
@@ -549,8 +585,8 @@ pub fn compute_from_persisted_samples(
     };
     // The cost series is cut at the `since` *instant*; the sample series at
     // its UTC *date*. The half-day skew at the window's oldest edge cannot
-    // matter: `calibrate` re-joins by day key and the trailing baseline only
-    // ever reads the newest days.
+    // matter: `join_daily_series` re-joins by date and the trailing baseline
+    // only ever reads the newest days.
     let samples = match db.get_weekly_point_series(since.date_naive()) {
         Ok(s) => s,
         Err(e) => {
@@ -559,26 +595,42 @@ pub fn compute_from_persisted_samples(
             ))
         }
     };
-    calibration_status_from_join(&costs, &persisted_samples_to_daily_values(&samples))
+    status_from_series(&costs, &persisted_samples_to_daily_points(&samples))
+}
+
+/// Join the two daily series and detect a step change on the newest day —
+/// the one tail shared by [`compute`] and [`compute_from_persisted_samples`],
+/// so both sources go through the same [`join_daily_series`] +
+/// [`detect_step_change`] and render through the same section logic.
+#[must_use]
+fn status_from_series(costs: &[DailyCost], points: &[DailyWeeklyPoints]) -> CalibrationStatus {
+    let series = join_daily_series(costs, points);
+    if series.len() < BASELINE_WINDOW_DAYS + 1 {
+        return CalibrationStatus::InsufficientData {
+            joined_days: series.len(),
+        };
+    }
+    let warning = detect_step_change(&series);
+    CalibrationStatus::Ready { series, warning }
 }
 
 /// Convert #8347's stored series — one high-water mark per day of the pool's
 /// cumulative weekly utilization — into the per-day points-**consumed** flow
-/// [`calibrate`] joins against, mirroring the day-over-day delta semantics
-/// [`aggregate_weekly_points`] applies to claude-monitor's per-account
-/// samples:
+/// [`join_daily_series`] joins against, mirroring the day-over-day delta
+/// semantics [`aggregate_weekly_points`] applies to claude-monitor's
+/// per-account samples:
 ///
 /// - only calendar-adjacent sample pairs contribute (a gap would fold several
 ///   days of consumption into one delta, so it contributes nothing);
 /// - a negative delta (the rolling 7-day window resetting) is clamped to
-///   zero — `calibrate` then treats that day as absent rather than dividing
-///   by it, the same "absent, never zero" rule its module doc states;
+///   zero — the join then treats that day as absent rather than dividing by
+///   it, the same "absent, never zero" rule its doc states;
 /// - a day whose `account_count` differs from its predecessor is skipped
 ///   entirely: the pool gaining or losing an account moves the pool-wide sum
 ///   by the newcomer's whole accrued window, which is a composition change,
 ///   not consumption — exactly the ambiguity #8347's `account_count` column
 ///   exists to let a consumer resolve.
-fn persisted_samples_to_daily_values(samples: &[WeeklyPointSample]) -> Vec<DailyValue> {
+fn persisted_samples_to_daily_points(samples: &[WeeklyPointSample]) -> Vec<DailyWeeklyPoints> {
     let mut out = Vec::new();
     for pair in samples.windows(2) {
         let (prev, curr) = (&pair[0], &pair[1]);
@@ -589,77 +641,12 @@ fn persisted_samples_to_daily_values(samples: &[WeeklyPointSample]) -> Vec<Daily
             continue;
         }
         let consumed = (curr.points - prev.points).max(0.0);
-        // The same `YYYY-MM-DD` spelling `UsageReportGroupBy::Day` emits, so
-        // the two sides of `calibrate`'s join compare as plain strings.
-        out.push(DailyValue::new(curr.day.format("%Y-%m-%d").to_string(), consumed));
+        out.push(DailyWeeklyPoints {
+            date: curr.day,
+            points_delta: consumed,
+        });
     }
     out
-}
-
-/// Join the two daily series with #8348's pure [`calibrate`] and map the
-/// result into this module's [`CalibrationStatus`] shape, so the fallback
-/// renders through the exact same section logic as the claude-monitor path.
-///
-/// `point_values` must already be in points-consumed-per-day form (see
-/// [`persisted_samples_to_daily_values`]); `calibrate` itself skips any day
-/// that is non-positive or non-finite on either axis, so a clamped-to-zero
-/// delta simply leaves no row behind.
-fn calibration_status_from_join(
-    costs: &[DailyCost],
-    point_values: &[DailyValue],
-) -> CalibrationStatus {
-    let cost_values: Vec<DailyValue> = costs
-        .iter()
-        .map(|c| DailyValue::new(c.date.format("%Y-%m-%d").to_string(), c.cost_usd))
-        .collect();
-    let joined = calibrate(&cost_values, point_values);
-    if joined.days.len() < BASELINE_WINDOW_DAYS + 1 {
-        return CalibrationStatus::InsufficientData {
-            joined_days: joined.days.len(),
-        };
-    }
-
-    let series: Vec<CalibrationDay> = joined
-        .days
-        .iter()
-        .filter_map(|d| {
-            parse_day_key(&d.day).map(|date| CalibrationDay {
-                date,
-                cost_usd: d.cost_usd,
-                weekly_points_delta: d.weekly_points,
-                usd_per_weekly_point: d.usd_per_point,
-            })
-        })
-        .collect();
-
-    // #8348 flags *any* day whose fold change left the band, and a sustained
-    // step can stay flagged for a few days while the trailing window still
-    // mixes pre-step values. This section's contract — like
-    // `detect_step_change` on the claude-monitor path — is "is something
-    // wrong *now*", so only the most recent day's flag becomes the warning.
-    let warning = joined.days.last().and_then(|d| {
-        // A warned day always carries both a baseline and a fold change.
-        d.warning?;
-        let fold = d.fold_change?;
-        let baseline = d.baseline?;
-        let ratio = if fold >= 1.0 { fold } else { 1.0 / fold };
-        parse_day_key(&d.day).map(|date| StepChangeWarning {
-            date,
-            baseline_usd_per_point: baseline,
-            current_usd_per_point: d.usd_per_point,
-            ratio,
-        })
-    });
-
-    CalibrationStatus::Ready { series, warning }
-}
-
-/// Parse a `YYYY-MM-DD` day key back into a date. `None` on a malformed key —
-/// which cannot happen for a key this module itself formatted, but the join's
-/// day axis is a plain string, and a hand-edited row stays a skipped day
-/// rather than a panic.
-fn parse_day_key(day: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
 }
 
 #[cfg(test)]
@@ -682,6 +669,44 @@ mod tests {
             weekly_points_delta: points,
             usd_per_weekly_point: cost / points,
         }
+    }
+
+    fn cost(date_str: &str, cost_usd: f64) -> DailyCost {
+        DailyCost {
+            date: date(date_str),
+            cost_usd,
+        }
+    }
+
+    fn pts(date_str: &str, points_delta: f64) -> DailyWeeklyPoints {
+        DailyWeeklyPoints {
+            date: date(date_str),
+            points_delta,
+        }
+    }
+
+    /// Build `(costs, points)` whose joined ratio on day `i` is `ratios[i]`
+    /// (one point per day), for the shared-tail tests.
+    fn series_from_ratios(ratios: &[f64]) -> (Vec<DailyCost>, Vec<DailyWeeklyPoints>) {
+        let days: Vec<NaiveDate> = (0..ratios.len())
+            .map(|i| date(&format!("2026-09-{:02}", i + 1)))
+            .collect();
+        let costs = days
+            .iter()
+            .zip(ratios)
+            .map(|(d, r)| DailyCost {
+                date: *d,
+                cost_usd: *r,
+            })
+            .collect();
+        let points = days
+            .iter()
+            .map(|d| DailyWeeklyPoints {
+                date: *d,
+                points_delta: 1.0,
+            })
+            .collect();
+        (costs, points)
     }
 
     // -- join_daily_series ---------------------------------------------
@@ -761,6 +786,103 @@ mod tests {
         let joined = join_daily_series(&costs, &points);
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].date, date("2026-09-11"));
+    }
+
+    #[test]
+    fn join_sums_repeated_same_date_entries_as_partial_totals() {
+        // Ported from the retired #8348 engine: both series are per-day
+        // totals, so two partial rows for one day are two parts of it.
+        let costs = vec![cost("2026-09-10", 40.0), cost("2026-09-10", 80.0)];
+        let points = vec![pts("2026-09-10", 5.0), pts("2026-09-10", 15.0)];
+        let joined = join_daily_series(&costs, &points);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].date, date("2026-09-10"));
+        assert!((joined[0].cost_usd - 120.0).abs() < 1e-9);
+        assert!((joined[0].weekly_points_delta - 20.0).abs() < 1e-9);
+        assert!((joined[0].usd_per_weekly_point - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn join_sums_partial_rows_wherever_they_sit_in_the_input() {
+        // The duplicate cost rows straddle another date, so a last-wins
+        // `collect()` would keep 80.0 and the ratio would read 4.0.
+        let costs = vec![
+            cost("2026-09-10", 40.0),
+            cost("2026-09-11", 10.0),
+            cost("2026-09-10", 80.0),
+        ];
+        let points = vec![pts("2026-09-10", 20.0), pts("2026-09-11", 10.0)];
+        let joined = join_daily_series(&costs, &points);
+        assert_eq!(joined.len(), 2);
+        assert!((joined[0].usd_per_weekly_point - 6.0).abs() < 1e-9);
+        assert!((joined[1].usd_per_weekly_point - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn join_orders_unsorted_input_by_date_ascending() {
+        let costs = vec![
+            cost("2026-09-12", 30.0),
+            cost("2026-09-10", 10.0),
+            cost("2026-09-11", 20.0),
+        ];
+        let points = vec![
+            pts("2026-09-11", 10.0),
+            pts("2026-09-12", 10.0),
+            pts("2026-09-10", 10.0),
+        ];
+        let joined = join_daily_series(&costs, &points);
+        let days: Vec<NaiveDate> = joined.iter().map(|d| d.date).collect();
+        assert_eq!(days, vec![date("2026-09-10"), date("2026-09-11"), date("2026-09-12")]);
+        assert!((joined[2].usd_per_weekly_point - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn join_skips_a_non_usable_cost() {
+        // A zero cost against non-zero points is far more likely un-ingested
+        // cost data than free work: absent, never a 0 $/pt day.
+        let costs = vec![cost("2026-09-10", 0.0), cost("2026-09-11", -5.0)];
+        let points = vec![pts("2026-09-10", 2.0), pts("2026-09-11", 2.0)];
+        assert!(join_daily_series(&costs, &points).is_empty());
+    }
+
+    #[test]
+    fn join_skips_non_finite_inputs() {
+        let costs = vec![
+            cost("2026-09-10", f64::NAN),
+            cost("2026-09-11", 10.0),
+            cost("2026-09-12", 10.0),
+        ];
+        let points = vec![
+            pts("2026-09-10", 2.0),
+            pts("2026-09-11", f64::INFINITY),
+            pts("2026-09-12", 2.0),
+        ];
+        let joined = join_daily_series(&costs, &points);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].date, date("2026-09-12"));
+        assert!(joined[0].usd_per_weekly_point.is_finite());
+    }
+
+    #[test]
+    fn join_skips_a_day_whose_summed_total_overflows() {
+        // Each partial row is finite; their per-day sum is not.
+        let costs = vec![cost("2026-09-10", 1.5e308), cost("2026-09-10", 1.5e308)];
+        let points = vec![pts("2026-09-10", 2.0)];
+        assert!(join_daily_series(&costs, &points).is_empty());
+    }
+
+    #[test]
+    fn join_skips_a_day_whose_ratio_overflows_or_underflows() {
+        // 1e308 / 1e-308 overflows to infinity and 1e-308 / 1e308 underflows
+        // to zero: neither is a usable $/pt ratio.
+        let costs = vec![cost("2026-09-10", 1e308), cost("2026-09-11", 1e-308)];
+        let points = vec![pts("2026-09-10", 1e-308), pts("2026-09-11", 1e308)];
+        assert!(join_daily_series(&costs, &points).is_empty());
+    }
+
+    #[test]
+    fn join_of_empty_input_is_empty() {
+        assert!(join_daily_series(&[], &[]).is_empty());
     }
 
     // -- detect_step_change ----------------------------------------------
@@ -845,6 +967,117 @@ mod tests {
         ];
         let warning = detect_step_change(&series).unwrap();
         assert!((warning.ratio - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_ratio_of_exactly_the_threshold_does_not_fire() {
+        // ">1.5x", not ">=": 3.0 against a flat 2.0 baseline is exactly 1.5.
+        let series = vec![
+            day("2026-09-08", 40.0, 20.0),
+            day("2026-09-09", 40.0, 20.0),
+            day("2026-09-10", 40.0, 20.0),
+            day("2026-09-11", 60.0, 20.0),
+        ];
+        assert!(detect_step_change(&series).is_none());
+    }
+
+    #[test]
+    fn an_overflowing_baseline_mean_never_warns() {
+        // Three finite 1e308 ratios overflow f64 while being summed, so the
+        // baseline mean is infinite and 1.0 against it is no comparison at
+        // all — never an infinite warning.
+        let series = vec![
+            day("2026-09-08", 1e308, 1.0),
+            day("2026-09-09", 1e308, 1.0),
+            day("2026-09-10", 1e308, 1.0),
+            day("2026-09-11", 1.0, 1.0),
+        ];
+        assert!(detect_step_change(&series).is_none());
+    }
+
+    #[test]
+    fn an_overflowing_step_ratio_never_warns() {
+        // Every daily ratio and the baseline mean are finite, but
+        // current / baseline (1e308 / 1e-308) overflows to infinity.
+        let series = vec![
+            day("2026-09-08", 1e-308, 1.0),
+            day("2026-09-09", 1e-308, 1.0),
+            day("2026-09-10", 1e-308, 1.0),
+            day("2026-09-11", 1e308, 1.0),
+        ];
+        assert!(detect_step_change(&series).is_none());
+    }
+
+    #[test]
+    fn a_non_finite_window_entry_is_not_a_comparable_observation() {
+        // Hand-built series (the join never emits one): a NaN inside the
+        // window must not be averaged into a baseline.
+        let nan_day = CalibrationDay {
+            date: date("2026-09-09"),
+            cost_usd: 0.0,
+            weekly_points_delta: 1.0,
+            usd_per_weekly_point: f64::NAN,
+        };
+        let series = vec![
+            day("2026-09-08", 10.0, 2.0),
+            nan_day,
+            day("2026-09-10", 10.0, 2.0),
+            day("2026-09-11", 100.0, 2.0),
+        ];
+        assert!(detect_step_change(&series).is_none());
+    }
+
+    // -- status_from_series: the one tail both sources share ----------------
+
+    #[test]
+    fn status_from_series_reports_insufficient_data_below_the_baseline_floor() {
+        let (costs, points) = series_from_ratios(&[5.0, 5.0, 5.0]);
+        assert!(matches!(
+            status_from_series(&costs, &points),
+            CalibrationStatus::InsufficientData { joined_days: 3 }
+        ));
+    }
+
+    #[test]
+    fn status_from_series_warns_on_a_real_step() {
+        let (costs, points) = series_from_ratios(&[5.0, 5.0, 5.0, 10.0]);
+        match status_from_series(&costs, &points) {
+            CalibrationStatus::Ready { series, warning } => {
+                assert_eq!(series.len(), 4);
+                let w = warning.expect("a 2x step must be detected");
+                assert_eq!(w.date, date("2026-09-04"));
+                assert!((w.baseline_usd_per_point - 5.0).abs() < 1e-9);
+                assert!((w.current_usd_per_point - 10.0).abs() < 1e-9);
+                assert!((w.ratio - 2.0).abs() < 1e-9);
+            }
+            other => panic!("expected Ready with a warning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_from_series_suppresses_an_overflowing_baseline_mean() {
+        // Three finite 1e308 ratios overflow while the baseline mean is
+        // computed: the reading stays Ready with no warning.
+        let (costs, points) = series_from_ratios(&[1e308, 1e308, 1e308, 1.0]);
+        match status_from_series(&costs, &points) {
+            CalibrationStatus::Ready { series, warning } => {
+                assert_eq!(series.len(), 4);
+                assert!(warning.is_none(), "{warning:?}");
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_from_series_suppresses_an_overflowing_step_ratio() {
+        let (costs, points) = series_from_ratios(&[1e-308, 1e-308, 1e-308, 1e308]);
+        match status_from_series(&costs, &points) {
+            CalibrationStatus::Ready { series, warning } => {
+                assert_eq!(series.len(), 4);
+                assert!(warning.is_none(), "{warning:?}");
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
     }
 
     // -- aggregate_weekly_points -------------------------------------------
@@ -1081,11 +1314,12 @@ mod tests {
             ("2026-09-08", 22.0, 3), // +12
             ("2026-09-09", 30.0, 3), // +8
         ]);
-        let values = persisted_samples_to_daily_values(&samples);
-        assert_eq!(values.len(), 2);
-        assert_eq!(values[0].day, "2026-09-08");
-        assert!((values[0].value - 12.0).abs() < 1e-9);
-        assert!((values[1].value - 8.0).abs() < 1e-9);
+        let points = persisted_samples_to_daily_points(&samples);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].date, date("2026-09-08"));
+        assert!((points[0].points_delta - 12.0).abs() < 1e-9);
+        assert_eq!(points[1].date, date("2026-09-09"));
+        assert!((points[1].points_delta - 8.0).abs() < 1e-9);
     }
 
     /// Build #8347-shaped samples from `(day, high-water points,
@@ -1105,22 +1339,22 @@ mod tests {
         let samples = seed_samples(&[
             ("2026-09-07", 90.0, 2),
             // Rolling 7-day window reset: the reading falls. Clamped to a
-            // zero delta — a row `calibrate` then treats as absent, never a
-            // negative consumption.
+            // zero delta — a row `join_daily_series` then treats as absent,
+            // never a negative consumption.
             ("2026-09-08", 10.0, 2),
             ("2026-09-09", 25.0, 2), // +15
             // 09-10 missing entirely: 09-11 is not calendar-adjacent to its
             // predecessor, so its jump folds into no delta at all.
             ("2026-09-11", 60.0, 2),
         ]);
-        let values = persisted_samples_to_daily_values(&samples);
-        assert_eq!(values.len(), 2);
-        assert_eq!(values[0].day, "2026-09-08");
-        assert!((values[0].value - 0.0).abs() < 1e-9);
-        assert_eq!(values[1].day, "2026-09-09");
-        assert!((values[1].value - 15.0).abs() < 1e-9);
+        let points = persisted_samples_to_daily_points(&samples);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].date, date("2026-09-08"));
+        assert!((points[0].points_delta - 0.0).abs() < 1e-9);
+        assert_eq!(points[1].date, date("2026-09-09"));
+        assert!((points[1].points_delta - 15.0).abs() < 1e-9);
         assert!(
-            !values.iter().any(|v| v.day == "2026-09-11"),
+            !points.iter().any(|p| p.date == date("2026-09-11")),
             "a gap day's successor must contribute no delta"
         );
     }
@@ -1135,10 +1369,10 @@ mod tests {
             ("2026-09-08", 70.0, 4),
             ("2026-09-09", 80.0, 4), // +10, same pool
         ]);
-        let values = persisted_samples_to_daily_values(&samples);
-        assert_eq!(values.len(), 1);
-        assert_eq!(values[0].day, "2026-09-09");
-        assert!((values[0].value - 10.0).abs() < 1e-9);
+        let points = persisted_samples_to_daily_points(&samples);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].date, date("2026-09-09"));
+        assert!((points[0].points_delta - 10.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1172,8 +1406,8 @@ mod tests {
 
     /// The #8349 wiring end-to-end: with no claude-monitor on the host at
     /// all, the persisted samples + usage-report cost series still produce a
-    /// Ready reading, joined by #8348's `calibrate` — here a flat ~5.0 $/pt
-    /// baseline dropping to 2.0 on the last day.
+    /// Ready reading through the shared `join_daily_series` — here a flat
+    /// ~5.0 $/pt baseline dropping to 2.0 on the last day.
     #[test]
     fn compute_with_fallback_detects_a_step_change_without_claude_monitor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1212,6 +1446,46 @@ mod tests {
                 assert!(w.ratio > STEP_CHANGE_RATIO_THRESHOLD);
             }
             other => panic!("expected Ready with a warning, got {other:?}"),
+        }
+    }
+
+    /// The fallback suppresses the overflow: three finite `1e308` daily
+    /// ratios overflow while their baseline mean is computed, and the
+    /// reading stays `Ready { warning: None }` instead of carrying an
+    /// infinite `StepChangeWarning` (whose `ratio` would render as `null`
+    /// in `health --json`).
+    #[test]
+    fn compute_from_persisted_samples_never_warns_on_an_overflowing_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let activity_db_path = dir.path().join("activity.db");
+        let activity_db = ActivityDb::new(activity_db_path.clone()).unwrap();
+        // +1 point/day for four days, so each day's ratio is its cost.
+        seed_weekly_point_samples(
+            &activity_db,
+            &[
+                ("2026-09-07", 0.0, 2),
+                ("2026-09-08", 1.0, 2),
+                ("2026-09-09", 2.0, 2),
+                ("2026-09-10", 3.0, 2),
+                ("2026-09-11", 4.0, 2),
+            ],
+        );
+        for d in ["08", "09", "10"] {
+            seed_activity_cost(&activity_db, ts(&format!("2026-09-{d}T12:00:00Z")), 1e308);
+        }
+        seed_activity_cost(&activity_db, ts("2026-09-11T12:00:00Z"), 1.0);
+        drop(activity_db);
+
+        let status = compute_from_persisted_samples(&activity_db_path, ts("2026-09-01T00:00:00Z"));
+        match status {
+            CalibrationStatus::Ready { series, warning } => {
+                assert_eq!(series.len(), 4);
+                assert!(
+                    warning.is_none(),
+                    "an overflowed baseline is not a step change: {warning:?}"
+                );
+            }
+            other => panic!("expected Ready, got {other:?}"),
         }
     }
 

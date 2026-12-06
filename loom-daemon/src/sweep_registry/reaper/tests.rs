@@ -36,26 +36,12 @@ fn reaper_real_clean_exit_does_not_count_as_insta_crash() {
     let sweep_id = "sweep-issue-4111-clean-exit".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(41_110),
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(41_110),
             pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(41_110),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+            registry.compute_log_path(41_110),
+        ),
     );
     // Retain the handle (mirrors `dispatch()`'s `self.children.insert`) so
     // `poll_liveness` uses the real exit code instead of the no-handle
@@ -550,26 +536,12 @@ async fn reaper_emits_crashed_event_with_checkpoint_phase() {
     let sweep_id = "sweep-issue-55-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(55),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(55),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(55),
+            2_147_483_640,
+            registry.compute_log_path(55),
+        ),
     );
 
     let changed = registry.reap_once();
@@ -640,26 +612,7 @@ async fn reaper_crashed_event_carries_classification() {
     let sweep_id = "sweep-issue-57-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(57),
-            pid: 2_147_483_641,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path,
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        SweepInfo::test_fixture(sweep_id.clone(), SweepKind::Issue(57), 2_147_483_641, log_path),
     );
 
     let changed = registry.reap_once();
@@ -704,24 +657,13 @@ async fn reaper_emits_exited_event_for_clean_exit() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(66),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(66),
-            idempotency_key: None,
             started_at: Utc::now() - chrono::Duration::seconds(10),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(66),
+                2_147_483_640,
+                registry.compute_log_path(66),
+            )
         },
     );
 
@@ -762,26 +704,12 @@ fn reap_marks_dead_pid_exited_when_no_checkpoint() {
     let sweep_id = "sweep-issue-21-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(21),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(21),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(21),
+            2_147_483_640, // ~i32::MAX, almost certainly dead
+            registry.compute_log_path(21),
+        ),
     );
 
     let changed = registry.reap_once();
@@ -1006,24 +934,13 @@ fn cancel_preserves_lock_and_skips_restore_when_superseded() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(8801),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(8801),
+            )
         },
     );
 
@@ -1095,24 +1012,13 @@ fn cancel_skips_restore_when_forge_shows_a_newer_claim_from_another_host() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(8802),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(8802),
+            )
         },
     );
 
@@ -1167,24 +1073,13 @@ fn reap_skips_restore_when_forge_shows_a_newer_claim_from_another_host() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(8803),
-            pid: 2_147_483_640, // near-certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(8803),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(8803),
+                2_147_483_640, // near-certainly dead
+                registry.compute_log_path(8803),
+            )
         },
     );
 
@@ -1233,24 +1128,14 @@ fn get_status_returns_clone_or_none() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(42),
-            pid: 1234,
             token_name: "agent-1.token".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(42),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
             latest_phase: Some("builder".into()),
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(42),
+                1234,
+                registry.compute_log_path(42),
+            )
         },
     );
 
@@ -1276,26 +1161,7 @@ fn tail_log_returns_last_n_lines() {
     let sweep_id = "sweep-tail-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(99),
-            pid: 1,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: log_path.clone(),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        SweepInfo::test_fixture(sweep_id.clone(), SweepKind::Issue(99), 1, log_path.clone()),
     );
 
     let (path, tail) = registry.tail_log(&sweep_id, 5).unwrap();
@@ -1340,27 +1206,16 @@ fn cancel_on_already_terminal_is_idempotent_noop() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(11),
-            pid: 1,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(11),
-            idempotency_key: None,
-            started_at: Utc::now(),
             state: SweepState::Exited {
                 code: Some(0),
                 at: Utc::now(),
             },
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(11),
+                1,
+                registry.compute_log_path(11),
+            )
         },
     );
 
@@ -1386,26 +1241,12 @@ fn cancel_dead_pid_transitions_to_exited_without_sigkill() {
     let sweep_id = "sweep-dead-pid".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(22),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(22),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(22),
+            2_147_483_640, // ~i32::MAX, almost certainly dead
+            registry.compute_log_path(22),
+        ),
     );
 
     let outcome = registry
@@ -1448,26 +1289,12 @@ fn cancel_escalates_to_sigkill_when_child_ignores_sigterm() {
     let sweep_id = "sweep-trap-term".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(77),
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(77),
             pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(77),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+            registry.compute_log_path(77),
+        ),
     );
 
     // Use a short grace — long enough for SIGTERM to be delivered to
@@ -1529,38 +1356,17 @@ fn split_cancel_does_not_hold_lock_across_grace_window() {
         let other_log = reg.compute_log_path(881);
         reg.entries.insert(
             target.clone(),
-            SweepInfo {
-                pgid: None,
-                sweep_id: target.clone(),
-                kind: SweepKind::Issue(880),
-                pid: target_pid,
-                token_name: "unknown".into(),
-                runtime: "unknown".into(),
-                runtime_source: None,
-                log_path: target_log,
-                idempotency_key: None,
-                started_at: Utc::now(),
-                state: SweepState::Running,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                repo: None,
-                overflow: false,
-            },
+            SweepInfo::test_fixture(target.clone(), SweepKind::Issue(880), target_pid, target_log),
         );
         // Same shape as the target, on another issue with a dead pid.
-        let target_info = reg.entries[&target].clone();
         reg.entries.insert(
             other.clone(),
-            SweepInfo {
-                sweep_id: other.clone(),
-                kind: SweepKind::Issue(881),
-                pid: 2_147_483_640, // ~i32::MAX, harmless dead pid
-                log_path: other_log,
-                ..target_info
-            },
+            SweepInfo::test_fixture(
+                other.clone(),
+                SweepKind::Issue(881),
+                2_147_483_640, // ~i32::MAX, harmless dead pid
+                other_log,
+            ),
         );
     }
 
@@ -1573,6 +1379,8 @@ fn split_cancel_does_not_hold_lock_across_grace_window() {
     let reg_a = Arc::clone(&registry);
     let target_a = target.clone();
     let canceller = thread::spawn(move || {
+        // test: the arms only destructure or panic; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         let (pid, kind, started_at) = match reg_a
             .lock()
             .unwrap()
@@ -1643,26 +1451,12 @@ fn cancel_emits_exited_and_completed_events() {
     let sweep_id = "sweep-cancel-event".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(88),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(88),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(88),
+            2_147_483_640,
+            registry.compute_log_path(88),
+        ),
     );
 
     registry
@@ -1983,26 +1777,15 @@ fn reaper_reaps_the_surviving_group_of_a_dead_leader() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(4977),
-            pid: leader_pid,
             // Persisted at spawn time; the ONLY remaining handle on the
             // survivors now that the leader is gone.
             pgid: Some(leader_pid),
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(4977),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(4977),
+                leader_pid,
+                registry.compute_log_path(4977),
+            )
         },
     );
 
@@ -2099,24 +1882,13 @@ fn group_signalling_refuses_this_processs_own_group() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(4975),
-            pid: std::process::id(),
             pgid: Some(own_group),
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(4975),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(4975),
+                std::process::id(),
+                registry.compute_log_path(4975),
+            )
         },
     );
     assert!(
@@ -2160,7 +1932,7 @@ fn reaper_reaps_out_of_band_killed_child_and_transitions_state() {
     for _ in 0..80 {
         registry.reap_once();
         match registry.get(&sweep_id).map(|i| i.state.clone()) {
-            Some(SweepState::Running | SweepState::Pending) => {}
+            Some(SweepState::Running) => {}
             _ => {
                 transitioned = true;
                 break;
@@ -2254,31 +2026,6 @@ fn read_path_reaps_exited_child_out_of_running_promptly() {
 // read path via `reap_liveness`. During the 2026-07-26 incident a wedged
 // `gh`/XPC blocked that read under the registry mutex for ~15 minutes.
 // These tests pin the bounded-subprocess fix.
-
-#[test]
-fn output_with_timeout_returns_output_for_a_fast_command() {
-    let mut cmd = Command::new("/bin/echo");
-    cmd.arg("hi");
-    let out = output_with_timeout(cmd, Duration::from_secs(5))
-        .expect("spawn should succeed")
-        .expect("a fast command must complete inside the window");
-    assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
-}
-
-#[test]
-fn output_with_timeout_kills_a_hung_command() {
-    let mut cmd = Command::new("/bin/sleep");
-    cmd.arg("30");
-    let start = Instant::now();
-    let out = output_with_timeout(cmd, Duration::from_millis(300)).expect("spawn should succeed");
-    let elapsed = start.elapsed();
-    assert!(out.is_none(), "a command exceeding the timeout must be killed and yield None");
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "kill-on-timeout should be prompt, took {elapsed:?}"
-    );
-}
 
 #[test]
 #[serial]
@@ -2583,26 +2330,12 @@ fn reap_dead_sweep_preserves_newer_sweep_lock_and_skips_resume() {
     let lock = write_lock_owner(&reg, 9256, "sweep-issue-9256-newer", std::process::id());
     reg.entries.insert(
         "sweep-issue-9256-newer".to_string(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: "sweep-issue-9256-newer".to_string(),
-            kind: SweepKind::Issue(9256),
-            pid: std::process::id(), // alive
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_log_path(9256),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+        SweepInfo::test_fixture(
+            "sweep-issue-9256-newer",
+            SweepKind::Issue(9256),
+            std::process::id(), // alive
+            reg.compute_log_path(9256),
+        ),
     );
 
     // A resume-eligible checkpoint + the OLD dead sweep A that lost the lock.

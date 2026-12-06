@@ -249,11 +249,12 @@ pub struct DrainReport {
     /// A human-readable diagnostic when `safe_to_power_off` is `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caveat: Option<String>,
-    /// The exact `repo:remote` teardown command to hand back to the operator
-    /// (loom never calls a cloud CLI itself — epic #4340's boundary). Present
-    /// once the drain has progressed far enough to be teardown-eligible
-    /// (i.e. every phase through `deregister-workspace` completed or was
-    /// skipped/already-done).
+    /// Provider-neutral teardown guidance to hand back to the operator (loom
+    /// never calls a cloud CLI itself — epic #4340's boundary): it names the
+    /// host to terminate "at your provider" rather than citing another tool's
+    /// command. Present once the drain has progressed far enough to be
+    /// teardown-eligible (i.e. every phase through `deregister-workspace`
+    /// completed or was skipped/already-done).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub teardown_command: Option<String>,
 }
@@ -317,7 +318,7 @@ impl DrainReport {
         }
         if let Some(cmd) = &self.teardown_command {
             out.push_str(&format!(
-                "\nTeardown is repo:remote's job — loom never calls a cloud CLI itself. Run:\n  {cmd}\n"
+                "\nTeardown is the operator's job — loom never calls a cloud CLI itself:\n  {cmd}\n"
             ));
         }
         out
@@ -884,7 +885,7 @@ fn build_report(config: &DrainConfig, phases: Vec<PhaseReport>) -> DrainReport {
                 .iter()
                 .any(|p| p.phase == DrainPhase::DeregisterWorkspace.name()))
     {
-        Some(format!("repo:remote --down {}", config.ssh_host))
+        Some(format!("terminate `{}` at your provider", config.ssh_host))
     } else {
         None
     };
@@ -1011,6 +1012,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((repo.to_string(), issue, host.to_string()));
+            // test mock: the arms only rewrap the removed outcome; nothing re-locks
+            #[allow(clippy::significant_drop_in_scrutinee)]
             match self.outcomes.lock().unwrap().remove(&issue) {
                 Some(Ok(b)) => Ok(b),
                 Some(Err(e)) => Err(anyhow::anyhow!(e)),
@@ -1203,8 +1206,8 @@ mod tests {
                 stderr: String::new(),
             }), // trigger
             // wait-remote-exit: the *realistic* post-`then_exit` state — the
-            // host is still up (it is only powered off later by
-            // `repo:remote`), only its daemon is gone.
+            // host is still up (powering it off is the operator's job, after
+            // the drain), only its daemon is gone.
             Ok(daemon_down_host_up()),
             Ok(CommandOutput {
                 code: 0,
@@ -1240,6 +1243,71 @@ mod tests {
         let report = build_report(&config, reports);
         assert!(report.safe_to_power_off);
         assert!(report.teardown_command.unwrap().contains("worker-1"));
+    }
+
+    /// The teardown hand-back is provider-neutral (#16161): loom names the
+    /// host and leaves the actual termination to the operator's provider. It
+    /// never cites another tool's command, which can be removed underneath us.
+    #[test]
+    fn teardown_guidance_is_provider_neutral_and_names_the_host() {
+        let runner = MockRunner::new(vec![
+            Ok(ok_with_in_flight(&[], true)), // capture-claims
+            Ok(CommandOutput {
+                code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }), // trigger
+            Ok(daemon_down_host_up()),        // wait-remote-exit: host up, daemon gone
+            Ok(CommandOutput {
+                code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }), // deregister-workspace
+        ]);
+        let claims = MockClaimResetter::new(HashMap::new());
+        let mut record = worker("worker-1");
+        let config = base_config("worker-1");
+
+        let (reports, removed) =
+            execute_drain(&runner, &claims, &mut record, &config, |_| Ok(())).unwrap();
+        assert!(removed);
+
+        let report = build_report(&config, reports);
+        assert_eq!(
+            report.teardown_command.as_deref(),
+            Some("terminate `worker-1` at your provider")
+        );
+
+        let rendered = report.render_human();
+        assert!(
+            rendered.contains("terminate `worker-1` at your provider"),
+            "rendered: {rendered}"
+        );
+        assert!(rendered.contains("loom never calls a cloud CLI itself"), "rendered: {rendered}");
+    }
+
+    /// A report that is not teardown-eligible prints no teardown guidance.
+    #[test]
+    fn render_omits_teardown_guidance_when_not_teardown_eligible() {
+        let report = DrainReport {
+            host: "worker-1".to_string(),
+            phases: vec![PhaseReport {
+                phase: DrainPhase::WaitRemoteExit.name(),
+                outcome: PhaseOutcome::Failed {
+                    reason: "still draining".to_string(),
+                },
+            }],
+            safe_to_power_off: false,
+            caveat: Some("wait-remote-exit: still draining".to_string()),
+            teardown_command: None,
+        };
+        let rendered = report.render_human();
+        assert!(
+            rendered.contains("DRAIN NOT VERIFIED SAFE"),
+            "render must get past the empty-phases early return: {rendered}"
+        );
+        assert!(!rendered.contains("Teardown"), "rendered: {rendered}");
+        assert!(!rendered.contains("terminate"), "rendered: {rendered}");
     }
 
     /// Secondary "exited" shape: the host itself became unreachable (SSH

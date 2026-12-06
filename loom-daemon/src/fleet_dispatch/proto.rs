@@ -13,6 +13,11 @@
 //! | [`RELEASE_PATH`] | [`ReleaseRequest`] | [`AckResponse`] |
 //! | [`NEXT_PATH`] | [`NextRequest`] | [`NextResponse`] |
 //! | [`PARK_ENDED_PATH`] | [`ParkEndedRequest`] | [`AckResponse`] |
+//! | [`FILING_LOCK_PATH`] | [`FilingLockRequest`] | [`FilingLockResponse`] |
+//! | [`FILING_UNLOCK_PATH`] | [`FilingUnlockRequest`] | [`AckResponse`] |
+//! | [`TOKENS_REFRESH_PATH`] | [`TokensRefreshRequest`] | [`TokensRefreshResponse`] |
+//! | [`KEY_MARKS_PATH`] | [`KeyMarksRequest`] | [`KeyMarksResponse`] |
+//! | [`KEY_MARKS_READ_PATH`] | [`KeyMarksReadRequest`] | [`KeyMarksReadResponse`] |
 //!
 //! A `claim` refusal is an **answer** (HTTP 200, `granted: false`), never a
 //! failure. Non-200 statuses carry an [`ErrorResponse`]: `400` malformed,
@@ -26,6 +31,8 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+pub use crate::step_dispatch::input_fingerprint::InputFingerprint;
 
 /// `POST` path of the heartbeat.
 pub const HEARTBEAT_PATH: &str = "/v1/heartbeat";
@@ -42,14 +49,37 @@ pub const NEXT_PATH: &str = "/v1/next";
 /// `POST` path of a park-ended notice (#13919).
 pub const PARK_ENDED_PATH: &str = "/v1/park_ended";
 
+/// `POST` path of an issue-filing lock request (#13918).
+pub const FILING_LOCK_PATH: &str = "/v1/filing-lock";
+
+/// `POST` path of an issue-filing unlock (#13918).
+pub const FILING_UNLOCK_PATH: &str = "/v1/filing-unlock";
+
+/// `POST` path of an on-demand token-pool probe (#13943, part 3 of #13893):
+/// `loom-daemon tokens refresh --fleet`.
+pub const TOKENS_REFRESH_PATH: &str = "/v1/tokens-refresh";
+
+/// `POST` path of a scoped API-key observation report (#16596, part of
+/// #16563): a host publishes what it saw of a pooled key.
+pub const KEY_MARKS_PATH: &str = "/v1/key-marks";
+
+/// `POST` path of an on-demand read of the fleet's API-key observations
+/// (#16596): what every host reported, for a host about to choose a key.
+pub const KEY_MARKS_READ_PATH: &str = "/v1/key-marks-read";
+
 /// Every path.
-pub const PATHS: [&str; 6] = [
+pub const PATHS: [&str; 11] = [
     HEARTBEAT_PATH,
     CLAIM_PATH,
     REFUSE_PATH,
     RELEASE_PATH,
     NEXT_PATH,
     PARK_ENDED_PATH,
+    FILING_LOCK_PATH,
+    FILING_UNLOCK_PATH,
+    TOKENS_REFRESH_PATH,
+    KEY_MARKS_PATH,
+    KEY_MARKS_READ_PATH,
 ];
 
 /// The `refuse` reason that holds the item for the forge lease TTL: someone
@@ -59,7 +89,7 @@ pub const REFUSE_CLAIM_LOST: &str = "claim_lost";
 /// The `refuse` reasons the captain counts by name (spec §5.4): the worker's
 /// existing refusal tokens. Any other token is counted as `other`, so a
 /// worker cannot grow the refusals metric's label set.
-pub const REFUSE_REASONS: [&str; 18] = [
+pub const REFUSE_REASONS: &[&str] = &[
     REFUSE_CLAIM_LOST,
     "already_closed",
     "already_landed",
@@ -68,16 +98,32 @@ pub const REFUSE_REASONS: [&str; 18] = [
     "peer_active",
     "backstop_hold",
     "claim_unverified",
+    "writer_rate_limited",
     "roll_paused",
     "spawn_failed",
     "label_flip_failed",
     "workspace_commands_missing",
+    "install_incompatible",
     "token_selection_failed",
     "no_token_pool",
     "pool_exhausted",
     "runtime_rejected",
+    "runtime_excluded",
     "model_runtime_mismatch",
     "admission_refused",
+    // `step_spawn::give_back` substitutes this for the step's own reason when
+    // the local draw could not reserve a seat (#14512).
+    crate::session_exec::refusal::SEAT_BUSY_REASON,
+    // A Judge step refused at spawn for CI still running at its head
+    // (#15972): a wait, like `backstop_hold`, not a fault.
+    crate::sweep_registry::step_spawn::CI_PENDING_REASON,
+    // A Champion merge step refused at spawn because the only sessions left
+    // for it cannot reach the status broker its target requires (#16588): a
+    // placement miss, like an exhausted seat, not a fault of the item.
+    crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON,
+    // A Builder draw escalated to Codex that no Codex seat could serve
+    // (#16802): a wait for headroom, not a fault of the item.
+    crate::step_dispatch::glm_escalation::WAIT_REASON,
 ];
 
 #[cfg(test)]
@@ -105,6 +151,14 @@ mod refuse_reason_tests {
         ];
         let emitted: BTreeSet<String> = sources.iter().flat_map(|s| tokens(s)).collect();
         assert!(emitted.len() >= 10, "the scan found too few tokens: {emitted:?}");
+        // `give_back` also substitutes a shared constant for the literal, which
+        // the scan above cannot see (#14512).
+        assert!(
+            sources[0].contains("crate::session_exec::refusal::SEAT_BUSY_REASON"),
+            "give_back no longer substitutes SEAT_BUSY_REASON; update this guard"
+        );
+        let mut emitted = emitted;
+        emitted.insert(crate::session_exec::refusal::SEAT_BUSY_REASON.to_string());
         let counted: BTreeSet<String> = REFUSE_REASONS.iter().map(|r| (*r).to_string()).collect();
         let missing: Vec<_> = emitted.difference(&counted).collect();
         assert!(
@@ -145,15 +199,41 @@ pub struct HeartbeatRequest {
     pub free_slots: u32,
     /// Roles the host can run now (pool, brake and back-off already applied).
     pub roles_ok: Vec<String>,
+    /// This worker's live Codex account-wide holds, reported upward so the
+    /// captain can republish them fleet-wide (#15091): a host that learned an
+    /// exhaustion tells the fleet, so a freshly seated host stops paying the
+    /// failed-dispatch cost the fleet already paid. Absent on an old worker
+    /// and ignored by an old captain — both mixed-version sides keep today's
+    /// behaviour. No credential material; exactly the account-wide fields
+    /// `account-health.json` already holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_holds: Option<Vec<crate::tokens_pool::health::CodexAccountHold>>,
 }
 
 /// The heartbeat's answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeartbeatResponse {
     pub server_epoch: String,
     /// `true` while the server is in its start-up grace window and refuses
     /// claims with [`RefusalReason::Grace`].
     pub grace: bool,
+    /// The captain's token-pool probe snapshot (#13942, part 2 of #13893):
+    /// every account's `{status, util_5h, limit_reset}` at one probe instant,
+    /// so fleet workers converge on the captain's evidence within one
+    /// heartbeat. Absent on an old captain (or one with no readable
+    /// `.ranking`) and ignored by an old worker — both mixed-version sides
+    /// keep today's behaviour. No token material, exactly the fields
+    /// `.ranking` already holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_probe: Option<crate::tokens_pool::fleet_probe::TokenProbeSnapshot>,
+    /// The fleet's Codex account-wide holds (#15091): the captain's own plus
+    /// every worker's latest report, later deadlines winning, expired pruned.
+    /// A worker merges them into its `account-health.json` under a
+    /// never-narrows rule, so a hold learned on any host blocks the account
+    /// fleet-wide within one heartbeat. Absent on an old captain (or when no
+    /// hold is live) and ignored by an old worker. No credential material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_holds: Option<Vec<crate::tokens_pool::health::CodexAccountHold>>,
 }
 
 /// `POST /v1/claim`: "may I claim this item I drew?"
@@ -163,6 +243,16 @@ pub struct ClaimRequest {
     pub repo: String,
     pub item: u64,
     pub step: String,
+    /// The inputs the draw sees for the item now (#16722). Absent from an
+    /// older worker, and for a step not compared by input; the captain then
+    /// decides by time alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<InputFingerprint>,
+    /// The step kind (a [`crate::work_finder::step_item::Step`] wire name,
+    /// e.g. `champion_hold_reevaluate`): `step` carries only the launch role,
+    /// which several kinds share (#16722).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// Why a claim was refused.
@@ -183,6 +273,11 @@ pub enum RefusalReason {
     /// to [`Self::Held`], another host's live claim (#12551). A worker
     /// that predates it reads it as [`Self::Other`] and still refuses.
     Cooldown,
+    /// The item's inputs are unchanged since the last run of the same kind
+    /// that made no progress (#16722): the hold stands, and climbs a rung if
+    /// it had ended. A worker that predates it reads it as [`Self::Other`]
+    /// and still refuses.
+    Unchanged,
     /// A reason this build does not know (a newer server). Never sent by
     /// this server.
     #[serde(other)]
@@ -199,6 +294,7 @@ impl RefusalReason {
             Self::NotEligible => "not_eligible",
             Self::Cap => "cap",
             Self::Cooldown => "cooldown",
+            Self::Unchanged => "unchanged",
             Self::Other => "other",
         }
     }
@@ -309,22 +405,276 @@ pub struct ReleaseRequest {
     pub host_id: String,
     pub assignment_id: String,
     pub outcome: String,
+    /// What the item looked like after a no-progress run (#16722): stored on
+    /// the no-progress hold, so a later claim with equal inputs is refused
+    /// `unchanged`. Absent from an older worker and on a progress or
+    /// environment release; the hold is then time-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<InputFingerprint>,
+    /// The step kind of the run ([`ClaimRequest::kind`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// Why a park ended (#14047). The captain's fast-fail streak and park order
+/// end on either; its no-progress hold ends only on an operator's clear.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParkEndCause {
+    /// The quarantine's TTL ran out, or the ordered worker made no park. The
+    /// no-progress ladder stands: it is the fleet's backoff for an item that
+    /// keeps failing, and an automatic release must not defeat it. The
+    /// default, so a worker that names no cause never lifts a hold.
+    #[default]
+    Expired,
+    /// An operator ran `loom-daemon quarantine clear`: an explicit override
+    /// that also lifts the item's no-progress hold, for every step.
+    Cleared,
 }
 
 /// `POST /v1/park_ended`: the park of `(repo, item)` ended on this host (its
 /// quarantine TTL ran out, or an operator cleared it), or the captain ordered
 /// one and this host made none (#13919). The captain forgets the item's
-/// fast-fail streak and stops refusing claims for it. Names an item, not an
-/// assignment: the park outlives the step whose release ordered it. The
-/// answer's `known` says whether there was a streak to forget. An older
-/// captain answers `404`, which the worker treats like any failed call.
+/// fast-fail streak and stops refusing claims for it; an operator's clear
+/// (`cause: cleared`) also lifts its no-progress hold (#14047). Names an
+/// item, not an assignment: the park outlives the step whose release ordered
+/// it. The answer's `known` says whether there was a streak or hold to
+/// forget. An older captain answers `404`, which the worker treats like any
+/// failed call; it also ignores `cause`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParkEndedRequest {
     pub host_id: String,
     /// `owner/name`.
     pub repo: String,
     pub item: u64,
+    /// Why the park ended; absent means [`ParkEndCause::Expired`].
+    #[serde(default)]
+    pub cause: ParkEndCause,
 }
+
+/// `POST /v1/filing-lock`: "may I run an issue-filing burst?" (#13918). The
+/// captain hosts the one fleet-wide filing slot. `holder` is an id the caller
+/// makes up (one per burst): asking again with the same `holder` refreshes the
+/// grant's TTL, and only the same `holder` may release it. `label` says what
+/// is being filed, for the captain's log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilingLockRequest {
+    pub host_id: String,
+    pub holder: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// The answer to a filing-lock request: `{granted: true, ttl_s}` or
+/// `{granted: false, held_by, retry_after_s}`. A refusal is an answer (HTTP
+/// 200), never a failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilingLockResponse {
+    pub server_epoch: String,
+    pub granted: bool,
+    /// Seconds the grant lives without a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u64>,
+    /// The host holding the slot, on a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    /// Seconds before asking again is worthwhile, on a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+}
+
+/// `POST /v1/filing-unlock`: the burst ended (#13918). Holder-scoped: a no-op
+/// unless `host_id` and `holder` are those of the grant. Answered with an
+/// [`AckResponse`] whose `known` says whether the slot was freed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilingUnlockRequest {
+    pub host_id: String,
+    pub holder: String,
+}
+
+/// `POST /v1/tokens-refresh`: "run your token-pool probe now" (#13943, part
+/// 3 of #13893). Sent by `loom-daemon tokens refresh --fleet` after an
+/// operator buys account resets, so the fleet learns of them at the next
+/// heartbeat instead of at the captain's next scheduled probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokensRefreshRequest {
+    pub host_id: String,
+}
+
+/// The refresh answer: the probe the captain ran (or joined), not a mere
+/// acceptance — `probed_at` is the probe instant the fleet's snapshots
+/// carry after their next heartbeat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokensRefreshResponse {
+    pub server_epoch: String,
+    /// When the probe the captain ran measured the pool (its fresh
+    /// `.ranking` mtime, the same freshness fact the heartbeat snapshot
+    /// publishes). `None` when the probe succeeded but its result could not
+    /// be read back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed_at: Option<DateTime<Utc>>,
+    /// `true` when a probe was already running when this request arrived
+    /// and this request joined it: no second probe was started.
+    pub coalesced: bool,
+    /// Why the probe failed, when it ran and failed. The request itself was
+    /// served — a failed probe is the probe's outcome, not a protocol
+    /// error, so it rides the answer instead of an HTTP error status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What a host saw on a pooled API key (#16596, part of #16563). The two
+/// failures are the automatic marks the pool's writers record locally
+/// (`api_keys_pool::classify::Classification`); `recovered` is the explicit
+/// success that clears them, which a scope missing from a report never is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMarkKind {
+    /// The provider-side allowance is used up, until `resets_at`.
+    Exhausted,
+    /// A transient rate or concurrency ceiling, until `resets_at`.
+    RateLimited,
+    /// A request on this exact scope succeeded: the key is usable again.
+    Recovered,
+}
+
+impl KeyMarkKind {
+    /// How strongly one observation of an identical `observed_at` and
+    /// deadline asserts itself: the exchange's last tie-break, so two such
+    /// observations are never decided by which arrived first. A recovery
+    /// asserts least, an exhaustion most.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Recovered => 0,
+            Self::RateLimited => 1,
+            Self::Exhausted => 2,
+        }
+    }
+}
+
+/// One scoped observation of a pooled API key, as a roster host reports it
+/// (#16596): the key, what was seen, when it was seen and — for a failure —
+/// when it ends. Exactly the facts the next host needs to skip or retry the
+/// key. Never a credential, a free-text reason or an upstream response body:
+/// those stay in the reporter's local `api_keys_pool::bad_marks::BadMark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyObservation {
+    /// The pool provider (`zai`, `openai`, …): a slug.
+    pub provider: String,
+    /// The registered account's label — its file stem in the pool: a slug.
+    pub account: String,
+    /// The model class the observation is scoped to, normalized
+    /// (`glm-5.3-flash`). Absent: account-wide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_class: Option<String>,
+    pub kind: KeyMarkKind,
+    /// Absolute Unix seconds after which the key is selectable again.
+    /// Present on a failure, whatever route it takes to get here: a retry
+    /// carries the same instant. Absent on a recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    /// When the reporter saw the provider's answer, Unix seconds. Orders the
+    /// observations of one scope across the fleet by what they claim, not by
+    /// when they arrive, so a delayed or repeated delivery keeps its place.
+    pub observed_at: u64,
+}
+
+/// The most observations one report carries.
+pub const MAX_OBSERVATIONS_PER_REPORT: usize = 64;
+
+/// `POST /v1/key-marks`: `host` reports what it saw of pooled keys. Each
+/// observation is applied to its own scope or dropped on its own; a report
+/// is refused whole (`400`) when any observation is malformed, so a refused
+/// write changes nothing. An empty `observations` is a valid no-op: dropping
+/// a scope from a report is never evidence that it recovered — only an
+/// explicit [`KeyMarkKind::Recovered`] observation is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksRequest {
+    pub host_id: String,
+    #[serde(default)]
+    pub observations: Vec<KeyObservation>,
+}
+
+/// A report's answer. `accepted` counts the observations that became their
+/// scope's latest record — readable by every other host from the moment this
+/// answer is written — and `discarded` the rest: superseded by the scope's
+/// record or a duplicate of it, lapsed, or outside the exchange's time
+/// bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksResponse {
+    pub server_epoch: String,
+    pub accepted: u32,
+    pub discarded: u32,
+}
+
+/// `POST /v1/key-marks-read`: the fleet's observations, on demand — read by
+/// a host before it chooses a key, not waited for on a heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksReadRequest {
+    pub host_id: String,
+}
+
+/// One observation as the captain holds it: what was reported, and by which
+/// roster host — the verified caller, never a name the body carried. The
+/// `observed_at` and `reported_by` are what a reporter needs to reconcile
+/// its own local mark after a peer's recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedObservation {
+    pub provider: String,
+    pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_class: Option<String>,
+    pub kind: KeyMarkKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    pub observed_at: u64,
+    /// The roster host that reported it.
+    pub reported_by: String,
+}
+
+impl ReportedObservation {
+    /// `observation`, reported by `host`.
+    #[must_use]
+    pub fn new(observation: KeyObservation, reported_by: String) -> Self {
+        Self {
+            provider: observation.provider,
+            account: observation.account,
+            model_class: observation.model_class,
+            kind: observation.kind,
+            resets_at: observation.resets_at,
+            observed_at: observation.observed_at,
+            reported_by,
+        }
+    }
+
+    /// The observation without its reporter.
+    #[must_use]
+    pub fn observation(&self) -> KeyObservation {
+        KeyObservation {
+            provider: self.provider.clone(),
+            account: self.account.clone(),
+            model_class: self.model_class.clone(),
+            kind: self.kind,
+            resets_at: self.resets_at,
+            observed_at: self.observed_at,
+        }
+    }
+}
+
+/// The read's answer: every live observation, sorted by scope. An empty
+/// `observations` is an answer, not an error: nothing is marked. An older
+/// captain answers `404` instead, which a client reads as
+/// [`super::client::CallError::Status`], never as an empty fleet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksReadResponse {
+    pub server_epoch: String,
+    #[serde(default)]
+    pub observations: Vec<ReportedObservation>,
+}
+
+/// The longest `holder` the captain accepts.
+pub const MAX_HOLDER_LEN: usize = 128;
 
 /// `POST /v1/next`: "this host has `free_slots` free; what should it run?"
 /// Sent when capacity becomes available, never on a fixed period (#12817).
@@ -411,6 +761,83 @@ mod tests {
         assert_eq!(serde_json::to_value(&req).unwrap(), wire);
     }
 
+    /// #13942: the snapshot rides the heartbeat answer as an optional field.
+    /// An old captain omits it (this build's writer with `None` does too), so
+    /// an old worker sees exactly the body it always did.
+    #[test]
+    fn a_heartbeat_answer_without_the_probe_field_is_the_old_contract() {
+        let resp: HeartbeatResponse =
+            serde_json::from_value(json!({"server_epoch": "e1", "grace": false})).unwrap();
+        assert_eq!(resp.token_probe, None);
+        let none = serde_json::to_value(&HeartbeatResponse {
+            server_epoch: "e1".into(),
+            grace: false,
+            token_probe: None,
+            codex_holds: None,
+        })
+        .unwrap();
+        assert_eq!(none, json!({"server_epoch": "e1", "grace": false}));
+    }
+
+    /// #13942: a worker of this build reads the captain's snapshot back
+    /// byte-for-byte, and a *newer* captain's unknown fields do not break it.
+    #[test]
+    fn the_probe_snapshot_round_trips_and_survives_unknown_fields() {
+        let snapshot = crate::tokens_pool::fleet_probe::TokenProbeSnapshot {
+            probed_at: "2026-11-18T12:00:00Z".parse().unwrap(),
+            accounts: vec![
+                crate::tokens_pool::fleet_probe::TokenProbeAccount {
+                    name: "agent-1".into(),
+                    status: "available".into(),
+                    util_5h: Some(0.42),
+                    limit_reset: None,
+                },
+                crate::tokens_pool::fleet_probe::TokenProbeAccount {
+                    name: "agent-2".into(),
+                    status: "exhausted".into(),
+                    util_5h: None,
+                    limit_reset: Some("2026-11-20T03:00:00Z".into()),
+                },
+            ],
+        };
+        let wire = serde_json::to_value(&HeartbeatResponse {
+            server_epoch: "e1".into(),
+            grace: false,
+            token_probe: Some(snapshot.clone()),
+            codex_holds: None,
+        })
+        .unwrap();
+        assert_eq!(
+            wire["token_probe"]["accounts"][1],
+            json!({"name": "agent-2", "status": "exhausted", "limit_reset": "2026-11-20T03:00:00Z"}),
+            "absent optional fields stay off the wire"
+        );
+        let richer = serde_json::from_value::<HeartbeatResponse>(serde_json::json!({
+            "server_epoch": "e1",
+            "grace": false,
+            "token_probe": wire["token_probe"],
+            "codex_holds": [
+                {"name": "agent-9", "reason": "plan_exhausted", "cooldown_until": 1_800_000_000}
+            ],
+            "next_field": "unknown to this build"
+        }))
+        .unwrap();
+        assert_eq!(richer.token_probe.as_ref(), Some(&snapshot));
+        assert!(!richer.grace);
+        // #15091: the fleet's holds ride the same optional-field contract.
+        assert_eq!(
+            richer.codex_holds.as_deref(),
+            Some(
+                &[crate::tokens_pool::health::CodexAccountHold {
+                    name: "agent-9".into(),
+                    reason: "plan_exhausted".into(),
+                    cooldown_until: 1_800_000_000,
+                    learned_at: None,
+                }][..]
+            )
+        );
+    }
+
     #[test]
     fn a_grant_and_a_refusal_serialise_only_their_own_half() {
         let grant = serde_json::to_value(ClaimResponse::granted("e1", "a-9".into(), 1200)).unwrap();
@@ -440,6 +867,7 @@ mod tests {
             RefusalReason::NotEligible,
             RefusalReason::Cap,
             RefusalReason::Cooldown,
+            RefusalReason::Unchanged,
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
         }
@@ -505,6 +933,108 @@ mod tests {
     }
 
     #[test]
+    fn filing_lock_round_trips_and_a_refusal_serialises_only_its_half() {
+        let req: FilingLockRequest =
+            serde_json::from_value(json!({"host_id": "h", "holder": "x-1", "extra": 1})).unwrap();
+        assert_eq!(req.label, "", "label is optional");
+        let grant = FilingLockResponse {
+            server_epoch: "e".into(),
+            granted: true,
+            ttl_s: Some(60),
+            held_by: None,
+            retry_after_s: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&grant).unwrap(),
+            json!({"server_epoch": "e", "granted": true, "ttl_s": 60})
+        );
+        let held: FilingLockResponse = serde_json::from_value(
+            json!({"server_epoch": "e", "granted": false, "held_by": "b", "retry_after_s": 2}),
+        )
+        .unwrap();
+        assert!(!held.granted && held.ttl_s.is_none());
+        assert!(PATHS.contains(&FILING_LOCK_PATH) && PATHS.contains(&FILING_UNLOCK_PATH));
+    }
+
+    /// #16722: the fingerprint and kind are additive both ways. An old
+    /// worker's claim and release read as time-only; a new worker's
+    /// round-trip; an old captain (the pre-#16722 shape) reads a new
+    /// worker's request.
+    #[test]
+    fn fingerprint_and_kind_are_optional_both_ways() {
+        let old_claim = json!({"host_id": "h", "repo": "a/b", "item": 1, "step": "judge"});
+        let req: ClaimRequest = serde_json::from_value(old_claim.clone()).unwrap();
+        assert_eq!((req.fingerprint.clone(), req.kind.clone()), (None, None));
+        assert_eq!(serde_json::to_value(&req).unwrap(), old_claim);
+        let old_release = json!({"host_id": "h", "assignment_id": "a-1", "outcome": "noop"});
+        let rel: ReleaseRequest = serde_json::from_value(old_release.clone()).unwrap();
+        assert_eq!((rel.fingerprint.clone(), rel.kind.clone()), (None, None));
+        assert_eq!(serde_json::to_value(&rel).unwrap(), old_release);
+
+        let fp = InputFingerprint {
+            head: Some("abc".into()),
+            labels: Some("l0:x".into()),
+            ..InputFingerprint::default()
+        };
+        let new_claim = ClaimRequest {
+            fingerprint: Some(fp.clone()),
+            kind: Some("champion_hold_reevaluate".into()),
+            ..req
+        };
+        let wire = serde_json::to_value(&new_claim).unwrap();
+        assert_eq!(wire["kind"], "champion_hold_reevaluate");
+        assert_eq!(wire["fingerprint"], json!({"head": "abc", "labels": "l0:x"}));
+        assert_eq!(serde_json::from_value::<ClaimRequest>(wire.clone()).unwrap(), new_claim);
+        let new_release = ReleaseRequest {
+            fingerprint: Some(fp),
+            kind: Some("judge".into()),
+            ..rel
+        };
+        let rwire = serde_json::to_value(&new_release).unwrap();
+        assert_eq!(serde_json::from_value::<ReleaseRequest>(rwire.clone()).unwrap(), new_release);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldCaptainClaim {
+            host_id: String,
+            repo: String,
+            item: u64,
+            step: String,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldCaptainRelease {
+            host_id: String,
+            assignment_id: String,
+            outcome: String,
+        }
+        assert_eq!(
+            serde_json::from_value::<OldCaptainClaim>(wire)
+                .unwrap()
+                .item,
+            1
+        );
+        assert_eq!(
+            serde_json::from_value::<OldCaptainRelease>(rwire)
+                .unwrap()
+                .outcome,
+            "noop"
+        );
+        // An old worker reads the new refusal as `other`, and still refuses.
+        #[derive(Deserialize, PartialEq, Debug)]
+        #[serde(rename_all = "snake_case")]
+        enum OldReason {
+            Held,
+            Cooldown,
+            #[serde(other)]
+            Other,
+        }
+        let r: OldReason =
+            serde_json::from_value(json!(RefusalReason::Unchanged.as_str())).unwrap();
+        assert_eq!(r, OldReason::Other);
+    }
+
+    #[test]
     fn readers_ignore_unknown_fields() {
         let req: ClaimRequest = serde_json::from_value(json!({
             "host_id": "h", "repo": "a/b", "item": 1, "step": "builder", "seed": 4
@@ -513,5 +1043,114 @@ mod tests {
         assert_eq!(req.item, 1);
         let ack: AckResponse = serde_json::from_value(json!({"server_epoch": "e"})).unwrap();
         assert!(!ack.known);
+    }
+
+    /// #16596: an observation carries exactly the facts the fleet needs —
+    /// never the local mark's free-text reason — and an account-wide or a
+    /// recovered one omits what it does not have.
+    #[test]
+    fn a_key_observation_round_trips_the_contract_shape() {
+        let wire = json!({
+            "provider": "zai",
+            "account": "agent-7",
+            "model_class": "glm-5.3-flash",
+            "kind": "rate_limited",
+            "resets_at": 1_800_000_000,
+            "observed_at": 1_799_999_940
+        });
+        let obs: KeyObservation = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(obs.kind, KeyMarkKind::RateLimited);
+        assert_eq!(serde_json::to_value(&obs).unwrap(), wire);
+
+        let wide = json!({
+            "provider": "zai",
+            "account": "agent-7",
+            "kind": "recovered",
+            "observed_at": 1_800_000_100
+        });
+        let obs: KeyObservation = serde_json::from_value(wide.clone()).unwrap();
+        assert_eq!((obs.model_class.as_deref(), obs.resets_at), (None, None));
+        assert_eq!(serde_json::to_value(&obs).unwrap(), wide);
+        assert!(!wire.to_string().contains("reason"), "the wire carries no free text");
+    }
+
+    #[test]
+    fn every_key_mark_kind_serialises_to_its_token_and_an_unknown_one_is_refused() {
+        for (kind, token) in [
+            (KeyMarkKind::Exhausted, "exhausted"),
+            (KeyMarkKind::RateLimited, "rate_limited"),
+            (KeyMarkKind::Recovered, "recovered"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(token));
+            assert_eq!(serde_json::from_value::<KeyMarkKind>(json!(token)).unwrap(), kind);
+        }
+        assert!(serde_json::from_value::<KeyMarkKind>(json!("quota_nuked")).is_err());
+        assert!(KeyMarkKind::Recovered.rank() < KeyMarkKind::RateLimited.rank());
+        assert!(KeyMarkKind::RateLimited.rank() < KeyMarkKind::Exhausted.rank());
+    }
+
+    #[test]
+    fn a_report_and_its_answer_serialise_only_their_fields() {
+        let req: KeyMarksRequest =
+            serde_json::from_value(json!({"host_id": "worker-a", "observations": []})).unwrap();
+        assert!(req.observations.is_empty());
+        let bare: KeyMarksRequest = serde_json::from_value(json!({"host_id": "worker-a"})).unwrap();
+        assert!(bare.observations.is_empty(), "observations is optional");
+        let answer = KeyMarksResponse {
+            server_epoch: "e1".into(),
+            accepted: 2,
+            discarded: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            json!({"server_epoch": "e1", "accepted": 2, "discarded": 1})
+        );
+        let zero: KeyMarksResponse =
+            serde_json::from_value(json!({"server_epoch": "e1", "accepted": 0, "discarded": 0}))
+                .unwrap();
+        assert_eq!((zero.accepted, zero.discarded), (0, 0));
+    }
+
+    /// A read names the verified reporter and carries the order a reporter
+    /// needs to reconcile its local mark; zero observations is a well-formed
+    /// answer, never a `404`.
+    #[test]
+    fn a_read_names_the_reporter_and_an_empty_fleet_is_an_answer() {
+        let record = ReportedObservation::new(
+            KeyObservation {
+                provider: "zai".into(),
+                account: "agent-7".into(),
+                model_class: None,
+                kind: KeyMarkKind::Exhausted,
+                resets_at: Some(1_800_003_600),
+                observed_at: 1_800_000_000,
+            },
+            "worker-b".into(),
+        );
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "provider": "zai",
+                "account": "agent-7",
+                "kind": "exhausted",
+                "resets_at": 1_800_003_600,
+                "observed_at": 1_800_000_000,
+                "reported_by": "worker-b"
+            })
+        );
+        assert_eq!(serde_json::from_value::<ReportedObservation>(wire.clone()).unwrap(), record);
+        let empty = KeyMarksReadResponse {
+            server_epoch: "e1".into(),
+            observations: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            json!({"server_epoch": "e1", "observations": []})
+        );
+        let read: KeyMarksReadResponse =
+            serde_json::from_value(json!({"server_epoch": "e1"})).unwrap();
+        assert!(read.observations.is_empty());
+        assert!(PATHS.contains(&KEY_MARKS_PATH) && PATHS.contains(&KEY_MARKS_READ_PATH));
     }
 }

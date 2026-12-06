@@ -18,6 +18,11 @@
 //! | bad credentials / 401 | `(app, owner, all)` | now + 300 s |
 //! | coverage (403/404) | `(app, owner/repo)` | now + 3600 s (unchanged) |
 //!
+//! A scoped withdrawal's WARN names what the refusal said — `http=403
+//! evidence=text` ([`scoped_note`], [`Evidence`]) — so a header-less refusal
+//! (its call did not `--include` the response: `remaining=- reset=-`) is
+//! attributable from the log alone, not presumed a non-quota refusal (#15924).
+//!
 //! The App-wide [`forge_read_pool::withdraw`] stays for mint and key failures
 //! ([`super::withdraw_reader`]).
 //!
@@ -95,6 +100,14 @@ pub enum Failure {
         /// is GitHub saying the bucket still has budget, so the refusal is
         /// not an empty pool and is not held until the pool's reset.
         remaining: Option<u64>,
+        /// The CLI reported an explicit primary GraphQL exhaustion diagnostic.
+        graphql_primary_message: bool,
+        /// The refusal's HTTP status: the parsed response's, else the one
+        /// `gh` printed as `HTTP <nnn>` on stderr (a call without
+        /// `--include` has no parsed response). Logged with the withdrawal.
+        http_status: Option<u16>,
+        /// Which classifier branch made this refusal a rate limit.
+        evidence: Evidence,
     },
     /// The reader's token was refused (401, bad credentials).
     Credential,
@@ -107,8 +120,68 @@ pub enum Failure {
     CoverageUnproven,
 }
 
+/// What made a refusal a rate limit ([`classify_failure_in`]), logged with
+/// the withdrawal so the next occurrence is attributable from the log alone
+/// (#15924). A call that did not `--include` its response is refused
+/// header-less (`remaining=- reset=-`): then only its text can say, which is
+/// still GitHub saying so — `gh: API rate limit exceeded … (HTTP 403)` — not
+/// a 404, a permissions refusal or a 5xx, none of which matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// A 403 whose own headers report `x-ratelimit-remaining: 0`.
+    Exhausted403,
+    /// HTTP 429 (the parsed status, or `gh`'s `HTTP 429`).
+    Status429,
+    /// A secondary (abuse/concurrency) limit: its text, or a `Retry-After`
+    /// on a 403/429.
+    Secondary,
+    /// The stderr names a rate limit and nothing stronger matched.
+    Text,
+    /// The response body names a rate limit and neither the status, the
+    /// headers nor the stderr did: said by the installation snapshot's own
+    /// check (`reader_failure`), not by `classify_failure_in`.
+    Body,
+    /// Constructed, not classified (the legacy classifier, a caller that
+    /// rebuilt the failure from an already-classified error).
+    Unattributed,
+}
+
+impl Evidence {
+    /// The WARN's `evidence=` value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exhausted403 => "403-exhausted",
+            Self::Status429 => "429",
+            Self::Secondary => "secondary",
+            Self::Text => "text",
+            Self::Body => "body",
+            Self::Unattributed => "unattributed",
+        }
+    }
+}
+
 impl Failure {
-    /// A primary rate limit of `resource` with no reset known.
+    /// Positively classified primary GraphQL exhaustion with no reported headroom.
+    pub(crate) fn is_primary_graphql(self) -> bool {
+        match self {
+            Self::RateLimited {
+                resource: Resource::Graphql,
+                secondary: false,
+                retry_after: None,
+                remaining,
+                graphql_primary_message,
+                ..
+            } => match remaining {
+                Some(n) => n == 0,
+                None => graphql_primary_message,
+            },
+            _ => false,
+        }
+    }
+
+    /// A primary rate limit of `resource` with no reset known, as the legacy
+    /// classifier reports one: no status, no attributed branch.
     #[must_use]
     pub fn rate_limited(resource: Resource) -> Self {
         Self::RateLimited {
@@ -117,6 +190,9 @@ impl Failure {
             secondary: false,
             retry_after: None,
             remaining: None,
+            graphql_primary_message: false,
+            http_status: None,
+            evidence: Evidence::Unattributed,
         }
     }
 
@@ -140,12 +216,48 @@ impl Failure {
                 secondary,
                 retry_after,
                 remaining,
+                graphql_primary_message,
+                http_status,
+                evidence,
             } => Self::RateLimited {
                 resource,
                 reset,
                 secondary,
                 retry_after,
                 remaining,
+                graphql_primary_message,
+                http_status,
+                evidence,
+            },
+            other => other,
+        }
+    }
+
+    /// The same rate limit, attributed to `http_status` and the `evidence`
+    /// that made it one, for a caller that classified the refusal itself
+    /// rather than through [`classify_failure_in`] (#15932): the status is
+    /// known to such a caller, and a WARN printing it as `-` sends the next
+    /// operator looking for a diagnosis the refusal already gave.
+    #[must_use]
+    pub fn attributed(self, http_status: Option<u16>, evidence: Evidence) -> Self {
+        match self {
+            Self::RateLimited {
+                resource,
+                reset,
+                secondary,
+                retry_after,
+                remaining,
+                graphql_primary_message,
+                ..
+            } => Self::RateLimited {
+                resource,
+                reset,
+                secondary,
+                retry_after,
+                remaining,
+                graphql_primary_message,
+                http_status,
+                evidence,
             },
             other => other,
         }
@@ -216,6 +328,22 @@ pub fn classify_failure_in(
     let secondary = crate::rate_limit_breaker::evidence::is_secondary_limit(stderr)
         || (matches!(http_status, Some(403 | 429)) && retry_after.is_some());
     let exhausted_403 = http_status == Some(403) && headers.is_some_and(|h| h.remaining == Some(0));
+    // Which branch said so (#15924), the one the plan acts on first: a
+    // refusal is attributable from the withdrawal's WARN alone, and `Text`
+    // means only the stderr said so — the header-less `gh api` case. The
+    // classification below still reads the parsed status alone, as before.
+    let evidence = if secondary {
+        Evidence::Secondary
+    } else if exhausted_403 {
+        Evidence::Exhausted403
+    } else if http_status == Some(429) || s.contains("http 429") {
+        Evidence::Status429
+    } else {
+        Evidence::Text
+    };
+    // A call without `--include` prints no response to parse; `gh` still
+    // names the status on stderr.
+    let seen_status = http_status.or_else(|| crate::forge_gateway::outage::http_status_in(stderr));
     // Rate limits come as 403 or 429 with a telling message, so check them
     // before the status: a rate-limited 403 is not coverage.
     if secondary
@@ -244,6 +372,14 @@ pub fn classify_failure_in(
             secondary,
             retry_after,
             remaining: headers.and_then(|h| h.remaining),
+            graphql_primary_message: s.lines().any(|line| {
+                let line = line.trim_start();
+                let line = line.strip_prefix("gh: ").unwrap_or(line);
+                line.starts_with("graphql: api rate limit already exceeded")
+                    || line.starts_with("graphql: api rate limit exceeded")
+            }),
+            http_status: seen_status,
+            evidence,
         });
     }
     if credential {
@@ -474,12 +610,90 @@ pub fn withdraw_after_in(
     probe: ProbeReset<'_>,
 ) -> Withdrawal {
     let plan = plan_withdrawal(owner_repo, failure, now, mode, app_id, probe);
-    apply(app_id, owner_repo, failure, &plan, why);
+    apply(app_id, owner_repo, failure, &plan, why, now);
     plan
 }
 
+/// The book's source for reader `app_id`'s `(owner, resource)` bucket, when
+/// it holds a believed reading at `now`.
+fn book_source(
+    app_id: &str,
+    owner: &str,
+    resource: Resource,
+    now: SystemTime,
+) -> Option<&'static str> {
+    let account = crate::observability::ops::ratelimit::app_account_label(app_id);
+    forge_bucket_book::reading(&BucketKey::new(&account, owner, resource), epoch_secs(now))
+        .map(|r| r.source.as_str())
+}
+
+/// What a scoped withdrawal's WARN says between its parentheses: the end's
+/// source, the `remaining`/`reset` the refusal reported, and — so the next
+/// occurrence is attributable from the log alone (#15924) — for a rate
+/// limit, the refusal's HTTP status and the classifier branch that matched
+/// (`http=403 evidence=text`). `remaining=- reset=-` only means the call did
+/// not `--include` its response; `evidence=text` says GitHub's own message
+/// named the rate limit.
+///
+/// An end "from probe" names where the book's empty reading came from
+/// (`probe (book=refusal)`): the on-demand probe runs at most once a minute
+/// per `(app, owner)` ([`forge_bucket_book::PROBE_ONE_INTERVAL_SECS`]), so a
+/// second header-less refusal in that minute reads whatever the book already
+/// held — a probe's reading, a response header's, or an earlier refusal's
+/// mark — and the label alone did not say which.
+#[must_use]
+pub fn scoped_note(
+    app_id: &str,
+    failure: Failure,
+    owner: &str,
+    source: ResetSource,
+    secondary: bool,
+    now: SystemTime,
+) -> String {
+    let mut end = source.as_str().to_string();
+    if source == ResetSource::Probe {
+        if let Failure::RateLimited { resource, .. } = failure {
+            if let Some(from) = book_source(app_id, owner, resource, now) {
+                end.push_str(&format!(" (book={from})"));
+            }
+        }
+    }
+    if secondary {
+        end.push_str(", secondary limit");
+    }
+    let (remaining, reset) = match failure {
+        Failure::RateLimited {
+            remaining, reset, ..
+        } => (
+            remaining.map_or_else(|| "-".to_string(), |n| n.to_string()),
+            reset.map_or_else(|| "-".to_string(), |t| epoch_secs(t).to_string()),
+        ),
+        _ => ("-".to_string(), "-".to_string()),
+    };
+    let refusal = match failure {
+        Failure::RateLimited {
+            http_status,
+            evidence,
+            ..
+        } => format!(
+            "; http={} evidence={}",
+            http_status.map_or_else(|| "-".to_string(), |s| s.to_string()),
+            evidence.as_str()
+        ),
+        _ => String::new(),
+    };
+    format!("end from {end}; refusal reported remaining={remaining} reset={reset}{refusal}")
+}
+
 /// Record `plan` in the routing tables, log it, and export it.
-fn apply(app_id: &str, owner_repo: &str, failure: Failure, plan: &Withdrawal, why: &str) {
+fn apply(
+    app_id: &str,
+    owner_repo: &str,
+    failure: Failure,
+    plan: &Withdrawal,
+    why: &str,
+    now: SystemTime,
+) {
     let secs = |until: &SystemTime| {
         until
             .duration_since(SystemTime::now())
@@ -505,28 +719,19 @@ fn apply(app_id: &str, owner_repo: &str, failure: Failure, plan: &Withdrawal, wh
             // A rate limit (primary or secondary) is a budget withdrawal: the
             // one cause W4-C may shed a deferrable read on. A refused
             // credential is not — those reads still fall back to the writer.
-            let held = if matches!(failure, Failure::RateLimited { .. }) {
+            let held = if failure.is_primary_graphql() {
+                forge_read_pool::withdraw_primary_graphql_until(app_id, owner, *until, now)
+            } else if matches!(failure, Failure::RateLimited { .. }) {
                 forge_read_pool::withdraw_scoped_budget_until(app_id, owner, *scope, *until)
             } else {
                 forge_read_pool::withdraw_scoped_until(app_id, owner, *scope, *until)
             };
-            let (seen_remaining, seen_reset) = match failure {
-                Failure::RateLimited {
-                    remaining, reset, ..
-                } => (
-                    remaining.map_or_else(|| "-".to_string(), |n| n.to_string()),
-                    reset.map_or_else(|| "-".to_string(), |t| epoch_secs(t).to_string()),
-                ),
-                _ => ("-".to_string(), "-".to_string()),
-            };
             log::warn!(
                 "forge_identity: reader app {app_id} withdrawn from {owner} {} for {}s \
-                 (end from {}{}; refusal reported remaining={seen_remaining} \
-                 reset={seen_reset}; {why}); its other owners and resources keep serving — W4-A",
+                 ({}; {why}); its other owners and resources keep serving — W4-A",
                 scope.as_str(),
                 secs(&held),
-                source.as_str(),
-                if *secondary { ", secondary limit" } else { "" },
+                scoped_note(app_id, failure, owner, *source, *secondary, now),
             );
             if let (
                 Failure::RateLimited {
@@ -539,9 +744,13 @@ fn apply(app_id: &str, owner_repo: &str, failure: Failure, plan: &Withdrawal, wh
             ) = (failure, source)
             {
                 let account = crate::observability::ops::ratelimit::app_account_label(app_id);
-                forge_bucket_book::mark_exhausted(
+                // Book at the refusal's own observation instant (#14881): a
+                // fresh wall clock can be newer than a positive reading seen
+                // after the refusal and would let the older refusal erase it.
+                forge_bucket_book::mark_exhausted_at(
                     BucketKey::new(&account, owner, resource),
                     epoch_secs(reset),
+                    epoch_secs(now),
                 );
             }
             export(app_id, owner, scope.as_str(), held, *source, *secondary);

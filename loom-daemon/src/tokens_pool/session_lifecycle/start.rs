@@ -1,7 +1,7 @@
 //! The start paths of `SessionLifecycle`: the shared `start_inner`, and the
 //! session reconciler's hold-respecting `start_unless_held`, which closes its
-//! race with an operator `stop` (issues #10453, #10661). A child module for
-//! the file-size ratchet (#7711).
+//! race with an operator `stop` (issues #10453, #10661). A child module of
+//! `session_lifecycle` (#7711).
 //!
 //! # Why the hold is checked again after `docker start`/`run` returns
 //!
@@ -115,6 +115,14 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
                 if is_held() {
                     return Err(session_hold::OperatorHeld.into());
                 }
+                // The configured override image is bundle-verified before
+                // anything is created from it (issue #14019); a refusal
+                // leaves any existing state untouched.
+                super::session_image::verify_configured_image(
+                    self.session_config.as_ref(),
+                    &self.image,
+                    &self.runner,
+                )?;
                 ensure_profile_controls(&profile)?;
                 self.runner.create(
                     &container,
@@ -122,6 +130,7 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
                     &profile,
                     &requested_workspace,
                     &self.workspace,
+                    super::session_image::configured_extra_mounts(self.session_config.as_ref()),
                 )?;
                 self.recheck_hold_after_start(name, &container, held)?;
             }

@@ -2,7 +2,7 @@
 //! workspaces only: a small synthetic `defaults/` per case, plus guards that
 //! read the real templates and retired list.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -14,7 +14,6 @@ use super::*;
 use crate::install_compat::{Version, INSTALL_METADATA_PATH};
 
 const META: &str = INSTALL_METADATA_PATH;
-const DATE: &str = "2026-01-02";
 
 fn stamp() -> Stamp {
     Stamp {
@@ -64,17 +63,14 @@ fn fake_defaults(root: &Path) -> PathBuf {
     d
 }
 
+/// A guide template in the shipped shape (#16398): no placeholder, link
+/// targets already relative to `.loom/`, so the installed file is the
+/// template byte for byte.
 fn guide_template(name: &str, rev: u32) -> String {
     format!(
-        "# {name} guide rev {rev}\n\n**Installation Date**: {{{{INSTALL_DATE}}}}\n\n\
-         See [docs](.loom/docs/x.md).\n\nLast updated: {{{{INSTALL_DATE}}}}\n"
+        "# {name} guide rev {rev}\n\nSee [docs](docs/x.md) and \
+         [config](../.github/CONFIGURATION.md).\n"
     )
-}
-
-fn rendered_guide(name: &str, rev: u32, date: &str) -> String {
-    guide_template(name, rev)
-        .replace("{{INSTALL_DATE}}", date)
-        .replace("](.loom/", "](")
 }
 
 fn generated_skill(defaults: &Path, name: &str) -> String {
@@ -112,12 +108,17 @@ fn current_workspace(root: &Path, defaults: &Path) -> PathBuf {
     ] {
         write(&ws.join(rel), &read(&defaults.join(rel)));
     }
-    write(&ws.join(".loom/CLAUDE.md"), &rendered_guide("claude", 1, DATE));
-    write(&ws.join(".loom/AGENTS.md"), &rendered_guide("agents", 1, DATE));
+    write(&ws.join(".loom/CLAUDE.md"), &guide_template("claude", 1));
+    write(&ws.join(".loom/AGENTS.md"), &guide_template("agents", 1));
+    // The root package.json stub must exist BEFORE the .gitignore refresh:
+    // the stub's presence is what adds the #13898 pnpm-artifact entries to
+    // the managed block, so seeding it after would leave the fixture's block
+    // one refresh behind (the same ordering `initialize_workspace_with_mode`
+    // guarantees on a real install).
+    write(&ws.join("package.json"), "{\"name\": \"loom-workspace\", \"version\": \"1\"}\n");
     crate::init::update_gitignore(&ws).unwrap();
     // Repo-owned files no resync may touch.
     write(&ws.join(".loom/config.json"), "{\"repo\": true}\n");
-    write(&ws.join("package.json"), "{\"name\": \"loom-workspace\", \"version\": \"1\"}\n");
     write(&ws.join("CLAUDE.md"), "**Loom Version**: 0.1\nrepo guide\n");
     write(&ws.join(".gitattributes"), "*.bin binary\n");
     ws
@@ -315,6 +316,105 @@ fn retired_sweep_removes_unrecorded_files_and_respects_pins_and_symlinks() {
     assert!(tmp.path().join("escape.sh").exists());
 }
 
+/// Every `installed_files` entry names a file in the workspace. The list is
+/// deletion evidence (#14012), so an entry with nothing behind it is the
+/// phantom #16132 reports.
+fn assert_every_recorded_file_exists(ws: &Path) {
+    let missing: Vec<String> = installed_files(ws)
+        .into_iter()
+        .filter(|p| !ws.join(p).is_file())
+        .collect();
+    assert!(missing.is_empty(), "installed_files names nothing on disk: {missing:?}");
+}
+
+/// #16132, measured at `origin/main` before any code change. The reported
+/// shape is an `installed_files` entry with no file behind it, for a path on
+/// `.loom-retired.list`. A retired entry can only reach `installed_files`
+/// through `diff.added`, so the payload must ship it, and `apply` writes every
+/// path it records. So the file is installed like any other the payload ships
+/// (`sweep_retired` leaves a shipped path alone: a list that still names an
+/// un-retired file must not delete it on every resync) and the entry has its
+/// file. The daemon's extension produces no phantom.
+#[test]
+fn a_retired_entry_the_payload_also_ships_is_written_and_recorded_together() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    write(&defaults.join("scripts/leftover.sh"), "#!/bin/sh\nleftover\n");
+    write(
+        &defaults.join(RETIRED_LIST),
+        &format!("scripts/leftover.sh\n{}", read(&defaults.join(RETIRED_LIST))),
+    );
+    assert!(!ws.join(".loom/scripts/leftover.sh").exists());
+
+    let p = payload(&defaults);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert_eq!(added, strings(&[".loom/scripts/leftover.sh"]));
+    assert!(changed.is_empty() && removed.is_empty(), "{changed:?} {removed:?}");
+
+    let outcome = resync_workspace_with(&p, &ws).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    assert_eq!(read(&ws.join(".loom/scripts/leftover.sh")), "#!/bin/sh\nleftover\n");
+    assert_eq!(installed_files(&ws), strings(&[".loom/scripts/leftover.sh"]));
+    assert_every_recorded_file_exists(&ws);
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
+/// The shape the consumer repos were actually in (#16132): an earlier release
+/// shipped a file and recorded it, a later one lists it as retired and no
+/// longer ships it. The daemon's resync removes the file AND drops the entry,
+/// so prune and extend agree on the path. (The stale entries the issue saw
+/// were left by `resync-installed.sh` runs before #14012, which deleted the
+/// file and kept the entry.)
+#[test]
+fn a_recorded_retired_file_is_removed_and_its_entry_dropped() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    write(&ws.join(".loom/scripts/old.sh"), "retired, recorded by an earlier release\n");
+    write(
+        &ws.join(META),
+        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": [\".loom/scripts/a.sh\", \
+         \".loom/scripts/old.sh\"]\n}\n",
+    );
+    assert_every_recorded_file_exists(&ws);
+
+    let p = payload(&defaults);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert!(added.is_empty() && changed.is_empty(), "{added:?} {changed:?}");
+    assert_eq!(removed, strings(&[".loom/scripts/old.sh"]));
+
+    let outcome = resync_workspace_with(&p, &ws).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    assert!(!ws.join(".loom/scripts/old.sh").exists());
+    assert_eq!(installed_files(&ws), strings(&[".loom/scripts/a.sh"]));
+    assert_every_recorded_file_exists(&ws);
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
+/// No release ships a path its own retired list names, so the `shipped` guard
+/// in `sweep_retired` is never what keeps a retired file out of a consumer:
+/// the file is simply not in the payload. If this fails, the payload would
+/// install a retired path and record it (the first case above).
+#[test]
+fn the_real_payload_ships_no_retired_path() {
+    let embedded = Payload::embedded().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    write(
+        &ws.join(META),
+        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": []\n}\n",
+    );
+    let diff = materialize_with(&embedded, &ws).unwrap();
+    let list = read(&embedded.defaults().join(RETIRED_LIST));
+    let retired: BTreeSet<String> = retired_entries(&list).filter_map(retired_target).collect();
+    assert!(!retired.is_empty());
+    let shipped_retired: Vec<&String> =
+        diff.added.iter().filter(|p| retired.contains(*p)).collect();
+    assert!(shipped_retired.is_empty(), "{shipped_retired:?}");
+}
+
 #[test]
 fn gitignore_block_is_merged_never_recorded_and_never_created() {
     let tmp = TempDir::new().unwrap();
@@ -449,72 +549,152 @@ fn other_odd_destinations_are_skipped_too() {
     assert_eq!(before, snapshot(&ws));
 }
 
+/// An install made before #16398 still carries a date line and root-relative
+/// links in its guides. The resync brings both up to the template: no skip,
+/// no error, and the file ends as the template byte for byte.
 #[test]
-fn a_guide_with_no_date_is_reported_and_each_skip_is_logged_once_per_repo() {
+fn guides_installed_with_a_date_line_converge_to_the_template() {
     let tmp = TempDir::new().unwrap();
     let defaults = fake_defaults(tmp.path());
     let ws = current_workspace(tmp.path(), &defaults);
-    write(&ws.join(".loom/CLAUDE.md"), "# a guide with no date line\n");
-    let p = payload(&defaults);
-    assert_eq!(skipped_paths(&p, &ws), vec![(".loom/CLAUDE.md".to_string(), false)]);
-    assert_eq!(diff_paths(&p, &ws), empty());
+    let dated = |name: &str| {
+        format!(
+            "# {name} guide rev 1\n\n**Installation Date**: 2025-05-05\n\n\
+             See [docs](.loom/docs/x.md).\n\nLast updated: 2025-05-05\n"
+        )
+    };
+    write(&ws.join(".loom/CLAUDE.md"), &dated("claude"));
+    write(&ws.join(".loom/AGENTS.md"), &dated("agents"));
 
-    // Once per repo and path for the life of the process, however many
-    // ticks (or default-branch commits) stage it again.
-    let (repo_a, repo_b) = (tmp.path().join("a"), tmp.path().join("b"));
-    assert!(first_report(&repo_a, ".loom/CLAUDE.md"));
-    assert!(!first_report(&repo_a, ".loom/CLAUDE.md"));
-    assert!(first_report(&repo_a, ".loom/AGENTS.md"));
-    assert!(first_report(&repo_b, ".loom/CLAUDE.md"));
-    let skipped = materialize_with(&p, &ws).unwrap().skipped_surfaces;
-    log_skipped_once(&repo_a, &skipped);
-    assert!(!first_report(&repo_a, ".loom/CLAUDE.md"));
+    let p = payload(&defaults);
+    assert_eq!(skipped_paths(&p, &ws), vec![]);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert!(added.is_empty() && removed.is_empty(), "{added:?} {removed:?}");
+    assert_eq!(changed, strings(&[".loom/AGENTS.md", ".loom/CLAUDE.md"]));
+    let outcome = resync_workspace_with(&p, &ws).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    assert_eq!(read(&ws.join(".loom/CLAUDE.md")), guide_template("claude", 1));
+    assert_eq!(read(&ws.join(".loom/AGENTS.md")), guide_template("agents", 1));
+    for name in ["CLAUDE.md", "AGENTS.md"] {
+        let text = read(&ws.join(".loom").join(name));
+        assert!(!text.contains("2025-05-05"), "{name}: {text}");
+        assert!(!text.contains("](.loom/"), "{name}: {text}");
+    }
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
+/// The edge the issue names: a repo that pins a guide in
+/// `.loom/resync-ignore` keeps it, date line and all. The pin is read before
+/// any guide is staged, so a pinned guide is never in the diff, never
+/// written, and never reported as skipped.
+#[test]
+fn a_pinned_guide_is_left_alone_date_line_and_all() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    let dated = "# claude guide rev 1\n\n**Installation Date**: 2025-05-05\n\n\
+                 See [docs](.loom/docs/x.md).\n\nLast updated: 2025-05-05\n";
+    write(&ws.join(".loom/CLAUDE.md"), dated);
+    write(&ws.join(".loom/AGENTS.md"), dated);
+    write(&ws.join(".loom/resync-ignore"), ".loom/CLAUDE.md\n");
+    write(&defaults.join(".loom/CLAUDE.md"), &guide_template("claude", 2));
+    write(&defaults.join(".loom/AGENTS.md"), &guide_template("agents", 2));
+
+    let p = payload(&defaults);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert!(added.is_empty() && removed.is_empty(), "{added:?} {removed:?}");
+    assert_eq!(changed, strings(&[".loom/AGENTS.md"]), "the pinned guide is not in the diff");
+    assert_eq!(skipped_paths(&p, &ws), vec![]);
+    resync_workspace_with(&p, &ws).unwrap();
+    assert_eq!(read(&ws.join(".loom/CLAUDE.md")), dated, "pinned: byte for byte as it was");
+    assert_eq!(read(&ws.join(".loom/AGENTS.md")), guide_template("agents", 2));
+    assert_eq!(diff_paths(&p, &ws), empty());
 }
 
 #[test]
-fn guides_keep_their_install_date_and_change_only_with_the_template() {
+fn guides_change_only_with_the_template() {
     let tmp = TempDir::new().unwrap();
     let defaults = fake_defaults(tmp.path());
     let ws = current_workspace(tmp.path(), &defaults);
-    // A different install date, same template: nothing to do.
-    write(&ws.join(".loom/CLAUDE.md"), &rendered_guide("claude", 1, "2025-05-05"));
-    write(&ws.join(".loom/AGENTS.md"), &rendered_guide("agents", 1, "2025-06-06"));
+    // Same template: nothing to do.
     assert_eq!(diff_paths(&payload(&defaults), &ws), empty());
 
-    // A changed template: re-rendered, each keeping its own date.
+    // A changed template: both guides written as it renders.
     write(&defaults.join(".loom/CLAUDE.md"), &guide_template("claude", 2));
     write(&defaults.join(".loom/AGENTS.md"), &guide_template("agents", 2));
     let (_, changed, _) = diff_paths(&payload(&defaults), &ws);
     assert_eq!(changed, strings(&[".loom/AGENTS.md", ".loom/CLAUDE.md"]));
     resync_workspace_with(&payload(&defaults), &ws).unwrap();
-    assert_eq!(read(&ws.join(".loom/CLAUDE.md")), rendered_guide("claude", 2, "2025-05-05"));
-    assert_eq!(read(&ws.join(".loom/AGENTS.md")), rendered_guide("agents", 2, "2025-06-06"));
+    assert_eq!(read(&ws.join(".loom/CLAUDE.md")), guide_template("claude", 2));
+    assert_eq!(read(&ws.join(".loom/AGENTS.md")), guide_template("agents", 2));
     assert_eq!(diff_paths(&payload(&defaults), &ws), empty());
 }
 
 #[test]
-fn guides_are_never_created_and_need_a_recorded_date() {
+fn guides_are_never_created() {
     let tmp = TempDir::new().unwrap();
     let defaults = fake_defaults(tmp.path());
     let ws = current_workspace(tmp.path(), &defaults);
     fs::remove_file(ws.join(".loom/AGENTS.md")).unwrap();
-    write(&ws.join(".loom/CLAUDE.md"), "hand-written, no date line\n");
     write(&defaults.join(".loom/CLAUDE.md"), &guide_template("claude", 2));
     write(&defaults.join(".loom/AGENTS.md"), &guide_template("agents", 2));
-    assert_eq!(diff_paths(&payload(&defaults), &ws), empty());
+    let (added, changed, _) = diff_paths(&payload(&defaults), &ws);
+    assert!(added.is_empty(), "{added:?}");
+    assert_eq!(changed, strings(&[".loom/CLAUDE.md"]));
     assert!(!ws.join(".loom/AGENTS.md").exists());
 }
 
 #[test]
-fn a_template_needing_another_value_leaves_the_guide_alone() {
+fn a_template_needing_a_value_only_the_installer_has_leaves_the_guide_alone() {
     let tmp = TempDir::new().unwrap();
     let defaults = fake_defaults(tmp.path());
     let ws = current_workspace(tmp.path(), &defaults);
+    // Before #16398 the install date was the one placeholder a resync could
+    // read back from the installed file. Nothing reads it any more, so it is
+    // blocked like every other value only the installer has.
+    for placeholder in ["{{LOOM_VERSION}}", "{{INSTALL_DATE}}", "{{REPO_OWNER}}"] {
+        write(
+            &defaults.join(".loom/CLAUDE.md"),
+            &format!("{}\n{placeholder}\n", guide_template("claude", 2)),
+        );
+        assert_eq!(diff_paths(&payload(&defaults), &ws), empty(), "{placeholder}");
+        assert_eq!(
+            read(&ws.join(".loom/CLAUDE.md")),
+            guide_template("claude", 1),
+            "{placeholder}: the guide must be left as it is"
+        );
+    }
+    // Lower-case or unclosed braces are prose, not a placeholder.
     write(
         &defaults.join(".loom/CLAUDE.md"),
-        &format!("{}\nVersion {{{{LOOM_VERSION}}}}\n", guide_template("claude", 2)),
+        &format!("{}\n{{{{workspace}}}} {{{{ \n", guide_template("claude", 2)),
     );
-    assert_eq!(diff_paths(&payload(&defaults), &ws), empty());
+    let (_, changed, _) = diff_paths(&payload(&defaults), &ws);
+    assert_eq!(changed, strings(&[".loom/CLAUDE.md"]));
+}
+
+#[test]
+fn each_skip_is_logged_once_per_repo() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    // A directory where a single-file surface should be: unusable, skipped.
+    fs::remove_file(ws.join(".claude/README.md")).unwrap();
+    write(&ws.join(".claude/README.md/inner.txt"), "the repo's own directory\n");
+    let p = payload(&defaults);
+    assert_eq!(skipped_paths(&p, &ws), vec![(".claude/README.md".to_string(), true)]);
+
+    // Once per repo and path for the life of the process, however many
+    // ticks (or default-branch commits) stage it again.
+    let (repo_a, repo_b) = (tmp.path().join("a"), tmp.path().join("b"));
+    let readme = ".claude/README.md";
+    assert!(first_report(&repo_a, readme));
+    assert!(!first_report(&repo_a, readme));
+    assert!(first_report(&repo_a, ".claude/biome.jsonc"));
+    assert!(first_report(&repo_b, readme));
+    let skipped = materialize_with(&p, &ws).unwrap().skipped_surfaces;
+    log_skipped_once(&repo_a, &skipped);
+    assert!(!first_report(&repo_a, readme));
 }
 
 #[test]
@@ -602,61 +782,64 @@ fn pins_hold_in_the_scripts_report_form() {
     assert_eq!(diff_paths(&payload(&defaults), &ws), empty());
 }
 
+/// The shipped templates hold nothing a resync could not reproduce (#16398):
+/// no placeholder at all, no install-date line, and link targets already in
+/// their installed form. A placeholder would make every resync of every repo
+/// stop refreshing that guide, and a root-relative link would be installed
+/// unrewritten since nothing rewrites it any more; fail here instead, so
+/// either change is made deliberately.
 #[test]
-fn recorded_install_date_reads_the_rendered_line() {
-    assert_eq!(
-        recorded_install_date("x\n**Installation Date**: 2026-03-04\n"),
-        Some("2026-03-04")
-    );
-    assert_eq!(recorded_install_date("**Installation Date**: {{INSTALL_DATE}}\n"), None);
-    assert_eq!(recorded_install_date("**Installation Date**:   \n"), None);
-    assert_eq!(recorded_install_date("no line\n"), None);
-}
-
-/// A guide is re-rendered only because its template's one placeholder is
-/// the install date, read back from the installed file. A second placeholder
-/// would make every resync of every repo stop refreshing that guide; fail
-/// here instead, so the change is made deliberately.
-#[test]
-fn the_real_guide_templates_hold_only_the_install_date_placeholder() {
+fn the_real_guide_templates_hold_no_placeholder_and_no_root_relative_link() {
     for name in ["CLAUDE.md", "AGENTS.md"] {
         let template = read(&real_defaults().join(".loom").join(name));
-        assert!(template.contains(INSTALL_DATE_PLACEHOLDER), "{name}");
-        assert!(template.contains(INSTALL_DATE_LINE), "{name}");
         assert_eq!(unreproducible_placeholders(&template), Vec::<String>::new(), "{name}");
+        assert!(!template.contains("{{INSTALL_DATE}}"), "{name}");
+        assert!(!template.contains("**Installation Date**"), "{name}");
+        assert!(!template.contains("Last updated:"), "{name}");
+        assert!(!template.contains("](.loom/"), "{name}: root-relative link target");
+        assert!(!template.contains("](.github/"), "{name}: root-relative link target");
     }
     assert_eq!(
-        unreproducible_placeholders("{{A_B}} {{INSTALL_DATE}} {{x}} {{"),
-        vec!["{{A_B}}"]
+        unreproducible_placeholders("{{A_B}} {{INSTALL_DATE}} {{x}} {{A_B}} {{"),
+        vec!["{{A_B}}", "{{INSTALL_DATE}}"]
     );
 }
 
-/// `init`'s rendering of the real templates is reproduced exactly from the
-/// date it wrote, so an unchanged release is an empty diff.
+/// #16398: the installed guide is the template. `init` renders it with the
+/// repo's owner and name, the release's version and commit and today's date;
+/// the resync with none of those. Both must give the template's own bytes,
+/// so the file is the same in every install of a release and an unchanged
+/// release is an empty diff.
 #[test]
-fn the_real_guides_rendered_by_init_are_an_empty_diff() {
+fn the_real_guides_render_to_the_template_on_any_date_and_repo() {
+    use super::super::super::templates::LoomMetadata;
     let tmp = TempDir::new().unwrap();
     let defaults = real_defaults();
-    let ws = tmp.path().join("ws");
-    fs::create_dir_all(ws.join(".git")).unwrap();
-    for name in ["CLAUDE.md", "AGENTS.md"] {
-        let meta = super::super::super::templates::LoomMetadata {
-            version: Some("9.9.9".into()),
-            commit: Some("c0ffee".into()),
-            install_date: "2024-12-31".into(),
-            requires_daemon: None,
-        };
-        let template = read(&defaults.join(".loom").join(name));
-        let rendered = render_dotloom_guide(&template, Some("o"), Some("r"), &meta);
-        write(&ws.join(".loom").join(name), &rendered);
-    }
+    let metadata = |date: &str, version: &str| LoomMetadata {
+        version: Some(version.to_string()),
+        commit: Some("c0ffee".to_string()),
+        install_date: date.to_string(),
+        requires_daemon: None,
+    };
     let staged = tmp.path().join("stage");
     for name in ["CLAUDE.md", "AGENTS.md"] {
+        let template = read(&defaults.join(".loom").join(name));
+        let first = render_dotloom_guide(
+            &template,
+            Some("one"),
+            Some("r"),
+            &metadata("2024-12-31", "9.9.9"),
+        );
+        let second = render_dotloom_guide(&template, None, None, &metadata("1999-01-01", "0.0.1"));
+        assert_eq!(first, template, "{name}: init on 2024-12-31");
+        assert_eq!(second, template, "{name}: init on 1999-01-01");
+        assert_eq!(first, second, "{name}");
+
+        // What the resync writes over a copy of either install.
         let dst = staged.join(".loom").join(name);
-        write(&dst, &read(&ws.join(".loom").join(name)));
-        let template = defaults.join(".loom").join(name);
-        assert!(stage_guide(&template, &dst, name, &mut Vec::new()).unwrap());
-        assert_eq!(read(&dst), read(&ws.join(".loom").join(name)), "{name}");
+        write(&dst, &second);
+        assert!(stage_guide(&defaults.join(".loom").join(name), &dst).unwrap());
+        assert_eq!(read(&dst), template, "{name}: resync");
     }
 }
 
@@ -672,6 +855,7 @@ fn retired_targets_map_like_the_script_and_stay_inside_the_export() {
         retired_target(".github/CONFIGURATION.md").as_deref(),
         Some(".github/CONFIGURATION.md")
     );
+    assert_eq!(retired_target(".loom/README.md").as_deref(), Some(".loom/README.md"));
     for bad in ["other/x", "scripts/../x", "../x", "scripts//x", ""] {
         assert_eq!(retired_target(bad), None, "{bad}");
     }
@@ -712,19 +896,22 @@ fn hook_wiring_surface_wires_idempotently_and_skips_non_json() {
     write(&settings, "{}");
 
     let (mut shipped, mut skipped) = (BTreeSet::new(), Vec::new());
-    stage_extras(defaults.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
+    stage_extras(defaults.path(), stage.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
     assert!(shipped.contains(".claude/settings.json"), "{shipped:?}");
     let first = read(&settings);
-    assert!(first.contains("${CLAUDE_PROJECT_DIR}/.loom/hooks/gh-front-env.sh"));
+    // #15741: the launcher form resolves the root at run time (`$W`), never
+    // embedding `${CLAUDE_PROJECT_DIR}/` as text.
+    assert!(first.contains("G=$W/.loom/hooks/gh-front-env.sh"), "{first}");
+    assert!(!first.contains("${CLAUDE_PROJECT_DIR}/"), "bare form must not be emitted");
     assert!(!first.contains("skill-router.sh"), "absent script must not be wired");
 
     let (mut shipped, mut skipped) = (BTreeSet::new(), Vec::new());
-    stage_extras(defaults.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
+    stage_extras(defaults.path(), stage.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
     assert!(!shipped.contains(".claude/settings.json"));
     assert_eq!(read(&settings), first);
 
     write(&settings, "not json");
-    stage_extras(defaults.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
+    stage_extras(defaults.path(), stage.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
     assert_eq!(read(&settings), "not json");
     assert!(skipped.iter().any(|s| s.path == ".claude/settings.json"));
 }

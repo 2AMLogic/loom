@@ -11,10 +11,8 @@
 //! parameter threaded through `daemon_service.rs`. (#8998's and #9010's stall
 //! knobs lived here until #10831 removed the wait-for-zero roll they tuned;
 //! the pause-and-roll budgets are resolved per roll by
-//! [`super::pause_roll::PauseRollTuning`].) That matters because
-//! `daemon_service.rs` and `auto_update.rs` are both over
-//! `.loom/docs/file-size-policy.md`'s ratchet threshold, and the sanctioned way
-//! to add to a frozen file is a new sibling module like this one.
+//! [`super::pause_roll::PauseRollTuning`].) The tuning lives in a sibling
+//! module like this one rather than in `daemon_service.rs` or `auto_update.rs`.
 //!
 //! Resolution itself is not reimplemented here: each field delegates to the
 //! existing `resolve_*` function, so the **env > config > default** precedence
@@ -36,6 +34,8 @@ pub struct TickTuning {
     /// store may chase the newest release. #10954: the loop also runs on a
     /// fleet host with it off, for the floor alone; see [`super::loop_mode`].
     pub chase_enabled: bool,
+    /// Request a same-version pause roll above this many resident bytes.
+    pub restart_above_rss_bytes: Option<u64>,
     /// #9736: when a quiet or stuck loop becomes a health finding.
     pub freshness: super::freshness::Thresholds,
 }
@@ -51,6 +51,7 @@ impl TickTuning {
             settle,
             defer_deadline: super::resolve_defer_deadline(config),
             chase_enabled: super::resolve_enabled(config),
+            restart_above_rss_bytes: config.restart_above_rss_bytes,
             freshness: super::freshness::Thresholds::resolve(config, interval, settle),
         }
     }
@@ -116,6 +117,7 @@ mod tests {
             interval_secs: Some(120),
             settle_secs: Some(30),
             defer_deadline_secs: Some(7200),
+            restart_above_rss_bytes: None,
             overdue_secs: Some(3000),
             converge_deadline_secs: Some(90_000),
             removed_keys: Vec::new(),
@@ -127,6 +129,7 @@ mod tests {
                 settle: Duration::from_secs(30),
                 defer_deadline: Duration::from_secs(7200),
                 chase_enabled: true,
+                restart_above_rss_bytes: None,
                 freshness: crate::auto_update::freshness::Thresholds {
                     interval: Duration::from_secs(120),
                     overdue_after: Duration::from_secs(3000),
@@ -152,6 +155,7 @@ mod tests {
             interval_secs: Some(120),
             settle_secs: Some(30),
             defer_deadline_secs: Some(7200),
+            restart_above_rss_bytes: None,
             overdue_secs: None,
             converge_deadline_secs: None,
             removed_keys: Vec::new(),

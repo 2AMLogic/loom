@@ -1,11 +1,16 @@
 //! Per-workspace dispatch holds for workspace states W3 and W4, and the
-//! `repo_ahead_target` roll demand (#10719, tracker #10698 decision D1); and
-//! the operator's `maintain-only` hold (#11186, [`maintain_only`]).
+//! `repo_ahead_target` roll demand (#10719, tracker #10698 decision D1); the
+//! operator's `maintain-only` hold (#11186, [`maintain_only`]); and the
+//! linked-install `link-root-missing` hold (#16408, a host-path precondition).
 //!
 //! Dispatch runs each repo's own installed files: agent worktrees start from
 //! the default branch, and the spawn script comes from the host's checkout.
 //! When either copy cannot work with this daemon, new dispatch into that one
-//! workspace is held until the pair is compatible again.
+//! workspace is held until the pair is compatible again. A consumer in the
+//! linked install mode (#16387) commits directory symlinks into a per-machine
+//! link root instead of copies, so on a host without that root its checkout
+//! copy has no files behind its links at all: that is held too, whatever its
+//! versions say.
 //!
 //! # Every way the daemon starts work in a workspace
 //!
@@ -18,8 +23,8 @@
 //! | Epic supervisor: its whole tick, and its singleton roles (Architect, Champion) | the tick skips a held root; [`guard`] again in its `dispatch_role` |
 //!
 //! Every path asks [`hold_for`], which reports the `maintain-only` hold
-//! first and then a W3/W4 one, so a maintain-only workspace is refused on
-//! each of them exactly like a W3/W4 one.
+//! first and then a pass-judged one, so a maintain-only workspace is refused
+//! on each of them exactly like a W3/W4 one.
 //!
 //! Not refused, on purpose: the pause-and-roll resume of sweeps and role runs
 //! (work that was already in flight when the host rolled), the resync itself,
@@ -29,6 +34,7 @@
 //!
 //! | Verdict for a copy | Hold | Roll demand |
 //! |---|---|---|
+//! | (checkout) a committed payload link points at a path missing on this host | `link-root-missing` | no |
 //! | its `requires_daemon` is above this daemon (W4) | `daemon-too-old` | yes |
 //! | a contract field that cannot be ordered (`0.20.0-rc1`), `requires_daemon` above this daemon | `daemon-too-old` | yes, `requires_daemon` |
 //! | a contract field that cannot be ordered, `requires_daemon` at or below this daemon | `daemon-too-old` | no |
@@ -40,6 +46,7 @@
 //! | too old by its stamp, files equal the payload | none (W0) | no |
 //! | installed by a newer daemon, `requires_daemon` at or below this one | none | no |
 //! | compatible, or a resync owed | none | no |
+//! | a linked consumer: its files are the host's, not this payload's (#16389), and its links resolve on this host | none | no |
 //! | could not be read this pass | the previous verdict | as before |
 //!
 //! # The ratchet guard
@@ -86,6 +93,27 @@
 //! its files work with this daemon), one below `supports_installed` (a
 //! declared break), and every W4, unorderable and interrupted-resync case
 //! above. See [`behind_compatible`].
+//!
+//! # A linked consumer whose link root is missing (#16408)
+//!
+//! The linked install mode (#16387) installs the payload once per machine
+//! under a link root and has a consumer commit directory symlinks into it
+//! (the workspace pass's `fleet_sync::workspace_resync::hold` judges them).
+//! The links are
+//! only as good as the host's root: where the root, or the version directory
+//! a link points at, is missing, every committed link dangles and a run
+//! started there has no scripts, roles or hooks behind them. The checkout
+//! copy is then held as [`HoldKind::LinkRootMissing`], naming the missing
+//! path. There is no default-branch copy of it: a link root is a host path.
+//!
+//! It outranks the version holds when one workspace has both, because it is
+//! the one a person has to fix: a W4 clears on a roll and a W3 on a resync,
+//! neither of which provisions a host. A roll demand the other copy raises
+//! still stands. Copy mode is "no payload path is a symlink", so a copy-mode
+//! workspace is never held this way, and the Loom source repo's in-repo links
+//! resolve and do not hold either. Like W3 and W4 it is rebuilt every pass,
+//! so it clears on the first pass after the path exists; it never asks for a
+//! roll or a resync.
 //!
 //! # Scope of a hold
 //!
@@ -143,6 +171,12 @@ pub enum HoldKind {
     /// while the mark stands; never judged by a pass, never a roll demand,
     /// never a "stuck" alert ([`maintain_only`]).
     MaintainOnly,
+    /// The checkout copy is a linked install (#16387) whose link root, or the
+    /// version directory a committed link points at, is missing on this host
+    /// (#16408): every payload symlink dangles, so there are no installed
+    /// files to dispatch with. Judged on the checkout only. Clears on the
+    /// first pass after the path exists, and asks for no roll.
+    LinkRootMissing,
 }
 
 impl HoldKind {
@@ -153,6 +187,7 @@ impl HoldKind {
             Self::InstallIncompatible => "install-incompatible",
             Self::DaemonTooOld => "daemon-too-old",
             Self::MaintainOnly => "maintain-only",
+            Self::LinkRootMissing => "link-root-missing",
         }
     }
 
@@ -163,6 +198,7 @@ impl HoldKind {
             Self::InstallIncompatible => HaltCause::InstallIncompatible,
             Self::DaemonTooOld => HaltCause::DaemonTooOld,
             Self::MaintainOnly => HaltCause::MaintainOnly,
+            Self::LinkRootMissing => HaltCause::LinkRootMissing,
         }
     }
 }
@@ -293,6 +329,10 @@ pub fn decide_hold(
             | ResyncRefusal::LoomSourceRepo
             | ResyncRefusal::NotAReleaseBuild,
         ) => Verdict::Clear,
+        // A linked consumer's files are the host's own (#16389), and this
+        // daemon never resyncs it, so no hold on it could clear through a
+        // resync. There is no W3/W4 to read in its marker either way.
+        Err(ResyncRefusal::Linked { .. }) => Verdict::Clear,
         // Behind only the floor, and its files say they work here.
         Ok(Compat::InstalledTooOld) if behind_compatible => Verdict::Clear,
         Ok(Compat::InstalledTooOld) => match diff_stale {
@@ -360,6 +400,10 @@ pub struct Finding {
     /// The demand is `running + 1` because no version names one
     /// ([`demand_is_guessed`]).
     pub guessed: bool,
+    /// The installed `loom_version` of a copy that is behind this daemon but
+    /// compatible with it, so not held (#14015). Only ever set on a
+    /// [`Verdict::Clear`] finding.
+    pub behind: Option<String>,
 }
 
 impl Finding {
@@ -381,6 +425,17 @@ impl Finding {
             detail: String::new(),
             demand: None,
             guessed: false,
+            behind: None,
+        }
+    }
+
+    /// Clear, but running older installed files than this daemon: the copy
+    /// is behind and compatible (#11052), and `installed` is its version.
+    #[must_use]
+    pub fn clear_behind(installed: Option<String>) -> Self {
+        Self {
+            behind: installed,
+            ..Self::clear()
         }
     }
 
@@ -392,6 +447,7 @@ impl Finding {
             detail,
             demand: None,
             guessed: false,
+            behind: None,
         }
     }
 
@@ -404,6 +460,20 @@ impl Finding {
             detail,
             demand: demanded(requires_daemon, running),
             guessed: demand_is_guessed(requires_daemon),
+            behind: None,
+        }
+    }
+
+    /// A linked checkout whose link root is missing on this host (#16408),
+    /// `detail` naming the missing path. Never a roll demand.
+    #[must_use]
+    pub fn link_root_missing(detail: String) -> Self {
+        Self {
+            verdict: Verdict::Hold(HoldKind::LinkRootMissing),
+            detail,
+            demand: None,
+            guessed: false,
+            behind: None,
         }
     }
 }
@@ -476,7 +546,8 @@ struct Entry {
 }
 
 impl Entry {
-    /// The copy that decides: W4 before W3, then the default branch.
+    /// The copy that decides: the missing link root first (the one a person
+    /// has to fix, #16408), then W4 before W3, then the default branch.
     fn deciding(&self) -> Option<(HeldCopy, &Standing)> {
         let [default_branch, checkout] = &self.copies;
         let found = [
@@ -488,7 +559,9 @@ impl Entry {
                 .iter()
                 .find_map(|(copy, s)| s.filter(|s| s.kind == kind).map(|s| (*copy, s)))
         };
-        pick(HoldKind::DaemonTooOld).or_else(|| pick(HoldKind::InstallIncompatible))
+        pick(HoldKind::LinkRootMissing)
+            .or_else(|| pick(HoldKind::DaemonTooOld))
+            .or_else(|| pick(HoldKind::InstallIncompatible))
     }
 
     fn hold(&self) -> Option<WorkspaceHold> {
@@ -519,6 +592,33 @@ impl Entry {
             .flatten()
             .filter(|s| s.guessed)
             .find_map(|s| s.demand)
+    }
+}
+
+/// A repo whose installed Loom files are older than this daemon but
+/// compatible with it, so dispatch is not held (#14015). A fix that spans the
+/// daemon binary and `defaults/scripts` is not in those files yet.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstalledBehind {
+    /// The installed `loom_version`.
+    pub installed: String,
+    /// The version this daemon runs.
+    pub running: String,
+}
+
+/// What [`Holds`] last saw of one workspace's behind-but-compatible copies:
+/// default branch, then checkout.
+#[derive(Debug, Clone)]
+struct BehindEntry {
+    repo: Option<String>,
+    copies: [Option<String>; 2],
+    running: String,
+}
+
+impl BehindEntry {
+    /// The default branch's version, else the checkout's.
+    fn installed(&self) -> Option<&String> {
+        self.copies.iter().flatten().next()
     }
 }
 
@@ -569,6 +669,11 @@ pub struct Holds {
     all_judged: bool,
     /// Set when the roll's last hold cleared, until taken.
     roll_cleared: Option<RollCleared>,
+    /// Workspaces with an installed copy behind this daemon but compatible
+    /// (#14015), by normalized root.
+    behind: HashMap<PathBuf, BehindEntry>,
+    /// The installed version each root's behind state was last reported at.
+    behind_reported: HashMap<PathBuf, String>,
 }
 
 impl Holds {
@@ -584,6 +689,11 @@ impl Holds {
     ) -> Vec<Transition> {
         let mut previous = std::mem::take(&mut self.entries);
         let mut transitions = Vec::new();
+        let observed: std::collections::HashSet<PathBuf> = observations
+            .iter()
+            .map(|seen| normalize(&seen.root))
+            .collect();
+        self.behind.retain(|root, _| observed.contains(root));
         for seen in observations {
             let before = previous.remove(&normalize(&seen.root));
             self.fold(seen, before, running, now, alert_after, &mut transitions);
@@ -667,6 +777,30 @@ impl Holds {
                 seen: now,
             }),
         };
+        // Behind but compatible (#14015): a copy not judged this pass keeps
+        // what it was last found to be.
+        let [old_behind_default, old_behind_checkout] = self
+            .behind
+            .remove(&root)
+            .map_or([None, None], |old| old.copies);
+        let behind = |finding: &Finding, old: Option<String>| match finding.verdict {
+            Verdict::Unknown => old,
+            _ => finding.behind.clone(),
+        };
+        let copies = [
+            behind(&seen.default_branch, old_behind_default),
+            behind(&seen.checkout, old_behind_checkout),
+        ];
+        if copies.iter().any(Option::is_some) {
+            self.behind.insert(
+                root.clone(),
+                BehindEntry {
+                    repo: seen.repo.clone(),
+                    copies,
+                    running: running.to_string(),
+                },
+            );
+        }
         let mut entry = Entry {
             repo: seen.repo.clone(),
             copies: [
@@ -770,6 +904,52 @@ impl Holds {
         found
     }
 
+    /// Every workspace running installed files behind this daemon but
+    /// compatible with it, by normalized root (#14015). A root with a standing
+    /// hold on either copy is left out: the marker is set per copy, so one copy
+    /// can be behind-but-compatible while the other is held, and "dispatch is
+    /// not held" would be false for that repo (#14334). So is a `maintain-only`
+    /// root: that hold lives in the registry, not in `entries` ([`hold_for`]
+    /// composes it), and dispatch into it is refused (#14409).
+    #[must_use]
+    pub fn installed_behind(&self) -> HashMap<PathBuf, InstalledBehind> {
+        self.behind
+            .iter()
+            .filter(|(root, _)| self.entries.get(*root).is_none_or(|e| e.hold().is_none()))
+            .filter(|(root, _)| maintain_only::maintain_only_for(root).is_none())
+            .filter_map(|(root, entry)| {
+                Some((
+                    root.clone(),
+                    InstalledBehind {
+                        installed: entry.installed()?.clone(),
+                        running: entry.running.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// The workspaces that became behind-but-compatible, or changed which
+    /// release they are behind at, since the last call: each is reported once
+    /// while it stands, and again only after it has left and come back.
+    pub fn newly_behind(&mut self) -> Vec<(PathBuf, Option<String>, InstalledBehind)> {
+        let current = self.installed_behind();
+        let mut found: Vec<_> = current
+            .iter()
+            .filter(|(root, now)| self.behind_reported.get(*root) != Some(&now.installed))
+            .map(|(root, now)| {
+                let repo = self.behind.get(root).and_then(|e| e.repo.clone());
+                (root.clone(), repo, now.clone())
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        self.behind_reported = current
+            .into_iter()
+            .map(|(root, now)| (root, now.installed))
+            .collect();
+        found
+    }
+
     /// Every standing hold, by normalized root.
     #[must_use]
     pub fn holds(&self) -> HashMap<PathBuf, WorkspaceHold> {
@@ -819,6 +999,11 @@ fn published() -> &'static RwLock<HashMap<PathBuf, WorkspaceHold>> {
     PUBLISHED.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn behind_cell() -> &'static RwLock<HashMap<PathBuf, InstalledBehind>> {
+    static BEHIND: OnceLock<RwLock<HashMap<PathBuf, InstalledBehind>>> = OnceLock::new();
+    BEHIND.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 fn demand_cell() -> &'static Mutex<Option<RepoAheadDemand>> {
     static DEMAND: OnceLock<Mutex<Option<RepoAheadDemand>>> = OnceLock::new();
     DEMAND.get_or_init(|| Mutex::new(None))
@@ -860,6 +1045,23 @@ pub fn resync_hold_for(root: &Path) -> Option<WorkspaceHold> {
     holds
         .get(root)
         .or_else(|| holds.get(&normalize(root)))
+        .cloned()
+}
+
+/// How `root`'s installed Loom files stand against this daemon, when they are
+/// older but compatible, so dispatch is not held (#14015). `None` when they
+/// are not behind, and until a pass has run. What `status` shows per repo.
+#[must_use]
+pub fn installed_behind_for(root: &Path) -> Option<InstalledBehind> {
+    let behind = behind_cell()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if behind.is_empty() {
+        return None;
+    }
+    behind
+        .get(root)
+        .or_else(|| behind.get(&normalize(root)))
         .cloned()
 }
 
@@ -936,9 +1138,26 @@ fn publish(
     let standing = holds.holds();
     let demand = holds.demand();
     let cleared = holds.take_roll_cleared();
+    let behind = holds.installed_behind();
+    let newly_behind = holds.newly_behind();
     drop(holds);
     if let Ok(mut cell) = published().write() {
         cell.clone_from(&standing);
+    }
+    if let Ok(mut cell) = behind_cell().write() {
+        *cell = behind;
+    }
+    for (root, repo, b) in &newly_behind {
+        log::info!(
+            "workspace_hold: {}: installed Loom {} is older than daemon {} but compatible with it; \
+             dispatch is not held and runs the installed files as they are until the workspace \
+             resync lands. A fix spanning the daemon binary and defaults/scripts needs \
+             SUPPORTS_INSTALLED raised in its release to hold such a repo. Logged once while it \
+             stands",
+            repo.clone().unwrap_or_else(|| root.display().to_string()),
+            b.installed,
+            b.running
+        );
     }
     if let Ok(mut cell) = demand_cell().lock() {
         *cell = demand;
@@ -960,12 +1179,11 @@ fn publish(
             ),
             _ => log::error!(
                 "workspace_hold: {name}: dispatch has been held for {} minutes ({kind}, {copy} \
-                 copy): {detail}.{} Nothing has cleared it: check for a protected branch that \
-                 blocks the resync, a checkout that cannot fast-forward, an interrupted resync a \
-                 newer host has to finish, or a requires_daemon no release satisfies. This \
-                 repeats every {} minutes while the hold stands",
+                 copy): {detail}.{} Nothing has cleared it: {}. This repeats every {} minutes \
+                 while the hold stands",
                 now.signed_duration_since(t.hold.since).num_minutes(),
                 unread_note(&t.hold, now),
+                standing_hint(t.hold.kind),
                 ALERT_AFTER.as_secs() / 60
             ),
         }
@@ -1009,6 +1227,22 @@ fn unread_note(hold: &WorkspaceHold, now: DateTime<Utc>) -> String {
     )
 }
 
+/// For the standing alert: what to look for, per kind of hold. The W3/W4
+/// checklist does not fit a missing link root, which nothing in Loom fixes.
+fn standing_hint(kind: HoldKind) -> &'static str {
+    match kind {
+        HoldKind::LinkRootMissing => {
+            "check that the host's link root is provisioned and mounted at the path the \
+             workspace's committed links name (2AMLogic/2am#9059); no resync or roll clears it"
+        }
+        HoldKind::InstallIncompatible | HoldKind::DaemonTooOld | HoldKind::MaintainOnly => {
+            "check for a protected branch that blocks the resync, a checkout that cannot \
+             fast-forward, an interrupted resync a newer host has to finish, or a \
+             requires_daemon no release satisfies"
+        }
+    }
+}
+
 // ============================================================================
 // The dispatch side
 // ============================================================================
@@ -1023,9 +1257,9 @@ fn unread_note(hold: &WorkspaceHold, now: DateTime<Utc>) -> String {
 pub struct WorkspaceHeldDispatchError {
     /// The workspace root refusing every dispatch.
     pub workspace: PathBuf,
-    /// Why: `install-incompatible` or `daemon-too-old`.
+    /// Why: `install-incompatible`, `daemon-too-old` or `link-root-missing`.
     pub kind: HoldKind,
-    /// The versions involved.
+    /// The versions involved, or the missing path.
     pub detail: String,
 }
 
@@ -1040,6 +1274,10 @@ impl std::fmt::Display for WorkspaceHeldDispatchError {
                 "the daemon keeps its Loom install current and never dispatches into it; it \
                  clears with `fleet: true` in the fleet store, or `loom-daemon workspace \
                  release <root>` on a host no store drives"
+            }
+            HoldKind::LinkRootMissing => {
+                "it clears on the next workspace pass once that path exists on this host; \
+                 nothing is rolled or resynced for it"
             }
         };
         write!(
@@ -1073,12 +1311,14 @@ pub fn guard(root: &Path) -> Result<(), WorkspaceHeldDispatchError> {
 
 /// Severity for a log line about a standing hold. `maintain-only` is a
 /// configured policy refusal, not a fault (#11928), so it is informational;
-/// the W3/W4 holds stay warnings.
+/// the W3/W4 holds and the missing link root (#16408) stay warnings.
 #[must_use]
 pub fn hold_log_level(kind: HoldKind) -> log::Level {
     match kind {
         HoldKind::MaintainOnly => log::Level::Info,
-        HoldKind::InstallIncompatible | HoldKind::DaemonTooOld => log::Level::Warn,
+        HoldKind::InstallIncompatible | HoldKind::DaemonTooOld | HoldKind::LinkRootMissing => {
+            log::Level::Warn
+        }
     }
 }
 

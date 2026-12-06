@@ -134,7 +134,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::script_helpers::log_filter::strip_ansi;
-use crate::sweep_registry::{self, SweepRegistryConfig};
+use crate::sweep_registry::{self, reaper::send_group_signal, SweepRegistryConfig};
 use crate::types::{RoleLastTick, RoleOnIdlePromotionStatus, RoleTickRecord};
 use crate::workspace_registry::{filter_missing_roots, WorkspaceRegistry};
 
@@ -908,10 +908,6 @@ pub struct ScriptRoleInvocationRunner {
     /// sweeps use.
     spawn_bin: Option<PathBuf>,
     timeout: Duration,
-    /// Explicit model override (tests only). Production leaves this `None` and
-    /// resolves per invocation via [`resolve_role_runner_model`] — the same
-    /// precedence chain sweep dispatch uses (issue #4501).
-    model: Option<String>,
     /// Explicit load-per-core override for the ceiling-hit saturation check
     /// (issue #6637, tests only). Production leaves this `None` and measures
     /// the live host via [`crate::cpu_headroom::load_per_core`] at the
@@ -923,9 +919,9 @@ pub struct ScriptRoleInvocationRunner {
     /// What the most recent [`invoke`] actually resolved (#8056, extended by
     /// #8599 to the preference tier) — recorded rather than re-read so the
     /// `role_tick.outcome` record can never disagree with what was launched
-    /// (the #7894 unpinned reconciliation and the `with_model` test override
-    /// both land here, and neither is visible to a fresh config read). `None`
-    /// until an invocation gets past its pre-spawn preflights.
+    /// (the #7894 unpinned reconciliation lands here, invisible to a fresh
+    /// config read). `None` until an invocation gets past its pre-spawn
+    /// preflights.
     ///
     /// [`invoke`]: RoleInvocationRunner::invoke
     resolved_launch: Option<crate::role_tick_telemetry::ResolvedLaunch>,
@@ -946,7 +942,6 @@ impl ScriptRoleInvocationRunner {
             workspace_root,
             spawn_bin: None,
             timeout: DEFAULT_ROLE_TIMEOUT,
-            model: None,
             load_per_core_override: None,
             gh_bin: None,
             resolved_launch: None,
@@ -961,14 +956,6 @@ impl ScriptRoleInvocationRunner {
     #[must_use]
     pub fn with_spawn_bin(mut self, bin: PathBuf) -> Self {
         self.spawn_bin = Some(bin);
-        self
-    }
-
-    /// Override the resolved model (tests only) — bypasses
-    /// [`resolve_role_runner_model`].
-    #[must_use]
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
         self
     }
 
@@ -1106,30 +1093,31 @@ use launch::run_role_with_timeout;
 /// evidence is never treated as "the host is loaded". Either outcome carries
 /// the same log-tail detail (AC2: distinguishing which phase — e.g. mid-test
 /// vs. still starting up — the invocation was in when the ceiling hit).
-fn terminate_timed_out(
+pub(crate) fn terminate_timed_out(
     child: &mut Child,
     pid: u32,
     script: &Path,
     log_path: &Path,
     load_per_core: Option<f64>,
+    on_terminated: impl FnOnce(bool),
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
-    loop {
+    let observed_exit = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break true,
             Ok(None) => {
                 if grace_start.elapsed() >= TERMINATE_GRACE {
                     send_group_signal(pid, 9);
                     let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                    break child.wait().is_ok();
                 }
                 std::thread::sleep(INVOCATION_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => break false,
         }
-    }
+    };
+    on_terminated(observed_exit);
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
         Some(lpc) if lpc.is_finite() && lpc >= ROLE_TIMEOUT_LOAD_SATURATION_THRESHOLD => {
@@ -1144,36 +1132,6 @@ fn terminate_timed_out(
             script.display()
         )),
     }
-}
-
-/// Send `sig` to the process GROUP led by `pgid` (mirrors
-/// `sweep_registry::send_group_signal` — duplicated here in miniature rather
-/// than exposed cross-module, since this module's only need is "best-effort
-/// tear down a timed-out invocation", not the full cancel-lifecycle
-/// bookkeeping `sweep_registry` owns). `pgid == 0` is rejected: `kill(0,
-/// sig)` would target the *daemon's own* group.
-#[cfg(unix)]
-fn send_group_signal(pgid: u32, sig: i32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let Ok(pgid_t): Result<i32, _> = pgid.try_into() else {
-        return false;
-    };
-    // SAFETY: kill(2) with a negative pid targets the process group; this is
-    // a documented POSIX signal-delivery call with no memory-safety concerns.
-    unsafe { extern_kill(-pgid_t, sig) == 0 }
-}
-
-#[cfg(not(unix))]
-fn send_group_signal(_pgid: u32, _sig: i32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn extern_kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Read the full contents of `path` (a role's own log file), for failure-
@@ -1311,8 +1269,23 @@ pub struct RoleRunnerConfig {
     /// trimmed; blank keys and blank/non-string values are dropped **per
     /// entry**, so an entry never emits `--effort ""`. Absent / malformed /
     /// non-object soft-fails to an empty map (every role falls through to the
-    /// global tier). Resolved by [`resolve_role_runner_effort`].
+    /// global tier). Since #14017 a key may be runtime-qualified
+    /// (`"<role>@<runtime>"`), which beats the bare role key for that runtime
+    /// only; a malformed qualified key is dropped with a warning. Resolved by
+    /// [`resolve_role_runner_effort_for_runtime`].
     pub role_efforts: BTreeMap<String, String>,
+    /// `autonomous.roleRunner.serviceTier` — the runtime-neutral service tier
+    /// (speed setting, #14141) every role child is launched with, exported to
+    /// the spawn scripts as `LOOM_SERVICE_TIER` (#14454). `None` (absent, blank
+    /// or non-string) means **unset**: nothing is exported and an operator's own
+    /// inherited `LOOM_SERVICE_TIER` is left alone. Resolved by
+    /// [`resolve_role_runner_service_tier_for_runtime`].
+    pub service_tier: Option<String>,
+    /// `autonomous.roleRunner.roleServiceTiers` — per-role service-tier
+    /// overrides, keyed exactly like [`role_efforts`](Self::role_efforts)
+    /// (`"<role>"` or runtime-qualified `"<role>@<runtime>"`, #14017) and parsed
+    /// with the same per-entry soft-fail contract.
+    pub role_service_tiers: BTreeMap<String, String>,
     /// `autonomous.roleRunner.architectMaxProposals` — the **per-invocation**
     /// cap on how many proposal issues one architect dispatch may file
     /// (#5656). `None` (key absent, zero, or non-integer) falls through to
@@ -1479,6 +1452,8 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
     // them (`role_runner/model_resolution.rs`), with the identical
     // trim/blank-is-unset/per-entry-soft-fail contract `roleModels` uses above.
     let (effort, role_efforts) = model_resolution::parse_effort_config(block);
+    // `serviceTier` / `roleServiceTiers` (#14454) — same contract, same module.
+    let (service_tier, role_service_tiers) = model_resolution::parse_service_tier_config(block);
 
     RoleRunnerConfig {
         enabled: block.get("enabled").and_then(serde_json::Value::as_bool),
@@ -1493,6 +1468,8 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
         role_models,
         effort,
         role_efforts,
+        service_tier,
+        role_service_tiers,
         // `architectMaxProposals` (#5656): a zero / negative / non-integer
         // value soft-fails to `None` — a cap of 0 would mean "dispatch
         // architect, forbid it from filing anything", which is a pure waste of
@@ -1551,8 +1528,7 @@ pub fn resolve_enabled(config: &RoleRunnerConfig) -> bool {
 /// it is.
 #[must_use]
 pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledSource) {
-    if let Ok(v) = std::env::var(ROLE_RUNNER_ENABLE_ENV) {
-        let enabled = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    if let Some(enabled) = crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV) {
         return (enabled, EnabledSource::Env);
     }
     match config.enabled {
@@ -1575,8 +1551,7 @@ pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledS
 /// WARN in this module) name the true cause instead.
 #[must_use]
 pub fn host_env_override() -> Option<bool> {
-    let v = std::env::var(ROLE_RUNNER_ENABLE_ENV).ok()?;
-    Some(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV)
 }
 
 /// Compute which [`DEFAULT_ROLES`] entries are absent from an explicit
@@ -2082,11 +2057,7 @@ pub fn resolve_interval_for_role_with_source(
     spec: &RoleSpec,
     config: &RoleRunnerConfig,
 ) -> (Duration, IntervalSource) {
-    if let Some(secs) = std::env::var(ROLE_RUNNER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-    {
+    if let Some(secs) = crate::env_flag::env_positive(ROLE_RUNNER_INTERVAL_ENV) {
         return (Duration::from_secs(secs), IntervalSource::Env);
     }
     if let Some(secs) = config.interval_secs {
@@ -2203,10 +2174,7 @@ pub fn log_role_runner_disabled(repo_root: &Path, config: &RoleRunnerConfig) {
 /// forbidden from producing anything.
 #[must_use]
 pub fn resolve_architect_max_proposals(config: &RoleRunnerConfig) -> u64 {
-    std::env::var(ARCHITECT_MAX_PROPOSALS_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(ARCHITECT_MAX_PROPOSALS_ENV)
         .or(config.architect_max_proposals)
         .unwrap_or(DEFAULT_ARCHITECT_MAX_PROPOSALS)
 }
@@ -2255,10 +2223,7 @@ pub fn default_max_concurrent() -> usize {
 /// alone, bound how many agents this daemon can have running.
 #[must_use]
 pub fn resolve_max_concurrent(config: &RoleRunnerConfig) -> usize {
-    std::env::var(ROLE_RUNNER_MAX_CONCURRENT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(ROLE_RUNNER_MAX_CONCURRENT_ENV)
         .or(config.max_concurrent)
         .unwrap_or_else(default_max_concurrent)
 }
@@ -2898,8 +2863,7 @@ pub fn observe_and_fire_idle(
             let tick_start = Instant::now();
             let joined = tokio::task::spawn_blocking(move || {
                 let mut runner = ScriptRoleInvocationRunner::new(run_root.clone());
-                // Cross-host collision detection (#4623) — detection only.
-                invoke_with_collision_probe(&mut runner, &run_root, name, &prompt, interval)
+                run_idle_invocation(&mut runner, &run_root, name, &prompt, interval)
             })
             .await;
             let elapsed = tick_start.elapsed();
@@ -2956,17 +2920,84 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
     role: &'static str,
     prompt: &str,
     interval: Duration,
-) -> RoleTickOutcome {
+) -> invocation::InvocationOutcome {
     crate::role_collision::probe_before_tick(root, role, interval);
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
     let outcome = runner.invoke(role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    // Ratification reviewer lane (#13345): a no-op unless `ratificationLane`
-    // is enabled for this root. Runs on the champion tick's blocking thread.
+    invocation::InvocationOutcome::capture(outcome, runner)
+}
+
+/// Run one idle-triggered role tick on the blocking thread and close its
+/// telemetry (#15910): the collision-probed invocation, then the durable
+/// `role_tick.outcome` record and the `loom.runtime.usage` /
+/// `loom.runtime.usage_missing` span under the tick's `loom.role_attempt`
+/// root — the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Before this helper the idle path
+/// kept only `.outcome` and discarded the trace, so an `onIdle` role (hermit,
+/// architect) reached the store as `loom.role_attempt` roots and
+/// `loom.runtime.run` spans that no usage record of either kind and no
+/// `role_tick.outcome` record ever named. Returns the outcome for
+/// [`log_outcome_for_root`].
+///
+/// **Must run on a blocking thread** ([`invoke_with_collision_probe`] shells
+/// out to `gh`; the emit scans transcripts and appends to journals).
+fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
+    runner: &mut R,
+    root: &Path,
+    role: &'static str,
+    prompt: &str,
+    interval: Duration,
+) -> RoleTickOutcome {
+    let started_at = begin_role_tick();
+    let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
     if role == "champion" {
         ratification_lane::tick_for_root(root, runner);
     }
-    outcome
+    close_role_tick(root, role, started_at, invocation)
+}
+
+/// Capture what a tick's close-of-tick telemetry needs **before** its launch
+/// (#15910, #15920), on the thread that runs the invocation: the start
+/// instant the usage read attributes by, and a clean slate for the gate
+/// listing the tick reads, so a listing an earlier tick on this thread read
+/// never rides this tick's `pick.decision`. Paired with `close_role_tick`
+/// after the invocation.
+fn begin_role_tick() -> chrono::DateTime<chrono::Utc> {
+    let started_at = chrono::Utc::now();
+    crate::observability::pick_decision::clear_gate_listings();
+    started_at
+}
+
+/// Close one role tick's telemetry (#15910, #15920) from the full invocation
+/// — the runner's `ResolvedLaunch`, `RoleTrace` and unlaunched failure, never
+/// just the outcome: the durable `role_tick.outcome` record and the
+/// `loom.runtime.usage` / `loom.runtime.usage_missing` span under the tick's
+/// `loom.role_attempt` root, the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Returns the outcome for the
+/// caller.
+///
+/// Best-effort: the emit logs and swallows its own write failures, so a
+/// telemetry hiccup never changes the outcome a caller reports. **Blocking**
+/// (the emit scans transcripts and appends to journals).
+fn close_role_tick(
+    root: &Path,
+    role: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    invocation: invocation::InvocationOutcome,
+) -> RoleTickOutcome {
+    crate::role_tick_telemetry::emit_for_tick_correlated(
+        root,
+        role,
+        started_at,
+        &invocation.outcome,
+        invocation.resolved,
+        invocation.trace,
+        invocation.unlaunched,
+    );
+    invocation.outcome
 }
 
 /// Render a caught panic payload (`Box<dyn Any + Send>`, as produced by
@@ -3173,128 +3204,6 @@ fn decide_root_tick_detailed(
     concurrent_dispatch::admit_root_tick(root, name, prompt, in_progress, &config)
 }
 
-/// Spawn the role-runner loop for a single role on a single workspace on the
-/// shared daemon runtime. Intended for tests; production uses
-/// [`spawn_multi_role_task`] (the multi-workspace entry point wired into
-/// `main.rs`).
-///
-/// Mirrors `crate::work_finder::spawn_work_finder_task` (removed, #12406) /
-/// [`crate::main_health_gate`]: the **first tick is skipped** so several
-/// role loops starting at daemon boot don't burst several `claude` sessions
-/// at once — see the module docs.
-pub fn spawn_role_task<R>(
-    mut runner: R,
-    spec: RoleSpec,
-    interval: Duration,
-    drain: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    root: PathBuf,
-    in_progress: InProgressGuard,
-) -> tokio::task::JoinHandle<()>
-where
-    R: RoleInvocationRunner + Send + 'static,
-{
-    log::info!("role_runner: starting {} loop (interval={}s)", spec.name, interval.as_secs());
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // skip immediate first tick (see module docs)
-        loop {
-            ticker.tick().await;
-            // Scheduled drain (#4090): role ticks have no sweep-registry entry to
-            // await, so a drain cannot wait for an in-flight tick — but it MUST
-            // stop new ticks from *starting* (e.g. a Champion mid-merge). Skip
-            // the whole tick while draining.
-            if drain.load(std::sync::atomic::Ordering::Relaxed) {
-                log::debug!(
-                    "role_runner: {} tick skipped — drain in progress (no new role dispatch)",
-                    spec.name
-                );
-                continue;
-            }
-            // Shared GitHub rate limit exhausted (#4429): a role session
-            // spawned now would burn a token slot just to fail its own gh
-            // calls against the same wall — skip until the window resets.
-            if crate::rate_limit_breaker::global_skip_pass("role_runner") {
-                log::debug!(
-                    "role_runner: {} tick skipped — rate-limit cooldown (#4429)",
-                    spec.name
-                );
-                continue;
-            }
-            let name = spec.name;
-            // #5656: identical to `spec.prompt` for every role but `architect`
-            // (whose per-invocation proposal cap is re-read each tick, so a
-            // config edit hot-applies like every other role-runner knob).
-            let tick_config = read_role_runner_config(&root);
-            let prompt = resolve_role_prompt(&spec, &tick_config);
-            // Shared in-progress guard (#4364): skip this interval tick if an
-            // idle-triggered (or overlapping) run for the same (root, role) is
-            // already active. Held for the whole invocation; cleared on drop.
-            //
-            // #6102: the same call now also enforces the concurrent role-agent
-            // ceiling, re-resolved each tick so a config edit hot-applies like
-            // every other role-runner knob.
-            let _run_guard = match RoleRunGuard::admit(
-                in_progress.clone(),
-                root.clone(),
-                name,
-                resolve_max_concurrent(&tick_config),
-            ) {
-                RoleAdmission::Admitted(g) => g,
-                RoleAdmission::InProgress => {
-                    log::debug!(
-                        "role_runner: {} tick for {} skipped — a run is already in progress \
-                         (#4364)",
-                        name,
-                        root.display()
-                    );
-                    continue;
-                }
-                RoleAdmission::CeilingReached { active, ceiling } => {
-                    log::warn!(
-                        "role_runner: {} tick for {} not admitted — {active} role agent(s) \
-                         already in flight at the ceiling of {ceiling} \
-                         (autonomous.roleRunner.maxConcurrent / \
-                         {ROLE_RUNNER_MAX_CONCURRENT_ENV}, #6102); retrying next tick",
-                        name,
-                        root.display()
-                    );
-                    continue;
-                }
-                // Unreachable: `admit` applies no role budget (#9391) and no
-                // demand reservation (#9392).
-                RoleAdmission::RoleBudgetReached { .. } | RoleAdmission::ReservationHeld { .. } => {
-                    continue
-                }
-            };
-            let tick_start = Instant::now();
-            let probe_root = root.clone();
-            let joined = tokio::task::spawn_blocking(move || {
-                // Cross-host collision detection (#4623) — detection only; the
-                // invocation itself is unchanged.
-                let outcome =
-                    invoke_with_collision_probe(&mut runner, &probe_root, name, &prompt, interval);
-                (outcome, runner)
-            })
-            .await;
-            let elapsed = tick_start.elapsed();
-            match joined {
-                Ok((outcome, r)) => {
-                    runner = r;
-                    log_outcome(spec.name, &outcome, elapsed);
-                }
-                Err(e) => {
-                    log::error!(
-                        "role_runner: {} invocation task panicked ({e}); stopping this role's loop",
-                        spec.name
-                    );
-                    return;
-                }
-            }
-        }
-    })
-}
-
 /// Spawn the **multi-workspace** role-runner loop for one role (mirrors
 /// [`crate::token_ranking_refresh::spawn_multi_token_ranking_refresh_task`])
 /// on the shared daemon runtime.
@@ -3332,6 +3241,35 @@ pub fn spawn_multi_role_task(
     in_progress: InProgressGuard,
     pool_exhausted_observer: Option<std::sync::Arc<dyn PoolExhaustedObserver>>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_multi_role_task_with(
+        spec,
+        fallback_root,
+        interval,
+        drain,
+        in_progress,
+        pool_exhausted_observer,
+        concurrent_dispatch::script_runner_factory(),
+    )
+}
+
+/// The runner seam behind [`spawn_multi_role_task`] (#13832): the identical
+/// production loop with the invocation runner factory injected, so tests
+/// drive the loop the daemon actually runs instead of a second hand-maintained
+/// copy of it (the removed single-workspace test double, which had drifted
+/// from this loop's admission and outcome paths). The public entry point passes
+/// [`concurrent_dispatch::script_runner_factory`]; tests pass a scripted
+/// fake. Everything else — the drain gate, the rate-limit cooldown, the
+/// registry re-read, missing-root and hold filtering, admission, concurrent
+/// dispatch, reaping and outcome logging — is the production path unchanged.
+pub(crate) fn spawn_multi_role_task_with(
+    spec: RoleSpec,
+    fallback_root: PathBuf,
+    interval: Duration,
+    drain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    in_progress: InProgressGuard,
+    pool_exhausted_observer: Option<std::sync::Arc<dyn PoolExhaustedObserver>>,
+    runner_factory: concurrent_dispatch::RunnerFactory,
+) -> tokio::task::JoinHandle<()> {
     log::info!(
         "role_runner: starting {} multi-workspace loop (interval={}s)",
         spec.name,
@@ -3351,7 +3289,7 @@ pub fn spawn_multi_role_task(
         let mut dispatcher = concurrent_dispatch::RoleDispatcher::new(
             spec,
             interval,
-            concurrent_dispatch::script_runner_factory(),
+            runner_factory,
             concurrent_dispatch::forge_queue_probe(),
             pool_exhausted_observer,
         );
@@ -3401,14 +3339,11 @@ pub fn spawn_multi_role_task(
                 continue;
             }
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "role_runner: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "role_runner",
+                module_path!(),
+                &fallback_root,
+            );
             // Skip registered roots whose directory no longer exists on disk
             // (#4326) so a dangling entry cannot burn every tick forever —
             // warn-and-skip, never auto-remove (`loom-daemon status` flags it,
@@ -3462,72 +3397,8 @@ fn tick_is_implausibly_fast(outcome: &RoleTickOutcome, elapsed: Duration) -> boo
     matches!(outcome, RoleTickOutcome::Success) && elapsed < IMPLAUSIBLY_FAST_TICK
 }
 
-/// Log a single-workspace invocation outcome, including elapsed tick
-/// duration. Never escalates to `error!` — a role-invocation failure is never
-/// fatal to the daemon. See [`tick_is_implausibly_fast`] for the `WARN`
-/// escalation on a suspiciously-fast `Success`.
-fn log_outcome(role: &str, outcome: &RoleTickOutcome, elapsed: Duration) {
-    match outcome {
-        RoleTickOutcome::Success if tick_is_implausibly_fast(outcome, elapsed) => {
-            log::warn!(
-                "role_runner: {role} tick completed in {elapsed:.1?} — implausibly fast for a \
-                 real session (threshold {IMPLAUSIBLY_FAST_TICK:.0?}); this may be a no-op that \
-                 exited 0 without doing real work (e.g. a slash-command prompt that did not \
-                 resolve)"
-            );
-        }
-        RoleTickOutcome::Success => {
-            log::info!("role_runner: {role} tick completed in {elapsed:.1?}");
-        }
-        RoleTickOutcome::Failure(reason) => {
-            log::warn!(
-                "role_runner: {role} tick failed after {elapsed:.1?} (logged and skipped, never \
-                 fatal): {reason}"
-            );
-        }
-        RoleTickOutcome::RuntimeRejected(rejection) => {
-            log::warn!("role_runner: {role} runtime admission rejected: {rejection}");
-        }
-        RoleTickOutcome::NoTokenPool => {
-            log::warn!(
-                "role_runner: {role} tick skipped after {elapsed:.1?} — no token pool available \
-                 (neither a per-repo .loom/tokens/ pool nor a provisioned shared pool at \
-                 ~/.loom/tokens; run `loom-daemon tokens bootstrap` for a per-repo pool, or \
-                 `loom-daemon tokens bootstrap --shared` for the machine-level pool — see \
-                 .loom/docs/token-pool.md, #4642)"
-            );
-        }
-        RoleTickOutcome::PoolExhausted { next_clear_at, .. } => {
-            log::warn!(
-                "role_runner: {role} tick skipped after {elapsed:.1?} — {}; next check ~{} (#7607)",
-                outcome.pool_hold_phrase(),
-                next_clear_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-            );
-        }
-        RoleTickOutcome::ModelRuntimeMismatch(mismatch) => {
-            log::warn!(
-                "role_runner: {role} tick skipped after {elapsed:.1?} — {} (#5028)",
-                mismatch.detail()
-            );
-        }
-        RoleTickOutcome::LoadSkipped {
-            load_per_core,
-            detail,
-        } => {
-            log::warn!(
-                "role_runner: {role} tick skipped after {elapsed:.1?}: skipped: host saturated \
-                 (load/core {load_per_core:.2}) at the tick ceiling — not counted as a failure \
-                 (#6637): {detail}"
-            );
-        }
-        RoleTickOutcome::QueueEmpty => {
-            log::debug!("role_runner: {role} tick skipped — its work queue is empty (#9391)");
-        }
-    }
-}
-
-/// Root-aware variant of [`log_outcome`] for the **fire-and-forget idle path**
-/// ([`observe_and_fire_idle`], #4364). Unlike the repeating multi-workspace
+/// Log an invocation outcome with root context for the **fire-and-forget
+/// idle path** ([`observe_and_fire_idle`], #4364). Unlike the repeating multi-workspace
 /// interval loop — which uses [`log_outcome_for_root_deduped`] to suppress a
 /// persistently-failing root's per-tick WARN noise (#4349) — an idle-triggered
 /// run fires exactly once on a busy→idle *edge* and is dispatched as a detached
@@ -3558,8 +3429,9 @@ fn log_outcome_for_root(role: &str, root: &Path, outcome: &RoleTickOutcome, elap
             root.display()
         ),
         RoleTickOutcome::RuntimeRejected(rejection) => log::warn!(
-            "role_runner: {role} runtime admission rejected for {} after {elapsed:.1?}: {rejection}",
-            root.display()
+            "role_runner: {role} runtime admission rejected for {} after {elapsed:.1?}: {}",
+            root.display(),
+            rejection.refusal_log_line()
         ),
         RoleTickOutcome::NoTokenPool => log::warn!(
             "role_runner: {role} tick for {} skipped after {elapsed:.1?} — no token pool \
@@ -3746,7 +3618,7 @@ fn classify_root_tick_log(
     }
 }
 
-/// Root-aware, **state-change-deduped** variant of [`log_outcome`] for the
+/// Root-aware, **state-change-deduped** outcome logger for the
 /// multi-workspace loop (#4349). `failing` tracks, per root, whether the
 /// *previous* tick for that root ended in [`RoleTickOutcome::Failure`] (or
 /// [`RoleTickOutcome::RuntimeRejected`]); `no_token_pool` tracks, per root and
@@ -3787,7 +3659,7 @@ fn log_outcome_for_root_deduped(
     );
     let reason = match outcome {
         RoleTickOutcome::Failure(reason) => reason.as_str(),
-        RoleTickOutcome::RuntimeRejected(rejection) => rejection.reason.as_str(),
+        RoleTickOutcome::RuntimeRejected(rejection) => rejection.refusal_line(),
         RoleTickOutcome::Success | RoleTickOutcome::NoTokenPool => "",
         RoleTickOutcome::PoolExhausted { .. } => "",
         RoleTickOutcome::ModelRuntimeMismatch(_) => "",
@@ -3972,8 +3844,11 @@ pub use roster::spawn_roster_heartbeat_task;
 pub(crate) mod model_resolution;
 use model_resolution::reconcile_unpinned_model_with_runtime;
 pub use model_resolution::{
-    is_cli_default_model_sentinel, resolve_role_runner_effort, resolve_role_runner_model,
-    ModelRuntimeMismatch, CLI_DEFAULT_MODEL_SENTINEL, UNSET_EFFORT_SOURCE,
+    is_cli_default_model_sentinel, resolve_role_runner_effort,
+    resolve_role_runner_effort_for_launch, resolve_role_runner_effort_for_runtime,
+    resolve_role_runner_model, resolve_role_runner_model_for_launch,
+    resolve_role_runner_service_tier_for_runtime, ModelRuntimeMismatch, CLI_DEFAULT_MODEL_SENTINEL,
+    CODEX_DEFAULT_EFFORT, CODEX_DEFAULT_EFFORT_SOURCE, UNSET_EFFORT_SOURCE,
 };
 
 // Per-reason skipped-tick tallies, with a race-free per-thread view for
@@ -3995,9 +3870,13 @@ use skip_counters::{
 pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
-// `role_runner/ratification_lane.rs`.
+// `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
+// `role_runner/ratification_gate.rs` (#15870).
+pub mod ratification_attempts;
 pub mod ratification_dispatch;
+pub mod ratification_gate;
 pub mod ratification_lane;
+pub mod ratification_settled;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

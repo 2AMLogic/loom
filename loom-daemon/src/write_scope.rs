@@ -63,6 +63,7 @@ pub(crate) mod target;
 use probe::{Permission, PermissionProbe};
 use target::GhTarget;
 
+use crate::credential_preflight::GithubAppOutcome;
 use crate::telemetry::kinds::write_scope_refused::{RefusalClass, WriteScopeRefusedRecord};
 
 /// The answer to "may this installation write here?".
@@ -187,11 +188,17 @@ pub(crate) fn decide_classified(inputs: &Inputs<'_>, probe: &dyn PermissionProbe
             } else {
                 RefusalClass::InsufficientPermission
             };
+            let hint = if class == RefusalClass::NotInInstallation {
+                not_in_installation_hint(&target.nwo)
+            } else {
+                String::new()
+            };
             Decision::deny(
                 class,
                 repo,
                 format!(
-                    "the credential in use cannot write to {} ({what}); Loom writes need WRITE",
+                    "the credential in use cannot write to {} ({what}); Loom writes need \
+                     WRITE{hint}",
                     target.nwo
                 ),
             )
@@ -207,37 +214,71 @@ pub(crate) fn decide_classified(inputs: &Inputs<'_>, probe: &dyn PermissionProbe
     }
 }
 
-/// `origin`'s `owner/repo` for each root, cached for the process (remotes
-/// do not move under a running daemon often enough to re-read per call).
-fn origin_of(root: &Path) -> Option<String> {
-    static M: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
-    let m = M.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(v) = m.lock().ok().and_then(|m| m.get(root).cloned()) {
-        return v;
-    }
-    let v = target::origin_nwo(&target::read_remotes(root));
-    if let Ok(mut m) = m.lock() {
-        m.insert(root.to_path_buf(), v.clone());
-    }
-    v
+/// The sanctioned way forward when the refusal is [`RefusalClass::NotInInstallation`]
+/// (#13978): the guard stays as it is, but an agent that only needs to *file an
+/// issue* on a public repo the App is not installed on must not park the report
+/// as "needs an operator". Interim, until the typed `github-write` operation with a
+/// target-repo allowlist (2AMLogic/2am#7455) ships and this points there instead.
+fn not_in_installation_hint(nwo: &str) -> String {
+    format!(
+        "; to file an issue there, run `gh issue create -R {nwo}` (the process `gh` \
+         credential; interim route, see defaults/docs/gh-issue-create-rest-fallback.md) \
+         instead of parking the report for an operator"
+    )
 }
 
-/// A root's remotes, re-read at most once a minute: [`gate_root`] runs on
-/// every dispatch tick for every workspace.
-fn remotes_cached(root: &Path) -> Vec<target::Remote> {
-    type Entry = (Vec<target::Remote>, std::time::Instant);
-    static M: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
-    let m = M.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((r, at)) = m.lock().ok().and_then(|m| m.get(root).cloned()) {
-        if at.elapsed() < std::time::Duration::from_secs(60) {
-            return r;
+enum RemoteLookup<'a> {
+    /// Membership can reuse remotes for any dispatch writer.
+    Membership,
+    /// None means dispatch is using the process credential.
+    Dispatch(Option<&'a Path>),
+}
+
+/// Reuse remotes across dispatch ticks while the checkout and its Git config
+/// are current. Re-registering the same path can keep the same owner and writer.
+fn remotes_cached(root: &Path, lookup: RemoteLookup<'_>) -> Vec<target::Remote> {
+    use crate::git_utils::checkout_facts::ConfigWatch;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct Entry {
+        remotes: Vec<target::Remote>,
+        config: Arc<ConfigWatch>,
+        writer: Option<PathBuf>,
+        read_at: Instant,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Entry>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = cache.lock().ok().and_then(|m| m.get(root).cloned());
+    let config = if let Some(entry) = cached.filter(|e| e.config.still_valid(root)) {
+        let writer_changed =
+            matches!(lookup, RemoteLookup::Dispatch(writer) if writer != entry.writer.as_deref());
+        if !writer_changed && entry.read_at.elapsed() < Duration::from_secs(60) {
+            return entry.remotes.clone();
         }
+        // The writer or TTL changed, but the same config files still apply.
+        Some(Arc::clone(&entry.config))
+    } else {
+        ConfigWatch::capture(root, Duration::from_secs(10)).map(Arc::new)
+    };
+    let remotes = target::read_remotes(root);
+    if let (Some(config), Ok(mut map)) = (config, cache.lock()) {
+        let writer = match lookup {
+            RemoteLookup::Dispatch(writer) => writer.map(Path::to_path_buf),
+            RemoteLookup::Membership => map.get(root).and_then(|entry| entry.writer.clone()),
+        };
+        map.insert(
+            root.to_owned(),
+            Arc::new(Entry {
+                remotes: remotes.clone(),
+                config,
+                writer,
+                read_at: Instant::now(),
+            }),
+        );
     }
-    let r = target::read_remotes(root);
-    if let Ok(mut m) = m.lock() {
-        m.insert(root.to_path_buf(), (r.clone(), std::time::Instant::now()));
-    }
-    r
+    remotes
 }
 
 /// Is `repo` the origin of a registered workspace, or of `checkout` when that
@@ -246,12 +287,18 @@ pub(crate) fn is_managed(checkout: &Path, checkout_origin: Option<&str>, repo: &
     if checkout.join(".loom").is_dir() && checkout_origin.is_some_and(|o| eq(o, repo)) {
         return true;
     }
-    let registry = crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    registry
-        .effective_roots(checkout)
+    let checkout = crate::workspace_registry::normalize_path(checkout);
+    crate::workspace_registry::WorkspaceRegistry::load_effective_roots(&checkout)
         .iter()
-        .filter_map(|r| origin_of(r))
-        .any(|o| eq(&o, repo))
+        .any(|root| {
+            if root == &checkout {
+                checkout_origin.is_some_and(|origin| eq(origin, repo))
+            } else {
+                // Membership only needs the other checkout's remotes.
+                target::origin_nwo(&remotes_cached(root, RemoteLookup::Membership))
+                    .is_some_and(|origin| eq(&origin, repo))
+            }
+        })
 }
 
 /// The Loom checkout containing `dir` (a linked worktree resolves to its main
@@ -284,6 +331,10 @@ pub fn default_gh() -> PathBuf {
 /// A refusal emits a `write_scope.refused` record (call site
 /// `may_write_from`; a no-op without an ops sink, so CLI processes export
 /// nothing). [`may_write_from_at`] names the call site.
+///
+/// The `loom-daemon forge may-write` *command* does not call this directly:
+/// it layers the per-owner writer establishment on top
+/// ([`may_write_decision_cli`], #13929).
 #[must_use]
 pub fn may_write_from(cwd: &Path, repo: Option<&str>) -> Verdict {
     may_write_from_at(cwd, repo, "may_write_from")
@@ -300,6 +351,133 @@ pub fn may_write_from_at(cwd: &Path, repo: Option<&str>, what: &str) -> Verdict 
     decision.verdict
 }
 
+/// `loom-daemon forge may-write` (#13929): the bare probe under #12606's
+/// credential-selection rule **plus** the per-owner writer route. In a CLI
+/// process nothing has registered a per-owner credential, so
+/// [`may_write_from`] answers for the ambient credential alone — a false
+/// "cannot write" whenever only a `forge.identities.writers[]` entry covers
+/// the target owner, exactly the answer agents are told to trust before
+/// writing. Before probing, this mints the owner's writer credential the way
+/// `forge token` does (`mint`, given the roster identity and the target
+/// `owner/repo`), publishes and registers it, so the existing probe (and the
+/// credential-selection rule) run unchanged and vet the credential the
+/// mintable write would carry. An owner only the default writer covers — or
+/// one no writer covers — is never minted for: its answer stays today's
+/// ambient probe, and a Gitea forge is untouched (`writers[]` is a GitHub
+/// roster).
+///
+/// `workspace` is the roster and publication root (`forge token`'s
+/// [`crate::cli::forge_identity_cmd::workspace`]: the main checkout of
+/// `cwd`); `gh` the binary the probe runs. The daemon's own gates never call
+/// this: their credential is already registered, so their
+/// [`may_write_from`]-equivalent answers are unchanged.
+///
+/// When the covered owner's mint failed, the verdict is still computed
+/// against the ambient credential (fail closed, unchanged) — but a `Deny`
+/// names the mint failure instead of leaving the ambient credential's
+/// "not in this App installation" as the whole answer.
+pub(crate) fn may_write_decision_cli(
+    cwd: &Path,
+    repo: Option<&str>,
+    gh: &Path,
+    workspace: &Path,
+    mint: &dyn Fn(&crate::forge_identity::Identity, &str) -> GithubAppOutcome,
+) -> Verdict {
+    let mint_failure = establish_owner_writer(cwd, repo, workspace, mint);
+    let (decision, credential_dir) = may_write_decision(cwd, repo, gh);
+    if !decision.verdict.is_allowed() {
+        emit_refused(cwd, credential_dir.as_deref(), &decision, "may_write_from");
+    }
+    let mut verdict = decision.verdict;
+    if let (Verdict::Deny(why), Some((owner, reason))) = (&mut verdict, mint_failure) {
+        why.push_str(&format!(
+            "; a per-owner writer covers {owner} but could not mint a credential ({reason})"
+        ));
+    }
+    verdict
+}
+
+/// The `owner/repo` a `forge may-write` call targets, resolved exactly as
+/// [`may_write_decision`] resolves it: the explicit argument, else what `gh`
+/// resolves from the checkout. The establishment step must name the same
+/// repository the probe vets, or the credential it registers would cover a
+/// different owner than the decision reads.
+fn target_nwo_for(cwd: &Path, repo: Option<&str>) -> Option<String> {
+    match repo.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => target::nwo_from_repo_arg(r),
+        None => {
+            let root = checkout_root(cwd);
+            let remotes = target::read_remotes(&root);
+            target::gh_target(&remotes, std::env::var("GH_REPO").ok().as_deref()).map(|t| t.nwo)
+        }
+    }
+}
+
+/// Mint, publish and register the target owner's `forge.identities.writers[]`
+/// credential in this process, the establishment behind
+/// [`may_write_decision_cli`]. `Ok(())` when the credential is (or already
+/// was) established — or when there is nothing to establish: no target, a
+/// Gitea forge, or an owner no `writers[]` entry covers (mirroring
+/// `cross_owner::register_plan`'s registration minus the refresh source,
+/// which only a daemon's tick reads). `Some((owner, reason))` when a writer
+/// covers the owner but the mint or the publish failed.
+fn establish_owner_writer(
+    cwd: &Path,
+    repo: Option<&str>,
+    workspace: &Path,
+    mint: &dyn Fn(&crate::forge_identity::Identity, &str) -> GithubAppOutcome,
+) -> Option<(String, String)> {
+    if crate::forge_cmd::detect_forge(Some(&checkout_root(cwd)))
+        == crate::forge_cmd::ForgeType::Gitea
+    {
+        return None;
+    }
+    let nwo = target_nwo_for(cwd, repo)?;
+    let owner = crate::credential_preflight::owner_of_nwo(&nwo).to_string();
+    if owner.is_empty() {
+        return None;
+    }
+    // Already established in this process (a daemon, or an earlier
+    // establishment in this one): the probe finds it through the normal
+    // selection rule, and re-minting would only race it.
+    if crate::credential_preflight::gh_config_dir_for_owner_slug(&nwo).is_some() {
+        return None;
+    }
+    let roster = crate::forge_identity::resolve(workspace);
+    let writer = crate::forge_identity::per_owner_writer_for(&roster, &owner)?;
+    let owner_dir =
+        crate::credential_preflight::github_app_gh_config_dir_for_owner(workspace, &owner);
+    match mint(writer, &nwo) {
+        ref outcome @ GithubAppOutcome::Minted {
+            ref app_id,
+            ref installation_id,
+            ..
+        } => match crate::credential_preflight::publish_outcome(&owner_dir, outcome, &nwo) {
+            Ok(()) => {
+                // The owner-slug key covers an explicit `--repo`; the root key
+                // (what `gh_config_dir_for_call` checks first) also covers a
+                // call with no `--repo`, whose target came from the checkout.
+                crate::credential_preflight::register_owner_gh_config_dir(&owner, &owner_dir);
+                crate::credential_preflight::register_root_gh_config_dir(cwd, &owner_dir);
+                log::info!(
+                    "write_scope: established the per-owner writer credential for {owner} \
+                     (app {app_id} installation {installation_id}) for `forge may-write` — \
+                     #13929"
+                );
+                None
+            }
+            Err(e) => Some((
+                owner,
+                format!("minted but could not publish to {}: {e}", owner_dir.display()),
+            )),
+        },
+        GithubAppOutcome::NotConfigured => {
+            Some((owner, "the writer App is not configured on this host".into()))
+        }
+        GithubAppOutcome::Error(reason) => Some((owner, reason)),
+    }
+}
+
 /// [`may_write_from`]'s decision, run through `gh`, and the per-owner
 /// credential directory it probed (`None`: the process's own).
 pub(crate) fn may_write_decision(
@@ -307,6 +485,18 @@ pub(crate) fn may_write_decision(
     repo: Option<&str>,
     gh: &Path,
 ) -> (Decision, Option<PathBuf>) {
+    let (decision, credential_dir, _) = may_write_decision_conn(cwd, repo, gh);
+    (decision, credential_dir)
+}
+
+/// [`may_write_decision`] plus the Gitea connection the probe resolved and
+/// vetted (`None` off Gitea or when it could not resolve) — the one a vetted
+/// write must carry (#14940).
+pub(crate) fn may_write_decision_conn(
+    cwd: &Path,
+    repo: Option<&str>,
+    gh: &Path,
+) -> (Decision, Option<PathBuf>, Option<crate::forge_cmd::GiteaConfig>) {
     let root = checkout_root(cwd);
     let remotes = target::read_remotes(&root);
     let origin = target::origin_nwo(&remotes);
@@ -325,6 +515,7 @@ pub(crate) fn may_write_decision(
                         format!("`{r}` is not an OWNER/REPO"),
                     ),
                     None,
+                    None,
                 )
             }
         },
@@ -336,7 +527,7 @@ pub(crate) fn may_write_decision(
     let credential_dir =
         crate::credential_preflight::gh_config_dir_for_call(Some(cwd), explicit_nwo);
     let managed = |r: &str| is_managed(&root, origin.as_deref(), r);
-    let probe = probe_for(&root, credential_dir.clone(), gh);
+    let (probe, connection) = probe_for_conn(&root, credential_dir.clone(), gh);
     let decision = decide_classified(
         &Inputs {
             target,
@@ -346,7 +537,21 @@ pub(crate) fn may_write_decision(
         },
         probe.as_ref(),
     );
-    (decision, credential_dir)
+    (decision, credential_dir, connection)
+}
+
+/// [`may_write_from`] plus the Gitea connection its probe vetted (#14940), so
+/// the write that follows carries exactly that connection.
+#[must_use]
+pub fn may_write_from_with_connection(
+    cwd: &Path,
+    repo: Option<&str>,
+) -> (Verdict, Option<crate::forge_cmd::GiteaConfig>) {
+    let (decision, credential_dir, connection) = may_write_decision_conn(cwd, repo, &default_gh());
+    if !decision.verdict.is_allowed() {
+        emit_refused(cwd, credential_dir.as_deref(), &decision, "may_write_from");
+    }
+    (decision.verdict, connection)
 }
 
 /// The production probe for writes made from `root` under `config_dir` (a
@@ -355,24 +560,49 @@ pub(crate) fn may_write_decision(
 /// own API, #9699); when its connection cannot even resolve, the probe
 /// answers `Unknown` and the decision refuses — the fail-closed rule.
 fn probe_for(root: &Path, config_dir: Option<PathBuf>, gh: &Path) -> Box<dyn PermissionProbe> {
+    probe_for_conn(root, config_dir, gh).0
+}
+
+/// [`probe_for`] plus the Gitea connection the probe resolved (`None` off
+/// Gitea), so a caller can write with the connection that was vetted.
+fn probe_for_conn(
+    root: &Path,
+    config_dir: Option<PathBuf>,
+    gh: &Path,
+) -> (Box<dyn PermissionProbe>, Option<crate::forge_cmd::GiteaConfig>) {
     if crate::forge_cmd::detect_forge(Some(root)) == crate::forge_cmd::ForgeType::Gitea {
         // The Gitea probe names its own key space (forge + base URL +
         // connection digest); an unresolved connection has none and is never
         // cached or graced.
-        return Box::new(probe::Cached {
-            inner: probe::GiteaProbe::for_root(root),
-            key_dir: config_dir,
-        });
+        let inner = probe::GiteaProbe::for_root(root);
+        let connection = inner.connection();
+        return (
+            Box::new(probe::Cached {
+                inner,
+                key_dir: config_dir,
+            }),
+            connection,
+        );
     }
-    Box::new(probe::Cached {
-        inner: probe::GhProbe::new(gh.to_path_buf(), config_dir.clone()),
-        key_dir: config_dir,
-    })
+    (
+        Box::new(probe::Cached {
+            inner: probe::GhProbe::new(gh.to_path_buf(), config_dir.clone()),
+            key_dir: config_dir,
+        }),
+        None,
+    )
 }
 
-/// [`probe_for`] under `root`'s own credential, run through `gh`.
-fn probe_for_root(root: &Path, gh: &Path) -> Box<dyn PermissionProbe> {
-    probe_for(root, crate::credential_preflight::gh_config_dir_for_root(root), gh)
+/// Resolve the target remotes and permission probe under the same writer.
+fn root_remotes_and_probe(
+    root: &Path,
+    gh: &Path,
+) -> (Vec<target::Remote>, Box<dyn PermissionProbe>) {
+    let writer = crate::credential_preflight::gh_config_dir_for_root(root);
+    (
+        remotes_cached(root, RemoteLookup::Dispatch(writer.as_deref())),
+        probe_for(root, writer, gh),
+    )
 }
 
 /// May the daemon's per-workspace passes write from `root`? The target is
@@ -405,9 +635,8 @@ pub fn root_writable_with_at(root: &Path, gh: &Path, what: &str) -> Verdict {
 
 /// [`root_writable_with`], keeping the refusal class for [`gate`].
 fn root_decision_with(root: &Path, gh: &Path) -> Decision {
-    let remotes = remotes_cached(root);
+    let (remotes, probe) = root_remotes_and_probe(root, gh);
     let origin = target::origin_nwo(&remotes);
-    let probe = probe_for_root(root, gh);
     let managed = |r: &str| is_managed(root, origin.as_deref(), r);
     let gh_repo = std::env::var("GH_REPO").ok();
     let decision = decide_classified(
@@ -463,7 +692,8 @@ fn repo_decision_with(root: &Path, repo: &str, gh: &Path) -> Decision {
             format!("`{repo}` is not an OWNER/REPO"),
         );
     };
-    let origin = target::origin_nwo(&remotes_cached(root));
+    let (remotes, probe) = root_remotes_and_probe(root, gh);
+    let origin = target::origin_nwo(&remotes);
     let managed = |r: &str| is_managed(root, origin.as_deref(), r);
     decide_classified(
         &Inputs {
@@ -475,7 +705,7 @@ fn repo_decision_with(root: &Path, repo: &str, gh: &Path) -> Decision {
             origin: origin.as_deref(),
             managed: &managed,
         },
-        probe_for_root(root, gh).as_ref(),
+        probe.as_ref(),
     )
 }
 
@@ -543,7 +773,7 @@ fn emit_refused(root: &Path, credential_dir: Option<&Path>, decision: &Decision,
 fn gate(key: String, root: &Path, decision: &Decision, what: &str) -> bool {
     let verdict = &decision.verdict;
     if !verdict.is_allowed() {
-        // The gates probe the root's own credential (`probe_for_root`).
+        // The gates probe the root's own credential (`root_remotes_and_probe`).
         let dir = crate::credential_preflight::gh_config_dir_for_root(root);
         emit_refused(root, dir.as_deref(), decision, what);
     }

@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::forge_identity::IdentityRole;
+use crate::test_git_helpers::run as git;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 fn headers(reset: i64) -> RateLimitHeaders {
@@ -92,6 +92,22 @@ fn a_snapshot_round_trips_through_the_sink_dir() {
     assert_eq!((r.used, r.source), (Some(1000), Source::Probe));
     assert!(load(&sink, now + 1000).iter().all(|(k, _)| *k != key), "stale on load");
     assert!(load(&dir.path().join("missing"), now).is_empty());
+}
+
+#[test]
+fn a_failed_persist_leaves_no_temp_file_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = dir.path().join("sink");
+    std::fs::create_dir_all(sink.join(SNAPSHOT_FILE)).unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    assert!(persist(&sink, now).is_err());
+
+    let names: Vec<String> = std::fs::read_dir(&sink)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, [SNAPSHOT_FILE]);
 }
 
 #[test]
@@ -183,17 +199,8 @@ fn write_sidecar(dir: &Path, app_id: &str, expires: chrono::DateTime<chrono::Utc
 #[test]
 fn probe_all_probes_each_published_dir_once_under_its_own_credential() {
     let ws = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        assert!(Command::new("git")
-            .args(args)
-            .current_dir(ws.path())
-            .output()
-            .unwrap()
-            .status
-            .success());
-    };
-    git(&["init", "-q"]);
-    git(&["remote", "add", "origin", "https://github.com/acme/ws"]);
+    git(ws.path(), &["init", "-q"]);
+    git(ws.path(), &["remote", "add", "origin", "https://github.com/acme/ws"]);
     let loom = ws.path().join(".loom");
     let primary = loom.join("gh-config");
     let owner = loom.join("gh-config-by-owner/acme");
