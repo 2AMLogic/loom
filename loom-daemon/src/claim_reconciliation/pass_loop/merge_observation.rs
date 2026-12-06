@@ -419,10 +419,10 @@ pub fn incomplete_record_expired(observed_at: &str, now: &str) -> bool {
 
 /// Would posting `body` duplicate an audit comment already on the issue?
 ///
-/// Three shapes are idempotence-guarded during the overlap release, each
-/// matched the way Champion's own marker grep works (content, not trust —
-/// a copied marker can only make the pass skip a comment, never post a
-/// second one):
+/// Three shapes are idempotence-guarded wherever this pass posts them — the
+/// overlap release's audit comments and the AC-hold notice — each matched the
+/// way Champion's own marker grep works (content, not trust — a copied marker
+/// can only make the pass skip a comment, never post a second one):
 ///
 /// - the AC-hold notice: its full `<!-- champion:ac-hold pr=P sha=H -->`
 ///   marker line, byte-for-byte;
@@ -579,18 +579,11 @@ impl<F: Forge> Host for AsHost<'_, F> {
         self.0.issue_kind(repo, issue)
     }
     fn helper(&self, func: &str, args: &[&str]) -> bool {
-        if func == "forge_gh_comment_rl_safe" && args.len() >= 3 && dedupe_key(args[2]).is_some() {
-            let existing = self.0.issue_comments(args[0], args[1]);
-            if comment_already_posted(args[2], &existing) {
-                log::debug!(
-                    "merge_observation: issue #{} already carries this audit comment for its \
-                     merge — not re-posting",
-                    args[1]
-                );
-                return true;
-            }
+        if func == "forge_gh_comment_rl_safe" && args.len() >= 3 {
+            comment_once(self.0, args[0], args[1], args[2])
+        } else {
+            self.0.helper(func, args)
         }
-        self.0.helper(func, args)
     }
     fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
         self.0.close_issue(repo, issue, comment)
@@ -601,6 +594,23 @@ impl<F: Forge> Host for AsHost<'_, F> {
     fn timestamp(&self) -> String {
         now_timestamp()
     }
+}
+
+/// `forge_gh_comment_rl_safe` behind [`comment_already_posted`]: a guarded
+/// body ([`dedupe_key`]) already on the issue is not posted again and reads as
+/// posted. Both writers of a guarded comment go through here — the retired
+/// shell passes, via [`AsHost`], and the AC-hold notice — so a merge the pass
+/// observes again (another host's record store, a record dropped at the retry
+/// TTL) does not stack identical notices on the issue (#16871).
+fn comment_once(f: &impl Forge, repo: &str, issue: &str, body: &str) -> bool {
+    if dedupe_key(body).is_some() && comment_already_posted(body, &f.issue_comments(repo, issue)) {
+        log::debug!(
+            "merge_observation: issue #{issue} already carries this audit comment for its \
+             merge — not re-posting"
+        );
+        return true;
+    }
+    f.helper("forge_gh_comment_rl_safe", &[repo, issue, body])
 }
 
 fn mk_rec(level: &str, text: impl Into<String>) -> bookkeeping::Record {
@@ -1386,9 +1396,12 @@ fn close_check(
 
 /// The out-of-band AC hold (#6883): reopen if the merge already closed the
 /// issue, post the marker-idempotent notice, and add `loom:operator`. The
-/// marker is byte-identical to the one
-/// (Champion's former `hold_issue_on_unverified_ac`, retired by #14905), so a
-/// hold posted before the cutover is still recognized and never re-posted.
+/// notice goes through [`comment_once`], keyed on its `pr=`/`sha=` marker, so
+/// a hold for this PR and head already on the issue — an earlier pass's,
+/// another host's, or Champion's pre-#14905 one, whose marker is
+/// byte-identical — is recognized and never re-posted (#16871). The reopen and
+/// the label are applied on every pass that reaches the hold; only the
+/// comment is skipped.
 fn hold_for_unverified_ac(
     f: &impl Forge,
     rec: &MergeRecord,
@@ -1437,7 +1450,7 @@ fn hold_for_unverified_ac(
         pr = rec.pr,
         head = rec.head
     );
-    if !f.helper("forge_gh_comment_rl_safe", &[&rec.repo, issue, &body]) {
+    if !comment_once(f, &rec.repo, issue, &body) {
         out.push(mk_rec(
             "WARNING",
             format!("Could not post the AC-hold notice on issue #{issue}"),
