@@ -1403,31 +1403,32 @@ and then runs it in the current shell. The ask tier already read that body as
 live (#8156 keeps it visible in `COMMAND_ASK_SCAN`), but the write-target scan
 re-masked its own input, so `cat > <main>/evil.sh` in the body allowed from a
 worktree cwd while the same body under `bash <<'EOF'` denied. The scan now
-runs once more over the comment-stripped original command whenever a
-`NAME=$(cat <<DELIM … DELIM)` capture is fed to `eval`, `sh -c`, `source`, or
-a pipe into a shell, and there the masker keeps every heredoc body of that
-capture visible: heredoc one and heredoc two or later, a quoted or an unquoted
-delimiter, and the double-quoted spelling `R="$(cat <<'EOF' … EOF)"`, whose
-redundant pair of quotes is dropped in the copy that is scanned. The pass
-reads the whole command, so the body is judged in context: the outer `cd` and
-the outer `NAME=value` words resolve its relative targets and variables,
-exactly as they do for a heredoc an interpreter is fed on the opener line.
-Prose that merely quotes the idiom is unaffected, because nothing re-parses
-it: the display-only read (`echo "$R"`), a capture that is never read, and
-`cat <<'EOF' > /tmp/x … EOF` all stay allowed. It is a separate pass on
-purpose. Read in place, a `cd` in the body would move the primary scan's
-tracked cwd onto the lines after the capture, and from a main-checkout cwd a
-write between the capture and the eval would then be allowed. The pass is
-purely additive: it can turn an allow into a deny, never the reverse. Four
-limits, stated in the source header beside `_VARCAP_AWK` rather than claimed
-away: the capture and its consumer are recognized by adjacency, so
-`R=$(echo hi; cat <<'EOF'`, `E=eval; $E "$R"` and the path-qualified
-`/bin/sh -c "$R"` are not recognized while a word that merely spells `eval`
-right before the reference fails closed; the
-capture ends at the first later line that begins with `)` or a backtick; a
-double-quoted substitution inside the body is not walked; and the ask tier
-now reads heredoc two or later of such a capture as live too, as it already
-read heredoc one. Regression coverage:
+runs once more over a transformed copy of `COMMAND_NO_COMMENT` whenever a
+`NAME=$(cat <<DELIM … DELIM)` capture's value is fed to `eval`, `source`, `.`,
+`sh -c`/`bash -c`, or a pipe into a shell before any unconditional top-level
+overwrite (`varcap_rescan_text()`). In that copy, each capture span (heredoc
+one and heredoc two or later, quoted or unquoted delimiter, `$(...)` or
+backticks, bare or double-quoted `R="$(cat <<'EOF' … EOF)"`) is replaced with
+`NAME=""`, and the captured body is spliced at each consumer site — directly in
+the current shell for `eval`/`source`/`.`, and wrapped in a subshell `( … )`
+for child shells and pipelines. Splicing at the consumer site resolves relative
+targets and variables in the consumer's exact context (`cd` and `NAME=value`
+before the consumer take effect; a `cd` inside the captured body does not shift
+cwd for commands between capture and consumer, and a child-shell consumer's
+`cd` does not leak past it). Both this pass and the ask-tier heredoc maskers
+associate consumers with the captured value in execution order (skipping
+non-interpreter heredoc bodies and stopping at unconditional top-level
+overwrites), so display-only manuals that quote `eval "$REPORT"`, earlier
+`eval`s before the capture, and later `eval`s after a replacement assignment
+stay allowed. The pass is purely additive: the primary scan is untouched, so it
+can turn an allow into a deny, never the reverse. Limits, stated in the source
+header beside `_VARCAP_AWK` rather than claimed away: the capture and its
+consumer are recognized by adjacency, so `R=$(echo hi; cat <<'EOF'`,
+`E=eval; $E "$R"` and the path-qualified `/bin/sh -c "$R"` are not recognized
+while an outer word that merely spells `eval` right before the reference fails
+closed; a double-quoted substitution inside the body is not walked; and the ask
+tier now reads heredoc two or later of such a capture as live too, as it
+already read heredoc one. Regression coverage:
 `tests/hooks/test-guard-destructive-varcap-heredoc.sh`.
 
 The guard is **on by default**. It is resolved in this order (highest precedence first):

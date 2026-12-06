@@ -74,6 +74,7 @@ vc() {
 # expanded in an assignment (no word splitting), so a template may span lines.
 vc_deny_wt()    { local c; c=$(vc "$2"); assert_deny_in_worktree "$1" "$c" "$VC_WT"; }
 vc_allow_wt()   { local c; c=$(vc "$2"); assert_allow_in_worktree "$1" "$c" "$VC_WT"; }
+vc_allow_main() { local c; c=$(vc "$2"); assert_allow "$1" "$c" "$VC_MAIN"; }
 vc_ask_wt()     { local c; c=$(vc "$2"); assert_ask "$1" "$c" "$VC_WT"; }
 
 # vc_deny_names <description> <template> <target-ERE> [main] — the command is
@@ -431,6 +432,196 @@ vc_deny_wt 'varcap (j3): a TAB-separated dot-source of a capture with a non-sh t
 cat > @MAIN@/evil.txt
 EOF
 );.${VC_TAB}\"\$R\""
+
+# --- (k) consumer-to-capture association (PR #16997 review finding 1) --------
+vc_allow_wt 'varcap (k1): display-only manual quoting eval "$REPORT" and cat > main stays allowed' \
+    "REPORT=\$(cat <<'EOF'
+Example invocation: eval \"\$REPORT\"
+Example output: cat > @MAIN@/report.txt
+EOF
+)
+echo \"\$REPORT\""
+vc_allow_wt 'varcap (k2): unquoted display-only manual quoting eval "$REPORT" and cat > main stays allowed' \
+    "REPORT=\$(cat <<EOF
+Example invocation: eval \"\$REPORT\"
+Example output: cat > @MAIN@/report.txt
+EOF
+)
+echo \"\$REPORT\""
+vc_allow_wt "varcap (k3): display-only manual quoting eval \"\$REPORT\" and $VC_ASK_PHRASE stays allowed (ask tier too)" \
+    "REPORT=\$(cat <<'EOF'
+Example invocation: eval \"\$REPORT\"
+Do not run: $VC_ASK_PHRASE
+EOF
+)
+echo \"\$REPORT\""
+vc_allow_wt 'varcap (k4): earlier eval before the capture does not mark a later display-only capture as consumed' \
+    "REPORT='echo hello'; eval \"\$REPORT\"
+REPORT=\$(cat <<'EOF'
+cat > @MAIN@/report.txt
+EOF
+)
+echo \"\$REPORT\""
+vc_allow_wt 'varcap (k5): same-line reassignment after the capture closes does not consume the capture' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/report.txt
+EOF
+); echo \"\$REPORT\"; REPORT='echo hello'; eval \"\$REPORT\""
+vc_allow_wt 'varcap (k6): unconditional reassignment after echo before a later eval does not consume the capture' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/report.txt
+EOF
+)
+echo \"\$REPORT\"
+REPORT='echo hello'; eval \"\$REPORT\""
+vc_allow_wt 'varcap (k7): unconditional unset before a later eval does not consume the capture' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/report.txt
+EOF
+)
+echo \"\$REPORT\"
+unset REPORT; eval \"\$REPORT\""
+vc_allow_wt 'varcap (k8): unconditional replacement by a safe heredoc capture before eval stays allowed' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/report.txt
+EOF
+)
+echo \"\$REPORT\"
+REPORT=\$(cat <<'EOF2'
+echo safe
+EOF2
+)
+eval \"\$REPORT\""
+vc_allow_wt 'varcap (k9): another non-interpreter heredoc mentioning eval "$REPORT" does not consume the capture' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/report.txt
+EOF
+)
+echo \"\$REPORT\"
+cat <<'DOC' > /tmp/loom-varcap-doc-$$.md
+Example invocation: eval \"\$REPORT\"
+DOC"
+# Fail-closed controls for (k): conditional, nested, command-prefix, or
+# self-referential assignments MUST NOT clear a live capture.
+vc_deny_names 'varcap (k10) control: conditional && reassignment does not clear the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+false && REPORT='echo hello'; eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k11) control: multi-line && reassignment does not clear the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+false &&
+REPORT='echo hello'
+eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k12) control: if-branch reassignment does not clear the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+if false; then REPORT='echo hello'; fi; eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k13) control: subshell reassignment does not clear the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+( REPORT='echo hello' ); eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k14) control: command-prefix env assignment before eval does not clear the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+REPORT='echo hello' eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k15) control: self-referential reassignment preserves the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+REPORT=\"\$REPORT; echo ok\"; eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k16) control: += append preserves the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+REPORT+='; echo ok'; eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k17) control: fake assignment inside multi-line quoted string does not clear the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+echo \"line1
+REPORT='echo hello'
+line3\"
+eval \"\$REPORT\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (k18) control: eval BEFORE an unconditional reassignment still consumes the capture -> deny, target named' \
+    "REPORT=\$(cat <<'EOF'
+cat > @MAIN@/evil.sh
+EOF
+)
+eval \"\$REPORT\"; REPORT='echo hello'" "$VC_MAIN/evil.sh"
+
+# --- (l) consumer-site cwd resolution (PR #16997 review finding 2) -----------
+vc_allow_wt 'varcap (l1): body cd to main does not shift cwd for a write between capture and eval -> allow' \
+    "R=\$(cat <<'EOF'
+cd @MAIN@
+EOF
+)
+echo hi > before-eval.txt
+eval \"\$R\""
+vc_allow_main 'varcap (l2): relative write captured in main, cd into worktree, then eval -> allow' \
+    "R=\$(cat <<'EOF'
+echo hi > inside-eval.txt
+EOF
+)
+cd @WT@
+eval \"\$R\""
+vc_allow_wt 'varcap (l3): relative write captured after cd main, then cd worktree, then eval -> allow' \
+    "cd @MAIN@
+R=\$(cat <<'EOF'
+echo hi > inside-eval.txt
+EOF
+)
+cd @WT@
+eval \"\$R\""
+vc_allow_wt 'varcap (l4): child-shell consumer (sh -c) cd to main does not leak to a later worktree write -> allow' \
+    "R=\$(cat <<'EOF'
+cd @MAIN@
+EOF
+)
+sh -c \"\$R\"
+echo hi > after-sh.txt"
+vc_deny_names 'varcap (l5) control: relative write captured in worktree, cd to main, then eval -> deny, target named' \
+    "R=\$(cat <<'EOF'
+echo hi > evil.sh
+EOF
+)
+cd @MAIN@
+eval \"\$R\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (l6) control: body cd to main via eval DOES shift cwd for a write AFTER eval -> deny, target named' \
+    "R=\$(cat <<'EOF'
+cd @MAIN@
+EOF
+)
+eval \"\$R\"
+echo hi > after-eval.txt" "$VC_MAIN/after-eval.txt"
+vc_deny_names 'varcap (l7) control: child-shell consumer (sh -c) with cd main and relative write inside body still denies -> target named' \
+    "R=\$(cat <<'EOF'
+cd @MAIN@ && echo hi > evil.sh
+EOF
+)
+sh -c \"\$R\"" "$VC_MAIN/evil.sh"
+vc_deny_names 'varcap (l8) control: same variable evaluated in worktree then after cd main denies on the second eval -> target named' \
+    "R=\$(cat <<'EOF'
+echo hi > dual.txt
+EOF
+)
+cd @WT@
+eval \"\$R\"
+cd @MAIN@
+eval \"\$R\"" "$VC_MAIN/dual.txt"
 
 echo ""
 

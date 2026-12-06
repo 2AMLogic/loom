@@ -214,16 +214,19 @@ back to the pre-#7923 regex pair if `awk` itself fails).
 ### A read site may read a less-masked copy through a pass (#16961)
 
 The `worktree-write-confinement*` rows list `COMMAND_NO_COMMENT` next to
-`COMMAND_ASK_SCAN`. `extract_write_targets()` runs its scan once more over
-`COMMAND_NO_COMMENT` — with that same text as the `orig` its masker needs —
-when the command holds a `NAME=$(cat <<DELIM … DELIM)` capture whose variable
-is fed to `eval`, `sh -c`, or a pipe into a shell (`varcap_rescan_text()`).
-The heredoc bodies of that capture are code the eval runs, and this is the
-least-masked copy that still has shell comments removed, so a commented-out
-write is not read as code. The copy is `deny-safe`, so a deny may read it. The
-first scan is untouched — it reads `COMMAND_ASK_SCAN` alone and masks exactly
-what it masked before — and the pass only appends targets, so it can turn an
-allow into a deny and never the reverse.
+`COMMAND_ASK_SCAN`. `extract_write_targets()` runs its scan once more over a
+transformed copy of `COMMAND_NO_COMMENT` produced by `varcap_rescan_text()`
+whenever the command holds a `NAME=$(cat <<DELIM … DELIM)` capture whose
+captured value is fed to `eval`, `source`, `.`, `sh -c`/`bash -c`, or a pipe
+into a shell before any unconditional overwrite (replacing the capture span
+with `NAME=""` and splicing the captured body at its consumer site(s)).
+The heredoc bodies of that capture are code the consumer runs, and
+`COMMAND_NO_COMMENT` is the least-masked copy that still has shell comments
+removed, so a commented-out write is not read as code. The copy is `deny-safe`,
+so a deny may read it. The first scan is untouched — it reads
+`COMMAND_ASK_SCAN` alone and masks exactly what it masked before — and the pass
+only appends targets, so it can turn an allow into a deny and never the
+reverse.
 
 ## Running it
 

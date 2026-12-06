@@ -4433,24 +4433,32 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # cat <<'"'"'INNER'"'"' ... INNER); eval "$R"` -- heredoc two has no `NAME=` on its
 # own line, although eval runs its body exactly the same. While `orig` is
 # non-empty, a heredoc whose opener is such a capture keeps the capture open
-# (`livecap`) until the first later line that begins with `)` or a backtick
-# -- the line that closes it -- and every heredoc body inside that span is
-# live, quoted or unquoted delimiter alike. The same predicate now also
-# guards the UNQUOTED-delimiter branch below, which used to blank every
+# (`livecap` until its closing line `livecap_end`) and every heredoc body inside
+# that span is live, quoted or unquoted delimiter alike. The same predicate now
+# also guards the UNQUOTED-delimiter branch below, which used to blank every
 # prose line of such a capture: `eval "$R"` re-parses the unquoted body
 # too (#7970 closed that spelling for the ask tier; this is its sibling for
-# every scan that masks with an unmasked command). An `orig`-less caller never
+# every scan that masks with an unmasked command). Consumers are associated with
+# the captured value in execution order (strictly after this capture closes,
+# skipping non-interpreter heredoc bodies, and stopping at an unconditional
+# top-level overwrite of the variable) so a display-only manual quoting
+# `eval "$REPORT"`, an earlier `eval` before the capture, or a later `eval`
+# after an unconditional reassignment stays masked. An `orig`-less caller never
 # sets livecap, so it is byte-for-byte unchanged.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, livecap, live) {
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, livecap, livecap_end, live, capend) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     livecap = 0
+    livecap_end = 0
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         # The line that closes a re-parsed capture (#16961, header above).
         # Heredoc bodies are jumped over below, so this sees only code lines.
-        if (livecap && line ~ /^[ \t]*[)`]/) livecap = 0
+        if (livecap && i >= livecap_end) {
+            livecap = 0
+            livecap_end = 0
+        }
         off = 1
         while (1) {
             p = index(substr(line, off), "<<")
@@ -4493,12 +4501,16 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             }
             # RE-PARSED CAPTURE (#8156, widened by #16961 -- see the header):
             # live when this opener is a `NAME=$(cat <<...` capture whose
-            # variable is fed to a re-parsing consumer in `orig`, or when
-            # such a capture opened earlier and is still open.
+            # captured value is fed to a re-parsing consumer in `orig` after
+            # the capture closes and before any unconditional overwrite, or
+            # when such a capture opened earlier and is still open.
             live = 0
-            if (livecap || _heredoc_quoted_capture_reparsed(line, p, orig)) {
+            if (livecap) {
+                live = 1
+            } else if (_heredoc_capture_reparsed_at(line, p, closeat, orig, capend)) {
                 live = 1
                 livecap = 1
+                livecap_end = capend["line"]
             }
             if (hasmarker) {
                 first = 1
@@ -4624,6 +4636,7 @@ function _heredoc_capture_name(line, p, info,   pre, before_cat, namere, tail, n
     BT = sprintf("%c", 96)
     info["dq"] = 0
     info["close"] = ""
+    info["start"] = 0
     # (1) the consuming command word must be a bare `cat`.
     pre = substr(line, 1, p - 1)
     if (pre !~ /(^|[^A-Za-z0-9_])cat[ \t]*$/) return ""
@@ -4632,21 +4645,457 @@ function _heredoc_capture_name(line, p, info,   pre, before_cat, namere, tail, n
     sub(/cat[ \t]*$/, "", before_cat)
     namere = "[A-Za-z_][A-Za-z0-9_]*=[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
     if (!match(before_cat, namere)) return ""
+    if (RSTART > 1 && substr(before_cat, RSTART - 1, 1) ~ /[A-Za-z0-9_]/) return ""
     tail = substr(before_cat, RSTART, RLENGTH)
     name = tail
     sub(/=.*/, "", name)
-    # What closes the capture (`)` for `$( `, a backtick otherwise), and the
-    # byte offset of the double quote in `line` when the capture has one.
+    # Byte offset of `NAME=`, what closes the capture (`)` for `$( `, a
+    # backtick otherwise), and the byte offset of the double quote in `line`
+    # when the capture has one.
+    info["start"] = RSTART
     info["close"] = (index(tail, "$(") > 0) ? ")" : BT
     if (index(tail, DQ) > 0) info["dq"] = RSTART + index(tail, DQ) - 1
     return name
 }
-function _heredoc_quoted_capture_reparsed(line, p, orig,   name, info) {
+# Find where an open `$(` / backtick capture closes on outer-code line `line`
+# starting at 1-based column `from_col`. `state["depth"]` holds the open paren
+# depth (initialized to 1 on capture open) for `$(` captures. Returns the
+# 1-based column of the closing byte (including an immediately trailing `"`
+# when `has_dq` is set), or 0 if the capture stays open past end of line.
+function _heredoc_find_cap_close(line, from_col, close_ch, has_dq, state,   n, c, ch, in_sq, in_dq, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    n = length(line)
+    in_sq = 0
+    in_dq = 0
+    for (c = from_col; c <= n; c++) {
+        ch = substr(line, c, 1)
+        if (in_sq) {
+            if (ch == SQ) in_sq = 0
+            continue
+        }
+        if (ch == "\\") { c++; continue }
+        if (in_dq) {
+            if (ch == DQ) in_dq = 0
+            continue
+        }
+        if (ch == SQ) { in_sq = 1; continue }
+        if (ch == DQ) { in_dq = 1; continue }
+        if (ch == "#" && (c == from_col || substr(line, c - 1, 1) ~ /[ \t;&|(]/)) break
+        if (close_ch == ")") {
+            if (ch == "(") { state["depth"]++; continue }
+            if (ch == ")") {
+                state["depth"]--
+                if (state["depth"] == 0) {
+                    if (has_dq && c < n && substr(line, c + 1, 1) == DQ) return c + 1
+                    return c
+                }
+            }
+        } else if (close_ch == BT && ch == BT) {
+            if (has_dq && c < n && substr(line, c + 1, 1) == DQ) return c + 1
+            return c
+        }
+    }
+    return 0
+}
+# Locate the closing line and column of a capture whose first heredoc ends at
+# `closeat1`, skipping any subsequent heredoc bodies inside the same capture.
+# Populates out_pos["line"] and out_pos["col"] and returns 1, or returns 0 if
+# the capture never closes before EOF.
+function _heredoc_find_cap_end(olines, nl2, closeat1, close_ch, has_dq, out_pos,   k, cpos, state, off, p, delim, j, trimmed, closeat2) {
+    state["depth"] = 1
+    out_pos["line"] = 0
+    out_pos["col"] = 0
+    for (k = closeat1 + 1; k <= nl2; k++) {
+        cpos = _heredoc_find_cap_close(olines[k], 1, close_ch, has_dq, state)
+        if (cpos > 0) {
+            out_pos["line"] = k
+            out_pos["col"] = cpos
+            return 1
+        }
+        off = 1
+        while (1) {
+            p = index(substr(olines[k], off), "<<")
+            if (p == 0) break
+            p = off + p - 1
+            off = p + 2
+            delim = heredoc_delim_at(olines[k], p)
+            if (delim == "") continue
+            closeat2 = 0
+            for (j = k + 1; j <= nl2; j++) {
+                trimmed = olines[j]
+                sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { closeat2 = j; break }
+            }
+            if (closeat2 == 0) continue
+            k = closeat2
+            break
+        }
+    }
+    return 0
+}
+# Split one outer-code line (or line slice) into statements on unquoted `;`,
+# `;;`, `&&`, `||`, and background `&` (leaving single `|` pipelines intact so
+# `echo "$R" | bash` stays one statement and `R=safe | cat` stays visible as a
+# pipeline). Stops at an unquoted shell comment `#`. `init_q` carries an open
+# single/double quote across multi-line strings.
+function _varcap_split_stmts(text, stmts, seps, init_q,   n, i, ch, nx, prev, in_sq, in_dq, sub_depth, in_bt, start, ns, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    split("", stmts)
+    split("", seps)
+    n = length(text)
+    in_sq = (init_q == SQ) ? 1 : 0
+    in_dq = (init_q == DQ) ? 1 : 0
+    sub_depth = 0; in_bt = 0
+    start = 1; ns = 0
+    for (i = 1; i <= n; i++) {
+        ch = substr(text, i, 1)
+        nx = (i < n) ? substr(text, i + 1, 1) : ""
+        prev = (i > 1) ? substr(text, i - 1, 1) : ""
+        if (in_sq) {
+            if (ch == SQ) in_sq = 0
+            continue
+        }
+        if (ch == "\\") { i++; continue }
+        if (in_dq) {
+            if (ch == DQ) in_dq = 0
+            continue
+        }
+        if (ch == SQ) { in_sq = 1; continue }
+        if (ch == DQ) { in_dq = 1; continue }
+        if (ch == BT) { in_bt = !in_bt; continue }
+        if (ch == "$" && nx == "(") { sub_depth++; i++; continue }
+        if (sub_depth > 0) {
+            if (ch == "(") sub_depth++
+            else if (ch == ")") sub_depth--
+            continue
+        }
+        if (in_bt) continue
+        if (ch == "#" && (i == 1 || prev ~ /[ \t;&|(]/)) {
+            ns++
+            stmts[ns] = substr(text, start, i - start)
+            seps[ns] = ""
+            return ns
+        }
+        if (ch == ";") {
+            ns++
+            stmts[ns] = substr(text, start, i - start)
+            if (nx == ";") { seps[ns] = ";;"; i++ }
+            else seps[ns] = ";"
+            start = i + 1
+            continue
+        }
+        if (ch == "&") {
+            if (nx == "&") {
+                ns++
+                stmts[ns] = substr(text, start, i - start)
+                seps[ns] = "&&"
+                i++
+                start = i + 1
+                continue
+            }
+            if (prev == ">" || nx == ">") continue
+            ns++
+            stmts[ns] = substr(text, start, i - start)
+            seps[ns] = "&"
+            start = i + 1
+            continue
+        }
+        if (ch == "|" && nx == "|") {
+            ns++
+            stmts[ns] = substr(text, start, i - start)
+            seps[ns] = "||"
+            i++
+            start = i + 1
+            continue
+        }
+    }
+    ns++
+    stmts[ns] = substr(text, start, n - start + 1)
+    seps[ns] = ""
+    return ns
+}
+# Trailing continuation operator (`&&`, `||`, or `|`) at the end of a line so
+# a conditional or pipeline split across lines (`false &&\nR=safe`) is not
+# mistaken for an unconditional newline-separated assignment.
+function _varcap_next_line_op(stmts, seps, ns, cur_q) {
+    if (cur_q != "") return "\n"
+    if (ns >= 2 && stmts[ns] ~ /^[ \t]*$/ && (seps[ns - 1] == "&&" || seps[ns - 1] == "||")) {
+        return seps[ns - 1]
+    }
+    if (stmts[ns] ~ /\|[ \t]*$/ && stmts[ns] !~ /\|\|[ \t]*$/) {
+        return "|"
+    }
+    return "\n"
+}
+# Classify whether a statement feeds `name` to a re-parsing consumer:
+#   "eval"     -- current-shell consumer (`eval`, `source`, `.`)
+#   "subshell" -- child-shell consumer (`sh`/`bash`/`zsh`/`dash`/`ksh`, or pipe into one)
+#   ""         -- not a re-parsing consumer of `name`
+function _stmt_consumer_kind(stmt, name,   SQ, DQ, ref, evalre, subre, execpipe) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    ref = "[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
+    if (stmt !~ ref) return ""
+    evalre   = "(^|[ \t;&|`(])(eval|source|\\.)([ \t]+--)?[ \t]+(" DQ "|" SQ ")?[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
+    subre    = "(^|[ \t;&|`(])(sh|bash|zsh|dash|ksh)([ \t]+-c)?[ \t]+(" DQ "|" SQ ")?[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
+    execpipe = "[$][{]?" name "[}]?.*[|][ \t]*(bash|sh|zsh|dash|ksh)([ \t]|$)"
+    if (stmt ~ evalre) return "eval"
+    if (stmt ~ subre || stmt ~ execpipe) return "subshell"
+    return ""
+}
+# True only when `stmt` is an UNCONDITIONAL pure-assignment (or `unset`)
+# statement that replaces `name` without reading `name` (never `+=`, never a
+# command-prefix `NAME=val cmd`, never a pipeline, never unterminated quoting).
+# Callers also require control-flow depth == 0 and an unconditional separator.
+function _stmt_overwrites_var(stmt, name,   s, w, nw, i, pos, len, eq, lhs, rhs, k, ch, nx, in_sq, in_dq, sub_depth, in_bt, found, ref, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    s = stmt
+    sub(/^[ \t]+/, "", s)
+    sub(/[ \t]+$/, "", s)
+    if (s == "") return 0
+    if (s ~ /^unset([ \t]+(--|-v))?[ \t]+[A-Za-z_][A-Za-z0-9_ \t]*$/) {
+        nw = split(s, w, /[ \t]+/)
+        for (i = 2; i <= nw; i++) {
+            if (w[i] == "-v" || w[i] == "--") continue
+            if (w[i] == name) return 1
+        }
+        return 0
+    }
+    if (s ~ /^(export|readonly|declare|typeset|local)[ \t]+/) {
+        sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", s)
+        while (s ~ /^-[A-Za-z0-9]+[ \t]+/) {
+            match(s, /^-[A-Za-z0-9]+/)
+            if (substr(s, 1, RLENGTH) ~ /[fp]/) return 0
+            s = substr(s, RLENGTH + 1)
+            sub(/^[ \t]+/, "", s)
+        }
+    }
+    ref = "[$][{]?" name "([^A-Za-z0-9_]|$)"
+    found = 0
+    pos = 1
+    len = length(s)
+    while (pos <= len) {
+        while (pos <= len && (substr(s, pos, 1) == " " || substr(s, pos, 1) == "\t")) pos++
+        if (pos > len) break
+        if (substr(s, pos) !~ /^[A-Za-z_][A-Za-z0-9_]*=/) return 0
+        eq = index(substr(s, pos), "=")
+        lhs = substr(s, pos, eq - 1)
+        k = pos + eq
+        in_sq = 0; in_dq = 0; sub_depth = 0; in_bt = 0
+        while (k <= len) {
+            ch = substr(s, k, 1)
+            nx = (k < len) ? substr(s, k + 1, 1) : ""
+            if (in_sq) { if (ch == SQ) in_sq = 0; k++; continue }
+            if (ch == "\\") { k += 2; continue }
+            if (in_dq) { if (ch == DQ) in_dq = 0; k++; continue }
+            if (ch == SQ) { in_sq = 1; k++; continue }
+            if (ch == DQ) { in_dq = 1; k++; continue }
+            if (ch == BT) { in_bt = !in_bt; k++; continue }
+            if (ch == "$" && nx == "(") { sub_depth++; k += 2; continue }
+            if (sub_depth > 0) {
+                if (ch == "(") sub_depth++
+                else if (ch == ")") sub_depth--
+                k++; continue
+            }
+            if (in_bt) { k++; continue }
+            if (ch == " " || ch == "\t") break
+            if (ch == "|" || ch == "<" || ch == ">" || ch == "(" || ch == ")") return 0
+            k++
+        }
+        if (in_sq || in_dq || sub_depth > 0 || in_bt) return 0
+        rhs = substr(s, pos + eq, k - (pos + eq))
+        if (lhs == name) {
+            if (rhs ~ ref) return 0
+            found = 1
+        }
+        pos = k
+    }
+    return found
+}
+# Update control-flow, grouping nesting (`cf["kw"]`, `cf["case"]`, `cf["brace"]`,
+# `cf["paren"]`), and multi-line quote state (`cf["q"]`) from one outer-code
+# statement. Reserved words are recognized only in command-start position (so
+# `echo if` / `echo done` never touch the counters) and never inside open quotes.
+function _stmt_cf_update(stmt, cf,   s, w, n, i, ch, nx, prev, in_sq, in_dq, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    if (cf["q"] == "") {
+        s = stmt
+        while (1) {
+            sub(/^[ \t]+/, "", s)
+            if (s == "") break
+            if (substr(s, 1, 1) == "(" && substr(s, 1, 2) != "((") {
+                s = substr(s, 2)
+                continue
+            }
+            if (s ~ /^\{([ \t]|$)/) {
+                sub(/^\{[ \t]*/, "", s)
+                continue
+            }
+            if (s ~ /^!([ \t]|$)/) {
+                sub(/^![ \t]*/, "", s)
+                continue
+            }
+            if (!match(s, /^[A-Za-z_][A-Za-z0-9_]*/)) break
+            w = substr(s, 1, RLENGTH)
+            if (RLENGTH < length(s) && substr(s, RLENGTH + 1, 1) !~ /[ \t(){}]/) break
+            if (w == "if" || w == "for" || w == "while" || w == "until" || w == "select") {
+                cf["kw"]++
+                s = substr(s, RLENGTH + 1)
+                continue
+            }
+            if (w == "case") {
+                cf["case"]++
+                s = substr(s, RLENGTH + 1)
+                continue
+            }
+            if (w == "fi" || w == "done") {
+                if (cf["kw"] > 0) cf["kw"]--
+                s = substr(s, RLENGTH + 1)
+                continue
+            }
+            if (w == "esac") {
+                if (cf["case"] > 0) cf["case"]--
+                s = substr(s, RLENGTH + 1)
+                continue
+            }
+            if (w == "then" || w == "elif" || w == "else" || w == "do" || w == "time") {
+                s = substr(s, RLENGTH + 1)
+                continue
+            }
+            break
+        }
+    }
+    n = length(stmt)
+    in_sq = (cf["q"] == SQ) ? 1 : 0
+    in_dq = (cf["q"] == DQ) ? 1 : 0
+    for (i = 1; i <= n; i++) {
+        ch = substr(stmt, i, 1)
+        nx = (i < n) ? substr(stmt, i + 1, 1) : ""
+        prev = (i > 1) ? substr(stmt, i - 1, 1) : ""
+        if (in_sq) { if (ch == SQ) in_sq = 0; continue }
+        if (ch == "\\") { i++; continue }
+        if (in_dq) { if (ch == DQ) in_dq = 0; continue }
+        if (ch == SQ) { in_sq = 1; continue }
+        if (ch == DQ) { in_dq = 1; continue }
+        if (ch == "(") {
+            if (cf["case"] == 0) cf["paren"]++
+            continue
+        }
+        if (ch == ")") {
+            if (cf["case"] == 0 && cf["paren"] > 0) cf["paren"]--
+            continue
+        }
+        if (ch == "{" && (i == 1 || prev ~ /[ \t({]/) && (i == n || nx ~ /[ \t]/)) {
+            cf["brace"]++
+            continue
+        }
+        if (ch == "}" && (i == 1 || prev ~ /[ \t]/) && (i == n || nx ~ /[ \t)]/)) {
+            if (cf["brace"] > 0) cf["brace"]--
+            continue
+        }
+    }
+    cf["q"] = in_sq ? SQ : (in_dq ? DQ : "")
+}
+# True when the value captured into `name` (whose capture closes at
+# `(close_line, close_col)` in `orig`) is fed to a re-parsing consumer in outer
+# code AFTER that close and BEFORE any unconditional top-level overwrite of
+# `name`. Non-interpreter heredoc body lines are skipped so documentation
+# inside a heredoc (including this capture'"'"'s own body) cannot look like a
+# consumer; consumers match at any nesting depth (fail closed), while
+# overwrites clear `name` only when strictly unconditional at depth 0.
+function _heredoc_var_reparsed_after(orig, name, close_line, close_col,   nl2, olines2, k, slice, leading_sep, carry_op, stmts, seps, ns, m, st, nxt, prev_op, cf, off, p, delim, delim_quoted, j, trimmed, closeat2, p_st, info2, cap2, lead2, ref, body_has_ref) {
+    nl2 = split(orig, olines2, "\n")
+    cf["kw"] = 0; cf["case"] = 0; cf["brace"] = 0; cf["paren"] = 0; cf["q"] = ""
+    carry_op = "\n"
+    ref = "[$][{]?" name "([^A-Za-z0-9_]|$)"
+    for (k = close_line; k <= nl2; k++) {
+        if (k == close_line) {
+            slice = substr(olines2[k], close_col + 1)
+            leading_sep = ""
+        } else {
+            slice = olines2[k]
+            leading_sep = carry_op
+        }
+        # Locate any heredoc opened on this slice so we can skip its body and
+        # recognize an unconditional replacement capture of `name`.
+        closeat2 = 0
+        delim_quoted = 0
+        if (cf["q"] == "") {
+            off = (k == close_line) ? (close_col + 1) : 1
+            while (1) {
+                p = index(substr(olines2[k], off), "<<")
+                if (p == 0) break
+                p = off + p - 1
+                off = p + 2
+                delim = heredoc_delim_at(olines2[k], p)
+                delim_quoted = HEREDOC_DELIM_QUOTED
+                if (delim == "") continue
+                for (j = k + 1; j <= nl2; j++) {
+                    trimmed = olines2[j]
+                    sub(/^\t+/, "", trimmed)
+                    if (trimmed == delim) { closeat2 = j; break }
+                }
+                if (closeat2 > 0) break
+            }
+        }
+        ns = _varcap_split_stmts(slice, stmts, seps, cf["q"])
+        prev_op = leading_sep
+        for (m = 1; m <= ns; m++) {
+            st = stmts[m]
+            nxt = seps[m]
+            if (st !~ /^[ \t]*$/) {
+                if (_stmt_consumer_kind(st, name) != "") return 1
+                if (cf["q"] == "" && cf["kw"] == 0 && cf["case"] == 0 && cf["brace"] == 0 && cf["paren"] == 0 && \
+                    (prev_op == "" || prev_op == ";" || prev_op == "\n") && nxt != "&") {
+                    if (_stmt_overwrites_var(st, name)) return 0
+                    if (closeat2 > 0) {
+                        p_st = index(st, "<<")
+                        if (p_st > 0) {
+                            cap2 = _heredoc_capture_name(st, p_st, info2)
+                            if (cap2 == name) {
+                                lead2 = substr(st, 1, info2["start"] - 1)
+                                sub(/^[ \t]+/, "", lead2)
+                                sub(/[ \t]+$/, "", lead2)
+                                if (lead2 == "" || lead2 ~ /^(export|readonly|declare|typeset|local)$/) {
+                                    body_has_ref = 0
+                                    if (!delim_quoted) {
+                                        for (j = k + 1; j < closeat2; j++) {
+                                            if (olines2[j] ~ ref) { body_has_ref = 1; break }
+                                        }
+                                    }
+                                    if (!body_has_ref) return 0
+                                }
+                            }
+                        }
+                    }
+                }
+                _stmt_cf_update(st, cf)
+            }
+            if (nxt != "") prev_op = nxt
+        }
+        carry_op = _varcap_next_line_op(stmts, seps, ns, cf["q"])
+        if (closeat2 > 0 && !is_interpreter_opener(olines2[k], 1)) {
+            k = closeat2
+        }
+    }
+    return 0
+}
+function _heredoc_capture_reparsed_at(line, p, closeat, orig, out_end,   name, info, olines, nl2) {
+    out_end["line"] = 0
+    out_end["col"] = 0
     if (orig == "") return 0
     name = _heredoc_capture_name(line, p, info)
     if (name == "") return 0
-    # (2b) ...and that variable must be fed to a re-parsing consumer.
-    return _heredoc_var_reparsed(orig, name)
+    nl2 = split(orig, olines, "\n")
+    if (!_heredoc_find_cap_end(olines, nl2, closeat, info["close"], (info["dq"] > 0), out_end)) return 0
+    return _heredoc_var_reparsed_after(orig, name, out_end["line"], out_end["col"])
 }
 # True when every line of the heredoc body span [from, to) is PROVABLY free of
 # the two constructs that make an UNQUOTED-delimiter heredoc body live code to
@@ -4781,15 +5230,16 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
 #   2. the text before that `cat` ends with a text-data flag whose value is an
 #      opening `$(`/backtick capture (`capre`) -- so cat stdout is provably
 #      confined to inert message text and can never reach a shell,
-#   2b. (#7970) IF condition 2 matched via the `NAME=` variable-assignment
-#      alternative (#7355) rather than a known text-data flag, the captured
-#      text is NOT as confined as a flag value: it can be RE-READ later in
-#      the same command via `$NAME`/`${NAME}` and fed to something that
-#      re-parses it as shell code (`eval "$NAME"`, `sh -c "$NAME"`,
-#      `"$NAME" | bash`, ...). _heredoc_var_reparsed() (below) checks for
-#      exactly that, against the TRUE original command buffer -- see its own
-#      header for why this is narrower than mask_catastrophic_var_
-#      assignment()'"'"'s blanket "$NAME appears anywhere" check.
+#   2b. (#7970, narrowed to the captured value by #16961) IF condition 2
+#      matched via the `NAME=` variable-assignment alternative (#7355) rather
+#      than a known text-data flag, the captured text is NOT as confined as a
+#      flag value: it can be RE-READ later in the same command via
+#      `$NAME`/`${NAME}` and fed to something that re-parses it as shell code
+#      (`eval "$NAME"`, `sh -c "$NAME"`, `"$NAME" | bash`, ...).
+#      _heredoc_capture_reparsed_at() / _heredoc_var_reparsed_after() (above)
+#      checks for exactly that against the TRUE original command buffer,
+#      strictly after this capture closes, skipping non-interpreter heredoc
+#      bodies, and stopping at any unconditional top-level overwrite.
 #   3. the opener line ENDS after the delimiter -- anything trailing it (`| bash`,
 #      `> file`) routes cat stdout elsewhere and is left visible,
 #   4. the body is expansion-free per _heredoc_body_expansion_free().
@@ -4798,52 +5248,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
 # heredocs are skipped here entirely -- mask_heredoc_bodies_selective() already
 # handles those (with its interpreter carve-out), and re-handling them here
 # would bypass that carve-out.
-#
-# True when a captured variable NAME (matched via the #7355 `NAME=$(cat
-# <<EOF ... EOF)` capre alternative) is fed to something that RE-PARSES its
-# text as shell code -- `eval`, `source`/`.`, an `sh -c`/`bash -c`/...
-# wrapper, or a pipeline into a bare shell interpreter (`$NAME | bash`) --
-# on any SINGLE line of the TRUE original command buffer `orig` (never the
-# in-progress masked buffer this file'"'"'s other passes work on -- same
-# #6068-regression-avoidance rule mask_catastrophic_var_assignment()
-# documents: an earlier masking pass must never be able to hide a live
-# reference from this check).
-#
-# Deliberately narrower than that sibling'"'"'s own blanket "$NAME appears
-# anywhere" check: a plain DISPLAY/consumption read (`echo "$NAME"`,
-# `--search "$NAME"`) does NOT disqualify masking here -- #7355'"'"'s own
-# regression tests (e.g. `REPORT=$(cat <<EOF ... EOF); echo "$REPORT"`)
-# already establish that exact shape as the intended ALLOW, and a blanket
-# check would silently reopen that false positive. Only a reference
-# immediately adjacent to one of the known re-parsing consumers counts.
-# Scanned per PHYSICAL LINE (not the whole multi-line buffer at once) so this
-# needs no assumption about whether `.` matches a newline in the awk
-# implementation in use (portable across gawk/mawk/BSD awk, unlike a
-# whole-buffer `.*` scan would be) -- sufficient for the concrete shapes this
-# closes (`eval "$NAME"`, `sh -c "$NAME"`, `"$NAME" | bash`, all single-line
-# idioms in every real occurrence seen).
-#
-# KNOWN ACCEPTED GAP (same posture as every other textual approximation in
-# this file, see mask_catastrophic_var_assignment()'"'"'s header): a consumer
-# that re-parses the text WITHOUT spelling one of these tokens adjacent to
-# the reference (`CMD="$NAME"; $CMD`, `xargs -I{} sh -c '"'"'{}'"'"' -- "$NAME"`, a
-# reparse split across multiple lines) is not detected and so is not caught
-# -- fail-closed by omission, not a claim of completeness.
-function _heredoc_var_reparsed(orig, name,   nl2, olines2, k, oln, ref, SQ, DQ, execarg, execpipe) {
-    SQ = sprintf("%c", 39)
-    DQ = sprintf("%c", 34)
-    ref = "[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
-    execarg = "(^|[ \t;&|`(])(eval|source|\\.|sh|bash|zsh|dash|ksh)([ \t]+-c)?[ \t]+(" DQ "|" SQ ")?[$][{]?" name "[}]?([^A-Za-z0-9_]|$)"
-    execpipe = "[$][{]?" name "[}]?.*[|][ \t]*(bash|sh|zsh|dash|ksh)([ \t]|$)"
-    nl2 = split(orig, olines2, "\n")
-    for (k = 1; k <= nl2; k++) {
-        oln = olines2[k]
-        if (oln !~ ref) continue
-        if (oln ~ execarg || oln ~ execpipe) return 1
-    }
-    return 0
-}
-function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, start, wordend, qc, rest, pre, before_cat, capre, flagre, namere, name, MASKC, SQ, DQ, BT) {
+function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, start, wordend, qc, rest, pre, before_cat, capre, flagre, is_varcap, capend, MASKC, SQ, DQ, BT) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -4867,11 +5272,8 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
     # flagre is capre with ONLY the known-flag alternatives (no `NAME=`) --
     # since capre'"'"'s alternation is exactly "flag alternatives OR NAME=",
     # before_cat matching capre but NOT flagre means it matched via `NAME=`
-    # (#7970 condition 2b, checked below). namere then pulls just that
-    # matched `NAME=...opener` tail back out so the variable name can be
-    # extracted for the _heredoc_var_reparsed() read check.
+    # (#7970 condition 2b, checked below via _heredoc_capture_reparsed_at()).
     flagre = "(^|[ \t])((-m|--message|--body|--notes|--title|--comment|--search)[ \t]*=?|-f[ \t]+(body|message|comment|title|notes|search)=)[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
-    namere = "[A-Za-z_][A-Za-z0-9_]*=[ \t]*(" DQ "|" SQ ")?[ \t]*([$][(]|" BT ")[ \t]*$"
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
@@ -4889,17 +5291,7 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
             before_cat = pre
             sub(/cat[ \t]*$/, "", before_cat)
             if (before_cat !~ capre) continue
-            # (2b, #7970) NAME= capture (rather than a known text-data flag)
-            # -- fail closed if the variable is re-parsed as shell code
-            # anywhere in the true original command (see _heredoc_var_
-            # reparsed()'"'"'s header above for exactly what counts).
-            if (before_cat !~ flagre) {
-                if (match(before_cat, namere)) {
-                    name = substr(before_cat, RSTART, RLENGTH)
-                    sub(/=.*/, "", name)
-                    if (_heredoc_var_reparsed(orig, name)) continue
-                }
-            }
+            is_varcap = (before_cat !~ flagre)
             start = p + 2
             if (substr(line, start, 1) == "<") continue    # `<<<` herestring
             if (substr(line, start, 1) == "-") start++
@@ -4925,6 +5317,11 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
+            # (2b, #7970/#16961) NAME= capture (rather than a known text-data
+            # flag) -- fail closed if this captured value is re-parsed as shell
+            # code after the capture closes and before any unconditional
+            # top-level overwrite.
+            if (is_varcap && _heredoc_capture_reparsed_at(line, p, closeat, orig, capend)) continue
             # (4) the body must be provably free of live expansion.
             if (!_heredoc_body_expansion_free(lines, i + 1, closeat)) continue
             for (j = i + 1; j < closeat; j++) {
@@ -5559,7 +5956,7 @@ dq_subst_span_text() {
 # that body is a real write at the hook's cwd, yet no scan read it as code:
 #
 #   * the ask-tier masker keeps the body visible in COMMAND_ASK_SCAN -- it
-#     holds the true original, so _heredoc_quoted_capture_reparsed() answers
+#     holds the true original, so _heredoc_capture_reparsed_at() answers
 #     "this capture is re-parsed" (#8156) -- but the FIRST write-target pass
 #     re-masks its input with no `orig`, so the same body was blanked again as
 #     inert prose before any write idiom was looked for;
@@ -5569,153 +5966,376 @@ dq_subst_span_text() {
 #   * the #8035 pass skips a quoted delimiter, and an unquoted one only for
 #     what the shell expands at capture time.
 #
-# Measured from a `.loom-managed` worktree cwd on the pre-fix guard:
-# `R=$(cat <<'EOF'` / `cat > <main>/evil.sh` / `EOF` / `); eval "$R"` ALLOWED
-# -- with every write idiom (`tee`, `cp`, `sed -i`, `mkdir`, `cd <main> &&
-# echo x > evil.sh`), with `sh -c "$R"`, `echo "$R" | bash`, the backtick
-# capture, an unquoted delimiter and `R="$(cat <<'EOF' … EOF)"` -- while the
-# same body under `bash <<'EOF'` DENIED, and the display-only control
-# (`echo "$R"`) allowed, as #7355 intends.
+# WHAT THIS DOES. varcap_rescan_text() walks COMMAND_NO_COMMENT in forward
+# execution order:
 #
-# WHAT THIS DOES. The masker (_MASKHEREDOC_AWK) now answers "is this body code
-# a later eval runs?" for heredoc one AND for heredoc two or later of the same
-# capture, for either delimiter, whenever it is given an unmasked command as
-# `orig` (livecap in mask_heredoc_bodies_selective()). This wrapper hands the
-# ordinary scanner a text in which that is all it needs: the original command
-# with shell comments stripped (COMMAND_NO_COMMENT), so the body is read in
-# context -- the outer command's `cd` and `NAME=value` words resolve the
-# body's relative targets and variables exactly as they do for a heredoc an
-# interpreter is fed on the opener line. extract_write_targets() runs its
-# scan once more over that text, as a separate pass, and appends the targets.
+#   * Each `NAME=$(cat <<DELIM … DELIM)` capture (single or multi-heredoc,
+#     quoted or unquoted delimiter, `$(...)` or backticks, bare or
+#     double-quoted) records its captured heredoc body (with `<<-` leading
+#     tabs stripped and shell comments masked) under `NAME` and replaces the
+#     capture span in place with `NAME=""`.
+#   * Non-interpreter heredoc bodies are skipped as data, so documentation
+#     inside a heredoc (e.g. `Example invocation: eval "$REPORT"`) is never
+#     mistaken for an outer consumer.
+#   * Unconditional top-level overwrites (`NAME=...` without `+=` or self-
+#     reference, `unset NAME`, or a replacement capture at depth 0 after `;` /
+#     newline) clear `NAME`'s captured body; conditional or nested assignments
+#     keep it live (may-consume, must-kill).
+#   * At every re-parsing consumer of an active captured `NAME`, the captured
+#     body is spliced at the consumer's exact position: in the current shell
+#     for `eval`/`source`/`.`, and wrapped in a subshell `( … )` for
+#     `sh`/`bash`/`zsh`/`dash`/`ksh` (with or without `-c`) or a pipeline into
+#     one.
 #
-# WHY A SEPARATE PASS AND NOT `orig` ON THE FIRST ONE. Un-masking the body in
-# the first pass would read it IN PLACE, and a `cd` in it would move that
-# scan's tracked cwd onto every LATER line of the command although nothing
-# runs until the eval. Measured on the pre-fix guard from a main-checkout cwd
-# with a managed worktree elsewhere: `R=$(cat <<'EOF' … cd /tmp … EOF); echo x
-# > evil.sh; eval "$R"` DENIES today, because the body is blanked; read in
-# place it would resolve `evil.sh` against /tmp and ALLOW a real write to the
-# main checkout. (The same mis-attribution is what lets `bash <<'EOF' … cd
-# /tmp … EOF` followed by `echo x > evil.sh` allow today: pre-existing, a
-# child-fed body, #16850 -- not changed here.) A separate pass can only
-# PRINT MORE targets, never fewer, so every line outside the body keeps the
-# verdict the first pass gives it.
+# WHY CONSUMER-SITE SPLICING (NOT IN-PLACE UNMASKING). A captured body does
+# not execute at capture time; it executes at its consumer:
+#   * A `cd` inside the body must not shift cwd for writes BETWEEN the capture
+#     and the consumer (`R=$(cat <<'EOF' … cd <main> … EOF); echo hi >
+#     before-eval.txt; eval "$R"` writes in the worktree).
+#   * A relative write inside the body must resolve against the cwd AT the
+#     consumer (`R=$(cat <<'EOF' … echo hi > inside-eval.txt … EOF); cd <wt>;
+#     eval "$R"` writes in the worktree, while capturing in `<wt>`, `cd <main>`,
+#     then `eval "$R"` writes in `<main>` and denies).
+#   * Child-shell consumers (`sh -c "$R"`, `echo "$R" | bash`) run in a
+#     subshell, so a `cd` inside them does not leak to commands after them.
+#   * Replacing the capture span with `NAME=""` and splicing the unquoted body
+#     at the consumer also eliminates double-quote interference for
+#     `R="$(cat <<'EOF' … EOF)"` (including chained captures sharing a line).
 #
-# THE DOUBLE-QUOTED CAPTURE. `R="$(cat <<'EOF' … EOF)"; eval "$R"` is the
-# same command to bash -- double quotes around a command substitution in an
-# assignment change nothing -- but the first pass's quote tracking (mask_gt()/
-# mask_ws()) reads everything between those two quotes as quoted data, so the
-# body's `>` was data there. In the copy this pass scans, that pair is
-# removed: the quote on the `NAME="` opener line and the one directly behind
-# the closing `)`/backtick on the line that closes the capture. If the two do
-# not pair up like that, the copy is left untouched and the body stays
-# unread, as before.
+# extract_write_targets() runs _extract_write_targets_scan() once more over
+# $_VARCAP_TEXT when at least one capture was spliced, keeping the primary
+# scan untouched (orig-less).
 #
 # DIRECTION / LIMITS, stated rather than claimed away:
 #   * Purely ADDITIVE like #8035/#16823: the first pass sees exactly what it
 #     saw. The pass can turn an ALLOW into a DENY, never the reverse.
 #   * Capture and consumer are recognized by ADJACENCY, with the ask tier's
-#     own precision (_heredoc_capture_name() and _heredoc_var_reparsed()): a
+#     own precision (_heredoc_capture_name() and _stmt_consumer_kind()): a
 #     bare `cat` right after the `NAME=$(` of the same line, and eval /
 #     source / `.` / sh / bash / zsh / dash / ksh (with or without `-c`), or a
 #     pipe into one of those shells, spelled as its own word right before the
 #     reference. `R=$(echo hi; cat <<'EOF' … EOF)`, `E=eval; $E "$R"` and the
 #     path-qualified `/bin/sh -c "$R"` are not recognized. The reverse
-#     imprecision is accepted on purpose: a word that merely SPELLS a consumer
-#     (`echo eval "$R"`) is treated as one.
-#   * The capture ends at the first later line that begins with `)` or a
-#     backtick, or at the end of the command if there is none. A nested
-#     multi-line substitution inside it ends it early, so a heredoc after that
-#     point is read as data -- not-covered, never newly allowed.
+#     imprecision is accepted on purpose: an outer word that merely SPELLS a
+#     consumer (`echo eval "$R"`) fails closed.
 #   * A double-quoted substitution INSIDE the body (`echo "$(cat > <main>/x)"`)
 #     is not walked here; the #16823 walker walks a body only when it is fed
 #     to a shell.
-#   * Like every other pass, this one starts the body's own `cd` tracking at
-#     the hook cwd; the body is read in place, so its `cd` is right for the
-#     lines after the eval and early for lines between the capture and it.
-#     That moves targets only in THIS scan; the first pass judges those lines
-#     as before.
 # Regression coverage: tests/hooks/test-guard-destructive-varcap-heredoc.sh.
 # =============================================================================
 
 _VARCAP_AWK='
-function varcap_rescan_text(s,   lines, nl, i, j, k, line, trimmed, delim, closeat, p, off, livecap, pend, pendpos, pendch, ndrop, dline, dpos, name, has, out, info, DQ) {
-    has = 0
-    nl = split(s, lines, "\n")
-    if (nl == 0) return ""
-    livecap = 0
-    pend = 0
-    ndrop = 0
+function _varcap_extract_body(lines, from, to, strip_tabs,   j, b, res) {
+    res = ""
+    for (j = from; j < to; j++) {
+        b = lines[j]
+        if (strip_tabs) sub(/^\t+/, "", b)
+        res = (j == from) ? b : (res "\n" b)
+    }
+    return res
+}
+# Extract leading `NAME=val` assignment words that precede a consumer word on
+# the same statement (e.g. `D=/path eval "$R"` -> `D=/path`), returning "" when
+# the statement starts with a command word (e.g. `eval "$R"`, `echo eval "$R"`).
+function _varcap_lead_assigns(stmt,   s, pos, len, k, ch, nx, in_sq, in_dq, sub_depth, in_bt, lead, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
-    for (i = 1; i <= nl; i++) {
-        line = lines[i]
-        # The line that closes a re-parsed capture. A double quote directly
-        # behind the closing byte pairs with the one on the opener line.
-        if (livecap && line ~ /^[ \t]*[)`]/) {
-            match(line, /^[ \t]*/)
-            k = RLENGTH + 1
-            if (pend && substr(line, k, 2) == pendch DQ) {
-                ndrop++
-                dline[ndrop] = pend
-                dpos[ndrop] = pendpos
-                ndrop++
-                dline[ndrop] = i
-                dpos[ndrop] = k + 1
+    BT = sprintf("%c", 96)
+    s = stmt
+    sub(/^[ \t]+/, "", s)
+    pos = 1
+    len = length(s)
+    lead = ""
+    while (pos <= len) {
+        while (pos <= len && (substr(s, pos, 1) == " " || substr(s, pos, 1) == "\t")) pos++
+        if (pos > len) break
+        if (substr(s, pos) !~ /^[A-Za-z_][A-Za-z0-9_]*=/) break
+        k = pos + index(substr(s, pos), "=")
+        in_sq = 0; in_dq = 0; sub_depth = 0; in_bt = 0
+        while (k <= len) {
+            ch = substr(s, k, 1)
+            nx = (k < len) ? substr(s, k + 1, 1) : ""
+            if (in_sq) { if (ch == SQ) in_sq = 0; k++; continue }
+            if (ch == "\\") { k += 2; continue }
+            if (in_dq) { if (ch == DQ) in_dq = 0; k++; continue }
+            if (ch == SQ) { in_sq = 1; k++; continue }
+            if (ch == DQ) { in_dq = 1; k++; continue }
+            if (ch == BT) { in_bt = !in_bt; k++; continue }
+            if (ch == "$" && nx == "(") { sub_depth++; k += 2; continue }
+            if (sub_depth > 0) {
+                if (ch == "(") sub_depth++
+                else if (ch == ")") sub_depth--
+                k++; continue
             }
-            livecap = 0
-            pend = 0
+            if (in_bt) { k++; continue }
+            if (ch == " " || ch == "\t") break
+            k++
         }
-        off = 1
-        # Block detection is byte-identical to mask_heredoc_bodies_selective()
-        # (same heredoc_delim_at(), same close search, same `i = closeat`
-        # resume), so the two can never disagree about WHICH text is a body.
-        while (1) {
-            p = index(substr(line, off), "<<")
-            if (p == 0) break
-            p = off + p - 1
-            off = p + 2
-            delim = heredoc_delim_at(line, p)
-            if (delim == "") continue
-            closeat = 0
-            for (j = i + 1; j <= nl; j++) {
-                trimmed = lines[j]
-                sub(/^\t+/, "", trimmed)
-                if (trimmed == delim) { closeat = j; break }
+        if (in_sq || in_dq || sub_depth > 0 || in_bt) break
+        lead = (lead == "" ? substr(s, pos, k - pos) : lead " " substr(s, pos, k - pos))
+        pos = k
+    }
+    return lead
+}
+# True when `tail` (text immediately before `NAME=$(cat <<` inside the same
+# statement) contains no command word -- only whitespace, optional declaration
+# keyword (export/local/declare/readonly/typeset), or pure assignments.
+function _varcap_prefix_clean(tail,   s) {
+    s = tail
+    sub(/^[ \t]+/, "", s)
+    sub(/[ \t]+$/, "", s)
+    if (s == "") return 1
+    if (s ~ /^(export|readonly|declare|typeset|local)([ \t]+-[A-Za-z0-9]+)*$/) return 1
+    return 0
+}
+function _varcap_process_code(slice, leading_sep, cap_active, cap_body, cap_names, ncap, cf, st_out,   stmts, seps, ns, m, st, nxt, prev_op, v, vn, kind, consumed, lead, body, res, tail) {
+    ns = _varcap_split_stmts(slice, stmts, seps, cf["q"])
+    prev_op = leading_sep
+    res = ""
+    tail = ""
+    for (m = 1; m <= ns; m++) {
+        st = stmts[m]
+        nxt = seps[m]
+        if (m == ns) tail = st
+        if (st !~ /^[ \t]*$/) {
+            consumed = 0
+            for (vn = 1; vn <= ncap; vn++) {
+                v = cap_names[vn]
+                if (!cap_active[v] || cap_body[v] == "") continue
+                kind = _stmt_consumer_kind(st, v)
+                if (kind == "") continue
+                consumed = 1
+                st_out["spliced"] = 1
+                lead = _varcap_lead_assigns(st)
+                body = (lead != "" ? lead "\n" cap_body[v] : cap_body[v])
+                if (kind == "subshell") {
+                    res = res "\n(\n" body "\n)\n"
+                } else {
+                    res = res "\n" body "\n"
+                }
             }
-            if (closeat == 0) continue
-            if (!livecap) {
-                name = _heredoc_capture_name(line, p, info)
-                if (name != "" && _heredoc_var_reparsed(s, name)) {
-                    livecap = 1
-                    pend = 0
-                    if (info["dq"] > 0) {
-                        pend = i
-                        pendpos = info["dq"]
-                        pendch = info["close"]
+            if (!consumed) {
+                res = res st
+                if (cf["q"] == "" && cf["kw"] == 0 && cf["case"] == 0 && cf["brace"] == 0 && cf["paren"] == 0 && \
+                    (prev_op == "" || prev_op == ";" || prev_op == "\n") && nxt != "&") {
+                    for (vn = 1; vn <= ncap; vn++) {
+                        v = cap_names[vn]
+                        if (cap_active[v] && _stmt_overwrites_var(st, v)) {
+                            cap_active[v] = 0
+                            cap_body[v] = ""
+                        }
                     }
                 }
             }
-            if (livecap && closeat > i + 1) has = 1
+            _stmt_cf_update(st, cf)
+        } else {
+            res = res st
+        }
+        res = res nxt
+        if (nxt != "") prev_op = nxt
+    }
+    st_out["prev_op"] = prev_op
+    st_out["carry_op"] = _varcap_next_line_op(stmts, seps, ns, cf["q"])
+    st_out["lead_clean"] = _varcap_prefix_clean(tail)
+    return res
+}
+function varcap_rescan_text(s,   lines, nl, i, j, k, cur, leading_sep, carry_op, off, p, delim, delim_quoted, closeat, trimmed, name, info, prefix, cap_text, cap_end_line, cap_end_col, cpos, state, off2, p2, delim2, delim2_q, closeat2, body_part, body_has_ref, ref, uncond, cap_active, cap_body, cap_seen, cap_names, ncap, cf, st_out, out, stmts, seps, ns, m, stmt_start, st, nxt, prev_op, v, vn, kind, consumed, lead, body, post_hd, seg_out, DQ) {
+    nl = split(s, lines, "\n")
+    if (nl == 0) return ""
+    DQ = sprintf("%c", 34)
+    ncap = 0
+    cf["kw"] = 0; cf["case"] = 0; cf["brace"] = 0; cf["paren"] = 0; cf["q"] = ""
+    carry_op = "\n"
+    st_out["spliced"] = 0
+    out = ""
+    for (i = 1; i <= nl; i++) {
+        cur = lines[i]
+        leading_sep = (i == 1) ? "" : carry_op
+        while (1) {
+            # Find the first valid closed heredoc on `cur` (never inside an open quote).
+            closeat = 0
+            p = 0
+            delim = ""
+            delim_quoted = 0
+            if (cf["q"] == "") {
+                off = 1
+                while (1) {
+                    p = index(substr(cur, off), "<<")
+                    if (p == 0) break
+                    p = off + p - 1
+                    off = p + 2
+                    delim = heredoc_delim_at(cur, p)
+                    delim_quoted = HEREDOC_DELIM_QUOTED
+                    if (delim == "") continue
+                    for (j = i + 1; j <= nl; j++) {
+                        trimmed = lines[j]
+                        sub(/^\t+/, "", trimmed)
+                        if (trimmed == delim) { closeat = j; break }
+                    }
+                    if (closeat > 0) break
+                }
+            }
+            if (closeat == 0) {
+                # Case 1: ordinary outer-code line (no closed heredoc).
+                out = out _varcap_process_code(cur, leading_sep, cap_active, cap_body, cap_names, ncap, cf, st_out) "\n"
+                carry_op = st_out["carry_op"]
+                break
+            }
+            name = _heredoc_capture_name(cur, p, info)
+            if (name != "") {
+                # Case 2A: `NAME=$(cat <<DELIM ...)` capture.
+                prefix = substr(cur, 1, info["start"] - 1)
+                out = out _varcap_process_code(prefix, leading_sep, cap_active, cap_body, cap_names, ncap, cf, st_out)
+                ref = "[$][{]?" name "([^A-Za-z0-9_]|$)"
+                body_part = _varcap_extract_body(lines, i + 1, closeat, substr(cur, p + 2, 1) == "-")
+                cap_text = body_part
+                body_has_ref = (!delim_quoted && body_part ~ ref) ? 1 : 0
+                # Collect any further heredocs inside this same capture until it closes.
+                state["depth"] = 1
+                cap_end_line = 0
+                cap_end_col = 0
+                for (k = closeat + 1; k <= nl; k++) {
+                    cpos = _heredoc_find_cap_close(lines[k], 1, info["close"], (info["dq"] > 0), state)
+                    if (cpos > 0) {
+                        cap_end_line = k
+                        cap_end_col = cpos
+                        break
+                    }
+                    off2 = 1
+                    while (1) {
+                        p2 = index(substr(lines[k], off2), "<<")
+                        if (p2 == 0) break
+                        p2 = off2 + p2 - 1
+                        off2 = p2 + 2
+                        delim2 = heredoc_delim_at(lines[k], p2)
+                        delim2_q = HEREDOC_DELIM_QUOTED
+                        if (delim2 == "") continue
+                        closeat2 = 0
+                        for (j = k + 1; j <= nl; j++) {
+                            trimmed = lines[j]
+                            sub(/^\t+/, "", trimmed)
+                            if (trimmed == delim2) { closeat2 = j; break }
+                        }
+                        if (closeat2 == 0) continue
+                        body_part = _varcap_extract_body(lines, k + 1, closeat2, substr(lines[k], p2 + 2, 1) == "-")
+                        if (!delim2_q && body_part ~ ref) body_has_ref = 1
+                        if (body_part != "") cap_text = (cap_text == "" ? body_part : cap_text "\n" body_part)
+                        k = closeat2
+                        break
+                    }
+                }
+                if (cap_end_line == 0) {
+                    # Unclosed capture: cannot be consumed after closing.
+                    for (j = i; j <= nl; j++) out = out lines[j] "\n"
+                    i = nl
+                    break
+                }
+                if (cap_text != "") cap_text = mask_comment(cap_text)
+                uncond = (cf["q"] == "" && cf["kw"] == 0 && cf["case"] == 0 && cf["brace"] == 0 && cf["paren"] == 0 && \
+                          (st_out["prev_op"] == "" || st_out["prev_op"] == ";" || st_out["prev_op"] == "\n") && \
+                          st_out["lead_clean"] && !body_has_ref)
+                if (!(name in cap_seen)) {
+                    cap_seen[name] = 1
+                    ncap++
+                    cap_names[ncap] = name
+                }
+                if (cap_text != "") {
+                    if (!cap_active[name] || uncond) {
+                        cap_body[name] = cap_text
+                        cap_active[name] = 1
+                    } else {
+                        cap_body[name] = cap_body[name] "\n" cap_text
+                    }
+                } else if (uncond) {
+                    cap_active[name] = 0
+                    cap_body[name] = ""
+                }
+                out = out name "=" DQ DQ
+                i = cap_end_line
+                cur = substr(lines[i], cap_end_col + 1)
+                leading_sep = ""
+                if (cur == "") {
+                    out = out "\n"
+                    carry_op = "\n"
+                    break
+                }
+                continue
+            }
+            # Case 2B: ordinary non-capture heredoc opener (`cat <<NOTE`, etc.).
+            # Statements before `<<` splice in place; any consumer statement
+            # AFTER `<<` on the same opener line defers its spliced body until
+            # right after `lines[closeat]` so the heredoc body stays attached
+            # to its opener line.
+            ns = _varcap_split_stmts(cur, stmts, seps, cf["q"])
+            prev_op = leading_sep
+            seg_out = ""
+            post_hd = ""
+            stmt_start = 1
+            for (m = 1; m <= ns; m++) {
+                st = stmts[m]
+                nxt = seps[m]
+                if (st !~ /^[ \t]*$/) {
+                    consumed = 0
+                    for (vn = 1; vn <= ncap; vn++) {
+                        v = cap_names[vn]
+                        if (!cap_active[v] || cap_body[v] == "") continue
+                        kind = _stmt_consumer_kind(st, v)
+                        if (kind == "") continue
+                        consumed = 1
+                        st_out["spliced"] = 1
+                        lead = _varcap_lead_assigns(st)
+                        body = (lead != "" ? lead "\n" cap_body[v] : cap_body[v])
+                        if (stmt_start > p) {
+                            if (kind == "subshell") post_hd = post_hd "(\n" body "\n)\n"
+                            else post_hd = post_hd body "\n"
+                        } else {
+                            if (kind == "subshell") seg_out = seg_out "\n(\n" body "\n)\n"
+                            else seg_out = seg_out "\n" body "\n"
+                        }
+                    }
+                    if (!consumed) {
+                        seg_out = seg_out st
+                        if (cf["q"] == "" && cf["kw"] == 0 && cf["case"] == 0 && cf["brace"] == 0 && cf["paren"] == 0 && \
+                            (prev_op == "" || prev_op == ";" || prev_op == "\n") && nxt != "&") {
+                            for (vn = 1; vn <= ncap; vn++) {
+                                v = cap_names[vn]
+                                if (cap_active[v] && _stmt_overwrites_var(st, v)) {
+                                    cap_active[v] = 0
+                                    cap_body[v] = ""
+                                }
+                            }
+                        }
+                    }
+                    _stmt_cf_update(st, cf)
+                } else {
+                    seg_out = seg_out st
+                }
+                if (!(stmt_start > p && consumed)) seg_out = seg_out nxt
+                if (nxt != "") prev_op = nxt
+                stmt_start += length(st) + length(nxt)
+            }
+            carry_op = _varcap_next_line_op(stmts, seps, ns, cf["q"])
+            out = out seg_out "\n"
+            for (j = i + 1; j <= closeat; j++) out = out lines[j] "\n"
+            if (post_hd != "") out = out post_hd
             i = closeat
             break
         }
     }
-    if (!has) return ""
-    for (k = ndrop; k >= 1; k--)
-        lines[dline[k]] = substr(lines[dline[k]], 1, dpos[k] - 1) substr(lines[dline[k]], dpos[k] + 1)
-    out = lines[1]
-    for (i = 2; i <= nl; i++) out = out "\n" lines[i]
+    if (!st_out["spliced"]) return ""
+    sub(/\n$/, "", out)
     return out
 }
 '
 
 # varcap_rescan_text <command>   (the caller passes COMMAND_NO_COMMENT)
 #
-# Set $_VARCAP_TEXT to the command it was given, with the double quotes of a
-# re-parsed capture removed, when such a capture holds at least one non-empty
-# heredoc body; set it EMPTY when there is none. Returns a GLOBAL for the same
-# reason heredoc_subst_span_text() does: no command-substitution subshell on
-# the hot path just to learn that there is nothing to rescan.
+# Set $_VARCAP_TEXT to the transformed command with each captured heredoc body
+# spliced at its re-parsing consumer site(s) (and its capture span replaced by
+# `NAME=""`), when at least one captured body is consumed; set it EMPTY when
+# none is. Returns a GLOBAL for the same reason heredoc_subst_span_text() does:
+# no command-substitution subshell on the hot path just to learn that there is
+# nothing to rescan.
 #
 # HOT PATH: the awk fork is gated behind pure-bash `case` substring tests
 # for the three things the shape needs at minimum -- a `<<`, a word that can
@@ -5741,7 +6361,7 @@ varcap_rescan_text() {
         *'=$'*|*'="'*|*'=`'*|*"='"*) ;;
         *) return 0 ;;
     esac
-    _VARCAP_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_VARCAP_AWK"'
+    _VARCAP_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_MASKCOMMENT_AWK""$_VARCAP_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { printf "%s", varcap_rescan_text(buf) }')
 }
@@ -12122,14 +12742,15 @@ rm_scope_literal_same_command_resolve() {
 # them pays nothing at all.
 #
 # A CAPTURED VARIABLE THAT eval RE-PARSES (#16961). When the command holds a
-# `NAME=$(cat <<DELIM … DELIM)` capture whose variable is fed to eval / `sh -c`
-# / a pipe into a shell, the first scan runs once more over $3 --
-# COMMAND_NO_COMMENT, the same text minus shell comments -- with that text as
-# the `orig` its masker needs. The bodies of that capture are code the eval
-# runs, and the first scan cannot read them in place without mis-attributing
-# a `cd` in them to the lines around the capture (varcap_rescan_text(), full
-# header beside _VARCAP_AWK). So the first scan keeps its orig-less masker
-# call and sees exactly what it saw.
+# `NAME=$(cat <<DELIM … DELIM)` capture whose captured value is fed to eval /
+# `sh -c` / `source` / `.` / a pipe into a shell before any unconditional
+# overwrite, varcap_rescan_text() transforms $3 (COMMAND_NO_COMMENT) by
+# replacing the capture span with `NAME=""` and splicing the captured body at
+# each consumer site (current shell for `eval`/`source`/`.`, subshell `( … )`
+# for child shells and pipes). Scanning that transformed copy resolves the
+# body in its consumer's cwd and variable context without letting a `cd` in the
+# body affect commands between capture and consumer. The primary scan stays
+# orig-less and untouched.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -12148,26 +12769,18 @@ extract_write_targets() {
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
-    # A fourth text (#16961): the comment-stripped original ($3) when a
-    # captured variable is fed to eval, scanned with the `orig` that keeps the
-    # capture's heredoc bodies visible. The direct scan only -- the two span
-    # passes above found their spans in the first text already, and a line
-    # outside the bodies must keep the verdict that text gives it.
+    # A fourth text (#16961): the comment-stripped original ($3) with each
+    # consumed `NAME=$(cat <<... )` capture body spliced at its consumer
+    # site(s) and its capture span replaced by `NAME=""`.
     varcap_rescan_text "${3:-}" || _wt_rc=$?
     if [[ -n "$_VARCAP_TEXT" ]]; then
-        _extract_write_targets_scan "$_VARCAP_TEXT" "$2" "${3:-}" || _wt_rc=$?
+        _extract_write_targets_scan "$_VARCAP_TEXT" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
 
 _extract_write_targets_scan() {
-    # $3 (optional) is the comment-stripped original command, read in END as
-    # origcmd -- the `orig` of mask_heredoc_bodies_selective() (#8156/#16961).
-    # Only the varcap_rescan_text() pass passes it; every scan of the first
-    # text leaves it empty, so the masker there stays orig-less (#16961). It
-    # travels as an environment variable, not `-v`: awk processes backslash
-    # escapes in `-v` assignments, and a command is arbitrary text.
-    printf '%s' "$1" | ORIG_COMMAND_FOR_READ_CHECK="$3" _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12234,7 +12847,6 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
-        origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"]   # unmasked command, or "" (#16961)
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12280,16 +12892,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # still scans and still denies -- shell_only=1 only removes
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
-        #
-        # origcmd (#16961) is empty for every scan of the first text, which
-        # therefore masks exactly what it always masked, and is the unmasked
-        # command only for the varcap_rescan_text() pass -- there it lets the
-        # masker keep the heredoc bodies of a re-parsed `NAME=$(cat <<... )`
-        # capture visible, quoted or unquoted delimiter, heredoc one or later.
-        # Why the first text does not get it: a body read in place lends its
-        # `cd` to the lines after the capture (the header of
-        # varcap_rescan_text()).
-        buf = mask_heredoc_bodies_selective(buf, 1, origcmd)
+        buf = mask_heredoc_bodies_selective(buf, 1)
         $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
