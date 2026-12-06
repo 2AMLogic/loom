@@ -27,6 +27,16 @@
 //! any marker is posted (step 3 is a separate pass), so a newly posted result
 //! is never context for the other key.
 //!
+//! # Each session's telemetry (#15911)
+//!
+//! A key session is a role-runner invocation: it opens its own
+//! `loom.role_attempt` root and a `loom.runtime.run` span. The lane is no
+//! tick, so nothing closed it, and every session reached the store with no
+//! usage record of either kind. [`close_session`] closes each one right after
+//! its invocation, before the next key reuses the runner: the
+//! `role_tick.outcome` record and the usage or `usage_missing` span on the
+//! session's own trace.
+//!
 //! # Echoed prompt
 //!
 //! A runtime that writes the prompt it was given to its log (Codex prints its
@@ -289,6 +299,8 @@ pub fn strip_prompt_echo(output: &str, prompt: &str) -> String {
 /// instruction repo's, decides the market constraint); `pr_ref` is the only
 /// text the two prompts share. All selected sessions run before the caller
 /// posts any marker, so one key's result is never context for the other.
+/// Each session's telemetry is closed as it ends ([`close_session`], #15911),
+/// before the next key reuses the runner.
 pub fn dispatch(
     ee: Option<&Pin>,
     market: Option<&Pin>,
@@ -307,9 +319,12 @@ pub fn dispatch(
                 let public_only =
                     key == Key::Market && src.repo_is_private(target_repo) != Some(true);
                 let prompt = build_prompt(key, &text, pr_ref, public_only);
+                let started_at = chrono::Utc::now();
                 let outcome = runner.invoke(role_name(key), &prompt);
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
+                // #15911: and close the session's telemetry now, for the same reason.
+                close_session(runner, key, started_at, &outcome);
                 let (result, failure) = if failed_before_launch(&outcome, runner, raw.as_deref()) {
                     (
                         KeyOutcome::FailedClosed(format!("session did not succeed: {outcome:?}")),
@@ -340,6 +355,39 @@ pub fn dispatch(
         ee_failure,
         market_failure,
     }
+}
+
+/// Close one key session's telemetry (#15911): the `role_tick.outcome` record
+/// and the usage or `usage_missing` span on the session's own trace, as the
+/// role runner closes a tick's. Read off the runner now, before the next key
+/// replaces its launch and trace. A runner that names no workspace has
+/// nowhere to journal; a session that launched then says so in the log, since
+/// its run span would otherwise carry no usage record of either kind.
+fn close_session(
+    runner: &dyn RoleInvocationRunner,
+    key: Key,
+    started_at: chrono::DateTime<chrono::Utc>,
+    outcome: &RoleTickOutcome,
+) {
+    let Some(root) = runner.workspace_root() else {
+        if runner.trace_context().is_some() {
+            log::warn!(
+                "ratification_lane: {} session usage not recorded: the runner names no workspace \
+                 (#15911)",
+                role_name(key)
+            );
+        }
+        return;
+    };
+    crate::role_tick_telemetry::emit_for_follow_up_session(
+        root,
+        role_name(key),
+        started_at,
+        outcome,
+        runner.resolved_launch(),
+        runner.trace_context(),
+        runner.unlaunched_failure(),
+    );
 }
 
 /// The `loom.failure_class` values [`super::launch`]'s classifier gives a
@@ -557,5 +605,231 @@ impl InstructionSource for GhInstructionSource<'_> {
             "false" => Some(false),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::role_tick_telemetry::{LaunchOutput, ResolvedLaunch};
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::{SpanName, SpanRecord, SpanStatus, TraceAttributes};
+    use std::path::PathBuf;
+
+    /// A runner whose every invocation is one traced session in `root`: a
+    /// `loom.role_attempt` root with a `loom.runtime.run` child, both closed
+    /// as the launcher and the tick would close them, and `output` as the
+    /// session's own lines. Stands in for `ScriptRoleInvocationRunner`.
+    struct Sessions {
+        root: PathBuf,
+        outputs: Vec<(String, String)>,
+        traces: Vec<(String, RoleTrace)>,
+        resolved: Option<ResolvedLaunch>,
+    }
+
+    impl RoleInvocationRunner for Sessions {
+        fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+            let started_at = chrono::Utc::now();
+            let execution = crate::observability::lifecycle::role_execution_id(role, started_at);
+            let store = TraceStore::new(&self.root);
+            let saved = store.load_or_create(&self.root, &execution).unwrap();
+            let journal = Journal::for_context(&store.path(&self.root, &execution));
+            let mut common = TraceAttributes::new();
+            common.insert("loom.role".into(), role.to_owned());
+            common.insert("loom.sweep_id".into(), execution.clone());
+            let root = journal
+                .start(
+                    saved.context.clone(),
+                    None,
+                    SpanName::RoleAttempt,
+                    started_at,
+                    common.clone(),
+                )
+                .unwrap();
+            common.insert("loom.runtime".into(), "opencode".into());
+            let run = journal
+                .start(
+                    saved
+                        .context
+                        .child_at(SpanName::RuntimeRun.as_str(), started_at),
+                    Some(&saved.context),
+                    SpanName::RuntimeRun,
+                    started_at,
+                    common,
+                )
+                .unwrap();
+            let ended = started_at + chrono::Duration::seconds(60);
+            let ok = crate::observability::lifecycle::attributes(&[("loom.result", "success")]);
+            journal
+                .finish(&run, ended, SpanStatus::Ok, ok.clone())
+                .unwrap();
+            journal.finish(&root, ended, SpanStatus::Ok, ok).unwrap();
+            self.traces.push((
+                role.to_owned(),
+                RoleTrace {
+                    context: saved.context,
+                    execution: execution.clone(),
+                    started_at,
+                    failure: None,
+                    judge: None,
+                },
+            ));
+            let mut resolved = ResolvedLaunch::new("zai-org/GLM-5.3", "high");
+            resolved.output = LaunchOutput::read(Some(self.output(role)));
+            self.resolved = Some(resolved);
+            RoleTickOutcome::Success
+        }
+
+        fn resolved_launch(&self) -> Option<ResolvedLaunch> {
+            self.resolved.clone()
+        }
+
+        fn trace_context(&self) -> Option<RoleTrace> {
+            self.traces.last().map(|(_, trace)| trace.clone())
+        }
+
+        fn last_output(&self) -> Option<String> {
+            self.traces
+                .last()
+                .map(|(role, _)| self.output(role).to_owned())
+        }
+
+        fn workspace_root(&self) -> Option<&Path> {
+            Some(self.root.as_path())
+        }
+    }
+
+    impl Sessions {
+        fn output(&self, role: &str) -> &str {
+            self.outputs
+                .iter()
+                .find(|(r, _)| r == role)
+                .map_or("", |(_, output)| output.as_str())
+        }
+    }
+
+    struct Instructions;
+
+    impl InstructionSource for Instructions {
+        fn fetch(&self, _pin: &Pin) -> Result<String, String> {
+            Ok("fixture instructions".into())
+        }
+
+        fn repo_is_private(&self, _repo: &str) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    /// #15911: each key session a dispatch launches meets the same success
+    /// condition as any other spawned run, on its own trace — a
+    /// `loom.runtime.usage` span when the session's store row has tokens, else
+    /// a `loom.runtime.usage_missing` span naming why. The EE session names a
+    /// session the store holds; the market session's legible stream names none.
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(opencode_db_env, codex_home_env)]
+    fn each_key_session_records_its_usage_on_its_own_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = dir.path().join("opencode.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session (
+                     id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+                     tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+                     tokens_cache_write INTEGER, directory TEXT, time_created INTEGER
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session VALUES ('ses_ee', ?1, 500, 40, 0, 10, 2, '/w', ?2)",
+                rusqlite::params![
+                    serde_json::json!({"id": "zai-org/GLM-5.3", "providerID": "zai"}).to_string(),
+                    chrono::Utc::now().timestamp_millis(),
+                ],
+            )
+            .unwrap();
+        }
+        let _db = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+
+        // Each session's own lines, as the runner reads them back off the
+        // per-role log: the header, the resolved runtime, then the stream.
+        let header = "==== loom-daemon role_runner: ratification ====\n";
+        let stream = format!(
+            "{header}{}opencode\n{}\n",
+            crate::launch_record::RUNTIME_RESOLVED_MARKER,
+            r#"{"type":"server_connected","version":"2.0.10"}"#,
+        );
+        let mut runner = Sessions {
+            root: root.clone(),
+            outputs: vec![
+                (
+                    "ratification-ee".into(),
+                    format!("{stream}{}", r#"{"type":"message","sessionID":"ses_ee"}"#),
+                ),
+                ("ratification-market".into(), stream),
+            ],
+            traces: Vec::new(),
+            resolved: None,
+        };
+        let pin = |repo: &str| Pin {
+            repo: repo.to_string(),
+            path: "docs/ratify.md".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        };
+        let (ee, market) = (pin("o/ee"), pin("o/mk"));
+        let dispatched = dispatch(
+            Some(&ee),
+            Some(&market),
+            "o/r",
+            "o/r#7@0123456789abcdef0123456789abcdef01234567",
+            &Instructions,
+            &mut runner,
+        );
+        assert!(matches!(dispatched.ee, Some(KeyOutcome::Ran(RoleTickOutcome::Success))));
+        assert!(matches!(dispatched.market, Some(KeyOutcome::Ran(RoleTickOutcome::Success))));
+
+        let store = TraceStore::new(&root);
+        let spans_of = |role: &str| -> (crate::telemetry::trace::TraceContext, Vec<SpanRecord>) {
+            let (_, trace) = runner.traces.iter().find(|(r, _)| r == role).unwrap();
+            (
+                trace.context.clone(),
+                Journal::for_context(&store.path(&root, &trace.execution))
+                    .completed()
+                    .unwrap(),
+            )
+        };
+        fn of_name(spans: &[SpanRecord], name: SpanName) -> Option<&SpanRecord> {
+            spans.iter().find(|span| span.name == name)
+        }
+
+        let (ee_trace, ee_spans) = spans_of("ratification-ee");
+        assert!(of_name(&ee_spans, SpanName::RuntimeRun).is_some(), "{ee_spans:?}");
+        let ee_usage = of_name(&ee_spans, SpanName::RuntimeUsage)
+            .unwrap_or_else(|| panic!("the EE session left no usage span: {ee_spans:?}"));
+        assert_eq!(ee_usage.attributes["loom.tokens.input"], "500");
+        assert_eq!(ee_usage.context.trace_id, ee_trace.trace_id);
+
+        let (market_trace, market_spans) = spans_of("ratification-market");
+        assert!(of_name(&market_spans, SpanName::RuntimeRun).is_some(), "{market_spans:?}");
+        let market_missing =
+            of_name(&market_spans, SpanName::RuntimeUsageMissing).unwrap_or_else(|| {
+                panic!("the market session left no usage_missing span: {market_spans:?}")
+            });
+        assert_eq!(market_missing.attributes["loom.usage.missing_reason"], "no_model_session");
+        assert_eq!(market_missing.context.trace_id, market_trace.trace_id);
+        assert_ne!(ee_trace.trace_id, market_trace.trace_id, "each key closes on its own trace");
+
+        let records = crate::sweep_outcomes::read_all_role_tick_outcomes(
+            &crate::sweep_outcomes::default_role_tick_telemetry_path(&root),
+        );
+        let mut roles: Vec<&str> = records.iter().map(|record| record.role.as_str()).collect();
+        roles.sort_unstable();
+        assert_eq!(roles, ["ratification-ee", "ratification-market"]);
     }
 }

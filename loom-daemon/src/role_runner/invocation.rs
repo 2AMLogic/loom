@@ -333,6 +333,10 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
     fn unlaunched_failure(&self) -> Option<crate::observability::lifecycle::RoleFailure> {
         self.unlaunched_failure.clone()
     }
+
+    fn workspace_root(&self) -> Option<&Path> {
+        Some(self.workspace_root.as_path())
+    }
 }
 
 /// The log bytes appended after `start`, lossily decoded; `None` when the log

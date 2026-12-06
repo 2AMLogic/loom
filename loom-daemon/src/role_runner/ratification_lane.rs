@@ -2534,6 +2534,14 @@ impl<R: super::RoleInvocationRunner + ?Sized> super::RoleInvocationRunner for Ru
     fn trace_context(&self) -> Option<crate::observability::lifecycle::RoleTrace> {
         self.0.trace_context()
     }
+    /// Forwarded so each key session's close reads the launch it resolved
+    /// (#15911).
+    fn resolved_launch(&self) -> Option<crate::role_tick_telemetry::ResolvedLaunch> {
+        self.0.resolved_launch()
+    }
+    fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.0.workspace_root()
+    }
 }
 
 /// Roots with a lane tick in flight, process-wide: the role-tick and
