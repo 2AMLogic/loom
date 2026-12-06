@@ -8479,9 +8479,10 @@ mask_catastrophic_forloop_wordlist() {
 #      `#` that merely LOOKS like a line-start because it sits on its own
 #      physical line, but is actually still inside an unterminated quoted
 #      span from a PRIOR line, is never treated as a comment — it stays
-#      fully visible to the raw scan and still denies. Same accepted
-#      simplification as mask_comment()/mask_gt(): no backslash-escaped-quote
-#      modeling.
+#      fully visible to the raw scan and still denies. Backslash escapes
+#      are modeled in UNQUOTED text only, as part of contract 4; inside a
+#      double-quoted span a `\"` still ends the span — the same accepted
+#      simplification as mask_comment()/mask_gt().
 #   3. HEREDOC-CONSERVATIVE: fails closed (does nothing) for the WHOLE buffer
 #      whenever a `<<` heredoc redirect appears anywhere in it, rather than
 #      attempting to reason about heredoc body boundaries or interpreter-fed
@@ -8490,6 +8491,33 @@ mask_catastrophic_forloop_wordlist() {
 #      further below: a `#`-looking line inside an interpreter-fed heredoc
 #      body (`bash <<EOF ... EOF`) stays fully visible and still denies,
 #      exactly like a plain (non-interpreter) heredoc body line does today.
+#   4. CONTINUATION-AWARE (#16909): in unquoted text a backslash escapes the
+#      next character, and a backslash-newline pair is a line continuation
+#      the shell deletes. The physical line after a continuation is
+#      therefore NOT a fresh line: its `#` is dropped only when BOTH hold.
+#      (a) It begins a comment on the JOINED logical line, i.e. the pair
+#          stands at line start or after an unescaped blank. Otherwise the
+#          `#` is glued onto the previous line's last word (`X=y\` + newline
+#          + `# aws s3 rb …` runs as `X=y# aws s3 rb …`) and is no comment.
+#          A blank that is itself escaped (`\ \` + newline) belongs to a
+#          word and does not start one, and neither does a closing quote.
+#          An operator character is deliberately NOT a word start here: in
+#          an extglob pattern (`[[ x == @(` + `\` + newline + `#x) ]] &&
+#          cmd`) the `#` is pattern text and `cmd` is live.
+#      (b) The rest of the physical line holds neither `}` nor `)`. Inside
+#          an open `${…}` or `((…))` a blank does not start a new word and
+#          `#` is literal, so text after the closing `}`/`))` is live
+#          (`echo ${x:-a ` + `\` + newline + `#x}; aws s3 rb …`). A line
+#          without either character is comment only; the cost is that a
+#          real comment carrying one of them stays visible and still
+#          denies.
+#      Single-quoted text gives a backslash no special meaning, and a
+#      continuation inside a double-quoted span can mask nothing (`atline`
+#      is 0 for the whole span), so neither is changed.
+#      KNOWN ACCEPTED GAP (#16928; it needs the simplification in 2): an
+#      escaped quote still ends a `"…"`/`$'…'` span early, so after
+#      `echo "a\" ` + `\` + newline a `#`-led line can be live while the
+#      pair looks blank-preceded.
 mask_catastrophic_comment_lines() {
     printf '%s' "$1" | awk '
     BEGIN {
@@ -8509,24 +8537,52 @@ mask_catastrophic_comment_lines() {
             out = ""
             n = length(s)
             i = 1
-            mode = 0      # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
-            atline = 1    # true at buffer start and right after an unquoted \n
+            mode = 0       # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+            atline = 1     # true at buffer start and right after an unquoted \n
+            afterblank = 0 # unquoted text: the last unit was an unescaped blank
+            contline = 0   # the newline that opened the current line was a continuation
             while (i <= n) {
                 c = substr(s, i, 1)
                 if (mode == 0) {
-                    if (c == SQ) { mode = 1; out = out c; atline = 0; i++; continue }
-                    if (c == DQ) { mode = 2; out = out c; atline = 0; i++; continue }
-                    if (c == "\n") { out = out c; atline = 1; i++; continue }
+                    if (c == SQ) { mode = 1; out = out c; atline = 0; afterblank = 0; i++; continue }
+                    if (c == DQ) { mode = 2; out = out c; atline = 0; afterblank = 0; i++; continue }
+                    if (c == "\n") { out = out c; atline = 1; afterblank = 0; contline = 0; i++; continue }
                     if ((c == " " || c == "\t") && atline) { out = out c; i++; continue }
                     if (c == "#" && atline) {
                         # Whole-line comment: drop through to (but not
                         # including) the terminating newline, mirroring the
-                        # deletion style mask_comment() uses above.
-                        while (i <= n && substr(s, i, 1) != "\n") i++
+                        # deletion style mask_comment() uses above. A line
+                        # opened by a continuation is dropped only when it
+                        # holds no closing brace or paren (contract 4): the
+                        # text after one may still be live.
+                        j = i
+                        while (j <= n && substr(s, j, 1) != "\n") j++
+                        if (!contline || !(index(substr(s, i, j - i), "}") || index(substr(s, i, j - i), ")"))) {
+                            i = j
+                            continue
+                        }
+                    }
+                    if (c == "\\") {
+                        # A backslash escapes the next character: consume both
+                        # as one unit. Backslash-newline is a line
+                        # continuation the shell deletes, so the next
+                        # physical line continues THIS logical line and opens
+                        # a comment only at a word start (contract 4).
+                        nxt = substr(s, i + 1, 1)
+                        out = out c nxt
+                        if (nxt == "\n") {
+                            atline = (atline || afterblank) ? 1 : 0
+                            contline = atline
+                        } else {
+                            atline = 0
+                            afterblank = 0
+                        }
+                        i += 2
                         continue
                     }
                     out = out c
                     atline = 0
+                    afterblank = (c == " " || c == "\t") ? 1 : 0
                     i++
                     continue
                 }

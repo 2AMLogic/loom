@@ -919,6 +919,88 @@ assert_deny "#6394 case 5: '#'-looking line still inside an open quote from a pr
 assert_deny "#6394 case 6: '#'-prefixed line inside a heredoc body still denies (heredoc-conservative)" \
     "$(printf "cat <<'EOF'\n# aws s3 rb mentioned inside a heredoc body\nEOF")"
 
+# 7-18. Issue 16909: a backslash-newline pair is a LINE CONTINUATION that the
+#    shell deletes, so the physical line after it does not start a fresh
+#    logical line. The pass used to end a line on the newline half of the
+#    pair, and a '#'-led line the shell runs was masked as a whole-line
+#    comment -- a missed catastrophic-tier BLOCK. Rows 7, 8, 11, 12, 16 and
+#    17 are those fail-open shapes (7 and 8 are the issue's own two repros);
+#    rows 9 and 10 are the issue's two controls; rows 14 and 15 pin that a
+#    real comment on the JOINED line keeps allowing; rows 13 and 18 pin the
+#    price, two real comments that now stay visible. cwd is a linked
+#    .loom-managed worktree, the fixture the issue reproduced in.
+WT6394_CONT_REPO=$(make_wt_repo_linked)
+WT6394_CONT_DIR="$WT6394_CONT_REPO/.loom/worktrees/issue-1"
+
+# 7. The repro: `X=y\` + newline joins as `X=y# aws s3 rb …`, so the
+#    assignment is `X=y#` and the remove-bucket command is the command word.
+assert_deny_reason_matches "#6394 case 7 (16909): '#'-led line glued on by a backslash-newline continuation denies, catastrophic tier" \
+    "$(printf 'X=y\\\n# aws s3 rb s3://prod-bucket --force')" \
+    'Command matches dangerous pattern: aws s3 rb' "$WT6394_CONT_DIR"
+
+# 8. Same glue through a redirect target: `/dev/null\` + newline makes
+#    `/dev/null#` the target and the '#'-led line the command list.
+assert_deny_reason_matches "#6394 case 8 (16909): continuation gluing a redirect target leaves the '#'-led line live -- denies, catastrophic tier" \
+    "$(printf 'echo pre > /dev/null\\\n# aws s3 rb s3://prod-bucket --force')" \
+    'Command matches dangerous pattern: aws s3 rb' "$WT6394_CONT_DIR"
+
+# 9. Control: with a blank before the backslash the joined line is
+#    `X=y # …`, a real comment.
+assert_allow "#6394 case 9 (16909) control: a blank before the backslash keeps the '#'-led line a real comment -- allows" \
+    "$(printf 'X=y \\\n# aws s3 rb mentioned here only, single line comment')" "$WT6394_CONT_DIR"
+
+# 10. Control: the same command on one line denies as before.
+assert_deny "#6394 case 10 (16909) control: same-line 'X=y; aws s3 rb …' still denies" \
+    'X=y; aws s3 rb s3://prod-bucket --force' "$WT6394_CONT_DIR"
+
+# 11. The blank before that continuation is itself ESCAPED (`\ `), so it is
+#     part of a word and the '#' does not begin a comment: joined, the line
+#     is `echo a \ # note; aws s3 rb …` and everything past the `;` is live.
+assert_deny_reason_matches "#6394 case 11 (16909): a continuation preceded by an escaped blank glues the '#'-led line onto that word -- denies, catastrophic tier" \
+    "$(printf 'echo a \\ \\\n# note; aws s3 rb s3://prod-bucket --force')" \
+    'Command matches dangerous pattern: aws s3 rb' "$WT6394_CONT_DIR"
+
+# 12. An operator before the pair is NOT a word start: inside an extglob
+#     pattern the '#' is pattern text and what follows the pattern is live.
+assert_deny_reason_matches "#6394 case 12 (16909): '#'-led line closing an extglob pattern after a continuation is live -- denies, catastrophic tier" \
+    "$(printf '[[ '"'"'#x'"'"' == @(\\\n#x) ]] && aws s3 rb s3://prod-bucket --force')" \
+    'Command matches dangerous pattern: aws s3 rb' "$WT6394_CONT_DIR"
+
+# 13. The price of 12: a real comment after an operator-preceded
+#     continuation (`echo hi &&# …`) is not recognised and stays visible.
+assert_deny "#6394 case 13 (16909): '#'-led comment after an operator-preceded continuation stays visible -- denies (accepted)" \
+    "$(printf 'echo hi &&\\\n# aws s3 rb mentioned here only, single line comment\necho world')" "$WT6394_CONT_DIR"
+
+# 14. An escaped backslash (`\\`) is a literal character, not a continuation:
+#     the newline after it is real and the '#'-led line is a real comment.
+assert_allow "#6394 case 14 (16909): escaped backslash at end of line does not continue the line -- '#'-led comment allows" \
+    "$(printf 'echo a\\\\\n# aws s3 rb mentioned here only, single line comment\necho world')" "$WT6394_CONT_DIR"
+
+# 15. An unquoted escaped quote opens no quoted span: the line really ends,
+#     and the '#'-led line after it is a real comment. A catastrophic-only
+#     phrase on purpose: this pass is the catastrophic tier's, and the ASK
+#     tier strips comments with its own masker.
+assert_allow "#6394 case 15 (16909): unquoted escaped quote at end of line opens no span -- '#'-led comment allows" \
+    "$(printf 'echo \\"\n# docker system prune mentioned here only, single line comment\necho world')" "$WT6394_CONT_DIR"
+
+# 16. A blank does not start a new word inside an open `${…}`: there the
+#     '#' is literal and the text after the closing brace is live.
+assert_deny_reason_matches "#6394 case 16 (16909): '#'-led line closing an open parameter expansion after a continuation is live -- denies, catastrophic tier" \
+    "$(printf 'echo ${x:-a \\\n#x}; aws s3 rb s3://prod-bucket --force')" \
+    'Command matches dangerous pattern: aws s3 rb' "$WT6394_CONT_DIR"
+
+# 17. Same inside an arithmetic command, where '#' is not a comment either.
+assert_deny_reason_matches "#6394 case 17 (16909): '#'-led line closing an arithmetic command after a continuation is live -- denies, catastrophic tier" \
+    "$(printf '(( 1 + \\\n#x )); aws s3 rb s3://prod-bucket --force')" \
+    'Command matches dangerous pattern: aws s3 rb' "$WT6394_CONT_DIR"
+
+# 18. The price of 16-17: a real comment that carries a closing brace or
+#     paren is not provably a comment and stays visible.
+assert_deny "#6394 case 18 (16909): '#'-led comment carrying a ')' after a continuation stays visible -- denies (accepted)" \
+    "$(printf 'echo a \\\n# aws s3 rb mentioned here only (a note, never run)\necho world')" "$WT6394_CONT_DIR"
+
+rm -rf "$WT6394_CONT_REPO"
+
 echo ""
 
 # =========================================================================
