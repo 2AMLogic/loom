@@ -173,6 +173,20 @@ assert_allow "glued-redirect (d19): MAIN cwd, '>' inside '\${x%>}' is data" \
     "echo \${x%>}" "$WT_REPO_LINKED"
 assert_allow "glued-redirect (d20): MAIN cwd, '>' inside '\${x:-a>b}' is data" \
     "echo \${x:-a>b}" "$WT_REPO_LINKED"
+# Review of #16853: an expansion or arithmetic context that spans tokens or
+# quotes. Each prints/assigns only; Bash leaves the directory empty.
+assert_allow "glued-redirect (d21): MAIN cwd, '\${l:-default a>b}' opened in an earlier token is data" \
+    'echo ${label:-default a>b}' "$WT_REPO_LINKED"
+assert_allow "glued-redirect (d22): MAIN cwd, quoted '}' inside '\${l:-'"'"'}'"'"'a>b}' does not close it" \
+    "echo \${label:-'}'a>b}" "$WT_REPO_LINKED"
+assert_allow "glued-redirect (d23): MAIN cwd, array subscript 'scores[2>1]=ok' is arithmetic" \
+    'scores[2>1]=ok; echo "${scores[1]}"' "$WT_REPO_LINKED"
+assert_allow "glued-redirect (d24): MAIN cwd, bracket arithmetic 'echo \$[2>1]' is data" \
+    'echo $[2>1]' "$WT_REPO_LINKED"
+assert_deny "glued-redirect (d25): MAIN cwd, a '>' AFTER the multi-token expansion closes still denies" \
+    'echo ${label:-default a}>'"$MAIN_TARGET" "$WT_LINKED_DIR"
+assert_deny "glued-redirect (d26): MAIN cwd, 'cat x[1]>MAIN/f' (argument, not assignment) still denies" \
+    'cat x[1]>'"$MAIN_TARGET" "$WT_LINKED_DIR"
 
 # --- (e) the discriminating neighbours of (d): NOT data, so they deny -------
 # An EVEN number of backslashes leaves the `>` an operator (`a\\>f` passes the

@@ -11475,19 +11475,27 @@ _extract_write_targets_scan() {
 # attached-form arm applies. A bare glued `WORD>` takes its operand from the
 # next token, and bash ends the operand word at the next operator, so a later
 # `>` in the same token opens another redirection (`echo a>b>c` writes both).
-function emit_glued_gt(cwd, j,   mt, t, n, C, q, isesc, nextesc, xd, op, runlen) {
+function emit_glued_gt(cwd, j, emit,   mt, t, n, C, q, isesc, nextesc, op, runlen, SQc, DQc, q0) {
+    SQc = sprintf("%c", 39); DQc = sprintf("%c", 34)
     mt = mtoks[j]; t = toks[j]
     n = split(mt, C, "")    # C[q] is character q of mt; positions index t too
-    nextesc = 0; xd = 0; op = 0
-    for (q = 1; q <= n; q++) {
+    nextesc = 0; op = 0; q0 = 1
+    # `name[expr]=value` as a leading assignment word: bash reads the subscript
+    # as arithmetic, so a comparison `>` inside it is data (#16829 review).
+    if (gxd == 0 && mt ~ /^[A-Za-z_][A-Za-z_0-9]*\[[^]]*\]\+?=/ && asg_prefix(j)) q0 = index(mt, "]") + 1
+    for (q = q0; q <= n; q++) {
         isesc = nextesc
         if (isesc) nextesc = 0
-        else if (C[q] == "\\") nextesc = 1
+        else if (C[q] == "\\" && gxq != 1) nextesc = 1
         if (isesc) continue
-        if (C[q] == "$" && q < n && C[q+1] == "{") { xd++; q++; continue }
-        if (C[q] == "}" && xd > 0) xd--
-        if (xd > 0 || C[q] != ">") continue
-        if (op > 0) print_glued_operand(cwd, j, substr(t, op, q - op), runlen)
+        if (gxd > 0 && gxq == 1) { if (C[q] == SQc) gxq = 0; continue }
+        if (gxd > 0 && gxq == 2) { if (C[q] == DQc) gxq = 0; continue }
+        if (gxd > 0 && C[q] == SQc) { gxq = 1; continue }
+        if (gxd > 0 && C[q] == DQc) { gxq = 2; continue }
+        if (C[q] == "$" && q < n && (C[q+1] == "{" || C[q+1] == "[")) { gxd++; gxc[gxd] = (C[q+1] == "{" ? "}" : "]"); q++; continue }
+        if (gxd > 0 && C[q] == gxc[gxd]) { gxd--; continue }
+        if (gxd > 0 || C[q] != ">") continue
+        if (op > 0 && emit) print_glued_operand(cwd, j, substr(t, op, q - op), runlen)
         runlen = 0
         while (q + runlen <= n && C[q + runlen] == ">") runlen++
         op = q + runlen
@@ -11496,11 +11504,19 @@ function emit_glued_gt(cwd, j,   mt, t, n, C, q, isesc, nextesc, xd, op, runlen)
         # the write targets (#13814) -- read them from the following tokens
         # through the same loop the token-START `>(tee` arm uses.
         if (runlen <= 2 && substr(mt, op) == "(tee") {
-            emit_tee_operands(cwd, j)
+            if (emit) emit_tee_operands(cwd, j)
             return
         }
     }
-    if (op > 0) print_glued_operand(cwd, j, substr(t, op), runlen)
+    if (op > 0 && emit) print_glued_operand(cwd, j, substr(t, op), runlen)
+}
+# exp_adv(j) -- advance the cross-token expansion state over token j without
+# emitting (a `${`/`$[` opened in one token closes in a later one, #16829).
+function exp_adv(j) { emit_glued_gt("", j, 0) }
+# asg_prefix(j) -- every token before j is itself an assignment word.
+function asg_prefix(j,   k) {
+    for (k = 1; k < j; k++) if (mtoks[k] !~ /^[A-Za-z_][A-Za-z_0-9]*(\[[^]]*\])?\+?=/) return 0
+    return 1
 }
 # print_glued_operand(cwd, j, rest, runlen) -- one operand of emit_glued_gt().
 function print_glued_operand(cwd, j, rest, runlen) {
@@ -11526,6 +11542,7 @@ function emit_tee_operands(cwd, j,   k, op, closed) {
     }
 }
 function emit_redirs(cwd,   j, mt, op) {
+    gxd = 0; gxq = 0    # expansion depth / quote state carried across tokens
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
@@ -11535,6 +11552,7 @@ function emit_redirs(cwd,   j, mt, op) {
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
                 print cwd SEP resolve_var_q(toks[j+1])
             }
+            exp_adv(j)
             continue
         }
         if (mt ~ /^[0-9]*>>?\(tee$/) {
@@ -11542,6 +11560,7 @@ function emit_redirs(cwd,   j, mt, op) {
             # #13814): not a file named `(tee`, but its operands ARE
             # write targets, so emit them to keep nested writes judged.
             emit_tee_operands(cwd, j)
+            exp_adv(j)
             continue
         }
         if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
@@ -11550,11 +11569,12 @@ function emit_redirs(cwd,   j, mt, op) {
             op = toks[j]
             sub(/^[0-9]*>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
+            exp_adv(j)
         } else if (index(mt, ">") > 1) {
             # Glued form (`src>file`, `src>>file`, bare `src>`): the first
             # literal `>` is not at position 1, so no arm above saw it.
-            emit_glued_gt(cwd, j)
-        }
+            emit_glued_gt(cwd, j, 1)
+        } else exp_adv(j)
     }
 }
     BEGIN {
