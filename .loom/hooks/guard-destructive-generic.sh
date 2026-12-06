@@ -5525,25 +5525,122 @@ dq_subst_span_text() {
 # so a quoted argument that itself spans multiple lines is tracked
 # correctly too, unlike sed'"'"'s original per-physical-line pattern space.
 #
-# Deliberately does NOT model backslash-escaped quotes -- same accepted
+# BACKTICK-AWARE as of #16862. Quote state alone still mis-read one shape: a
+# whitespace-preceded `#` INSIDE an old-style backtick substitution. bash
+# reads that `#` as a comment for the SUBSTITUTED command only -- it ends at
+# the next unescaped backtick or at the newline -- so every outer operand
+# after the closing backtick still runs. mask_comment() stripped from that
+# `#` to the end of the line as if it commented out the OUTER command, and
+# COMMAND_ASK_SCAN lost the closing backtick and everything after it:
+# `cp /tmp/a > `echo x # y; :` MAIN/b` scanned as `cp /tmp/a > `echo x `, a
+# write whose only operand is the fragment ``echo x`` and whose destination
+# is gone -- a silent ALLOW where #4178/#4921 require a DENY. #6252'"'"'s
+# quote-awareness cannot see it: on the truncated text the span is
+# unterminated, and the strip happens before any later pass reads the line.
+# (That row as filed carries a second, independent hole -- qsplit() cuts it
+# at the `;` inside the substitution, #16842 -- so its end-to-end verdict
+# needs both fixes. Without the `;`, `cp /tmp/a > `echo x # y` MAIN/b`, this
+# fix alone turns the ALLOW into the DENY.)
+#
+# The model is bash'"'"'s own for the old-style form ("the first backquote not
+# preceded by a backslash terminates the command substitution"), checked on
+# bash 5.2, dash, zsh and busybox sh -- none of them nests a backtick inside
+# quotes within the body:
+#   * A backtick outside single quotes opens a body. The body is OPAQUE: no
+#     `#` in it is an outer comment, and no quote in it changes the outer
+#     quote state, which is exactly what it was at the opening backtick once
+#     the body closes -- also when that was inside double quotes.
+#   * The first backtick no backslash escapes closes the body, whatever
+#     quotes surround it inside the body. Only an ODD run of backslashes
+#     escapes one (`\\` is an escaped backslash, so the backtick after it is
+#     a real close) -- the parity has_live_subst() (#7498) applies and the
+#     `esc` flag of mask_gt()/mask_ws() follows, and the rule #12076 states
+#     for the span those two track: a quote can never hide the real close.
+#   * An unterminated body runs to the end of the buffer, across newlines,
+#     and nothing is stripped after it -- the fail-closed direction.
+#
+# DIRECTION, STATED (measured, not assumed): reachable in BOTH directions.
+#   * KEEPS more: the `bt` flag keeps every `#` that falls inside a body, and
+#     an odd backtick outside single quotes keeps every later `#` visible --
+#     an allow can become an ask or a deny. A `#` outside every substitution
+#     is stripped exactly as before, including one after a body that closed
+#     inside double quotes (`echo "v`git rev-parse HEAD`" # note`).
+#   * STRIPS more: the body is opaque, so its own quotes no longer reach the
+#     outer quote state. After a TERMINATED body whose quote characters have
+#     odd parity (`echo `echo it"s` # ; cp /tmp/a MAIN/b`), the old tracker
+#     leaked that quote into the outer mode and left the whole line visible;
+#     the new one returns to the outer mode and strips the trailing `#`.
+#     This is safe because bash reads that `#` as an outer comment too (the
+#     body is closed by the next unescaped backtick, so the `#` follows a
+#     finished word) -- not because the masker only ever keeps text.
+#   * Differential over 6,000 random commands, old vs new: 37 keep more, 3
+#     strip more, 0 over-strips that bash would have executed (old: 2).
+# What the keep side costs: an odd backtick anywhere outside single quotes --
+# a stray one in prose, say -- keeps every later `#` visible to the scans.
+# That is narrow in practice: a kept `#` only changes a verdict when its own
+# text holds a statement separator and a write or an ask phrase after it, and
+# an odd backtick is a command bash rejects outright (see the deny-safe row
+# for mask_comment in defaults/docs/guard-scan-contracts.md).
+#
+# Deliberately does NOT model backslash-escaped QUOTES -- same accepted
 # simplification qsplit()/mask_gt()/strip_target_quoting() already make for
 # this file'"'"'s other quote-tracking scans (see mask_gt()'"'"'s header for the
 # detailed rationale). An unterminated quote just runs to the end of the
 # buffer in that quote state -- never crashes, never mis-indexes, and only
 # ever risks UNDER-stripping (leaving more text visible to the ASK/DDL tier
 # and the write-confinement scan), never over-stripping into a missed DENY.
+# (Backslash-escaped BACKTICKS are modelled, because the body close above
+# depends on them.)
 # =============================================================================
 _MASKCOMMENT_AWK='
-function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
+function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ, BT, BS, bt, j) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
+    BT = sprintf("%c", 96)    # backtick
+    BS = sprintf("%c", 92)    # backslash
     out = ""
     n = length(s)
     i = 1
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    bt = 0       # 1 = inside a backtick command substitution (#16862)
     prev = ""    # previous character, for the start-of-line/whitespace test
     while (i <= n) {
         c = substr(s, i, 1)
+        if (c == BS && (bt || mode != 1)) {
+            # A backslash run, taken whole. When the run is ODD and a backtick
+            # follows, that backtick is escaped data -- it neither opens nor
+            # closes a body -- so it is copied with the run. An even run is an
+            # escaped backslash and the backtick after it is real. The run is
+            # consumed as one unit either way: byte by byte, the second
+            # backslash of `\\` would start a fresh odd run of its own.
+            j = i
+            while (j <= n && substr(s, j, 1) == BS) j++
+            if ((j - i) % 2 == 1 && substr(s, j, 1) == BT) j++
+            out = out substr(s, i, j - i)
+            prev = substr(s, j - 1, 1)
+            i = j
+            continue
+        }
+        if (bt) {
+            # OPAQUE body (#16862): nothing in here is an outer comment and
+            # no quote in here touches the outer state. `mode` stays what it
+            # was at the opening backtick, so it is the outer state again
+            # once the body closes.
+            if (c == BT) bt = 0
+            out = out c
+            prev = c
+            i++
+            continue
+        }
+        if (c == BT && mode != 1) {
+            # Opens a body. Inside single quotes a backtick is literal data
+            # and falls through to the mode == 1 branch below.
+            bt = 1
+            out = out c
+            prev = c
+            i++
+            continue
+        }
         if (mode == 0) {
             if (c == SQ) { mode = 1; out = out c; prev = c; i++; continue }
             if (c == DQ) { mode = 2; out = out c; prev = c; i++; continue }
@@ -9458,6 +9555,16 @@ fi
 # position false positive"); regression coverage in
 # tests/hooks/test-guard-destructive.sh. The awk only runs when a `#` is
 # actually present, keeping it off the hot path (#3553).
+#
+# BACKTICK-AWARE as of #16862 (same function -- its header above states the
+# model and its direction): a `#` inside a backtick command substitution is
+# a comment for the SUBSTITUTED command, never for the outer one, so it is
+# not stripped either. Stripping it handed this copy -- and every copy built
+# from it -- a line that ended at the `#`, with the closing backtick and every
+# outer operand after it gone: `cp /tmp/a > `echo x # y` MAIN/b` scanned as
+# `cp /tmp/a > `echo x `, and both the ASK tier and the write-confinement
+# DENY silently allowed. Regression coverage in the #16862 block of
+# tests/hooks/test-guard-destructive-masking.sh.
 # =============================================================================
 # scan-contract: COMMAND_NO_COMMENT=deny-safe from=COMMAND
 if [[ "$COMMAND" == *"#"* ]]; then
