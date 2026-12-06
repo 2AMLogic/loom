@@ -598,21 +598,44 @@ and the publisher check in step 7.
    group. A group on a host that never publishes waits until
    `check_response_timeout_minutes` and is dropped. On the daemon host that
    will run queue mode, verify all three, and record the evidence:
-   1. **The pass is enabled.** `LOOM_STALE_CLAIM_RECONCILE` is not `0` in the
-      daemon's environment (`tr '\0' '\n' < /proc/<daemon pid>/environ | grep
+   1. **The pass is enabled.** `LOOM_STALE_CLAIM_RECONCILE` is not set to a
+      falsy value (`0`, `false`, `no`, `off`, case-insensitive) in the daemon's
+      environment (`tr '\0' '\n' < /proc/<daemon pid>/environ | grep
       LOOM_STALE_CLAIM_RECONCILE`; no output means enabled), and `daemon.log`
-      does not carry `claim_reconciliation: pass disabled`. At `0` the pass
-      returns before visiting any workspace.
-   2. **A pass has completed that covers the target.** After the daemon was
-      last (re)started in the cutover configuration, `daemon.log` shows
-      `claim_reconciliation: periodic pass enabled (interval=<N>s ...)`,
-      followed by at least one pass that did not log `pass skipped` or `pass
-      stopping early` (rate-limit exhaustion), and no `merge-queue: group pass
-      skipped` warning for 2AMLogic/loom. The checkout the daemon walks must
-      be the pilot repository's own workspace; confirm it is among the
-      daemon's workspace roots (a pass over other workspaces does not cover
-      the target). Expected evidence: the `periodic pass enabled` line, then
-      a later timestamp with no skip or early-stop line.
+      (default `~/.loom/daemon.log`, overridden by `LOOM_DAEMON_LOG`) does not
+      carry `claim_reconciliation: pass disabled` after the last restart. When
+      disabled, `run_reconciliation_pass` returns before visiting any workspace
+      even though startup still logs `periodic pass enabled`.
+   2. **A pass has completed that covers the target.** Confirm the pilot
+      repository's checkout path is among the daemon's effective workspace
+      roots: it appears in `loom-daemon workspace list` (`~/.loom/workspaces.json`),
+      or, when that registry is absent or empty, is the daemon's own startup
+      workspace root (a pass over other workspaces does not cover the target).
+      Then confirm `daemon.log` since the last restart in the cutover
+      configuration records a completed pass covering that root:
+      - Positive completion evidence: clean passes (zero reclaims) log their
+        `claim_reconciliation: startup pass checked ... across <K> workspace(s)`
+        and `periodic pass checked ... across <K> workspace(s)` summaries at
+        `DEBUG`, while `daemon.log` defaults to `info`. Run the cutover check
+        with `RUST_LOG=info,loom_daemon::claim_reconciliation=debug` and
+        require a post-restart `claim_reconciliation: startup pass checked` or
+        `periodic pass checked` line whose `<K>` matches the effective
+        workspace count (or, at default `info` level on a host running the work
+        finder, a post-restart `work_finder: first tick completed ... (startup
+        reconciliation cap fired: false)` line, which proves completion only
+        together with item 1 and the non-skip checks below).
+      - No skip, truncation, panic, or write-scope refusal: after the same
+        restart timestamp, `daemon.log` has none of
+        `claim_reconciliation: pass disabled`,
+        `claim_reconciliation: pass skipped` (shared rate-limit exhaustion),
+        `claim_reconciliation: pass stopping early` (mid-pass rate-limit
+        truncation, which can stop before reaching the pilot root),
+        `claim_reconciliation: periodic pass panicked`, or
+        `write_scope: skipping claim reconciliation for <pilot root>`.
+      - Expected evidence to record: the `loom-daemon workspace list` entry (or
+        fallback root), the `claim_reconciliation: periodic pass enabled
+        (interval=<N>s, ...)` startup line, and the post-restart completion
+        line above alongside the absence of the five error/skip lines.
    3. **The interval leaves time to publish.** The published status needs a
       pass *after* group CI goes green, so the worst case is CI duration plus
       one full interval. That sum must stay below the ruleset's
@@ -620,17 +643,21 @@ and the publisher check in step 7.
       with margin. With the step 1 baseline (CI push p90 13.9 min) the
       interval must be under about 26 minutes; use at most 10 minutes
       (`LOOM_CLAIM_RECONCILE_INTERVAL_SECS=600`, or
-      `safehouse.claimReconcileIntervalSecs` in `.loom/config.json`; the env
-      var wins, the floor is 60 s). The Safehouse default of 30 minutes does
-      **not** qualify: a pass at minute 12 and CI green at minute 14 puts the
-      next pass at minute 42, past the 40-minute timeout. This is a timing
-      calculation from the settings, not a measured pilot result; re-check it
-      against the pilot week's measured CI time. Read the effective value
-      from the `interval=<N>s` field in item 2 and require it to meet this
-      bound.
+      `safehouse.claimReconcileIntervalSecs` in the effective config of the
+      daemon's startup workspace / fleet config; the env var wins, the floor
+      is 60 s). The Safehouse default of 30 minutes does **not** qualify: a
+      pass at minute 12 and CI green at minute 14 puts the next pass at minute
+      42, past the 40-minute timeout. This is a timing calculation from the
+      settings, not a measured pilot result; re-check it against the pilot
+      week's measured CI time. Read the effective value from the `interval=<N>s`
+      field of the `claim_reconciliation: periodic pass enabled` line in item 2
+      and require it to meet this bound.
 
    Only when all three hold, and `eligibility` still exits 0, set
-   `champion.mergeMode: queue`.
+   `champion.mergeMode: queue`. Note that `daemon_tick` returns early while the
+   repository is in direct mode, so `tick_groups` begins running only after
+   this switch; on the first periodic pass after enabling queue mode, check
+   `daemon.log` for no `merge-queue: group pass skipped` warning.
 8. **Pilot week** compared to the step 1 baseline.
 
 ## Rollback to direct mode
