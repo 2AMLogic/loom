@@ -157,6 +157,7 @@ struct Dispatch<'a> {
     reasons: &'a [String],
     evidence: &'a Evidence,
     eligible: bool,
+    had_curated: bool,
     root: &'a Path,
     repo: Option<&'a str>,
     scanned: Option<&'a str>,
@@ -278,6 +279,7 @@ impl NotifyClearedBlockersArgs {
                     reasons: &reasons,
                     evidence: &evidence,
                     eligible,
+                    had_curated: g.labels.iter().any(|l| l == "loom:curated"),
                     root: &root,
                     repo,
                     scanned: scanned.as_deref(),
@@ -327,11 +329,31 @@ impl NotifyClearedBlockersArgs {
             reasons,
             evidence,
             eligible,
+            had_curated,
             root,
             repo,
             scanned,
             permission,
         } = d;
+        let record = |posted: bool, unparked: bool| {
+            use crate::telemetry::trace::journal::forge_output::{
+                record_ambient, record_labels, ForgeOutput,
+            };
+            let Ok(item) = u64::try_from(number) else {
+                return;
+            };
+            if posted {
+                record_ambient(&ForgeOutput::Comment(item));
+            }
+            if unparked {
+                let added = if had_curated {
+                    vec![]
+                } else {
+                    vec!["loom:curated".into()]
+                };
+                record_labels(item, added, vec!["loom:blocked".into()]);
+            }
+        };
         let kind_label = kind.label();
         if self.dry_run {
             return WriteOutcome::Preview;
@@ -368,6 +390,7 @@ impl NotifyClearedBlockersArgs {
                 let body = comment_body_for(kind, cited, reasons, unparked, self.resweep);
                 post_comment(kind, number, &body, r, root)
             });
+            record(posted, unparked);
             return WriteOutcome::Done {
                 posted,
                 unparked,
@@ -393,7 +416,12 @@ impl NotifyClearedBlockersArgs {
         let mut why: Option<String> = None;
         for closed in closed_set {
             match broker.notify_cleared_blocker(repo, number, closed) {
-                Ok(outcome) => unparked |= outcome.unblocked,
+                Ok(outcome) => {
+                    if !outcome.replayed {
+                        record(outcome.comment.is_some(), outcome.unblocked);
+                    }
+                    unparked |= outcome.unblocked;
+                }
                 Err(e) => {
                     posted = false;
                     why.get_or_insert_with(|| format!("#{closed}: {e}"));

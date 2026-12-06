@@ -2504,10 +2504,9 @@ assert_allow_env "write-confinement (#16830): LOOM_GUARD_WORKTREE_ISOLATION=0 ->
 # never named either.
 #
 # Fixture = the issue's: cwd is the builder's linked `.loom-managed` worktree
-# and the target sits in the main checkout. Verdicts were probed against the
-# pre-fix hook (origin/main @ a7a400415) and are named per block: a run of
-# this suite against that hook differs from a run against the fixed one in
-# exactly the 24 #16835 rows -- 22 going allow -> deny, 2 going deny -> allow.
+# and the target sits in the main checkout. Compared with the pre-fix merge
+# base a57809dad, this suite changes 21 verdicts, all in the #16835 rows:
+# 19 go from allow to deny and two go from deny to allow.
 _C16835_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
 
 # 1. The issue's three repro rows (cwd AND LOOM_WORKTREE_PATH = the worktree).
@@ -3153,6 +3152,78 @@ else
 fi
 
 rm -rf "$_C16766_DIR"
+
+# --- #16826: `&>` / `&>>` (combined stdout+stderr) is an output redirection,
+# so its target is a write target.
+#
+# #16203 taught qsplit() that `&>` / `&>>` is a redirection rather than the
+# background `&`, but emit_redirs() -- the one place a `>`/`>>` operator's
+# target becomes a write target -- anchored all three of its operator patterns
+# on `^[0-9]*>>?`. A token starting with `&` never matched, no target was
+# emitted, and from a managed worktree cwd every `&>` / `&>>` write into the
+# main checkout ALLOWED while the plain `>` twin denied. bash opens the `&>`
+# target for writing exactly as `>` does.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree. Verdicts probed on origin/main @ a7a400415: every deny row below
+# ALLOWED there; every allow row already allowed.
+_C16826_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The issue's exact repro (cwd AND LOOM_WORKTREE_PATH = the worktree).
+assert_deny_in_worktree "write-confinement (#16826): CWD=linked worktree, echo hi &> \"MAIN/evil.sh\" denies" \
+    "echo hi &> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16826): CWD=linked worktree, echo hi &>> \"MAIN/evil.sh\" denies" \
+    "echo hi &>> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 2. Every token shape of the operator, each deny naming the target.
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, bare unquoted &> target denies and names the target" \
+    "echo hi &> $WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, bare unquoted &>> target denies and names the target" \
+    "echo hi &>> $WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, attached &>path denies with the WHOLE target (operator stripped)" \
+    "echo hi &>$WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16826): CWD=linked worktree, attached &>>path denies with the WHOLE target (operator stripped)" \
+    "echo hi &>>$WT_REPO_LINKED/evil.sh" \
+    "write to '$_C16826_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=linked worktree, attached &>\"path\" (quoted) denies" \
+    "echo hi &>\"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 3. Not an echo-only idiom: any command word's `&>` target is a write.
+assert_deny "write-confinement (#16826): CWD=linked worktree, non-echo command word with &> denies" \
+    "make &> \"$WT_REPO_LINKED/build.log\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=linked worktree, &> after a cd still denies the absolute main-checkout target" \
+    "cd $WT_LINKED_DIR && echo hi &> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=linked worktree, &> whose target is a >(tee MAIN/x) process substitution denies (tee operand stays scanned)" \
+    "echo hi &> >(tee $WT_REPO_LINKED/evil.sh)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16826): CWD=main checkout, &> into the main checkout denies (same as the '>' twin)" \
+    "echo hi &> \"$WT_REPO_LINKED/evil.sh\"" "$WT_REPO_LINKED"
+
+# 4. Control: the plain `>` twins of the rows above already deny.
+assert_deny "write-confinement (#16826 control): CWD=linked worktree, plain '>' into the main checkout denies" \
+    "echo hi > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 5. Must keep allowing.
+assert_allow "write-confinement (#16826): CWD=linked worktree, &> to an out-of-tree /tmp target allows" \
+    "echo hi &> /tmp/loom-test-$$-16826-a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, &>> to an out-of-tree /tmp target allows" \
+    "echo hi &>> /tmp/loom-test-$$-16826-b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, attached &>/tmp target allows" \
+    "echo hi &>/tmp/loom-test-$$-16826-c.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, attached &>>\"/tmp\" (quoted) target allows" \
+    "echo hi &>>\"/tmp/loom-test-$$-16826-d.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, relative &> target inside the worktree allows" \
+    "echo hi &> src/f.sh" "$WT_LINKED_DIR"
+# Spaced dup-to-fd form. bash 5.2.21 rejects `cmd &> &1` outright (syntax
+# error near `&`), so nothing runs; the row pins that the dup-to-fd exclusion
+# the bare-operator branch already applies to `> &1` carries over and no `&1`
+# file target is manufactured.
+assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd form 'cmd &> &1' stays allowed (no file target)" \
+    "echo hi &> &1" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
+    "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

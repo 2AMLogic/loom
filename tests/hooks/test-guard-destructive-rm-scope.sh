@@ -2122,6 +2122,73 @@ assert_deny_reason_matches "#15218: the word cd as data also makes the heredoc d
     $'echo cd && cat <<EOF\n$(rm -f missing-file)\nEOF' "$_HEREDOC_PHRASE" "$REPO_ROOT"
 assert_deny_reason_matches "#15218: a mark byte in a target with no cd gets the generic advice" \
     $'rm -f missing\035file' 'could not resolve \(guards\.rmScope=repo\)\. Use an absolute rm target\.$' "$REPO_ROOT"
+
+# ---- #16811: the rm scan hands awk the shell's newline-separated builtin list
+# ---- (compgen -b). The one-true-awk (macOS, "awk version 20200816") rejects a
+# ---- newline in a `-v` value ("awk: newline in string"), so while that list
+# ---- travelled by `-v` the pass exited without output and every command that
+# ---- reached it was denied as masker-failed (#16331 fail-closed) instead of by
+# ---- rm-scope policy. The list now travels the way #16475 moved it for
+# ---- resolve_primary_mutations(): in the environment, read with ENVIRON. The
+# ---- shim below carries that one BSD rule, so under it each verdict below
+# ---- must equal the one the real awk gives. Sourced via BASH_ENV (never
+# ---- exec'd from /tmp) so this also runs cleanly on a noexec temp mount.
+RM_STRICT_AWK_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-strict-awk)
+cat >"$RM_STRICT_AWK_DIR/strict-awk.bash" <<'EOF'
+awk() {
+    local want=0 arg val
+    for arg in "$@"; do
+        if [[ "$want" -eq 1 || "$arg" == -v*=* ]]; then
+            val="${arg#*=}"
+            if [[ "$val" == *$'\n'* ]]; then
+                echo "awk: newline in string ${val}... at source line 1" >&2
+                return 2
+            fi
+        fi
+        want=0
+        [[ "$arg" == -v ]] && want=1
+    done
+    command awk "$@"
+}
+EOF
+# _assert_strict_awk_deny_reason <description> <cmd> <ERE>
+# Runs the command twice -- under the real awk and under the shim -- and
+# wants both to deny with the SAME reason, matching the policy phrase. The
+# twin under the real awk keeps a trigger that never reaches the rm scan
+# from passing vacuously.
+_assert_strict_awk_deny_reason() {
+    local description="$1" cmd="$2" pattern="$3" plain strict reason_plain reason_strict
+    TOTAL=$((TOTAL + 1))
+    plain=$(make_input "$cmd" "$REPO_ROOT" | "$GUARD" 2>/dev/null) || true
+    strict=$(make_input "$cmd" "$REPO_ROOT" \
+        | env "BASH_ENV=$RM_STRICT_AWK_DIR/strict-awk.bash" "$GUARD" 2>/dev/null) || true
+    reason_plain=$(echo "$plain" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason_strict=$(echo "$strict" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if [[ -n "$reason_strict" && "$reason_strict" == "$reason_plain" ]] && \
+       echo "$reason_strict" | grep -qE "$pattern" && \
+       ! echo "$reason_strict" | grep -q 'masker-failed'; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $REPO_ROOT)"
+        echo -e "       Expected: the same deny under an awk that refuses a newline in a -v value as under the real awk, reason matching /$pattern/"
+        echo -e "       Got (real awk): $reason_plain"
+        echo -e "       Got (strict awk): $reason_strict"
+    fi
+}
+_assert_strict_awk_deny_reason "#16811: the issue's compound command gets the rm-scope verdict, not masker-failed, under an awk that refuses a newline in a -v value" \
+    'cd /opt/vendor && { echo hi; } && rm -rf important' 'rm target outside repo scope.*: /opt/vendor/important$'
+# The builtin list must still ARRIVE, now through the environment: a builtin
+# that moves the shell between a linked cd and a function call leaves the
+# directory unresolved, so the rm inside the call fails closed (#16365). An
+# empty list reads pushd as an external command, keeps the cd link on /tmp/x
+# and allows.
+_assert_strict_awk_deny_reason "#16811: the builtin list still reaches the rm scan through the environment (pushd between a linked cd and a function call)" \
+    'f() { rm -rf important; }; cd /tmp/x && pushd /opt/vendor && f' 'could not resolve'
+rm -rf "$RM_STRICT_AWK_DIR"
+unset RM_STRICT_AWK_DIR
 echo ""
 
 # =========================================================================
