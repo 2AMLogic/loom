@@ -158,29 +158,26 @@ fingerprint() {
 # and `ln -s` onto its links aims at the host tree. Any step that fails ends
 # the run (#16900).
 make_consumer() {
-  local c="$1" channel="$2" pair first=1
+  local c="$1" channel="$2" pair version
   [[ ! -e "$c" ]] || fixture_fail "make_consumer $c: it exists already; a case needs a consumer of its own"
   mkdir -p "$c/.loom" "$c/.claude/commands" "$c/.agents/skills" || fixture_fail "make_consumer $c: mkdir"
   git -C "$c" init -q || fixture_fail "make_consumer $c: git init"
   for pair in "${LINKS[@]}"; do
     ln -s "$HOST/$channel/${pair#*:}" "$c/${pair%%:*}" || fixture_fail "make_consumer $c: ln -s ${pair%%:*}"
   done
-  {
-    printf '{\n  "mode": "linked",\n  "link_root": "%s",\n  "channel": "%s",\n' "$LINK_ROOT" "$channel"
-    printf '  "layout_version": 1,\n  "min_version": "%s",\n  "links": [\n' "$(cat "$HOST/$channel/VERSION" 2>/dev/null || printf unknown)"
-    first=1
-    for pair in "${LINKS[@]}"; do
-      [[ $first -eq 1 ]] || printf ',\n'; first=0
-      printf '    "%s"' "${pair%%:*}"
-    done
-    printf '\n  ],\n  "installed_links": [\n'
-    first=1
-    for pair in "${LINKS[@]}"; do
-      [[ $first -eq 1 ]] || printf ',\n'; first=0
-      printf '    {"path": "%s", "target": "%s"}' "${pair%%:*}" "$HOST/$channel/${pair#*:}"
-    done
-    printf '\n  ]\n}\n'
-  } > "$c/.loom/install-metadata.json" || fixture_fail "make_consumer $c: the linked marker"
+  version=$(cat "$HOST/$channel/VERSION") || fixture_fail "make_consumer $c: read $channel/VERSION"
+  jq -n --arg root "$LINK_ROOT" --arg channel "$channel" --arg version "$version" \
+    --arg host_dir "$HOST/$channel" --args '
+    $ARGS.positional | map(split(":") | {path: .[0], target: ($host_dir + "/" + .[1])}) |
+    {
+      mode: "linked",
+      link_root: $root,
+      channel: $channel,
+      layout_version: 1,
+      min_version: $version,
+      links: map(.path),
+      installed_links: .
+    }' "${LINKS[@]}" > "$c/.loom/install-metadata.json" || fixture_fail "make_consumer $c: the linked marker"
   printf '{\n  "terminals": []\n}\n' > "$c/.loom/config.json" || fixture_fail "make_consumer $c: config.json"
   # The Loom-managed .gitignore block (runtime state), so a manifest or a
   # guard log is not mistaken for a diff.
@@ -201,7 +198,8 @@ make_consumer() {
 EOF
   printf '# consumer\n' > "$c/README.md" || fixture_fail "make_consumer $c: README.md"
   # The installer ends by generating the manifest; `verify` needs it.
-  (cd "$c" && "$c/.loom/scripts/verify-install.sh" generate --quiet) >/dev/null 2>&1 || true
+  (cd "$c" && "$c/.loom/scripts/verify-install.sh" generate --quiet) >/dev/null ||
+    fixture_fail "make_consumer $c: generate the checksum manifest"
   (cd "$c" && git add -A && git commit -q -m "Link Loom") || fixture_fail "make_consumer $c: the commit"
 }
 
@@ -391,10 +389,12 @@ assert_eq "drifted link: exit 2 (dry run too)" "2" "$RC"
 assert_eq "drifted link: the path is named" "yes" \
   "$(printf '%s' "$OUT" | grep -qF '.loom/docs is not a symlink' && echo yes || echo no)"
 assert_eq "drifted link: the copied directory is neither overwritten nor removed" "copy" "$(cat "$C2/.loom/docs/copy.md")"
-# A channel this host does not have: through the links nothing of Loom is
-# reachable, so the script is taken from the checkout, as an operator would.
+# Remove the channel after installing a valid consumer. Its links can no
+# longer reach Loom, so run resync from the checkout, as an operator would.
 C3="$WORK/c3"
+ln -s stable "$HOST/canary" || fixture_fail "create the canary channel"
 make_consumer "$C3" canary
+rm "$HOST/canary" || fixture_fail "remove the canary channel"
 OUT="$(cd "$C3" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" 2>&1)"; RC=$?
 assert_eq "missing channel: exit 2" "2" "$RC"
 assert_eq "missing channel: says so" "yes" \
