@@ -293,6 +293,34 @@ check50 "write-confinement (#16850 cost): a cd'ing body with a harmless write af
     "1" "$(count50_outer "$(hd50 "bash <<'EOF'" "cd /tmp" "EOF" "cat > notes.txt")")"
 rm -rf "$C50_DIR"
 
+# --- #17042: a later heredoc body is judged in the OUTER cwd ----------------
+# The outer view brackets each body with cwd save/restore markers, so a `cd`
+# inside one heredoc body never moves the cwd of a later body or opaque write.
+assert50_deny_reason "write-confinement (#17042): a second shell-fed heredoc after a cd'ing one is judged in the outer cwd — denies" \
+    "$(hd50 "bash <<'A'" "cd /tmp" "A" "bash <<'B'" "cat > ../../evil.sh" "B")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): sh <<'B' after a cd'ing heredoc denies the same way" \
+    "$(hd50 "bash <<'A'" "cd /tmp" "A" "sh <<'B'" "cat > ../../evil.sh" "B")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): unquoted bash <<B after a cd'ing heredoc denies the same way" \
+    "$(hd50 "bash <<'A'" "cd /tmp" "A" "bash <<B" "cat > ../../evil.sh" "B")" \
+    'evil\.sh.*worktree-isolation bypass'
+assert50_deny_reason "write-confinement (#17042): a python3 opaque-write heredoc in the main checkout after a cd'ing heredoc denies" \
+    "$(hd50 "cd \"$P50\" && bash <<'A'" "cd /tmp" "A" "python3 - <<'P'" "open(\"evil.sh\", \"w\").write(\"x\")" "P")" \
+    'interpreter heredoc.*performs a file write'
+# shellcheck disable=SC2016  # the $(...) is literal heredoc body text
+assert50_deny_reason "write-confinement (#17042): a cd inside an unquoted cat <<EOF live line no longer moves the cwd of the text after it" \
+    "$(hd50 "cat <<EOF" 'cd /tmp && echo $(echo hi)' "EOF" "cat > ../../evil.sh")" \
+    'evil\.sh.*worktree-isolation bypass'
+C17042_OUT=$(run_guard_in_worktree "$(hd50 "bash <<'A'" "cd /tmp" "A" "bash <<'B'" "cat > notes.txt" "B")" "$WT50_DIR") || true
+TOTAL=$((TOTAL + 1))
+if echo "$C17042_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#17042): an in-worktree write in a later heredoc stays allowed"
+    echo -e "       Got: $C17042_OUT"
+else
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#17042): an in-worktree write in a later heredoc stays allowed"
+fi
+
 rm -rf "$WT50_REPO"
 
 echo ""

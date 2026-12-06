@@ -4552,12 +4552,17 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 _HBEF_DEPTH = 0
                 _HBEF_BTOPEN = 0
                 _heredoc_mark_live_lines(lines, i + 1, closeat)
+                anylive = 0
                 for (j = i + 1; j < closeat; j++) {
-                    if (_HBEF_LIVE[j]) continue
+                    if (_HBEF_LIVE[j]) { anylive = 1; continue }
                     body = lines[j]
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
+                # A live line left visible can carry a `cd` (#17042), so text
+                # after this body needs the outer-view pass too.
+                if (anylive && !_HD_WRAP && _hd_trailing_text(lines, closeat, nl))
+                    _HD_TRAILING = 1
             } else if (shell_only && is_interpreter_opener(line, shell_only) &&
                        _hd_trailing_text(lines, closeat, nl)) {
                 # INTERPRETER-FED BODY, TEXT AFTER IT (#16850 -- see the OUTER-
@@ -4568,7 +4573,17 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 # the cwd tracker it uses for the outer command: ask for the
                 # outer-view pass, which judges the text after the delimiter in
                 # the directory the outer shell is really in.
-                _HD_TRAILING = 1
+                if (!_HD_WRAP) _HD_TRAILING = 1
+            }
+            # OUTER-VIEW SCOPING (#17042): bracket every body with an enter
+            # marker (prefixed to its first line) and a leave marker (in place
+            # of its delimiter line) so the write-target scan saves the cwd on
+            # entry and restores it on exit. A `cd` inside one body then stays
+            # inside that body: a later heredoc body, or any text after it, is
+            # judged in the directory the outer shell is really in.
+            if (_HD_WRAP && closeat > i + 1) {
+                lines[i + 1] = _HD_ENTER "\n" lines[i + 1]
+                lines[closeat] = _HD_LEAVE
             }
             i = closeat            # resume scanning after the delimiter line
             break
@@ -12129,7 +12144,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        sw_depth = 0; sw_pending = 0; pd_depth = 0; hd_depth = 0   # #12082 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
         _HD_TRAILING = 0                             # #16850 outer-view rescan request
     }
@@ -12179,9 +12194,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # bucket, per the header comment on is_interpreter_opener().
         #
         # OUTER VIEW (#16850): with wt_outer_view set, this same scan reads the
-        # command the way the OUTER shell does -- every closed heredoc body
-        # blanked by the plain mask_heredoc_bodies() primitive, which is
-        # exactly what this scan read before #5351. extract_write_targets()
+        # command the way the OUTER shell does -- the same masking as the
+        # first scan, but with every closed heredoc body bracketed by enter /
+        # leave markers (#17042) that save and restore the cwd tracker, so a
+        # `cd` of one body stays scoped to that body while a later body
+        # (shell-fed or structured-interpreter) and the text after it are
+        # still scanned in the outer cwd. extract_write_targets()
         # runs it as a SECOND, independent scan when the first found an
         # interpreter-fed body with text after it: the first read the body as
         # live segments, so a `cd` inside it moved the per-segment cwd
@@ -12195,8 +12213,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # append" shape #8035 uses for heredoc_unquoted_subst_spans():
         # appending the two texts would share the tracker of one scan and
         # reopen the very leak.
-        if (wt_outer_view) buf = mask_heredoc_bodies(buf)
-        else buf = mask_heredoc_bodies_selective(buf, 1)
+        _HD_ENTER = "__loom_heredoc_enter__"; _HD_LEAVE = "__loom_heredoc_leave__"
+        _HD_WRAP = wt_outer_view ? 1 : 0
+        buf = mask_heredoc_bodies_selective(buf, 1)
         $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -12245,6 +12264,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # the cwd they really ran in. An unmatched `)` restore below can
             # still replace it with the pre-group cwd (a real restore).
             if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
+            # Outer-view heredoc bracket markers (#17042): scope the cwd of each body.
+            if (seg == _HD_ENTER) { hd_depth++; hd_stack[hd_depth] = curcwd; hd_pd[hd_depth] = pd_depth; continue }
+            if (seg == _HD_LEAVE) {
+                if (hd_depth > 0) { curcwd = hd_stack[hd_depth]; pd_depth = hd_pd[hd_depth]; hd_depth-- }
+                continue
+            }
 
             # GROUPING OPENERS AND CLOSERS AROUND A `cd` (#12082). The cd
             # tracker below only fires when the segment WORD is `cd`, so

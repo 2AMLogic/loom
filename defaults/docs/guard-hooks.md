@@ -1410,11 +1410,15 @@ worktree, in the main checkout. `pushd`, a relative `cd a/b`,
 `cat <<'EOF' | bash` and an opener that never reads its stdin (`eval <<'EOF'`)
 moved it the same way. `extract_write_targets()` now runs the same scanner a
 second time over the **outer view** of the command — every closed heredoc body
-blanked, which is what the scan read before #5351 — whenever the first scan
-found a shell-fed heredoc with non-blank text after its delimiter. The second
-scan shares no state with the first, so it can only add targets: a write
-*inside* the body keeps its verdict from the first scan, and a write *after*
-the heredoc is judged in both directories. It is additive on purpose. The
+bracketed by markers that save the cwd on entry and restore it on exit
+(#17042), so a `cd` inside one body stays inside that body — whenever the first
+scan found a shell-fed heredoc (or an unquoted heredoc with a live body line)
+with non-blank text after its delimiter. The second scan shares no state with
+the first, so it can only add targets: a write *inside* a body keeps its
+verdict from the first scan, and a write *after* the heredoc — in the text
+that follows it, or inside a *later* shell-fed or structured-interpreter
+(`python3 - <<'P'`) heredoc body — is judged in the outer directory as well as
+the drifted one. It is additive on purpose. The
 scan cannot prove the body ran in a child — `source`/`.`/`eval`-fed bodies, an
 unresolvable opener, or a `bash` shadowed by a shell function run it in the
 outer shell, where the `cd` is real — so the inner directory is never
