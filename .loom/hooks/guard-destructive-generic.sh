@@ -4421,7 +4421,22 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
+#
+# SPANS-ONLY RENDERING (#16825): `spans_only` is an OPTIONAL FOURTH argument,
+# a truthy flag with exactly ONE caller -- the independent re-scan
+# extract_write_targets() runs over the command when an unquoted-delimiter
+# heredoc body may carry a live substitution. It changes what survives
+# masking in EVERY closed block: an unquoted, non-interpreter-fed body keeps
+# only the bytes inside a `$( ... )`/backtick span that closes within the
+# body (_heredoc_span_flags(), below); every other body -- quoted delimiter,
+# interpreter-fed, or the #8156 capture-then-reparse shape -- is masked
+# whole, interpreter carve-out included. The result models what the real
+# shell lexes as this command: a heredoc body is read raw up to its
+# delimiter and is not part of the lexer stream of the command around it.
+# Left unset by every other caller, all of which are bit-for-bit unchanged.
+# See the block comment above _heredoc_span_flags() for the measured
+# fail-OPEN this closes and for the direction of every limit.
+function mask_heredoc_bodies_selective(s, shell_only, orig, spans_only,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -4443,6 +4458,26 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
+            # SPANS-ONLY RENDERING (#16825): see the header comment above.
+            if (spans_only) {
+                if (!delim_quoted && !is_interpreter_opener(line, shell_only)) {
+                    delete _HDSP_FL; delete _HDSP_OL; delete _HDSP_OC; delete _HDSP_Q
+                    _HDSP_DEPTH = 0; _HDSP_BT = 0
+                    _heredoc_span_flags(lines, i + 1, closeat, _HDSP_FL)
+                    for (j = i + 1; j < closeat; j++) {
+                        # One placeholder per LINE, not one per character: only
+                        # the scan reads this rendering, and it needs one inert
+                        # segment per line, not a byte-for-byte copy of the body.
+                        if (index(_HDSP_FL[j], "1") == 0) body = MASKC
+                        else body = _hd_apply_flags(lines[j], _HDSP_FL[j], MASKC)
+                        lines[j] = body
+                    }
+                } else {
+                    for (j = i + 1; j < closeat; j++) lines[j] = MASKC
+                }
+                i = closeat            # resume scanning after the delimiter line
+                break
+            }
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
             # sentinel; forward-ported for Loom #16442). Scoped to the
             # write-confinement scan (shell_only=1, the ONLY caller that
@@ -4700,6 +4735,211 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
             }
         }
     }
+}
+
+# =========================================================================
+# LIVE-SPAN-ONLY RENDERING OF A HEREDOC BODY (#16825)
+#
+# _heredoc_mark_live_lines() above keeps a live body line visible WHOLE, and
+# the write-confinement scan then reads those bytes with the same
+# quote-tracking passes it reads the command with (mask_ws()/mask_gt()).
+# qsplit() treats an unterminated quote as no quote at all; those two do not.
+# So one quote character in heredoc PROSE -- the apostrophe in
+# `it'"'"'s $(date)` -- opened a span there that nothing in the command
+# closed, and every later `>` and every later space was masked as quoted
+# data. Measured on main at a7a400415, cwd = a managed worktree (gawk 5.2.1):
+#
+#     cat > /tmp/a.md <<EOF
+#     it'"'"'s $(date)
+#     EOF
+#     cat > "<main-checkout>/evil.sh"      -> ALLOW   (the file lands)
+#
+# The control without the apostrophe denied, and so did the same prose inside
+# a double-quoted substitution (the outer quote kept the apostrophe from
+# toggling anything). Real bash reads a heredoc body raw, line by line, up to
+# its delimiter, and expands only the command substitutions in it: a quote in
+# the body swallows nothing. That is what makes this a defect rather than
+# correct caution -- for an unterminated quote in the COMMAND itself bash
+# also runs the quote to the end of the input and rejects the whole thing, so
+# the scan agreeing with it there is right.
+#
+# _heredoc_span_flags() answers a narrower question than its line-granular
+# sibling: which BYTES of the body will the outer shell parse as code? For
+# every body line j it sets FL[j] to one flag per character -- "1" where the
+# character lies inside a `$( ... )` or backtick span that CLOSES within the
+# body, "0" everywhere else -- and _hd_apply_flags() turns that into the line
+# with each "0" character replaced by MASKC. Everything a heredoc body carries
+# outside such a span is data.
+#
+# QUOTE-AWARE INSIDE A SPAN, quote-blind outside one -- the two-level split
+# _hd_collect_subst_spans() (below, in _HDSUBST_AWK) already draws. At the
+# body level a quote character means nothing, so `prose '"'"'x'"'"' $(cmd)` opens
+# nothing. Inside an open `$( ... )` ordinary shell quoting applies, because
+# that is what bash applies while it locates the closing paren:
+#
+#   * a `)` inside single or double quotes does not close the span:
+#     `$(echo "a ) b" > <main>/evil.sh)` is ONE closed span and its `>` is a
+#     real redirect (measured: bash writes the file). A quote-blind walk ends
+#     the span at that `)` and would render the write as data.
+#   * a backtick, at the body level or inside an open span, opens a span of
+#     its own that runs to the next unescaped backtick, and no paren or quote
+#     inside it counts: `$(echo `echo ")"` > <main>/evil.sh)` closes at its
+#     LAST paren (measured).
+#   * a nested `$(` and a bare `(` both open, a `)` closes (#7425).
+#
+# NOT A SHELL PARSER -- stated, not claimed away. Any `)` that bash does NOT
+# take as the closing paren of the substitution closes the span early HERE:
+# the pattern terminator of a `case` clause (`$(case a in a) ... ;; esac)`),
+# a `)` inside a nested heredoc body, a `)` inside a `${x#...)}` pattern. The
+# bytes bash still has open are then rendered as data, so this rendering
+# UNDER-reports code. That is the one direction this fix can afford, because
+# the rendering is only ever read by an INDEPENDENT pass that ADDS write
+# targets (extract_write_targets(), below) while the primary scan keeps
+# reading the same command with whole live lines visible, exactly as before:
+# a write on the SAME line as such a `)` is still denied by that scan, and is
+# pinned as a parity test in
+# tests/hooks/test-guard-destructive-heredoc-subst.sh. No target the primary
+# scan finds is removed, so no verdict can flip from deny to allow.
+#
+# A span that never closes is not rendered. Nothing in it runs: with a
+# substitution left unbalanced within the body, bash reports an unexpected end
+# of file while looking for the closing paren and never runs the heredoc
+# command, and dash and zsh refuse the whole input (measured on all three; no
+# file written). A CLOSED span earlier in the same body still runs under bash,
+# so it is still rendered, whatever follows it.
+#
+# Held in THIS snippet rather than in one of its own (the way _HDSUBST_AWK
+# is) because mask_heredoc_bodies_selective() calls into it from a branch
+# only one caller takes, and mawk refuses to parse a program that calls a
+# function it does not define, even on a path that never runs.
+# =========================================================================
+# `ch` repeated `count` times, built by doubling -- the idiom ws_maskrun()
+# uses in _MASKWS_AWK, which not every program holding this snippet defines.
+# Never `r = r ch` in a loop: on the one-true-awk that is O(count^2) (#16488).
+function _hd_run(ch, count,   r, c) {
+    r = ""; c = ch
+    while (count > 0) {
+        if (count % 2 == 1) r = r c
+        count = int(count / 2)
+        if (count > 0) c = c c
+    }
+    return r
+}
+# Paint "1" over the closed span running from (jl, cl) to (j, cc), opener
+# and closer inclusive. An inner span closes before its outer one and the
+# outer repaints a superset, so nesting needs no ordering.
+function _hd_paint(lines, FL, jl, cl, j, cc,   L, a, b) {
+    for (L = jl; L <= j; L++) {
+        a = (L == jl) ? cl : 1
+        b = (L == j) ? cc : length(lines[L])
+        if (b >= a) FL[L] = substr(FL[L], 1, a - 1) _hd_run("1", b - a + 1) substr(FL[L], b + 1)
+    }
+}
+# Record a `$( ... )` opener, or a bare `(` nested in one (#7425), at (j, k)
+# as the new innermost open depth, with no quote open at it yet.
+function _hd_open(j, k) {
+    _HDSP_DEPTH++
+    _HDSP_OL[_HDSP_DEPTH] = j
+    _HDSP_OC[_HDSP_DEPTH] = k
+    _HDSP_Q[_HDSP_DEPTH] = ""
+}
+# Walk body lines [from, to) and fill FL[j] -- one flag per character of line
+# j, "1" inside a span that closes. State carried across the lines, reset by
+# the caller for each heredoc block: _HDSP_DEPTH (open `$(` count),
+# _HDSP_OL[]/_HDSP_OC[] (line and column of each opener), _HDSP_Q[] (the
+# quote open at that depth), _HDSP_BT (inside a backtick span) and
+# _HDSP_BTL/_HDSP_BTC (its opener).
+function _heredoc_span_flags(lines, from, to, FL,   j, line, n, k, c, BTC, SQ, DQ, X, parens) {
+    BTC = sprintf("%c", 96)   # backtick
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    for (j = from; j < to; j++) {
+        line = lines[j]
+        n = length(line)
+        FL[j] = (n > 0 ? _hd_run("0", n) : "")
+        delete X
+        split(line, X, "")     # X[k] is character k of line (#16267)
+        k = 1
+        while (k <= n) {
+            c = X[k]
+            if (_HDSP_BT) {
+                # Inside a backtick span only the next unescaped backtick
+                # matters: nothing in here opens, closes or quotes anything.
+                if (c == "\\") { k += 2; continue }
+                if (c == BTC) {
+                    _hd_paint(lines, FL, _HDSP_BTL, _HDSP_BTC, j, k)
+                    _HDSP_BT = 0
+                }
+                k++
+                continue
+            }
+            # A single quote open inside a `$( ... )` hides everything up to
+            # the matching single quote, the backslash included.
+            if (_HDSP_DEPTH > 0 && _HDSP_Q[_HDSP_DEPTH] == SQ) {
+                if (c == SQ) _HDSP_Q[_HDSP_DEPTH] = ""
+                k++
+                continue
+            }
+            # Everywhere else a backslash escapes the next character, so
+            # `\$(` and an escaped backtick stay inert -- the rule both
+            # sibling walks above already apply.
+            if (c == "\\") { k += 2; continue }
+            # What a quote and a bare paren mean depends on the context:
+            #   * at the body level both are prose;
+            #   * inside a `$( ... )`, outside quotes, a quote opens one and
+            #     a paren opens or closes (#7425);
+            #   * inside double quotes within a `$( ... )` a paren is data,
+            #     and only the closing quote, a backtick and `$(` are live.
+            parens = (_HDSP_DEPTH > 0 && _HDSP_Q[_HDSP_DEPTH] != DQ)
+            if (_HDSP_DEPTH == 0) {
+                # body level: nothing to track here
+            } else if (_HDSP_Q[_HDSP_DEPTH] == DQ) {
+                if (c == DQ) { _HDSP_Q[_HDSP_DEPTH] = ""; k++; continue }
+            } else if (c == SQ || c == DQ) {
+                _HDSP_Q[_HDSP_DEPTH] = c
+                k++
+                continue
+            }
+            if (c == BTC) {
+                _HDSP_BT = 1
+                _HDSP_BTL = j; _HDSP_BTC = k
+                k++
+                continue
+            }
+            if (c == "$" && X[k + 1] == "(") { _hd_open(j, k); k += 2; continue }
+            if (parens && c == "(") { _hd_open(j, k); k++; continue }
+            if (parens && c == ")") {
+                _hd_paint(lines, FL, _HDSP_OL[_HDSP_DEPTH], _HDSP_OC[_HDSP_DEPTH], j, k)
+                # The enclosing depth still holds its own quote in _HDSP_Q[].
+                _HDSP_DEPTH--
+                k++
+                continue
+            }
+            k++
+        }
+    }
+}
+# The line with every character whose flag is "0" replaced by MASKC, built in
+# runs -- one substr() per run, never one append per character. Only called
+# for a line that has at least one "1". A space or tab outside a span stays
+# what it was: the prose in front of a substitution must keep tokenizing as a
+# word of its own, or the scan reads `<MASKC>$(...)` as a single command word
+# it cannot resolve and reports every later RELATIVE write as an unknown-cwd
+# write instead of resolving it against the tracked directory.
+function _hd_apply_flags(line, flags, MASKC,   n, F, k, s, v, masked, out) {
+    n = length(line)
+    split(flags, F, "")
+    masked = line
+    gsub(/[^ \t]/, MASKC, masked)
+    out = ""
+    k = 1
+    while (k <= n) {
+        v = F[k]
+        s = k
+        while (k <= n && F[k] == v) k++
+        out = out substr((v == "1" ? line : masked), s, k - s)
+    }
+    return out
 }
 # Mask the body of an UNQUOTED-delimiter cat-heredoc (`cat <<EOF` / `cat <<-EOF`)
 # whose stdout is captured by a command substitution that is itself the VALUE of
@@ -11406,7 +11646,98 @@ rm_scope_literal_same_command_resolve() {
 # — see that wrapper's own header. A command with no heredoc, or a plain prose
 # heredoc with no substitution anywhere in it (the overwhelmingly common Loom
 # shape), pays nothing at all.
+#
+# UNQUOTED-HEREDOC PROSE NO LONGER HIDES LATER WRITES: A THIRD TEXT (#16825)
+#
+# THE GAP. The primary scan reads a live body line WHOLE
+# (_heredoc_mark_live_lines(), #7421), with the same quote-tracking passes it
+# reads the command with (mask_ws()/mask_gt()). One quote character in the
+# PROSE around the substitution -- the apostrophe in `it's $(date)` -- opened a
+# single-quote span that nothing in the command closed, so every later `>` and
+# every later space was masked as quoted data and the write simply left the
+# target list. Measured on main at a7a400415, cwd = a managed worktree:
+#
+#     cat > /tmp/a.md <<EOF
+#     it's $(date)
+#     EOF
+#     cat > "<main-checkout>/evil.sh"      -> ALLOW   (the file lands)
+#
+# The control without the apostrophe denied, and so did the same prose inside a
+# double-quoted substitution, where the outer quote keeps the apostrophe from
+# toggling anything. Real bash reads a heredoc body raw up to its delimiter,
+# so a quote in it swallows nothing for the shell -- unlike an unterminated
+# quote in the COMMAND itself, which bash also runs to the end of the input
+# (and rejects), so the scan agreeing with it there is correct.
+#
+# WHAT THIS DOES. When the command may hold such a body
+# (_hd_spans_rescan_needed(), below), the SAME scanner runs once more over the
+# command with every heredoc body rendered as the bytes bash will parse as
+# code and nothing else (mask_heredoc_bodies_selective() with `spans_only` --
+# see the block comment above _heredoc_span_flags()). No prose byte reaches
+# mask_ws()/mask_gt() in that pass. The only body bytes it reads are closed
+# spans, whose quotes balance, so at the first command after the heredoc its
+# quote state is the one the OPENER line left: the state the real shell is in.
+#
+# WHY A THIRD TEXT AND NOT A TIGHTER PRIMARY SCAN. Reading only live-span bytes
+# in the primary scan itself would flip existing DENIES to ALLOWS. The walk
+# behind the spans-only rendering is not a shell parser: a `)` that bash does
+# not take as the closing paren of the substitution -- the pattern terminator
+# of a `case` clause, for one -- ends the span for it, and the bytes after it
+# on that line become data. The whole-line view of the primary scan is the
+# only pass that sees a real write sitting there. In this pass those bytes add
+# nothing, so the pass can only ADD targets; it can never remove one the
+# primary scan finds, and that shape is pinned as a parity test in
+# tests/hooks/test-guard-destructive-heredoc-subst.sh.
+#
+# DIRECTION / LIMITS, stated rather than claimed away:
+#   * Purely ADDITIVE, exactly like the second pass. It can convert an ALLOW
+#     into a DENY, never a DENY into an ALLOW.
+#   * It reuses the primary scanner, so it inherits every limit of that
+#     scanner: a construct mask_ws()/mask_gt() do not model (ANSI-C `$'...'`
+#     quoting, for one) can leave THEM inside a quote exactly as it can in
+#     the primary scan.
+#   * Emitted LAST, after the primary scan and the span pass, because the
+#     caller keeps only the first 20 target lines: a target an earlier pass
+#     already produced must never be displaced by this pass's duplicate of it.
+#     A command whose earlier passes already fill those lines gains nothing
+#     here -- the same truncation every 21st write target already meets.
+#   * The primary scan is untouched, so a `>` that is prose on a live line
+#     (`$(echo x) > "a note"`) still denies there, as before. Retiring that
+#     false positive is a separate decision this change does not take.
+#   * An INTERPRETER-fed body (`bash <<'EOF'`, left fully visible by the
+#     primary scan) is masked whole in this pass, but the gate below does not
+#     fire for it on its own; a quote in such a body can still hide the
+#     command that follows it.
+#   * HOT PATH: the extra awk fork sits behind _hd_spans_rescan_needed(), a
+#     pure-bash test, so a command with no heredoc, a quoted-delimiter
+#     heredoc, or no substitution anywhere pays nothing at all.
 # =============================================================================
+# _hd_spans_rescan_needed <command-text> -> exit 0 when the command may hold an
+# unquoted-delimiter heredoc body with a live substitution -- the population
+# the #16825 re-scan exists for. Pure bash: the two substring tests
+# heredoc_subst_span_text() gates its own fork on, plus one that drops every
+# QUOTED-delimiter opener and herestring before asking whether a `<<` is left.
+# A bare delimiter (`<<EOF`) is the only kind of body that keeps live lines
+# visible to the primary scan, and a body with no `$(`/backtick has none.
+# It over-fires on a `<<` inside a quoted string, on `<< 'EOF'` (a space
+# before the delimiter) and on a bare herestring operand; the cost of that is
+# one extra scan pass, never a verdict.
+_hd_spans_rescan_needed() {
+    case "$1" in
+        *'<<'*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *'$('*|*'`'*) ;;
+        *) return 1 ;;
+    esac
+    local _o="${1//\<\'/}"
+    _o="${_o//\<\<\"/}"
+    _o="${_o//\<\<-\'/}"
+    _o="${_o//\<\<-\"/}"
+    [[ "$_o" == *'<<'* ]]
+}
+
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
     # extract_rm_targets() just above; a `return 0` here used to hand the
@@ -11418,11 +11749,19 @@ extract_write_targets() {
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
+    # THIRD TEXT (#16825) -- emitted last, see the block comment above.
+    if _hd_spans_rescan_needed "$1"; then
+        _extract_write_targets_scan "$1" "$2" 1 || _wt_rc=$?
+    fi
     return "$_wt_rc"
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    # $3 (optional, #16825): a truthy `hdspans` flag renders every heredoc body
+    # as the bytes bash will parse as code and nothing else -- the third text
+    # described at extract_write_targets() below. Unset by the two original
+    # callers, which are bit-for-bit unchanged.
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -v hdspans="${3:-0}" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -11521,7 +11860,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # still scans and still denies -- shell_only=1 only removes
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
-        buf = mask_heredoc_bodies_selective(buf, 1)
+        #
+        # SPANS-ONLY RENDERING (#16825): with `hdspans` set the same masker
+        # keeps only the bytes of a body that bash will parse as code, so no
+        # heredoc PROSE can leave mask_ws()/mask_gt() inside a quote by the
+        # time the first command after the heredoc is read. Unset (the two
+        # original callers of this program): unchanged.
+        buf = mask_heredoc_bodies_selective(buf, 1, "", hdspans)
         $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.

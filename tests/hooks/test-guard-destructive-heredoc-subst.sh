@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Test suite for defaults/hooks/guard-destructive-generic.sh — an UNQUOTED
 # heredoc body's `$( … )` / backtick spans under worktree-write-confinement
-# (#8035).
+# (#8035), and the PROSE around such a span on a live body line, which must
+# not hide the writes that follow it (#16825).
 #
 # Sibling of test-guard-destructive-write-confinement.sh, which owns the rest
 # of the #4178 Bash-tool write-confinement surface.
@@ -151,6 +152,172 @@ assert_allow_in_worktree "write-confinement (#8035): an UNBALANCED '\$(' in an U
     "cat > /tmp/loom-8035-$$.md <<EOF
 use \$( to open a command substitution
 EOF" "$WT8035_DIR"
+
+# =========================================================================
+# #16825 — prose on a LIVE unquoted-heredoc line must not hide the writes
+# that follow it
+# =========================================================================
+#
+# A live body line (`it's $(date)`) stayed visible WHOLE. The
+# write-confinement scan reads the body with the same quote-tracking passes
+# it reads the command with (mask_ws()/mask_gt()), so the apostrophe opened a
+# single-quote span that nothing in the command closes, and every later
+# write -- after the heredoc, or inside a later span of the same body -- was
+# masked as quoted data. An unmatched `[[` in the prose did the same through
+# the test-context tracking of mask_gt(); a quote is only the common case.
+# Measured on main at a7a400415: the reproduction ALLOWED while both
+# controls DENIED, and real bash writes the file (the heredoc body is read
+# raw up to its delimiter; a quote inside it swallows nothing for the real
+# shell, unlike an unterminated quote in the command itself, where bash
+# rejects the whole input).
+#
+# deny16825 pins both halves of the issue's first criterion: the verdict
+# (deny) and "with the target named" (the reason carries the real path).
+deny16825() {
+    local description="$1" cmd="$2" target="$3"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard_in_worktree "$cmd" "$WT8035_DIR") || true
+    reason=$(printf '%s' "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if printf '%s' "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       printf '%s' "$reason" | grep -qF -- "$target"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny naming '$target'"
+        echo -e "       Got: $output"
+    fi
+}
+
+# --- AC1: the reproduction denies, with the target named -------------------
+deny16825 "write-confinement (#16825): an apostrophe in a live unquoted-heredoc line no longer hides the write after the heredoc" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+it's \$(date)
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+
+# --- AC2: the two controls keep their verdicts -----------------------------
+deny16825 "write-confinement (#16825 control): the same command with a quote-free live line still denies" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+plain \$(date)
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+deny16825 "write-confinement (#16825 control): the same prose inside a double-quoted substitution still denies" \
+    "echo \"\$(cat <<EOF
+it's \$(date)
+EOF
+)\"; cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+
+# A QUOTED delimiter already blanks the body (it is inert), so this shape was
+# never affected -- it pins that the bug is specific to the unquoted branch.
+deny16825 "write-confinement (#16825 control): a QUOTED <<'EOF' delimiter keeps the same apostrophe prose inert and still denies" \
+    "cat > /tmp/loom-16825-$$.md <<'EOF'
+it's \$(date)
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+
+# --- The same defect through its neighbouring spellings --------------------
+deny16825 "write-confinement (#16825): an apostrophe AFTER the span, on the same live line, no longer hides the later write" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+generated \$(date -u +%Y) by it's author
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+deny16825 "write-confinement (#16825): an unterminated DOUBLE quote in a live line no longer hides the later write" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+he said \"hello \$(date)
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+deny16825 "write-confinement (#16825): an apostrophe behind an escaped backslash pair in a live line no longer hides the later write" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+a\\\\'s \$(date)
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+# Not only quotes: mask_gt() also tracks `[[` and `((` spans, so an unmatched
+# one in PROSE on a live line hid every later `>` the same way.
+deny16825 "write-confinement (#16825): an unmatched '[[' in live-line prose no longer hides the later write" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+use [[ for tests \$(date)
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+# The backtick spelling of the substitution, with the apostrophe after it.
+deny16825 "write-confinement (#16825): an apostrophe after a BACKTICK span on a live line no longer hides the later write" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+\`date\` it's done
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+
+# An UNCLOSED '\$(' makes every later body line live as well (nothing in that
+# region executes -- bash rejects the substitution -- but the scan keeps
+# seeing it), so the apostrophe on a later line hid the write just the same.
+deny16825 "write-confinement (#16825): an apostrophe on a line made live by an earlier UNCLOSED '\$(' no longer hides the later write" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+use \$( to open
+it's fine
+EOF
+cat > \"$WT8035_REPO/evil.sh\"" "$WT8035_REPO/evil.sh"
+
+# A relative target reached through a same-command cd: the tracked cwd must
+# survive the heredoc too, so the deny names the main-checkout path.
+deny16825 "write-confinement (#16825): a RELATIVE write after a same-command cd still resolves against that cd, not against the masked line" \
+    "cd \"$WT8035_REPO\" && cat > /tmp/loom-16825-$$.md <<EOF
+it's \$(date)
+EOF
+echo x > defaults/hooks/evil.sh" "$WT8035_REPO/defaults/hooks/evil.sh"
+
+# A REAL write inside a later span of the same body was hidden as well: the
+# apostrophe on the first line kept the scan from ever seeing the second.
+deny16825 "write-confinement (#16825): a real write inside a LATER \$( ) span of the same body is seen again" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+it's \$(date)
+\$(echo \"a ) b\" > \"$WT8035_REPO/evil.sh\")
+EOF" "$WT8035_REPO/evil.sh"
+
+# --- The fix is ADDITIVE: bytes that already deny keep denying -------------
+# Regression locks for the primary scan's whole-line view. All three shapes
+# carry a real write that sits after a `)` which is not the closing paren of
+# the substitution for bash. The third (a `case` pattern terminator) is seen
+# by that view ALONE: the walk behind the re-scan is not a shell parser and
+# ends the span there. Whatever the re-scan does, it must REPLACE nothing,
+# only add.
+deny16825 "write-confinement (#16825 parity): a ')' inside double quotes does not close a live span, so the write after it still denies" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+\$(echo \"a ) b\" > \"$WT8035_REPO/evil.sh\")
+EOF" "$WT8035_REPO/evil.sh"
+deny16825 "write-confinement (#16825 parity): a ')' inside a backtick span does not close a live \$( ) span, so the write after it still denies" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+\$(echo \`echo \")\"\` > \"$WT8035_REPO/evil.sh\")
+EOF" "$WT8035_REPO/evil.sh"
+deny16825 "write-confinement (#16825 parity): a case-pattern ')' does not close a live \$( ) span, so the write after it still denies" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+\$(case a in a) echo pwned > \"$WT8035_REPO/evil.sh\";; esac)
+EOF" "$WT8035_REPO/evil.sh"
+
+# --- Narrows, never widens: the re-scan adds no phantom target -------------
+# The Champion digest idiom with an apostrophe ON the live line, plus a later
+# '>=' prose line: no write outside /tmp, must stay ALLOW.
+assert_allow_in_worktree "write-confinement (#16825 x #7421): a live line carrying an apostrophe plus a harmless \$( date ) and a later '>' prose line still allows" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+# Merge-Risk Hold Digest
+
+**Last updated**: it's \$(date -u +%Y-%m-%dT%H:%M:%SZ)
+**Aggregate**: Merge-risk holds: 3 open PR(s) -- 2 conflicting (1 rotting >=3d, 1 clean)
+EOF" "$WT8035_DIR"
+# A span writing INSIDE the acting worktree is legitimate, apostrophe or not.
+assert_allow_in_worktree "write-confinement (#16825): a \$( cp ) span writing inside the acting worktree after an apostrophe line still allows" \
+    "cat > /tmp/loom-16825-$$.txt <<EOF
+it's \$(date)
+\$( cp /tmp/loom-16825-src-$$ \"$WT8035_DIR/src/ok.txt\" )
+EOF" "$WT8035_DIR"
+# No live span at all: the apostrophe sits on an inert (masked) line, exactly
+# as before -- nothing for the re-scan to find.
+assert_allow_in_worktree "write-confinement (#16825 control): an apostrophe on an inert body line with no substitution, then a /tmp write, still allows" \
+    "cat > /tmp/loom-16825-$$.md <<EOF
+it's a plain note
+EOF
+echo x > /tmp/loom-16825-$$.txt" "$WT8035_DIR"
 
 rm -rf "$WT8035_REPO"
 
