@@ -19,6 +19,39 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-06
 
+- **PR #16926**: refactor: remove uncalled fleet dispatch-plan merge, keep rule in prose
+- **PR #16916**: fix(verify-install): pass large JSON findings to jq on stdin
+- **PR #16908**: fix: exempt bare out-of-band:none AC and dedupe AC-hold notices
+- **PR #16875**: test: skip resync link groups when check-dangling-links.sh is absent
+- **PR #16904**: fix: stop duplicate ratification key mints and emit per-key spans
+- **PR #16884**: fix(verify-install): checksum newline-containing file names
+- **PR #16828**: fix(guard): scan write idioms inside double-quoted substitutions
+- **PR #16813**: fix(guard): pass the rm scan's builtin list to awk by environment
+- **PR #16683**: feat: record forge outputs on closing loom.role_attempt spans
+- **Issue #16585** (closed): Remove uncalled fleet dispatch-plan merge (dispatch_plan_merge.rs and types/fleet_plan.rs, ~848 LOC)
+- **Issue #16903** (closed): verify-install loses large JSON drift reports at the per-argument size limit
+- **Issue #16871** (closed): Champion's out-of-band AC hold fires on a negated criterion ('Out-of-band: none') and re-posts the same hold every pass
+- **Issue #16858** (closed): test-resync-migrate-project-owned.sh calls scripts/check-dangling-links.sh, which defaults/ does not ship
+- **Issue #16859** (closed): Ratification lane mints the same key several times on one head, and the EE verdict flips between mints
+- **Issue #16865** (closed): Preserve newline-containing filenames in verify-install checksum manifests
+- **Issue #14665** (closed): Live verification: post-fix Codex usage-missing breakdown and the 17 unaccounted runs (#14664)
+- **Issue #16781** (closed): Judge input fingerprints never reach the captain on 0.20.86: every claim stays time-only
+- **Issue #16637** (closed): operator-decision history recovery rejects repo admin editor from GraphQL userContentEdits
+- **Issue #16278** (closed): Live verification: unpinned Claude preflight span carries llm.account after the launcher draw (#15975 first fleet roll)
+- **Issue #16220** (closed): Verify glm-5.4 usage spans carry the plan-credit estimate and unpriced marker once #16149 deploys
+- **Issue #14952** (closed): [title redacted]
+- **Issue #14530** (closed): Live-verify the admitted loom-tools forge writes against a controlled repository
+- **Issue #14741** (closed): pricing: gpt-6.2-astra is not on the pricing card; every Codex step is costed at the Sonnet fallback
+- **Issue #15982** (closed): Verify after roll: Judge steps spent on 'CI pending' drop once the spawn gate for #15972 is live
+- **Issue #16000** (closed): checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them
+- **Issue #16148** (closed): Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join
+- **Issue #16172** (closed): ci-daily macOS leg: 4 shell suites fail on macos-latest only (keeps #15828 open)
+- **Issue #14706** (closed): [title redacted]
+- **Issue #14976** (closed): [title redacted]
+- **Issue #15031** (closed): [title redacted]
+- **Issue #15032** (closed): [title redacted]
+- **Issue #16823** (closed): [title redacted]
+- **Issue #16811** (closed): guard-destructive: extract_rm_targets fails with `awk: newline in string` on macOS awk and denies as masker-failed
 - **PR #16818**: fix(hooks): read a dangling .loom/hooks target with readlink -n
 - **PR #16816**: feat: add opt-in linked install mode with host version channels
 - **PR #16831**: fix(guard): read &> / &>> redirect targets as writes in worktree confinement
