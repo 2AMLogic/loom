@@ -231,6 +231,19 @@ executable, so there is no `./loom-daemon` to run):
 loom-daemon init /path/to/your/repo
 ```
 
+To share one Loom installation across several repositories on a host, install
+the payload on the host and link each repository to its release channel.
+Run the first command once per host and the second for each repository.
+
+```bash
+./install.sh --host --channel stable
+./install.sh --link=stable /path/to/your/repo
+```
+
+Each host that uses a linked checkout needs the same link root and channel.
+See [Linked install mode](docs/design/linked-install-mode.md) for the layout
+and how to switch versions.
+
 ### What Gets Installed
 
 ```
