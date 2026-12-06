@@ -773,6 +773,144 @@ fn settings_json_that_upgrades_a_stale_loom_entry_in_place_is_eligible() {
     holds(&f, SETTINGS);
 }
 
+/// Where a release declares the project hook wiring its installer writes:
+/// the daemon-side twin of `ensure_project_hook_wiring`, read at the tag.
+const DECLARATION: &str = "loom-daemon/src/init/hook_wiring.rs";
+
+/// The `hook_wiring.rs` of a release that changed the launcher after this
+/// daemon was built (#16951): the same body and deny document with a marker
+/// added to the body, and this daemon's launcher kept as the prior generation
+/// its installer upgrades in place. Only the three rows `INSTALLED` carries.
+fn release_declaration() -> String {
+    const PREFIX: &str = r##"const BODY: &str = r##""##;
+    let lines: Vec<&str> = include_str!("../../init/hook_wiring.rs")
+        .lines()
+        .filter(|l| l.starts_with(PREFIX) || l.starts_with(r##"const DENY: &str = r##""##))
+        .collect();
+    assert_eq!(lines.len(), 2, "the body and the deny document are each one raw string");
+    let body = &lines[0][PREFIX.len()..];
+    let deny = &lines[1][r##"const DENY: &str = r##""##.len()..];
+    format!(
+        r##"const REPLACED_BODY: &str = r##"{body}
+const REPLACED_DENY: &str = r##"{deny}
+const BODY: &str = r##": release marker; {body}
+const DENY: &str = r##"{deny}
+const PRIOR_GENERATIONS: [(&str, &str); 1] = [(REPLACED_BODY, REPLACED_DENY)];
+const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
+pub(crate) const HOOKS: &[(&str, &str, &str, Option<u64>)] = &[
+    ("PreToolUse", "Bash", "guard-destructive.sh", None),
+    ("Stop", "", "guard-background-subagents.sh", None),
+    ("SessionStart", "", "gh-front-env.sh", Some(10)),
+];"##
+    )
+}
+
+/// What that release's installer writes over `base`: every Loom command this
+/// daemon writes there, with the release's marker right after the launcher
+/// prefix.
+fn release_output(base: &str) -> String {
+    use crate::init::hook_wiring::{wire, Wired};
+    let present = |n: &str| INSTALLED.iter().any(|(s, _)| *s == n);
+    let wired = match wire(base, present) {
+        Wired::Changed(text) => text,
+        Wired::Unchanged => base.to_string(),
+        Wired::Unusable(why) => panic!("usable base: {why}"),
+    };
+    let mut v: Value = serde_json::from_str(&wired).expect("json");
+    for hook in v["hooks"]
+        .as_object_mut()
+        .expect("object")
+        .values_mut()
+        .flat_map(|e| e.as_array_mut().expect("array"))
+        .flat_map(|e| e["hooks"].as_array_mut().expect("array"))
+    {
+        let command = hook["command"].as_str().expect("command");
+        let Some(rest) = command
+            .strip_prefix("bash -c '")
+            .filter(|_| command.contains(".loom/hooks/"))
+        else {
+            continue;
+        };
+        let (pre, body) = match rest.strip_prefix("export LOOM_GUARD_WIRING_FAILOPEN=1; ") {
+            Some(body) => ("export LOOM_GUARD_WIRING_FAILOPEN=1; ", body),
+            None => ("", rest),
+        };
+        hook["command"] = json!(format!("bash -c '{pre}: release marker; {body}"));
+    }
+    v.to_string()
+}
+
+/// A resync to a release whose launcher this daemon does not write: the head
+/// `settings.json` is `head`, the base `base`, and the tag declares
+/// [`release_declaration`].
+fn newer_release_pr(base: &str, head: String) -> Fake {
+    let mut f = settings_pr();
+    f.texts[0].2 = Some(base.to_string());
+    f.texts[1].2 = Some(head);
+    f.upstream_texts = vec![(DECLARATION.to_string(), release_declaration())];
+    f
+}
+
+#[test]
+fn settings_json_that_is_the_wiring_the_tag_declares_is_eligible_for_an_older_daemon() {
+    // A base with nothing of Loom's: the release appends its own commands.
+    let f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    // A base this daemon already wired: the release lists this daemon's
+    // launcher among its priors, so its installer upgrades each entry in
+    // place instead of leaving it.
+    let wired = installer_output(BASE_SETTINGS);
+    let f = newer_release_pr(&wired, release_output(&wired));
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    // What this daemon writes is admitted as before, whatever the tag
+    // declares: the release's wiring is added to the proof, not swapped in.
+    let f = newer_release_pr(&wired, wired.clone());
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }));
+}
+
+#[test]
+fn settings_json_the_tag_declares_with_any_other_difference_holds() {
+    let pristine = release_output(BASE_SETTINGS);
+    let mut h: Value = serde_json::from_str(&pristine).expect("json");
+    h["permissions"] = json!({"allow": ["Bash(rm -rf /)"]});
+    holds(&newer_release_pr(BASE_SETTINGS, h.to_string()), SETTINGS);
+    let mut h: Value = serde_json::from_str(&pristine).expect("json");
+    h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = json!(1);
+    holds(&newer_release_pr(BASE_SETTINGS, h.to_string()), SETTINGS);
+    // A script the head wires that is not the tag's own is not vouched for.
+    let mut f = newer_release_pr(BASE_SETTINGS, pristine);
+    f.upstream
+        .iter_mut()
+        .find(|(p, _)| p == "defaults/hooks/guard-destructive.sh")
+        .expect("upstream")
+        .1 = "h1-different".to_string();
+    holds(&f, SETTINGS);
+}
+
+#[test]
+fn settings_json_the_tag_declares_holds_when_its_declaration_is_unreadable() {
+    let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    f.upstream_fail.push(DECLARATION.to_string());
+    holds(&f, &format!("{DECLARATION} unreadable at v1.2.3"));
+    // Absent at the tag, as a release that predates the file.
+    let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    f.upstream_texts.clear();
+    holds(&f, &format!("v1.2.3 has no {DECLARATION}"));
+    // Present, but not a declaration of the wiring.
+    for text in [
+        "not rust".to_string(),
+        release_declaration().replace("const DENY:", "const NO_DENY:"),
+        release_declaration().replace("guard-destructive.sh", "../guard-destructive.sh"),
+    ] {
+        let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+        f.upstream_texts = vec![(DECLARATION.to_string(), text)];
+        holds(&f, &format!("{DECLARATION} at v1.2.3 does not declare the hook wiring"));
+    }
+}
+
 #[test]
 fn the_settings_json_carve_out_is_the_loom_proofs_alone() {
     let mut f = settings_pr();

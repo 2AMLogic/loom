@@ -9,7 +9,8 @@
 //! existing, a complete file list, and every kept-set file byte-identical
 //! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
 //! `.claude/settings.json`, which has no counterpart and is proved instead to
-//! be exactly the installer's hook wiring (#16142), and the two co-owned files
+//! be exactly the installer's hook wiring (#16142), as this daemon writes it or
+//! as the tag itself declares it (#16951), and the two co-owned files
 //! the resync rewrites through a managed block, `.github/labels.yml` and
 //! `.gitignore`, proved instead to be exactly that rewrite: the tag's label
 //! block between the markers, the daemon's own runtime patterns added
@@ -33,6 +34,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::init::hook_wiring::Wiring;
 use crate::init::payload::surfaces::retired_targets;
 
 /// The kept set (#12528): paths no standing authorization may waive. Mirrors
@@ -494,8 +496,18 @@ fn defaults_hook(name: &str) -> String {
 /// entry, a hand-edited timeout — does not match. No command is matched by
 /// shape. An unreadable input or a parse failure is `Err` too: the caller
 /// holds the PR.
+///
+/// The daemon that lands a resync is the one the resync updates, so it can
+/// be older than the release the PR installs, and a release that changed the
+/// launcher writes commands this daemon's copy does not produce (#16951).
+/// When the head is not what this daemon writes, the proof recomputes it
+/// once more with the wiring the release declares — its own
+/// `hook_wiring.rs` at the tag, read as data and never run — and admits the
+/// head when it is exactly that. What this daemon writes is admitted as
+/// before: the release's wiring is added to the proof, not swapped in. A tag
+/// whose declaration is absent, unreadable or not a declaration is `Err`:
+/// the caller holds the PR.
 fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
-    use crate::init::hook_wiring::{wire, Wired};
     if base.is_empty() {
         return Err(format!("{SETTINGS} unreadable at base"));
     }
@@ -522,34 +534,71 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
             Err(e) => return Err(format!("{LAUNCHER} unreadable at {tag}: {e}")),
         }
     }
-    let verified = verified_scripts(src, head, tag)?;
-    let expected = match wire(&base_text, |name| verified.contains(name)) {
-        Wired::Unchanged => base_text,
-        Wired::Changed(text) => text,
-        Wired::Unusable(why) => return Err(format!("{SETTINGS} at base: {why}")),
-    };
-    let (Some(h), Some(e)) = (parse_object(&head_text), parse_object(&expected)) else {
-        return Err(format!("{SETTINGS} at head is not a JSON object"));
-    };
-    if canonical(&h) == canonical(&e) {
-        Ok(())
-    } else {
-        Err(format!("{SETTINGS} is not the installer's hook wiring"))
+    let current = Wiring::current();
+    let expected = expectation(src, head, tag, current, &base_text)?;
+    if same_wiring(&head_text, &expected)? {
+        return Ok(());
     }
+    let declared = declared_wiring(src, tag)?;
+    let expected = expectation(src, head, tag, &declared, &base_text)?;
+    if same_wiring(&head_text, &expected)? {
+        return Ok(());
+    }
+    Err(format!("{SETTINGS} is not the installer's hook wiring"))
 }
 
-/// The hook scripts present at the head whose blob is the tag's
-/// `defaults/hooks/<name>`: the only ones the carve-out vouches for. An
-/// unreadable blob is `Err`; an absent one is simply not verified, as the
-/// installer never wires an absent script.
-fn verified_scripts(
+/// What `wiring`, this daemon's or the tag's, writes into `base` for the
+/// scripts at the head that the tag vouches for.
+fn expectation(
     src: &dyn Source,
     head: &str,
     tag: &str,
-) -> Result<BTreeSet<&'static str>, String> {
-    use crate::init::hook_wiring::HOOKS;
+    wiring: &Wiring,
+    base: &str,
+) -> Result<String, String> {
+    use crate::init::hook_wiring::Wired;
+    let verified = verified_scripts(src, head, tag, wiring)?;
+    Ok(match wiring.wire(base, |name| verified.contains(name)) {
+        Wired::Unchanged => base.to_string(),
+        Wired::Changed(text) => text,
+        Wired::Unusable(why) => return Err(format!("{SETTINGS} at base: {why}")),
+    })
+}
+
+/// Whether two `settings.json` texts are the same JSON object.
+fn same_wiring(head: &str, expected: &str) -> Result<bool, String> {
+    let (Some(h), Some(e)) = (parse_object(head), parse_object(expected)) else {
+        return Err(format!("{SETTINGS} at head is not a JSON object"));
+    };
+    Ok(canonical(&h) == canonical(&e))
+}
+
+/// The hook wiring the release at `tag` declares (`hook_wiring::SOURCE`),
+/// read as data.
+fn declared_wiring(src: &dyn Source, tag: &str) -> Result<Wiring, String> {
+    use crate::init::hook_wiring::SOURCE;
+    let not = |why: String| format!("{SETTINGS} is not this daemon's hook wiring and {why}");
+    match src.upstream_text(Kind::Loom, SOURCE, tag) {
+        Ok(Some(text)) => Wiring::parse(&text).map_err(|why| {
+            not(format!("{SOURCE} at {tag} does not declare the hook wiring: {why}"))
+        }),
+        Ok(None) => Err(not(format!("{tag} has no {SOURCE}"))),
+        Err(e) => Err(not(format!("{SOURCE} unreadable at {tag}: {e}"))),
+    }
+}
+
+/// The hook scripts of `wiring`'s table present at the head whose blob is
+/// the tag's `defaults/hooks/<name>`: the only ones the carve-out vouches
+/// for. An unreadable blob is `Err`; an absent one is simply not verified, as
+/// the installer never wires an absent script.
+fn verified_scripts<'w>(
+    src: &dyn Source,
+    head: &str,
+    tag: &str,
+    wiring: &'w Wiring,
+) -> Result<BTreeSet<&'w str>, String> {
     let mut verified = BTreeSet::new();
-    for (_, _, name, _) in HOOKS.iter().copied() {
+    for name in wiring.names() {
         if verified.contains(name) {
             continue;
         }
