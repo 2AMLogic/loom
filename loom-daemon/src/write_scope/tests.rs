@@ -1027,6 +1027,16 @@ fn daemon_write_paths_are_scoped() {
                  `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
             ),
         ),
+        (
+            "cli/pr_lease/cancelled_ci.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "cancelled-check rerun, PR-body park record and note POSTs (#17037): every write \
+                 builds its repo from `Gh::write_repo` (never `{owner}/{repo}` placeholders), \
+                 vetted by `pr_lease::write_target` (`may_write_from`) at every `Gh` \
+                 construction, and returns without a forge call when that vetting refused",
+            ),
+        ),
         ("cli/lease_release.rs", Gated),
         (
             "fleet/drain_reset.rs",
