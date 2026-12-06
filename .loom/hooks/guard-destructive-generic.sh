@@ -2167,8 +2167,77 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # lists the redirections allowed after a subshell close, and without `&>>?`
 # there the `)` leaked in as a phantom operand and falsely denied an ephemeral
 # target under a cd'd directory.
+#
+# `>|` IS A REDIRECTION, NOT A SEPARATOR (#16835) -- the clobber-override twin
+# of the `&>` case above. bash reads `cmd >|f` and `cmd >| f` as ONE simple
+# command whose output redirect truncates and writes the target exactly as `>`
+# does. The pipe branch below split on every single unquoted `|` without
+# looking at the byte before it, so the command reached each scanner as two
+# segments, `cmd >` and `f`: the first ends in a bare `>` with no operand to
+# emit and the second has no operator at all. extract_write_targets() emitted
+# no target for the write, so from a managed worktree `echo x >| <main>/f`,
+# `cmd >|<main>/f` and `cat /dev/null >| <main>/f` ALLOWED while the plain `>`
+# twin denied; in the cp/mv branch the lone `>` the cut left behind took the
+# destination slot, so the real destination was never named either. Both pipe
+# branches (this loop and the one inside a quoted span that carries a live
+# substitution) take the same rule, through is_clobber_bar().
+#
+# THE BAR IS THE CLOBBER HALF ONLY BEHIND A REAL OPERATOR BYTE. A `>` that an
+# ODD run of backslashes immediately precedes is an escaped literal word
+# (`cmd \>| x` really is a pipe -- the word `>` piped to `x`), so that `|`
+# still splits; is_clobber_bar() applies the same even/odd parity rule
+# has_live_subst() and the #8166 closer scan use. A `>` inside a quote can
+# never reach the test: the DQ/SQ branch above consumes its span whole and the
+# byte before the `|` is then the closing quote, so `echo "x>"| tee f` and
+# `echo '>'| tee f` keep splitting as pipes. The two operator bytes need not
+# be adjacent on the page -- bash deletes a backslash-newline pair between
+# them (`>` backslash newline `|` is the same redirect, and truncates the
+# main-checkout target exactly as `>|` does) -- so the test steps back over
+# every TRUE continuation to find its `>`.
+#
+# Not special-cased, because bash rejects them and nothing runs: `>>|`,
+# `&>|`, and a `>|` with no operand. `>||` keeps its `||` read -- that test
+# runs first below, as before.
+#
+# DIRECTION, STATED: not splitting REMOVES a boundary, the fail-OPEN direction
+# in general (a wrong merge hides the second command word from every
+# toks[1]-keyed write idiom) -- but it is the parse the shell itself makes,
+# and the parity guard keeps every real pipe splitting. Compared with the
+# pre-fix merge base a57809dad, only #16835 rows changed in the two affected
+# suites: 21 went allow -> deny (the spaced, attached and line-continued
+# redirects and the rm-scope cd link). Three went deny -> allow where the
+# cut had manufactured a second command out of the redirect target (`echo done >|rm -rf "$X/.p"`
+# creates a file named `rm`; `printf x a \\>| tee <main>/f` a file named
+# `tee`). Both suites also pass unchanged under mawk and the one-true-awk,
+# the write-confinement one under busybox awk as well.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
+# backslash_run(C, p) -- length of the contiguous backslash run that ENDS at
+# C[p] (0 when C[p] is not a backslash).
+function backslash_run(C, p,   n) {
+    n = 0
+    while (p >= 1 && C[p] == "\\") { n++; p-- }
+    return n
+}
+# is_clobber_bar(C, i) -- TRUE when the `|` at C[i] is the second byte of the
+# `>|` clobber-override output redirection (#16835, see the header comment
+# above), i.e. NOT the pipe operator. It is exactly when the operator byte
+# before it is a `>` that is not backslash-escaped: the contiguous backslash
+# run behind that `>` must be EVEN (0, 2, ...). An odd run makes the `>` an
+# escaped literal word and the `|` after it a real pipe. The two bytes need
+# not be adjacent on the page: bash deletes every backslash-newline pair
+# between them (`>` backslash newline `|` is the same operator), so the test
+# first steps back over those -- but only over a TRUE continuation, a newline
+# behind an ODD run of backslashes, the same rule the continuation branch of
+# qsplit() applies from the left. C is the per-character array of the command
+# string the caller is already walking; nothing else is read, and the backward
+# scan runs only for a `|` that follows a newline or directly follows a `>`.
+function is_clobber_bar(C, i,   k) {
+    k = i - 1
+    while (k >= 2 && C[k] == "\n" && backslash_run(C, k - 1) % 2 == 1) k -= 2
+    if (k < 1 || C[k] != ">") return 0
+    return backslash_run(C, k - 1) % 2 == 0
+}
 function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2313,6 +2382,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
                 }
                 if (ch == "|") {
                     if (C[k + 1] == "|") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; k += 2; run = k; continue }
+                    if (is_clobber_bar(C, k)) { k++; continue }   # >| redirection (#16835, see header)
                     ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; k++; run = k; continue
                 }
                 k++
@@ -2405,6 +2475,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
         }
         if (c == "|") {
             if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
+            if (is_clobber_bar(C, i)) { i++; continue }   # >| redirection (#16835, see header)
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
         }
         i++
@@ -10594,7 +10665,8 @@ _extract_rm_targets_awk() {
                 # A pipeline or AND-OR list can continue on the next line.
                 if (i == n && continued_list && segs[i] ~ /^[ \t]*$/) continue
                 # qsplit also cuts at an escaped separator, fd duplication,
-                # >|file, and twice at |&. None ends an extra shell command.
+                # and twice at |& (at `>|file` too until #16835). None ends
+                # an extra shell command.
                 if (i < n && match(segs[i], /\\+$/) && RLENGTH % 2) continue
                 if ((op == "&" || op == "|") && segs[i] ~ /[<>]$/) continue
                 if (op == "&" && segs[i] == "" && i > 1 && qsplit_op[i - 1] == "|") continue
@@ -11904,23 +11976,16 @@ _extract_write_targets_scan() {
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
 #
-# The operator prefix (#16826) is an optional fd number OR the `&` of the
-# combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
-# form of `&>`. #16203 stopped qsplit() from reading that `&` as the
-# background operator, but the three operator tests below still anchored on
-# `^[0-9]*>>?`, so a token starting with `&` never matched and NO target was
-# emitted: from a managed worktree, `cmd &> <main>/f` and its `&>>` / attached
-# twins ALLOWED while the plain `>` twin denied. bash opens the `&>` target
-# for writing exactly as `>` does (a shell without the operator, such as
-# dash, reads it as `&` plus a redirect-only command that truncates the same
-# file), so each test takes the same alternative. It can only ADD a target --
-# those tokens matched nothing before -- so no pre-existing verdict flips
-# from deny to allow.
+# qsplit() preserves the combined stdout/stderr redirects `&>` and `&>>`
+# (#16826) and the clobber redirect `[n]>|` (#16835). For both bare and
+# attached operators, consume the entire prefix so the emitted target is
+# the filename. The process-substitution test keeps its existing spelling
+# because bash rejects `>|(tee`.
 function emit_redirs(cwd,   j, k, mt, op, closed) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
-        if (mt ~ /^([0-9]*|&)>>?$/) {
+        if (mt ~ /^([0-9]*>>?\|?|&>>?)$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
@@ -11942,11 +12007,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             }
             continue
         }
-        if (mt ~ /^([0-9]*|&)>>?[^ \t&(>]/) {
-            # Attached form (`>file`, `2>file`, `>>file`, `&>file`). `>(` is
-            # process substitution, not an attached target (#13814).
+        if (mt ~ /^([0-9]*>>?\|?|&>>?)[^ \t&(>]/) {
+            # Attached form (`>file`, `2>file`, `>>file`, `&>file`, `>|file`).
+            # `>(` starts process substitution (#13814).
             op = toks[j]
-            sub(/^([0-9]*|&)>>?/, "", op)
+            sub(/^([0-9]*>>?\|?|&>>?)/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
@@ -12396,15 +12461,27 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Attached form (`2>/dev/null`, `2>>/tmp/log`): the single token
             # already carries both the operator and its target, so only that
             # one token needs excluding.
+            #
+            # THE CLOBBER BAR JOINS THE EXCLUSION (#16835), numbered or not:
+            # `2>|`, `2>|file`, and -- with no leading digit at all -- `>|`
+            # and `>|file`. `>|` truncates and writes its target exactly as
+            # `>` does, and since #16835 qsplit() keeps the operator whole, so
+            # the token now reaches this loop in one piece. Left out,
+            # `cp src <main>/f >| /dev/null` put the operator and `/dev/null`
+            # into nfargs[], the redirect target took the LAST-operand
+            # destination slot, the real destination was never emitted and the
+            # copy into the main checkout ALLOWED. A bare `>`/`>>` with no
+            # digit stays outside, as the digit rule above says; the cp/mv
+            # branch skips those on its own (#16830).
             delete numfd_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
-                if (mtoks[j] ~ /^[0-9]+>>?$/) {
+                if (mtoks[j] ~ /^([0-9]+>>?\|?|>\|)$/) {
                     numfd_redir[j] = 1
                     if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
                         numfd_redir[j+1] = 1
                     }
-                } else if (mtoks[j] ~ /^[0-9]+>>?[^ \t&(>]/) {
+                } else if (mtoks[j] ~ /^([0-9]+>>?|>\|)[^ \t&(>]/) {
                     numfd_redir[j] = 1
                 }
             }
@@ -12571,8 +12648,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # too (numfd_redir / emit_redirs() leave it: a dup-to-fd
                     # operand is no write TARGET) -- it is no cp/mv operand
                     # either. A bare operator that ends its segment consumes
-                    # nothing: qsplit() cuts at the `&` of `>&2` and the `|` of
-                    # `>|`, so each reaches here as a lone `>`.
+                    # nothing: qsplit() cuts at the `&` of `>&2`, which reaches
+                    # here as a lone `>`. (It cut at the `|` of `>|` as well
+                    # until #16835: the clobber operator now arrives whole, and
+                    # numfd_redir takes it with its operand.)
                     #
                     # The bare test runs FIRST and the attached one refuses a
                     # second `>`, for the same reason emit_redirs() does: `>>?`
