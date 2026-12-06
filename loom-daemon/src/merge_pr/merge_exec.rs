@@ -564,6 +564,7 @@ impl Host for SystemHost {
         let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_merge_pr "$@" 2>&1"#;
         match self
             .helper_cmd(script, &[repo, pr_number, expected_head_sha, merge_method])
+            .env(crate::gh_invocation::BOOKED_ENV, "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
