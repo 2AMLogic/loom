@@ -232,6 +232,8 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/ci_gate_recovery_tests.rs", "test fixture"),
         ("claim_reconciliation/auto_merge_disarm.rs", "test fixture"),
         ("claim_reconciliation/trusted_comments_tests.rs", "test"),
+        // #16144: in-memory fixtures for the release-hold staleness guard; no forge read.
+        ("merge_pr/hold_release/tests.rs", "test fixture"),
         // #10235: in-memory `PrComment` fixtures for the liveness predicate; no forge read.
         ("claim_reconciliation/liveness_tests.rs", "test fixture"),
         ("claim_reconciliation/read_cache_tests.rs", "test"),

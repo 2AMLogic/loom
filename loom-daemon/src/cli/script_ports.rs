@@ -328,14 +328,19 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     WorkDocs(super::work_docs_archive::WorkDocsCommand),
 
-    /// Guide Step 3's WORK_PLAN.md write path (#15219): `work-plan-receipt
-    /// record|reset|read` owns the `.loom-work-plan-receipt` file, and
-    /// `work-plan-splice` replaces the `guide:plan-body` marker region from
-    /// stdin. Behind a verb because the role prompt pastes Step 3 into a
-    /// Bash tool call verbatim: the inline `rm`/redirect/`mktemp` shapes it
-    /// used were denied by the default guard before execution, leaving the
-    /// #13923 provenance gate unreachable from a guarded shell. Not a port:
-    /// the shell it replaces lived inline in the role prompt.
+    /// Guide's document-maintenance phase, behind verbs because the role
+    /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
+    /// on a runtime that reads them as a spec, hand-written around: `guide
+    /// work-plan-receipt record|reset|read` owns the
+    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
+    /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
+    /// default guard before execution, leaving the #13923 provenance gate
+    /// unreachable from a guarded shell); `create-docs-pr` is all of Step 5
+    /// (#15851 — the inline function's commit message, PR body and WORK_PLAN
+    /// receipt line never reached the PR when the tick re-implemented the
+    /// tail by hand). Not a port: the shell they replace lived inline in the
+    /// role prompt.
     #[command(subcommand)]
     Guide(super::guide_work_plan::GuideCommand),
 

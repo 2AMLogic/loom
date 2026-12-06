@@ -725,6 +725,7 @@ fn an_exhausted_claude_pool_falls_through_instead_of_holding() {
         resolution,
         backstop: None,
         draw: None,
+        escalation: None,
     }
     .marker_line()
     .unwrap();
@@ -1228,6 +1229,7 @@ fn dispatch_resolve(root: &Path, role: &str) -> Decision {
     let context = super::DispatchContext {
         intent: ceiling::Intent::Dispatch,
         role_tick: false,
+        escalation: None,
     };
     super::resolve_runtime_for(root, role, None, 0, context).unwrap()
 }
