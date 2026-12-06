@@ -11956,8 +11956,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
 # redirection glued to it (`cd "$MAIN">/dev/null`) is that command own
 # redirection and not a piece of the directory name. `&>` / `&>>` is one
 # operator and begins at the `&`; a quoted or backslash-escaped operator byte
-# is data and stays. Quotes are modelled as strip_cd_quoting() models them.
-function cd_arg_word(tok,    n, i, C, mode) {
+# is data and stays. Return UNK if the apparent operator falls inside a
+# parameter expansion and this scan cannot establish the directory operand.
+function cd_arg_word(tok,    n, i, C, mode, word, assignment) {
+    if (tok !~ /[<>]/) return tok
     n = split(tok, C, "")
     mode = 0   # 0 unquoted, 1 single-quoted, 2 double-quoted
     for (i = 1; i <= n; i++) {
@@ -11966,9 +11968,16 @@ function cd_arg_word(tok,    n, i, C, mode) {
         if (mode == 2) { if (C[i] == DQ) mode = 0; continue }
         if (C[i] == SQ) { mode = 1; continue }
         if (C[i] == DQ) { mode = 2; continue }
-        if (C[i] == "<" || C[i] == ">") {
-            if (C[i] == ">" && i > 1 && C[i - 1] == "&") i--
-            return substr(tok, 1, i - 1)
+        if (C[i] == "<" || C[i] == ">" || (C[i] == "&" && C[i + 1] == ">")) {
+            word = substr(tok, 1, i - 1)
+            if (index(word, "${")) {
+                # The shared assignment-word scanner skips nested expansions.
+                # If it cannot reach the next word, the proposed cut is still
+                # inside shell syntax (for example, a parameter default).
+                assignment = "dir=" word " "
+                if (skip_assign_words(assignment ".") != length(assignment) + 1) return UNK
+            }
+            return word
         }
     }
     return tok
@@ -12202,6 +12211,7 @@ function cd_arg_word(tok,    n, i, C, mode) {
                 # the argument alone; threading the operator into curcwd
                 # fabricated a cwd no main-root prefix could ever match.
                 cdtok = cd_arg_word(cdtok)
+                if (cdtok == UNK) { curcwd = UNK; continue }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical

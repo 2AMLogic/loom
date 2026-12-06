@@ -3056,10 +3056,10 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' nam
 # backslash-escaped operator byte is argument data and does not end it.
 #
 # Fixture = the issue's: cwd is the builder's linked `.loom-managed` worktree.
-# Verdicts probed on origin/main @ 01d1a2a4e: 16 of the 32 rows fail there --
+# Verdicts probed on origin/main @ 01d1a2a4e: 16 of the original 32 rows fail there --
 # 14 allow where a deny is required, `cd "$WT">/dev/null; echo hi > f.txt` is
 # denied although the write stays in the worktree, and the literal-argument row
-# denies naming a path with the operator still in it. Every other row already
+# denies naming a path with the operator still in it. The other original rows already
 # gave this verdict.
 _C17018_MAIN="\"$WT_REPO_LINKED\""   # the issue's quoted "$MAIN" argument
 _C17018_WT="\"$WT_LINKED_DIR\""      # the same for the worktree itself
@@ -3155,11 +3155,34 @@ assert_deny "write-confinement (#17018): CWD=linked worktree, a QUOTED '>' insid
 assert_deny "write-confinement (#17018): CWD=linked worktree, a QUOTED '<' inside the argument is data: cd '<MAIN>'/sub'<'dir>/dev/null denies" \
     "cd '$WT_REPO_LINKED'/sub'<'dir>/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
 
-# 8. A bare `cd` carrying only its own redirection: nothing is left of the
-#    argument, so it stays untracked exactly like a bare `cd`.
-assert_allow "write-confinement (#17018): CWD=linked worktree, bare cd with its own redirection is untracked (write stays in the worktree)" \
+# Check the directory in the reason. Either spelling of the directory would
+# still be inside the fixture checkout and would produce the same verdict.
+mkdir -p "$WT_REPO_LINKED/dir&"
+assert_deny_reason_matches "write-confinement (#17018): cd preserves an escaped ampersand before >" \
+    "cd $_C17018_MAIN/dir\\&>/dev/null; echo x > f.txt" \
+    "write to '$_C17018_MAIN_RE/dir&/f\\.txt'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17018): pushd preserves an escaped ampersand before >>" \
+    "pushd $_C17018_MAIN/dir\\&>>/dev/null; echo x > f.txt" \
+    "write to '$_C17018_MAIN_RE/dir&/f\\.txt'" "$WT_LINKED_DIR"
+
+# 8. When parameter-expansion syntax makes the boundary uncertain, later
+# relative targets use the guard's unknown-cwd handling.
+assert_deny_reason_matches "write-confinement (#17018): > in a parameter default makes the cd operand uncertain" \
+    "cd project-\${suffix:-a>b}; echo x > f.txt" \
+    'Unknown working directories fail closed' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17018): < in a parameter default before a pushd redirect" \
+    "pushd project-\${suffix:-a<b}>/dev/null; echo x > f.txt" \
+    'Unknown working directories fail closed' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17018): simple braced variable still resolves before a redirect" \
+    "P=$WT_REPO_LINKED; cd \${P}>/dev/null; echo x > f.txt" \
+    "write to '$_C17018_MAIN_RE/f\\.txt'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17018): a redirect after a quoted parameter default tracks the external directory" \
+    "cd \"/tmp/project-\${suffix:-a>b}\">/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+
+# 9. Bash changes to HOME on bare cd. The guard currently keeps its tracked cwd.
+assert_allow "write-confinement (#17018): guard keeps the linked worktree as its tracked cwd after bare cd" \
     "cd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#17018): CWD=main checkout, bare cd with its own redirection is untracked (relative write stays in the main checkout)" \
+assert_deny "write-confinement (#17018): guard keeps the main checkout as its tracked cwd after bare cd" \
     "cd >/dev/null; echo x > f.txt" "$WT_REPO_LINKED"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
