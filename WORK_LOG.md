@@ -17,6 +17,54 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-05
+
+- **PR #16820**: refactor: route PickRng and test RNGs through tokens_pool::rng::Rng
+- **PR #16815**: fix: report an unavailable stack-root check in the Guide sweep
+- **PR #16812**: test: count hook errors in a private log in the decision-log suite
+- **PR #16809**: Fix main: watch a private hook-error log in the primary-checkout bad-registry cases
+- **PR #16806**: Fix main: gather test calls PullMarkers::from_trusted with the old arity
+- **PR #16789**: fix(guard): track disguised cd spellings in the generic guard's cwd trackers
+- **PR #16760**: fix(worktree): require positive Builder ownership before reusing a managed checkout
+- **PR #16430**: feat: give repo-owned hooks and roles a consumer-owned home in .loom-project/
+- **PR #16733**: feat: route an ee request-changes to Doctor and show key verdicts in the ratification hold notice
+- **PR #16691**: fix: harden linked-install verification and hook JSON escaping
+- **PR #16804**: fix(guide): refuse create-docs-pr on unreceipted plan-body edits
+- **PR #15858**: feat(guide): make Step 5 one verb, loom-daemon guide create-docs-pr
+- **PR #16788**: ci: drop the 10-minute cap on the worker base image build step
+- **PR #16803**: feat: pin Builder draws to Codex after two failed GLM attempts
+- **PR #15591**: fix: share gh argument parsing across routing and accounting
+- **PR #16801**: fix: scope Champion ladder rungs to the PR head they were written at
+- **PR #16774**: test(fleet-dispatch): select the acquire's own span from the queue
+- **PR #16777**: test(native_tools): bound the shell PID wait by the policy budget
+- **PR #16800**: fix: resolve checkout path before matching git worktree list
+- **PR #16378**: fix(guard): rebind fn_tok on redefinition and record the enclosing body cd for a nested definition
+- **PR #16761**: fix: confirm own lease row before strict publish reports ownership
+- **PR #16796**: Fix red main: add retired_removed to the gitignore waiver test
+- **Issue #16819** (closed): Collapse four copies of SplitMix64 onto tokens_pool::rng::Rng
+- **Issue #16814** (closed): Guide silently skips PR stack checks when the worker lacks forge pr-stack
+- **Issue #16810** (closed): test-guard-destructive-decision-log.sh counts lines in the shared hook-errors.log and can fail when another guard suite writes to it
+- **Issue #16805** (closed): main fails to compile: PullMarkers::from_trusted called with 1 of 3 args in gather_tests.rs
+- **Issue #16442** (closed): guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
+- **Issue #16759** (closed): Require positive Builder ownership before reusing or reconfiguring a managed worktree
+- **Issue #16396** (closed): Linked install mode: move consumer files out of .loom/hooks and managed dirs
+- **Issue #16715** (closed): Ratification hold: show both key verdicts in Champion's hold comment, and give the ee request-changes to Doctor routing an automatic trigger
+- **Issue #16677** (closed): Linked installs misclassify directory drift and mishandle valid path characters in manifests and diagnostics
+- **Issue #14811** (closed): Roll requeue of a Curator step uses the Builder restore: adds loom:issue, leaves loom:curating, and the issue is never drawn again
+- **Issue #16079** (closed): Guide docs tick on the Claude runtime skips Step 3's update_work_plan() too: plan body hand-rendered, so no render-hash receipt exists for Step 5 to render (#15851 covers Step 5 only)
+- **Issue #15851** (closed): Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR
+- **Issue #16783** (closed): ci flake (recurrence of #16640): Build loom-worker base image times out after 10 min mid-apt-download, failing the CI Result rollup on unrelated PRs
+- **Issue #16802** (closed): Builder: after two failed GLM attempts on an issue, escalate the next attempt to Codex (never Claude)
+- **Issue #15583** (closed): Consolidate duplicate gh argv and gh api parsers in gh_invocation onto route::split_with and api_request
+- **Issue #16798** (closed): Champion silently skips a released PR on a merge-queue repo when its hold-state is at an older head (no handoff, no re-armed hold)
+- **Issue #16762** (closed): Flaky test: fleet_dispatch::filing::tests::the_one_shot_cli_path_emits_the_acquire_span_to_the_queue races with non-#[serial] span emitters via global_ops_sink
+- **Issue #16768** (closed): Test flake in terminating_native_tool_terminates_its_shell_descendants waiting for a child PID
+- **Issue #16799** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **Issue #16365** (closed): rm-scope: fn_tok replay misjudges a nested definition after a body cd (false allow) and a redefined function (false deny)
+- **Issue #16758** (closed): Strict Builder lease publication must confirm its own claim in the trusted listing
+- **Issue #16473** (closed): [ci-daily] Supply Chain
+- **Issue #16795** (closed): fix: main fails to compile loom-daemon tests — missing retired_removed in workspace_resync_waiver.rs:1121
+
 ### 2026-12-04
 
 - **PR #16544**: fix: admit retired-list removals in the strict resync-waiver proof

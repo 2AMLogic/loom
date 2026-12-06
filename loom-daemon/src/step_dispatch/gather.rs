@@ -15,7 +15,7 @@
 //!   failure (#12074), so the Builder branch links as it does in the open-PR
 //!   guard. When the PRs cannot be read, a PR row links by its body alone;
 //! - **hold markers** on `loom:blocked` PRs: their trusted comments, cached
-//!   per `(repo, PR, updated_at)`, at most [`MAX_MARKER_READS`] per tick;
+//!   per `(repo, PR, updated_at, comment count)`, at most [`MAX_MARKER_READS`] per tick;
 //! - **landed** `loom:issue` items: the landed pre-filter's batched,
 //!   cached verdicts (`work_finder::landed_prefilter`);
 //! - **stage entry**: the provider (`super::stage_entry`), for stepped
@@ -872,7 +872,7 @@ pub fn hold_author_gated(
 // The forge half
 // ---------------------------------------------------------------------------
 
-type MarkerCache = HashMap<(String, u32), (Option<String>, PullMarkers)>;
+type MarkerCache = HashMap<(String, u32), (Option<String>, u32, PullMarkers)>;
 
 fn marker_cache() -> &'static Mutex<MarkerCache> {
     static CACHE: OnceLock<Mutex<MarkerCache>> = OnceLock::new();
@@ -880,7 +880,7 @@ fn marker_cache() -> &'static Mutex<MarkerCache> {
 }
 
 /// The hold markers of the `loom:blocked` PRs among `rows`, from their
-/// trusted comments, cached per `updated_at`, and how many comment reads that
+/// trusted comments, cached per update time and comment count, and how many reads that
 /// took (`loom.discovery.live_reads.markers`, #12317).
 fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
@@ -902,8 +902,8 @@ fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, Pu
         // the comment read: several repos are gathered at once (#12256).
         let cached = cache()
             .get(&key)
-            .filter(|(at, _)| *at == row.updated_at)
-            .map(|(_, m)| m.clone());
+            .filter(|(at, count, _)| *at == row.updated_at && *count == row.comments)
+            .map(|(_, _, m)| m.clone());
         if let Some(markers) = cached {
             out.insert(row.number, markers);
             continue;
@@ -912,16 +912,23 @@ fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, Pu
             continue;
         }
         reads += 1;
+        // A review and its hold notice can share a timestamp. On a miss read
+        // the live thread, so an older TTL-cached listing cannot be memoized
+        // under the new comment count.
         let Some(trusted) = crate::comment_trust::records::fetch_trusted_comments(
             slug,
             &row.number.to_string(),
             root,
-            true,
+            false,
         ) else {
             continue;
         };
-        let markers = PullMarkers::from_trusted(&TrustedComments::filtered(&policy, trusted));
-        cache().insert(key, (row.updated_at.clone(), markers.clone()));
+        let markers = PullMarkers::from_trusted(
+            &TrustedComments::filtered(&policy, trusted),
+            slug,
+            row.number,
+        );
+        cache().insert(key, (row.updated_at.clone(), row.comments, markers.clone()));
         out.insert(row.number, markers);
     }
     (out, reads as u64)
