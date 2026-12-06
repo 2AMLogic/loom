@@ -2670,6 +2670,31 @@ assert_allow "write-confinement (#16886): '( ( cd <main root> && pwd ) > f )' wr
 assert_allow "write-confinement (#16886): the same with the redirect glued behind the closer allows" \
     "( ( cd $WT_REPO_LINKED && pwd )>listing.txt )" "$WT_LINKED_DIR"
 
+# The outer redirect uses the same directory with either spelling of the inner closer.
+assert_allow "write-confinement (#16886): spaced inner closer before outer redirect" \
+    "( cd $WT_REPO_LINKED && ( pwd ) )>listing.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): inner closer attached to the command before outer redirect" \
+    "( cd $WT_REPO_LINKED && ( pwd) )>listing.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): consecutive closers attached to an argument before outer append" \
+    "( cd $WT_REPO_LINKED && ( echo ok))>>listing.txt" "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16886): quoted and escaped parentheses in an argument keep their literal meaning" \
+    "( cd $WT_REPO_LINKED && ( echo ')' \\) ok) )>listing.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): command substitution in the body has its own closing parenthesis" \
+    "( cd $WT_REPO_LINKED && ( echo \$(pwd)) )>listing.txt" "$WT_LINKED_DIR"
+
+# Group redirects expand their targets before assignments in the body take effect.
+assert_allow "write-confinement (#16886): attached redirect uses the caller's output directory" \
+    "out=$WT_LINKED_DIR; ( out=$WT_REPO_LINKED; pwd )>\"\$out/listing.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): spaced append uses the caller's output directory" \
+    "out=$WT_LINKED_DIR; ( out=$WT_REPO_LINKED; pwd ) >> \"\$out/listing.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16886): nested redirect uses the binding at the inner group entry" \
+    "( out=$WT_LINKED_DIR; ( out=$WT_REPO_LINKED; pwd ) > \"\$out/listing.txt\" )" "$WT_LINKED_DIR"
+
+assert_deny_reason_matches "write-confinement (#16886): group redirect reports the caller's main-checkout destination" \
+    "out=$WT_REPO_LINKED; ( out=$WT_LINKED_DIR; pwd )>\"\$out/listing.txt\"" \
+    "$WT_REPO_LINKED/listing\\.txt" "$WT_LINKED_DIR"
+
 # --- review: an assignment inside a subshell (or a one-line function body)
 # never reaches the caller's variable table ---
 assert_allow "write-confinement (#16886): an outer binding survives a 'f() ( out=... )' definition -> allows" \

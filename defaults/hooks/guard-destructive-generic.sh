@@ -3377,7 +3377,7 @@ BEGIN {
 # (a masked-away `>` can only DROP a write target, never invent a new deny).
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
+function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted/arith-context ">"/"<" (never a real char)
@@ -3466,6 +3466,12 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
                 i++
                 run = i
                 continue
+            }
+            # Pair shell parentheses during the quote-aware walk. The write
+            # scanner uses only pairs whose opener it recognized as a group.
+            if (!btick && !adepth && !tdepth) {
+                if (c == "(") parens[++depth] = i
+                else if (c == ")" && depth > 0) paren_end[parens[depth--]] = i
             }
             i++
             continue
@@ -11917,49 +11923,20 @@ _extract_write_targets_scan() {
 # those tokens matched nothing before -- so no pre-existing verdict flips
 # from deny to allow.
 #
-# A GROUP CLOSER GLUED IN FRONT OF THE OPERATOR (#16886): bash lets the
-# redirection of a subshell follow its `)` with no space -- `( cmd )>f`,
-# `( cmd ) 2>err` -- so a token `)>f` is the operator with a leading run of
-# closers, not a word. mt / tk are the token with that run removed, and the
-# three operator tests below read them; a bare closer matches nothing. It can
-# only ADD a target -- `)>f` matched nothing before -- and without it the
-# cp/mv SUBSHELL-CLOSE EXCLUSION would drop exactly the redirect that used to
-# be judged by accident, as the displaced "destination".
-function emit_redirs(cwd,   j, k, mt, tk, op, closed, after, oc, c, nclosed, crun) {
-    # A redirect that FOLLOWS a group closer belongs to the group, which bash
-    # opens in the directory the group STARTED in -- not the current cwd of the body
-    # (`( cd <main> && pwd )>f` writes `f` where the group began, #16886
-    # review). The closers are counted as they are consumed: a redirect belongs
-    # to the INNERMOST group still open behind the closers seen so far, so after
-    # nclosed closers it was entered with sw_stack[sw_depth - nclosed + 1] as its
-    # cwd (`( cd <main> && ( pwd ) > f )` writes under <main>, while
-    # `( ( cd <main> && pwd ) > f )` writes in the outer group start dir).
-    # Redirects before the first closer stay with the body (`cwd`). A miscount
-    # only ever restores an OLDER cwd, preserving the fail-closed direction.
-    oc = cwd
-    nclosed = 0
-    after = 0
+# Group boundaries are split before tokenization. The cwd and variable table
+# therefore come from the shell that opens the redirect.
+function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
-        if (mt == "") continue
         tk = toks[j]
-        c = after ? oc : cwd
-        if (mt ~ /^\)/) {
-            after = 1
-            crun = length(mt)
-            sub(/^\)+/, "", mt)
-            sub(/^\)+/, "", tk)
-            crun = crun - length(mt)
-            nclosed += crun
-            oc = (sw_depth >= nclosed) ? sw_stack[sw_depth - nclosed + 1] : cwd
-            c = oc
-            if (mt == "") continue
-        }
+        # Keep attached redirects visible even behind a closer whose opener
+        # the command scanner did not recognize.
+        if (sub(/^\)+/, "", mt)) sub(/^\)+/, "", tk)
         if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                print c SEP resolve_var_q(toks[j+1])
+                print cwd SEP resolve_var_q(toks[j+1])
             }
             continue
         }
@@ -11972,7 +11949,7 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed, after, oc, c, nclosed, cru
                 op = toks[k]
                 closed = (op ~ /\)$/)
                 sub(/\)+$/, "", op)
-                if (op != "" && op !~ /^-/) print c SEP resolve_var_q(op)
+                if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
                 if (closed) break
             }
             continue
@@ -11982,7 +11959,7 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed, after, oc, c, nclosed, cru
             # process substitution, not an attached target (#13814).
             op = tk
             sub(/^([0-9]*|&)>>?/, "", op)
-            if (op != "") print c SEP resolve_var_q(op)
+            if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
 }
@@ -12005,7 +11982,7 @@ function sw_restore(d,   k, n, i, a) {
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        sw_depth = 0; pd_depth = 0   # #12082 subshell / pushd stacks
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12081,12 +12058,21 @@ function sw_restore(d,   k, n, i, a) {
         # keeps quote state correctly threaded across every embedded newline,
         # heredoc or not.
         wbuf = mask_ws($0)
-        gbuf = mask_gt(wbuf)
+        gbuf = mask_gt(wbuf, paren_end)
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
-        for (i = 1; i <= n; i++) {
-            seg = segs[i]
+        # A closer ends the body even when attached to a word. Scan the
+        # suffix on the next iteration, after restoring the enclosing shell.
+        # Offsets refer to the same bytes in all three masked/unmasked views.
+        next_base = group_tail = 0
+        for (i = 1; i <= n; i += (group_tail == 0)) {
+            part_start = group_tail
+            if (!part_start) {
+                seg_base = next_base
+                next_base += length(segs[i]) + 1
+            }
+            seg = substr(segs[i], part_start + 1)
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
@@ -12098,8 +12084,8 @@ function sw_restore(d,   k, n, i, a) {
             # the next iteration, rather than at the bottom of the previous
             # one, so none of the many `continue`s in between can skip it and
             # the previous segment own writes were already emitted against
-            # the cwd they really ran in. An unmatched `)` restore below can
-            # still replace it with the pre-group cwd (a real restore).
+            # the cwd they really ran in. A group close below restores the
+            # incoming cwd even when the body ended in an unknown command.
             if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
 
             # GROUPING OPENERS AND CLOSERS AROUND A `cd` (#12082). The cd
@@ -12109,15 +12095,12 @@ function sw_restore(d,   k, n, i, a) {
             # (the main checkout) and was denied although it lands in /tmp/x.
             #   * A subshell `(` saves curcwd on a stack and its matching `)`
             #     restores it, because a cd inside a subshell never leaks out.
-            #     Restoring on an unmatched `)` can only RESTORE the pre-group
-            #     cwd, so a miscount errs toward more denials, not fewer.
-            #   * A brace group `{ ` runs in the current shell, so it is only
-            #     stripped; its cd correctly persists.
-            # Quoted spans are blanked before counting parens so a `(` or `)`
-            # inside a string can neither open nor close a group.
-            if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_restore(sw_depth); sw_depth--; sw_pending-- }
-                sw_pending = 0
+            #   * A brace group runs in the current shell, so its cd persists.
+            if (part_start) {
+                curcwd = sw_stack[sw_depth]
+                sw_restore(sw_depth)
+                sw_depth--
+                group_tail = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             # A FUNCTION HEADER IN FRONT OF A SUBSHELL BODY (#16886): `f() ( cp
@@ -12134,16 +12117,16 @@ function sw_restore(d,   k, n, i, a) {
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_end[sw_depth] = paren_end[seg_base + part_start + origlen - length(seg) + 1]
                 sw_save(sw_depth)
                 sub(/^\([ \t]*/, "", seg)
             }
-            if (!testseg[i] && sw_depth > 0) {
-                _pq = seg
-                gsub(/"[^"]*"/, "", _pq)
-                gsub(/'"'"'[^'"'"']*'"'"'/, "", _pq)
-                _po = gsub(/\(/, "", _pq)
-                _pc = gsub(/\)/, "", _pq)
-                if (_pc > _po) sw_pending = _pc - _po
+            close_pos = sw_end[sw_depth] - seg_base
+            if (sw_depth && close_pos > part_start && close_pos <= length(segs[i])) {
+                group_tail = close_pos
+                prefix_len = origlen - length(seg)
+                origlen = close_pos - part_start - 1
+                seg = substr(seg, 1, origlen - prefix_len)
             }
             if (seg == "") continue
 
@@ -12155,7 +12138,8 @@ function sw_restore(d,   k, n, i, a) {
             # command word come back "unknown". The naive `NAME=[^ \t]*` strip
             # below splits `X=$(basename $F) cmd` inside the substitution;
             # skip_assign_words() does not.
-            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            stripped = part_start + origlen - length(seg)
+            cdk = (part_start || contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], stripped + 1, length(seg)))
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
@@ -12197,7 +12181,7 @@ function sw_restore(d,   k, n, i, a) {
             # regardless of whether those leading bytes were literal
             # whitespace or (on a mid-quote continuation segment) already
             # masked to a placeholder byte.
-            stripped = origlen - length(seg)
+            stripped = part_start + origlen - length(seg)
 
             # Quote-aware whitespace masking (#4934, threaded whole-buffer
             # per #5157 above): wseg is byte-for-byte identical to seg except
@@ -12207,7 +12191,7 @@ function sw_restore(d,   k, n, i, a) {
             # literal space) into more than one token. toks[] is then
             # unmasked back to the real whitespace bytes so the target TEXT
             # downstream is unchanged.
-            wseg = substr(wsegs[i], stripped + 1)
+            wseg = substr(wsegs[i], stripped + 1, length(seg))
             m = split(wseg, toks, /[ \t]+/)
             if (m < 1) continue
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
@@ -12220,7 +12204,7 @@ function sw_restore(d,   k, n, i, a) {
             # redirection operator without ever matching a `>` that was only
             # quoted data. The actual target text is still read from the
             # ORIGINAL toks[] (unmasked) once a real operator is confirmed.
-            mseg = substr(gsegs[i], stripped + 1)
+            mseg = substr(gsegs[i], stripped + 1, length(seg))
             mm = split(mseg, mtoks, /[ \t]+/)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
