@@ -1762,12 +1762,23 @@ pub fn apply_codex_releases_across(
     provenance: &str,
     now: u64,
 ) -> usize {
-    let mut newest = release_store::Observations::new();
-    for release in releases
+    let fresh = releases
         .iter()
         .filter(|r| r.is_carriable(now))
-        .take(MAX_FLEET_HOLDS)
-    {
+        .take(MAX_FLEET_HOLDS);
+    reconcile_codex_releases_across(roots, fresh, provenance, now)
+}
+
+/// Retry locally known evidence even after it has aged off the wire. Callers
+/// admitting a new reading use `apply_codex_releases_across` to check its age.
+pub(crate) fn reconcile_codex_releases_across<'a>(
+    roots: &[PathBuf],
+    releases: impl IntoIterator<Item = &'a CodexQuotaRelease>,
+    provenance: &str,
+    now: u64,
+) -> usize {
+    let mut newest = release_store::Observations::new();
+    for release in releases {
         release_store::record(&mut newest, release.name.clone(), release.observed_at);
     }
     if newest.is_empty() || provenance.is_empty() {

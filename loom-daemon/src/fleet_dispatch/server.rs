@@ -374,7 +374,7 @@ impl<I: Identity> Server<I> {
         if releases.is_empty() {
             return;
         }
-        crate::tokens_pool::health::apply_codex_releases_across(
+        crate::tokens_pool::health::reconcile_codex_releases_across(
             &roots,
             &releases,
             crate::tokens_pool::health::FLEET_HOLD_PROVENANCE,

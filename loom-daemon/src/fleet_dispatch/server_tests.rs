@@ -1859,8 +1859,23 @@ fn a_returning_workers_hold_cannot_outlive_the_captains_release_evidence() {
     let peer = tempfile::tempdir().unwrap();
     let _registry = super::super::test_server::RegistryEnv::empty(captain.path());
     let old = plan_hold("seat", now + 3600, observed_at - 60);
+    let sibling = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let host = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        shared.path(),
+    );
+    // The sibling saved the release while the captain's own row was still held.
+    assert_eq!(
+        merge_codex_holds(
+            captain.path(),
+            &[serde_json::from_value(old.clone()).unwrap()],
+            observed_at - 60
+        ),
+        1
+    );
     apply_codex_releases(
-        captain.path(),
+        sibling.path(),
         &[CodexQuotaRelease {
             name: "seat".into(),
             observed_at,
@@ -1883,16 +1898,22 @@ fn a_returning_workers_hold_cannot_outlive_the_captains_release_evidence() {
         serde_json::from_value(beat(&s, B, &hb_body(B, json!([]), 1))).unwrap();
     assert!(response.codex_releases.is_none());
     let holds = response.codex_holds.unwrap_or_default();
-    assert_eq!(merge_codex_holds(peer.path(), &holds, now), 0);
-    assert!(account_health(peer.path(), &codex_agent("seat"))
+    s.reconcile_codex_releases();
+    assert!(account_health(captain.path(), &codex_agent("seat"))
         .unwrap()
-        .is_none());
-    assert!(holds.is_empty());
+        .unwrap()
+        .is_eligible_at(now));
     let newer = plan_hold("seat", now + 60, observed_at + 1);
     assert_eq!(
         beat(&s, A, &hb_with(A, Some(json!([newer])), None))["codex_holds"],
         json!([newer])
     );
+    drop(host); // a fresh recipient has its own release store
+    assert_eq!(merge_codex_holds(peer.path(), &holds, now), 0);
+    assert!(account_health(peer.path(), &codex_agent("seat"))
+        .unwrap()
+        .is_none());
+    assert!(holds.is_empty());
 }
 
 /// Local reconciliation retries without another heartbeat. Even while a
