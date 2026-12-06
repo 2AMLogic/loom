@@ -655,7 +655,8 @@ mod tests {
 
     /// #14842: rate lookup and row identity are the SAME match — every id
     /// that prices also reports which row priced it, and the GLM/Gemini
-    /// exact-match ids land on their own rows, not a neighbour's.
+    /// exact-match ids land on their own rows, not a neighbour's. #16165: the
+    /// `gemini-4-neon` thinking-level spellings land on THAT row.
     #[test]
     fn rate_lookup_and_row_identity_agree_for_the_exact_match_rows() {
         let card = shipped();
@@ -674,6 +675,14 @@ mod tests {
             "google/gemini-4-carbon",
             "gemini-4-neon",
             "google/gemini-4-neon",
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
             // ...and an older substring row, which must be untouched.
             "claude-opus-5",
         ] {
@@ -689,11 +698,27 @@ mod tests {
         // report the one shared row...
         assert_eq!(card.matching_row_id("gemini-3.5-flash"), Some("gemini-3.5-flash"));
         assert_eq!(card.matching_row_id("google/gemini-3.6-flash"), Some("gemini-3.5-flash"));
+        // ...and so does every `gemini-4-neon` thinking level (#16165)...
+        for id in [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ] {
+            assert_eq!(card.matching_row_id(id), Some("gemini-4-neon"), "{id}");
+            assert_eq!(
+                card.matching_row_id(&format!("google/{id}")),
+                Some("gemini-4-neon"),
+                "google/{id}"
+            );
+        }
         // ...and a near-miss reports no row at all, on either entry point.
         for id in [
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
+            "google/gemini-4-neon-foo",
         ] {
             assert!(card.matching_row_id(id).is_none(), "{id}");
             assert!(card.lookup(id).is_none(), "{id}");
@@ -795,6 +820,14 @@ mod tests {
             "google/gemini-4-carbon",
             "gemini-4-neon",
             "google/gemini-4-neon",
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
         ] {
             assert!(
                 deployed_rate(id).is_some(),
@@ -805,12 +838,17 @@ mod tests {
         let flash = deployed_rate("glm-5.3-flash").expect("glm flash prices");
         assert!((flash.0 - 0.00015).abs() < f64::EPSILON, "{}", flash.0);
         assert!((flash.1 - 0.0005).abs() < f64::EPSILON, "{}", flash.1);
+        // ...the `gemini-4-neon` thinking levels at that row's rate (#16165)...
+        let neon_medium = deployed_rate("gemini-4-neon-medium").expect("neon medium prices");
+        assert!((neon_medium.0 - 0.003).abs() < f64::EPSILON, "{}", neon_medium.0);
+        assert!((neon_medium.1 - 0.015).abs() < f64::EPSILON, "{}", neon_medium.1);
         // ...and the near-misses the plain substring cascade used to swallow
         // stay unpriced rather than inheriting the nearest listed rate.
         for id in [
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
         ] {
             assert!(
                 deployed_rate(id).is_none(),
