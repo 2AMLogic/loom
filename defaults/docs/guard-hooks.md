@@ -726,10 +726,19 @@ An inline `VAR=x cmd` prefix or a shell-rc export therefore does nothing.
 `loom-daemon guards status [--json] [--repo PATH]` prints each guard category's
 effective value and source (Claude Code `env`, `.loom/config.json`, or default),
 hook wiring in repo and `~/.claude` settings, and a per-rule ask/deny summary of
-`.loom/logs/guard-decisions.log`. It warns (stable headlines) on
-`SHELL-RC-ONLY-ENV`, `REPEATED-ASKS-UNCONFIGURED` (>=3 asks in 7 days with the
-toggle unset; the log has no approval outcome, so ask count is the proxy),
-`DOUBLE-WIRED-HOOK`, and `HIGH-UNRESOLVED-VAR-DENY-RATE`. Ask/deny messages of
+`.loom/logs/guard-decisions.log`. It prints the **session-scratch root** too
+(#16718) — the same effective root and source `loom-daemon scratch dir` and the
+rm-scope carve-out resolve (`LOOM_GUARD_SCRATCH_ROOT` in the settings `env`,
+else `guards.scratchRoot` with its tier file, else the default under `$HOME`),
+and the free space on that volume, measured with `disk_headroom::path_free_gb`
+against the reaper's existing `diskWarnFreeGb` floor. It warns (stable
+headlines) on `SHELL-RC-ONLY-ENV`, `REPEATED-ASKS-UNCONFIGURED` (>=3 asks in 7
+days with the toggle unset; the log has no approval outcome, so ask count is
+the proxy), `DOUBLE-WIRED-HOOK`, `HIGH-UNRESOLVED-VAR-DENY-RATE`,
+`SCRATCH-ROOT-REJECTED` (a root the sanity screen refuses, which leaves the
+carve-out and the helper inert) and `SCRATCH-ROOT-LOW-DISK` (below the floor).
+An unmeasurable volume is reported as unknown and warns nothing: a failed probe
+never reads as a full disk. Ask/deny messages of
 toggleable categories end with a `Toggle:` line naming the env var (set under
 Claude Code settings `env`) and the `.loom/config.json` key; ungated-floor
 denials name no toggle.
@@ -1016,8 +1025,12 @@ read by the deny; the shared-target ask below reads it for the unset case.
 `<repo>/.loom/targets/` (the per-run dir Loom exports, #8370); anything under
 the current worktree; the worktree's own per-worktree dir (#8458: its
 `.loom-cargo-target-dir` marker or `LOOM_WORKTREE_CARGO_TARGET_DIR`), wherever
-it lives; and any path outside the forbidden roots, such as an operator's
-deliberate shared volume. `.loom/target-*` is denied even inside a worktree.
+it lives; the session's own scratch dir — `<scratch-root>/<session-id>`, made
+by `loom-daemon scratch dir` and proven by its ownership marker against the
+`session_id` the hook forwards from its stdin (#16718, see
+[Session-owned scratch directories](#session-owned-scratch-directories-8460));
+and any path outside the forbidden roots, such as an operator's deliberate
+shared volume. `.loom/target-*` is denied even inside a worktree.
 Anything the guard cannot resolve (a variable set in an earlier Bash call, an
 unknown `$( … )`, a single-quoted `$`) is an **allow**: like every guard here,
 ambiguity resolves toward allow, never toward a spurious deny. Prose is not
@@ -1029,7 +1042,9 @@ known gap, on the allow side).
 and the Loom-owned dir to use instead: the run's own `CARGO_TARGET_DIR` when
 the session carries one under `.loom/targets/` (or its per-worktree dir), else
 `CARGO_TARGET_DIR="<worktree>/target"` (or leaving it unset). The decision log
-records it under `loom:cargo-target-dir`.
+records it under `loom:cargo-target-dir`. A target under the session-scratch
+root that could not be admitted also says so, and names the one path shape that
+is (#16718).
 
 **Telemetry.** Every deny also emits a `guard.cargo_target_dir.denied` instant
 span with `loom.role`, `loom.guard.root` (the root by name: `/tmp`,
@@ -1048,8 +1063,10 @@ Resolution, the allowed roots, the toggle read and the span all live in
 denies only on exit 1 plus the `BLOCKED [cargo-target-dir]` prefix; a fork-free
 prefilter keeps the daemon off every command that mentions neither `cargo` nor
 `CARGO_TARGET_DIR`, and a daemon too old to have the verb leaves the rule
-inert. The Codex bridge runs the same hook, so the rule applies to Codex
-workers too.
+inert. It also forwards its own stdin's `session_id` as `LOOM_GUARD_SESSION_ID`
+— an environment variable, never a flag, so a daemon too old to read it still
+sees the call it always saw and the rule does not go inert for a version skew.
+The Codex bridge runs the same hook, so the rule applies to Codex workers too.
 
 The category is **on by default** and sits **above** the ungated floor. The
 bypass for an operator's attended session is the toggle every guard category
@@ -2093,7 +2110,8 @@ outside the repo".
 precedence every other knob in this file uses:
 
 1. **`LOOM_GUARD_SCRATCH_ROOT`** env var (absolute path).
-2. **`.loom/config.json` → `guards.scratchRoot`** (absolute path):
+2. Inside a Git worktree, **`guards.scratchRoot`** from the Loom config tiers
+   (including machine defaults). An example `.loom/config.json` follows.
    ```json
    { "guards": { "scratchRoot": "/mnt/fast-nvme/loom-scratch" } }
    ```
@@ -2146,7 +2164,11 @@ A spoofable ownership check is precisely the failure #8460's acceptance
 criteria name — "another session's private directory must still be refused" —
 so the mechanism whose identity channel the acting session cannot touch is the
 only one that can meet it. **Both were not built**: there is no daemon-side
-remover for this, deliberately.
+remover for this, deliberately. What #16718 added is the other half, a
+daemon-side **creator** — `loom-daemon scratch dir`, the recipe below — and it
+changes nothing about that decision: it creates a directory and its marker and
+never deletes anything, and ownership is still proven at `rm` time from the
+hook's stdin.
 
 **What this does *not* claim to prevent.** A determined session could already
 `mv` an out-of-repo directory into `/tmp` (on the ephemeral allowlist) and
@@ -2155,39 +2177,108 @@ adds no capability. What it *does* do is make the correct, self-cleaning path
 the easy one, and refuse the path-shaped shortcut ("anything under the scratch
 root") that would have made cross-session deletion the *default* behaviour.
 
-**The recipe.** Nothing writes the marker for you: creating the directory and
-the marker is two ordinary commands, both already permitted outside the repo.
+**The recipe: `loom-daemon scratch dir <name>` (#16718).** One command
+creates the session dir, the ownership marker and a named child under it, and
+prints the child's absolute path:
 
 ```bash
-# 1. Read-only: print this session's scratch dir. (Steps 2-4 need the value
-#    spelled out literally — the rm-scope check fails closed on a target that
-#    is an unexpanded variable from the path root down, so copy the printed
-#    path into the commands below rather than passing $D across commands.)
-echo "${LOOM_GUARD_SCRATCH_ROOT:-$HOME/.cache/loom/session-scratch}/$CLAUDE_CODE_SESSION_ID"
+# 1. Create this session's private dir; it prints, e.g.,
+#      /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
+#    The session is $CLAUDE_CODE_SESSION_ID (Claude Code exports it to every
+#    Bash tool call); the root is resolved exactly as this guard resolves it.
+loom-daemon scratch dir cargo-target
 
-# 2. Create it, plus the ownership marker the guard reads.
-mkdir -p /home/you/.cache/loom/session-scratch/<session-id>
-printf 'session=%s\n' '<session-id>' \
-  > /home/you/.cache/loom/session-scratch/<session-id>/.loom-session-scratch
-
-# 3. Build hermetically into it.
-CARGO_TARGET_DIR=/home/you/.cache/loom/session-scratch/<session-id> \
+# 2. Build hermetically into it — the PRINTED path, spelled out literally. The
+#    rm-scope check fails closed on a target that is an unexpanded variable
+#    from the path root down, so copy the printed path into the commands
+#    below as a shell-quoted literal so spaces stay in the path.
+CARGO_TARGET_DIR='/home/you/.cache/loom/session-scratch/<session-id>/cargo-target' \
   cargo test --workspace
 
-# 4. Clean up — admitted by the carve-out, and by nothing else.
-rm -rf /home/you/.cache/loom/session-scratch/<session-id>
+# 3. Clean up once the build has exited — admitted by the carve-out, and by
+#    nothing else.
+rm -rf '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'
 ```
 
-If step 4 is denied anyway, the denial says which of the conditions above is
-unmet: an `rm` target under the scratch root that this session cannot prove it
-owns gets a remediation hint naming the marker requirement, while every other
-out-of-repo denial keeps its existing wording verbatim.
+The helper is idempotent (the same name again returns the same directory, with
+its contents), so a session makes one child per purpose — `cargo-target`,
+`judge-run`, … — and removes only the child it is done with; a sibling under
+another name is untouched. `rm -rf` of the whole session dir is admitted too,
+so do that only when nothing else in this session (another agent sharing its
+id, say) still uses a child under it. The helper refuses, changing nothing
+(exit 1, the reason on stderr, nothing on
+stdout): no `CLAUDE_CODE_SESSION_ID` or an implausible one, a name that is not
+one path segment (`a/b`, `..`, a leading `-`, the marker's own name), a root
+the screen above rejects or whose path cannot be printed as one line of UTF-8,
+a session dir whose marker names another session, or
+a session dir or child that already exists as a symlink or a file.
+
+Creating is harmless, so the helper may read the session id from its caller's
+environment, which a caller can forge: a forged id only produces a directory
+the forger cannot remove. **The build is admitted as well.** `guard-loom-workflow.sh`
+forwards the `session_id` from its own stdin to `loom-daemon cargo-target-dir
+guard` — as `LOOM_GUARD_SESSION_ID`, set from stdin on every call and empty
+when absent, so an ambient value can never stand in — and that verb admits a
+target under `<root>/<that session id>` by the same marker proof (and the same
+no-`..`, no-symlink-tunnel conditions). A private `CARGO_TARGET_DIR` under the
+default root (`~/.cache/...`) is therefore no longer caught by the `~/.cache`
+deny, while a target there that this session cannot prove it owns still is —
+with a hint naming this recipe.
+
+Where the root lives is an operator decision: the default is on the home
+volume, and a machine whose builds belong on another disk sets
+`guards.scratchRoot` or `LOOM_GUARD_SCRATCH_ROOT` to an absolute directory at
+least two levels deep. `loom-daemon guards status` prints the effective root,
+where it came from, and the free space on its volume (see
+[`loom-daemon guards status`](#loom-daemon-guards-status-and-toggle-messages-10434)).
+
+**Parent and subagent sessions.** Ownership is decided per hook invocation, by
+the id on *that* hook's stdin. Whether a Task-tool subagent's hooks carry the
+parent session's id or a distinct one was **not verified** when this helper
+shipped (#16718 was built on a runtime whose hooks carry no `session_id` at
+all), so until someone verifies it live, assume neither can remove the other's
+directory: each session removes what it created, by the id its own hooks
+receive.
+
+If your hook supplies no session identity, build into your worktree's
+`target/` directory. **The fallback, by hand** requires knowing the id your
+hook receives (under Claude Code, `$CLAUDE_CODE_SESSION_ID`). If the helper
+is unavailable and you know that id, use a child name unique to this build.
+If `guards.scratchRoot` supplies the root, substitute that path in step 1.
+
+```bash
+# 1. Print the child path and shell-quote its literal value in the commands below.
+echo "${LOOM_GUARD_SCRATCH_ROOT:-$HOME/.cache/loom/session-scratch}/$CLAUDE_CODE_SESSION_ID/cargo-target"
+
+# 2. Create the child and place the ownership marker in its parent.
+mkdir -p '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'
+printf 'session=%s\n' '<session-id>' \
+  > '/home/you/.cache/loom/session-scratch/<session-id>/.loom-session-scratch'
+
+# 3. Build into the named child.
+CARGO_TARGET_DIR='/home/you/.cache/loom/session-scratch/<session-id>/cargo-target' \
+  cargo test --workspace
+
+# 4. Remove the finished build. Sibling builds keep their directories.
+rm -rf '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'
+```
+
+If the cleanup is denied anyway, the denial says which of the conditions above
+is unmet: an `rm` target under the scratch root that this session cannot prove
+it owns gets a remediation hint naming the marker requirement, while every
+other out-of-repo denial keeps its existing wording verbatim.
 
 Covered by `tests/hooks/test-guard-destructive-session-scratch.sh` (41
 assertions — the admit cases, plus every way the ownership proof can fail:
 peer sessions, the root itself, `..` traversal, symlinked session dirs,
 symlinked/missing/malformed/mis-named markers, absent and implausible session
-ids, and each rejected root shape).
+ids, and each rejected root shape), by the `session_scratch` unit tests (the
+helper's refusals, the root resolution and screen, the marker read), and by
+`loom-daemon/tests/session_scratch_hook.rs`, which runs the helper, the Cargo
+hook and the deletion hook **together**: a real `cargo build` into the printed
+path, the cleanup by that literal path, a sibling that survives it, and the
+peer-session and unmarked-directory refusals — under the default root, an env
+root and a config-tier root.
 
 ### Force-Op Branch Scope Guard (`guards.forceScope` / `LOOM_FORCE_SCOPE`)
 
