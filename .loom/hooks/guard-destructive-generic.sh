@@ -12090,6 +12090,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 while (sw_pending > 0 && sw_depth > 0) {
                     curcwd = sw_stack[sw_depth]
                     pd_poisoned = sw_poisoned[sw_depth]
+                    # The child pushd/popd edits die with it: put the whole
+                    # parent tracked stack back, depth and entries (a child popd
+                    # then pushd overwrites an entry the parent still owns).
+                    pd_depth = sw_pdd[sw_depth]
+                    for (_k = 1; _k <= pd_depth; _k++) pd_stack[_k] = sw_pds[sw_depth, _k]
                     sw_depth--; sw_pending--
                 }
                 sw_pending = 0
@@ -12099,6 +12104,8 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
                 sw_poisoned[sw_depth] = pd_poisoned
+                sw_pdd[sw_depth] = pd_depth
+                for (_k = 1; _k <= pd_depth; _k++) sw_pds[sw_depth, _k] = pd_stack[_k]
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
