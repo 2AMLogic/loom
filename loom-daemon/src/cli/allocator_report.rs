@@ -50,6 +50,15 @@ const GAP_INTERVALS: u64 = 3;
 const SECS_PER_HOUR: f64 = 3600.0;
 const MIB: f64 = 1_048_576.0;
 
+/// A tolerance must be a finite number: `NaN` would make every comparison
+/// against it false and certify any capture.
+fn finite_tolerance(raw: &str) -> Result<f64, String> {
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
+        _ => Err(format!("{raw:?} is not a finite, non-negative number of MiB")),
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct AllocatorReportArgs {
     /// `allocator-probe` TSV file to summarise (`-` reads stdin).
@@ -57,7 +66,7 @@ pub(crate) struct AllocatorReportArgs {
 
     /// Tolerance in MiB between the last and the first post-warm-up bucket's
     /// RSS median (#16591 proposes 300).
-    #[arg(long, default_value_t = 300.0)]
+    #[arg(long, default_value_t = 300.0, value_parser = finite_tolerance)]
     tolerance_mib: f64,
 
     /// Warm-up after the daemon's start, in seconds: those samples are counted
@@ -162,7 +171,9 @@ struct Bucket {
     rss_median: f64,
     rss_peak: f64,
     pss_median: Option<f64>,
+    pss_peak: Option<f64>,
     anon_median: f64,
+    anon_peak: f64,
     jemalloc_medians: [Option<f64>; 4],
     /// Median of anonymous memory minus jemalloc's resident bytes over the
     /// samples that carry both: stack, mapping and allocator bytes jemalloc
@@ -190,6 +201,11 @@ struct Report {
     interval_secs: Option<u64>,
     gaps: usize,
     longest_gap_secs: u64,
+    /// First to last post-warm-up sample, plus one interval.
+    post_span_secs: u64,
+    /// Gaps longer than [`GAP_INTERVALS`] intervals among post-warm-up samples.
+    post_gaps: usize,
+    post_longest_gap_secs: u64,
     skipped_rows: usize,
     /// Set when the probe did not close the window with `# done`.
     incomplete_reason: Option<String>,
@@ -334,7 +350,7 @@ fn number(field: &str) -> Option<f64> {
     if field == "NA" {
         None
     } else {
-        field.parse().ok()
+        field.parse().ok().filter(|v: &f64| v.is_finite())
     }
 }
 
@@ -496,7 +512,12 @@ fn buckets(
                 rss_median: median(&rss),
                 rss_peak: rss.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                 pss_median: median_opt(&pick(&group, |s| s.pss)),
+                pss_peak: pick(&group, |s| s.pss).into_iter().reduce(f64::max),
                 anon_median: median(&pick(&group, |s| Some(s.anon))),
+                anon_peak: group
+                    .iter()
+                    .map(|s| s.anon)
+                    .fold(f64::NEG_INFINITY, f64::max),
                 jemalloc_medians: std::array::from_fn(|i| {
                     median_opt(&pick(&group, |s| s.jemalloc[i]))
                 }),
@@ -537,7 +558,7 @@ fn build_report(
         (Some(a), Some(b)) => (b - a).max(0) as u64 + interval_secs.unwrap_or(0),
         _ => 0,
     };
-    let (gaps, longest_gap_secs) = gaps(samples, interval_secs);
+    let (gap_count, longest_gap_secs) = gaps(samples, interval_secs);
     let started_ts = daemon_started.map(|t| t.timestamp());
     let warmup_end = started_ts.map(|t| t + opts.warmup_secs as i64);
     let age = |s: &Sample| started_ts.map(|t| s.epoch - t);
@@ -569,6 +590,12 @@ fn build_report(
         .iter()
         .filter(|s| s.jemalloc.iter().all(Option::is_some))
         .count();
+    let post_owned: Vec<Sample> = post.iter().map(|s| **s).collect();
+    let (post_gaps, post_longest_gap_secs) = gaps(&post_owned, interval_secs);
+    let post_span_secs = match (post.first(), post.last()) {
+        (Some(a), Some(b)) => (b.epoch - a.epoch).max(0) as u64 + interval_secs.unwrap_or(0),
+        _ => 0,
+    };
     let buckets = buckets(&post, origin, interval_secs, opts);
     let counting: Vec<&Bucket> = buckets.iter().filter(|b| b.counting).collect();
     let net_rss_mib = counting
@@ -589,8 +616,11 @@ fn build_report(
         last_epoch,
         span_secs,
         interval_secs,
-        gaps,
+        gaps: gap_count,
         longest_gap_secs,
+        post_span_secs,
+        post_gaps,
+        post_longest_gap_secs,
         skipped_rows: capture.skipped_rows,
         incomplete_reason: incomplete_reason(capture),
         warmup_secs: opts.warmup_secs,
@@ -619,10 +649,23 @@ fn decide(report: &Report, opts: &Options) -> Verdict {
                 .to_owned(),
         );
     }
-    if report.span_secs < opts.min_duration_secs {
+    if report.interval_secs.is_none() {
+        return Verdict::Inconclusive(
+            "the sampling cadence is unknown (no positive `# interval_secs=`), so coverage and \
+             gaps cannot be judged"
+                .to_owned(),
+        );
+    }
+    if report.post_span_secs < opts.min_duration_secs {
         return Verdict::Inconclusive(format!(
-            "the window spans {} s, shorter than the {} s required",
-            report.span_secs, opts.min_duration_secs
+            "the post-warm-up window spans {} s, shorter than the {} s required",
+            report.post_span_secs, opts.min_duration_secs
+        ));
+    }
+    if report.post_gaps > 0 {
+        return Verdict::Inconclusive(format!(
+            "the post-warm-up samples are not continuous: {} gap(s), the longest {} s",
+            report.post_gaps, report.post_longest_gap_secs
         ));
     }
     let counting = report.buckets.iter().filter(|b| b.counting).count();
@@ -633,7 +676,13 @@ fn decide(report: &Report, opts: &Options) -> Verdict {
             (MIN_BUCKET_COVERAGE * 100.0) as u64
         ));
     }
-    if report.net_rss_mib.unwrap_or(0.0) > opts.tolerance_mib {
+    let Some(net) = report.net_rss_mib.filter(|n| n.is_finite()) else {
+        return Verdict::Inconclusive("the RSS change could not be measured".to_owned());
+    };
+    if !opts.tolerance_mib.is_finite() {
+        return Verdict::Inconclusive("the tolerance is not a finite number".to_owned());
+    }
+    if net > opts.tolerance_mib {
         Verdict::ToleranceExceeded
     } else {
         Verdict::WithinTolerance
@@ -725,7 +774,7 @@ fn render(out: &mut String, report: &Report, verdict: &Verdict) {
         );
         let _ = writeln!(
             out,
-            "  {:>3} {:>9} {:>9} {:>7} {:>8}  {:>9} {:>9} {:>9} {:>9}  {:>9} {:>9} {:>9} {:>9}  {:>9}  counting",
+            "  {:>3} {:>9} {:>9} {:>7} {:>8}  {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}  {:>9} {:>9} {:>9} {:>9}  {:>9}  counting",
             "#",
             "age_from",
             "age_to",
@@ -734,7 +783,9 @@ fn render(out: &mut String, report: &Report, verdict: &Verdict) {
             "rss_med",
             "rss_peak",
             "pss_med",
+            "pss_peak",
             "anon_med",
+            "anon_peak",
             "alloc",
             "active",
             "resident",
@@ -744,7 +795,7 @@ fn render(out: &mut String, report: &Report, verdict: &Verdict) {
         for b in &report.buckets {
             let _ = writeln!(
                 out,
-                "  {:>3} {:>9} {:>9} {:>7} {:>7.0}%  {:>9} {:>9} {:>9} {:>9}  {:>9} {:>9} {:>9} {:>9}  {:>9}  {}",
+                "  {:>3} {:>9} {:>9} {:>7} {:>7.0}%  {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}  {:>9} {:>9} {:>9} {:>9}  {:>9}  {}",
                 b.index,
                 age_from_secs + b.index as i64 * report.bucket_secs as i64,
                 age_from_secs + (b.index + 1) as i64 * report.bucket_secs as i64,
@@ -753,7 +804,9 @@ fn render(out: &mut String, report: &Report, verdict: &Verdict) {
                 mib(Some(b.rss_median)),
                 mib(Some(b.rss_peak)),
                 mib(b.pss_median),
+                mib(b.pss_peak),
                 mib(Some(b.anon_median)),
+                mib(Some(b.anon_peak)),
                 mib(b.jemalloc_medians[0]),
                 mib(b.jemalloc_medians[1]),
                 mib(b.jemalloc_medians[JEMALLOC_RESIDENT]),
@@ -952,6 +1005,68 @@ mod tests {
         assert_eq!(report.warmup_samples, 361, "every sample is younger than the warm-up");
         assert!(report.buckets.is_empty());
         assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("shorter")));
+    }
+
+    #[test]
+    fn six_hours_including_warmup_is_not_six_post_warmup_hours() {
+        // Age 0 to 6 h: five post-warm-up hours.
+        let text = probe(T0, Some(T0), 5, 4320, "# done rows=4320\n", flat);
+        let capture = parse_tsv(&text).unwrap();
+        let (report, verdict) = summarise(&capture, None, None, &opts());
+        assert!(report.post_span_secs < 21600, "{}", report.post_span_secs);
+        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("post-warm-up")));
+    }
+
+    #[test]
+    fn a_gap_in_the_post_warmup_samples_cannot_decide() {
+        let mut capture = seven_hours(flat);
+        // Keep only daemon ages 0-2 h and 6-7 h.
+        capture.samples.retain(|s| {
+            let age = s.epoch - T0;
+            age < 2 * 3600 || age >= 6 * 3600
+        });
+        capture.meta.done = Some(capture.samples.len() as u64);
+        let (report, verdict) = summarise(&capture, None, None, &opts());
+        assert!(report.post_gaps > 0);
+        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("not continuous")));
+    }
+
+    #[test]
+    fn an_unknown_cadence_cannot_decide() {
+        let mut capture = seven_hours(flat);
+        capture.meta.interval_secs = None;
+        let (_, verdict) = summarise(&capture, None, None, &opts());
+        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("cadence")));
+        capture.meta.interval_secs = Some(0);
+        let (_, verdict) = summarise(&capture, None, None, &opts());
+        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("cadence")));
+        // Two rows six hours apart with no cadence.
+        capture.meta.interval_secs = None;
+        capture.samples = vec![capture.samples[0], capture.samples[0]];
+        capture.samples[1].epoch += 6 * 3600 + 3600;
+        capture.meta.done = Some(2);
+        let (_, verdict) = summarise(&capture, None, None, &opts());
+        assert!(matches!(verdict, Verdict::Inconclusive(_)));
+    }
+
+    #[test]
+    fn non_finite_values_are_never_accepted() {
+        assert!(finite_tolerance("NaN").is_err());
+        assert!(finite_tolerance("inf").is_err());
+        assert!(finite_tolerance("-1").is_err());
+        assert_eq!(finite_tolerance("300"), Ok(300.0));
+        assert_eq!(number("NaN"), None);
+        assert_eq!(number("inf"), None);
+
+        let text = probe(T0 + 600, Some(T0), 5, 5041, "# done rows=5041\n", flat);
+        let mut capture = parse_tsv(&text).unwrap();
+        capture.samples.last_mut().unwrap().rss = f64::NAN;
+        let tail = (capture.samples.len() - 720)..capture.samples.len();
+        for s in &mut capture.samples[tail] {
+            s.rss = f64::NAN;
+        }
+        let (_, verdict) = summarise(&capture, None, None, &opts());
+        assert!(matches!(verdict, Verdict::Inconclusive(_)), "{verdict:?}");
     }
 
     #[test]
