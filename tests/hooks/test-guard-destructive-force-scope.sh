@@ -944,6 +944,64 @@ assert_ask_reason_matches "#6077: cd back into the main (protected) root and res
 
 rm -rf "$FORCE_6077_REPO"
 
+# ---- #16911: an assignment word whose unquoted $( … ) holds a space ----
+#
+# match_assignword() ended `X=$(basename $F)` at the space inside the
+# substitution, so the remainder began with `$F)` and the `git` command word
+# after it was never a command word to parse_force_ops(). The word is now
+# measured whole. The old view is still scanned where the two disagree: it is
+# what sees a `git` behind an environment prefix inside the substitution.
+#
+# Fixture = the issue's: a main checkout on its default branch with a linked
+# `.loom-managed` worktree, the guard running with cwd = the worktree. On
+# origin/main @ b3902adb2 every row marked "was ALLOW" allowed and the
+# control rows already asked.
+FORCE_16911_REPO=$(mktemp -d 2>/dev/null)
+FORCE_16911_REPO=$(cd "$FORCE_16911_REPO" && pwd -P)
+git -C "$FORCE_16911_REPO" init -q >/dev/null 2>&1
+git -C "$FORCE_16911_REPO" -c user.email=loom@test -c user.name=loom \
+    commit -q --allow-empty -m init >/dev/null 2>&1
+mkdir -p "$FORCE_16911_REPO/.loom/worktrees"
+git -C "$FORCE_16911_REPO" worktree add -q "$FORCE_16911_REPO/.loom/worktrees/issue-1" \
+    -b feature/issue-1 >/dev/null 2>&1
+: > "$FORCE_16911_REPO/.loom/worktrees/issue-1/.loom-managed"
+FORCE_16911_WT="$FORCE_16911_REPO/.loom/worktrees/issue-1"
+FORCE_16911_MAIN_RE=$(printf '%s' "$FORCE_16911_REPO" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# (1) The issue's force-op reproduction under the default scope, and its
+# spellings (all were ALLOW).
+assert_ask_reason_matches "force-op (#16911, was ALLOW): X=\$(basename \$F) git -C \"MAIN\" reset --hard HEAD asks and names the checkout" \
+    "X=\$(basename \$F) git -C \"$FORCE_16911_REPO\" reset --hard HEAD" \
+    "git -C \"$FORCE_16911_MAIN_RE\" reset --hard HEAD" \
+    "$FORCE_16911_WT"
+assert_ask_reason_matches "force-op (#16911, was ALLOW): the backtick spelling X=\`basename \$F\` git -C \"MAIN\" push --force origin HEAD asks and names the checkout" \
+    "X=\`basename \$F\` git -C \"$FORCE_16911_REPO\" push --force origin HEAD" \
+    "git -C \"$FORCE_16911_MAIN_RE\" push --force origin HEAD" \
+    "$FORCE_16911_WT"
+assert_ask "force-op (#16911, was ALLOW): the cut-short word before the bare form, X=\$(basename \$F) git reset --hard HEAD, asks from the main checkout" \
+    "X=\$(basename \$F) git reset --hard HEAD" "$FORCE_16911_REPO"
+
+# (2) Controls: the bare form asks, and so does the `git` behind an
+# environment prefix inside the substitution, which only the old view sees.
+assert_ask "force-op (#16911 control): git -C \"MAIN\" reset --hard HEAD asks" \
+    "git -C \"$FORCE_16911_REPO\" reset --hard HEAD" "$FORCE_16911_WT"
+assert_ask "force-op (#16911 control): X=\$(FOO=1 git -C \"MAIN\" reset --hard HEAD) still asks" \
+    "X=\$(FOO=1 git -C \"$FORCE_16911_REPO\" reset --hard HEAD)" "$FORCE_16911_WT"
+
+# (3) protected scope: the prefixed op is judged like the bare one.
+assert_ask_env "force-op (#16911, protected, was ALLOW): the prefixed reset --hard on the main checkout asks as a protected-branch force op" \
+    "LOOM_FORCE_SCOPE=protected" "X=\$(basename \$F) git -C \"$FORCE_16911_REPO\" reset --hard HEAD" "$FORCE_16911_WT"
+assert_allow_env "force-op (#16911, protected): the prefixed reset --hard on the worktree own branch allows" \
+    "LOOM_FORCE_SCOPE=protected" "X=\$(basename \$F) git -C \"$FORCE_16911_WT\" reset --hard origin/feature/issue-1" "$FORCE_16911_WT"
+
+# (4) No new ask: a prefixed command that is not a force op.
+assert_allow "force-op (#16911): X=\$(basename \$F) git status allows" \
+    "X=\$(basename \$F) git status" "$FORCE_16911_WT"
+assert_allow "force-op (#16911): X=\"\$(basename \$F)\" git -C \"MAIN\" rev-parse HEAD allows" \
+    "X=\"\$(basename \$F)\" git -C \"$FORCE_16911_REPO\" rev-parse HEAD" "$FORCE_16911_WT"
+
+rm -rf "$FORCE_16911_REPO"
+
 # Clean up force-scope temp repos.
 for _force_dir in "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
     "$FORCE_PROT_DETACHED" "$FORCE_OFF_REPO" "$FORCE_BAD_REPO" "$FORCE_BOGUS_REPO"; do
