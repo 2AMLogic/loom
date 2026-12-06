@@ -9558,10 +9558,12 @@ fi
 #
 # HEREDOC-AWARE as of #16910 (mask_comment(), header above): a quote inside a
 # heredoc body no longer decides whether a `#` on a later line is a comment.
-# That takes heredoc_delim_at(), which lives in _MASKHEREDOC_AWK, so a
-# command that contains `<<` as well runs the same program with that snippet
-# prepended, through _run_awk_prog (too long for one argv string). A command
-# without `<<` runs exactly what it ran before.
+# That takes heredoc_delim_at(), which lives in _MASKHEREDOC_AWK, so the
+# program now carries that snippet too and goes through _run_awk_prog (the
+# two together are too long for one argv string). The snippet is prepended
+# for every `#`-bearing command, not only one with `<<`: mawk refuses a
+# program that names a function it never defines before running a line of
+# it, which here would be BLOCKED [masker-failed] on every such command.
 #
 # QUOTE-AWARE as of #6252 (mask_comment(), defined above with the other
 # quote-state walkers): a `#` found while inside a single- or double-quoted
@@ -9582,15 +9584,9 @@ fi
 # =============================================================================
 # scan-contract: COMMAND_NO_COMMENT=deny-safe from=COMMAND
 if [[ "$COMMAND" == *"#"* ]]; then
-    if [[ "$COMMAND" == *"<<"* ]]; then
-        COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_MASKCOMMENT_AWK"'
-        { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { printf "%s", mask_comment(buf) }') || _mask_failed mask_comment "$?"
-    else
-        COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_MASKCOMMENT_AWK"'
-        { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { printf "%s", mask_comment(buf) }') || _mask_failed mask_comment "$?"
-    fi
+    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_MASKCOMMENT_AWK"'
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END { printf "%s", mask_comment(buf) }') || _mask_failed mask_comment "$?"
 else
     COMMAND_NO_COMMENT="$COMMAND"
 fi
