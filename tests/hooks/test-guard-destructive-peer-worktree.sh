@@ -316,6 +316,12 @@ assert_ask_tag() {
 assert_ask_tag stash-scope:unknown-cwd 'c$()d /tmp && git stash drop' "$PEER_WT1"
 assert_ask_tag stash-scope:main-checkout "c''d $PEER_REPO && git stash drop" "$PEER_WT1"
 LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'c$()d /tmp && git push --force origin HEAD' "$PEER_WT1"
+# #16989: a pushd / popd behind a control-flow prefix word is unknown to the
+# same recognizer, so the trackers that do not model the directory stack
+# (repo#601) fail closed on it alike. Before #16989 neither tracker saw the
+# word: the stash drop asked as a worktree collision and the push was allowed.
+assert_ask_tag stash-scope:unknown-cwd 'time pushd /tmp; git stash drop' "$PEER_WT1"
+LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'if true; then pushd /tmp; fi; git push --force origin HEAD' "$PEER_WT1"
 
 echo -e "${YELLOW}--- repo#600 review: redirections of a cd command, quoted newlines ---${NC}"
 # A cd command own redirections open in the directory it STARTS in, so they are
