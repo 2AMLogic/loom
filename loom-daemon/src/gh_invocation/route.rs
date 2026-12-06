@@ -19,9 +19,8 @@
 //! The vocabulary and the matching rules are gh-shim's (2AMLogic/2am
 //! `infra/ops/internal/ghquota/args.go`, runbook `github-quota.md`
 //! §"Route, resource and target"), so the two sources join on `route`. The
-//! content boundary is also gh-shim's: every value is one of this file's
-//! constants. No path segment, query string, body, header or flag value is
-//! ever returned.
+//! content boundary is also gh-shim's: every span attribute is one of this
+//! file's constants. Raw endpoints and flag values stay inside the process.
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -44,7 +43,9 @@ pub const COMMAND_OTHER: &str = "other";
 
 #[path = "route_table.rs"]
 mod table;
-use table::{GROUPS, LEAVES, METHODS, ROUTE_TABLE, VALUE_FLAGS, VERBS};
+use table::{
+    API_BOOL_FLAGS, API_VALUE_FLAGS, GROUPS, LEAVES, METHODS, ROUTE_TABLE, VALUE_FLAGS, VERBS,
+};
 
 /// What a span records about the endpoint (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,9 +71,9 @@ impl RouteFacts {
     }
 }
 
-struct Flag<'a> {
-    name: Cow<'a, str>,
-    value: Option<&'a str>,
+pub(super) struct Flag<'a> {
+    pub(super) name: Cow<'a, str>,
+    pub(super) value: Option<&'a str>,
 }
 
 const API_FIELD_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field"];
@@ -83,6 +84,17 @@ const API_FIELD_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field"];
 /// is `-i -X POST`, pflag's rule); a cluster is walked so a flag bundled
 /// behind the valueless `-i` is never lost (#16076).
 fn split(args: &[impl AsRef<str>]) -> (Vec<&str>, Vec<Flag<'_>>) {
+    // Boolean shorthands outside the shim's cross-command VALUE_FLAGS table.
+    split_with(args, VALUE_FLAGS, &["-h", "-i", "-v", "-y"])
+}
+
+/// Only known boolean shorthands can introduce another flag in a cluster.
+/// An unrecognized shorthand may have a value glued to it.
+pub(super) fn split_with<'a>(
+    args: &'a [impl AsRef<str>],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+) -> (Vec<&'a str>, Vec<Flag<'a>>) {
     let mut pos = Vec::new();
     let mut flags = Vec::new();
     let mut i = 0;
@@ -98,15 +110,12 @@ fn split(args: &[impl AsRef<str>]) -> (Vec<&str>, Vec<Flag<'_>>) {
             continue;
         }
         if tok.starts_with("--") {
-            let name = tok.split_once('=').map_or(tok, |(n, _)| n);
-            let mut value = None;
-            if VALUE_FLAGS.contains(&name) {
-                if let Some((_, v)) = tok.split_once('=') {
-                    value = Some(v);
-                } else if i < args.len() {
-                    value = Some(args[i].as_ref());
-                    i += 1;
-                }
+            let (name, mut value) = tok
+                .split_once('=')
+                .map_or((tok, None), |(n, v)| (n, Some(v)));
+            if value.is_none() && value_flags.contains(&name) && i < args.len() {
+                value = Some(args[i].as_ref());
+                i += 1;
             }
             flags.push(Flag {
                 name: Cow::Borrowed(name),
@@ -132,7 +141,7 @@ fn split(args: &[impl AsRef<str>]) -> (Vec<&str>, Vec<Flag<'_>>) {
             };
             let tail = &tok[at + 1..];
             let mut value = None;
-            if VALUE_FLAGS.contains(&name.as_ref()) {
+            if value_flags.contains(&name.as_ref()) {
                 if !tail.is_empty() {
                     value = Some(tail.strip_prefix('=').unwrap_or(tail));
                 } else if i < args.len() {
@@ -151,7 +160,11 @@ fn split(args: &[impl AsRef<str>]) -> (Vec<&str>, Vec<Flag<'_>>) {
                 });
                 break;
             }
+            let continues_cluster = bool_flags.contains(&name.as_ref());
             flags.push(Flag { name, value: None });
+            if !continues_cluster {
+                break;
+            }
             at += 1;
         }
     }
@@ -217,19 +230,56 @@ fn api_method(flags: &[Flag<'_>]) -> &'static str {
     }
 }
 
-/// The parts of `gh api` argv needed to check its declared access intent.
+/// Request details for routing, call accounting and checking declared access intent.
 pub(crate) struct ApiRequest<'a> {
+    pub(super) endpoint: Option<&'a str>,
+    pub(super) hostname: Option<&'a str>,
+    pub(super) include: bool,
+    /// Reader credentials are for github.com. A missing host is ambiguous too.
+    pub(super) has_foreign_hostname: bool,
     pub(crate) method: &'static str,
     pub(crate) graphql: bool,
     pub(crate) query: Option<&'a str>,
 }
 
 /// Parse the same option forms as the facade's route and method telemetry.
-pub(crate) fn api_request<'a>(args: &'a [&'a str]) -> ApiRequest<'a> {
-    let (pos, flags) = split(args);
-    let graphql = pos
-        .first()
-        .and_then(|endpoint| endpoint_segments(endpoint))
+pub(crate) fn api_request(args: &[impl AsRef<str>]) -> ApiRequest<'_> {
+    let (pos, flags) = split_with(args, API_VALUE_FLAGS, API_BOOL_FLAGS);
+    request_from_parts(pos.first().copied(), &flags)
+}
+
+/// Recognize `api` in a full gh argv. If options precede the command, they
+/// must belong to `gh api`: in `--repo api pr diff`, `api` is a flag value.
+pub(super) fn api_invocation(args: &[impl AsRef<str>]) -> Option<ApiRequest<'_>> {
+    let (first, rest) = args.split_first()?;
+    match first.as_ref() {
+        "api" => Some(api_request(rest)),
+        opt if opt != "--" && opt.starts_with('-') => {
+            let (pos, flags) = split_with(args, API_VALUE_FLAGS, API_BOOL_FLAGS);
+            let ["api", rest @ ..] = pos.as_slice() else {
+                return None;
+            };
+            if flags.iter().any(|f| {
+                !API_VALUE_FLAGS.contains(&f.name.as_ref())
+                    && !API_BOOL_FLAGS.contains(&f.name.as_ref())
+            }) {
+                return None;
+            }
+            Some(request_from_parts(rest.first().copied(), &flags))
+        }
+        _ => None,
+    }
+}
+
+fn request_from_parts<'a>(endpoint: Option<&'a str>, flags: &[Flag<'a>]) -> ApiRequest<'a> {
+    let mut hosts = flags.iter().filter(|f| f.name == "--hostname");
+    let hostname = hosts.clone().next_back().and_then(|f| f.value);
+    let has_foreign_hostname = hosts.any(|f| {
+        f.value
+            .is_none_or(|h| !h.eq_ignore_ascii_case("github.com"))
+    });
+    let graphql = endpoint
+        .and_then(endpoint_segments)
         .is_some_and(|segments| segments == ["graphql"]);
     let query = flags
         .iter()
@@ -237,7 +287,16 @@ pub(crate) fn api_request<'a>(args: &'a [&'a str]) -> ApiRequest<'a> {
         .filter_map(|flag| flag.value?.strip_prefix("query="))
         .next_back();
     ApiRequest {
-        method: api_method(&flags),
+        endpoint,
+        hostname,
+        include: flags
+            .iter()
+            .rfind(|f| matches!(f.name.as_ref(), "-i" | "--include"))
+            .is_some_and(|f| {
+                matches!(f.value, None | Some("1" | "t" | "T" | "TRUE" | "true" | "True"))
+            }),
+        has_foreign_hostname,
+        method: api_method(flags),
         graphql,
         query,
     }

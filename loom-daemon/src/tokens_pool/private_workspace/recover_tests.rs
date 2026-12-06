@@ -3479,6 +3479,7 @@ fn a_broker_required_champion_reserves_only_host_seats() {
             &config,
             role,
             &crate::types::SweepKind::Step { item: 7, role },
+            None,
         )
     };
     // The same healthy private seat can serve this role in direct mode.
@@ -3573,6 +3574,7 @@ fn concurrent_judge_draws_share_one_idle_seat() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -3901,6 +3903,7 @@ fn builder_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -4161,7 +4164,7 @@ fn builder_pool_recovery_backs_off_busy_seats_and_excludes_exhausted_accounts() 
     let role = StepRole::Builder;
     let item = 8715;
     let kind = crate::types::SweepKind::Step { item, role };
-    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind)
+    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind, None)
         .err()
         .unwrap();
     assert_eq!(refusal.reason, "pool_exhausted", "{refusal}");
@@ -4422,6 +4425,7 @@ fn judge_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )
@@ -4953,6 +4957,7 @@ fn a_judge_draw_on_a_workspace_without_a_writer_keeps_its_earlier_path() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
+                    escalation: None,
                 },
                 &mut preparer,
             )

@@ -148,12 +148,12 @@ fn the_ladder_and_the_red_fix_marker_are_read_from_bodies() {
         .unwrap()
         .with_timezone(&Utc);
     let now = next - chrono::Duration::minutes(30);
-    let due = ladder_due(&rows, now);
+    let due = ladder_due(&rows, now, &HashMap::new());
     assert_eq!(due.len(), 1);
     assert_eq!((due[0].0, due[0].1, due[0].2), (70, StepRole::ChampionMerge, next));
     // #12513: four days out is past rung 1's 1 h, a pre-#12513 marker: due now.
     let early = next - chrono::Duration::days(4);
-    assert_eq!(ladder_due(&rows, early)[0].2, early);
+    assert_eq!(ladder_due(&rows, early, &HashMap::new())[0].2, early);
     assert!(has_red_fix_marker(Some("text\n<!-- loom:main-red-fix -->\n")));
     assert!(!has_red_fix_marker(Some("quoting <!-- loom:main-red-fix --> inline")));
 }
@@ -187,11 +187,327 @@ fn ladder_state_reads_rung_and_next_for_both_artifacts() {
         ),
     ];
     let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-    let state = ladder_state(&rows, t(pr_next) - chrono::Duration::minutes(30));
+    let state = ladder_state(&rows, t(pr_next) - chrono::Duration::minutes(30), &HashMap::new());
     assert_eq!((state[&70].rung, state[&70].next), (2, t(pr_next)));
     assert_eq!((state[&71].rung, state[&71].next), (3, t(issue_next)));
     assert!(!state.contains_key(&72));
     assert!(!state.contains_key(&73));
+}
+
+// ---------------------------------------- the ladder's head scope (#16798)
+
+mod ladder_head_scope {
+    use super::*;
+    use crate::step_dispatch::item_draw::{weigh, Exclusion, ItemWeights, WeighContext, Weighing};
+    use crate::step_dispatch::outcome_ledger::StepCooldowns;
+    use crate::step_dispatch::reeval_ladder::{render, Reeval};
+
+    /// A merge-risk hold at `bdd091e26`, approved again
+    /// at `79219f91a` (2026-12-04 04:26Z) and released by the operator.
+    const KLT_PR: u32 = 7943;
+    const KLT_HELD_AT: &str = "bdd091e260b59ff9a246355cb44eaf24b40d2908";
+    const KLT_HEAD: &str = "79219f91aa6cc9b41d3bb79a619789a655248539";
+    /// A critical-file hold at `d18b493db`, approved again at
+    /// `a997bad5b` (2026-12-04 04:38Z) and released by the operator.
+    const UI_PR: u32 = 7362;
+    const UI_HELD_AT: &str = "d18b493db892c36428e24a63106c0f28e3af4867";
+    const UI_HEAD: &str = "a997bad5b1dd0aff89ab2f5b064ee26b376ea532";
+
+    fn t(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    /// When the incident was read: both rungs hours off, and no Champion
+    /// step dispatched for either PR since its hold was posted.
+    fn incident() -> DateTime<Utc> {
+        t("2026-12-04T18:00:00Z")
+    }
+
+    /// The trusted comments of a PR whose hold stands by its notice while
+    /// the operator took `loom:blocked` off: the notice at the older head,
+    /// then the operator's release and the approval at the new head.
+    fn trusted(bodies: &[String]) -> TrustedComments {
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            None,
+            Vec::new(),
+        );
+        TrustedComments::filtered(
+            &policy,
+            bodies
+                .iter()
+                .map(|b| {
+                    serde_json::json!({"body": b, "user": {"login": "rjwalters", "type": "User"},
+                        "author_association": "OWNER"})
+                })
+                .collect(),
+        )
+    }
+
+    /// A held PR's row as `park-record apply` and the last `held` step left
+    /// it: the hold's reason-only park record, then the rung that step wrote
+    /// against `held_at`, due at `next`.
+    fn held(
+        number: u32,
+        labels: &[&str],
+        reason: &str,
+        rung: u32,
+        next: &str,
+        held_at: &str,
+    ) -> RestIssue {
+        let park = crate::park_record::render_park(
+            &[],
+            Some(crate::champion_hold::HOLD_BY),
+            Some("2026-12-03T10:08:27Z"),
+            Some(reason),
+        );
+        let record = Reeval {
+            step: StepRole::ChampionMerge,
+            rung,
+            next: t(next),
+            head: Some(held_at.to_string()),
+        };
+        row(number, labels, &format!("A change.\n\n{park}\n\n{}", render(&record)), true)
+    }
+
+    fn heads(pairs: &[(u32, &str)]) -> HashMap<u32, String> {
+        pairs.iter().map(|(pr, h)| (*pr, h.to_string())).collect()
+    }
+
+    /// The gate as the driver runs it for a listed workspace: the ladder's
+    /// due times into the draw's cooldowns, then `weigh`. Nothing here reads
+    /// the merge mode: a rung holds a PR alike in direct and queue mode, and
+    /// only in queue mode is Champion the sole route to a merge.
+    fn gate(
+        rows: &[RestIssue],
+        markers: &HashMap<u32, PullMarkers>,
+        heads: &HashMap<u32, String>,
+    ) -> Weighing {
+        let pulls = rows
+            .iter()
+            .filter(|r| r.is_pull_request)
+            .map(|r| pull_from_row(r, markers.get(&r.number).cloned().unwrap_or_default()))
+            .collect();
+        let items = step_item::classify(&build_inputs(
+            rows,
+            pulls,
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ));
+        assert!(
+            items
+                .iter()
+                .all(|i| i.verdict == Verdict::Step(Step::ChampionMerge)),
+            "`loom:pr` without `loom:blocked` is a merge step, whatever stands in its comments"
+        );
+        let inputs = draw_inputs(items, rows, |_, _| None);
+        let mut cooldowns = StepCooldowns::default();
+        for (item, role, until) in ladder_due(rows, incident(), heads) {
+            cooldowns.insert(item, role, until);
+        }
+        weigh(
+            &inputs,
+            &WeighContext {
+                now: incident(),
+                build_backoff_engaged: false,
+                pool_exhausted_roles: BTreeSet::new(),
+                parked_roles: BTreeSet::new(),
+                host_id: "host-a".into(),
+                workspace_idx: 0,
+                cooldowns,
+            },
+            &ItemWeights::default(),
+        )
+    }
+
+    /// #16798: both PRs the incident was found on, with the markers they
+    /// carried on 2026-12-04. Each hold stands by its notice at an older
+    /// head, `loom:blocked` is absent, `loom:pr` is kept, and the head has
+    /// moved and been approved again. The rung each last `held` step wrote
+    /// said "not before" 16 and 5 h away, and nothing told it the head had
+    /// moved: no Champion step was dispatched for either PR for over 12 h.
+    #[test]
+    fn a_rung_written_at_another_head_does_not_hold_the_pr() {
+        let klt = vec![
+            format!(
+                "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={KLT_HELD_AT} auth=4f53cda18c2baa0c -->\n**Champion is keeping the N-well compatibility hold on the approved commit** `bdd091e260b5`."
+            ),
+            "**Operator ruling** (rjwalters, 2026-12-04, attended `/fleet:decide` round 20261204-r25): ordinary `klt gen-compose` must report a net it cannot connect as unroutable.".to_string(),
+            format!("✅ **Approved!** Both items from the 2026-12-04 operator ruling are satisfied at `{KLT_HEAD}`."),
+            "clear the hold — **Operator ruling**: \"Once Judge approves the new head, merge it under this ruling\".".to_string(),
+        ];
+        let ui = vec![
+            format!(
+                "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head={UI_HELD_AT} auth=f2045b9eba13d482 -->\n**Champion: Holding for Human Merge — Critical File**"
+            ),
+            "clear the hold — re-affirming the operator release of 2026-12-03.".to_string(),
+            format!("✅ **Approved!** Reviewed `{UI_HEAD}` against `main`."),
+            "clear the hold — re-affirmed in round 20261204-r25.".to_string(),
+        ];
+        let markers: HashMap<u32, PullMarkers> = [(KLT_PR, &klt), (UI_PR, &ui)]
+            .into_iter()
+            .map(|(pr, bodies)| {
+                (pr, PullMarkers::from_trusted(&trusted(bodies), "example-org/tool-repo", pr))
+            })
+            .collect();
+        // Each hold still stands by its notice, of the kind the PR was held
+        // under, and a release signal followed each record.
+        assert_eq!(
+            crate::champion_hold::standing_hold(&klt),
+            Some(crate::champion_hold::HoldKind::MergeRisk)
+        );
+        assert_eq!(
+            crate::champion_hold::standing_hold(&ui),
+            Some(crate::champion_hold::HoldKind::CriticalFile)
+        );
+        assert!(markers
+            .values()
+            .all(|m| m.champion_hold && m.hold_head.is_none()));
+
+        let rows = vec![
+            held(
+                KLT_PR,
+                &["loom:pr", "loom:important"],
+                "champion merge-risk hold",
+                7,
+                "2026-12-05T10:13:25Z",
+                KLT_HELD_AT,
+            ),
+            held(
+                UI_PR,
+                &["loom:pr"],
+                "champion critical-file hold",
+                6,
+                "2026-12-04T23:29:18Z",
+                UI_HELD_AT,
+            ),
+        ];
+        let now = heads(&[(KLT_PR, KLT_HEAD), (UI_PR, UI_HEAD)]);
+        // The rung on each body is not due yet ...
+        for r in &rows {
+            let rec = ladder_state(std::slice::from_ref(r), incident(), &now)
+                .remove(&r.number)
+                .unwrap();
+            assert!(rec.next > incident(), "rung {} is not due yet", rec.rung);
+        }
+        // ... and holds neither PR at the head it is at now.
+        assert!(
+            ladder_due(&rows, incident(), &now).is_empty(),
+            "no due time: neither rung binds at these heads"
+        );
+        let w = gate(&rows, &markers, &now);
+        let steps: Vec<(u32, Step)> = w.pool.iter().map(|c| (c.target(), c.step)).collect();
+        assert_eq!(
+            steps,
+            // The pool is in item order: 7362 before 7943.
+            vec![(UI_PR, Step::ChampionMerge), (KLT_PR, Step::ChampionMerge)],
+            "both are drawn for Champion this tick"
+        );
+        assert_eq!(w.excluded.get(&Exclusion::CoolingDown), None);
+    }
+
+    #[test]
+    fn a_later_old_head_marker_cannot_hide_a_current_delay() {
+        let current = Reeval {
+            step: StepRole::ChampionMerge,
+            rung: 2,
+            next: incident() + chrono::Duration::hours(1),
+            head: Some(KLT_HEAD.into()),
+        };
+        let old = Reeval {
+            rung: 4,
+            next: incident() + chrono::Duration::hours(4),
+            head: Some(KLT_HELD_AT.into()),
+            ..current.clone()
+        };
+        let heads = heads(&[(KLT_PR, KLT_HEAD)]);
+        for (first, last) in [(&current, &old), (&old, &current)] {
+            let body = format!("{}\n{}", render(first), render(last));
+            let rows = [row(KLT_PR, &["loom:pr"], &body, true)];
+            assert_eq!(
+                ladder_due(&rows, incident(), &heads),
+                vec![(KLT_PR, current.step, current.next)]
+            );
+            assert_eq!(ladder_state(&rows, incident(), &heads)[&KLT_PR], current);
+        }
+    }
+
+    /// The lift is the head's alone. A rung binds while the PR stays at the
+    /// head it was written at, when it carries no head (written before
+    /// #16798), when the PR's head is unread, and an issue's rung always.
+    #[test]
+    fn a_rung_binds_at_its_own_head_unstamped_and_unread() {
+        let next = "2026-12-05T10:13:25Z";
+        let rung = |step, rung: u32, head: Option<&str>| {
+            render(&Reeval {
+                step,
+                rung,
+                next: t(next),
+                head: head.map(str::to_string),
+            })
+        };
+        let stamped =
+            row(KLT_PR, &["loom:pr"], &rung(StepRole::ChampionMerge, 7, Some(KLT_HELD_AT)), true);
+        let legacy = row(UI_PR, &["loom:pr"], &rung(StepRole::ChampionMerge, 6, None), true);
+        let issue = row(
+            7352,
+            &["loom:curated"],
+            &rung(StepRole::ChampionPromote, 3, Some(KLT_HELD_AT)),
+            false,
+        );
+        let rows = vec![stamped.clone(), legacy.clone(), issue.clone()];
+        let at_home = heads(&[(KLT_PR, KLT_HELD_AT), (UI_PR, UI_HELD_AT)]);
+        let moved = heads(&[(KLT_PR, KLT_HEAD), (UI_PR, UI_HEAD)]);
+        let every_due = vec![
+            (KLT_PR, StepRole::ChampionMerge),
+            (UI_PR, StepRole::ChampionMerge),
+            (7352, StepRole::ChampionPromote),
+        ];
+        // At the head each names, or with no head readable, every rung binds.
+        for heads in [&at_home, &HashMap::new()] {
+            let due: Vec<_> = ladder_due(&rows, incident(), heads)
+                .iter()
+                .map(|(n, r, _)| (*n, *r))
+                .collect();
+            assert_eq!(due, every_due, "heads {heads:?}");
+        }
+        // Heads moved: the stamped rung lets go; the unstamped one and the
+        // issue's, which name no head, bind as before.
+        let due: Vec<_> = ladder_due(&rows, incident(), &moved)
+            .iter()
+            .map(|(n, r, _)| (*n, *r))
+            .collect();
+        assert_eq!(
+            due,
+            vec![
+                (UI_PR, StepRole::ChampionMerge),
+                (7352, StepRole::ChampionPromote)
+            ]
+        );
+        // At home the stamped rung is the gate, naming when it lifts ...
+        let stamped_rows = [stamped];
+        let held = gate(&stamped_rows, &HashMap::new(), &at_home);
+        assert!(held.pool.is_empty());
+        assert_eq!(held.excluded.get(&Exclusion::CoolingDown), Some(&1));
+        assert_eq!(held.excluded_items[0].gate_until, Some(t(next)));
+        // ... and at another head it is not.
+        let gone = gate(&stamped_rows, &HashMap::new(), &moved);
+        assert_eq!(gone.pool.iter().map(|c| c.target()).collect::<Vec<_>>(), vec![KLT_PR]);
+        assert_eq!(gone.excluded.get(&Exclusion::CoolingDown), None);
+        // A rung whose due time passed is returned in the past: it gates nothing.
+        let later = t(next) + chrono::Duration::minutes(1);
+        let lapsed = ladder_due(&rows, later, &at_home);
+        assert_eq!(lapsed.len(), 3);
+        assert!(lapsed.iter().all(|(_, _, until)| *until <= later));
+        let mut cooldowns = StepCooldowns::default();
+        for (item, role, until) in &lapsed {
+            cooldowns.insert(*item, *role, *until);
+        }
+        assert!(lapsed
+            .iter()
+            .all(|(item, role, _)| !cooldowns.is_cooling(*item, *role, later)));
+    }
 }
 
 // ------------------------------------------------- the Judge CI hold (#12042)
@@ -648,6 +964,173 @@ mod held_at_head {
         hold_at_recorded_head(&mut items, &map(HEAD), &map(HEAD), &auths, current, &HashSet::new())
     }
 
+    fn review_records(comments: &[&str]) -> TrustedComments {
+        let records = comments
+            .iter()
+            .enumerate()
+            .map(|(idx, body)| {
+                serde_json::json!({
+                    "body": body,
+                    "id": idx + 1,
+                    "html_url": format!("https://example.org/review/{idx}"),
+                    "created_at": "2026-12-03T12:00:00Z",
+                    "user": {"login": "maintainer"},
+                    "author_association": "MEMBER",
+                })
+            })
+            .collect();
+        TrustedComments::filtered(&crate::comment_trust::TrustPolicy::default(), records)
+    }
+
+    fn draw_ratification(labels: &[&str], comments: &[&str]) -> Verdict {
+        let markers =
+            PullMarkers::from_trusted(&review_records(comments), "example-org/tool-repo", 5);
+        let hold_heads = markers.hold_head.as_deref().map(map).unwrap_or_default();
+        let rows = vec![row(5, labels, "", true)];
+        let pulls = vec![pull_from_row(&rows[0], markers)];
+        let inputs = build_inputs(
+            &rows,
+            pulls,
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        );
+        let mut items = step_item::classify(&inputs);
+        hold_at_recorded_head(
+            &mut items,
+            &map(HEAD),
+            &hold_heads,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        );
+        items[0].verdict
+    }
+
+    fn stamp(comments: &[&str]) -> String {
+        use crate::champion_hold::ratification::{review_stamp, trusted_key_status};
+        let keys = trusted_key_status(
+            "example-org/tool-repo",
+            5,
+            HEAD,
+            review_records(comments).records(),
+        )
+        .unwrap();
+        review_stamp(Some(&keys))
+    }
+
+    #[test]
+    fn a_late_ratification_review_and_a_failed_handoff_reach_champion_at_the_held_head() {
+        use crate::champion_hold::ratification::{HOLD_MARKER, RELEASED_MARKER};
+        let notice = |reviews: &str| {
+            format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-reviews {reviews} -->")
+        };
+        let hold = notice(&stamp(&[]));
+        let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let routed = format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-doctor head={HEAD} -->");
+        let held = &["loom:pr", "loom:blocked"];
+        let champion = Verdict::Step(Step::ChampionHoldReevaluate);
+        assert_eq!(draw_ratification(held, &[&hold]), Verdict::Pass(PassReason::HeldAtHead));
+        assert_eq!(draw_ratification(held, &[&hold, &key]), champion);
+        // A late key that routes nowhere (ee approve + market escalate, a gated
+        // request-changes) is answered by a refreshed hold notice, which
+        // follows the key: the hold is held at its head again, not redrawn
+        // every tick.
+        let seen = notice(&stamp(&[&hold, &key]));
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key, &seen]),
+            Verdict::Pass(PassReason::HeldAtHead)
+        );
+        // Editing the same comment changes its verdict without moving it in the thread.
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key.replace("request-changes", "approve"), &seen]),
+            champion
+        );
+        // A marker for another PR cannot change the effective reviews.
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key.replace("#5", "#6")]),
+            Verdict::Pass(PassReason::HeldAtHead)
+        );
+        // On a first-tick or late rejection, the retry marker wakes Champion
+        // even when the notice records the current reviews at this SHA.
+        let retry =
+            |notice: &str| format!("{notice}\n<!-- champion:ratification-doctor-pending -->");
+        let first_pending = retry(&notice(&stamp(&[&key])));
+        assert_eq!(draw_ratification(held, &[&key, &first_pending]), champion);
+        let pending = retry(&seen);
+        assert_eq!(draw_ratification(held, &[&hold, &key, &pending]), champion);
+        assert_eq!(
+            draw_ratification(&["loom:changes-requested"], &[&key, &first_pending, &routed]),
+            Verdict::Step(Step::Doctor)
+        );
+    }
+
+    #[test]
+    fn a_separate_hold_wakes_champion_when_a_keys_release_loses_approval() {
+        use crate::champion_hold::ratification::{KEYS_LINE, RELEASED_MARKER};
+        let held = &["loom:pr", "loom:blocked"];
+        let state = format!("<!-- champion:hold-state head={HEAD} -->");
+        let ee = format!("<!-- RATIFY-KEY: ee verdict=approve block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let market = format!("<!-- RATIFY-KEY: market verdict=competitive block=example-org/tool-repo#5 sha={HEAD} reviewer=market-1 date=2026-12-03 -->");
+        let released = format!("{RELEASED_MARKER}\n{state}\n{KEYS_LINE} head={HEAD} -->");
+        let other = format!("{}\n{state}", crate::champion_hold::MERGE_RISK_HOLD_MARKER);
+        let quiet = Verdict::Pass(PassReason::HeldAtHead);
+        let wake = Verdict::Step(Step::ChampionHoldReevaluate);
+        assert_eq!(draw_ratification(held, &[&ee, &market, &released, &other]), quiet);
+        let revised = market.replace("competitive", "escalate");
+        // A new review and an in-place edit both change the effective decision.
+        assert_eq!(draw_ratification(held, &[&ee, &market, &released, &other, &revised]), wake);
+        assert_eq!(draw_ratification(held, &[&ee, &revised, &released, &other]), wake);
+        let operator = format!("{RELEASED_MARKER}\n{state}");
+        assert_eq!(draw_ratification(held, &[&ee, &market, &operator, &other, &revised]), quiet);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ratification_dispatch_after_the_tick_writes_its_notice_or_rolls_back() {
+        use crate::champion_hold::classify::{classify, PrClass};
+        let suite = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../defaults/scripts/tests/test-champion-ratification-hold.sh"
+        );
+        let champion = Verdict::Step(Step::ChampionHoldReevaluate);
+        let held = PrClass::ChampionHold(crate::champion_hold::HoldKind::Ratification);
+        let market = format!("<!-- RATIFY-KEY: market verdict=escalate block=example-org/tool-repo#5 sha={HEAD} reviewer=market date=2026-12-04 -->");
+        let market_stamp = stamp(&["prior hold", &market]);
+        for (scenario, class, next) in [
+            ("first-race", &held, champion),
+            ("refresh-race", &held, champion),
+            ("held-outage", &held, champion),
+            ("first-outage", &PrClass::Clear, Verdict::Step(Step::ChampionMerge)),
+        ] {
+            let result = std::process::Command::new("bash")
+                .args([
+                    suite,
+                    "--dispatch-fixture",
+                    scenario,
+                    &stamp(&[]),
+                    &market_stamp,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{scenario}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            #[derive(serde::Deserialize)]
+            struct State {
+                labels: Vec<String>,
+                comments: Vec<String>,
+            }
+            let state: State = serde_json::from_slice(&result.stdout).unwrap();
+            let labels: Vec<_> = state.labels.iter().map(String::as_str).collect();
+            let comments: Vec<_> = state.comments.iter().map(String::as_str).collect();
+            assert_eq!(&classify(&labels, &comments), class, "{scenario}");
+            assert_eq!(draw_ratification(&labels, &comments), next, "{scenario}");
+        }
+    }
+
     #[test]
     fn an_unchanged_digest_keeps_the_hold() {
         assert_eq!(run_auth(Some("aa11"), Some("aa11")), 1);
@@ -894,6 +1377,18 @@ mod judge_inputs {
         items
     }
 
+    /// The worklist's CI source alone (no direct facts).
+    fn worklist(
+        summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+    ) -> JudgeChecks<'_> {
+        JudgeChecks {
+            summaries,
+            ci_facts: None,
+            since: std::time::Instant::now(),
+            now: now(),
+        }
+    }
+
     fn fill(
         rows: &[RestIssue],
         summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
@@ -901,7 +1396,7 @@ mod judge_inputs {
     ) -> Option<crate::step_dispatch::input_fingerprint::InputFingerprint> {
         let mut items = items();
         let heads = HashMap::from([(5, HEAD.to_string())]);
-        fill_judge_inputs(&mut items, &heads, rows, summaries, now(), |_| {
+        fill_judge_inputs(&mut items, &heads, rows, &worklist(summaries), |_| {
             listing.clone().map(|l| {
                 let n = u32::try_from(l.len()).unwrap();
                 (l, n)
@@ -967,15 +1462,16 @@ mod judge_inputs {
         assert_eq!(fill(&rows(3), Some(&summaries("success")), Some(listing())), None);
         // No head.
         let mut items = items();
-        fill_judge_inputs(
+        let summaries = summaries("success");
+        let stats = fill_judge_inputs(
             &mut items,
             &HashMap::new(),
             &rows(2),
-            Some(&summaries("success")),
-            now(),
+            &worklist(Some(&summaries)),
             |_| Some((listing(), 2)),
         );
         assert!(items.iter().all(|i| i.inputs.is_none()));
+        assert_eq!(stats.skipped(JudgeInputSkip::NoHead), 1);
     }
 
     /// #16709: a Judge step drawn as an independent second review sends no
@@ -994,14 +1490,15 @@ mod judge_inputs {
                 });
             }
             let heads = HashMap::from([(5, HEAD.to_string())]);
-            let set = fill_judge_inputs(
+            let summaries = summaries("success");
+            let stats = fill_judge_inputs(
                 &mut items,
                 &heads,
                 &rows(2),
-                Some(&summaries("success")),
-                now(),
+                &worklist(Some(&summaries)),
                 |_| Some((listing(), 2)),
             );
+            let set = stats.set;
             let judge = items.into_iter().find(|i| i.pr == Some(5)).unwrap();
             assert_eq!(judge.step(), Some(Step::Judge));
             (set, judge.inputs)
@@ -1030,5 +1527,275 @@ mod judge_inputs {
         }
         // A pending summary still sends them.
         assert!(fill(&rows(2), Some(&summaries("pending")), Some(listing())).is_some());
+    }
+
+    /// #16781: the direct backend's CI input, as the draw's Judge CI hold
+    /// left it in the per-head cache this pass.
+    mod direct {
+        use super::*;
+        use crate::judge_backstop::CiState;
+        use crate::pr_planning::CiGateFacts;
+        use crate::step_dispatch::input_fingerprint::{
+            checks_field, checks_field_direct, Comparison, InputFingerprint, JudgeInputStats,
+        };
+        use std::time::{Duration, Instant};
+
+        fn settled(digest: u64) -> CiGateFacts {
+            CiGateFacts {
+                state: Some(CiState::Settled),
+                check_runs: 3,
+                statuses: 1,
+                rows_digest: digest,
+                complete: true,
+                ..CiGateFacts::default()
+            }
+        }
+
+        struct Case {
+            facts: Option<(CiGateFacts, Instant)>,
+            since: Instant,
+            heads: HashMap<u32, String>,
+            listing: Option<(Vec<Value>, u32)>,
+            second: bool,
+        }
+
+        impl Case {
+            /// A fresh, settled, whole read made after the pass began, and
+            /// a listing that agrees with the row.
+            fn good() -> Self {
+                let since = Instant::now();
+                Self {
+                    facts: Some((settled(0x1234), since + Duration::from_millis(5))),
+                    since,
+                    heads: HashMap::from([(5, HEAD.to_string())]),
+                    listing: Some((listing(), 2)),
+                    second: false,
+                }
+            }
+
+            fn run(self) -> (JudgeInputStats, Option<InputFingerprint>) {
+                let mut items = items();
+                if self.second {
+                    let judge = items.iter_mut().find(|i| i.pr == Some(5)).unwrap();
+                    judge.second_review = Some(step_item::SecondReview {
+                        head: HEAD.to_string(),
+                        exclude_runtimes: vec!["claude".to_string()],
+                    });
+                }
+                let facts = self.facts;
+                let peek = move |sha: &str| facts.filter(|_| sha == HEAD);
+                let checks = JudgeChecks {
+                    summaries: None,
+                    ci_facts: Some(&peek),
+                    since: self.since,
+                    now: now(),
+                };
+                let listing = self.listing;
+                let stats = fill_judge_inputs(&mut items, &self.heads, &rows(2), &checks, |_| {
+                    listing.clone()
+                });
+                let judge = items.into_iter().find(|i| i.pr == Some(5)).unwrap();
+                (stats, judge.inputs)
+            }
+        }
+
+        #[test]
+        fn a_direct_judge_step_read_this_pass_carries_complete_inputs() {
+            let (stats, fp) = Case::good().run();
+            let fp = fp.unwrap();
+            assert!(fp.is_complete_for("judge"));
+            assert_eq!(stats.set, 1);
+            assert!(JudgeInputSkip::ALL.iter().all(|r| stats.skipped(*r) == 0));
+            assert_eq!(fp.checks, checks_field_direct(&settled(0x1234)));
+            // The same reads give the same value; a flipped conclusion at
+            // the same counts does not.
+            assert_eq!(Case::good().run().1.as_ref(), Some(&fp));
+            let mut red = Case::good();
+            red.facts = red.facts.map(|(_, at)| (settled(0x9999), at));
+            let red = red.run().1.unwrap();
+            assert_eq!(fp.compare(&red, "judge"), Comparison::Changed);
+        }
+
+        #[test]
+        fn each_missing_or_stale_direct_input_names_its_reason() {
+            let cases: Vec<(&str, Case, JudgeInputSkip)> = vec![
+                (
+                    "no cache entry",
+                    Case {
+                        facts: None,
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::NoChecks,
+                ),
+                (
+                    "read before this pass",
+                    {
+                        let c = Case::good();
+                        let since = c.since;
+                        Case {
+                            facts: Some((settled(1), since)),
+                            since: since + Duration::from_millis(1),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::NoChecks,
+                ),
+                (
+                    "pages cut short",
+                    {
+                        let c = Case::good();
+                        let at = c.facts.unwrap().1;
+                        let facts = CiGateFacts {
+                            complete: false,
+                            ..settled(1)
+                        };
+                        Case {
+                            facts: Some((facts, at)),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::NoChecks,
+                ),
+                (
+                    "stuck",
+                    {
+                        let c = Case::good();
+                        let at = c.facts.unwrap().1;
+                        let facts = CiGateFacts {
+                            state: Some(CiState::Stuck),
+                            ..settled(1)
+                        };
+                        Case {
+                            facts: Some((facts, at)),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::ChecksUndecided,
+                ),
+                (
+                    "no rows",
+                    {
+                        let c = Case::good();
+                        let at = c.facts.unwrap().1;
+                        let facts = CiGateFacts {
+                            check_runs: 0,
+                            statuses: 0,
+                            ..settled(0)
+                        };
+                        Case {
+                            facts: Some((facts, at)),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::ChecksUndecided,
+                ),
+                (
+                    "no head",
+                    Case {
+                        heads: HashMap::new(),
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::NoHead,
+                ),
+                (
+                    "no listing",
+                    Case {
+                        listing: None,
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::NoListing,
+                ),
+                (
+                    "listing short of the row's count",
+                    Case {
+                        listing: Some((listing(), 1)),
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::CountMismatch,
+                ),
+                (
+                    "a comment with no id",
+                    Case {
+                        listing: Some((vec![json!({"body": "x"}), json!({"body": "y"})], 2)),
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::UntrustedListing,
+                ),
+                (
+                    "second review",
+                    Case {
+                        second: true,
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::SecondReview,
+                ),
+            ];
+            for (what, case, reason) in cases {
+                let (stats, fp) = case.run();
+                assert_eq!(fp, None, "{what}");
+                assert_eq!(stats.set, 0, "{what}");
+                assert_eq!(stats.skipped(reason), 1, "{what}: {stats:?}");
+                let total: u64 = JudgeInputSkip::ALL.iter().map(|r| stats.skipped(*r)).sum();
+                assert_eq!(total, 1, "{what}: one reason per step");
+            }
+        }
+
+        /// A worklist summary for the PR still answers first; with no CI
+        /// source at all the reason is `backend_direct`.
+        #[test]
+        fn the_worklist_summary_answers_first_and_no_source_is_backend_direct() {
+            let summaries = summaries("success");
+            let c = Case::good();
+            let facts = c.facts;
+            let peek = move |_: &str| facts;
+            let mut drawn = items();
+            let stats = fill_judge_inputs(
+                &mut drawn,
+                &c.heads,
+                &rows(2),
+                &JudgeChecks {
+                    summaries: Some(&summaries),
+                    ci_facts: Some(&peek),
+                    since: c.since,
+                    now: now(),
+                },
+                |_| Some((listing(), 2)),
+            );
+            assert_eq!(stats.set, 1);
+            let fp = drawn
+                .into_iter()
+                .find(|i| i.pr == Some(5))
+                .unwrap()
+                .inputs
+                .unwrap();
+            assert!(fp.checks.as_deref().unwrap().starts_with('s'), "{fp:?}");
+
+            let mut drawn = items();
+            let stats = fill_judge_inputs(&mut drawn, &c.heads, &rows(2), &worklist(None), |_| {
+                Some((listing(), 2))
+            });
+            assert_eq!(stats.skipped(JudgeInputSkip::BackendDirect), 1);
+        }
+
+        /// A host that changes backend reads `Changed`, never `Equal`: the
+        /// two encodings of one state never match.
+        #[test]
+        fn direct_and_worklist_encodings_never_compare_equal() {
+            let direct = checks_field_direct(&settled(0)).unwrap();
+            for holds in [false, true] {
+                for state in ["success", "failure", "pending"] {
+                    let worklist = checks_field(state, holds, None);
+                    assert_ne!(direct, worklist);
+                    let fp = |checks: &str| InputFingerprint {
+                        head: Some(HEAD.into()),
+                        labels: Some("l0:x".into()),
+                        checks: Some(checks.into()),
+                        trusted: Some("t0:x".into()),
+                        ..InputFingerprint::default()
+                    };
+                    assert_eq!(fp(&direct).compare(&fp(&worklist), "judge"), Comparison::Changed);
+                }
+            }
+        }
     }
 }

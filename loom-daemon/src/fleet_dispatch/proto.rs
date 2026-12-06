@@ -16,6 +16,8 @@
 //! | [`FILING_LOCK_PATH`] | [`FilingLockRequest`] | [`FilingLockResponse`] |
 //! | [`FILING_UNLOCK_PATH`] | [`FilingUnlockRequest`] | [`AckResponse`] |
 //! | [`TOKENS_REFRESH_PATH`] | [`TokensRefreshRequest`] | [`TokensRefreshResponse`] |
+//! | [`KEY_MARKS_PATH`] | [`KeyMarksRequest`] | [`KeyMarksResponse`] |
+//! | [`KEY_MARKS_READ_PATH`] | [`KeyMarksReadRequest`] | [`KeyMarksReadResponse`] |
 //!
 //! A `claim` refusal is an **answer** (HTTP 200, `granted: false`), never a
 //! failure. Non-200 statuses carry an [`ErrorResponse`]: `400` malformed,
@@ -57,8 +59,16 @@ pub const FILING_UNLOCK_PATH: &str = "/v1/filing-unlock";
 /// `loom-daemon tokens refresh --fleet`.
 pub const TOKENS_REFRESH_PATH: &str = "/v1/tokens-refresh";
 
+/// `POST` path of a scoped API-key observation report (#16596, part of
+/// #16563): a host publishes what it saw of a pooled key.
+pub const KEY_MARKS_PATH: &str = "/v1/key-marks";
+
+/// `POST` path of an on-demand read of the fleet's API-key observations
+/// (#16596): what every host reported, for a host about to choose a key.
+pub const KEY_MARKS_READ_PATH: &str = "/v1/key-marks-read";
+
 /// Every path.
-pub const PATHS: [&str; 9] = [
+pub const PATHS: [&str; 11] = [
     HEARTBEAT_PATH,
     CLAIM_PATH,
     REFUSE_PATH,
@@ -68,6 +78,8 @@ pub const PATHS: [&str; 9] = [
     FILING_LOCK_PATH,
     FILING_UNLOCK_PATH,
     TOKENS_REFRESH_PATH,
+    KEY_MARKS_PATH,
+    KEY_MARKS_READ_PATH,
 ];
 
 /// The `refuse` reason that holds the item for the forge lease TTL: someone
@@ -109,6 +121,9 @@ pub const REFUSE_REASONS: &[&str] = &[
     // for it cannot reach the status broker its target requires (#16588): a
     // placement miss, like an exhausted seat, not a fault of the item.
     crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON,
+    // A Builder draw escalated to Codex that no Codex seat could serve
+    // (#16802): a wait for headroom, not a fault of the item.
+    crate::step_dispatch::glm_escalation::WAIT_REASON,
 ];
 
 #[cfg(test)]
@@ -508,6 +523,156 @@ pub struct TokensRefreshResponse {
     pub error: Option<String>,
 }
 
+/// What a host saw on a pooled API key (#16596, part of #16563). The two
+/// failures are the automatic marks the pool's writers record locally
+/// (`api_keys_pool::classify::Classification`); `recovered` is the explicit
+/// success that clears them, which a scope missing from a report never is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMarkKind {
+    /// The provider-side allowance is used up, until `resets_at`.
+    Exhausted,
+    /// A transient rate or concurrency ceiling, until `resets_at`.
+    RateLimited,
+    /// A request on this exact scope succeeded: the key is usable again.
+    Recovered,
+}
+
+impl KeyMarkKind {
+    /// How strongly one observation of an identical `observed_at` and
+    /// deadline asserts itself: the exchange's last tie-break, so two such
+    /// observations are never decided by which arrived first. A recovery
+    /// asserts least, an exhaustion most.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Recovered => 0,
+            Self::RateLimited => 1,
+            Self::Exhausted => 2,
+        }
+    }
+}
+
+/// One scoped observation of a pooled API key, as a roster host reports it
+/// (#16596): the key, what was seen, when it was seen and — for a failure —
+/// when it ends. Exactly the facts the next host needs to skip or retry the
+/// key. Never a credential, a free-text reason or an upstream response body:
+/// those stay in the reporter's local `api_keys_pool::bad_marks::BadMark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyObservation {
+    /// The pool provider (`zai`, `openai`, …): a slug.
+    pub provider: String,
+    /// The registered account's label — its file stem in the pool: a slug.
+    pub account: String,
+    /// The model class the observation is scoped to, normalized
+    /// (`glm-5.3-flash`). Absent: account-wide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_class: Option<String>,
+    pub kind: KeyMarkKind,
+    /// Absolute Unix seconds after which the key is selectable again.
+    /// Present on a failure, whatever route it takes to get here: a retry
+    /// carries the same instant. Absent on a recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    /// When the reporter saw the provider's answer, Unix seconds. Orders the
+    /// observations of one scope across the fleet by what they claim, not by
+    /// when they arrive, so a delayed or repeated delivery keeps its place.
+    pub observed_at: u64,
+}
+
+/// The most observations one report carries.
+pub const MAX_OBSERVATIONS_PER_REPORT: usize = 64;
+
+/// `POST /v1/key-marks`: `host` reports what it saw of pooled keys. Each
+/// observation is applied to its own scope or dropped on its own; a report
+/// is refused whole (`400`) when any observation is malformed, so a refused
+/// write changes nothing. An empty `observations` is a valid no-op: dropping
+/// a scope from a report is never evidence that it recovered — only an
+/// explicit [`KeyMarkKind::Recovered`] observation is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksRequest {
+    pub host_id: String,
+    #[serde(default)]
+    pub observations: Vec<KeyObservation>,
+}
+
+/// A report's answer. `accepted` counts the observations that became their
+/// scope's latest record — readable by every other host from the moment this
+/// answer is written — and `discarded` the rest: superseded by the scope's
+/// record or a duplicate of it, lapsed, or outside the exchange's time
+/// bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksResponse {
+    pub server_epoch: String,
+    pub accepted: u32,
+    pub discarded: u32,
+}
+
+/// `POST /v1/key-marks-read`: the fleet's observations, on demand — read by
+/// a host before it chooses a key, not waited for on a heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksReadRequest {
+    pub host_id: String,
+}
+
+/// One observation as the captain holds it: what was reported, and by which
+/// roster host — the verified caller, never a name the body carried. The
+/// `observed_at` and `reported_by` are what a reporter needs to reconcile
+/// its own local mark after a peer's recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedObservation {
+    pub provider: String,
+    pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_class: Option<String>,
+    pub kind: KeyMarkKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    pub observed_at: u64,
+    /// The roster host that reported it.
+    pub reported_by: String,
+}
+
+impl ReportedObservation {
+    /// `observation`, reported by `host`.
+    #[must_use]
+    pub fn new(observation: KeyObservation, reported_by: String) -> Self {
+        Self {
+            provider: observation.provider,
+            account: observation.account,
+            model_class: observation.model_class,
+            kind: observation.kind,
+            resets_at: observation.resets_at,
+            observed_at: observation.observed_at,
+            reported_by,
+        }
+    }
+
+    /// The observation without its reporter.
+    #[must_use]
+    pub fn observation(&self) -> KeyObservation {
+        KeyObservation {
+            provider: self.provider.clone(),
+            account: self.account.clone(),
+            model_class: self.model_class.clone(),
+            kind: self.kind,
+            resets_at: self.resets_at,
+            observed_at: self.observed_at,
+        }
+    }
+}
+
+/// The read's answer: every live observation, sorted by scope. An empty
+/// `observations` is an answer, not an error: nothing is marked. An older
+/// captain answers `404` instead, which a client reads as
+/// [`super::client::CallError::Status`], never as an empty fleet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMarksReadResponse {
+    pub server_epoch: String,
+    #[serde(default)]
+    pub observations: Vec<ReportedObservation>,
+}
+
 /// The longest `holder` the captain accepts.
 pub const MAX_HOLDER_LEN: usize = 128;
 
@@ -878,5 +1043,114 @@ mod tests {
         assert_eq!(req.item, 1);
         let ack: AckResponse = serde_json::from_value(json!({"server_epoch": "e"})).unwrap();
         assert!(!ack.known);
+    }
+
+    /// #16596: an observation carries exactly the facts the fleet needs —
+    /// never the local mark's free-text reason — and an account-wide or a
+    /// recovered one omits what it does not have.
+    #[test]
+    fn a_key_observation_round_trips_the_contract_shape() {
+        let wire = json!({
+            "provider": "zai",
+            "account": "agent-7",
+            "model_class": "glm-5.3-flash",
+            "kind": "rate_limited",
+            "resets_at": 1_800_000_000,
+            "observed_at": 1_799_999_940
+        });
+        let obs: KeyObservation = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(obs.kind, KeyMarkKind::RateLimited);
+        assert_eq!(serde_json::to_value(&obs).unwrap(), wire);
+
+        let wide = json!({
+            "provider": "zai",
+            "account": "agent-7",
+            "kind": "recovered",
+            "observed_at": 1_800_000_100
+        });
+        let obs: KeyObservation = serde_json::from_value(wide.clone()).unwrap();
+        assert_eq!((obs.model_class.as_deref(), obs.resets_at), (None, None));
+        assert_eq!(serde_json::to_value(&obs).unwrap(), wide);
+        assert!(!wire.to_string().contains("reason"), "the wire carries no free text");
+    }
+
+    #[test]
+    fn every_key_mark_kind_serialises_to_its_token_and_an_unknown_one_is_refused() {
+        for (kind, token) in [
+            (KeyMarkKind::Exhausted, "exhausted"),
+            (KeyMarkKind::RateLimited, "rate_limited"),
+            (KeyMarkKind::Recovered, "recovered"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(token));
+            assert_eq!(serde_json::from_value::<KeyMarkKind>(json!(token)).unwrap(), kind);
+        }
+        assert!(serde_json::from_value::<KeyMarkKind>(json!("quota_nuked")).is_err());
+        assert!(KeyMarkKind::Recovered.rank() < KeyMarkKind::RateLimited.rank());
+        assert!(KeyMarkKind::RateLimited.rank() < KeyMarkKind::Exhausted.rank());
+    }
+
+    #[test]
+    fn a_report_and_its_answer_serialise_only_their_fields() {
+        let req: KeyMarksRequest =
+            serde_json::from_value(json!({"host_id": "worker-a", "observations": []})).unwrap();
+        assert!(req.observations.is_empty());
+        let bare: KeyMarksRequest = serde_json::from_value(json!({"host_id": "worker-a"})).unwrap();
+        assert!(bare.observations.is_empty(), "observations is optional");
+        let answer = KeyMarksResponse {
+            server_epoch: "e1".into(),
+            accepted: 2,
+            discarded: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            json!({"server_epoch": "e1", "accepted": 2, "discarded": 1})
+        );
+        let zero: KeyMarksResponse =
+            serde_json::from_value(json!({"server_epoch": "e1", "accepted": 0, "discarded": 0}))
+                .unwrap();
+        assert_eq!((zero.accepted, zero.discarded), (0, 0));
+    }
+
+    /// A read names the verified reporter and carries the order a reporter
+    /// needs to reconcile its local mark; zero observations is a well-formed
+    /// answer, never a `404`.
+    #[test]
+    fn a_read_names_the_reporter_and_an_empty_fleet_is_an_answer() {
+        let record = ReportedObservation::new(
+            KeyObservation {
+                provider: "zai".into(),
+                account: "agent-7".into(),
+                model_class: None,
+                kind: KeyMarkKind::Exhausted,
+                resets_at: Some(1_800_003_600),
+                observed_at: 1_800_000_000,
+            },
+            "worker-b".into(),
+        );
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "provider": "zai",
+                "account": "agent-7",
+                "kind": "exhausted",
+                "resets_at": 1_800_003_600,
+                "observed_at": 1_800_000_000,
+                "reported_by": "worker-b"
+            })
+        );
+        assert_eq!(serde_json::from_value::<ReportedObservation>(wire.clone()).unwrap(), record);
+        let empty = KeyMarksReadResponse {
+            server_epoch: "e1".into(),
+            observations: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            json!({"server_epoch": "e1", "observations": []})
+        );
+        let read: KeyMarksReadResponse =
+            serde_json::from_value(json!({"server_epoch": "e1"})).unwrap();
+        assert!(read.observations.is_empty());
+        assert!(PATHS.contains(&KEY_MARKS_PATH) && PATHS.contains(&KEY_MARKS_READ_PATH));
     }
 }

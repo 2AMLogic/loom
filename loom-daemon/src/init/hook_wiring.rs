@@ -102,12 +102,16 @@ const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
 ///    symlink is not a Loom workspace: allow. A DANGLING symlink — `-L` but not
 ///    `-d`, a linked install whose target is gone — is NOT that case: it is a
 ///    workspace that expects guards and has none (#16394), so it falls through
-///    to 5 with `$T` holding its `readlink` target for the stderr report and
-///    `$J` the same, JSON-escaped for `\` and `"` with parameter expansion
-///    only (no `jq`, no single quote), for the decision.
+///    to 5 with `$T` holding its `readlink -n` target for the stderr report and
+///    `$J` the same, JSON-escaped for `\`, `"`, and all U+0001..U+001F control
+///    characters with bash builtins only (no `jq`, no single quote), for the
+///    decision (#16677). `readlink -n` prints the target and nothing else, so
+///    `$T` carries it byte for byte; a plain `readlink` appends a newline of
+///    its own, and stripping that drops the target's last byte on macOS, whose
+///    `readlink(1)` appends none to a target that already ends in one (#16817).
 /// 5. Otherwise the install is broken: say so on stderr, and [`DENY`] for a
 ///    PreToolUse guard.
-const BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+const BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink -n "$W/.loom/hooks" 2>/dev/null; printf .); T=${T%.}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
 
 /// Rung 5 for a PreToolUse guard: a deny, expressed the way every Loom guard
 /// expresses one — exit 0 plus a `hookSpecificOutput.permissionDecision`
@@ -130,12 +134,24 @@ const PRIOR_BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=
 
 const PRIOR_DENY: &str = r##"[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; printf %s "{\"hookSpecificOutput\":{\"hookEventName\":\"@EVENT@\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Loom hook @NAME@ is not installed in this workspace (no .loom/hooks/hook-wiring.sh and no .loom/hooks/@NAME@), but .loom/hooks/ exists, so this workspace does carry per-repo hook copies and expects this one. A missing guard is a broken install, not an opt-out, and this session runs without permission prompts. Repair: re-run scripts/install-loom.sh (or .loom/scripts/check-guards-installed.sh), then restart Claude Code. Set LOOM_GUARD_WIRING_FAILOPEN=1 in the environment to downgrade this deny to a warning.\"}}"; "##;
 
-/// The #16394..#16679 launcher, verbatim. It carried the dangling-symlink gate
-/// and inline `LOOM_PROJECT_ROOT`, but ran `git rev-parse --git-common-dir` in
-/// the hook process's cwd instead of anchoring to `CLAUDE_PROJECT_DIR`
-/// (#16679). Kept alongside [`PRIOR_BODY`] so [`converge`] upgrades entries
-/// from either earlier launcher generation in place.
+/// The #16394 (v0.20.78) launcher, verbatim. It carried the dangling-symlink
+/// gate and inline `LOOM_PROJECT_ROOT`, but ran `git rev-parse --git-common-dir`
+/// in the hook process's cwd instead of anchoring to `CLAUDE_PROJECT_DIR`
+/// (#16679), and its inline JSON escaping handled `\` and `"` only, leaving
+/// control characters unencoded (#16677). Kept alongside [`PRIOR_BODY`] so
+/// [`converge`] upgrades entries from every earlier launcher generation in place.
 const PRIOR_16394_BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+
+/// The #16679 launcher, verbatim: anchored to `CLAUDE_PROJECT_DIR`, but with the
+/// same unhardened JSON escaping as [`PRIOR_16394_BODY`] (#16677).
+const PRIOR_16679_BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+
+/// The #16677 launcher, verbatim: the first to JSON-escape every control
+/// character of a dangling link's target. It read that target with a plain
+/// `readlink` and stripped the newline the tool appends, which on macOS — its
+/// `readlink(1)` appends none to a target that already ends in one — dropped
+/// the target's last byte (#16817).
+const PRIOR_16677_BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null; printf .); printf -v C "\\x0a"; T=${T%.}; T=${T%"$C"}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
 
 /// The command a project-level `.claude/settings.json` entry runs to execute
 /// `name` on `event`.
@@ -150,11 +166,15 @@ fn project_command(event: &str, name: &str) -> String {
 /// Every earlier launcher command [`project_command`] emitted that
 /// [`converge`] upgrades in place:
 /// 0. pre-#16394 (byte-identical to `_phook_prior_project_cmd`),
-/// 1. #16394..#16679 (byte-identical to `_phook_prior_16394_project_cmd`).
-fn prior_project_commands(event: &str, name: &str) -> [String; 2] {
+/// 1. #16394 (v0.20.78; byte-identical to `_phook_prior_project_cmd_16394`),
+/// 2. #16679 (byte-identical to `_phook_prior_16679_project_cmd`),
+/// 3. #16677 (byte-identical to `_phook_prior_16677_project_cmd`).
+fn prior_project_commands(event: &str, name: &str) -> [String; 4] {
     [
         command(PRIOR_BODY, PRIOR_DENY, event, name),
         command(PRIOR_16394_BODY, DENY, event, name),
+        command(PRIOR_16679_BODY, DENY, event, name),
+        command(PRIOR_16677_BODY, DENY, event, name),
     ]
 }
 
@@ -200,7 +220,8 @@ fn is_wired(entries: &[Value], name: &str) -> bool {
 }
 
 /// Bring the Loom-authored entries for `name` on `event` up to date
-/// (#13959, #15741, #16394, #16679): a bare-form or prior-launcher command is
+/// (#13959, #15741, #16394, #16679, #16817): a bare-form or prior-launcher
+/// command is
 /// rewritten to the launcher form, and a launcher-form entry of a
 /// timeout-bearing hook gets the table's `timeout`. Returns whether anything
 /// changed. Nothing else is touched: only [`project_command`]'s output,
@@ -603,8 +624,8 @@ mod tests {
     }
 
     /// #15741, #16679: both writers emit the same command for every table row —
-    /// the installer's `_phook_project_cmd` and [`project_command`], plus both
-    /// prior-generation upgrade commands — so a resync and an install converge
+    /// the installer's `_phook_project_cmd` and [`project_command`], plus every
+    /// prior-generation upgrade command — so a resync and an install converge
     /// instead of duplicating.
     #[test]
     fn project_commands_match_provision_hooks_sh() {
@@ -613,9 +634,14 @@ mod tests {
         for ((event, _, name, _), theirs) in HOOKS.iter().zip(theirs) {
             assert_eq!(project_command(event, name), theirs, "command for {event}/{name}");
         }
-        for (idx, func) in ["_phook_prior_project_cmd", "_phook_prior_16394_project_cmd"]
-            .into_iter()
-            .enumerate()
+        for (idx, func) in [
+            "_phook_prior_project_cmd",
+            "_phook_prior_project_cmd_16394",
+            "_phook_prior_16679_project_cmd",
+            "_phook_prior_16677_project_cmd",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let theirs = shell_commands_from(func);
             assert_eq!(theirs.len(), HOOKS.len(), "{func}");
@@ -668,11 +694,14 @@ mod tests {
                  LOOM_PROJECT_ROOT=$W exec \"$G\"; \
                  [ -r \"$G\" ] && LOOM_PROJECT_ROOT=$W exec bash \"$G\"; "
             )));
-            // #16394: the workspace gate admits a DANGLING `.loom/hooks`
+            // #16394, #16677: the workspace gate admits a DANGLING `.loom/hooks`
             // symlink to the broken-install path (a bare `-d` let it through
-            // to a silent allow), and the report names the link's target.
+            // to a silent allow), JSON-escapes `\`, `"`, and U+0001..U+001F
+            // control characters, and names the link's target in the report.
+            // #16817: the target is read with `readlink -n`, so nothing has to
+            // be stripped off its end afterwards.
             assert!(body.contains(
-                r#"[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: "#
+                r##"[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink -n "$W/.loom/hooks" 2>/dev/null; printf .); T=${T%.}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; echo "[loom] BROKEN GUARD INSTALL: "##
             ));
             assert!(body.contains(&format!(
                 "($W/.loom/hooks/{name})${{T:+; .loom/hooks is a DANGLING SYMLINK \
@@ -822,13 +851,13 @@ mod tests {
         run_command_at(dir, Some(dir), command, env)
     }
 
-    /// #16394, #16679: the entries earlier launcher generations wrote (both
-    /// pre-#16394 and #16394..#16679) are upgraded in place — with nothing
-    /// duplicated or reordered; a launcher edited by one byte is the
+    /// #16394, #16679, #16817: the entries earlier launcher generations wrote
+    /// (pre-#16394, #16394..#16679, and #16677) are upgraded in place — with
+    /// nothing duplicated or reordered; a launcher edited by one byte is the
     /// operator's and stays.
     #[test]
     fn prior_launcher_entries_upgrade_in_place() {
-        for generation in [0, 1] {
+        for generation in [0, 1, 2, 3] {
             let before = prior_launcher_install(generation);
             let Wired::Changed(out) = wire(&before, all) else {
                 panic!("expected change for prior generation {generation}")
@@ -967,6 +996,154 @@ mod tests {
                 let (code, stdout, stderr) = run_command(repo, &project_command(event, name), &[]);
                 assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "", ""), "{event}/{name}");
             }
+        }
+    }
+
+    /// #16677: control characters (newline, tab, CR, backspace, formfeed,
+    /// U+0001..U+001F, trailing newline) in a dangling `.loom/hooks` symlink
+    /// target produce valid JSON in every PreToolUse deny decision and
+    /// preserve the target path verbatim — on this host's `readlink(1)` and
+    /// on macOS's, which appends its newline only to a target that does not
+    /// already end in one (#16817).
+    #[test]
+    fn dangling_hooks_symlink_control_chars_emit_valid_json() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("home")).unwrap();
+        fs::create_dir_all(dir.path().join("loom-home")).unwrap();
+        let linked = dir.path().join("linked-ctrl");
+        fs::create_dir_all(linked.join(".loom")).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&linked)
+            .status()
+            .unwrap()
+            .success());
+
+        let target = "/opt/loom/dir\nwith\ttab\rcr\x08bs\x0cff\x01soh\x1besc\x1fus\"q\\s\n";
+        symlink(target, linked.join(".loom/hooks")).unwrap();
+
+        let macos_env = macos_readlink_env(dir.path());
+        let macos = [("BASH_ENV", macos_env.as_str())];
+        let hosts: [(&str, &[(&str, &str)]); 2] = [
+            ("this host's readlink(1)", &[]),
+            ("macOS readlink(1)", &macos),
+        ];
+        for (host, env) in hosts {
+            for (event, _, name, _) in HOOKS {
+                let (event, name) = (*event, *name);
+                if event != "PreToolUse" || FAIL_OPEN.contains(&name) {
+                    continue;
+                }
+                let (code, stdout, stderr) =
+                    run_command(&linked, &project_command(event, name), env);
+                assert_eq!(code, 0, "{host}: {name}: deny must exit 0");
+                let doc: Value = serde_json::from_str(&stdout)
+                    .unwrap_or_else(|e| panic!("{host}: {name}: invalid JSON ({e}): {stdout}"));
+                assert_eq!(
+                    doc["hookSpecificOutput"]["permissionDecision"], "deny",
+                    "{host}: {name}"
+                );
+                let reason = doc["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    reason.contains(&format!("DANGLING SYMLINK whose target is missing: {target}")),
+                    "{host}: {name}: expected target verbatim in reason: {reason:?}"
+                );
+                assert!(stderr.contains(target), "{host}: {name}: stderr names it too: {stderr}");
+            }
+        }
+
+        // The emulation carries the real rule, not a no-op: every
+        // non-interactive bash sources it, and under it the #16677 launcher —
+        // a plain `readlink` plus a strip of "the tool's" newline — reports
+        // the target without its last byte, the defect the current generation
+        // closes.
+        let priors = prior_project_commands("PreToolUse", "guard-destructive.sh");
+        let prior = &priors[3];
+        let shimmed = Command::new("bash")
+            .args(["-c", "declare -F readlink"])
+            .env("BASH_ENV", &macos_env)
+            .output()
+            .expect("bash is required for the provision-hooks.sh drift tests");
+        assert_eq!(shimmed.stdout, b"readlink\n", "the macOS readlink shim is sourced");
+        let (code, stdout, _) = run_command(&linked, prior, &macos);
+        assert_eq!(code, 0, "the prior launcher exits 0");
+        let reason = run_reason(&stdout)
+            .unwrap_or_else(|| panic!("the prior launcher denied no reason: {stdout}"));
+        assert!(
+            !reason.contains(&format!("DANGLING SYMLINK whose target is missing: {target}")),
+            "under macOS readlink(1) the #16677 launcher drops the target's last byte: {reason:?}"
+        );
+        assert!(
+            reason.contains(&format!(
+                "DANGLING SYMLINK whose target is missing: {}",
+                target.strip_suffix('\n').unwrap()
+            )),
+            "{reason:?}"
+        );
+    }
+
+    /// A `BASH_ENV` file: every non-interactive bash that starts with it
+    /// sourced sees macOS `readlink(1)` semantics (#16817). macOS ships `stat`
+    /// under the name, which appends its newline only to a target that does
+    /// not already end in one; `-n` behaves as everywhere else.
+    fn macos_readlink_env(dir: &Path) -> String {
+        let shim = dir.join("macos-readlink.bash");
+        fs::write(
+            &shim,
+            r#"readlink() {
+    local nonl=0 out mark
+    [[ "${1:-}" == -n ]] && nonl=1
+    out="$(command readlink "$@" 2>/dev/null && printf '\001' || printf '\002')"
+    mark="${out: -1}"
+    out="${out%?}"
+    if [[ "$mark" == $'\002' ]]; then return 1; fi
+    if [[ "$nonl" -eq 0 ]]; then
+        out="${out%$'\n'}"
+        printf '%s' "$out"
+        [[ "$out" == *$'\n' ]] || printf '\n'
+    else
+        printf '%s' "$out"
+    fi
+    return 0
+}
+"#,
+        )
+        .unwrap();
+        shim.to_string_lossy().into_owned()
+    }
+
+    /// The `permissionDecisionReason` of the deny document on `stdout`.
+    fn run_reason(stdout: &str) -> Option<String> {
+        let doc: Value = serde_json::from_str(stdout).ok()?;
+        doc["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// #16677, #16817: entries written by the #16394 (v0.20.78), #16679 and
+    /// #16677 launchers upgrade in place to the current launcher without
+    /// duplication.
+    #[test]
+    fn prior_16394_16679_and_16677_launcher_entries_upgrade_in_place() {
+        for generation in [1, 2, 3] {
+            let prior = &prior_project_commands("PreToolUse", "guard-destructive.sh")[generation];
+            let before = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+                {"type":"command","command":prior}]}]}})
+            .to_string();
+            let Wired::Changed(out) = wire(&before, |n| n == "guard-destructive.sh") else {
+                panic!("expected prior generation {generation} launcher entry to upgrade")
+            };
+            let after: Value = serde_json::from_str(&out).unwrap();
+            let list = after["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+            assert_eq!(list.len(), 1, "upgraded in place, not duplicated");
+            assert_eq!(list[0]["command"], project_command("PreToolUse", "guard-destructive.sh"));
+            assert_eq!(
+                wire(&out, |n| n == "guard-destructive.sh"),
+                Wired::Unchanged,
+                "second pass is a no-op"
+            );
         }
     }
 

@@ -1251,11 +1251,14 @@ impl IssueMarkers {
 impl PullMarkers {
     /// From a PR's trusted comments.
     #[must_use]
-    pub fn from_trusted(trusted: &TrustedComments) -> Self {
+    pub fn from_trusted(trusted: &TrustedComments, nwo: &str, pr: u32) -> Self {
+        use crate::champion_hold;
         let bodies = trusted.bodies();
-        let (hold_head, hold_auth) = crate::champion_hold::unreleased_hold(bodies).unzip();
+        let standing = champion_hold::standing_hold(bodies);
+        let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
+        let (hold_head, hold_auth) = record.unzip();
         Self {
-            champion_hold: crate::champion_hold::standing_hold(bodies).is_some(),
+            champion_hold: standing.is_some(),
             doctor_cycle_capped: crate::champion_hold::doctor_cycle_capped(bodies),
             hold_head,
             hold_auth: hold_auth.flatten(),
