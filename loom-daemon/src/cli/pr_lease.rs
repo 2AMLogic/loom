@@ -1029,14 +1029,30 @@ pub(crate) fn lease_body(
 
 /// The visible prose `release_with` leaves on a row it releases (#14807):
 /// the live record's text says the claim "is held", and a human reading the
-/// PR must not keep seeing that behind a released marker. `reaped` words it
-/// as the role runner's reap of a claimant that ended without releasing.
-pub(crate) fn released_body(holder: &Identity, pr: u64, reaped: bool) -> String {
+/// PR must not keep seeing that behind a released marker. A Champion record
+/// includes the outcome, stop gate and reap reason available to the operator.
+fn released_body(
+    holder: &Identity,
+    pr: u64,
+    reap_reason: Option<&str>,
+    champion: Option<&(String, Option<String>)>,
+) -> String {
+    let mut detail = String::new();
+    if let Some((word, gate)) = champion {
+        detail = match (word.as_str(), gate) {
+            ("none", _) => " The step supplied no outcome.".to_owned(),
+            (_, Some(gate)) => format!(" The step reported `{word}` with reason `{gate}`."),
+            (_, None) => format!(" The step reported `{word}`."),
+        };
+        if let Some(reason) = reap_reason {
+            detail.push_str(&format!(" The daemon's reap reason was `{reason}`."));
+        }
+    }
     format!(
-        "PR #{pr}'s `{label}` lease for the {role} of sweep `{sweep}` on host `{host}` was {verb}. \
+        "PR #{pr}'s `{label}` lease for the {role} of sweep `{sweep}` on host `{host}` was {verb}.{detail} \
          This **PR lease record** (#9401) is no longer live. \
          See `defaults/docs/lease-record.md` § \"PR-phase leases\".",
-        verb = if reaped { "reaped" } else { "released" },
+        verb = if reap_reason.is_some() { "reaped" } else { "released" },
         label = holder.claim_label_text(),
         role = holder.role.as_str(),
         sweep = holder.sweep,
@@ -1740,9 +1756,6 @@ impl Ctx {
         outcome: Option<&str>,
         stop_reason: Option<&str>,
     ) -> i32 {
-        if let Some(path) = &self.lease_file {
-            crate::pr_lease_reap::forget_in(path, &self.held());
-        }
         let (code, released) = self.release_with(None, skip_reason, outcome, stop_reason);
         if released > 0 || code != EXIT_HELD {
             return code;
@@ -1816,8 +1829,9 @@ impl Ctx {
             }
         };
         let mut released = 0;
+        let mut patch_failed = false;
         // #14392: own rows already carrying the released marker (the verdict
-        // step released first); counted only to word the summary line.
+        // step released first).
         let mut already_released = 0;
         // #11855 / #15967: a Judge or a Doctor leaving the PR where its lease
         // found it records it. The PR is read once, and only once an own
@@ -1832,6 +1846,7 @@ impl Ctx {
         };
         // The no-change records this release wrote: `(head, role)` each.
         let mut recorded: Vec<(String, crate::judge_backstop::PassRole)> = Vec::new();
+        let reap_reason = reaped.map(backstop::champion_reap_reason);
         for row in &rows {
             // Our own lease, whatever step it named (ownership ignores it).
             let holder = match parse_record(&row.body) {
@@ -1879,8 +1894,8 @@ impl Ctx {
             let champion = match &typed {
                 Some((word, reason)) => {
                     let mut fields = backstop::format_champion_outcome(word, reason.as_deref());
-                    if let Some(reason) = reaped {
-                        fields.push_str(&backstop::format_champion_reaped(reason));
+                    if let Some(reason) = &reap_reason {
+                        fields.push_str(&format!(" reaped={reason}"));
                     }
                     fields
                 }
@@ -1893,7 +1908,7 @@ impl Ctx {
             let body = format!(
                 "{}\n{}",
                 holder.released_marker_with(&format!("{extra}{champion}")),
-                released_body(&holder, self.pr(), reaped.is_some())
+                released_body(&holder, self.pr(), reap_reason.as_deref(), typed.as_ref())
             );
             if self.gh.patch(row.id, &body).is_ok() {
                 released += 1;
@@ -1920,6 +1935,15 @@ impl Ctx {
                         );
                     }
                 }
+            } else {
+                patch_failed = true;
+            }
+        }
+        // An interrupted or partially failed release leaves the identity for
+        // the daemon to reap. An earlier successful PATCH also confirms release.
+        if reaped.is_none() && !patch_failed && released + already_released > 0 {
+            if let Some(path) = &self.lease_file {
+                crate::pr_lease_reap::forget_in(path, &self.held());
             }
         }
         let verb = if reaped.is_some() {

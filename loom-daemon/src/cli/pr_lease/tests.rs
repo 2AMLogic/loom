@@ -1267,7 +1267,9 @@ fn a_reaped_champion_that_wrote_no_line_records_none_and_why_it_was_reaped() {
         patched.contains(&dead.released_marker_with(" outcome=none reaped=launch_rejected")),
         "{patched}"
     );
-    assert!(patched.contains("was reaped."), "{patched}");
+    let (_, visible) = patched.split_once('\n').unwrap();
+    assert!(visible.contains("The step supplied no outcome."), "{visible}");
+    assert!(visible.contains("The daemon's reap reason was `launch_rejected`."), "{visible}");
     assert!(!patched.contains("reason="), "no gate was named: {patched}");
 }
 
@@ -1302,7 +1304,12 @@ fn a_reaped_champion_stop_records_its_outcome_and_gate() {
             ),
             "{outcome} {gate}: {patched}"
         );
-        assert!(patched.contains("was reaped."), "{patched}");
+        let (_, visible) = patched.split_once('\n').unwrap();
+        assert!(
+            visible.contains(&format!("reported `{outcome}` with reason `{gate}`.")),
+            "{visible}"
+        );
+        assert!(visible.contains("The daemon's reap reason was `exited`."), "{visible}");
         assert!(!patched.contains("outcome=none"), "{patched}");
     }
     // A stop that named no gate is `unspecified`, as the session's own
@@ -1665,6 +1672,43 @@ fn a_sandbox_unavailable_judge_is_reaped_without_a_record_and_a_peer_claims_at_o
     assert!(!patch.contains("verdict=none"), "a sandbox refusal is no pass: {patch}");
     // No record, no hold: a second host's Judge claims the same head at once.
     assert_eq!(ctx(dir.path(), on("host-b", "run-2")).claim(), EXIT_HELD);
+}
+
+#[test]
+fn a_failed_champion_release_stays_listed_until_the_daemon_recovers_it() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let mut owner = who(Role::Champion, "step-champion_merge-77-1");
+    owner.step = Some(StepRole::ChampionMerge);
+    let reaper = crate::pr_lease_reap::Reaper::plan(dir.path(), &owner.sweep);
+    let mut claimant = ctx(dir.path(), owner.clone());
+    claimant.lease_file = Some(reaper.path().to_owned());
+    assert_eq!(claimant.claim(), EXIT_HELD);
+
+    let fail_patch = dir.path().join("fail_patch");
+    fs::write(&fail_patch, "").unwrap();
+    assert_eq!(claimant.release(None, Some("skipped"), Some("ci_pending")), EXIT_HELD);
+    assert!(patched(dir.path()).contains(" PATCH "));
+    assert_eq!(reaper.held(), [claimant.held()]);
+    assert!(fs::read_to_string(dir.path().join("rows"))
+        .unwrap()
+        .contains(&owner.lease_marker()));
+
+    fs::remove_file(fail_patch).unwrap();
+    assert_eq!(
+        ctx(dir.path(), owner.clone()).reap("exited", Some("skipped"), Some("ci_pending")),
+        EXIT_HELD
+    );
+    let recovered = owner.released_marker_with(" outcome=skipped reason=ci_pending reaped=exited");
+    assert!(fs::read_to_string(dir.path().join("rows"))
+        .unwrap()
+        .contains(&recovered));
+    assert!(patched(dir.path()).contains("The daemon's reap reason was `exited`."));
+
+    // A retry that finds the confirmed release can now drop the local row.
+    assert_eq!(claimant.release(None, None, None), EXIT_HELD);
+    assert!(reaper.held().is_empty());
+    assert_eq!(patched(dir.path()).matches(" PATCH ").count(), 2);
 }
 
 #[test]

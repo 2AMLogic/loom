@@ -125,6 +125,10 @@ pub struct Held {
 /// record `outcome=none` whatever the step had said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedOutcome {
+    /// The PR named by the outcome line.
+    pub pr: u64,
+    /// The dispatch whose log section supplied the line.
+    pub sweep: String,
     /// The outcome word as the line wrote it (`skipped`, `held`, …).
     pub word: String,
     /// The bounded `reason=` gate of a `skipped` / `requeued` stop.
@@ -193,7 +197,9 @@ impl Held {
             "--reason".into(),
             reason.into(),
         ];
-        if let Some(typed) = typed {
+        if let Some(typed) = typed.filter(|outcome| {
+            self.role == "champion" && self.pr == outcome.pr && self.sweep == outcome.sweep
+        }) {
             args.extend(["--outcome".into(), typed.word.clone()]);
             if let Some(gate) = &typed.gate {
                 args.extend(["--gate".into(), gate.clone()]);
@@ -331,9 +337,7 @@ impl Reaper {
     /// with `prepare` applied to the command (the per-owner `gh` config, in
     /// production). Returns how many reaps exited 0. A child past
     /// [`REAP_TIMEOUT`] is killed. `typed`, a dead Champion merge step's own
-    /// outcome (#17033), rides the reap of the `champion` lease alone: it is
-    /// that step's word about that PR, and no other role's record has a
-    /// field for it.
+    /// outcome (#17033), rides only the Champion lease for that PR and sweep.
     pub fn reap(
         &self,
         bin: &Path,
@@ -343,7 +347,6 @@ impl Reaper {
     ) -> usize {
         let mut ok = 0;
         for held in self.held() {
-            let typed = typed.filter(|_| held.role == "champion");
             let mut cmd = Command::new(bin);
             cmd.args(held.reap_args(&self.root, reason, typed))
                 .current_dir(&self.root)

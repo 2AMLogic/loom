@@ -395,21 +395,17 @@ pub(crate) fn format_champion_outcome(word: &str, reason: Option<&str>) -> Strin
     }
 }
 
-/// The `reaped=` field beside [`format_champion_outcome`]'s on a Champion
-/// merge lease the daemon released for its step (#17033): why the daemon did.
-/// The reap reason in the outcome fields' own token charset — so
-/// `launch_rejected` stays one word — and `unknown` when nothing is left.
-/// A merge records no typed outcome and so no reap reason: the PR says it.
-pub(crate) fn format_champion_reaped(reason: &str) -> String {
+/// The bounded reap reason shared by the Champion marker and its visible prose.
+pub(crate) fn champion_reap_reason(reason: &str) -> String {
     let token: String = reason
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(32)
         .collect();
     if token.is_empty() {
-        " reaped=unknown".to_string()
+        "unknown".to_string()
     } else {
-        format!(" reaped={token}")
+        token
     }
 }
 

@@ -134,15 +134,18 @@ fn a_reap_carries_the_dead_champion_step_outcome_on_its_champion_lease_alone() {
         ..judge(pr, sweep)
     };
     record_in(reaper.path(), &champion(77, "s1"));
-    record_in(reaper.path(), &champion(78, "s2"));
-    record_in(reaper.path(), &judge(79, "s3"));
+    record_in(reaper.path(), &champion(78, "s1"));
+    record_in(reaper.path(), &champion(77, "s2"));
+    record_in(reaper.path(), &judge(77, "s1"));
     let typed = |word: &str, gate: Option<&str>| TypedOutcome {
+        pr: 77,
+        sweep: "s1".into(),
         word: word.into(),
         gate: gate.map(str::to_string),
     };
     assert_eq!(
         reaper.reap(&bin, "exited", Some(&typed("skipped", Some("guard_refused"))), |_| {}),
-        3
+        4
     );
     let root = dir.path().display();
     let argv = |log: &Path| -> Vec<String> {
@@ -160,17 +163,21 @@ fn a_reap_carries_the_dead_champion_step_outcome_on_its_champion_lease_alone() {
                  exited --outcome skipped --gate guard_refused --workspace {root}"
             ),
             format!(
-                "lease pr reap 78 --role champion --host host-a1b2c3d4 --sweep-id s2 --reason \
-                 exited --outcome skipped --gate guard_refused --workspace {root}"
+                "lease pr reap 78 --role champion --host host-a1b2c3d4 --sweep-id s1 --reason \
+                 exited --workspace {root}"
             ),
             format!(
-                "lease pr reap 79 --role judge --host host-a1b2c3d4 --sweep-id s3 --reason \
+                "lease pr reap 77 --role champion --host host-a1b2c3d4 --sweep-id s2 --reason \
+                 exited --workspace {root}"
+            ),
+            format!(
+                "lease pr reap 77 --role judge --host host-a1b2c3d4 --sweep-id s1 --reason \
                  exited --workspace {root}"
             ),
         ]
     );
     std::fs::remove_file(&log).unwrap();
-    assert_eq!(reaper.reap(&bin, "timeout", Some(&typed("held", None)), |_| {}), 3);
+    assert_eq!(reaper.reap(&bin, "timeout", Some(&typed("held", None)), |_| {}), 4);
     assert!(
         argv(&log)[0].contains(
             "lease pr reap 77 --role champion --host host-a1b2c3d4 --sweep-id s1 --reason \

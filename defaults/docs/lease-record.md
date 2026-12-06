@@ -931,9 +931,11 @@ only when an App-authored record like this names its session and runtime.
   released it, `reaped=<reason>` (`exited`, `timeout`, `cancelled`,
   `launch_rejected`, `provider_exhausted`, `rate_limited`,
   `sandbox_unavailable` or `seat_busy`). A step that wrote no line leaves
-  `outcome=none reaped=<reason>`. Before #17033 a reap recorded
-  `outcome=none` whatever the step had said, so an approved PR's timeline
-  showed a bare reaped lease and no trace of why the merge did not happen.
+  `outcome=none reaped=<reason>`. The visible comment also gives the outcome,
+  any stop reason and the reason for the reap. If the step supplied no outcome,
+  the comment says so. Only the matching PR and sweep receive the step's outcome.
+  A failed release leaves the lease on the daemon's list so it can retry the
+  forge update when the step ends.
   Readers of the identity read the first three tokens only, and nothing
   parses these fields back off the forge: the step's journal is the
   telemetry source, and a reap journals nothing.

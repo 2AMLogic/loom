@@ -379,8 +379,14 @@ impl SectionOutcome {
     /// it named. The daemon's reap of a Champion merge step's lease carries
     /// it (#17033), so a session that wrote its `CHAMPION-STEP` line and
     /// ended without releasing leaves that on the PR, not `outcome=none`.
-    pub(crate) fn lease_outcome(&self) -> crate::pr_lease_reap::TypedOutcome {
+    pub(crate) fn lease_outcome(
+        &self,
+        item: u32,
+        sweep_id: &str,
+    ) -> crate::pr_lease_reap::TypedOutcome {
         crate::pr_lease_reap::TypedOutcome {
+            pr: u64::from(item),
+            sweep: sweep_id.to_owned(),
             word: self.word.clone(),
             gate: self.stop.clone(),
         }
@@ -912,9 +918,10 @@ impl SweepRegistry {
             // the pre-claimed lease is not its own, or die on its release);
             // the lease it leaves must then say what the step decided, not
             // `outcome=none` — the daemon has already read the line above.
-            let typed = (role == StepRole::ChampionMerge)
-                .then(|| unlined.as_ref().map(SectionOutcome::lease_outcome))
-                .flatten();
+            let typed = unlined
+                .as_ref()
+                .filter(|_| role == StepRole::ChampionMerge)
+                .map(|outcome| outcome.lease_outcome(item, sweep_id));
             self.reap_step_leases(sweep_id, reason, typed.as_ref());
         }
         if !self.config.skip_label_flip {

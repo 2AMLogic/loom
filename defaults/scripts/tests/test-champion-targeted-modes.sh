@@ -207,6 +207,8 @@ check "--pr: no Champion state file is removed with rm -f, which a runtime's com
   doc_lacks "$TARGETED_MD" 'rm -f "/tmp/loom-champion/'
 check "PR facts: no Champion state file is removed with rm -f (#17033)" \
   doc_lacks "$PR_MERGE_MD" 'rm -f "/tmp/loom-champion/'
+check "PR merge checks and queue step clean up their temporary files without force (#17033)" \
+  doc_lacks "$PR_MERGE_MD" 'rm -f "$'
 check "batch Step 3 never reads a pin it was not given: the guard is a no-op without a pin file" \
   doc_has "$PR_MERGE_MD" 'if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9'
 check "--pr: full criteria, sticky holds, merge-risk axes, health pass" \
