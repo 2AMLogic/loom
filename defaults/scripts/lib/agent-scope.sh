@@ -56,6 +56,8 @@
 #                            child (a `git`, a `rustc`). With `continue` only
 #                            the offending command fails and the agent reacts.
 #   <the launcher's own -p arguments>
+#   -p MemorySwapMax=0       (#16271) a scope at its MemoryMax is killed, not
+#                            swapped; probed on its own and dropped if rejected.
 #   -p MemoryMax=<n>M        (#11094) `loom-daemon ram-scope-limit` sizes it
 #                            from the per-repo peak history the daemon keeps,
 #                            so an over-budget build dies INSIDE its own
@@ -153,6 +155,36 @@ loom_agent_scope_wrap() {
             log_info "$tag: scope MemoryMax=${_mem_max_mb}M (autonomous.agentMemoryMax=off or LOOM_SWEEP_MEMORY_MAX=0 disables; issue #11094)" ;;
         3:[0-9]*) log_warn "$tag: MemoryMax=${_mem_max_mb}M rejected by systemd (memory controller not delegated?); scope runs without a memory limit (issue #11094)" ;;
     esac
+
+    # MemorySwapMax=0 (#16271): a scope that runs into its MemoryMax must be
+    # killed, not swapped out — on a host with swap an unbounded scope would
+    # otherwise push everyone else's pages into swap first. Probed on its own:
+    # the scope probes below share this props array, so an unprobed property a
+    # host rejects (cgroup v1 without swap accounting, a memory controller that
+    # is not delegated) would fail BOTH probes and cost that host its CPUQuota
+    # and OOMPolicy=continue as well.
+    if systemd-run --user --scope --quiet -p "MemorySwapMax=0" -- true >/dev/null 2>&1; then
+        _props+=(-p "MemorySwapMax=0")
+    else
+        log_warn "$tag: systemd rejected MemorySwapMax=0 (no swap accounting, or the memory controller is not delegated); the scope may use swap (issue #16271)"
+    fi
+
+    # oom_score_adj (#16271): the kernel's OOM killer adds it to a process's
+    # badness, so the higher a process's value the sooner it dies. The daemon's
+    # unit holds 100 (daemon_start::render); this puts the agent at 200 so a
+    # starved host kills the agent before the daemon that would relaunch it. An
+    # unprivileged process may only RAISE its own value, and a child inherits
+    # its parent's, so the raise belongs here: an agent spawned by a daemon at
+    # 100 would otherwise sit level with it.
+    local _oom_adj
+    _oom_adj="$(cat /proc/self/oom_score_adj 2>/dev/null || echo 200)"
+    if [[ "$_oom_adj" =~ ^-?[0-9]+$ ]] && (( _oom_adj < 200 )); then
+        if echo 200 >/proc/self/oom_score_adj 2>/dev/null; then
+            log_info "$tag: scope oom_score_adj=200 (daemon at 100; a starved host kills the agent first; issue #16271)"
+        else
+            log_warn "$tag: could not raise oom_score_adj to 200; under memory pressure the agent is not preferred over the daemon (issue #16271)"
+        fi
+    fi
 
     # A separate random suffix on the PROBE unit's own name keeps it from
     # ever colliding with the real unit this launch will create, however

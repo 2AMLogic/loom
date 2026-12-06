@@ -55,6 +55,29 @@ fn ci_cache() -> &'static Mutex<CiCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// [`cached_ci`] against the daemon's shared cache. The lock is released
+/// before this returns, so a caller may read CI on a miss and store it with
+/// [`store_ci`]. Never write `match cached_ci(&ci_cache().lock()…, …)`: a
+/// guard taken in a `match` scrutinee lives to the end of the `match`, and
+/// storing in an arm then locks the same `std::sync::Mutex` twice on one
+/// thread. That wedged the work finder on every host the first time a hold
+/// stood at an unchanged head with readable CI (2026-12-01).
+fn lookup_ci(slug: &str, sha: &str, now: Instant) -> Option<Option<HeadCi>> {
+    let cache = ci_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cached_ci(&cache, slug, sha, now)
+}
+
+/// [`cache_ci`] against the daemon's shared cache; the lock is held only for
+/// the insert.
+fn store_ci(slug: &str, sha: &str, ci: Option<HeadCi>, now: Instant) {
+    let mut cache = ci_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache_ci(&mut cache, slug, sha, ci, now);
+}
+
 /// The daemon's hold standing on a PR, from its trusted comments: the
 /// comment carrying the newest unreleased hold record
 /// ([`backstop::standing_hold`]), that record, and the comment's own
@@ -218,11 +241,6 @@ pub fn release_holds(
         root: root.to_path_buf(),
         write_repo: write_target(root),
     };
-    let cache = || {
-        ci_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
     for row in held {
         let Some(head) = heads.get(&row.number) else {
             continue;
@@ -247,7 +265,9 @@ pub fn release_holds(
         let ci = if !same_head || hold.ci == backstop::CI_UNREADABLE {
             None
         } else {
-            match cached_ci(&cache(), slug, head, now) {
+            // `lookup_ci` returns with the cache unlocked: the miss arm
+            // below stores into it.
+            match lookup_ci(slug, head, now) {
                 Some(ci) => ci,
                 None => {
                     if reads >= MAX_HOLD_RELEASE_READS {
@@ -258,7 +278,7 @@ pub fn release_holds(
                     }
                     reads += 1;
                     let ci = read_ci(&gh, head);
-                    cache_ci(&mut cache(), slug, head, ci.clone(), now);
+                    store_ci(slug, head, ci.clone(), now);
                     ci
                 }
             }

@@ -2,12 +2,12 @@
 //! `spawn-claude.sh` puts on its systemd `--user` scope (#11094, slice 2).
 //!
 //! The work finder records every agent scope's `memory.peak` into a per-repo
-//! rolling history ([`crate::ram_peaks`], `~/.loom/ram-peaks.json`) and
-//! charges admission with it. This is the containment half: a scope gets a
-//! `MemoryMax` sized from the SAME history, so an over-budget build (a 13 GB
-//! `rustc`) is OOM-killed INSIDE its own cgroup — with `OOMPolicy=continue`
-//! only that command fails and the agent sees the error — instead of the
-//! kernel's global OOM killer picking a victim.
+//! rolling history ([`crate::ram_peaks`], `~/.loom/ram-peaks.json`). This is
+//! the containment half: a scope gets a `MemoryMax`, so an over-budget build
+//! is OOM-killed INSIDE its own cgroup — with `OOMPolicy=continue` only that
+//! command fails and the agent sees the error — instead of the kernel's
+//! global OOM killer picking a victim, or the host freezing under the
+//! pressure (#16270).
 //!
 //! `MemoryMax`, not `MemoryHigh`: `MemoryHigh` only throttles/reclaims and
 //! never kills, so on a no-swap host a runaway build would stall instead of
@@ -19,13 +19,24 @@
 //!
 //! # Policy
 //!
-//! Conservative by construction: NO history for the repo (or a missing /
-//! corrupt store) means NO limit, so a fresh repo behaves exactly as before.
-//! With history the limit is `max(floor, high_water * pct / 100)`.
+//! `off` and an explicit MiB value are honoured as asked. The other two modes:
+//!
+//! - `auto` sizes the limit from the repo's history:
+//!   `max(floor, high_water * pct / 100)`. With NO history for the repo (a
+//!   fresh or rolled host, a missing / corrupt store) it falls to the fixed
+//!   backstop (#16271).
+//! - `backstop` is always the fixed backstop,
+//!   [`policy::backstop_mb`] of host RAM. It never reads history, so no
+//!   observed peak can lower it.
+//!
+//! Before #16271 no history meant no limit at all, so a fresh host never got a
+//! ceiling. The backstop is a share of host RAM rather than host RAM split
+//! across the agent seats: its target is a 17–26 GiB runaway, not a 9 GiB
+//! `rustc`, so it must leave a real compile room (#16270).
 //!
 //! | Env (wins) | Config key (any tier, #12246) | Meaning | Default |
 //! |---|---|---|---|
-//! | `LOOM_SWEEP_MEMORY_MAX` | `autonomous.agentMemoryMax` | `off` (or `0`/`false`/`no`) disables; `auto` derives from history; a positive integer is an explicit MiB limit (no history needed) | `auto` |
+//! | `LOOM_SWEEP_MEMORY_MAX` | `autonomous.agentMemoryMax` | `off` (or `0`/`false`/`no`) disables; `auto` derives from history, else the fixed backstop; `backstop` is always the fixed backstop; a positive integer is an explicit MiB limit (no history needed) | `auto` |
 //! | `LOOM_SWEEP_MEMORY_MAX_PCT` | `autonomous.agentMemoryMaxPct` | multiple of the observed peak (values under 100 are ignored) | `200` |
 //! | `LOOM_SWEEP_MEMORY_MAX_MIN_MB` | `autonomous.agentMemoryMaxMinMb` | floor for a derived limit, MiB | `4096` |
 //! | `LOOM_RAM_PEAKS_PATH` | — | history file (same override as the daemon) | `~/.loom/ram-peaks.json` |
@@ -43,7 +54,7 @@
 //! | Exit | stdout | Meaning |
 //! |---|---|---|
 //! | `0` | limit in MiB | apply `-p MemoryMax=<n>M` |
-//! | `1` | — | no limit applies (disabled / no history / >= host RAM) — an answer, not an error |
+//! | `1` | — | no limit applies (disabled / host RAM unknown / >= host RAM) — an answer, not an error |
 //! | `3` | limit in MiB | `--probe` was given and systemd rejected the property (memory controller not delegated?) — run without a limit |
 //!
 //! Any other exit (including an older binary that lacks this subcommand) must
@@ -55,7 +66,7 @@ use std::process::{Command, Stdio};
 use anyhow::Result;
 
 use crate::ram_peaks;
-use crate::ram_scope_limit::{MaxMode, Resolved};
+use crate::ram_scope_limit::{self as policy, MaxMode, Resolved};
 
 /// No limit applies. Not an error.
 const EX_NO_LIMIT: i32 = 1;
@@ -86,23 +97,19 @@ pub(crate) fn scope_limit_mb(s: &Resolved, peak_bytes: Option<u64>, total_mb: u6
     let limit = match s.max.value {
         MaxMode::Off => return None,
         MaxMode::Mib(explicit) => explicit,
-        MaxMode::Auto => {
-            let peak = peak_bytes.filter(|&b| b > 0)?;
-            (u128::from(peak) * u128::from(s.pct.value) / 100 / u128::from(MIB))
+        // The fixed backstop (#16271): host RAM only, never history.
+        MaxMode::Backstop => policy::backstop_mb(total_mb)?,
+        MaxMode::Auto => match peak_bytes.filter(|&b| b > 0) {
+            Some(peak) => (u128::from(peak) * u128::from(s.pct.value) / 100 / u128::from(MIB))
                 .try_into()
                 .unwrap_or(u64::MAX)
-                .max(s.floor_mb.value)
-        }
+                .max(s.floor_mb.value),
+            // No history (#16271): the fixed backstop, so a fresh host has a
+            // ceiling too.
+            None => policy::backstop_mb(total_mb)?,
+        },
     };
     (total_mb == 0 || limit < total_mb).then_some(limit)
-}
-
-/// Host RAM in MiB from `/proc/meminfo`, `0` when unreadable.
-fn host_total_mb() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| crate::host_pressure::parse_meminfo(&t).mem_total_kb)
-        .map_or(0, |kb| kb / 1024)
 }
 
 /// The repo's observed high-water mark from the peaks store.
@@ -134,14 +141,23 @@ fn systemd_accepts(mb: u64) -> bool {
 }
 
 /// The one-line account of the decision and the source that made it.
-fn describe(s: &Resolved, limit: Option<u64>) -> String {
+fn describe(s: &Resolved, limit: Option<u64>, total_mb: u64, peak: Option<u64>) -> String {
     let what = match (s.max.value, limit) {
         (MaxMode::Off, _) => "no MemoryMax (off)".to_string(),
-        (_, None) => "no MemoryMax (no history, or not below host RAM)".to_string(),
+        (_, None) if total_mb > 0 => "no MemoryMax (not below host RAM)".to_string(),
+        (_, None) => "no MemoryMax (host RAM unknown)".to_string(),
         (MaxMode::Mib(_), Some(mb)) => format!("MemoryMax={mb}M (explicit)"),
-        (MaxMode::Auto, Some(mb)) => format!(
+        (MaxMode::Backstop, Some(mb)) => format!(
+            "MemoryMax={mb}M (backstop: {}% of {total_mb}M host)",
+            policy::DEFAULT_BACKSTOP_PCT
+        ),
+        (MaxMode::Auto, Some(mb)) if peak.is_some_and(|p| p > 0) => format!(
             "MemoryMax={mb}M (auto: pct={} from {}, floor={}M from {})",
             s.pct.value, s.pct.source, s.floor_mb.value, s.floor_mb.source
+        ),
+        (MaxMode::Auto, Some(mb)) => format!(
+            "MemoryMax={mb}M (auto: no history, backstop {}% of {total_mb}M host)",
+            policy::DEFAULT_BACKSTOP_PCT
         ),
     };
     format!("{what}; agentMemoryMax from {}", s.max.source)
@@ -165,14 +181,18 @@ pub(crate) struct Decision {
 /// Resolve the scope limit for `workspace`; `probe` asks whether systemd
 /// accepts it on this host (see [`Decision::probe_rejected`]).
 pub(crate) fn decide(workspace: &Path, probe: bool) -> Decision {
-    let settings = crate::ram_scope_limit::resolve_process(workspace);
-    let peak = observed_peak(workspace);
-    let limit = scope_limit_mb(&settings, peak, host_total_mb());
+    let settings = policy::resolve_process(workspace);
+    // Only `auto` reads history; `backstop` does not even look at it (#16271).
+    let peak = matches!(settings.max.value, MaxMode::Auto)
+        .then(|| observed_peak(workspace))
+        .flatten();
+    let total_mb = policy::host_total_mb();
+    let limit = scope_limit_mb(&settings, peak, total_mb);
     let probe_rejected = probe && limit.is_some_and(|mb| !systemd_accepts(mb));
     Decision {
         limit_mb: limit,
         probe_rejected,
-        description: describe(&settings, limit),
+        description: describe(&settings, limit, total_mb, peak),
     }
 }
 
@@ -209,6 +229,9 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * MIB;
+    /// A 61 GiB fleet host; its backstop is 24 985 MiB (40%).
+    const HOST_MB: u64 = 62_464;
+    const BACKSTOP_MB: u64 = 24_985;
 
     fn s(max: Option<MaxMode>, pct: Option<u64>, floor: Option<u64>) -> Resolved {
         let mut r = Resolved::default();
@@ -225,62 +248,99 @@ mod tests {
     }
 
     #[test]
-    fn no_history_means_no_limit() {
-        assert_eq!(scope_limit_mb(&Resolved::default(), None, 30_000), None);
-        assert_eq!(scope_limit_mb(&Resolved::default(), Some(0), 30_000), None);
+    fn no_history_derives_the_fixed_backstop() {
+        // #16271: `auto` on a fresh host gets the backstop, not "no limit".
+        assert_eq!(scope_limit_mb(&Resolved::default(), None, HOST_MB), Some(BACKSTOP_MB));
+        // A zero peak is no history.
+        assert_eq!(scope_limit_mb(&Resolved::default(), Some(0), HOST_MB), Some(BACKSTOP_MB));
+        // The derived limit's floor does not raise the backstop: it has to
+        // stay below host RAM.
+        assert_eq!(scope_limit_mb(&s(None, None, Some(50_000)), None, HOST_MB), Some(BACKSTOP_MB));
     }
 
     #[test]
-    fn derived_limit_is_pct_of_high_water() {
-        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), 65_536), Some(26_624));
-        assert_eq!(scope_limit_mb(&s(None, Some(150), None), Some(13 * GIB), 65_536), Some(19_968));
+    fn backstop_mode_never_reads_history() {
+        let backstop = s(Some(MaxMode::Backstop), None, None);
+        assert_eq!(scope_limit_mb(&backstop, None, HOST_MB), Some(BACKSTOP_MB));
+        // A peak, high or low, moves it neither way.
+        assert_eq!(scope_limit_mb(&backstop, Some(40 * GIB), HOST_MB), Some(BACKSTOP_MB));
+        assert_eq!(scope_limit_mb(&backstop, Some(GIB), HOST_MB), Some(BACKSTOP_MB));
+        let floored = s(Some(MaxMode::Backstop), None, Some(50_000));
+        assert_eq!(scope_limit_mb(&floored, Some(GIB), HOST_MB), Some(BACKSTOP_MB));
     }
 
     #[test]
-    fn small_peak_is_raised_to_the_floor() {
+    fn the_limit_is_never_at_or_above_host_ram() {
+        // A derived limit at or above host RAM is not applied.
+        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), 20_000), None);
+        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), 26_624), None);
+        // The backstop scales down with the host instead of being dropped.
+        assert_eq!(scope_limit_mb(&Resolved::default(), None, 2_000), Some(800));
+        assert_eq!(scope_limit_mb(&Resolved::default(), None, 4096), Some(1_638));
+        // Unknown host RAM: nothing to derive a backstop from, but a limit
+        // that did not need host RAM gets no ceiling check.
+        assert_eq!(scope_limit_mb(&Resolved::default(), None, 0), None);
+        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), 0), Some(26_624));
+    }
+
+    #[test]
+    fn off_still_disables() {
+        let off = s(Some(MaxMode::Off), None, None);
+        assert_eq!(scope_limit_mb(&off, None, HOST_MB), None);
+        assert_eq!(scope_limit_mb(&off, Some(13 * GIB), HOST_MB), None);
+        assert_eq!(scope_limit_mb(&off, None, 0), None);
+    }
+
+    #[test]
+    fn explicit_values_are_unchanged() {
+        let explicit = s(Some(MaxMode::Mib(8000)), None, None);
+        assert_eq!(scope_limit_mb(&explicit, None, 30_000), Some(8000));
+        assert_eq!(scope_limit_mb(&explicit, Some(13 * GIB), 30_000), Some(8000));
+        assert_eq!(scope_limit_mb(&explicit, None, 6000), None);
+    }
+
+    #[test]
+    fn history_still_sizes_auto() {
+        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), HOST_MB), Some(26_624));
+        assert_eq!(
+            scope_limit_mb(&s(None, Some(150), None), Some(13 * GIB), HOST_MB),
+            Some(19_968)
+        );
         assert_eq!(scope_limit_mb(&Resolved::default(), Some(GIB), 30_000), Some(4096));
         assert_eq!(scope_limit_mb(&s(None, None, Some(8000)), Some(GIB), 30_000), Some(8000));
     }
 
     #[test]
-    fn limit_at_or_above_host_ram_is_not_applied() {
-        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), 20_000), None);
-        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), 26_624), None);
-        // Unknown host RAM: no ceiling check.
-        assert_eq!(scope_limit_mb(&Resolved::default(), Some(13 * GIB), 0), Some(26_624));
-    }
-
-    #[test]
-    fn off_disables() {
-        assert_eq!(
-            scope_limit_mb(&s(Some(MaxMode::Off), None, None), Some(13 * GIB), 65_536),
-            None
-        );
-        assert_eq!(scope_limit_mb(&s(Some(MaxMode::Off), None, None), None, 0), None);
-    }
-
-    #[test]
-    fn explicit_limit_needs_no_history() {
-        let explicit = s(Some(MaxMode::Mib(8000)), None, None);
-        assert_eq!(scope_limit_mb(&explicit, None, 30_000), Some(8000));
-        assert_eq!(scope_limit_mb(&explicit, None, 6000), None);
-    }
-
-    #[test]
-    fn auto_without_history_is_no_limit() {
-        assert_eq!(scope_limit_mb(&s(Some(MaxMode::Auto), None, None), None, 65_536), None);
-    }
-
-    #[test]
     fn describe_names_the_source() {
         let mut r = s(Some(MaxMode::Off), None, None);
-        r.max.source = crate::ram_scope_limit::Source::Env("LOOM_SWEEP_MEMORY_MAX");
+        r.max.source = policy::Source::Env("LOOM_SWEEP_MEMORY_MAX");
         assert_eq!(
-            describe(&r, None),
+            describe(&r, None, HOST_MB, None),
             "no MemoryMax (off); agentMemoryMax from env LOOM_SWEEP_MEMORY_MAX"
         );
-        let line = describe(&Resolved::default(), Some(26_624));
+        let line = describe(&Resolved::default(), Some(26_624), HOST_MB, Some(13 * GIB));
         assert!(line.starts_with("MemoryMax=26624M (auto: pct=200 from default"), "{line}");
         assert!(line.ends_with("agentMemoryMax from default"), "{line}");
+    }
+
+    #[test]
+    fn describe_names_the_backstop() {
+        assert_eq!(
+            describe(&Resolved::default(), Some(BACKSTOP_MB), HOST_MB, None),
+            "MemoryMax=24985M (auto: no history, backstop 40% of 62464M host); \
+             agentMemoryMax from default"
+        );
+        let backstop = s(Some(MaxMode::Backstop), None, None);
+        assert!(describe(&backstop, Some(BACKSTOP_MB), HOST_MB, Some(GIB))
+            .starts_with("MemoryMax=24985M (backstop: 40% of 62464M host)"),);
+        assert_eq!(
+            describe(&Resolved::default(), None, 0, None),
+            "no MemoryMax (host RAM unknown); agentMemoryMax from default"
+        );
+        let explicit = s(Some(MaxMode::Mib(8000)), None, None);
+        assert_eq!(
+            describe(&explicit, None, 6000, None),
+            "no MemoryMax (not below host RAM); agentMemoryMax from default"
+        );
     }
 }

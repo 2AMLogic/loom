@@ -104,8 +104,9 @@ if [[ "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" == *"-p MemoryMax=4096M"
     ok "headless: the CLI is exec'd behind systemd-run --user --scope, named, in loom-agents.slice, with MemoryMax + OOMPolicy=continue"
 else bad "headless wrap: $FINAL"; fi
 if [[ "$OUT" == *"fake-cli ran"* ]]; then ok "headless: the CLI still runs"; else bad "headless: the CLI still runs: $OUT"; fi
-if [[ "$(calls)" == "2" && "$(head -n1 "$SYSTEMD_RUN_LOG")" == *"--unit=loom-agent-probe-"*"-- true" ]]; then
-    ok "a throwaway probe scope (-- true) precedes the real one, under the loom-agent-probe- name"
+if [[ "$(calls)" == "3" && "$(head -n1 "$SYSTEMD_RUN_LOG")" == *"-p MemorySwapMax=0 -- true" \
+        && "$(sed -n 2p "$SYSTEMD_RUN_LOG")" == *"--unit=loom-agent-probe-"*"-- true" ]]; then
+    ok "a MemorySwapMax=0 probe (#16271), then a throwaway probe scope (-- true) under the loom-agent-probe- name, precede the real one"
 else bad "probe shape: $(cat "$SYSTEMD_RUN_LOG")"; fi
 if [[ "$OUT" == *"spawn-generic(aider): scope enforced via systemd --user scope unit=loom-agent-"* ]]; then
     ok "the outcome is logged under the launcher's name"
@@ -151,7 +152,7 @@ if [[ "$FINAL" != *"--unit="* && "$FINAL" != *"--slice="* && "$FINAL" == *"OOMPo
 else bad "unnamed fallback: $FINAL / $OUT"; fi
 
 OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 STUB_FAIL_PROBES=1)"
-if [[ "$(calls)" == "2" && "$OUT" == *"probe failed"* && "$OUT" == *"NO scope"* && "$OUT" == *"fake-cli ran scope-unit=unset"* ]]; then
+if [[ "$(calls)" == "3" && "$OUT" == *"probe failed"* && "$OUT" == *"NO scope"* && "$OUT" == *"fake-cli ran scope-unit=unset"* ]]; then
     ok "both probes failing: the CLI runs unwrapped (today's behaviour) with a warning, never a failed spawn"
 else bad "probe failure: calls=$(calls) $OUT"; fi
 

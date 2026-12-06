@@ -130,21 +130,12 @@ pub fn load_state(path: &Path) -> BackfillState {
         .unwrap_or_default()
 }
 
-/// Persist `state` to `path` atomically (temp file + rename, mirroring
-/// [`crate::observability::queue::persist_to`]), creating parent directories
-/// as needed. Best-effort: a write failure is logged and swallowed — the next
+/// Persist `state` to `path` atomically (through
+/// [`crate::fs_util::write_atomic`]), creating parent directories as needed.
+/// Best-effort: a write failure is logged and swallowed — the next
 /// pass simply re-offers already-queued records, which the backend's
 /// idempotent ingest absorbs harmlessly.
 pub fn save_state(path: &Path, state: &BackfillState) {
-    if let Some(parent) = path.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            log::warn!(
-                "observability: could not create backfill state dir {}: {error}",
-                parent.display()
-            );
-            return;
-        }
-    }
     let json = match serde_json::to_string(state) {
         Ok(json) => json,
         Err(error) => {
@@ -152,15 +143,9 @@ pub fn save_state(path: &Path, state: &BackfillState) {
             return;
         }
     };
-    let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    if let Err(error) = std::fs::write(&temporary, json) {
-        log::warn!(
-            "observability: failed to write backfill state {}: {error}",
-            temporary.display()
-        );
-        return;
-    }
-    if let Err(error) = std::fs::rename(&temporary, path) {
+    if let Err(error) =
+        crate::fs_util::write_atomic(path, json.as_bytes(), crate::fs_util::AtomicOpts::default())
+    {
         log::warn!(
             "observability: failed to persist backfill state to {}: {error}",
             path.display()
@@ -566,6 +551,26 @@ mod tests {
         };
         save_state(&path, &state);
         assert_eq!(load_state(&path), state);
+    }
+
+    // A directory sitting where the state file belongs makes the rename into
+    // it fail; the save must still leave nothing but that directory behind.
+    #[test]
+    fn a_failed_save_leaves_no_staging_file_behind() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backfill-state.json");
+        std::fs::create_dir(&path).unwrap();
+        save_state(&path, &BackfillState::default());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["backfill-state.json"],
+            "a failed save must not leak its staging file beside the target"
+        );
     }
 
     #[test]

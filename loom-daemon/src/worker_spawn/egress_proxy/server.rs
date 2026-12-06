@@ -3,8 +3,10 @@
 //!
 //! Hand-rolled HTTP/1.1 over [`tokio::net::TcpListener`], for the same reason
 //! [`crate::serve`] is: this daemon has no HTTP framework and one narrow
-//! forwarding surface does not justify adding one. The outbound half reuses the
-//! `reqwest` client already vendored for the observability exporter.
+//! forwarding surface does not justify adding one. The framing itself — head,
+//! `Content-Length`, `chunked` — is [`crate::http1_frame`], shared with the
+//! OTLP relay receiver (#16519). The outbound half reuses the `reqwest`
+//! client already vendored for the observability exporter.
 //!
 //! # What this listener will and will not do
 //!
@@ -55,8 +57,9 @@ use super::observe;
 use super::registry::{Record, Refusal, Registry, CREDENTIAL_HEADERS};
 use super::rotation::{self, ControlRefusal, RotateRequest};
 use crate::api_keys_pool::classify::{self, Classification};
+use crate::http1_frame::{self, FrameError, Head, MissingLength};
 use std::net::SocketAddr;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 /// Cap on the request head (request line + headers). Generous for an LLM API
@@ -155,32 +158,48 @@ async fn handle(
     registry: &Registry,
     client: &reqwest::Client,
 ) -> std::io::Result<()> {
-    let Some((head, leftover)) = read_head(&mut stream).await? else {
-        return Ok(());
+    let (raw, leftover) = match http1_frame::read_head(&mut stream, MAX_HEAD_BYTES).await {
+        Ok(read) => read,
+        // A peer that closed before presenting a head gets no answer.
+        Err(FrameError::Closed) => return Ok(()),
+        Err(error) => {
+            return write_status(&mut stream, frame_status(error), "request head rejected").await
+        }
     };
-    let Some(request) = Head::parse(&head) else {
+    let Some(request) = Head::parse(&raw) else {
         return refuse(&mut stream, Refusal::MethodNotAllowed, peer, None).await;
     };
-    if is_control(&request.path_and_query()) {
+    if is_control(&path_and_query(&request)) {
         return control(&mut stream, &request, leftover, peer, registry).await;
     }
+    let presented = presented_credentials(&request);
     let record = match registry.authorize(
         &request.method,
-        &request.presented,
-        request.requested_authority().as_deref(),
+        &presented,
+        requested_authority(&request).as_deref(),
     ) {
         Ok(record) => record,
         Err(refusal) => {
             let launch = registry
-                .authorize(&request.method, &request.presented, None)
+                .authorize(&request.method, &presented, None)
                 .ok()
                 .map(|r| r.launch_id);
             return refuse(&mut stream, refusal, peer, launch.as_deref()).await;
         }
     };
-    let body = match read_body(&mut stream, &request, leftover).await {
+    let body = match http1_frame::read_body(
+        &mut stream,
+        &request,
+        leftover,
+        MAX_BODY_BYTES,
+        MissingLength::Empty,
+    )
+    .await
+    {
         Ok(body) => body,
-        Err(status) => return write_status(&mut stream, status, "request body rejected").await,
+        Err(error) => {
+            return write_status(&mut stream, frame_status(error), "request body rejected").await
+        }
     };
     forward(&mut stream, &request, body, &record, client, registry).await
 }
@@ -202,10 +221,11 @@ async fn control(
     registry: &Registry,
 ) -> std::io::Result<()> {
     let outcome = async {
+        let presented = presented_credentials(head);
         registry
-            .authorize(&head.method, &head.presented, head.requested_authority().as_deref())
+            .authorize(&head.method, &presented, requested_authority(head).as_deref())
             .map_err(ControlRefusal::Auth)?;
-        if head.path_and_query() != rotation::ROTATE_PATH {
+        if path_and_query(head) != rotation::ROTATE_PATH {
             return Err(ControlRefusal::NotFound);
         }
         if !head.method.eq_ignore_ascii_case("POST") {
@@ -213,7 +233,6 @@ async fn control(
         }
         let body = read_control_body(stream, head, leftover).await?;
         let request = RotateRequest::parse(&body)?;
-        let presented = head.presented.clone();
         let registry = registry.clone();
         let rotated = tokio::task::spawn_blocking(move || registry.rotate(&presented, request))
             .await
@@ -244,207 +263,85 @@ async fn control(
 }
 
 /// A control body must declare a small `Content-Length`; chunked or oversized
-/// bodies are refused before a byte of them is buffered.
+/// bodies are refused before a byte of them are buffered.
 async fn read_control_body(
     stream: &mut TcpStream,
     head: &Head,
     leftover: Vec<u8>,
 ) -> Result<Vec<u8>, ControlRefusal> {
-    if head.header("transfer-encoding").is_some() {
-        return Err(ControlRefusal::BadRequest);
+    match head.single_header("transfer-encoding") {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => return Err(ControlRefusal::BadRequest),
     }
-    let len: usize = head
-        .header("content-length")
-        .ok_or(ControlRefusal::BadRequest)?
-        .trim()
-        .parse()
-        .map_err(|_| ControlRefusal::BadRequest)?;
-    if len > rotation::MAX_CONTROL_BODY {
-        return Err(ControlRefusal::PayloadTooLarge);
-    }
-    read_body(stream, head, leftover)
-        .await
-        .map_err(|_| ControlRefusal::BadRequest)
+    http1_frame::read_body(
+        stream,
+        head,
+        leftover,
+        rotation::MAX_CONTROL_BODY,
+        MissingLength::RequireLength,
+    )
+    .await
+    .map_err(|error| match error {
+        FrameError::TooLarge => ControlRefusal::PayloadTooLarge,
+        _ => ControlRefusal::BadRequest,
+    })
 }
 
-/// Read up to the blank line that ends the head. Returns the head plus any
-/// body bytes that arrived in the same read.
-async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<(String, Vec<u8>)>> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        if let Some(end) = find_head_end(&buf) {
-            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-            return Ok(Some((head, buf[end..].to_vec())));
-        }
-        if buf.len() > MAX_HEAD_BYTES {
-            return Ok(None);
-        }
-    }
-}
-
-fn find_head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
-}
-
-/// A parsed request head. Header names are lowercased; values keep their case.
-struct Head {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    /// Every credential-shaped value the request carried, in header order.
-    presented: Vec<String>,
-}
-
-impl Head {
-    fn parse(raw: &str) -> Option<Self> {
-        let mut lines = raw.split("\r\n");
-        let mut parts = lines.next()?.split_whitespace();
-        let method = parts.next()?.to_string();
-        let target = parts.next()?.to_string();
-        let mut headers = Vec::new();
-        let mut presented = Vec::new();
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            let (name, value) = line.split_once(':')?;
-            let name = name.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
-            if CREDENTIAL_HEADERS.contains(&name.as_str()) {
-                // Accept both `Bearer <x>` and a bare value: the harness picks
-                // the shape, and the placeholder is the same either way.
-                let bare = value
-                    .split_once(' ')
-                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-                    .map_or(value.as_str(), |(_, rest)| rest.trim());
-                if !bare.is_empty() {
-                    presented.push(bare.to_string());
-                }
-            }
-            headers.push((name, value));
-        }
-        Some(Self {
-            method,
-            target,
-            headers,
-            presented,
+/// Every credential-shaped value the head carried, in header order. Both
+/// `Bearer <x>` and a bare `<x>` are presented: the harness picks the shape,
+/// and the placeholder is the same either way.
+fn presented_credentials(head: &Head) -> Vec<String> {
+    head.headers
+        .iter()
+        .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
+        .filter_map(|(_, value)| {
+            let bare = value
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map_or(value.as_str(), |(_, rest)| rest.trim());
+            (!bare.is_empty()).then(|| bare.to_string())
         })
-    }
-
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// The authority this request named for itself: the absolute-form target's
-    /// authority when it used one, else its `Host:` header.
-    fn requested_authority(&self) -> Option<String> {
-        if let Some(rest) = self
-            .target
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .filter(|_| !self.target.starts_with('/'))
-        {
-            return Some(rest.split('/').next().unwrap_or(rest).to_string());
-        }
-        // `CONNECT host:port` has no scheme but is refused before this runs.
-        self.header("host").map(str::to_string)
-    }
-
-    /// Origin-form path + query, whatever form the client used.
-    fn path_and_query(&self) -> String {
-        if self.target.starts_with('/') {
-            return self.target.clone();
-        }
-        match self.target.split_once("://") {
-            Some((_, rest)) => match rest.find('/') {
-                Some(i) => rest[i..].to_string(),
-                None => "/".to_string(),
-            },
-            None => format!("/{}", self.target.trim_start_matches('/')),
-        }
-    }
+        .collect()
 }
 
-/// Buffer the request body. `Err(status)` is a client error with a fixed reply.
-async fn read_body(stream: &mut TcpStream, head: &Head, leftover: Vec<u8>) -> Result<Vec<u8>, u16> {
-    if head
-        .header("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+/// The authority this request named for itself: the absolute-form target's
+/// authority when it used one, else its `Host:` header.
+fn requested_authority(head: &Head) -> Option<String> {
+    if let Some(rest) = head
+        .target
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .filter(|_| !head.target.starts_with('/'))
     {
-        return read_chunked(stream, leftover).await;
+        return Some(rest.split('/').next().unwrap_or(rest).to_string());
     }
-    let Some(len) = head.header("content-length") else {
-        return Ok(Vec::new());
-    };
-    let len: usize = len.trim().parse().map_err(|_| 400u16)?;
-    if len > MAX_BODY_BYTES {
-        return Err(413);
-    }
-    let mut body = leftover;
-    body.truncate(len.min(body.len()));
-    while body.len() < len {
-        let mut chunk = vec![0u8; (len - body.len()).min(64 * 1024)];
-        let read = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
-        if read == 0 {
-            return Err(400);
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-    Ok(body)
+    // `CONNECT host:port` has no scheme but is refused before this runs.
+    head.headers
+        .iter()
+        .find(|(name, _)| name == "host")
+        .map(|(_, value)| value.clone())
 }
 
-/// Minimal de-chunker: the body is reassembled and re-sent with a
-/// `Content-Length`, so no chunk framing is ever forwarded verbatim.
-async fn read_chunked(stream: &mut TcpStream, leftover: Vec<u8>) -> Result<Vec<u8>, u16> {
-    let mut raw = leftover;
-    let mut body = Vec::new();
-    let mut cursor = 0usize;
-    loop {
-        let line_end = loop {
-            if let Some(i) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
-                break cursor + i;
-            }
-            if !fill(stream, &mut raw).await? {
-                return Err(400);
-            }
-        };
-        let size_line = String::from_utf8_lossy(&raw[cursor..line_end]).into_owned();
-        let size_hex = size_line.split(';').next().unwrap_or("").trim().to_string();
-        let size = usize::from_str_radix(&size_hex, 16).map_err(|_| 400u16)?;
-        cursor = line_end + 2;
-        if size == 0 {
-            return Ok(body);
-        }
-        if body.len() + size > MAX_BODY_BYTES {
-            return Err(413);
-        }
-        while raw.len() < cursor + size + 2 {
-            if !fill(stream, &mut raw).await? {
-                return Err(400);
-            }
-        }
-        body.extend_from_slice(&raw[cursor..cursor + size]);
-        cursor += size + 2;
+/// Origin-form path + query, whatever form the client used.
+fn path_and_query(head: &Head) -> String {
+    if head.target.starts_with('/') {
+        return head.target.clone();
+    }
+    match head.target.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(i) => rest[i..].to_string(),
+            None => "/".to_string(),
+        },
+        None => format!("/{}", head.target.trim_start_matches('/')),
     }
 }
 
-async fn fill(stream: &mut TcpStream, raw: &mut Vec<u8>) -> Result<bool, u16> {
-    let mut chunk = [0u8; 8192];
-    let read = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
-    if read == 0 {
-        return Ok(false);
+/// The client-error status a framing failure answers with.
+fn frame_status(error: FrameError) -> u16 {
+    match error {
+        FrameError::TooLarge => 413,
+        _ => 400,
     }
-    raw.extend_from_slice(&chunk[..read]);
-    Ok(true)
 }
 
 async fn forward(
@@ -456,7 +353,7 @@ async fn forward(
     registry: &Registry,
 ) -> std::io::Result<()> {
     let request_bytes = body.len() as u64;
-    let url = record.upstream.url_for(&head.path_and_query());
+    let url = record.upstream.url_for(&path_and_query(head));
     let method = match reqwest::Method::from_bytes(head.method.as_bytes()) {
         Ok(method) => method,
         Err(_) => return write_status(stream, 405, "method not allowed").await,

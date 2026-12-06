@@ -61,8 +61,8 @@ pub(super) fn fake_defaults(root: &Path) -> PathBuf {
     write(&d.join("runtimes/r.json"), "{}\n");
     write(&d.join(".loom/bin/loom"), "#!/bin/sh\n");
     write(&d.join(".loom/biome.jsonc"), "{}\n");
-    // Scaffolded (template-substituted), never part of the payload diff.
-    write(&d.join(".loom/CLAUDE.md"), "installed {{INSTALL_DATE}}\n");
+    // Written as its template renders, never part of the payload diff.
+    write(&d.join(".loom/CLAUDE.md"), "installed guide\n");
     write(&d.join(".claude/commands/loom/builder.md"), "cmd\n");
     write(&d.join(".claude/commands/loom/internal.md"), "internal\n");
     write(&d.join(".loom-internal.list"), ".claude/commands/loom/internal.md\n");
@@ -419,6 +419,124 @@ fn stale_entry_prune_keeps_what_is_not_a_retirement() {
     assert!(diff.changed.is_empty() && diff.removed.is_empty(), "{diff:?}");
 
     apply(&ws, &diff).unwrap();
+    assert_eq!(meta_json(&ws)["installed_files"], kept);
+}
+
+/// The conditional-copy surfaces of #16336 as a small payload: the two
+/// `Rule::CopyIfPresent` files and two agents for `Rule::CopyTreeIfDir`.
+/// Neither resync recreates a file, or a directory, the workspace removed.
+fn conditional_copy_defaults(root: &Path) -> PathBuf {
+    let d = fake_defaults(root);
+    write(&d.join(".claude/README.md"), "readme\n");
+    write(&d.join(".github/CONFIGURATION.md"), "configuration\n");
+    write(&d.join(".claude/agents/loom-builder.md"), "builder\n");
+    write(&d.join(".claude/agents/loom-judge.md"), "judge\n");
+    d
+}
+
+/// #16336: an entry for a `CopyIfPresent` file the workspace removed is
+/// pruned, though the release still ships the file. No resync stages or
+/// recreates it, so the entry would otherwise name a file nothing ever writes
+/// back. Nothing is touched on disk but the metadata.
+#[test]
+fn an_absent_copy_if_present_entry_is_pruned_and_the_file_is_not_recreated() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = conditional_copy_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    assert!(!ws.join(".claude/README.md").exists() && !ws.join(".github").exists());
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = serde_json::json!([
+        ".loom/scripts/lib/b.sh",
+        ".claude/README.md",
+        ".github/CONFIGURATION.md",
+    ]);
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let before = freeze(&ws);
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert_eq!(diff.stale, vec![".claude/README.md", ".github/CONFIGURATION.md"], "{diff:?}");
+    assert!(
+        diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty(),
+        "{diff:?}"
+    );
+
+    apply(&ws, &diff).unwrap();
+    assert!(!ws.join(".claude/README.md").exists());
+    assert!(!ws.join(".github").exists(), "not even the directory");
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+    assert_eq!(meta_json(&ws)["installed_files"], serde_json::json!([".loom/scripts/lib/b.sh"]));
+}
+
+/// #16336: with the whole `.claude/agents/` directory gone, no agent under it
+/// is staged (`Rule::CopyTreeIfDir` copies into an existing directory only),
+/// so every entry there is pruned and the directory is not recreated.
+#[test]
+fn agent_entries_of_an_absent_agents_directory_are_pruned_and_it_is_not_recreated() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = conditional_copy_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    assert!(!ws.join(".claude/agents").exists());
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = serde_json::json!([
+        ".loom/scripts/lib/b.sh",
+        ".claude/agents/loom-builder.md",
+        ".claude/agents/loom-judge.md",
+    ]);
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let before = freeze(&ws);
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert_eq!(
+        diff.stale,
+        vec![
+            ".claude/agents/loom-builder.md",
+            ".claude/agents/loom-judge.md"
+        ],
+        "{diff:?}"
+    );
+    assert!(
+        diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty(),
+        "{diff:?}"
+    );
+
+    apply(&ws, &diff).unwrap();
+    assert!(!ws.join(".claude/agents").exists());
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+    assert_eq!(meta_json(&ws)["installed_files"], serde_json::json!([".loom/scripts/lib/b.sh"]));
+}
+
+/// #16336, the other side of the rule: with `.claude/agents/` present and one
+/// shipped agent missing, the file is staged and restored (`added`), so its
+/// entry is not a retirement and stays.
+#[test]
+fn a_missing_agent_in_a_present_agents_directory_is_restored_and_kept() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = conditional_copy_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    fs::create_dir_all(ws.join(".claude/agents")).unwrap();
+    write(&ws.join(".claude/agents/loom-judge.md"), "judge\n");
+    let kept = serde_json::json!([
+        ".loom/scripts/lib/b.sh",
+        ".claude/agents/loom-builder.md",
+        ".claude/agents/loom-judge.md",
+    ]);
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = kept.clone();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert!(diff.stale.is_empty(), "{diff:?}");
+    assert_eq!(diff.added, vec![".claude/agents/loom-builder.md"], "{diff:?}");
+    assert!(diff.changed.is_empty() && diff.removed.is_empty(), "{diff:?}");
+
+    apply(&ws, &diff).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join(".claude/agents/loom-builder.md")).unwrap(),
+        "builder\n"
+    );
     assert_eq!(meta_json(&ws)["installed_files"], kept);
 }
 

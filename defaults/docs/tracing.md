@@ -232,15 +232,33 @@ target, so its `loom.role_attempt` root — present only when the tick launched
 (#9303). All of this is best-effort after the tick's child has exited; it
 never fails the tick.
 
-A launched tick's `loom.role_attempt` also carries `loom.model` (#16148): the
-model its launch resolved, copied at the close off the `loom.runtime.run`
-child the launcher opened under the attempt — the profile's model for a
-native harness (OpenCode, Pi, Kimi), the `--model` or env-tier model for a
-Claude or Codex adapter. It is the same key the run and usage spans carry, so
-`GROUP BY loom.model` on `loom.role_attempt` splits outcomes by model with no
-join. Absent, never empty, when the launch named none (an adapter left on its
-CLI's own default) or the attempt's run spans disagree; `loom.role_draw.model`
-beside it stays the draw's *selection*, not the launch.
+Every `loom.role_attempt` also carries `loom.model` (#16148), however it
+closes: the model its launch resolved, copied by the journal at the attempt's
+close off the `loom.runtime.run` child the launcher opened under the attempt —
+the profile's model for a native harness (OpenCode, Pi, Kimi), the `--model`
+or env-tier model for a Claude or Codex adapter. That is a role-runner tick's
+own root, the attempt a step's `loom.sweep` close sweeps
+(`loom.timing_source=terminal_observed`, #14407 — every Builder step), and an
+attempt recovery closes (`process_lost`) alike; the first cut (#16175) copied
+it in the role runner's close alone, so a step-dispatched attempt exported
+with no model. It is the same key
+the run and usage spans carry, so `GROUP BY loom.model` on `loom.role_attempt`
+splits outcomes by model with no join. Absent, never empty, when the launch
+named none (an adapter left on its CLI's own default) or the attempt's run
+spans disagree; `loom.role_draw.model` beside it stays the draw's *selection*,
+not the launch.
+
+Every `loom.role_attempt` also carries `loom.pool.key` (#16598) whenever its
+launch selected an API-key pool account: the account's label, copied at the
+same close off the same `loom.runtime.run` child and on the same rule — the
+attempt's run spans must agree on one label, and the key is absent when they
+name none or disagree. It is narrower than `llm.account`
+([`telemetry-schema.md`](telemetry-schema.md#pool-seat-15291-15418)), which
+also names a Claude or Codex subscription seat, so `GROUP BY loom.pool.key` on
+`loom.role_attempt` — with `loom.failure_class = step-provider-exhausted` —
+counts repeat discoveries per account with no join. The label is read on its
+own: it does not depend on the attempt naming a model. Absent for a credential
+from the environment, the LLM gateway or a subscription.
 
 A launched **Judge** role-runner `loom.role_attempt` (#12362) also says whether
 the tick did anything, from local state only (its pick journal and role log;

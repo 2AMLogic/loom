@@ -146,6 +146,8 @@ impl ResumeHost for FakeHost {
         item: &ManifestItem,
         _launch: &RollResumeLaunch,
     ) -> Result<(), RollResumeRefusal> {
+        // test fake: the arm takes the H5 hold on another object; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(note) = self.fleet_pause_on_check.lock().unwrap().take() {
             assert!(
                 self.drain.hold_for_fleet_state(note),

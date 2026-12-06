@@ -812,7 +812,9 @@ A `workspace_halted` row names its cause on `loom.queue.halt_cause` (#9673):
 the closed-vocabulary `work_finder::halt_cause` token (#9017) — `main_red`,
 `gate_pending`, `token_pool`, `preflight_advisory`, `drain`,
 `write_scope` (#9548), `ci_billing`, `install_incompatible`, `daemon_too_old`,
-`maintain_only`, `weight_zero` (`breaker` and `disk_reservation` were removed
+`maintain_only`, `weight_zero`, `link_root_missing` (#16408: the checkout is
+a linked install whose link root is missing on this host) (`breaker` and
+`disk_reservation` were removed
 by #12406) — so
 "which hold is this repo under" is filterable straight from the span, no
 join needed. The attribute is absent on a cause-less legacy row (a
@@ -1081,6 +1083,20 @@ coalescing ratio; a ratio well above 1 means callers are retrying or polling
 faster than the build completes. A non-zero `panic` count means status
 callers received error frames; the cause is one ERROR line per build in
 `daemon.log`.
+
+**OpenCode start path (#16377).** Every OpenCode start logs `bootstrapping`
+and `init`; the daemon pairs them by `run` id in every `opencode.log` it can
+see and exports `loom.native.opencode_bootstrap_bucket{le}` (cumulative over
+`1|5|20|60|+inf` s), `loom.native.opencode_bootstrap_seconds` and
+`loom.native.opencode_bootstrap_seconds_max` every 60 s. Before the fix a warm
+guarded start waited on a per-launch `npm install` through registry.npmjs.org
+(median ~5 s, p99 in the tens of seconds, no `init` at all with a stalled
+registry); after it ~0.2 s. `bucket{le="1"} / bucket{le="+inf"}` is the share
+of starts that no longer touch the registry; a rising `_seconds_max` means the
+registry is back on the start path. A bootstrap over 20 s is also logged at
+WARN. See [`telemetry-schema.md`](telemetry-schema.md) and
+[`guardrail-parity-native.md`](guardrail-parity-native.md) § "OpenCode start
+path".
 
 To add a signal, add a `MetricName` or `SpanName` variant. If it needs a new
 label or attribute key, extend `OPS_METRIC_LABEL_KEYS` or
@@ -1476,6 +1492,7 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `host.export` | observability/collector.rs | daemon | logs |  |
 | `checkout.external_change` | fleet_sync/checkout_ff/external_change.rs | daemon | logs |  |
 | `checkout.fast_forward` | fleet_sync/checkout_ff.rs, fleet_sync/checkout_ff/external_change.rs | daemon | logs |  |
+| `checkout.branch_parked` | fleet_sync/checkout_ff/self_heal.rs, fleet_sync/checkout_ff.rs | daemon | logs |  |
 | `roster.change` | fleet_sync/roster_clone.rs | daemon | logs |  |
 | `issue.estimate` | telemetry/kinds/issue_estimate/observe.rs | daemon | logs | Observed from curated issues by the intake pass (#12118). |
 | `stage.work_started` | observability/work_started.rs | daemon | logs |  |
@@ -1551,7 +1568,7 @@ local telemetry surface — deliberately **not** wired into the
 `SweepRegistry` machinery would be a much larger change than this issue's
 visibility-only scope:
 
-- **Emission**: `create_docs_pr()` (Step 5) calls
+- **Emission**: `loom-daemon guide create-docs-pr` (Step 5, #15851) calls
   `./.loom/scripts/guide-docs-telemetry.sh record --pr <N> --duration-sec <N>
   --files <csv>` right before releasing the docs-guide lock, appending one
   JSON line — `{schema_version, emitted_at, emitted_at_epoch, host_id,

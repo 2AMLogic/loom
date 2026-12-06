@@ -193,6 +193,7 @@ high_risk_cases = ["queued-hidden-ci", "expected-head-merge"]
 github = { commands = [], routes = [
   "GET repos/{owner}/{repo}/commits/{ref}",
   "GET repos/{owner}/{repo}/commits/{sha}/check-runs",
+  "GET repos/{owner}/{repo}/branches/{branch}",
 ] }
 platform_support = "unknown"
 adapter_coverage = "partial"
@@ -204,6 +205,9 @@ notes = "#8248/#8508: the freshness guard and its re-date remedy were deleted by
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/merge_pr/stale_checks/fetch.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/hold_release.rs"
 
 # --- branch-update-guarded-merge ---------------------------------------------
 

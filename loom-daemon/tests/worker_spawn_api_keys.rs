@@ -499,11 +499,9 @@ mod agy {
             ] {
                 std::fs::copy(src.join(name), scripts.join(name)).unwrap();
             }
-            std::fs::copy(
-                src.join("lib/locate-daemon-bin.sh"),
-                scripts.join("lib/locate-daemon-bin.sh"),
-            )
-            .unwrap();
+            for lib in ["lib/locate-daemon-bin.sh", "lib/repo-root.sh"] {
+                std::fs::copy(src.join(lib), scripts.join(lib)).unwrap();
+            }
             for name in [
                 "spawn-agy.sh",
                 "spawn-generic-launch.sh",
@@ -626,7 +624,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         /// updater kill switch the child saw (`updater`).
         fn assert_launches_with_pinned_policy(&self, args: &[String], updater: &str) {
             // The guarded policy leads the argv: the per-launch settings
-            // file, then containment.
+            // file, then containment, then the output stream.
             assert_eq!(args[0], "--settings", "{args:?}");
             let settings = PathBuf::from(&args[1]);
             assert!(settings.is_file(), "settings file missing: {settings:?}");
@@ -637,6 +635,11 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             );
             assert_eq!(args[2], "--sandbox", "{args:?}");
             assert_eq!(args.iter().filter(|a| *a == "--sandbox").count(), 1, "{args:?}");
+            // The stream the launch log is read from (#16152): the CLI's
+            // default `text` carries no usage counters.
+            assert_eq!(args[3], "--output-format", "{args:?}");
+            assert_eq!(args[4], "stream-json", "{args:?}");
+            assert_eq!(args.iter().filter(|a| *a == "--output-format").count(), 1, "{args:?}");
             assert_eq!(self.policy(), expected_policy(&self.workspace()));
             // The same policy sits at the CLI's documented default settings
             // location, so it holds whether or not the binary honours
@@ -754,12 +757,12 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         // The Loom-only permission flag is consumed by the template, never
         // forwarded to the CLI.
         let args = w.args();
-        assert_eq!(args.len(), 7, "{args:?}");
+        assert_eq!(args.len(), 9, "{args:?}");
         assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
-        assert_eq!(args[3], "--model");
-        assert_eq!(args[4], "gemini-4-neon");
-        assert_eq!(args[5], "-p");
-        assert_eq!(args[6], "hello");
+        assert_eq!(args[5], "--model");
+        assert_eq!(args[6], "gemini-4-neon");
+        assert_eq!(args[7], "-p");
+        assert_eq!(args[8], "hello");
         w.assert_launches_with_pinned_policy(&args, "true");
         // HOME was redirected outside every checkout.
         let home = w.fact("HOME=");
@@ -893,12 +896,12 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
         let args = w.args();
-        assert_eq!(args.len(), 7, "{args:?}");
+        assert_eq!(args.len(), 9, "{args:?}");
         w.assert_launches_with_pinned_policy(&args, "true");
-        assert_eq!(args[3], "--model");
-        assert_eq!(args[4], "gemini-4-neon");
-        assert_eq!(args[5], "-p");
-        assert_eq!(args[6], "hello");
+        assert_eq!(args[5], "--model");
+        assert_eq!(args[6], "gemini-4-neon");
+        assert_eq!(args[7], "-p");
+        assert_eq!(args[8], "hello");
     }
 
     /// Extra arguments that do not touch the policy survive it, ahead of the
@@ -909,7 +912,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         w.register_pool("alpha");
         let out = w
             .worker()
-            .env("LOOM_GENERIC_EXTRA_ARGS", "--output-format json --print-timeout=5m")
+            .env("LOOM_GENERIC_EXTRA_ARGS", "--print-timeout=5m")
             .args(["-p", "hello"])
             .output()
             .unwrap();
@@ -925,7 +928,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                 &settings.display().to_string(),
                 "--sandbox",
                 "--output-format",
-                "json",
+                "stream-json",
                 "--print-timeout=5m",
                 "--model",
                 "gemini-4-neon",
@@ -970,8 +973,13 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             ("--settings /elsewhere/settings.json", "--settings"),
             ("--settings=/elsewhere/settings.json", "--settings=/elsewhere/settings.json"),
             ("--sandbox=false", "--sandbox=false"),
+            // #16152: the stream is guarded like the policy — an operator's
+            // own `--output-format` would replace the one the usage is read
+            // from, whatever its value.
+            ("--output-format json", "--output-format"),
+            ("--output-format=stream-json", "--output-format=stream-json"),
             (
-                "--output-format json --dangerously-skip-permissions",
+                "--print-timeout=5m --dangerously-skip-permissions",
                 "--dangerously-skip-permissions",
             ),
         ] {
@@ -1004,6 +1012,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             (vec!["--mode", "auto", "-p", "hello"], "--mode"),
             (vec!["--settings", "/elsewhere/settings.json", "-p", "hello"], "--settings"),
             (vec!["--sandbox=false", "-p", "hello"], "--sandbox=false"),
+            (vec!["--output-format", "json", "-p", "hello"], "--output-format"),
             (
                 vec!["--dangerously-skip-permissions=true", "-p", "hello"],
                 "--dangerously-skip-permissions=true",
@@ -1096,11 +1105,14 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success(), "{role}: {stderr}");
-            // The guarded policy still leads the argv: settings, containment.
+            // The guarded policy still leads the argv: settings, containment,
+            // the stream.
             let args = w.args();
             assert_eq!(args[0], "--settings", "{role}: {args:?}");
             assert_eq!(args[2], "--sandbox", "{role}: {args:?}");
             assert_eq!(args.iter().filter(|a| *a == "--sandbox").count(), 1, "{role}: {args:?}");
+            assert_eq!(args[3], "--output-format", "{role}: {args:?}");
+            assert_eq!(args[4], "stream-json", "{role}: {args:?}");
             // The server is named after the per-launch HOME, so the allow
             // rule and the registration can only name the same server.
             let home = w.fact("HOME=");
@@ -1250,5 +1262,143 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                 .any(|l| l == "child_env LOOM_SPAWN_WORKER_DAEMON_BIN="),
             "{stdout}"
         );
+    }
+
+    /// #16152 AC 4: through the real `spawn-agy.sh` -> `spawn-generic-launch.sh`
+    /// -> `spawn-generic.sh` chain, when `agy` emits the recorded stream-json
+    /// capture (requesting bare `gemini-4-neon`) and writes its private CLI log
+    /// under the per-launch `HOME`, `spawn-agy.sh` copies only this launch's
+    /// `model alias` line onto `stderr` (never `stdout`, never other private
+    /// CLI log lines) so the launch-log-only `loom_daemon::agy_usage::close`
+    /// reports `gemini-4-neon-medium`.
+    #[test]
+    fn headless_agy_launch_copies_only_the_resolved_alias_line_so_close_reports_effort_variant() {
+        use loom_daemon::script_helpers::sweep_experiment::ModelUsageTotals;
+
+        let w = AgyWorkspace::new();
+        w.register_pool("alpha");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        std::fs::copy(
+            repo.join("defaults/scripts/lib/classify-error.sh"),
+            w.root.path().join(".loom/scripts/lib/classify-error.sh"),
+        )
+        .unwrap();
+        let stream_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/agy/stream-json-1.5.18-6386224290725888.jsonl");
+        assert!(stream_fixture.is_file(), "missing fixture: {stream_fixture:?}");
+
+        let private_before = "private-cli-canary-before-must-not-leave-home";
+        let private_after = "private-cli-canary-after-must-not-leave-home";
+        let same_line_before = "same-line-canary-before-must-not-leave-home";
+        let same_line_after = "same-line-canary-after-must-not-leave-home";
+        let alias_line = "model alias \"gemini-4-neon\" resolved to \"gemini-4-neon-medium\"";
+        let cli_log_line = format!(
+            "I1202 02:12:25.293054       1 model_resolver.go:155] {same_line_before} {alias_line} {same_line_after}"
+        );
+        std::fs::write(
+            w.bin.path().join("agy"),
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 mkdir -p \"$HOME/.gemini/antigravity-cli/log\"\n\
+                 cat >\"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log\" <<'EOF'\n\
+                 I1202 02:12:25.100000       1 auth.go:12] {private_before}\n\
+                 {cli_log_line}\n\
+                 I1202 02:12:32.900000       1 main.go:99] {private_after}\n\
+                 EOF\n\
+                 cat \"$AGY_STREAM_FIXTURE\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(w.bin.path().join("agy"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let log_path = w.root.path().join(".loom/logs/step-builder-16152.log");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let status = w
+            .worker()
+            .env("AGY_STREAM_FIXTURE", &stream_fixture)
+            .stdout(log_file.try_clone().unwrap())
+            .stderr(log_file)
+            .args(["-p", "hello"])
+            .status()
+            .unwrap();
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(status.success(), "worker failed:\n{log_text}");
+        assert_eq!(launch_field(&log_text, "model"), "gemini-4-neon");
+
+        let result_pos = log_text
+            .find("\"event\":\"result\"")
+            .expect("launch log must contain the stream result event");
+        let terminal_pos = log_text
+            .find("# LOOM_TERMINAL_RESULT ")
+            .expect("launch log must contain the terminal result marker");
+        for canary in [same_line_before, same_line_after, "model_resolver.go"] {
+            assert!(
+                !log_text.contains(canary),
+                "same-line private CLI log text {canary} leaked into the launch log:\n{log_text}"
+            );
+        }
+        let alias_pos = log_text
+            .find(alias_line)
+            .expect("launch log must contain the copied alias line");
+        assert!(
+            result_pos < terminal_pos && terminal_pos < alias_pos,
+            "the copied alias line must follow result and LOOM_TERMINAL_RESULT in the launch log:\n{log_text}"
+        );
+
+        assert_eq!(
+            loom_daemon::agy_usage::close(&log_path),
+            Ok(vec![ModelUsageTotals {
+                model: "gemini-4-neon-medium".to_string(),
+                speed: "standard".to_string(),
+                service_tier: "standard".to_string(),
+                input: 11_850,
+                cache_read: 7_502,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                output: 237,
+            }])
+        );
+
+        // Without `--log`, stdout and stderr remain split: the alias line must
+        // land on stderr only, leaving stdout pure stream-json NDJSON.
+        let split = w
+            .worker()
+            .env("AGY_STREAM_FIXTURE", &stream_fixture)
+            .args(["-p", "hello"])
+            .output()
+            .unwrap();
+        let split_stdout = String::from_utf8_lossy(&split.stdout);
+        let split_stderr = String::from_utf8_lossy(&split.stderr);
+        assert!(split.status.success(), "{split_stderr}");
+        assert!(
+            split_stderr.lines().any(|l| l == alias_line),
+            "alias line must be emitted on stderr: {split_stderr}"
+        );
+        assert!(
+            !split_stdout.contains("model alias"),
+            "alias line must never be emitted on stdout: {split_stdout}"
+        );
+        assert!(
+            split_stdout
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.starts_with('{')),
+            "stdout must stay pure NDJSON: {split_stdout}"
+        );
+
+        for haystack in [&log_text, split_stdout.as_ref(), split_stderr.as_ref()] {
+            assert!(!haystack.contains(POOL_KEY), "pool key leaked: {haystack}");
+            assert!(
+                !haystack.contains(private_before) && !haystack.contains(private_after),
+                "private CLI log lines leaked: {haystack}"
+            );
+        }
     }
 }

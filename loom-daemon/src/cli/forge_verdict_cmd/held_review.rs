@@ -6,6 +6,7 @@ use crate::doctor_handback::held_review::{
     self as held, Forge, Intent, Mode, Observation, Outcome,
 };
 use crate::forge_merge_queue::github::GhQueueApi;
+use crate::sweep_registry::step_lease_owner::parse_role_lease_rows;
 use chrono::Utc;
 use serde_json::Value;
 use std::path::Path;
@@ -15,6 +16,7 @@ impl<'a> GhHandback<'a> {
     pub(super) fn new(repo: String, pr: u64, root: &'a Path) -> Self {
         Self {
             pr,
+            observed_labels: None,
             labels: format!("repos/{repo}/issues/{pr}/labels"),
             pull: format!("repos/{repo}/pulls/{pr}"),
             repo,
@@ -58,7 +60,7 @@ fn can_act(comments: &[Value], mode: Mode, explicit_pid: Option<u32>) -> Option<
             count += 1;
         }
     }
-    let rows = pr_lease::parse_rows(&listing);
+    let rows = parse_role_lease_rows(listing.as_bytes());
     if rows.len() != count
         || rows
             .iter()
@@ -97,6 +99,7 @@ impl Forge for GhHandback<'_> {
     fn observe(&mut self, mode: Mode) -> Option<Observation> {
         let doc = self.pull_document()?;
         let snapshot = hb::snapshot_from_pull(&doc)?;
+        self.observed_labels = Some(snapshot.labels.clone());
         if !held::candidate(&snapshot.labels) {
             return None;
         }
@@ -163,14 +166,25 @@ impl Forge for GhHandback<'_> {
 
     fn add(&mut self, label: &str) -> bool {
         let field = format!("labels[]={label}");
-        self.held_write("verdict.handback_add", &["api", "-X", "POST", &self.labels, "-f", &field])
+        let ok = self
+            .held_write("verdict.handback_add", &["api", "-X", "POST", &self.labels, "-f", &field]);
+        if ok {
+            self.label_applied(label, true);
+        }
+        ok
     }
     fn remove(&mut self, label: &str) -> bool {
         let path = format!("{}/{}", self.labels, label.replace(':', "%3A"));
-        self.held_write("verdict.handback_remove", &["api", "-X", "DELETE", &path])
+        let ok = self.held_write("verdict.handback_remove", &["api", "-X", "DELETE", &path]);
+        if ok {
+            self.label_applied(label, false);
+        }
+        ok
     }
     fn snapshot(&mut self) -> Option<hb::Snapshot> {
-        hb::snapshot_from_pull(&self.pull_document()?)
+        let snapshot = hb::snapshot_from_pull(&self.pull_document()?)?;
+        self.observed_labels = Some(snapshot.labels.clone());
+        Some(snapshot)
     }
     fn pushed_head(&mut self, head: &str) {
         self.confirmed_head = Some(head.to_string());
@@ -238,6 +252,7 @@ mod tests {
             host: host.to_string(),
             sweep: sweep.to_string(),
             step: None,
+            runtime: None,
         }
     }
 

@@ -779,10 +779,11 @@ async fn spawn_task_fully_configured_spawns_trio_plus_ops_tasks() {
     // Issue #10414: the OTLP ops sink also adds the task-liveness sampler.
     // Issue #10765: the OTLP ops sink also adds the IPC latency exporter.
     // (The `fleet.state` tick pass was removed with its producer, #11301.)
+    // Issue #16377: the OTLP ops sink also adds the OpenCode bootstrap sampler.
     assert_eq!(
         handles.len(),
-        6,
-        "collector + daemon_event + turnaround (#8929) + sender + task-liveness sampler (#10414) + IPC latency exporter (#10765)"
+        7,
+        "collector + daemon_event + turnaround (#8929) + sender + task-liveness sampler (#10414) + IPC latency exporter (#10765) + OpenCode bootstrap sampler (#16377)"
     );
     for handle in handles {
         handle.abort();

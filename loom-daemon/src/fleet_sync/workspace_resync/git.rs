@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::fleet_sync::git_spawn_log::{memory_config_for, run_logged};
+use crate::init::payload::linked_roots::LinkSeen;
 use crate::install_compat::INSTALL_METADATA_PATH;
 use crate::proc_exec::Completion;
 
@@ -490,6 +491,52 @@ fn linked_surface(root: &Path, commit: &str, surface: &str) -> Result<Option<Lin
         }));
     }
     Ok(None)
+}
+
+/// What `commit` records at `rel`, for a linked consumer's `links`
+/// (#16392): the tree's own entry, so a link that is a real directory, a
+/// file or missing is told apart from a symlink, and a symlink's target is
+/// read as committed. Whether it dangles is asked of this host, where the
+/// target's absolute path resolves.
+///
+/// # Errors
+/// `git` cannot run, times out, or fails.
+pub(super) fn link_seen(root: &Path, commit: &str, rel: &str) -> Result<LinkSeen> {
+    let listing = run(root, root, &["ls-tree", commit, "--", rel], QUICK)?;
+    if !listing.status.success() {
+        bail!(
+            "git ls-tree {commit} -- {rel} failed: {}",
+            String::from_utf8_lossy(&listing.stderr).trim()
+        );
+    }
+    let line = String::from_utf8_lossy(&listing.stdout);
+    let line = line.lines().next().unwrap_or_default();
+    // `<mode> <type> <sha>\t<path>`. The pathspec is the link itself, so a
+    // directory lists as one entry too, never its children.
+    let Some((head, path)) = line.split_once('\t') else {
+        return Ok(LinkSeen::Missing);
+    };
+    if path != rel {
+        return Ok(LinkSeen::Missing);
+    }
+    match head.split(' ').next().unwrap_or_default() {
+        "120000" => {
+            let blob = run(root, root, &["cat-file", "-p", &format!("{commit}:{rel}")], QUICK)?;
+            if !blob.status.success() {
+                bail!(
+                    "git cat-file {commit}:{rel} failed: {}",
+                    String::from_utf8_lossy(&blob.stderr).trim()
+                );
+            }
+            let target = String::from_utf8_lossy(&blob.stdout).trim_end().to_string();
+            Ok(LinkSeen::Symlink {
+                dangling: target.starts_with('/') && !Path::new(&target).exists(),
+                target,
+            })
+        }
+        "040000" => Ok(LinkSeen::Dir),
+        _ => Ok(LinkSeen::File),
+    }
 }
 
 /// The subset of `paths` the workspace's ignore rules exclude. A file the
