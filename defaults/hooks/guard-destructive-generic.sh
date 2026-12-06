@@ -5513,6 +5513,53 @@ dq_subst_span_text() {
 # position false positive"); live repro: `sed -i '' 's/x/y #958/'
 # $SP/file.md`.
 #
+# The second over-strip, HEREDOC BODIES (#16910). The single pass below
+# walked a heredoc BODY as shell code as well. A quote byte in the body --
+# data, which bash never parses -- opened or closed a span, and the walker
+# reached a later line in the wrong quote state. With an odd number of quotes
+# in the body it sat UNQUOTED at a `#` inside a later double-quoted argument
+# and stripped to the end of the line, the cp destination with it. Measured
+# fail-OPEN from a managed worktree (real bash writes the main checkout;
+# COMMAND_ASK_SCAN has lost the write):
+#   cat <<EOF
+#   a "b
+#   EOF
+#   echo "x # y" ; cp /tmp/a "<main>/b"
+# and with the other parity a false DENY of a command that writes nothing:
+#   cat <<EOF
+#   a "b
+#   EOF
+#   echo hi # ; cp /tmp/a "<main>/b"
+# bash starts every heredoc body on the physical line after the one holding
+# the `<<` operator (measured on bash 5.2.21: also after a line ending in
+# `|`, `&&`, `||`, `&`, `;`, `then`, `(` or an open `$(`), unless that
+# newline is escaped -- inside a quote, or after a backslash. So a `<<` the
+# walker meets UNQUOTED is now resolved by heredoc_delim_at() (the one
+# delimiter grammar every heredoc masker in this file shares). At the end of
+# that line, while still unquoted and not continued, the heredocs it opened
+# are located by heredoc_bodies_end(); when all of them close, the walker's
+# quote state is reset to unquoted at the start of the last delimiter line.
+# The body itself is walked exactly as before (a `#` comment line in an
+# interpreter-fed body is still stripped, so nothing new asks), and a `<<`
+# inside a body is data, not an opener.
+#
+# DIRECTION, STATED (reachable both ways, so measured): the first row above
+# and its variants go allow -> deny, the second goes deny -> allow. Over the
+# 26-suite differential corpus (the pre-fix guard at 217a5d5d2 against this
+# one via LOOM_GUARD_OVERRIDE, 3,832 assertions) the per-assertion verdicts
+# differ in 19 assertions only, all in the new #16910 block of
+# tests/hooks/test-guard-destructive-masking.sh: 12 allow -> deny, 2 allow ->
+# ask (a force op the over-strip had eaten), 4 deny -> allow (the false-DENY
+# rows; real bash writes nothing in any of them) and 1 ask -> allow. No
+# other assertion moved in either direction.
+#
+# NOT CHANGED HERE. A `<<` met INSIDE a double-quoted span is never an
+# opener for this walker, although bash does open a heredoc for the one in
+# `--body "$(cat <<'EOF' ... EOF)"`, inside the substitution: that body is
+# still threaded, quote for quote (#16981). An opener line that ends inside
+# a quote, or after a backslash, is not a complete line, so the body does not
+# start on the next one and the walker keeps threading there too.
+#
 # mask_comment() walks the string tracking quote state exactly like
 # mask_gt()/strip_target_quoting()/mark_expandable_dollars() elsewhere in
 # this file (single-quoted, double-quoted, unquoted) and strips a `#...`
@@ -5522,6 +5569,7 @@ dq_subst_span_text() {
 # `#` found while inside a quoted span is never treated as a comment start,
 # regardless of what precedes it. Runs over the WHOLE (possibly multi-line)
 # buffer in a single pass -- quote state threads across embedded newlines,
+# except out of a heredoc body (#16910 above),
 # so a quoted argument that itself spans multiple lines is tracked
 # correctly too, unlike sed'"'"'s original per-physical-line pattern space.
 #
@@ -5534,7 +5582,59 @@ dq_subst_span_text() {
 # and the write-confinement scan), never over-stripping into a missed DENY.
 # =============================================================================
 _MASKCOMMENT_AWK='
-function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
+# HEREDOC BODIES (#16910 -- see the header above this awk source). Given the
+# hdn > 0 heredoc delimiters hdd[1..hdn] opened, left to right, on ONE
+# physical line whose heredoc bodies would start at line `from`: the index of
+# the LAST delimiter line, or 0 when any of them never closes. bash reads the
+# bodies one after another, each ending at the first line equal to its
+# delimiter, so this is the line after which the outer shell parses again.
+# Only `<<-` strips leading tabs, exactly as bash does: an early reset (a
+# tab-indented delimiter line inside the body of a `<<` heredoc) would hand
+# the walker the rest of the real body as command text.
+function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdn,   k, j, trimmed, start, closeat) {
+    start = from
+    for (k = 1; k <= hdn; k++) {
+        closeat = 0
+        for (j = start; j <= nl; j++) {
+            trimmed = lines[j]
+            if (hddash[k]) sub(/^\t+/, "", trimmed)
+            if (trimmed == hdd[k]) { closeat = j; break }
+        }
+        if (closeat == 0) return 0
+        start = closeat + 1
+    }
+    return start - 1
+}
+# A `<<` that really opens a heredoc (#16910, Judge round 1). heredoc_delim_at()
+# returns only the leading [A-Za-z0-9_] run, so `<<'"'"'END-DOC'"'"'` yields `END`;
+# a body line `END` would then close the body early. Require the COMPLETE
+# delimiter word (the closing quote when quoted, then a blank, end of line or a
+# shell metacharacter) and a redirection context: a `<<` after an unclosed
+# `((` on its line is an arithmetic shift (`$((1 << width))`), not an opener.
+function heredoc_opener_ok(line, p, hd,   start, c, q, e, pre, t, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    start = p + 2
+    if (substr(line, start, 1) == "-") start++
+    while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
+    c = substr(line, start, 1)
+    q = ""
+    if (c == SQ || c == DQ) { q = c; start++ }
+    e = start + length(hd)
+    c = substr(line, e, 1)
+    if (q != "") {
+        if (c != q) return 0
+        e++
+        c = substr(line, e, 1)
+    }
+    if (c != "" && c !~ /[ \t;&|<>()]/) return 0
+    pre = substr(line, 1, p - 1)
+    t = pre
+    if (gsub(/\(\(/, "", t) > gsub(/\)\)/, "", pre)) return 0
+    return 1
+}
+function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
+                      lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, inbody, bend) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
@@ -5542,14 +5642,57 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     i = 1
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     prev = ""    # previous character, for the start-of-line/whitespace test
+    # HEREDOC BODIES (#16910): lstart[k] is where physical line k begins, so
+    # the walker always knows which line it is on. hdd/hddash are the
+    # heredocs opened so far on that line (hdn of them); inbody is 1 from the
+    # start of their bodies until the walker reaches line `bend`.
+    nl = split(s, lines, "\n")
+    lstart[1] = 1
+    for (k = 2; k <= nl; k++) lstart[k] = lstart[k - 1] + length(lines[k - 1]) + 1
+    ln = 1
+    hdn = 0
+    inbody = 0
     while (i <= n) {
+        if (ln < nl && i == lstart[ln + 1]) {
+            # A new physical line starts here. Openers belong to one line
+            # only: any left over (their line ended inside a quote) are
+            # dropped, and the walker leaves a body at the last delimiter.
+            ln++
+            hdn = 0
+            if (inbody && ln == bend) { mode = 0; inbody = 0 }
+        }
         c = substr(s, i, 1)
         if (mode == 0) {
             if (c == SQ) { mode = 1; out = out c; prev = c; i++; continue }
             if (c == DQ) { mode = 2; out = out c; prev = c; i++; continue }
+            if (c == "<" && substr(s, i + 1, 1) == "<") {
+                # Both bytes are emitted whatever this is. Unquoted, outside
+                # a body, and shaped like a heredoc (`<<<` and a digit
+                # operand are not: heredoc_delim_at()), it is remembered
+                # until the end of its line.
+                if (!inbody && (hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "" &&
+                    heredoc_opener_ok(lines[ln], i - lstart[ln] + 1, hd)) {
+                    hdn++
+                    hdd[hdn] = hd
+                    hddash[hdn] = (substr(lines[ln], i - lstart[ln] + 3, 1) == "-")
+                }
+                out = out c "<"
+                prev = "<"
+                i += 2
+                continue
+            }
             if (c == "#" && (prev == "" || prev == "\n" || prev == " " || prev == "\t")) {
                 while (i <= n && substr(s, i, 1) != "\n") i++
                 continue
+            }
+            if (c == "\n" && hdn > 0 && prev != "\\") {
+                # The line ends unquoted and not continued, so the heredocs it
+                # opened take the next line as their body. Once all of them
+                # are known to close, whatever their quotes do to the quote
+                # state is undone at the last delimiter line.
+                bend = heredoc_bodies_end(lines, nl, ln + 1, hdd, hddash, hdn)
+                if (bend > 0) inbody = 1
+                hdn = 0
             }
             out = out c
             prev = c
@@ -9442,6 +9585,15 @@ fi
 # in a trailing comment ("# drop database first", "# git push --force") no
 # longer trips the ASK/DDL gates.
 #
+# HEREDOC-AWARE as of #16910 (mask_comment(), header above): a quote inside a
+# heredoc body no longer decides whether a `#` on a later line is a comment.
+# That takes heredoc_delim_at(), which lives in _MASKHEREDOC_AWK, so the
+# program now carries that snippet too and goes through _run_awk_prog (the
+# two together are too long for one argv string). The snippet is prepended
+# for every `#`-bearing command, not only one with `<<`: mawk refuses a
+# program that names a function it never defines before running a line of
+# it, which here would be BLOCKED [masker-failed] on every such command.
+#
 # QUOTE-AWARE as of #6252 (mask_comment(), defined above with the other
 # quote-state walkers): a `#` found while inside a single- or double-quoted
 # span is NEVER treated as a comment start, regardless of what precedes it.
@@ -9461,7 +9613,7 @@ fi
 # =============================================================================
 # scan-contract: COMMAND_NO_COMMENT=deny-safe from=COMMAND
 if [[ "$COMMAND" == *"#"* ]]; then
-    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_MASKCOMMENT_AWK"'
+    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_MASKCOMMENT_AWK"'
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END { printf "%s", mask_comment(buf) }') || _mask_failed mask_comment "$?"
 else
