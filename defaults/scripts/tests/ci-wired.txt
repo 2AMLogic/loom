@@ -309,6 +309,7 @@ tests/hooks/test-guard-destructive-masker-failed.sh
 tests/hooks/test-guard-destructive-matching-precision.sh
 tests/hooks/test-guard-destructive-mkdir-confinement.sh
 tests/hooks/test-guard-destructive-mktemp-canon.sh
+tests/hooks/test-guard-destructive-opener-whitespace.sh
 tests/hooks/test-guard-destructive-peer-worktree.sh
 tests/hooks/test-guard-destructive-primary-checkout.sh
 tests/hooks/test-guard-destructive-readonly-fastpath.sh

@@ -4139,6 +4139,16 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
+        # Trailing whitespace is stripped too (#17068). A segment ending in
+        # whitespace before its operator (`T=/tmp/x && cat <<'"'"'EOF'"'"'`)
+        # otherwise splits into an EMPTY last token: the walks below step onto
+        # it, its basename is "", and tail (3) reports an assignment-only
+        # segment as a command word that resolves to no name. That left the
+        # quoted heredoc body visible as live code -- a false DENY on text
+        # `cat` only writes to a file. Stripped, such a segment has no command
+        # word at all: the walks run off its end and it is skipped, exactly as
+        # in `T=/tmp/x&& cat <<'"'"'EOF'"'"'`.
+        sub(/[ \t]+$/, "", seg)
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
         j = 1
