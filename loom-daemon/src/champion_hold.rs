@@ -90,11 +90,13 @@ impl HoldKind {
 ///
 /// - Ratification (#12992): the latest of its three markers, as for the
 ///   critical-file hold. It is read first and never waived by a standing
-///   authorization class.
+///   authorization class. A person's release, the two approving keys (#16711)
+///   and the ee key's rejection routed to Doctor (#16715, a released marker
+///   with its doctor line) all end the episode on that same marker.
 ///
 /// A critical-file hold wins over merge-risk when both stand: it never
 /// auto-merges, so it is the stricter of the two. A ratification hold wins over
-/// both: only a person's release ends it.
+/// both: nothing but its own release ends it.
 #[must_use]
 pub fn standing_hold<S: AsRef<str>>(comments: &[S]) -> Option<HoldKind> {
     let last = |pred: &dyn Fn(&str) -> bool| comments.iter().rposition(|c| pred(c.as_ref()));
@@ -193,6 +195,44 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     let body = trusted[at].as_ref();
     let head = crate::merge_pr::hold_state::recorded_head(body)?;
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
+}
+
+/// Champion may skip a held head while its ratification notice still covers
+/// the effective reviews. Doctor's repair intent only needs the recorded hold.
+pub(crate) fn hold_at_reviewed_head(
+    bodies: &[String],
+    records: &[serde_json::Value],
+    nwo: &str,
+    pr: u32,
+) -> Option<(String, Option<String>)> {
+    use ratification::Episode;
+    let record = unreleased_hold(bodies)?;
+    let Some((episode, notice)) = ratification::latest_episode(bodies.iter().map(String::as_str))
+    else {
+        return Some(record);
+    };
+    let current_keys = || ratification::trusted_key_status(nwo, u64::from(pr), &record.0, records);
+    let current = match episode {
+        Episode::Held {
+            head,
+            retry_pending,
+        } => {
+            !retry_pending
+                && head.as_ref() == Some(&record.0)
+                && ratification::notice_covers_reviews(
+                    notice,
+                    &ratification::review_stamp(current_keys().as_ref()),
+                )
+        }
+        Episode::KeysReleased { head } => {
+            head.as_ref() == Some(&record.0)
+                && current_keys().is_some_and(|keys| {
+                    crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
+                })
+        }
+        _ => true,
+    };
+    current.then_some(record)
 }
 
 /// A short digest of the effective `champion.standingAuthorizations` for the

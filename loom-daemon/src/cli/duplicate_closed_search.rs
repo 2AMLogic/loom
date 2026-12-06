@@ -150,7 +150,7 @@ pub(crate) fn closed_since(now: DateTime<Utc>, days: u32) -> String {
 }
 
 /// Percent-encode a query value (unreserved characters pass through).
-fn url_encode(value: &str) -> String {
+pub(super) fn url_encode(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     for b in value.bytes() {

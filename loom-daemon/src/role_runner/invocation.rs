@@ -102,6 +102,8 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     role,
                     admission_result.as_ref(),
                     &mut containment,
+                    // #16802: only a Builder step escalates; a role tick never.
+                    None,
                 ) {
                     // #8554: a configured `runtimes.preference` /
                     // `rolePreference.<role>` list decided this tick's tap —
