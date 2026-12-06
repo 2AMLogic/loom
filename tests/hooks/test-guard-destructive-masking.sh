@@ -849,6 +849,156 @@ rm -rf "$WT6252_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #16862: a '#' inside a backtick substitution is not an outer comment ---${NC}"
+# =========================================================================
+#
+# mask_comment() was quote-aware (#6252) but had no backtick state, so a
+# whitespace-preceded `#` INSIDE an old-style backtick substitution was
+# stripped as if it commented out the OUTER command. bash reads that `#` as
+# a comment for the SUBSTITUTED command only -- it ends at the next unescaped
+# backtick or at the newline -- so everything after the closing backtick still
+# runs. COMMAND_ASK_SCAN then lost the closing backtick and every outer
+# operand after it, and extract_write_targets() saw a `>` whose operand is the
+# fragment ``echo x`` and no cp destination at all: a silent ALLOW.
+#
+# The model follows bash (verified on bash 5.2, dash, zsh and busybox sh):
+#   * a backtick outside single quotes opens an OPAQUE body. Nothing in the
+#     body is an outer comment, and a quote in the body never changes the
+#     outer quote state;
+#   * the FIRST backtick that no backslash escapes closes the body, whatever
+#     quotes surround it inside the body. A backtick is escaped only by an
+#     ODD run of backslashes;
+#   * an unterminated body runs to the end of the buffer, across newlines.
+# Each DENY and ASK row below was run in real bash from the fixture's
+# worktree and wrote its target / ran its command; each ALLOW row ran nothing.
+#
+# THE ROW AS FILED NEEDS TWO FIXES. In `cp /tmp/a > `echo x # y; :` MAIN/b`
+# the `;` inside the substitution is a second, independent hole: qsplit()
+# cuts the statement there and the cp destination is never judged (#16842).
+# This block owns only the comment strip, so the filed spelling is pinned at
+# THAT pass (row 1: the comment-stripped copy must hold the whole command),
+# and rows 2-4 carry a `#`-bearing substitution end to end, in spellings
+# qsplit() does not cut. Once #16842 lands the filed spelling denies as
+# well; its end-to-end assertion belongs with whichever of the two lands
+# second.
+WT16862_REPO=$(make_wt_repo_linked)
+WT16862_DIR="$WT16862_REPO/.loom/worktrees/issue-1"
+WT16862_MAIN_RE="${WT16862_REPO//./\\.}"
+WT16862_DST="$WT16862_REPO/b"
+WT16862_NAMED="write to '${WT16862_MAIN_RE}/b' resolves to the main repository checkout"
+
+# mask_comment_of <command-text> -> the guard's own comment-stripped working
+# copy of it (COMMAND_NO_COMMENT). Reads the hook's awk source as TEXT and
+# runs that one function, exactly as the guard's own call site does; the guard
+# itself is never executed here, so this pins one pass whatever later passes
+# do with its output.
+mask_comment_of() {
+    local src
+    src=$(sed -n "/^_MASKCOMMENT_AWK='/,/^'\$/p" "$GUARD")
+    [[ "$src" == "_MASKCOMMENT_AWK='"* ]] || return 1
+    ( eval "$src"
+      awk "$_MASKCOMMENT_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", mask_comment(buf) }' )
+}
+
+# 1. The row as filed, at the pass this issue owns: before the fix the
+#    comment-stripped copy was `cp /tmp/a > `echo x ` -- the closing backtick,
+#    the rest of the substitution and the cp destination all gone.
+WT16862_ROW="cp /tmp/a > \`echo x # y; :\` $WT16862_DST"
+WT16862_RC=0
+WT16862_GOT=$(printf '%s' "$WT16862_ROW" | mask_comment_of) || WT16862_RC=$?
+[[ "$WT16862_RC" -eq 0 && "$WT16862_GOT" == "$WT16862_ROW" ]] && WT16862_OK=0 || WT16862_OK=1
+dl_assert "write-confinement (#16862): the comment-stripped copy of the filed row holds the WHOLE command" \
+    "$WT16862_OK" "rc=$WT16862_RC  want [$WT16862_ROW]  got [$WT16862_GOT]"
+
+# 2. The same redirect operand without the inner `;`: the cp destination
+#    after the substitution is judged again. Must deny naming the real
+#    destination -- never a bare `` `echo `` fragment, never an allow.
+assert_deny_reason_matches "write-confinement (#16862): a '#' inside a backtick redirect operand no longer truncates the scan before the cp destination" \
+    "cp /tmp/a > \`echo x # y\` $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+# 3. The plainest shape: any command whose substitution carries a `#`, then a
+#    separator and a write. The whole rest of the line used to vanish.
+assert_deny_reason_matches "write-confinement (#16862): text after a closing backtick is scanned again -- a '#' in an earlier substitution no longer hides the next statement" \
+    "echo \`x # y\` ; cp /tmp/a $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+# 4. The same substitution as filed (`echo x # y; :`), at the ASK tier, which
+#    reads the same comment-stripped copy as plain text: the force-push after
+#    it was a silent ALLOW and must ask again.
+assert_ask "force-op (#16862): a force-push after a backtick substitution carrying '#' asks again instead of silently allowing" \
+    "echo \`echo x # y; :\` ; git push --force origin feature/x" "$WT16862_DIR"
+
+# 5-7. The issue's three DENY controls keep denying. The \$( … ) row denies
+#      only because its truncated first segment ends on the unresolved token
+#      `\$(echo` (fail closed, #4921); which reason it denies for is not
+#      pinned here.
+assert_deny_reason_matches "write-confinement (#16862 control): the plain cp into the main checkout still denies, naming the destination" \
+    "cp /tmp/a $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+assert_deny "write-confinement (#16862 control): the \$( … ) sibling of the row keeps denying" \
+    "cp /tmp/a > \$(echo x # y; :) $WT16862_DST" "$WT16862_DIR"
+assert_deny_reason_matches "write-confinement (#16862 control): a genuine '#' comment AFTER the cp still denies, naming the destination" \
+    "cp /tmp/a $WT16862_DST # \`echo x # y; :\`" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+# 8. A '#' genuinely OUTSIDE every command substitution is still stripped.
+assert_allow "write-confinement (#16862): a '#' outside every command substitution is still stripped as a comment" \
+    "echo done # ; cp /tmp/a $WT16862_DST" "$WT16862_DIR"
+
+# 9. A backslash-escaped backtick is data: it does not close the body, so
+#    the `#` after it is still INSIDE the substitution and the text after the
+#    real closing backtick is live.
+assert_deny_reason_matches "write-confinement (#16862): an escaped backtick does not close the body -- the '#' after it stays inside" \
+    "echo \`echo \\\` # \` ; cp /tmp/a $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+# 10. A body opened inside double quotes is opaque too: the `"` inside it must
+#     not close the outer double-quoted string, and the quote state must be
+#     the outer one again once the body closes. This row also passed before
+#     the fix, by the accident of its quote parity; it is here because it
+#     fails for a fix that tracks backticks only OUTSIDE double quotes, which
+#     would read the `"` inside the first body as the string's close and
+#     strip the `#` of the second body.
+assert_deny_reason_matches "write-confinement (#16862): a body opened inside double quotes is opaque, and a later body's '#' stays inside" \
+    "echo \"a\`x\" y\` w\" q\` r # s\` ; cp /tmp/a $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+# 11. Backslash parity: `\\` is an escaped BACKSLASH, so the backtick after it
+#     is a real close. Reading it as escaped would end the body one backtick
+#     late and strip the '#' of the NEXT body as an outer comment.
+assert_deny_reason_matches "write-confinement (#16862): only an odd backslash run escapes a backtick -- an escaped backslash does not" \
+    "echo \`echo a\\\\\`b\`c # d\` ; cp /tmp/a $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+# 12. An unterminated body runs across the newline: on the next line the `#`
+#     before the (late) closing backtick is still an inner comment, and the
+#     cp after that backtick is live.
+assert_deny_reason_matches "write-confinement (#16862): an unterminated body runs across the newline -- a '#' on a later line stays inside" \
+    "echo \`echo x
+y # z\` ; cp /tmp/a $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+# 13. Controls for the close. A backtick opened inside double quotes closes
+#     inside those same quotes (it is not left open), and a body's own quotes
+#     leave the outer state intact; in both cases a later '#' is an ordinary
+#     outer comment. A backtick inside single quotes is literal data, so a
+#     quoted '#' is still never a comment and the '>' after it is still seen.
+assert_allow "write-confinement (#16862 control): a body closed inside double quotes is closed -- the trailing '#' is an outer comment" \
+    "echo \"v\`git rev-parse HEAD\`\" # ; cp /tmp/a $WT16862_DST" "$WT16862_DIR"
+assert_allow "write-confinement (#16862 control): a body's own quotes leave the outer state intact -- the trailing '#' is an outer comment" \
+    "echo \`echo \"it's fine\"\` && echo ok # ; cp /tmp/a $WT16862_DST" "$WT16862_DIR"
+assert_deny_reason_matches "write-confinement (#16862 control): a backtick inside single quotes is literal, so the quoted '#' before a real '>' is not a comment" \
+    "echo '\`x # y\`' > $WT16862_DST" \
+    "$WT16862_NAMED" "$WT16862_DIR"
+
+rm -rf "$WT16862_REPO"
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #6394: catastrophic-tier whole-line #-comment masking ---${NC}"
 # =========================================================================
 #
