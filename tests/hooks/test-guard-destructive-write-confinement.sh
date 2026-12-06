@@ -3042,6 +3042,138 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #17012: a bare popd after an unknown-cwd command word restored the
+# tracked directory stack, so the unknown cwd was lost.
+#
+# An unresolvable command word (built from a variable, a glob, ...) makes the
+# cwd unknown for the later segments of the command (repo#600). The #12082
+# popd arm then restored an entry of the tracked stack as if that command had
+# not touched it -- but the word may have been a pushd or a popd, so the entry
+# was stale. `pushd MAIN; p${X}ushd /tmp/x; popd; echo hi > rel.txt` has the
+# real stack WORKTREE, MAIN, /tmp/x: the popd returns to MAIN, and the guard
+# judged the write against the worktree entry it had saved.
+#
+# The shared recognizer now reports that the directory STACK may have changed
+# too (CDW_STACK), and the scan stops restoring from its own copy for the rest
+# of the command (pd_poisoned): a later popd leaves the cwd unknown and a
+# relative write fails closed, exactly as it does right after the word. Two
+# boundaries keep their old verdicts: a recognized cd never touches the stack
+# (its popd still restores), and a subshell inherits the stack while its edits
+# die with it (a `(` saves the flag, its `)` restores it).
+#
+# TRADE-OFF, pinned in section 4: the scan cannot tell WHICH command the word
+# names, so a harmless one is denied too once a popd follows it. `${X}true` is
+# only harmless while X is unset -- unquoted, it expands with word splitting,
+# so X could be `pushd <MAIN>; #` -- and no static proof separates that from
+# the repro.
+#
+# Fixture as in the issue: the linked `.loom-managed` worktree ($WT_LINKED_DIR,
+# the guard cwd) and the main checkout it belongs to ($WT_REPO_LINKED). X is
+# unset where a comment says where a write really lands (bash 5.2.21), so
+# `p${X}ushd` is `pushd` there.
+#
+# Verdicts probed on main @ 01d1a2a4e, before the change: every row below
+# ALLOWED. Each row of sections 1-2 wrote into the main checkout; each row of
+# section 4 wrote inside the worktree, which is what makes those the trade-off.
+_C17012_MAIN="$WT_REPO_LINKED"
+_C17012_OUT=$(mktemp -d "${TMPDIR:-/tmp}/loom-test-17012-XXXXXX")  # a real directory, so each pushd succeeds
+
+# 1. The two reproductions from the issue.
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, 'pushd MAIN; p\${X}ushd <tmp>; popd; echo hi > rel.txt' denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the '\"\${X}\"pushd <tmp>' spelling denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; \"\${X}\"pushd $_C17012_OUT >/dev/null 2>&1; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17012): CWD=linked worktree, the repro denies with LOOM_WORKTREE_PATH pinned to the worktree" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+
+# 2. The same shape elsewhere. Every row really writes into the main checkout.
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the unknown pushd inside a brace group denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; { p\${X}ushd $_C17012_OUT >/dev/null; }; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the repro as one && chain denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null && p\${X}ushd $_C17012_OUT >/dev/null && popd >/dev/null && echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the repro one segment per line denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null;
+p\${X}ushd $_C17012_OUT >/dev/null;
+popd >/dev/null;
+echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, '! p\${X}ushd' denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; ! p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, 'command p\${X}ushd' denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; command p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, 'builtin p\${X}ushd' denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; builtin p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# Two tracked pushds: the stale restore went to the worktree entry here, i.e.
+# to a directory the shell was two levels above.
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, two tracked pushds before the unknown one deny as unknown-cwd" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# A closed subshell that never saw the unknown word does not un-poison the stack.
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, a no-op subshell between the word and the popd denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; (:); popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# Sticky: an absolute cd makes the cwd known again, but the popd after it can
+# still return to the directory the unknown pushd left on the stack.
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, an absolute cd between the word and the popd denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; cd \"$WT_LINKED_DIR/src\"; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# Not an echo-only idiom: the relative target of every write idiom is judged
+# against the cwd the stale popd restored.
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the repro followed by tee rel.txt denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi | tee rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the repro followed by sed -i rel.txt denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo x > rel.txt; sed -i s/x/y/ rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the repro followed by a relative cp destination denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; cp $_C17012_OUT/f rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17012): CWD=linked worktree, the repro followed by a relative mkdir denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; mkdir -p newdir" 'repo#600' "$WT_LINKED_DIR"
+
+# 3. Keeps allowing. Every row writes inside the worktree (or to /tmp).
+# The second control of the issue: a cd behind a keyword makes the cwd unknown
+# (the scan cannot follow the conditional), but a cd never touches the stack,
+# so the popd still returns to the entry the scan saved.
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, 'pushd <worktree>/src; if true; then cd sub; fi; popd; echo hi > rel.txt' allows" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; if true; then cd sub 2>/dev/null; fi; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, a cd behind '!' then popd allows (cd never touches the stack)" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; ! cd sub; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, a cd behind 'time' then popd allows" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; time cd sub; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, a recognized cd to an unresolved \$X then popd allows" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; cd \"\$X\"; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+# No unknown word at all: a plain pushd / popd pair is tracked as before.
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, 'pushd MAIN; popd; echo hi > rel.txt' allows (popd returns to the worktree)" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, 'pushd <worktree>/src; popd; echo hi > rel.txt' allows" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+# An unknown cwd only judges relative targets.
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, the repro with an absolute /tmp target allows" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}ushd $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > $_C17012_OUT/abs.txt" "$WT_LINKED_DIR"
+# A subshell inherits the directory stack and its edits die with it: the
+# unknown pushd inside a CLOSED subshell never reached the shell that pops.
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, the unknown pushd inside a closed subshell then popd allows (pushd <worktree>/src)" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; (p\${X}ushd $_C17012_OUT >/dev/null); popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, the unknown pushd inside a closed subshell then popd allows (pushd MAIN)" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; (p\${X}ushd $_C17012_OUT >/dev/null); popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, a nested subshell around the unknown pushd then popd allows" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; ( (p\${X}ushd $_C17012_OUT >/dev/null); popd >/dev/null; echo hi > rel.txt )" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#17012 control): isolation opted out -- the repro adds no deny" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" 'pushd /tmp/x-main >/dev/null; p${X}ushd /tmp/x >/dev/null; popd >/dev/null; echo hi > rel.txt' "$WT_LINKED_DIR"
+
+# 4. The trade-off. Each row is harmless (the write lands inside the worktree)
+# and allowed before the change; each now denies as unknown-cwd, because the
+# scan cannot prove the word is not a pushd or a popd.
+# The first control of the issue.
+assert_deny_reason_matches "write-confinement (#17012 trade-off): CWD=linked worktree, 'pushd <worktree>/src; \${X}true; popd; echo hi > rel.txt' denies as unknown-cwd" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; \${X}true; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# The word is a popd there: the second popd finds an empty stack and fails.
+assert_deny_reason_matches "write-confinement (#17012 trade-off): CWD=linked worktree, 'pushd MAIN; p\${X}opd; popd; echo hi > rel.txt' denies as unknown-cwd" \
+    "pushd \"$_C17012_MAIN\" >/dev/null; p\${X}opd >/dev/null; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# The popd restores nothing here (no tracked pushd): the absolute cd had made
+# the cwd known again, and the popd returns to the worktree for real.
+assert_deny_reason_matches "write-confinement (#17012 trade-off): CWD=linked worktree, 'p\${X}ushd MAIN; cd <worktree>/src; popd; echo hi > rel.txt' denies as unknown-cwd" \
+    "p\${X}ushd \"$_C17012_MAIN\" >/dev/null; cd \"$WT_LINKED_DIR/src\"; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# Any other unresolvable spelling of the command word.
+assert_deny_reason_matches "write-confinement (#17012 trade-off): CWD=linked worktree, a glob command word 'p??d' then popd denies as unknown-cwd" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; p??d $_C17012_OUT >/dev/null; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+
+rm -rf "$_C17012_OUT"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

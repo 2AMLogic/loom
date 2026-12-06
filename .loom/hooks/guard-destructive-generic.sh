@@ -2592,6 +2592,14 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #                    control-flow-insensitive scan cannot follow.
 #         ""         not a directory change.
 #
+#       CDW_STACK is 1 when the shell DIRECTORY STACK may have changed as well
+#       (#17012): the command word itself is ambiguous, so bash may have run
+#       a pushd or a popd there. A recognized cd -- behind a prefix or not --
+#       never touches the stack, so CDW_STACK stays 0 for it. Only a tracker
+#       that keeps its own copy of the stack reads this (the #12082 arms of
+#       _extract_write_targets_scan), to stop restoring from it: a popd after
+#       an untracked pushd returns to an entry that copy never saw.
+#
 # Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
 # `/`, so no consumer can mistake it for a real path, and it is STICKY: a
 # relative cd from it stays unknown, only an absolute (or fresh-root `$NAME`)
@@ -2665,6 +2673,7 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
 }
 function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_IDX = 0
+    CDW_STACK = 0
     pre = 0
     j = start
     while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
@@ -2694,7 +2703,9 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     # expansion wherever it occurs. The command word must then be a path.
     if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
     cls = cmdword_static(w)
-    if (CMDW_UNKNOWN) return "unknown"
+    # The word depends on runtime state, so it may be a pushd or a popd: the
+    # directory stack may have changed too (#17012, CDW_STACK).
+    if (CMDW_UNKNOWN) { CDW_STACK = 1; return "unknown" }
     if (cls != "cd") return ""
     if (pre) return "unknown"
     CDW_IDX = j
@@ -2907,9 +2918,12 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
 # already stripped; whitespace inside quotes masked by mask_ws() when the
 # caller has it, raw otherwise). Same result as cd_word_class(); the words
 # from the command word on are left in the global CT[] (unmasked), so for "cd"
-# the argument is CT[CDW_IDX + 1].
+# the argument is CT[CDW_IDX + 1]. CDW_STACK is reset here too: the early
+# returns below never reach cd_word_class(), and a caller must not read a
+# stale value from an earlier segment (#17012).
 function cd_seg_class(mseg,   off, cm, j) {
     split("", CT)
+    CDW_STACK = 0
     off = skip_assign_words(mseg)
     if (off > length(mseg)) return ""
     cm = split(substr(mseg, off), CT, /[ \t]+/)
@@ -11955,6 +11969,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        pd_poisoned = 0                              # #17012: 1 once pd_stack stops mirroring the directory stack
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12064,14 +12079,26 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             #     stripped; its cd correctly persists.
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
+            #
+            # The directory stack rides along (#17012): a subshell inherits
+            # it and its edits die with it, so a `(` also saves whether the
+            # tracked copy was still trustworthy (pd_poisoned) and the
+            # matching `)` restores that, exactly as it restores the cwd.
+            # Without this, an untracked pushd inside a closed subshell would
+            # poison the stack of the shell that never ran it.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) {
+                    curcwd = sw_stack[sw_depth]
+                    pd_poisoned = sw_poisoned[sw_depth]
+                    sw_depth--; sw_pending--
+                }
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_poisoned[sw_depth] = pd_poisoned
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
@@ -12094,6 +12121,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # skip_assign_words() does not.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
+            # An ambiguous command word may have been a pushd or a popd
+            # (#17012, CDW_STACK): pd_stack no longer mirrors the directory
+            # stack of the shell, so the entry a later popd returns to cannot
+            # be known. Not trusted again for the rest of the command (see
+            # the popd arm below), tracked pushds included. A recognized cd
+            # leaves the flag at 0: it never touches the stack.
+            if (pend_unknown && CDW_STACK) pd_poisoned = 1
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
             # `NAME=value` assignments in any ordinary shell assignment
@@ -12161,8 +12195,16 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mm = split(mseg, mtoks, /[ \t]+/)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
+            # That restore is sound only while pd_stack still mirrors the
+            # directory stack of the shell. After a pushd / popd this scan
+            # could not follow (#17012, pd_poisoned) the entry a popd returns
+            # to cannot be known: restoring the saved one would judge the next
+            # relative write against a directory the shell is not in. So the
+            # cwd is unknown from the next segment on, for every later popd of
+            # this command.
             if (!testseg[i] && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                if (pd_poisoned) pend_unknown = 1
+                else if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
