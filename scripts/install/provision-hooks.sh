@@ -293,10 +293,14 @@ _phook_cmd() {
 #      symlink is not a Loom workspace: allow, silently. A DANGLING symlink
 #      (`-L` but not `-d`: a linked install whose target is gone) is NOT that
 #      case — the workspace expects guards and has none — so it falls through
-#      to 5 with $T holding the link's `readlink` target for the stderr report
-#      and $J the same, JSON-escaped for `\`, `"`, and all U+0001..U+001F
-#      control characters by bash builtins alone, for the decision (#16394,
-#      #16677).
+#      to 5 with $T holding the link's `readlink -n` target for the stderr
+#      report and $J the same, JSON-escaped for `\`, `"`, and all
+#      U+0001..U+001F control characters by bash builtins alone, for the
+#      decision (#16394, #16677). `readlink -n` prints the target and nothing
+#      else, so $T carries it byte for byte. A plain `readlink` appends a
+#      newline of its own; stripping it again drops the target's last byte on
+#      macOS, whose readlink(1) appends none to a target that already ends in
+#      one (#16817).
 #   5. Else report the broken install on stderr and allow — except that a
 #      PreToolUse GUARD denies (exit 0 plus a permissionDecision document, the
 #      only channel a PreToolUse hook has), which LOOM_GUARD_WIRING_FAILOPEN=1
@@ -347,12 +351,20 @@ _phook_project_cmd_with_resolve() {
     printf "bash -c '%s'" "$body"
 }
 
-# The dangling-symlink gate, current (#16677) and as emitted by #16394..#16679.
-# They differ only in how $J (the JSON-escaped readlink target) is built: the
-# current one escapes `\`, `"` and every U+0001..U+001F control character; the
-# earlier one handled `\` and `"` only.
+# The dangling-symlink gate: current (#16817), and as emitted by #16677,
+# #16394..#16679 and earlier. They differ only in how the link's target is
+# read and $J (its JSON-escaped form) is built:
+#   current   `readlink -n`, so the target reaches $T byte for byte; `\`, `"`
+#             and every U+0001..U+001F control character escaped;
+#   #16677    the same escaping over a plain `readlink` whose appended newline
+#             was stripped again — which on macOS, whose readlink(1) appends
+#             none to a target that already ends in one, dropped the target's
+#             last byte (#16817);
+#   #16394    a plain `readlink`; `\` and `"` only.
 # shellcheck disable=SC2016
-_PHOOK_GATE='[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null; printf .); printf -v C "\\x0a"; T=${T%.}; T=${T%"$C"}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; '
+_PHOOK_GATE='[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink -n "$W/.loom/hooks" 2>/dev/null; printf .); T=${T%.}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; '
+# shellcheck disable=SC2016
+_PHOOK_GATE_16677='[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null; printf .); printf -v C "\\x0a"; T=${T%.}; T=${T%"$C"}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; '
 # shellcheck disable=SC2016
 _PHOOK_GATE_16394='[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; '
 # The Git lookups: current (anchored to CLAUDE_PROJECT_DIR, #16679) and the
@@ -385,6 +397,19 @@ _phook_prior_project_cmd_16394() {
 # to `prior_project_commands(...)[2]` in loom-daemon/src/init/hook_wiring.rs.
 _phook_prior_16679_project_cmd() {
     _phook_project_cmd_with_resolve "$_PHOOK_RESOLVE" "$_PHOOK_GATE_16394" "$1" "$2"
+}
+
+# _phook_prior_16677_project_cmd <event> <name>
+#
+# The launcher command emitted by #16677: the first generation to escape every
+# control character of a dangling link's target. It read the target with a
+# plain `readlink` and stripped the newline the tool appends — which on macOS,
+# whose readlink(1) appends none to a target that already ends in one, dropped
+# the target's last byte (#16817). Kept so `ensure_project_hook_wiring`
+# upgrades those entries in place. Byte-identical to
+# `prior_project_commands(...)[3]` in loom-daemon/src/init/hook_wiring.rs.
+_phook_prior_16677_project_cmd() {
+    _phook_project_cmd_with_resolve "$_PHOOK_RESOLVE" "$_PHOOK_GATE_16677" "$1" "$2"
 }
 
 # _phook_prior_project_cmd <event> <name>
@@ -765,16 +790,18 @@ ensure_project_hook_wiring() {
         # generations: pre-#16394 (`_phook_prior_project_cmd`, whose gate let a
         # dangling `.loom/hooks` symlink allow silently), #16394 (v0.20.78,
         # `_phook_prior_project_cmd_16394`, whose Git lookup ran in the hook's
-        # cwd and whose JSON escaping left control characters unencoded) and
+        # cwd and whose JSON escaping left control characters unencoded),
         # #16679 (`_phook_prior_16679_project_cmd`, anchored to
-        # CLAUDE_PROJECT_DIR but with the same unhardened escaping). Passed as
+        # CLAUDE_PROJECT_DIR but with the same unhardened escaping) and #16677
+        # (`_phook_prior_16677_project_cmd`, hardened, but reading a dangling
+        # link's target with a plain `readlink`, #16817). Passed as
         # COMPLETE commands and matched by equality (`_phook_merge_one`'s $9):
         # anything else that names the same script — the legacy pre-#3277
         # bare-relative `.loom/hooks/<name>`, the path under `bash`, with a
         # flag appended, a launcher edited by one byte — is the operator's own
         # entry, recognized as wiring the hook (so never duplicated) but never
         # rewritten.
-        local bare_quoted bare_unquoted prior prior_16394 prior_16679
+        local bare_quoted bare_unquoted prior prior_16394 prior_16679 prior_16677
         # shellcheck disable=SC2016  # ${CLAUDE_PROJECT_DIR} is expanded by Claude Code, not bash
         bare_quoted='"${CLAUDE_PROJECT_DIR}/.loom/hooks/'"$name"'"'
         # shellcheck disable=SC2016
@@ -782,8 +809,9 @@ ensure_project_hook_wiring() {
         prior="$(_phook_prior_project_cmd "$htype" "$name")"
         prior_16394="$(_phook_prior_project_cmd_16394 "$htype" "$name")"
         prior_16679="$(_phook_prior_16679_project_cmd "$htype" "$name")"
+        prior_16677="$(_phook_prior_16677_project_cmd "$htype" "$name")"
         local loom_forms
-        loom_forms="$(jq -cn --arg q "$bare_quoted" --arg u "$bare_unquoted" --arg p "$prior" --arg p2 "$prior_16394" --arg p3 "$prior_16679" '[$q, $u, $p, $p2, $p3]')"
+        loom_forms="$(jq -cn --arg q "$bare_quoted" --arg u "$bare_unquoted" --arg p "$prior" --arg p2 "$prior_16394" --arg p3 "$prior_16679" --arg p4 "$prior_16677" '[$q, $u, $p, $p2, $p3, $p4]')"
         if _phook_merge_one "$settings" "$htype" "$matcher" ".loom/hooks/$name" "$cmd" "defaults/hooks/" "" "$tmo" "$loom_forms"; then
             wired=$((wired + 1))
         else

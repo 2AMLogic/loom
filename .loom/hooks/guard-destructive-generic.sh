@@ -9581,10 +9581,16 @@ _extract_rm_targets_awk() {
     # bare `cd`, a path containing whitespace, or a relative path with no known
     # base is left UNRESOLVED, which the caller fails closed on rather than
     # guessing. A later resolvable ABSOLUTE `cd` makes the directory known again.
-    printf '%s' "$1" | _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
-        -v initial_options="$5" -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+    # #16811: the newline-separated builtin list travels in the environment,
+    # not `-v` -- the one-true-awk (macOS) rejects a newline in a `-v` value
+    # ("newline in string") and this pass then fails closed as masker-failed.
+    # Same repair as resolve_primary_mutations() (#16475).
+    printf '%s' "$1" | RM_BUILTIN_NAMES="$(compgen -b)" \
+        _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
+        -v initial_options="$5" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     BEGIN {
         scan_env = 0
+        builtin_names = ENVIRON["RM_BUILTIN_NAMES"]
         options[0] = initial_options + 0
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
