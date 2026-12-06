@@ -1370,6 +1370,28 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**An unterminated heredoc is delimited by end of input (issue #17062).**
+`cat <<U <<'V'` ⏎ `$( cp /tmp/src.txt <main>/pwned.txt )` ⏎ `V`, with `U` never
+terminated, really writes that file: bash warns "here-document delimited by
+end-of-file", reads every later line as the body of `U`, and expands it because
+the delimiter is unquoted. The masker dropped the `<<U` opener — correctly
+masking nothing for it (#5087) — but still placed `<<'V'` from the same line, so
+V took line 2 for its own body and the quoted-delimiter branch blanked it as
+inert; the #8035 pass uses the same placement and never saw a block either.
+From a `.loom-managed` worktree cwd the write was **allowed**. In both block
+detectors an unterminated **unquoted** opener now ends the opener list of its
+line — no later opener on it owns a body — and its end-of-input body is scanned
+for live spans like a closed block's. An unterminated **quoted** opener keeps
+the old behaviour: its end-of-input body is inert, so placing the next opener on
+it can mask or scan inert text only, never hide live text. The same rule covers
+an unterminated unquoted heredoc on its own (`cat <<U` ⏎ `$( cp … )`), which
+allowed for the same reason. Stated cost, in the safe direction:
+`heredoc_delim_at()` is quote-blind, so an unquoted *false* opener
+(`$(( a << b ))` with identifier operands, a bare `<<word` inside double
+quotes) on a line that also opens a real quoted heredoc now leaves that body
+visible, and a write idiom in it can false-deny. Regression coverage:
+`tests/hooks/test-guard-destructive-heredoc-subst.sh`.
+
 **A double-quoted command substitution is not quoted data (issue #16823).**
 `"$( cmd )"` runs `cmd` exactly as `$( cmd )` does — the double quotes only
 join the captured output into one word — but the write-target scan read it

@@ -155,6 +155,125 @@ EOF" "$WT8035_DIR"
 rm -rf "$WT8035_REPO"
 
 echo ""
+echo -e "${YELLOW}--- Unterminated heredoc, then a second opener on the same line (#17062) ---${NC}"
+# =========================================================================
+# #17062 — an opener whose delimiter line never arrives is delimited by END
+# OF INPUT, so no later opener on the same line owns a body
+# =========================================================================
+#
+# `cat <<U <<'V'` with U never terminated and V terminated on a later line:
+# bash warns "here-document delimited by end-of-file" and reads EVERY
+# following line as U's body, expanding it, because U's delimiter is
+# unquoted -- so the `$( … )` on line 2 runs and the write lands in the main
+# checkout (measured in a throwaway fixture).
+#
+# The masker dropped the `<<U` opener, correctly masking nothing for it
+# (#5087), and then placed `<<'V'` from the same line anyway. V took line 2
+# for its own body and the quoted-delimiter branch blanked it as inert text,
+# although to bash it is U's live body. heredoc_unquoted_subst_spans() used
+# the same placement, so the #8035 second pass never saw the block either.
+#
+# The rule now, in both block detectors: an unterminated UNQUOTED opener
+# ends the opener list of its line, and its end-of-input body is scanned for
+# live spans like a closed block's. An unterminated QUOTED opener does not:
+# its end-of-input body is inert, so placing the next opener on it can mask
+# or scan inert text only, never hide live text.
+#
+# Every expected verdict below was checked against real bash in a throwaway
+# fixture. NOTHING IN THIS BLOCK EXECUTES -- each command is a string handed to
+# the guard as JSON.
+WT17062_REPO=$(make_wt_repo_linked)
+WT17062_DIR="$WT17062_REPO/.loom/worktrees/issue-1"
+
+# wt17062_deny_names <description> <command> <target> -- from the worktree
+# cwd the command is DENIED and the deny names the write target: `write to
+# '<target>' resolves to the main repository checkout` (the shape
+# dq_deny_names pins in test-guard-destructive-dq-subst.sh).
+wt17062_deny_names() {
+    local output reason
+    TOTAL=$((TOTAL + 1))
+    output=$(run_guard_in_worktree "$2" "$WT17062_DIR") || true
+    reason=$(printf '%s' "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if printf '%s' "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       printf '%s' "$reason" | grep -qF -- "write to '$3' resolves to the main repository checkout"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $1"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $1"
+        echo -e "       Command: $2"
+        echo -e "       Expected: deny naming '$3'"
+        echo -e "       Got: $output"
+    fi
+}
+
+# --- DENY: the live end-of-input body of an unterminated UNQUOTED opener ------
+wt17062_deny_names "write-confinement (#17062): an UNTERMINATED <<U followed by a quoted <<'V' no longer has its live body masked as V's -- cp denies, target named (the issue repro)" \
+    "cat <<U <<'V'
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+V" "$WT17062_REPO/pwned.txt"
+assert_deny_in_worktree "write-confinement (#17062): mkdir -p inside that end-of-input body denies" \
+    "cat <<U <<'V'
+\$( mkdir -p \"$WT17062_REPO/pwned-dir\" )
+V" "$WT17062_DIR"
+assert_deny_in_worktree "write-confinement (#17062): the backtick spelling of the span denies" \
+    "cat <<U <<'V'
+\` cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" \`
+V" "$WT17062_DIR"
+assert_deny_in_worktree "write-confinement (#17062): prose ahead of the span does not shield it -- cp denies" \
+    "cat <<U <<'V'
+some prose
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+V" "$WT17062_DIR"
+assert_deny_in_worktree "write-confinement (#17062): a span AFTER the second opener's delimiter line is still U's body -- cp denies" \
+    "cat <<U <<'V'
+V
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )" "$WT17062_DIR"
+assert_deny_in_worktree "write-confinement (#17062): three openers, only the two quoted ones terminated -- cp denies" \
+    "cat <<U <<'V' <<'W'
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+V
+W" "$WT17062_DIR"
+assert_deny_in_worktree "write-confinement (#17062): a tab-stripping <<-U is the same unterminated unquoted opener -- cp denies" \
+    "cat <<-U <<'V'
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+V" "$WT17062_DIR"
+# The rm scan reads the same span text (#8217), so the unmasking reaches it.
+assert_deny_in_worktree "rm-scope (#17062 via #8217): rm inside the end-of-input body of an UNTERMINATED <<U denies" \
+    "cat <<U <<'V'
+\$( rm -rf /opt/vendor )
+V" "$WT17062_DIR"
+
+# --- ALLOW: the quoted control keeps its verdict -----------------------------
+# Real bash writes nothing here: U's delimiter is quoted, so its body is
+# literal and V never gets one.
+assert_allow_in_worktree "write-confinement (#17062, control): both delimiters QUOTED, <<'U' unterminated -- the body is literal and the same \$( cp ) still allows" \
+    "cat <<'U' <<'V'
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+V" "$WT17062_DIR"
+assert_allow_in_worktree "write-confinement (#17062, control): an unterminated <<\"U\" followed by <<'V' allows too" \
+    "cat <<\"U\" <<'V'
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+V" "$WT17062_DIR"
+assert_allow_in_worktree "write-confinement (#17062, control): a backslash-escaped \\\$( ) in the end-of-input body is literal text and allows" \
+    "cat <<U <<'V'
+\\\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+V" "$WT17062_DIR"
+assert_allow_in_worktree "write-confinement (#17062): a span writing INSIDE the acting worktree still allows" \
+    "cat <<U <<'V'
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_DIR/src/ok.txt\" )
+V" "$WT17062_DIR"
+
+# --- UNCHANGED: a terminated first opener was never this bug -----------------
+wt17062_deny_names "write-confinement (#17062 control): a TERMINATED <<U keeps its own verdict -- cp denies, target named (denied before the fix as well)" \
+    "cat <<U <<'V'
+\$( cp /tmp/loom-17062-src-$$ \"$WT17062_REPO/pwned.txt\" )
+U
+V" "$WT17062_REPO/pwned.txt"
+
+rm -rf "$WT17062_REPO"
+
+echo ""
 
 echo -e "${YELLOW}--- Direct file-write heredocs vs. the catastrophic scan (#9870) ---${NC}"
 # =========================================================================

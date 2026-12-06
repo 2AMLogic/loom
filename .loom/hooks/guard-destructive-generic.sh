@@ -3825,6 +3825,19 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 # in turn (not just the first), so one rejected candidate never hides a real
 # terminated heredoc later on the same line.
 #
+# ONE EXCEPTION TO "MOVES ON TO THE NEXT CANDIDATE" (#17062): a candidate
+# that IS a recognized opener but has no delimiter line is not a non-opener
+# for real bash -- it is a heredoc delimited by END OF INPUT, and bash reads
+# every later line as its body. It still masks nothing itself (#5087 stands),
+# but when its delimiter is UNQUOTED no later opener on the same line is
+# placed any more: bash has no lines left to give it, and placing it blanked
+# the live end-of-input body as that later opener's inert one
+# (`cat <<U <<'V'` wrote into the main checkout from a managed worktree
+# while the guard allowed). A QUOTED unterminated opener still moves on: its
+# end-of-input body is inert, so the next opener placed there can mask or
+# scan inert text only. See the END-OF-INPUT BODY notes inside
+# mask_heredoc_bodies_selective() and heredoc_unquoted_subst_spans().
+#
 # Deliberately narrow / best-effort, consistent with every other quote-
 # tracking scan in this file: an exotic delimiter (not a bare identifier, or
 # using shell metacharacters) is simply not recognized as a heredoc opener --
@@ -3937,7 +3950,9 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 # was silently ALLOWED by the worktree-write-confinement check.
 #
 # WHAT THIS DOES. heredoc_unquoted_subst_spans() walks the raw command, finds
-# every CLOSED heredoc block whose delimiter was BARE, and returns the INNER
+# every CLOSED heredoc block whose delimiter was BARE -- plus, since #17062,
+# every UNTERMINATED unquoted one, which bash delimits by end of input and
+# expands just the same -- and returns the INNER
 # text of each live substitution span in those bodies, one per line. The caller
 # (extract_write_targets(), see its own call site) runs that text through the
 # SAME write-idiom scan as a SECOND, INDEPENDENT pass -- so `cp` above becomes
@@ -3974,6 +3989,15 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #     positives. Recorded as not-covered, not as safe.
 #   * Recursion is bounded at depth 5 (the same bound im_scan() uses). Past it
 #     spans stop being collected -- again not-covered rather than newly allowed.
+#   * An UNTERMINATED unquoted heredoc is a block too (#17062): bash delimits
+#     it by end of input and expands it just the same, so its body runs to
+#     the last line of the command and the two limits just above apply to it
+#     unchanged. It inherits the one imprecision heredoc_delim_at() has
+#     always had -- it is quote-blind, so an UNQUOTED false opener (`$(( a <<
+#     b ))` with identifier operands, a bare `<<word` inside double quotes)
+#     makes the rest of the command count as a live body, and a write idiom
+#     in a real quoted heredoc opened later on that same line is then
+#     scanned: a possible false deny, never a missed one.
 #   * The second pass starts from the ORIGINAL cwd: a `cd` earlier in the same
 #     command is not threaded into it. A relative escape (`../../pwned`) still
 #     resolves out of the worktree from that cwd, so the confinement verdict is
@@ -4356,8 +4380,18 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # scan (the END-block call below) -- so a write into the main checkout
 # inside an interpreter-fed heredoc body is no longer masked out of the
 # confinement check. Plain mask_heredoc_bodies() above is retained as the
-# reference primitive (identical minus the interpreter carve-out) but now
-# has no runtime caller.
+# reference primitive (identical minus the interpreter carve-out); its only
+# runtime callers are the heredoc-body-masked mktemp decoy scans
+# (COMMAND_RM_MKTEMP_SCAN / COMMAND_WT_MKTEMP_SCAN).
+#
+# #17062 is the ONE other difference from that plain masker: an unterminated
+# UNQUOTED opener ends the opener list of its line here (no later opener on
+# it is placed), while the plain masker keeps the old move-on for every
+# unterminated candidate. Deliberate: a decoy scan can only be made UNSAFE
+# by masking (a decoy assignment it cannot see cannot vouch for a target),
+# so for it a body left masked is the conservative side; every caller of
+# THIS function treats a visible body as the conservative side.
+# heredoc_unquoted_subst_spans() keeps to THIS rule.
 #
 # shell_only (#6353): an OPTIONAL second argument, forwarded verbatim to
 # is_interpreter_opener() -- see the header comment on that function for the
@@ -4442,7 +4476,24 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
             }
-            if (closeat == 0) continue
+            if (closeat == 0) {
+                # END-OF-INPUT BODY (#17062). An opener whose delimiter line
+                # never arrives is still an opener for real bash: it reads
+                # every later line as the body of that heredoc ("delimited by
+                # end-of-file") and expands it when the delimiter is unquoted.
+                # Nothing is masked for the block itself (#5087 -- the opener
+                # may be a false one), and when its delimiter is UNQUOTED no
+                # later opener on this line owns a body: bash has none left
+                # to give. Placing one anyway blanked the live body as inert
+                # text (cat <<U followed by a quoted V took line 2 for V). A
+                # QUOTED unterminated opener keeps moving on to the next
+                # candidate: its end-of-input body is inert, so the next
+                # opener placed there masks or scans inert text only, never
+                # hides live text. heredoc_unquoted_subst_spans() applies the
+                # same rule.
+                if (delim_quoted) continue
+                break
+            }
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
             # sentinel; forward-ported for Loom #16442). Scoped to the
             # write-confinement scan (shell_only=1, the ONLY caller that
@@ -4961,8 +5012,9 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
 }
 # Block detection here is deliberately byte-identical to
 # mask_heredoc_bodies_selective() above (same heredoc_delim_at(), same PASS-1
-# close search including the `<<-` tab strip, same `i = closeat` resume), so
-# the two passes can never disagree about WHICH text is a heredoc body.
+# close search including the `<<-` tab strip, same `i = closeat` resume, and
+# the same #17062 rule for an opener with no delimiter line), so the two
+# passes can never disagree about WHICH text is a heredoc body.
 function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim, delim_quoted, closeat, p, off, body) {
     _HDSPANS = ""
     if (index(s, "<<") == 0) return ""
@@ -4985,7 +5037,20 @@ function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
             }
-            if (closeat == 0) continue
+            if (closeat == 0) {
+                # END-OF-INPUT BODY (#17062). An unterminated UNQUOTED opener
+                # is delimited by the last line of the command, exactly as it
+                # is for bash, and its body is live like the body of any
+                # closed block. Placement follows mask_heredoc_bodies_
+                # selective(): the unquoted one ends the opener list of its
+                # line, a quoted one does not.
+                if (delim_quoted) continue
+                body = ""
+                for (j = i + 1; j <= nl; j++)
+                    body = body (body == "" ? "" : "\n") lines[j]
+                if (body != "") _hd_collect_subst_spans(body, 0, 0)
+                break
+            }
             if (!delim_quoted) {
                 body = ""
                 for (j = i + 1; j < closeat; j++)
