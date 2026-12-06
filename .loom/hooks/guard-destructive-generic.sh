@@ -11259,6 +11259,16 @@ rm_scope_literal_same_command_resolve() {
 # destination is the LAST non-flag token — a false ALLOW where a trailing
 # `< in` displaced the real destination. See the inline comment at the scan.
 #
+# The same exclusion now reads that operator GLUED to the word before it
+# (#16876): bash ends a word at its first unquoted `<`, so `cp src <main>/f<
+# /dev/null` is the destination plus a bare `<`, and the operand of that `<`
+# took the LAST-operand slot exactly as the spaced form did before #5369.
+# Such a token is split at the operator before the idiom scans run (see
+# glued_stdin_lex()), so a glued `<` / `<<` / `<<-` / `<<<` is handled the way
+# the spaced one is. An operator glued to the COMMAND word itself is not
+# split (`cp< /dev/null src <main>/f`): the word `cp<` never matches the
+# `toks[1] == "cp"` test, which is the command-word class of #16848.
+#
 # Likewise, a same-line NUMBERED-FD output redirect (`2>/dev/null`, `2>&1`,
 # `1>/tmp/x`, ...) is recognized and EXCLUDED from those same three idiom
 # scans (#6326): neither the operator token nor (for the bare/spaced form)
@@ -11436,6 +11446,94 @@ _extract_write_targets_scan() {
     # when it lands in the main checkout). Fail-closed by construction: this
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
+# glued_stdin_lex(tok, mt, P, Q) -- split a token at a stdin / heredoc /
+# herestring operator GLUED to the end of a word (#16876). bash ends a word
+# at its first unquoted `<`, so `cp src <main>/f< /dev/null` reaches the idiom
+# scans as the token `<main>/f<`: the destination plus a bare operator whose
+# operand is the NEXT token. The stdin exclusion and the heredoc exclusion of
+# the four scans all test the START of a token, so neither read that shape:
+# the token stayed an operand, the operand of the redirect became the LAST
+# one, and the cp/mv scan judged `/dev/null` as the destination.
+#
+# `tok` is toks[j] and `mt` its quote-masked twin mtoks[j] (same length, byte
+# for byte). On return P[1..k] / Q[1..k] hold the pieces (raw / masked): the
+# word before the operator, then each operator together with the word
+# attached to it, cut again at a following operator -- `<in>/x` is `<in` then
+# `>/x`, the tokens the spaced spelling ` < in > /x` would have produced. The
+# caller lets every rule below run on those pieces unchanged.
+#
+# Returns k, which is 1 (the token left whole in P[1] / Q[1]) when there is
+# nothing to split:
+#
+#   * No unquoted operator byte. The walk tracks quotes and backslash escapes
+#     the way mask_gt() does and reads `mt`, so a `<` that is quoted, escaped
+#     (`b\<` is a word ending in data) or inside an arith/test span (masked
+#     there) is data, not the operator. A backtick is not modelled: a token
+#     holding one is left whole.
+#   * The FIRST operator byte is a `>`: an output redirect glued to a word is
+#     #16847 / #16829, not this function.
+#   * That first operator starts the token, or the word before it is all
+#     digits (`0<`, `12<`): an io_number, the fd-prefixed spelling the stdin
+#     exclusion already reads at a token start.
+#
+# Only a word of at least one byte before a `<` is split, so no piece is ever
+# empty and the first is the operand that was hidden.
+function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, run, SQ, DQ) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    n = length(mt)
+    P[1] = tok
+    Q[1] = mt
+    if (n < 2 || index(mt, "<") == 0 || index(mt, "`") > 0) return 1
+    mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    esc = 0      # the previous byte was an unescaped backslash (mode 0/2 only)
+    first = 0    # position of the first operator byte, 0 while none was seen
+    k = 1        # pieces written so far
+    from = 1     # first byte of the piece being collected
+    run = 0      # inside a run of operator bytes (one operator)
+    for (i = 1; i <= n; i++) {
+        c = substr(mt, i, 1)
+        if (esc) { esc = 0; run = 0; continue }
+        if (c == "\\" && mode != 1) { esc = 1; run = 0; continue }
+        if (mode == 1) {
+            # The embedded-apostrophe idiom (close-quote, escaped apostrophe,
+            # reopen-quote) is ONE unbroken shell word -- the same 4-byte skip
+            # mask_gt() takes, so the two stay in lockstep.
+            if (c == SQ) {
+                if (substr(mt, i + 1, 3) == "\\" SQ SQ) i += 3
+                else mode = 0
+            }
+            run = 0
+            continue
+        }
+        if (mode == 2) {
+            if (c == DQ) mode = 0
+            run = 0
+            continue
+        }
+        if (c == SQ) { mode = 1; run = 0; continue }
+        if (c == DQ) { mode = 2; run = 0; continue }
+        if (c != "<" && c != ">") { run = 0; continue }
+        if (run) continue
+        if (first == 0) {
+            if (i == 1 || c == ">" || substr(mt, 1, i - 1) ~ /^[0-9]+$/) return 1
+            first = i
+            P[1] = substr(tok, 1, i - 1)
+            Q[1] = substr(mt, 1, i - 1)
+        } else {
+            k++
+            P[k] = substr(tok, from, i - from)
+            Q[k] = substr(mt, from, i - from)
+        }
+        from = i
+        run = 1
+    }
+    if (first == 0) return 1
+    k++
+    P[k] = substr(tok, from)
+    Q[k] = substr(mt, from)
+    return k
+}
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
 # the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
@@ -11872,6 +11970,64 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # heredoc machinery above (mask_heredoc_bodies_selective) and by
             # #5232/#5233; the `[^<]` guard below keeps this fix strictly
             # disjoint from that one.
+            #
+            # GLUED STDIN / HEREDOC OPERATOR (#16876) -- this exclusion and
+            # the heredoc exclusion of the four idiom scans below all read
+            # their operator at the START of a token. bash ends a word at its
+            # first unquoted `<`, so `cp src <main>/f< /dev/null` reached them
+            # as the token `<main>/f<`: neither bare nor attached, so it
+            # stayed an operand while the operand of that redirect
+            # (`/dev/null`) became the LAST one and was judged as the
+            # destination. From a managed worktree that ALLOWED the copy
+            # over a guard hook in the main checkout -- the #4178 incident
+            # shape #16830 closed for the SPACED operator, reached again with
+            # the operator one space to the left. `<<`, `<<-` and `<<<` glued
+            # to the word did the same.
+            #
+            # glued_stdin_lex() splits such a token into the tokens the spaced
+            # spelling would have produced: the word before the operator, then
+            # the operator with whatever is attached to it. Every rule below
+            # then sees a glued operator exactly as it sees a spaced one --
+            # the word is the operand again, and the operator and its own
+            # word are excluded by the tests that already handle them. For
+            # tee / sed -i / mkdir, which judge every operand, that only
+            # cleans the judged text (`f<` was denied as that text); for
+            # cp / mv it is the destination that is judged again.
+            #
+            # Scope of the re-lex: the idiom scans alone. It runs for any
+            # segment that holds a `<` (the cheapest test that cannot miss a
+            # split; nothing else is done for a token with none), never on
+            # the command word (an operator glued to THAT, `cp< /dev/null`,
+            # is the command-word class of #16848), and the tokens as
+            # tokenized are put back before emit_redirs() runs, so the
+            # `>`/`>>` scan below reads exactly what it read before. The
+            # arrays are rebuilt only when some token did split (m then
+            # counts the pieces).
+            if (index(mseg, "<") > 0) {
+                _rl_n = 0
+                delete _rl_t
+                delete _rl_m
+                for (j = 1; j <= m; j++) {
+                    _rl_p[1] = toks[j]
+                    _rl_q[1] = mtoks[j]
+                    _rl_k = (j == 1) ? 1 : glued_stdin_lex(toks[j], mtoks[j], _rl_p, _rl_q)
+                    for (_rl_i = 1; _rl_i <= _rl_k; _rl_i++) {
+                        _rl_n++
+                        _rl_t[_rl_n] = _rl_p[_rl_i]
+                        _rl_m[_rl_n] = _rl_q[_rl_i]
+                    }
+                }
+                delete _rl_p
+                delete _rl_q
+                if (_rl_n != m) {
+                    _sv_n = m
+                    for (j = 1; j <= m; j++) { _sv_t[j] = toks[j]; _sv_m[j] = mtoks[j] }
+                    delete toks
+                    delete mtoks
+                    for (j = 1; j <= _rl_n; j++) { toks[j] = _rl_t[j]; mtoks[j] = _rl_m[j] }
+                    m = _rl_n
+                }
+            }
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -12180,6 +12336,17 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     }
                     print curcwd SEP resolve_var_q(toks[j])
                 }
+            }
+
+            # Tokens split at a glued stdin operator (#16876) are put back as
+            # tokenized here: the `>`/`>>` scan reads the same tokens it read
+            # before that re-lex, so this change cannot alter its verdicts.
+            if (_sv_n > 0) {
+                delete toks
+                delete mtoks
+                for (j = 1; j <= _sv_n; j++) { toks[j] = _sv_t[j]; mtoks[j] = _sv_m[j] }
+                m = _sv_n
+                _sv_n = 0
             }
 
             # >/>>  redirection — token-boundary detection only (never a
