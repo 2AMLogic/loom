@@ -228,6 +228,54 @@ fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
     }
 }
 
+/// #16165: an `agy` usage row carries the model id the CLI resolved — on
+/// build 1.5.18 a bare `gemini-4-neon` resolves to `gemini-4-neon-medium`
+/// (#15474). Google lists low/medium/high/xhigh as the thinking LEVELS of the
+/// one `gemini-4-neon` SKU and publishes a single Standard price for it, so
+/// every spelling carries that row's estimate on BOTH cards: 1,000 uncached
+/// input + 1,000 output tokens at $3/$15 per MTok = USD 0.018000, with the
+/// variant intact in `loom.model`. A near-miss keeps its tokens and gets no
+/// estimate.
+#[test]
+fn gemini_4_neon_thinking_level_variants_carry_a_usd_estimate_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        for id in [
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
+        ] {
+            assert!(pricing.rates(id).is_some(), "{id} on the {} card", pricing.source());
+            let spans = spans_for(&[model(id, 1000, 1000, 0, 0, 0)], &pricing);
+            assert_eq!(spans.len(), 1, "{id}");
+            assert_eq!(spans[0].attributes["loom.model"], id, "the variant is never stripped");
+            assert_eq!(
+                spans[0].attributes["loom.cost.usd_estimate"],
+                "0.018000",
+                "{id} on the {} card",
+                pricing.source()
+            );
+            assert_eq!(spans[0].attributes["gen_ai.cost.usd_estimate"], "0.018000", "{id}");
+            assert_eq!(spans[0].attributes["loom.pricing.source"], pricing.source());
+        }
+        for id in ["gemini-4-neon-medium-lite", "google/gemini-4-neon-foo"] {
+            assert!(pricing.rates(id).is_none(), "{id} must stay unpriced");
+            let spans = spans_for(&[model(id, 1000, 1000, 0, 0, 0)], &pricing);
+            assert_eq!(spans.len(), 1, "{id}");
+            assert!(spans[0].attributes.contains_key("loom.tokens.total"), "{id}");
+            assert!(
+                !spans[0].attributes.contains_key("loom.cost.usd_estimate"),
+                "{id} must get no fabricated estimate"
+            );
+        }
+    }
+}
+
 const UNATTRIBUTED: &str = crate::script_helpers::sweep_experiment::UNATTRIBUTED_MODEL;
 
 #[test]
