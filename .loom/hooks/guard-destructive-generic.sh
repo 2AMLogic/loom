@@ -11728,6 +11728,9 @@ rm_scope_literal_same_command_resolve() {
 # operand a bare operator consumes with it: that scan alone takes the LAST
 # operand as the destination, so a trailing `cp src <main>/f > /dev/null` had
 # `/dev/null` judged in place of the real destination and the copy was ALLOWED.
+# An operator GLUED to the END of a token those skips drop whole is that bare
+# operator for bash all the same (#16952: `cp src <main>/f </dev/null< /dev/null`):
+# the cp/mv scan takes the operand of that one with the same skip.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -11950,6 +11953,134 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
+}
+# glued_tail_op(mt) -- the BARE redirection operator GLUED to the END of the
+# token whose quote-masked twin is `mt`, or "" when the token does not end in
+# one (#16952). bash ends a word at its first unquoted, unescaped operator
+# byte, so a token that still ENDS in such a byte is a word followed by an
+# operator that has no operand of its own inside the token: `</dev/null<` is
+# the redirect `</dev/null` plus a bare `<`, and `>a>` is `>a` plus a bare
+# `>`. The operator takes the NEXT whitespace-bounded word as its operand.
+#
+# `mt` is mtoks[] (mask_gt(), #4245): a `<` / `>` that is quoted, or sits in
+# an arith/test span, arrives masked (SOH), which is neither word nor operator
+# here. An UNQUOTED backslash-escaped `\>` is deliberately NOT masked there,
+# so the escape is decided by the walk below, which tracks quotes, backslash
+# escapes and backtick spans exactly as mask_gt() does: `b\>` is a word
+# ending in a literal `>`, and `b\\>` is the word `b\` plus the operator. A
+# token that ends INSIDE a quote or a backtick span (an unterminated one)
+# reports "": nothing of it is read.
+#
+# The operator is the longest run of operator bytes at the end, and a run
+# that IS the whole token -- the bare form, with or without its fd number or
+# `{varname}` -- reports "": the bare forms keep their own handling. `<<-`
+# counts only behind a live `<<` (`a<<-`), never as a `<` whose operand is
+# the attached word `-` (`<<<x<-`).
+#
+# Only the operators bash can spell there are returned: `>` `>>` `&>` `&>>`
+# `<>` on the output side, `<` `<<` `<<-` `<<<` on the stdin side. Anything
+# else (`>>>`, `><`) is nothing bash runs and reports "", so the caller keeps
+# its reading of the token. (`>|` and `>&` never arrive whole: qsplit() cuts
+# the segment at the `|` / the `&`.)
+function glued_tail_op(mt,   n, SQ, DQ, C, i, c, mode, esc, btick, bq, trail, rest, op) {
+    n = length(mt)
+    if (n < 2) return ""
+    if (substr(mt, n, 1) == "-") {
+        if (glued_tail_op(substr(mt, 1, n - 1)) == "<<") return "<<-"
+        return ""
+    }
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    split(mt, C, "")    # C[i] is character i of mt (#16267)
+    mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    esc = 0      # the previous byte was an unescaped backslash (mode 0/2 only)
+    btick = 0    # inside an unquoted `...` command substitution (#8211)
+    bq = 0       # quote state INSIDE a backtick span: 0 none, 1 single, 2 double
+    trail = 0    # length of the live operator run ending at byte i
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        if (esc) { esc = 0; trail = 0; continue }
+        if (c == "\\" && mode != 1 && bq != 1) { esc = 1; trail = 0; continue }
+        if (mode == 0) {
+            if (c == "`") { btick = 1 - btick; bq = 0; trail = 0; continue }
+            if (btick && bq == 0 && (c == SQ || c == DQ)) { bq = (c == SQ ? 1 : 2); trail = 0; continue }
+            if (btick && bq != 0) {
+                if ((bq == 1 && c == SQ) || (bq == 2 && c == DQ)) bq = 0
+                # Inside the backtick span the byte belongs to the substituted
+                # command, never to this one.
+                trail = 0
+                continue
+            }
+            if (c == SQ) { mode = 1; trail = 0; continue }
+            if (c == DQ) { mode = 2; trail = 0; continue }
+            trail = (index("<>&|", c) > 0) ? trail + 1 : 0
+            continue
+        }
+        if (mode == 1) {
+            # The embedded-apostrophe idiom (close-quote, escaped apostrophe,
+            # reopen-quote) is ONE unbroken shell word -- the same 4-byte skip
+            # mask_gt() takes, so the two stay in lockstep.
+            if (c == SQ) {
+                if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) { i += 3; trail = 0; continue }
+                mode = 0
+            }
+            trail = 0
+            continue
+        }
+        if (c == DQ) mode = 0
+        trail = 0
+    }
+    if (mode != 0 || btick != 0 || trail == 0) return ""
+    rest = substr(mt, 1, n - trail)
+    if (rest ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?$/) return ""
+    op = substr(mt, n - trail + 1)
+    if (op == ">" || op == ">>" || op == "&>" || op == "&>>" || op == "<>" || \
+        op == "<" || op == "<<" || op == "<<<") return op
+    return ""
+}
+# glued_tail_end(j) -- the index of the LAST token the cp/mv scan must skip
+# when it skips token j as (part of) a redirection: j itself or, when token j
+# ends in an operator glued_tail_op() recognises, the ONE operand word of that
+# operator -- and so on while each operand word itself ends in another operator
+# (`</dev/null< /tmp/x> /dev/null`: `cp src <main>/f` copies into <main>/f).
+#
+# The operand of an OUTPUT operator is a write of its own and is still
+# judged, from the word without the operator it opens. emit_redirs() reads an
+# operator at a token START only: `cp /tmp/a /tmp/b </dev/null> <main>/f`
+# denied until now only because <main>/f stood in the destination slot, and
+# that deny must not depend on which fix lands first. The operand is kept in
+# tailout[] for the cp/mv branch to print AFTER the destination, never
+# printed here: the caller judges the first 20 targets only (#16878), and
+# these must not push the destination out. An operand starting with `&` is a
+# dup-to-fd target, no file.
+#
+# `>(...)` is a process substitution: ONE word that runs from the `>(` to the
+# token that closes it. It is the operand and no file, so its tokens are
+# consumed and nothing is printed for them (emit_redirs() judges a
+# `>(tee ...)` by itself, #13814).
+#
+# A bare operator that ends its segment, or that is followed by an EMPTY
+# token (qsplit() leaves one where it cut the segment at `|` / `&`), consumes
+# nothing.
+function glued_tail_end(j,   op, nop, word, psub) {
+    op = glued_tail_op(mtoks[j])
+    while (op != "" && j < m && toks[j + 1] != "") {
+        nop = glued_tail_op(mtoks[j + 1])
+        word = toks[j + 1]
+        if (nop != "") word = substr(word, 1, length(word) - length(nop))
+        psub = (substr(mtoks[j + 1], 1, 2) == ">(")
+        while (psub && j < m && toks[j + 1] != "" && substr(word, length(word), 1) != ")") {
+            j++
+            nop = glued_tail_op(mtoks[j + 1])
+            word = toks[j + 1]
+            if (nop != "") word = substr(word, 1, length(word) - length(nop))
+        }
+        if (!psub && mtoks[j + 1] !~ /^&/ && word != "" && \
+            (op == ">" || op == ">>" || op == "&>" || op == "&>>" || op == "<>")) tailout[++ntailout] = curcwd SEP resolve_var_q(word)
+        j++
+        op = nop
+    }
+    return j
 }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -12535,9 +12666,42 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
                 delete nfargs
+                delete tailout; ntailout = 0
                 for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir) continue
-                    if (j in numfd_redir) continue
+                    # GLUED TAIL OPERATOR (#16952) -- the stdin and
+                    # numbered-fd exclusions (an attached `</dev/null`,
+                    # `2>/dev/null`, or the word a bare operator consumes) and
+                    # the two OUTPUT-REDIRECT tests further down (#16830) read
+                    # the operator at the START of a token and used to drop the
+                    # token whole. bash ends a word at its first
+                    # unquoted operator byte, so a second operator GLUED to the
+                    # END of that token is a bare operator all the same, and
+                    # its operand is the NEXT word. In `cp /tmp/a <main>/p.sh
+                    # </dev/null< /dev/null` the token `</dev/null<` was
+                    # skipped, `/dev/null` stayed an operand, became the LAST
+                    # one and was judged as the destination in place of
+                    # <main>/p.sh: from a managed worktree the copy over a
+                    # guard hook in the main checkout ALLOWED (#4178) while
+                    # `cp /tmp/a <main>/p.sh < /dev/null` denied. The same
+                    # held for `</dev/null<<EOF>`, for `2>/dev/null>`, for
+                    # `>a>`, and for the word a bare operator consumes
+                    # (`> /dev/null< /tmp/x`).
+                    #
+                    # glued_tail_end() reads that end: the skip covers the
+                    # token AND the operand word(s) of the operator glued to
+                    # it, so the real destination is what gets judged. The
+                    # operand of an output operator is a write of its own and
+                    # is judged too (printed after the destination), so no
+                    # deny ever depended on that word standing in the
+                    # destination slot.
+                    #
+                    # This concerns the cp/mv scan alone. tee / sed -i / mkdir
+                    # judge EVERY operand, so for them the tail operand is only
+                    # ever an extra judged word, never a displacement. A
+                    # heredoc / herestring token and the delimiter word a bare
+                    # one consumes belong to #16901, not here.
+                    if (j in stdin_redir) { j = glued_tail_end(j); continue }
+                    if (j in numfd_redir) { j = glued_tail_end(j); continue }
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
@@ -12588,12 +12752,15 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # that is only quoted DATA is never taken for the operator.
                     # Skipping only REMOVES tokens from the operand list, so the
                     # real destination is what gets judged, and the redirect
-                    # target itself is still emitted by emit_redirs().
+                    # target itself is still emitted by emit_redirs(). The word
+                    # a bare operator consumes, and the attached token itself,
+                    # may END in another operator (#16952): glued_tail_end()
+                    # takes its operand with the same skip.
                     if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
-                        if (j + 1 <= m && toks[j+1] != "") j++
+                        if (j + 1 <= m && toks[j+1] != "") j = glued_tail_end(j + 1)
                         continue
                     }
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) { j = glued_tail_end(j); continue }
                     # Same heredoc/herestring exclusion as the `tee` branch
                     # above (#5232) -- without it a trailing `<<EOF` (or
                     # `<<< word`) after the real cp/mv operands was misread as
@@ -12608,6 +12775,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                # The operands of the glued OUTPUT operators (#16952) follow
+                # the destination: each is a write of its own.
+                for (_tlk = 1; _tlk <= ntailout; _tlk++) print tailout[_tlk]
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
