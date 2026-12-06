@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# agent-scope.sh — the per-launch `systemd-run --user --scope` wrapper shared
+# by every agent launcher (issue #16272, parent #16270).
+#
+# WHY THIS EXISTS. A role run that is not put in a cgroup of its own runs in
+# whatever cgroup launched it — on a systemd host, `loom-daemon.service`
+# itself. An OpenCode run whose memory grows without bound is then a
+# candidate for the kernel's global OOM killer among the daemon's own
+# processes, and takes the daemon down with it (#16270). `spawn-claude.sh`
+# has put `claude` in a transient scope since #5111/#6129
+# (`loom-agents.slice`, `loom-agent-<pid>-<rand>.scope`), with `MemoryMax`
+# from #11094 and `OOMPolicy=continue` from #11076. This file is that block,
+# extracted so `spawn-codex.sh` and `spawn-generic.sh` get the same scope
+# from ONE implementation rather than a copy of it. The Rust native-harness
+# arm (`loom-daemon/src/worker_spawn/agent_scope.rs`) builds the same argv
+# for OpenCode / Pi / Kimi, which are exec'd directly and never pass through
+# a shell launcher.
+#
+# Source this file (do not exec). It uses the caller's `log_info` /
+# `log_warn`. Defines:
+#
+#   loom_agent_scope_wrap <tag> [-p PROP=VALUE ...]
+#       Probes this host for a working `systemd-run --user --scope` and, when
+#       it has one, sets LOOM_AGENT_SCOPE_WRAP to the argv prefix a launcher
+#       prepends to its FINAL exec of the CLI — the terminal-exec wrap
+#       spawn-claude.sh has always used, so only the CLI moves into the scope
+#       and no already-exported env (a token, a model flag, an MCP config)
+#       has to be re-plumbed through `systemd-run`, which does not inherit an
+#       arbitrary parent environment the way a plain `exec` does.
+#
+#       `<tag>` prefixes the log lines (the launcher's own name, e.g.
+#       `spawn-codex`). Every further argument is a `-p PROP=VALUE` the
+#       launcher adds on top of the shared properties: spawn-claude.sh passes
+#       its CPUQuota and optional RuntimeMaxSec, the other launchers pass
+#       none.
+#
+#       Sets:
+#         LOOM_AGENT_SCOPE_WRAP      the argv prefix; EMPTY when this launch
+#                                    gets no scope
+#         LOOM_AGENT_SCOPE_OUTCOME   enforced | unnamed | probe-failed |
+#                                   no-systemd | disabled
+#         LOOM_AGENT_SCOPE_UNIT_NAME the unit name, for `enforced` only
+#
+#       Logs the MemoryMax decision itself (launcher-neutral) and nothing
+#       about the outcome: a launcher with wording of its own renders that
+#       from LOOM_AGENT_SCOPE_OUTCOME (spawn-claude.sh keeps its #5111
+#       lines), the rest call loom_agent_scope_report.
+#
+#   loom_agent_scope_report <tag>
+#       Logs the outcome in the shared wording: one info line when a scope
+#       is enforced, one warning on every fallback path.
+#
+# Properties, in argv order:
+#   -p OOMPolicy=continue    (#11076) systemd's default (stop) tears down the
+#                            WHOLE scope when the kernel OOM-kills any one
+#                            child (a `git`, a `rustc`). With `continue` only
+#                            the offending command fails and the agent reacts.
+#   <the launcher's own -p arguments>
+#   -p MemoryMax=<n>M        (#11094) `loom-daemon ram-scope-limit` sizes it
+#                            from the per-repo peak history the daemon keeps,
+#                            so an over-budget build dies INSIDE its own
+#                            cgroup instead of by the global OOM killer. Its
+#                            stderr is one `ram-scope-limit: …` line naming
+#                            the source that decided, so it is kept (#12246).
+#                            requires-daemon: ram-scope-limit optional   #11094 — exit 0 apply, 3 rejected by a systemd probe (memory controller not delegated?), anything else (an older binary, none found) no limit, which is the pre-#11094 behaviour.
+#   -p MemorySwapMax=0       (#16271) a scope at its MemoryMax is killed, not
+#                            swapped; probed on its own and dropped if rejected.
+#
+# Naming (issue #6129): `--unit=loom-agent-<pid>-<rand>.scope` under
+# `--slice=loom-agents.slice`, so an operator — and loom-daemon-quiesce.sh —
+# enumerates every agent scope as one group, and the daemon's peak sampler
+# (`ram_peaks`) finds it. The pid is this launcher's own, stable across a
+# `nice` re-exec; the random suffix guards a pid reused within a tick.
+# `LOOM_AGENT_SCOPE_UNIT` names the unit instead (the daemon's roll/resume
+# re-enters the session's existing scope). That variable is read, never
+# written: whether it travels on to the CLI is the launcher's call
+# (spawn-claude.sh drops it before exec so a nested spawn cannot collide).
+#
+# THREE-WAY outcome, not two (issue #6129): naming is an ergonomics layer
+# over the functional containment, so a host that rejects `--unit=` /
+# `--slice=` (an old systemd-run, a policy forbidding named transient units)
+# is re-probed with the pre-#6129 unnamed form before giving up — scope
+# kept, enumeration degraded. Only when that fails too does the launch run
+# unscoped, with a warning. A probe failure never fails the spawn: that is
+# today's behaviour on every host without a user manager (macOS, a bare SSH
+# login), and it stays it.
+#
+# Env:
+#   LOOM_AGENT_SCOPE=0      Off switch: no scope, one info line. For a host
+#                           on which the wrapper itself misbehaves.
+#   LOOM_AGENT_SCOPE_UNIT   See Naming.
+#   WORKSPACE               The launch's workspace, handed to ram-scope-limit
+#                           as the history key. Falls back to LOOM_WORKSPACE;
+#                           with neither the subcommand applies its own
+#                           default.
+#   LOOM_SYSTEMD_FORCE=1    TEST-ONLY seam owned by lib/systemd-user.sh.
+
+_loom_agent_scope_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+loom_agent_scope_report() {
+    local tag="$1"
+    case "$LOOM_AGENT_SCOPE_OUTCOME" in
+        enforced)
+            log_info "$tag: scope enforced via systemd --user scope unit=$LOOM_AGENT_SCOPE_UNIT_NAME slice=loom-agents.slice (issue #16272)" ;;
+        unnamed)
+            log_warn "$tag: scope enforced via an UNNAMED systemd --user scope — this host rejected --unit=/--slice= (issue #16272 scope enumeration unavailable, use loom-daemon-quiesce.sh's process scan to drain)" ;;
+        probe-failed)
+            log_warn "$tag: systemd-run --user --scope probe failed; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
+        no-systemd)
+            log_warn "$tag: no reachable systemd --user manager on this host; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
+        disabled)
+            log_info "$tag: agent scope disabled (LOOM_AGENT_SCOPE=0, issue #16272)" ;;
+    esac
+}
+
+# LOOM_AGENT_SCOPE_WRAP is this library's documented side channel (see the
+# header): written here, prepended to the launcher's final exec by callers in
+# other files that the linter cannot see from this one.
+# shellcheck disable=SC2034
+
+loom_agent_scope_wrap() {
+    local tag="$1"
+    shift
+    LOOM_AGENT_SCOPE_WRAP=()
+    LOOM_AGENT_SCOPE_OUTCOME=""
+    LOOM_AGENT_SCOPE_UNIT_NAME=""
+
+    if [[ "${LOOM_AGENT_SCOPE:-1}" == "0" ]]; then
+        LOOM_AGENT_SCOPE_OUTCOME="disabled"
+        return 0
+    fi
+
+    # shellcheck source=./systemd-user.sh
+    source "$_loom_agent_scope_lib_dir/systemd-user.sh"
+    if ! command -v is_linux_systemd >/dev/null 2>&1 || ! is_linux_systemd; then
+        LOOM_AGENT_SCOPE_OUTCOME="no-systemd"
+        return 0
+    fi
+
+    local _props=(-p "OOMPolicy=continue")
+    _props+=("$@")
+
+    # MemoryMax (#11094): see the header. `requires-daemon: … optional`
+    # means any non-0/3 exit leaves the scope unlimited, exactly as before.
+    # shellcheck source=./locate-daemon-bin.sh
+    source "$_loom_agent_scope_lib_dir/locate-daemon-bin.sh"
+    local _workspace="${WORKSPACE:-${LOOM_WORKSPACE:-}}"
+    local _workspace_args=()
+    [[ -n "$_workspace" ]] && _workspace_args=(--workspace "$_workspace")
+    local _mem_bin _mem_rc=0 _mem_max_mb
+    _mem_bin="$(loom_locate_daemon_bin "$_workspace" 2>/dev/null || true)"
+    _mem_max_mb="$([[ -n "$_mem_bin" ]] && "$_mem_bin" ram-scope-limit ${_workspace_args[@]+"${_workspace_args[@]}"} --probe)" || _mem_rc=$?
+    case "$_mem_rc:$_mem_max_mb" in
+        0:[0-9]*) _props+=(-p "MemoryMax=${_mem_max_mb}M")
+            log_info "$tag: scope MemoryMax=${_mem_max_mb}M (autonomous.agentMemoryMax=off or LOOM_SWEEP_MEMORY_MAX=0 disables; issue #11094)" ;;
+        3:[0-9]*) log_warn "$tag: MemoryMax=${_mem_max_mb}M rejected by systemd (memory controller not delegated?); scope runs without a memory limit (issue #11094)" ;;
+    esac
+
+    # MemorySwapMax=0 (#16271): a scope that runs into its MemoryMax must be
+    # killed, not swapped out — on a host with swap an unbounded scope would
+    # otherwise push everyone else's pages into swap first. Probed on its own:
+    # the scope probes below share this props array, so an unprobed property a
+    # host rejects (cgroup v1 without swap accounting, a memory controller that
+    # is not delegated) would fail BOTH probes and cost that host its CPUQuota
+    # and OOMPolicy=continue as well.
+    if systemd-run --user --scope --quiet -p "MemorySwapMax=0" -- true >/dev/null 2>&1; then
+        _props+=(-p "MemorySwapMax=0")
+    else
+        log_warn "$tag: systemd rejected MemorySwapMax=0 (no swap accounting, or the memory controller is not delegated); the scope may use swap (issue #16271)"
+    fi
+
+    # oom_score_adj (#16271): the kernel's OOM killer adds it to a process's
+    # badness, so the higher a process's value the sooner it dies. The daemon's
+    # unit holds 100 (daemon_start::render); this puts the agent at 200 so a
+    # starved host kills the agent before the daemon that would relaunch it. An
+    # unprivileged process may only RAISE its own value, and a child inherits
+    # its parent's, so the raise belongs here: an agent spawned by a daemon at
+    # 100 would otherwise sit level with it.
+    local _oom_adj
+    _oom_adj="$(cat /proc/self/oom_score_adj 2>/dev/null || echo 200)"
+    if [[ "$_oom_adj" =~ ^-?[0-9]+$ ]] && (( _oom_adj < 200 )); then
+        if echo 200 >/proc/self/oom_score_adj 2>/dev/null; then
+            log_info "$tag: scope oom_score_adj=200 (daemon at 100; a starved host kills the agent first; issue #16271)"
+        else
+            log_warn "$tag: could not raise oom_score_adj to 200; under memory pressure the agent is not preferred over the daemon (issue #16271)"
+        fi
+    fi
+
+    # A separate random suffix on the PROBE unit's own name keeps it from
+    # ever colliding with the real unit this launch will create, however
+    # quickly systemd garbage-collects the probe scope.
+    local _slice="loom-agents.slice"
+    local _unit="${LOOM_AGENT_SCOPE_UNIT:-loom-agent-$$-${RANDOM}${RANDOM}.scope}"
+    local _probe_unit="loom-agent-probe-$$-${RANDOM}${RANDOM}.scope"
+    local _scope_props=(--slice="$_slice")
+
+    # systemd 258 expands environment references in scope argv by default.
+    # Ask the local runner's option parser so older runners keep their scope.
+    local _scope_cmd=(systemd-run --user --scope --quiet)
+    if systemd-run --expand-environment=no --version >/dev/null 2>&1; then
+        _scope_cmd+=(--expand-environment=no)
+    fi
+
+    # Probe with a trivial `true` first: a real scope create + teardown, so a
+    # host that rejects the properties above (the "cpu" or "memory" controller
+    # not delegated to the user manager) is detected here rather than by
+    # replacing this process with a failing `systemd-run` at the real exec.
+    if "${_scope_cmd[@]}" --unit="$_probe_unit" "${_scope_props[@]}" "${_props[@]}" -- true >/dev/null 2>&1; then
+        LOOM_AGENT_SCOPE_WRAP=("${_scope_cmd[@]}" --unit="$_unit" "${_scope_props[@]}" "${_props[@]}" --)
+        LOOM_AGENT_SCOPE_OUTCOME="enforced"
+        LOOM_AGENT_SCOPE_UNIT_NAME="$_unit"
+    elif "${_scope_cmd[@]}" "${_props[@]}" -- true >/dev/null 2>&1; then
+        LOOM_AGENT_SCOPE_WRAP=("${_scope_cmd[@]}" "${_props[@]}" --)
+        LOOM_AGENT_SCOPE_OUTCOME="unnamed"
+    else
+        LOOM_AGENT_SCOPE_OUTCOME="probe-failed"
+    fi
+}

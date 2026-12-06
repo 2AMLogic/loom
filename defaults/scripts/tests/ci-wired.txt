@@ -422,6 +422,14 @@ test-resolve-role-model.sh
 # spawn-worker.sh handoff, self-pin precedence, malformed/failing --version, and
 # skip-switch immunity. Hermetic: controlled daemon/CLI stubs only.
 test-spawn-agy-daemon-floor.sh
+# #16272: the per-launch systemd --user scope lib/agent-scope.sh puts the
+# tier-3 (spawn-generic.sh) and bare-metal Codex (spawn-codex.sh) launchers
+# in — argv, probe, every fallback, the off switch. Hermetic: stub
+# systemd-run / systemctl / loom-daemon / codex under a temp PATH, with
+# LOOM_SYSTEMD_FORCE=1 taking the systemd branch on any platform; no real
+# scope, no daemon binary.
+test-spawn-agent-scope.sh
+
 # #16347: scripts/ci-result-gate.sh — the pass/fail rule behind `CI Result`,
 # the one required check. Runs the real gate with EVENT_NAME/NEEDS_JSON
 # fixtures and asserts exit code + the named problem line. Hermetic: bash +

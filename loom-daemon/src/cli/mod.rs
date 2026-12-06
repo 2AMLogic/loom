@@ -191,7 +191,7 @@ pub(crate) mod preflight;
 pub(crate) mod premise_check;
 pub(crate) mod push_lease;
 pub mod quarantine;
-mod ram_scope_limit;
+pub(crate) mod ram_scope_limit;
 pub(crate) mod ratification_lane_cmd;
 pub mod ready_queue_cmd;
 pub(crate) mod reconcile_stack;

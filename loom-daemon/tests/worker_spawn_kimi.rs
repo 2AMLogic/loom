@@ -8,6 +8,8 @@
 //! uses; `fixture` comes from the shared `support/worker_cli.rs`.
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+mod exec_support;
 #[path = "support/worker_cli.rs"]
 mod worker_cli;
 use worker_cli::fixture;
@@ -116,6 +118,73 @@ fn kimi_config_alias_profile_passes_m_and_never_touches_env_family_vars() {
     // prompt there.
     assert!(text.contains("stdin_len=0"), "{text}");
     assert!(!text.contains("hello\nSTDIN"), "prompt must not reach stdin: {text}");
+}
+
+/// Exercise two real native dispatches while the parent harness is still running.
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_harness_gets_its_own_scope_and_literal_argv() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    kimi_alias_profile(root);
+    let assigned = "loom-agent-step-test.scope";
+    let prompt = "explain ${SCOPE_EXAMPLE}";
+    let runner = r#"#!/bin/sh
+set -eu
+unit='' literal=no
+while [ "$1" != -- ]; do
+    case "$1" in
+        --version) exit 0 ;;
+        --unit=*) unit=${1#--unit=} ;;
+        --expand-environment=no) literal=yes ;;
+    esac
+    shift
+done
+shift
+if [ "$1" != true ]; then
+    printf '%s %s\n' "$unit" "$literal" >> "$SCOPE_LOG"
+fi
+exec "$@"
+"#;
+    exec_support::write_executable(&root.join("systemctl"), "#!/bin/sh\necho running\n");
+    exec_support::write_executable(&root.join("systemd-run"), runner);
+    // The fixture runs 1.sh as a tool. Its nested harness is the leaf.
+    std::fs::write(
+        root.join("1.sh"),
+        r#"FIXTURE_TOOL_CALLS=0 "$TEST_DAEMON" spawn-worker -- -p 'explain ${SCOPE_EXAMPLE}'"#,
+    )
+    .unwrap();
+    let log = root.join("scopes");
+    let out = worker(root, "kimi")
+        .env("PATH", format!("{}:{}", root.display(), std::env::var("PATH").unwrap()))
+        .env("XDG_RUNTIME_DIR", root)
+        .env("LOOM_AGENT_SCOPE_UNIT", assigned)
+        .env("LOOM_AGENT_SCOPE", "1")
+        .env("LOOM_NATIVE_CONTAINERIZED", "0")
+        .env_remove("LOOM_SPAWN_CONTAINERIZED")
+        .env("SCOPE_LOG", &log)
+        .env("SCOPE_EXAMPLE", "expanded")
+        .env("TEST_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
+        .env("FIXTURE_TOOL_DIR", root)
+        .env("FIXTURE_TOOL_CALLS", "1")
+        .args(["-p", "parent"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("tool_exit=0") && stdout.contains(&format!("arg={prompt:?}")),
+        "{stdout}"
+    );
+    let scopes = std::fs::read_to_string(log).unwrap();
+    let units: Vec<_> = scopes.lines().collect();
+    assert_eq!(units.len(), 2, "{scopes}");
+    assert_eq!(units[0], format!("{assigned} yes"), "{scopes}");
+    assert!(
+        units[1].starts_with("loom-agent-") && units[1].ends_with(".scope yes"),
+        "{scopes}"
+    );
+    assert_ne!(units[0], units[1], "{scopes}");
 }
 
 /// The prompt has no stdin route on Kimi, so the adapter pins the child's
