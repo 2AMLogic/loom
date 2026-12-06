@@ -100,6 +100,12 @@ impl Fake {
             declared,
             &mut Inputs {
                 index,
+                seat: &|reference| {
+                    index
+                        .profiles(reference)
+                        .first()
+                        .map(|p| (Path::new("/"), p.as_path()))
+                },
                 converge_account: &converge,
                 ready,
                 registered: &registered,
@@ -896,6 +902,7 @@ fn a_stop_landing_after_the_check_is_honoured_by_the_hold_probe() {
         &declared,
         &mut Inputs {
             index: &index,
+            seat: &|_| None,
             converge_account: &converge,
             ready: &mut |_, _| Unverified,
             registered: &registered,
@@ -1004,4 +1011,58 @@ fn a_name_and_its_email_alias_converge_in_one_batch() {
     drop(batches);
     let again = fake.run(&declared, &index, &mut state, 1);
     assert!(matches!(again.reports[1].outcome, Outcome::BackingOff { .. }));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_fallback_only_email_cannot_join_an_acting_seats_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(root.path());
+    let profile = root.path().join("alice");
+    std::fs::create_dir(&profile).unwrap();
+    let alice = descriptor("alice", &profile.canonicalize().unwrap(), true);
+    let email = "old@example.test";
+    let mut fallback = alice.clone();
+    fallback.email = Some(email.into());
+    let index = index_of(&[alice.clone(), fallback]);
+    let dir = root.path().join(".private-sessions/alice");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace.json"), json!({
+        "schema_version": 1, "account": "alice", "profile": profile,
+        "engine": "test", "container": "alice", "repository": URL, "base": "main", "volume": "test"
+    }).to_string()).unwrap();
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}],
+        (email): [{"repository": URL}],
+    })));
+    let mut acting = [(root.path().to_path_buf(), vec![alice])];
+    let mut state = ReconcileState::default();
+    let pass = super::super::converge_bindings(
+        &declared,
+        &index,
+        &acting,
+        true,
+        &mut |_, _| Unverified,
+        &mut state,
+        0,
+    );
+    assert!(matches!(pass.reports[0].outcome, Outcome::Present));
+    assert!(matches!(pass.reports[1].outcome, Outcome::Failed { .. }));
+    assert_eq!(
+        state.bindings.memory[&(email.to_owned(), declared.bindings[1].key.clone())].waiting,
+        Some(WaitReason::AccountAbsent)
+    );
+
+    acting[0].1[0].email = Some(email.into());
+    let retry = super::super::converge_bindings(
+        &declared,
+        &index,
+        &acting,
+        true,
+        &mut |_, _| Unverified,
+        &mut state,
+        1,
+    );
+    assert_eq!(outcomes(&retry), [Outcome::Present, Outcome::Present]);
 }

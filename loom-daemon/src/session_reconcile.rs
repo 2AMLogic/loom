@@ -1373,9 +1373,19 @@ fn converge_bindings(
     // Host mirrors refreshed so far this pass: a repository several idle
     // seats all just registered is fetched into its shared store once.
     let refreshed_mirrors = std::cell::RefCell::new(HashSet::new());
+    // The hold index includes fallback-only inventories. Resolve each declared
+    // spelling against the acting roots before deciding which seat it can use.
+    let mut routes = HashMap::new();
+    for binding in &declared.bindings {
+        let reference = binding.account.as_str();
+        routes
+            .entry(reference)
+            .or_insert_with(|| binding_account(inventories, reference));
+    }
+    let route = |reference: &str| routes.get(reference).copied().flatten();
     let converge_account =
         |account: &str, due: &[&bindings::Binding], hold: &dyn Fn() -> anyhow::Result<()>| {
-            let Some((root, _)) = binding_account(inventories, account) else {
+            let Some((root, descriptor)) = route(account) else {
                 // No profile exists to read registrations from: every due
                 // binding reports the absence and keeps its early retry.
                 return due
@@ -1387,21 +1397,22 @@ fn converge_bindings(
                 .iter()
                 .map(|binding| (binding.repository.as_str(), binding.base.as_str()))
                 .collect();
-            private_workspace::converge_batch(
+            private_workspace::converge_batch_on_profile(
                 root,
                 account,
+                Some(descriptor),
                 &requested,
                 hold,
                 Some(&mut refreshed_mirrors.borrow_mut()),
             )
         };
     let registered = |account: &str| {
-        binding_account(inventories, account)
+        route(account)
             .map_or(Ok(None), |(root, _)| private_workspace::registered_repositories(root, account))
     };
     let mut observed = HashMap::new();
     let mut ready = |reference: &str, wait: &bindings::WaitReason| {
-        let Some((_, account)) = binding_account(inventories, reference) else {
+        let Some((_, account)) = route(reference) else {
             return if inventory_complete {
                 BindingReadiness::Missing
             } else {
@@ -1419,6 +1430,9 @@ fn converge_bindings(
         declared,
         &mut bindings::Inputs {
             index,
+            seat: &|reference| {
+                route(reference).map(|(root, a)| (root, a.credential_reference.as_path()))
+            },
             converge_account: &converge_account,
             ready: &mut ready,
             registered: &registered,

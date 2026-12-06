@@ -11214,6 +11214,10 @@ is likewise WARNed once per referencing account, naming the set entry path.
   the next pass and never interrupted. A held (`session stop`) or disabled
   account is skipped; a binding never lifts a hold.
 - A repository already registered with that base costs no `docker` call.
+  During a first start, `first-start.json` records the chosen image alongside
+  `workspace.json`. If provisioning or the control check fails, the next
+  eligible pass finishes the batch and its mirror work before reporting the
+  repositories as present.
 - Every missing binding of an idle account converges in **one leased batch per
   pass** (#16550): one lease, one `workspace.json` write, one container start
   and primary `prepare`/`setup`/`control`, no matter how many repositories are

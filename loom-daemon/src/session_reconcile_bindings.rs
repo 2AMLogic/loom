@@ -390,6 +390,8 @@ pub(super) fn needs_seat_observation(
 pub struct Inputs<'a> {
     /// Holds and `enabled=false` across every root.
     pub index: &'a AccountIndex,
+    /// The acting workspace and profile selected for this reference, if present.
+    pub seat: &'a dyn Fn(&str) -> Option<(&'a Path, &'a Path)>,
     /// Make every due binding of one account true: `(account, due bindings,
     /// hold probe)`, one result per binding in order (#16550). Production
     /// routes to the root whose inventory lists the account and calls
@@ -465,11 +467,10 @@ pub fn converge_pass(
             } else {
                 // One batch per seat: a name and its email alias resolve to the
                 // same account, so they share a lease and a primary prepare.
-                let seat = index.canonical(account);
-                match due
-                    .iter_mut()
-                    .find(|(name, _)| index.canonical(name) == seat)
-                {
+                let seat = (inputs.seat)(account);
+                match due.iter_mut().find(|(name, _)| {
+                    name == account || seat.is_some() && (inputs.seat)(name) == seat
+                }) {
                     Some((_, members)) => members.push((position, in_backoff)),
                     None => due.push((account.to_owned(), vec![(position, in_backoff)])),
                 }

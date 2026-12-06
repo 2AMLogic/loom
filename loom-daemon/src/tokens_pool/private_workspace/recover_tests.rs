@@ -5657,11 +5657,133 @@ fn a_busy_batch_reads_the_roster_and_resolves_the_account_once() {
             .push("codex exec".into());
     });
     lifecycle::ROSTER_LOADS.with(|n| n.set(0));
+    CONFIG_LOADS.with(|n| n.set(0));
     let results = batch(&env, &BATCH_REPOS);
     assert!(results
         .iter()
         .all(|r| r.as_ref().unwrap_err().is::<AccountBusy>()));
+    assert_eq!(CONFIG_LOADS.with(std::cell::Cell::get), 1);
     assert_eq!(lifecycle::ROSTER_LOADS.with(std::cell::Cell::get), 1);
     assert_eq!(ACCOUNT_LOOKUPS.with(std::cell::Cell::get), 1);
     assert_eq!(env.mutations(), Vec::<String>::new());
+}
+
+#[test]
+#[serial]
+fn interrupted_first_start_resumes_provisioning_and_refreshes_each_mirror() {
+    for (fail_before_create, object_mirrors) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let env = setup();
+        std::fs::remove_file(env.dir.join("workspace.json")).unwrap();
+        configure_session(&env, None, &[], object_mirrors);
+        let mirrors = tempfile::tempdir().unwrap();
+        let _root = MirrorRoot::set(mirrors.path());
+        let repos = &BATCH_REPOS[..2];
+        if object_mirrors {
+            for repo in repos {
+                seed_mirror(mirrors.path(), &identify(repo).unwrap().slug);
+            }
+        }
+        let (refreshed, _fake) = record_mirrors();
+        env.with(|e| {
+            e.provision_fails = fail_before_create;
+            e.control_fails_once = !fail_before_create;
+        });
+
+        let results = batch(&env, repos);
+        let failure = if fail_before_create {
+            "provisioning"
+        } else {
+            "control probe failed"
+        };
+        assert!(
+            results
+                .iter()
+                .all(|r| r.as_ref().is_err_and(|e| message(e).contains(failure))),
+            "{results:?}"
+        );
+        assert_eq!(env.engine().containers.len(), usize::from(!fail_before_create));
+        assert_eq!(recorded(&env).repository, repos[0]);
+        assert_eq!(refreshed.borrow().len(), if object_mirrors { repos.len() } else { 0 });
+
+        env.with(|e| e.provision_fails = false);
+        // An interrupted creation must use its recorded image even if the
+        // session configuration has changed while the seat was down.
+        if fail_before_create {
+            configure_session(&env, Some(IMAGE), &[], false);
+        }
+        let results = batch(&env, repos);
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Ok(Converged::Registered))),
+            "{results:?}"
+        );
+        assert_eq!(created_runs(&env).len(), 1);
+        assert_eq!(created_runs(&env)[0].image, release());
+        assert_eq!(
+            *refreshed.borrow(),
+            repos
+                .iter()
+                .map(|url| identify(url).unwrap().slug)
+                .collect::<Vec<_>>()
+        );
+
+        let calls = env.engine().calls.len();
+        let results = batch(&env, repos);
+        assert!(results.iter().all(|r| matches!(r, Ok(Converged::Present))));
+        assert_eq!(env.engine().calls.len(), calls);
+        assert_eq!(refreshed.borrow().len(), 2);
+    }
+}
+
+#[test]
+#[serial]
+fn a_replaced_workspace_is_reclassified_under_the_lease_before_registering() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let checked: Vec<_> = BATCH_REPOS
+        .iter()
+        .enumerate()
+        .map(|(i, &repo)| (i, repo.to_owned(), "main", identify(repo).unwrap()))
+        .collect();
+    let mut results = [None, None, None];
+    CONFIG_LOADS.with(|n| n.set(0));
+    lifecycle::classify_and_start(
+        env.workspace.path(),
+        &env.account,
+        &mut results,
+        &checked,
+        &|| Ok(()),
+        None,
+        |dir| {
+            {
+                let _other = lease::Lease::acquire(dir)?;
+                let mut replacement = env.config.clone();
+                lifecycle::register(
+                    env.workspace.path(),
+                    &mut replacement,
+                    BATCH_REPOS[0],
+                    "develop",
+                )?;
+                lifecycle::register(
+                    env.workspace.path(),
+                    &mut replacement,
+                    BATCH_REPOS[1],
+                    "main",
+                )?;
+                save(&dir.join("workspace.json"), &replacement)?;
+            }
+            Ok(super::tests::reacquire(dir))
+        },
+    )
+    .unwrap();
+    assert_eq!(CONFIG_LOADS.with(std::cell::Cell::get), 2);
+    assert!(message(results[0].as_ref().unwrap().as_ref().unwrap_err()).contains("base develop"));
+    assert!(matches!(results[1], Some(Ok(Converged::Present))));
+    assert!(matches!(results[2], Some(Ok(Converged::Registered))));
+    assert_eq!(registered(&env), BATCH_REPOS);
+    assert_eq!(recorded(&env).repositories[0].base, "develop");
 }
