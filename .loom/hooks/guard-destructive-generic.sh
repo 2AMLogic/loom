@@ -12038,7 +12038,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
+            # Remember whether THIS segment wore a `sudo ` prefix: the popd
+            # arm below must not take the word the strip hands it (#16978).
+            seg_sudo = sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
 
             # repo#600: the PREVIOUS segment ran a command word this scan
@@ -12160,8 +12162,20 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
-            # `popd` undoes the most recent `pushd` of THIS command (#12082).
-            if (!testseg[i] && toks[1] == "popd") {
+            # `popd` undoes the most recent `pushd` of THIS command (#12082) --
+            # but only the SHELL BUILTIN does. The sudo strip above hands this
+            # arm a `sudo popd` as the bare word, and sudo runs an EXTERNAL
+            # command: popd is not one, so nothing runs, the cwd stays where
+            # pushd left it and the directory stack keeps its entry (#16978).
+            # Restoring the saved cwd for it judged the next relative write
+            # against the worktree while it landed in the directory pushd
+            # changed to, the main checkout. A popd behind sudo is therefore
+            # no popd: it takes neither the cwd restore nor the stack, and
+            # falls through to the ordinary scan below, which reads its own
+            # redirections as writes in the cwd the shell is really in. Only
+            # the bare `sudo ` prefix is stripped above, so `sudo -n popd`
+            # and a `/usr/bin/sudo popd` never reached this arm either way.
+            if (!testseg[i] && !seg_sudo && toks[1] == "popd") {
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }

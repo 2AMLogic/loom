@@ -3042,6 +3042,97 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16978: a popd behind sudo is not the builtin.
+#
+# The segment loop of _extract_write_targets_scan() strips a leading `sudo `
+# before it tokenises, so `sudo popd` reached the `popd` arm as the bare word
+# and the arm restored the cwd pushd had saved. sudo runs an EXTERNAL command
+# and popd is not one: nothing runs, the cwd stays where pushd left it and the
+# directory stack keeps its entry. After `pushd <main> >/dev/null; sudo popd` a
+# relative write was judged against the worktree -- the directory pushd saved --
+# while it landed in the main checkout. The arm now fires only on a segment
+# with no sudo prefix: a sudo-prefixed popd leaves the cwd and the stack alone
+# and falls through to the ordinary scan, which reads its own redirections as
+# writes in the cwd the shell is really in.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree. Verdicts probed on origin/main @ 7f5a64f91, where the arm read
+# every popd as the builtin:
+#   - of the 11 deny rows below, 7 ALLOWED there, each one whose popd is
+#     spelled `sudo popd`; the other four already denied (a pushd behind sudo,
+#     the two spellings the sudo strip never touches, and a sudo tee);
+#   - every allow row already allowed.
+# Where the write really lands was checked in real bash 5.2.21 for each row,
+# run as `sudo -n popd` so the probe cannot stop on a password prompt (the
+# lookup fails either way): in the main checkout for every deny row, in the
+# worktree or under /tmp for every allow row.
+#
+# Not changed here, and filed separately as #16998: a cd behind sudo is
+# tracked the same way (`pushd <main> >/dev/null; sudo cd /tmp; echo hi > f`
+# allows).
+_C16978_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16978_NAMED="write to '$_C16978_MAIN_RE/evil\\.sh' resolves to the main repository checkout"
+
+# 1. The issue's two reproductions, each deny naming the target.
+assert_deny_reason_matches "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd; echo hi > evil.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd; echo hi > evil.sh" \
+    "$_C16978_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd >/dev/null 2>&1; echo hi > evil2.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd >/dev/null 2>&1; echo hi > evil2.sh" \
+    "write to '$_C16978_MAIN_RE/evil2\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+# The first reproduction with LOOM_WORKTREE_PATH = the worktree as well.
+assert_deny_in_worktree "write-confinement (#16978): CWD=linked worktree + LOOM_WORKTREE_PATH, pushd \"MAIN\" >/dev/null; sudo popd; echo hi > evil.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+
+# 2. Not an echo-only idiom: the directory the next command really runs in is
+#    the one its target is judged against.
+assert_deny_reason_matches "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd; cp /tmp/a.sh evil.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd; cp /tmp/a.sh evil.sh" \
+    "$_C16978_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd; sed -i s/a/b/ evil.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd; sed -i s/a/b/ evil.sh" \
+    "$_C16978_NAMED" "$WT_LINKED_DIR"
+
+# 3. The popd own redirection is a write in the cwd the shell is really in:
+#    bash opens it before sudo fails to find the command.
+assert_deny_reason_matches "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd > evil.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd > evil.sh" \
+    "$_C16978_NAMED" "$WT_LINKED_DIR"
+
+# 4. The issue's controls keep their verdicts.
+assert_allow "write-confinement (#16978 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd; echo hi > evil.sh allows (the real popd returns to the worktree)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16978 control): CWD=linked worktree, sudo pushd \"MAIN\" >/dev/null; echo hi > evil.sh still denies (a pushd behind sudo is still tracked: unchanged, the fail-closed direction)" \
+    "sudo pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > evil.sh" "$WT_LINKED_DIR"
+# The issue expects this row to deny once #16955 lands. It denies here on its
+# own: no builtin runs after sudo, whatever follows the word.
+assert_deny_reason_matches "write-confinement (#16978 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd -n; echo hi > evil.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd -n; echo hi > evil.sh" \
+    "$_C16978_NAMED" "$WT_LINKED_DIR"
+
+# 5. Spellings that never reached the arm keep denying.
+assert_deny "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo -n popd; echo hi > evil.sh denies (-n stays the first word)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo -n popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; /usr/bin/sudo popd; echo hi > evil.sh denies (only the bare word is stripped)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; /usr/bin/sudo popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+# The strip still does its job on the segments after the popd.
+assert_deny "write-confinement (#16978): CWD=linked worktree, pushd /tmp >/dev/null; sudo popd; sudo tee \"MAIN/evil.sh\" denies" \
+    "pushd /tmp >/dev/null; sudo popd; sudo tee \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# 6. Must keep allowing.
+assert_allow "write-confinement (#16978): CWD=linked worktree, pushd /tmp >/dev/null; sudo popd; cp /tmp/a.sh rel.txt allows (lands under /tmp)" \
+    "pushd /tmp >/dev/null; sudo popd; cp /tmp/a.sh rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16978): CWD=linked worktree, pushd /tmp >/dev/null; sudo popd 2>/dev/null; echo hi > evil3.sh allows (lands under /tmp)" \
+    "pushd /tmp >/dev/null; sudo popd 2>/dev/null; echo hi > evil3.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16978): CWD=linked worktree, sudo popd with no pushd before it; echo hi > evil.sh allows (the cwd is the worktree)" \
+    "sudo popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+# A sudo popd does not pop the stack: a later BARE popd still returns to the
+# worktree.
+assert_allow "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd; popd; echo hi > evil.sh allows (the stack was not popped)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd; popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16978): CWD=linked worktree, pushd \"MAIN\" >/dev/null; sudo popd; pushd /tmp >/dev/null; popd; popd; echo hi > evil.sh allows (the stack was not popped)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; sudo popd; pushd /tmp >/dev/null; popd; popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
