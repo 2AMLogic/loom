@@ -13778,9 +13778,11 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
-    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
+    # Every target is confinement-checked: no `| head -20` cap (#16958 review).
+    # A cap truncates AFTER extraction, so enough inert earlier targets (each
+    # `popd >f` now adds one, #16943) pushed a later protected write past the
+    # checked window and turned a base-denied command into an allow.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

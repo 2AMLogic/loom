@@ -3129,6 +3129,15 @@ assert_allow "write-confinement (#16943): CWD=linked worktree, popd < \"MAIN/evi
 assert_allow "write-confinement (#16943): CWD=linked worktree, a QUOTED 'popd > MAIN/…' is data, not a popd segment" \
     "echo \"popd > $WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
 
+# 6. (#16958 review) Target-count cap: more than 20 inert earlier targets must
+#    not push a later protected write out of the checked window.
+_C16943_MANY=""
+for _i in $(seq 1 25); do _C16943_MANY+="popd > src/f$_i.txt; "; done
+assert_deny "write-confinement (#16943): CWD=linked worktree, 25 inert popd redirections then a MAIN write still denies" \
+    "${_C16943_MANY}true > \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16943): CWD=linked worktree, 25 inert 'true >' redirections then a MAIN write still denies" \
+    "$(for _i in $(seq 1 25); do printf 'true > src/g%s.txt; ' "$_i"; done)true > \"$WT_REPO_LINKED/evil-popd.sh\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
