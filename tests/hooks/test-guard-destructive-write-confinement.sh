@@ -3052,13 +3052,14 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' nam
 #
 # Fixture = the issue's: cwd is the builder's linked `.loom-managed`
 # worktree. Probed on origin/main @ 01d1a2a4e: every deny row that names a
-# main-checkout target ALLOWED there, except the two controls, `pushd "MAIN"
-# 2>&1` (the directory before the cut) and the pushd's own absolute
-# redirection -- those already denied. The unknown-cwd rows newly DENY: the
-# directory stack the shell carried into the command is not visible to the
-# guard, so a relative write after a rotation fails closed (repo#600). Real
-# bash 5.2.21, fresh shell, cwd = the worktree: every "lands in MAIN" row
-# created probe.txt in the main checkout.
+# main-checkout target ALLOWED there, except the `pushd MAIN; pushd /tmp;
+# popd` control, `pushd "MAIN" 2>&1` (the directory before the cut) and the
+# pushd's own absolute redirection -- those already denied. The unknown-cwd
+# rows newly DENY: the directory stack the shell carried into the command is
+# not visible to the guard, so a relative write after a rotation fails
+# closed (repo#600). Real bash 5.2.21 (fresh shell, cwd = the worktree) was
+# run for the probed shapes: every row whose directory is MAIN wrote
+# probe.txt into the main checkout.
 _C17013_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
 _C17013_TMP="/tmp/loom-test-$$-17013"
 
@@ -3151,8 +3152,8 @@ assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pop
 
 # 6. A list this guard cannot read fails closed: an option it does not know
 #    (bash: usage error; another shell may cd), a second positional word
-#    (bash 5.2 rejects it, an older one may change directory), and `pushd -`
-#    (the previous directory).
+#    (bash 5.2 rejects it; this guard does not rely on every shell doing
+#    the same), and `pushd -` (the previous directory).
 assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -x \"MAIN\" denies as unknown-cwd" \
     "pushd -x \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" 'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd \"MAIN\" extra denies as unknown-cwd" \
@@ -3167,7 +3168,10 @@ assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pus
 # 7. A redirection in the list is not the directory: the directory is read
 #    past it, also when qsplit() cut the command at its one-byte `&` / `|`
 #    (`2>&1`, `>|log`, `<&0`) and the rest of the list sits in the next
-#    segment. Each row lands in MAIN in real bash.
+#    segment. Real bash 5.2.21, fresh shell, cwd = the worktree: the rows
+#    whose directory is MAIN created probe.txt in the main checkout (they
+#    all ALLOWED on origin/main @ 01d1a2a4e except `pushd "MAIN" 2>&1`);
+#    `pushd 2>&1 /tmp` and the subshell row kept it in the worktree.
 assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd 2>&1 \"MAIN\" ; relative write denies naming the target" \
     "pushd 2>&1 \"$WT_REPO_LINKED\" >/dev/null; echo hi > probe.txt" \
     "write to '$_C17013_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
