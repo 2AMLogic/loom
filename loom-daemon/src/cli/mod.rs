@@ -208,6 +208,7 @@ pub(crate) mod role_tool_policy;
 pub(crate) mod roles_draw_cmd;
 pub(crate) mod roll_pause_cli;
 mod runtime_launch_cmd;
+mod scratch;
 pub(crate) mod script_ports;
 mod secret_scan_cmd;
 pub mod serve_cmd;
