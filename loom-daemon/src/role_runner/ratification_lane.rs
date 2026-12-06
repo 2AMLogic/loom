@@ -520,9 +520,9 @@ pub struct ParsedReview {
     /// the review text verbatim.
     pub token: String,
     /// The review text: from the key's heading (its last occurrence in the
-    /// session output) to the first launcher/wrapper line after it — the
-    /// wrapper writes its own lines after the model's final message, and
-    /// they are never posted.
+    /// session output, at the heading itself) to the first launcher/wrapper
+    /// line after it — the wrapper and the launcher write their own lines
+    /// after the model's final message, and they are never posted.
     pub text: String,
 }
 
@@ -565,7 +565,14 @@ const VERDICT_LINE: &str = "**Overall verdict:**";
 /// **last** occurrence in `output` to the first launcher/wrapper line after
 /// it ([`is_wrapper_line`]), so launcher or wrapper noise on either side of
 /// the review is never read as a verdict or posted — no auth-mode line, no
-/// wrapper tail.
+/// wrapper tail, no Codex runner trailer.
+///
+/// The review starts at the heading itself, not at the start of its line
+/// (#16949). A captured codex role log is the reviewer's stdout and the
+/// CLI's stderr written into one file, with no line break where they meet,
+/// so the heading can share its line with what the session wrote before it
+/// — a source citation, a table row, an `ERROR codex_core::…` diagnostic.
+/// None of that is the review's.
 ///
 /// A verdict line starts with the `**Overall verdict:**` label or one of its
 /// harmless variants ([`verdict_label`]); beside a bold one, an unbolded
@@ -597,8 +604,7 @@ pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError>
     let Some(at) = output.rfind(heading) else {
         return Err(Invalid(format!("no {heading} heading in session output")));
     };
-    let start = output[..at].rfind('\n').map_or(0, |i| i + 1);
-    let lines: Vec<&str> = output[start..].lines().collect();
+    let lines: Vec<&str> = output[at..].lines().collect();
     let end = lines
         .iter()
         .position(|line| is_wrapper_line(line))
@@ -811,12 +817,23 @@ pub fn normalize_verdict_token(raw: &str) -> String {
 
 /// A launcher or `claude-wrapper.sh` line rather than review prose: a
 /// timestamped log line (`[<ISO-8601>] [INFO|WARN|ERROR] …`) or a
-/// `[claude-wrapper]` diagnostic. The wrapper writes these *after* the
-/// model's final message, so in a captured role log they follow the review;
-/// they end the extracted review and are never posted (#13762).
+/// `[claude-wrapper]` diagnostic, and — the trailer `spawn-codex.sh` leaves
+/// after the model's final message (#16949) — the CLI's standalone `tokens
+/// used` line, a timestamped `spawn-codex:` diagnostic, a bash diagnostic
+/// naming the launcher script, or the adapter's `# LOOM_TERMINAL_RESULT`
+/// record. The wrapper and the launcher write these *after* the model's
+/// final message, so in a captured role log they follow the review; they
+/// end the extracted review and are never posted (#13762). Each shape is a
+/// boundary on its own, so any one of them ends the review where the others
+/// are missing; review prose that only mentions the words is none of them.
 fn is_wrapper_line(line: &str) -> bool {
-    let line = line.trim_start();
-    if line.starts_with("[claude-wrapper]") {
+    let line = uncolored(line);
+    let line = line.trim();
+    if line == "tokens used"
+        || line.starts_with("[claude-wrapper]")
+        || is_terminal_record(line)
+        || is_launcher_shell_line(line)
+    {
         return true;
     }
     let Some(rest) = line.strip_prefix('[') else {
@@ -829,7 +846,141 @@ fn is_wrapper_line(line: &str) -> bool {
     is_timestamp(stamp)
         && (after.starts_with("[INFO]")
             || after.starts_with("[WARN]")
-            || after.starts_with("[ERROR]"))
+            || after.starts_with("[ERROR]")
+            || is_launcher_diag(after))
+}
+
+/// The runtime adapter's terminal record (`# LOOM_TERMINAL_RESULT v=4
+/// provider=codex account=… category=… exit_code=…`): the marker the
+/// daemon's own terminal-result reader keys on, followed solely by
+/// `key=value` fields carrying every record version's core fields (`v`,
+/// `provider`, `account`, `category`, `exit_code`) — so a Markdown heading
+/// such as `# LOOM_TERMINAL_RESULT v=4 compatibility` is still review prose.
+fn is_terminal_record(line: &str) -> bool {
+    use crate::sweep_registry::crash_signals::TERMINAL_RESULT_MARKER;
+    let Some(rest) = line.strip_prefix(TERMINAL_RESULT_MARKER) else {
+        return false;
+    };
+    let (mut has_v, mut has_provider, mut has_account, mut has_category, mut has_exit_code) =
+        (false, false, false, false, false);
+    for token in rest.split_ascii_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            return false;
+        };
+        if key.is_empty()
+            || value.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return false;
+        }
+        match key {
+            "v" => {
+                if has_v || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                has_v = true;
+            }
+            "provider" => {
+                if has_provider {
+                    return false;
+                }
+                has_provider = true;
+            }
+            "account" => {
+                if has_account {
+                    return false;
+                }
+                has_account = true;
+            }
+            "category" => {
+                if has_category
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return false;
+                }
+                has_category = true;
+            }
+            "exit_code" => {
+                if has_exit_code || value.parse::<i32>().is_err() {
+                    return false;
+                }
+                has_exit_code = true;
+            }
+            _ => {}
+        }
+    }
+    has_v && has_provider && has_account && has_category && has_exit_code
+}
+
+/// A `spawn-*.sh` launcher's own diagnostic after a log timestamp —
+/// `spawn-codex: session=…` from its `log_info`, or the same behind the
+/// `WARN` / `ERROR` word its `log_warn` / `log_error` add.
+fn is_launcher_diag(after: &str) -> bool {
+    static DIAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    DIAG.get_or_init(|| Regex::new(r"^(WARN |ERROR )?spawn-[\w-]+: ").expect("static"))
+        .is_match(after)
+}
+
+/// A line the launcher's own shell wrote about the launcher: bash's
+/// diagnostic form for a script, `…/spawn-codex.sh: line 1477: warning: …`.
+/// It names the script by its path, as a dispatch always invokes it —
+/// including checkout paths that contain spaces (`customer
+/// worktree/spawn-codex.sh: line …`).
+fn is_launcher_shell_line(line: &str) -> bool {
+    static SHELL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let Some(m) = SHELL
+        .get_or_init(|| Regex::new(r"/spawn-[\w-]+\.sh: line \d+: ").expect("static"))
+        .find(line)
+    else {
+        return false;
+    };
+    let dir = &line[..m.start()];
+    if dir.is_empty() {
+        return true;
+    }
+    let first = dir.as_bytes()[0];
+    !matches!(first, b'`' | b'"' | b'\'' | b'>' | b'#' | b'*' | b'-' | b'(' | b'[')
+        && !dir.contains(['`', '"', '\''])
+        && !dir.contains(": ")
+        && !dir.contains(" /")
+        && !dir.contains(" ./")
+}
+
+/// `line` without its ANSI color codes, in either form a captured log
+/// holds — the escape byte, or that byte rendered in caret notation as
+/// `^[`. The `spawn-*.sh` launchers bracket their timestamp with them.
+fn uncolored(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find(['\x1b', '^']) {
+        plain.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match color_code_len(rest) {
+            Some(len) => rest = &rest[len..],
+            None => {
+                plain.push_str(&rest[..1]);
+                rest = &rest[1..];
+            }
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// The length of the ANSI color code at the start of `s` — `ESC[0;34m`,
+/// written `^[[0;34m` in caret notation (the escape byte as `^[`, then the
+/// `[` of the code itself) — if there is one.
+fn color_code_len(s: &str) -> Option<usize> {
+    let params = s.strip_prefix("\x1b[").or_else(|| s.strip_prefix("^[["))?;
+    let end = params.find('m')?;
+    params[..end]
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b';')
+        .then(|| s.len() - params.len() + end + 1)
 }
 
 /// Plausible ISO-8601 timestamp: only digits and ISO-8601 separators, at

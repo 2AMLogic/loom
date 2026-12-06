@@ -511,11 +511,30 @@ After the marker the comment
 carries a `Verdict:` section: the extracted review text, never the session's
 log. The review is delimited by the reviewer's own heading — `## EE-key
 review:` or `## Market-key review:` — and runs from that heading's **last**
-occurrence in the session output to the first launcher/wrapper line after it
-(a timestamped `[<ISO-8601>] [INFO|WARN|ERROR]` log line or a
-`[claude-wrapper]` diagnostic), so launcher or wrapper noise on either side
-of the review is never read as a verdict or posted — no auth-mode line, no
-wrapper tail.
+occurrence in the session output to the first launcher/wrapper line after
+it, so launcher or wrapper noise on either side of the review is never read
+as a verdict or posted — no auth-mode line, no wrapper tail.
+
+The review starts at the heading itself, not at the start of its line
+(#16949): a captured codex role log is the reviewer's stdout and the CLI's
+stderr written into one file with no line break where they meet, so the
+heading can follow a source citation, a table row or an `ERROR codex_core::…`
+diagnostic on the same line. None of that is posted.
+
+What ends the review depends on the runtime. For the Claude wrapper it is a
+timestamped `[<ISO-8601>] [INFO|WARN|ERROR]` log line or a
+`[claude-wrapper]` diagnostic; a timestamped `spawn-<launcher>:` line — a
+launcher's own diagnostic, its ANSI color codes ignored whether the log holds
+the escape byte or its `^[` caret rendering — ends it too. For the codex
+runner (`spawn-codex.sh`, #16949) that is the first line of its trailer,
+whichever comes first: the standalone `tokens used` line that opens the
+CLI's token summary, its timestamped `spawn-codex:` diagnostics, a bash
+diagnostic that names the launcher script by path
+(`…/spawn-codex.sh: line 1477: warning: …`), or the adapter's
+`# LOOM_TERMINAL_RESULT` record. Each of them ends the review on its own,
+and review prose that only mentions those words is still review text — no
+worker path, account slot, model id or token count is posted.
+
 A marker is posted only when the review also carries an `**Overall verdict:**`
 line whose first token is one of the key's verdicts: `approve` /
 `request-changes` for `ee`; `competitive` / `adequate-for-catalog` /
