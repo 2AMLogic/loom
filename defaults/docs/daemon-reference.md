@@ -3730,8 +3730,9 @@ observability export on, the queue also reaches SigNoz as
 than a hard-coded string. `loom:curated` / `loom:triage` are unordered and never
 listed. The single-workspace tick has no plan (`plan: null`). The plan attributes ride the
 `loom.queue.*` span attributes ([`telemetry-schema.md`](telemetry-schema.md)).
-Folding several hosts' plans into one fleet order (`merge_plans`, #9310) is a
-separate rule: [`dispatch-plan.md`](dispatch-plan.md).
+Folding several hosts' plans into one fleet order (#9310) is a separate,
+written rule with no in-repo implementation (#16585):
+[`dispatch-plan.md`](dispatch-plan.md).
 
 ## Forge-side pipeline snapshot (`status --pipeline`, #3977)
 
