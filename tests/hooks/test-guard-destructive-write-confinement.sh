@@ -624,6 +624,18 @@ for cmd in cp mv; do
         "$cmd --suffix=.bak -t $TD_MAIN one" "$WT_LINKED_DIR"
 done
 
+# GNU cp takes a required argument for --sparse and --no-preserve. A
+# separate value does not start the operand list, even in POSIX order.
+for copy_cmd in cp 'POSIXLY_CORRECT=1 cp'; do
+    for opt in '--sparse always' '--sp always' '--sparse=always' \
+               '--no-preserve mode' '--no-p mode' '--no-preserve=mode'; do
+        assert_allow "write-confinement (#16837): $copy_cmd $opt can read a protected source" \
+            "$copy_cmd $opt -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+        assert_deny_reason_matches "write-confinement (#16837): $copy_cmd $opt checks its target directory" \
+            "$copy_cmd $opt -t $TD_MAIN one" 'worktree-isolation bypass' "$WT_LINKED_DIR"
+    done
+done
+
 # --- long-option abbreviations getopt_long accepts: any unambiguous prefix of
 # `--target-directory` (cp and mv have no other `--t…` long option).
 assert_deny "write-confinement (#16837): cp --t <main>/dir src denies (shortest unambiguous abbreviation)" \

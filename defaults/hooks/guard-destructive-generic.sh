@@ -11983,7 +11983,7 @@ function cp_mv_tdir_rest(tok, n, i, in_s, in_d,    k, SQ, DQ, r, s, d, c) {
     }
     return ""
 }
-# cp_mv_tdir_opt(tok) -- classify one word of a `cp`/`mv` argument list for the
+# cp_mv_tdir_opt(cmd, tok) -- classify one word of a `cp`/`mv` argument list for the
 # TARGET-DIRECTORY scan (#16837). GNU cp and mv accept `-t DIR`, `-tDIR`,
 # `--target-directory DIR` and `--target-directory=DIR` (plus any unambiguous
 # abbreviation of the long form, and `t` as the last letter of a short cluster:
@@ -12007,7 +12007,7 @@ function cp_mv_tdir_rest(tok, n, i, in_s, in_d,    k, SQ, DQ, r, s, d, c) {
 #       SEPARATE (`-t DIR`, `-rt DIR`, `--target-directory DIR`): the caller
 #       then takes the next word as the directory.
 #   0   another option. CP_TDIR_NEXT is 1 when THAT option takes the next word
-#       as its own argument (a separate backup suffix, `-S` / `--suffix`).
+#       as its own argument (a backup suffix, or a cp --sparse / --no-preserve value).
 #       CP_TDIR_OFF is 1 when it switches the
 #       destination back to the last operand (`-T`, `--no-target-directory`).
 #   2   not an option: an operand.
@@ -12020,7 +12020,7 @@ function cp_mv_tdir_rest(tok, n, i, in_s, in_d,    k, SQ, DQ, r, s, d, c) {
 # Inside one short cluster getopt reads letter by letter and stops at the
 # first letter that takes an argument, so the FIRST of S / t decides:
 # `-Stmp` is `-S tmp` (the suffix "tmp"), never `-S` followed by `-t`.
-function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, SQ, DQ, BQ, C) {
+function cp_mv_tdir_opt(cmd, tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, SQ, DQ, BQ, C) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -12089,13 +12089,17 @@ function cp_mv_tdir_opt(tok,    n, i, c, nc, q, pos, is_long, name, in_s, in_d, 
     if (index("no-target-directory", name) == 1) { CP_TDIR_OFF = 1; return 0 }
     # Both tools accept --su through --suffix. --s is ambiguous.
     if (length(name) >= 2 && index("suffix", name) == 1) CP_TDIR_NEXT = 1
+    # Only cp takes these values. Its shortest unique prefixes are --sp and --no-p.
+    if (cmd == "cp" && ((length(name) >= 2 && index("sparse", name) == 1) ||
+                        (length(name) >= 4 && index("no-preserve", name) == 1)))
+        CP_TDIR_NEXT = 1
     return 0
 }
 # argv contains only argument words; the shell redirections are already gone.
 function emit_cp_mv_targets(cmd, argv, argc, posix,    j, opt, end_opts, dir, dir_off, unknown, first, nf, operands, last_posix, last_gnu) {
     for (j = 1; j <= argc; j++) {
         if (!end_opts) {
-            opt = cp_mv_tdir_opt(argv[j])
+            opt = cp_mv_tdir_opt(cmd, argv[j])
             if (opt == 3) { end_opts = 1; continue }
             if (opt == -1) { unknown = 1; continue }
             if (opt == 1) {
