@@ -494,7 +494,8 @@ pub fn parse_body_history(stdout: &[u8]) -> Option<Vec<BodyEdit>> {
 /// version's editor must be one the [`crate::comment_trust::TrustPolicy`]
 /// believes (the daemon identity, a trusted commenter or the operator — the
 /// rule that guards recommendations); a recoverable block whose editor is not
-/// believed is refused, naming the editor.
+/// believed is refused, naming the editor. For a typed human editor whose
+/// association is missing, repository write permission supplies that evidence.
 ///
 /// Both digests are computed over the recovered version's text exactly as
 /// [`current`] would have computed them had that version still stood in the
@@ -511,6 +512,7 @@ pub fn current_with_history(
     body: &str,
     history: &[BodyEdit],
     policy: &crate::comment_trust::TrustPolicy,
+    permission_of: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Current, String> {
     if super::render::extract_block(body).is_some() {
         return current(repo, issue, title, body);
@@ -522,10 +524,24 @@ pub fn current_with_history(
         let Ok(c) = current(repo, issue, title, &e.body) else {
             continue;
         };
-        if policy.trusts_json(&e.editor) {
+        let mut author = crate::comment_trust::Author::from_json(&e.editor);
+        // GraphQL's UserContentEdit.editor has no authorAssociation.
+        if author.association.is_none() && !author.app && !policy.trusts(&author) {
+            let actor = e
+                .editor
+                .get("user")
+                .filter(|v| v.is_object())
+                .or_else(|| e.editor.get("author"));
+            author.association = actor
+                .and_then(crate::promotion_author::human_login)
+                .and_then(permission_of)
+                .as_deref()
+                .and_then(crate::comment_trust::collaborator_association);
+        }
+        if policy.trusts(&author) {
             return Ok(c);
         }
-        let who = crate::comment_trust::Author::from_json(&e.editor)
+        let who = author
             .login
             .unwrap_or_else(|| "an unreadable account".to_string());
         return Err(format!(

@@ -77,7 +77,7 @@ pub const REFUSE_CLAIM_LOST: &str = "claim_lost";
 /// The `refuse` reasons the captain counts by name (spec §5.4): the worker's
 /// existing refusal tokens. Any other token is counted as `other`, so a
 /// worker cannot grow the refusals metric's label set.
-pub const REFUSE_REASONS: [&str; 24] = [
+pub const REFUSE_REASONS: &[&str] = &[
     REFUSE_CLAIM_LOST,
     "already_closed",
     "already_landed",
@@ -109,6 +109,9 @@ pub const REFUSE_REASONS: [&str; 24] = [
     // for it cannot reach the status broker its target requires (#16588): a
     // placement miss, like an exhausted seat, not a fault of the item.
     crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON,
+    // A Builder draw escalated to Codex that no Codex seat could serve
+    // (#16802): a wait for headroom, not a fault of the item.
+    crate::step_dispatch::glm_escalation::WAIT_REASON,
 ];
 
 #[cfg(test)]

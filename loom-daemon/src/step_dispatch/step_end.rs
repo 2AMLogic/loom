@@ -16,7 +16,9 @@
 //!    ([`outcome_ledger::parse_outcome_line`]);
 //! 4. [`outcome_ledger::classify`] the two, and record the result
 //!    ([`SweepRegistry::record_step_outcome`]), which arms the cooldowns the
-//!    next draw reads;
+//!    next draw reads. A Builder attempt that ran on the GLM route and failed
+//!    has its issue inputs read here, with the lock released, and counts
+//!    toward the issue's Codex pin (#16802, [`super::glm_escalation`]);
 //! 5. publish `step.item.{N}.ended` ([`SweepRegistry::emit_step_ended`],
 //!    #12152), the step's terminal bus event, from which the narration sink
 //!    narrates a merged PR's public-feed `completion`.
@@ -40,6 +42,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use super::glm_escalation;
 use super::outcome_ledger::{self, PostState};
 use super::session_ledger;
 use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
@@ -238,6 +241,8 @@ pub fn run_of(
                 .then(|| crate::pr_lease_reap::REASON_TIMEOUT.to_string())
         }),
         attempt: Some(step.attempt.clone()),
+        // #16802: read by `settle` with the registry lock released.
+        inputs: None,
     }
 }
 
@@ -281,6 +286,10 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON => {
             Some(outcome_ledger::BROKER_UNAVAILABLE)
         }
+        // #16802: a Builder draw escalated to Codex that found no Codex seat
+        // is a wait for headroom, so it cools down like a pool gate — the
+        // fixed refusal cooldown, never the doubling admission streak.
+        crate::step_dispatch::glm_escalation::WAIT_REASON => Some("pool_gate"),
         _ => None,
     }
 }
@@ -338,6 +347,8 @@ pub fn record_refusal(
         ran_for: std::time::Duration::ZERO,
         failure_class: None,
         attempt: None,
+        // #16802: no session ran, so no attempt is counted.
+        inputs: None,
     };
     let Ok(mut reg) = registry.lock() else {
         return;
@@ -368,7 +379,7 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         .lock()
         .ok()
         .and_then(|reg| reg.open_pr_listing_target());
-    let Some((_, _, slug)) = target else {
+    let Some((gh_bin, root, slug)) = target else {
         // No forge target this tick (the repo slug did not resolve): keep
         // the steps for the next tick rather than drop their outcomes.
         for step in steps {
@@ -384,21 +395,26 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         // about the item — it is the absence of an observation, so the
         // read-now fallback runs for it exactly as for a step nothing
         // released. Only both reads failing together is `probe_failed`.
-        let post = resolve_post(ended::take_post(root, &step.sweep_id), || {
+        let post = resolve_post(ended::take_post(&root, &step.sweep_id), || {
             crate::comment_trust::records::fetch_issue_object(
                 &slug,
                 &step.item.to_string(),
-                root,
+                &root,
                 false,
             )
             .as_ref()
             .and_then(read_object)
             .map(|(labels, closed)| post_state(step.role, &labels, closed))
         });
-        let run = run_of(&step, outcome_line(&step).as_ref(), post);
+        let mut run = run_of(&step, outcome_line(&step).as_ref(), post);
+        // #16802: the issue inputs a failed GLM-route Builder attempt ran
+        // against, read with the registry lock released.
+        if glm_escalation::counts(step.role, run.runtime(), &run.outcome) {
+            run.inputs = Some(glm_escalation::inputs_at(&gh_bin, &root, &slug, step.item));
+        }
         // #11913: the step's session, for a later step on the same item.
-        if let Some(noted) = session_ledger::take_session(root, &step.sweep_id) {
-            session_ledger::record_ended(root, step.item, step.role, &noted, chrono::Utc::now());
+        if let Some(noted) = session_ledger::take_session(&root, &step.sweep_id) {
+            session_ledger::record_ended(&root, step.item, step.role, &noted, chrono::Utc::now());
         }
         log::info!(
             "work_finder: {} step on #{} ({}) classified {} {}",
@@ -411,7 +427,7 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         // #12606: the ladder write is vetted under the writer it carries (the
         // item owner's per-owner credential), not the workspace root's.
         let mut forge =
-            crate::operator_decision::cli::GhForge::new(root.to_path_buf(), Some(slug.clone()))
+            crate::operator_decision::cli::GhForge::new(root.clone(), Some(slug.clone()))
                 .with_call_site("step_ledger.reeval_ladder");
         if let Ok(mut reg) = registry.lock() {
             reg.record_step_outcome(&run, &mut forge);
@@ -1251,6 +1267,7 @@ mod tests {
                 log: ".loom/logs/step-builder-15413.log".into(),
                 launch_rejected,
                 memory_ceiling: None,
+                runtime: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

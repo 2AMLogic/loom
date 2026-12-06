@@ -847,7 +847,17 @@ impl SweepRegistry {
             ran_for,
             self.quarantine_config.insta_crash_secs,
         );
-        crate::fleet_dispatch::worker::release(sweep_id, release_class);
+        // #16722: the outcome line's reason (or its section's fold), which
+        // decides whether a no-progress release sends the claim's inputs. A
+        // seat or provider refusal has its own token and sends none.
+        let release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
+            None
+        } else {
+            line.as_ref()
+                .map(|l| l.reason.as_str())
+                .or_else(|| unlined.as_ref().map(|o| o.outcome.reason.as_str()))
+        };
+        crate::fleet_dispatch::worker::release(sweep_id, release_class, release_reason);
         if !self.config.skip_label_flip {
             let reason = seat_busy.or(never_started).unwrap_or(match end {
                 StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
@@ -887,6 +897,11 @@ impl SweepRegistry {
                         launch_rejected: never_started
                             == Some(crate::pr_lease_reap::REASON_LAUNCH_REJECTED),
                         memory_ceiling,
+                        // #16802: the route the attempt ran on, when its
+                        // launch reported one.
+                        runtime: info
+                            .map(|i| i.runtime.clone())
+                            .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
                     },
                 },
             );
@@ -962,6 +977,8 @@ impl SweepRegistry {
             // #16720: only a Champion step's section outcome rides its close;
             // every other role closes as before.
             unlined.as_ref().filter(|_| role.role_name() == "champion"),
+            // #16802: a Builder step escalated to Codex says so on its close.
+            self.step_escalations.remove(sweep_id).as_ref(),
         );
         // #16273: the same class on the `loom.sweep` close, with the scope's
         // peak and limit beside it; the exit code the close already carries

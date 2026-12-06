@@ -29,6 +29,14 @@
 # Each stub case is paired with a real-awk control so a trigger that silently
 # stopped reaching its site cannot make its stub case vacuous.
 #
+# The total stub is blind to a failure whose status is DROPPED on its way out
+# (#16393): a pass consumed through a process substitution, or one nested in
+# the command substitution of another function, surfaces nothing anywhere --
+# and under the total stub the lifecycle pass fails first anyway, so the
+# masker-failed deny fires before such a site is reached. The partial-failure
+# block at the end therefore breaks ONE awk program (chosen by a token in its
+# text) and hands every other program to the real awk.
+#
 # Usage: ./tests/hooks/test-guard-destructive-masker-failed.sh
 
 set -euo pipefail
@@ -46,6 +54,28 @@ exit 2
 STUB
 chmod +x "$STUB_AWK_DIR/awk"
 
+# --- The selectively broken awk (#16393) ---------------------------------------
+# Exit 2 with no output for the ONE awk program whose argv carries
+# $STUB_AWK_FAIL_MATCH; every other program is exec'd by the real awk. The
+# realistic shape: a stricter awk rejects one construct in the hook, not all.
+SEL_STUB_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-sel-stub)
+REAL_AWK=$(command -v awk)   # resolved before the stub dir goes on PATH
+cat > "$SEL_STUB_DIR/awk" <<STUB
+#!/usr/bin/env bash
+for _a in "\$@"; do
+    case "\$_a" in *"\$STUB_AWK_FAIL_MATCH"*) exit 2 ;; esac
+done
+exec "$REAL_AWK" "\$@"
+STUB
+chmod +x "$SEL_STUB_DIR/awk"
+# `cargo config get build.target-dir` is consulted BEFORE the config walk-up
+# that runs the awk pass under test. It is nightly-only (exit 101 on stable,
+# the case the walk-up exists for); on a nightly host it would answer from the
+# config file and that pass would never run. A cargo that fails keeps the
+# walk-up in play on every host.
+printf '%s\n' '#!/usr/bin/env bash' 'exit 101' > "$SEL_STUB_DIR/cargo"
+chmod +x "$SEL_STUB_DIR/cargo"
+
 # run_guard_stub <cmd> <cwd> [ENV=VAL ...]
 # Run the guard with the stub awk first on PATH, plus any extra env the site
 # needs. Prints the guard's output. Never fails the suite (set -e).
@@ -54,6 +84,17 @@ run_guard_stub() {
     local cwd="$2"
     shift 2
     make_input "$cmd" "$cwd" | env PATH="$STUB_AWK_DIR:$PATH" "$@" "$GUARD" 2>&1 || true
+}
+
+# run_guard_sel <awk-program-match> <cmd> <cwd> [ENV=VAL ...]
+# Same, under the selective stub: the awk program matching $1 fails, the rest
+# run for real.
+run_guard_sel() {
+    local match="$1"
+    local cmd="$2"
+    local cwd="$3"
+    shift 3
+    make_input "$cmd" "$cwd" | env PATH="$SEL_STUB_DIR:$PATH" STUB_AWK_FAIL_MATCH="$match" "$@" "$GUARD" 2>&1 || true
 }
 
 # _stub_report <kind> <description> <cmd> <cwd> <detail> <output>
@@ -71,13 +112,13 @@ _stub_report() {
     fi
 }
 
-# assert_stub_deny_reason <description> <cmd> <cwd> <ERE> [ENV=VAL ...]
-assert_stub_deny_reason() {
+# _assert_deny_reason_output <description> <cmd> <cwd> <ERE> <output>
+# The verdict shared by the deny-with-reason assertions: counts the row and
+# classifies an output the caller's runner has already produced.
+_assert_deny_reason_output() {
     local description="$1"; local cmd="$2"; local cwd="$3"; local pattern="$4"
-    shift 4
+    local output="$5" reason
     TOTAL=$((TOTAL + 1))
-    local output reason
-    output=$(run_guard_stub "$cmd" "$cwd" "$@")
     reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
     if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
        echo "$reason" | grep -qE "$pattern"; then
@@ -85,6 +126,21 @@ assert_stub_deny_reason() {
     else
         _stub_report fail "$description" "$cmd" "$cwd" "deny with reason matching /$pattern/" "$output"
     fi
+}
+
+# assert_stub_deny_reason <description> <cmd> <cwd> <ERE> [ENV=VAL ...]
+assert_stub_deny_reason() {
+    local description="$1"; local cmd="$2"; local cwd="$3"; local pattern="$4"
+    shift 4
+    _assert_deny_reason_output "$description" "$cmd" "$cwd" "$pattern" "$(run_guard_stub "$cmd" "$cwd" "$@")"
+}
+
+# assert_sel_deny_reason <description> <awk-program-match> <cmd> <cwd> <ERE> [ENV=VAL ...]
+# Under the selective stub: only the awk program matching $2 fails.
+assert_sel_deny_reason() {
+    local description="$1"; local match="$2"; local cmd="$3"; local cwd="$4"; local pattern="$5"
+    shift 5
+    _assert_deny_reason_output "$description" "$cmd" "$cwd" "$pattern" "$(run_guard_sel "$match" "$cmd" "$cwd" "$@")"
 }
 
 # assert_stub_deny <description> <cmd> <cwd> [ENV=VAL ...] -- any deny reason.
@@ -142,6 +198,9 @@ MF_CONF_WT="$MF_CONF_REPO/.loom/worktrees/issue-1"
 MF_CARGO_REPO=$(make_sql_repo '')
 mkdir -p "$MF_CARGO_REPO/.cargo"
 printf '[build]\ntarget-dir = "/tmp/loom-test-shared-cargo-target-16331"\n' > "$MF_CARGO_REPO/.cargo/config.toml"
+# ...and one whose target-dir is REPO-LOCAL: the benign config a failed
+# target-dir read can no longer tell apart from the shared one (#16393).
+MF_CARGO_LOCAL_REPO=$(make_cargo_repo "$(printf '[build]\ntarget-dir = "target"\n')" '')
 
 # Split so this file's own text never trips the live guard when it is read.
 FP="git push --fo""rce origin main"
@@ -305,7 +364,43 @@ assert_stub_deny_reason "accepted cost: a benign non-fast-pathed command is deni
 assert_stub_deny_reason "accepted cost: git commit -m x is denied masker-failed (the -m gate runs awk)" \
     "git commit -m x" "$TEST_REPO" 'masker-failed'
 
-rm -rf "$STUB_AWK_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" /tmp/mf-16331-f.md
+# =============================================================================
+echo ""
+echo -e "${YELLOW}--- Partial awk failure (#16393): one program fails, the rest run ---${NC}"
+# =============================================================================
+# Two passes feed a deny site from inside a construct that DROPS an exit
+# status, so neither the ERR trap nor _mask_failed saw the failure, and each
+# was a silent allow when only its own program failed:
+#   resolve_primary_mutations    -- consumed through a process substitution
+#   _cargo_toml_target_dir_value -- two command substitutions deep
+# Each token below is carried by exactly one awk program in the hook, so the
+# stub breaks that pass and nothing else. The cross rows are what prove the
+# stub is selective: the site that does NOT read the broken program keeps the
+# decision its control row above records.
+PCM_AWK='PCM_LCTX'
+TOML_AWK='in_build'
+assert_sel_deny_reason "P primary-checkout-mutation: only resolve_primary_mutations' program fails -> masker-failed names it" \
+    "$PCM_AWK" "git commit -m x" "$MF_WT_REPO" 'masker-failed.*resolve_primary_mutations' LOOM_SWEEP_ID=step-builder-1-1
+assert_sel_deny_reason "P cargo-clean-scope-outside-repo: only _cargo_toml_target_dir_value's program fails -> masker-failed names it" \
+    "$TOML_AWK" "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
+assert_sel_deny_reason "P cross: primary-checkout-mutation keeps its own deny while the cargo reader's program fails" \
+    "$TOML_AWK" "git commit -m x" "$MF_WT_REPO" 'PRIMARY checkout' LOOM_SWEEP_ID=step-builder-1-1
+assert_sel_deny_reason "P cross: cargo-clean-scope-outside-repo keeps its own deny while resolve_primary_mutations' program fails" \
+    "$PCM_AWK" "cargo clean" "$MF_CARGO_REPO" 'target-dir is shared'
+# Fail-closed cost, as in the blast-radius block: a config the pass can no
+# longer read is not PROVEN repo-local, so it is denied rather than waved
+# through unread. It was a silent allow before #16393.
+assert_sel_deny_reason "P accepted cost: a repo-LOCAL target-dir is denied masker-failed, not allowed unread" \
+    "$TOML_AWK" "cargo clean" "$MF_CARGO_LOCAL_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
+# A successful resolve_primary_mutations that found no mutation prints nothing.
+# Its output is now captured so the status is observable, and the capture must
+# not turn "nothing found" into a failure record or an empty-line record:
+# `foo` is neither a keyword nor a launcher, so `git commit` after it in the
+# same segment is not a mutation record, and the guard allows.
+assert_allow_env "P empty mutation list (real awk): allowed, not masker-failed" \
+    "LOOM_SWEEP_ID=step-builder-1-1" "foo git commit -m x" "$MF_WT_REPO"
+
+rm -rf "$STUB_AWK_DIR" "$SEL_STUB_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" "$MF_CARGO_LOCAL_REPO" /tmp/mf-16331-f.md
 echo ""
 
 # =========================================================================

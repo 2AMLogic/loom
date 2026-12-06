@@ -639,6 +639,15 @@ impl super::resolve::ResolveForge for GhForge {
             .ok_or_else(|| "the userContentEdits response does not parse".to_string())
     }
 
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        crate::cli::collaborator_permission(
+            "operator_decision.permission",
+            repo,
+            login,
+            &self.repo_root,
+        )
+    }
+
     fn post_comment(&mut self, issue: u64, body: &str) -> Result<(), String> {
         self.check_write()?;
         let path = format!("{}/comments", self.issue_path(issue));

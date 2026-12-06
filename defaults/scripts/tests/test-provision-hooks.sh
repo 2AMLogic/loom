@@ -1288,6 +1288,143 @@ for row in "PreToolUse guard-destructive.sh" "PreToolUse roll-pause.sh" "Stop gu
     assert_eq "0|$R32OUT" "0|" "a repo with no .loom/hooks entry at all, $ev32 $name32: the command allows silently"
 done
 
+# ── Test 33 (#16677): control characters in dangling symlink target & #16394 upgrade ──
+echo "Test 33: installer-generated PreToolUse commands encode control characters in JSON decisions and upgrade #16394 entries in place (#16677)"
+R33_PARENT=$(mktemp -d); R33="$R33_PARENT/consumer"
+make_transition_repo "$R33"
+printf '{}\n' > "$R33/.claude/settings.json"
+for n in guard-destructive.sh guard-loom-workflow.sh guard-worktree-paths.sh; do
+    read -r e33 m33 <<<"$(row_of "$n")"
+    jq --arg e "$e33" --arg m "$m33" --arg c "$(_phook_prior_project_cmd_16394 "$e33" "$n")" '
+        .hooks[$e] = ((.hooks[$e] // [])
+            + (if any((.hooks[$e] // [])[]; .matcher == $m) then [] else [{matcher:$m, hooks:[]}] end)
+            | map(if .matcher == $m then .hooks += [{type:"command", command:$c}] else . end))' \
+        "$R33/.claude/settings.json" > "$R33/.claude/settings.json.tmp" && mv "$R33/.claude/settings.json.tmp" "$R33/.claude/settings.json"
+done
+S33="$R33/.claude/settings.json"
+assert_eq "$(jq -r '[.hooks.PreToolUse[]?.hooks[]?.command] | length' "$S33")" "3" "Test 33 precondition: all 3 #16394 entries seeded before upgrade"
+ensure_project_hook_wiring "$R33" >/dev/null 2>&1
+for n in guard-destructive.sh guard-loom-workflow.sh guard-worktree-paths.sh; do
+    read -r e33 m33 <<<"$(row_of "$n")"
+    assert_eq "$(jq -r --arg e "$e33" --arg m "$m33" --arg n ".loom/hooks/$n" \
+        '[.hooks[$e][]? | select(.matcher == $m) | .hooks[]? | .command | select(contains($n))] | join("\n")' "$S33")" \
+        "$(_phook_project_cmd "$e33" "$n")" "Test 33: $n upgraded in place from #16394 form (no duplicate)"
+done
+rm -rf "$R33/.loom/hooks"
+TARGET33=$'/nonexistent/loom/ctrl\nline\ttab\rcr\x08bs\x0cff\x01soh\x1besc\x1fus"q\\s\n'
+ln -s "$TARGET33" "$R33/.loom/hooks"
+HOME33="$R33_PARENT/empty/home"; LOOM33="$R33_PARENT/empty/loom"
+mkdir -p "$HOME33" "$LOOM33"
+for n in guard-destructive.sh guard-loom-workflow.sh guard-worktree-paths.sh; do
+    CMD33="$(jq -r --arg n ".loom/hooks/$n" \
+        '[.hooks.PreToolUse[]? | .hooks[]? | .command | select(contains($n)) | select(contains("defaults/hooks/") | not)][0]' "$S33")"
+    OUT33="$( cd "$R33" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN HOME="$HOME33" LOOM_HOME="$LOOM33" \
+        CLAUDE_PROJECT_DIR="$R33" bash -c "$CMD33" </dev/null 2>"$R33_PARENT/err" )"
+    RC33=$?
+    assert_eq "$RC33" "0" "Test 33: $n with control-char target exits 0"
+    REASON33="$(printf '%s' "$OUT33" | jq -j '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null; printf .)"
+    REASON33="${REASON33%.}"
+    if printf '%s' "$OUT33" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 \
+        && [[ "$REASON33" == *"DANGLING SYMLINK whose target is missing: $TARGET33"* ]]; then
+        pass "Test 33: $n emits valid JSON preserving control-char target verbatim"
+    else
+        fail "Test 33: $n emits valid JSON preserving control-char target verbatim ($OUT33)"
+    fi
+done
+# The #16679-era launcher (anchored, unhardened escaping) upgrades in place too.
+R33_P2="$R33_PARENT/prior16679"
+make_transition_repo "$R33_P2"
+jq -n --arg g "$(_phook_prior_16679_project_cmd PreToolUse guard-destructive.sh)" \
+    '{hooks:{PreToolUse:[{matcher:"Bash",hooks:[{type:"command",command:$g}]}]}}' > "$R33_P2/.claude/settings.json"
+ensure_project_hook_wiring "$R33_P2" >/dev/null 2>&1
+assert_eq "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$R33_P2/.claude/settings.json")" \
+    "$(_phook_project_cmd PreToolUse guard-destructive.sh)" "Test 33: the #16679 launcher entry upgrades in place to the hardened form"
+rm -rf "$R33_PARENT"
+
+# ── Test 34 (#16679): project hook commands anchor Git lookup to CLAUDE_PROJECT_DIR ──
+echo "Test 34: project hook commands anchor to CLAUDE_PROJECT_DIR across unrelated repos, subdirectories, and linked worktrees, preserve unset/missing-launcher fallbacks, and upgrade #16394 entries (#16679)"
+R33_PARENT=$(mktemp -d)
+R33_BASE="$(cd "$R33_PARENT" && pwd -P)"
+R33_PROJ="$R33_BASE/project"
+R33_OTHER="$R33_BASE/other"
+R33_LINKED="$R33_BASE/linked"
+R33_SUB="$R33_PROJ/a/b"
+mkdir -p "$R33_PROJ/.loom/hooks" "$R33_PROJ/.claude" "$R33_OTHER/.loom/hooks" "$R33_SUB"
+for n in "${_PHOOK_NAMES[@]}"; do
+    cat > "$R33_PROJ/.loom/hooks/$n" <<'HOOK'
+#!/usr/bin/env bash
+printf 'INLINE-PROJ:%s:%s\n' "$(basename "$0")" "$LOOM_PROJECT_ROOT"
+HOOK
+    chmod +x "$R33_PROJ/.loom/hooks/$n"
+done
+cat > "$R33_PROJ/.loom/hooks/hook-wiring.sh" <<'STUB'
+#!/usr/bin/env bash
+printf 'PROJECT:%s:%s:%s\n' "$1" "$2" "$LOOM_PROJECT_ROOT"
+STUB
+chmod +x "$R33_PROJ/.loom/hooks/hook-wiring.sh"
+cat > "$R33_OTHER/.loom/hooks/hook-wiring.sh" <<'STUB'
+#!/usr/bin/env bash
+printf 'DECOY:%s:%s:%s\n' "$1" "$2" "$LOOM_PROJECT_ROOT"
+STUB
+chmod +x "$R33_OTHER/.loom/hooks/hook-wiring.sh"
+( cd "$R33_PROJ" && git init -q && git -c user.name=t -c user.email=t@e add -A && git -c user.name=t -c user.email=t@e commit -q -m init && git worktree add -q -b wt "$R33_LINKED" )
+( cd "$R33_OTHER" && git init -q && git -c user.name=t -c user.email=t@e add -A && git -c user.name=t -c user.email=t@e commit -q -m init )
+printf '{}\n' > "$R33_PROJ/.claude/settings.json"
+ensure_project_hook_wiring "$R33_PROJ" >/dev/null 2>&1
+S33="$R33_PROJ/.claude/settings.json"
+assert_eq "$PROJECT_HOOKS_WIRED" "${#_PHOOK_NAMES[@]}" "all 13 table hooks wired for anchor test"
+HOME33="$R33_BASE/empty-home"; LOOM33="$R33_BASE/empty-loom"
+mkdir -p "$HOME33" "$LOOM33"
+# Verify all 13 generated entries select PROJECT's launcher (never DECOY's).
+ANCHOR_FAILS=0
+for i in "${!_PHOOK_NAMES[@]}"; do
+    ev33="${_PHOOK_TYPES[$i]}"
+    name33="${_PHOOK_NAMES[$i]}"
+    cmd33="$(jq -r --arg e "$ev33" --arg n ".loom/hooks/$name33" \
+        '[.hooks[$e][]? | .hooks[]? | .command | select(contains($n)) | select(contains("defaults/hooks/") | not)][0]' "$S33")"
+    exp33="PROJECT:${ev33}:${name33}:${R33_PROJ}"
+    # (a) cwd drifted to unrelated repo; CLAUDE_PROJECT_DIR = project
+    out33="$( cd "$R33_OTHER" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN HOME="$HOME33" LOOM_HOME="$LOOM33" CLAUDE_PROJECT_DIR="$R33_PROJ" bash -c "$cmd33" </dev/null 2>&1 )"
+    [[ "$out33" == "$exp33" ]] || { fail "$ev33/$name33 other cwd: expected [$exp33], got [$out33]"; ANCHOR_FAILS=$((ANCHOR_FAILS + 1)); }
+    # (b) cwd in project subdir; CLAUDE_PROJECT_DIR = project
+    out33="$( cd "$R33_SUB" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN HOME="$HOME33" LOOM_HOME="$LOOM33" CLAUDE_PROJECT_DIR="$R33_PROJ" bash -c "$cmd33" </dev/null 2>&1 )"
+    [[ "$out33" == "$exp33" ]] || { fail "$ev33/$name33 subdir cwd: expected [$exp33], got [$out33]"; ANCHOR_FAILS=$((ANCHOR_FAILS + 1)); }
+    # (c) CLAUDE_PROJECT_DIR = linked worktree; cwd drifted to unrelated repo
+    out33="$( cd "$R33_OTHER" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN HOME="$HOME33" LOOM_HOME="$LOOM33" CLAUDE_PROJECT_DIR="$R33_LINKED" bash -c "$cmd33" </dev/null 2>&1 )"
+    [[ "$out33" == "$exp33" ]] || { fail "$ev33/$name33 linked worktree: expected [$exp33], got [$out33]"; ANCHOR_FAILS=$((ANCHOR_FAILS + 1)); }
+    # (d) CLAUDE_PROJECT_DIR unset -> cwd fallback from linked worktree
+    out33="$( cd "$R33_LINKED" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN -u CLAUDE_PROJECT_DIR HOME="$HOME33" LOOM_HOME="$LOOM33" bash -c "$cmd33" </dev/null 2>&1 )"
+    [[ "$out33" == "$exp33" ]] || { fail "$ev33/$name33 unset fallback: expected [$exp33], got [$out33]"; ANCHOR_FAILS=$((ANCHOR_FAILS + 1)); }
+done
+[[ "$ANCHOR_FAILS" -eq 0 ]] && pass "all 13 written commands anchor to CLAUDE_PROJECT_DIR across unrelated repo, subdir, linked worktree, and unset cwd fallback"
+# Missing launcher in project (decoy still has one): inline fallback runs project's copy.
+rm -f "$R33_PROJ/.loom/hooks/hook-wiring.sh"
+CMD33_G="$(jq -r '[.hooks.PreToolUse[]? | .hooks[]? | .command | select(contains(".loom/hooks/guard-destructive.sh"))][0]' "$S33")"
+OUT33_INLINE="$( cd "$R33_OTHER" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN HOME="$HOME33" LOOM_HOME="$LOOM33" CLAUDE_PROJECT_DIR="$R33_LINKED" bash -c "$CMD33_G" </dev/null 2>&1 )"
+assert_eq "$OUT33_INLINE" "INLINE-PROJ:guard-destructive.sh:$R33_PROJ" "missing launcher: inline fallback runs project hook from linked-worktree anchor even when cwd is decoy repo"
+# #16394..#16679 prior launcher upgrades in place; one-byte edit stays untouched.
+R33_UPG="$R33_BASE/upgrade"
+make_transition_repo "$R33_UPG"
+jq -n \
+    --arg g "$(_phook_prior_project_cmd_16394 PreToolUse guard-destructive.sh)" \
+    --arg s "$(_phook_prior_project_cmd_16394 Stop guard-background-subagents.sh)" \
+    '{hooks:{PreToolUse:[{matcher:"Bash",hooks:[{type:"command",command:$g}]}],Stop:[{matcher:"",hooks:[{type:"command",command:$s}]}]}}' \
+    > "$R33_UPG/.claude/settings.json"
+ensure_project_hook_wiring "$R33_UPG" >/dev/null 2>&1
+assert_eq "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$R33_UPG/.claude/settings.json")" \
+    "$(_phook_project_cmd PreToolUse guard-destructive.sh)" "#16394 launcher entry upgrades in place to CLAUDE_PROJECT_DIR-anchored form"
+assert_eq "$(jq -r '.hooks.Stop[0].hooks[0].command' "$R33_UPG/.claude/settings.json")" \
+    "$(_phook_project_cmd Stop guard-background-subagents.sh)" "#16394 non-PreToolUse launcher upgrades in place"
+EDITED33="$(_phook_prior_project_cmd_16394 PreToolUse guard-destructive.sh)"
+EDITED33="bash -c ' ${EDITED33#bash -c \'}"
+R33_ED="$R33_BASE/edited"
+make_transition_repo "$R33_ED"
+jq -n --arg c "$EDITED33" '{hooks:{PreToolUse:[{matcher:"Bash",hooks:[{type:"command",command:$c}]}]}}' > "$R33_ED/.claude/settings.json"
+ensure_project_hook_wiring "$R33_ED" >/dev/null 2>&1
+assert_eq "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$R33_ED/.claude/settings.json")" \
+    "$EDITED33" "a one-byte edit of the #16394 launcher is left untouched"
+rm -rf "$R33_PARENT"
+
 echo ""
 echo "======================================"
 echo "test-provision-hooks.sh: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

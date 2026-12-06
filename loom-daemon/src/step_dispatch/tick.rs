@@ -455,6 +455,17 @@ pub struct StepTick {
     pub draws_unspawned: usize,
 }
 
+/// The inputs a step on `item` sends the captain (#16722): its kind (the
+/// step's wire name) and the fingerprint its gather computed, or `None` when
+/// the kind is not compared by input or the gather set none. Pure.
+#[must_use]
+pub fn step_inputs(
+    step: crate::work_finder::step_item::Step,
+    item: &crate::work_finder::step_item::Item,
+) -> Option<crate::fleet_dispatch::table::Inputs> {
+    crate::fleet_dispatch::table::Inputs::from_wire(Some(step.as_str()), item.inputs.as_ref())
+}
+
 /// The queue disposition a pass reason reads as.
 #[must_use]
 pub fn disposition_of(reason: &str) -> Qd {
@@ -477,6 +488,9 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #15972: CI still running at a Judge step's head is a wait too; the
         // ledger cools the pair and the row names the reason.
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
+        // #16802: a Builder draw escalated to Codex that found no Codex seat
+        // waits for headroom; it never falls back to Claude.
+        crate::step_dispatch::glm_escalation::WAIT_REASON => Qd::DeferredCapacity,
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
@@ -613,6 +627,8 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
     use super::item_draw::Exclusion as E;
     for (reason, &n) in &w.excluded {
         let slot = match reason {
+            // The tick already reports this workspace's main-red halt.
+            E::RedMainOnly => continue,
             E::Pass(PassReason::Claimed | PassReason::Queued) | E::MergeInFlight => {
                 &mut report.skipped_in_flight
             }
@@ -892,6 +908,7 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            inputs: step_inputs(c.step, &c.item),
             exclude_runtimes: c
                 .item
                 .second_review
@@ -1066,6 +1083,7 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        inputs: step_inputs(picked.step, &picked.item),
                         exclude_runtimes: picked
                             .item
                             .second_review

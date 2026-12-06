@@ -192,6 +192,7 @@ mod tests {
             model_profile: Some("zai-metered".into()),
             model: None,
             draw: None,
+            escalation: None,
         }
     }
 
@@ -207,6 +208,7 @@ mod tests {
             model_profile: None,
             model: None,
             draw: None,
+            escalation: None,
         }
     }
 
