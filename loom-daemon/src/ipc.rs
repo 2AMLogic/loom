@@ -2573,16 +2573,6 @@ fn handle_request(
             }
         }
 
-        Request::CheckSessionHealth { id } => {
-            let tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            match tm.has_tmux_session(&id) {
-                Ok(has_session) => Response::SessionHealth { has_session },
-                Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
         // ====================================================================
         // Sweep Registry Handlers (Issue #3452 — Phase A of #3449)
         // ====================================================================
