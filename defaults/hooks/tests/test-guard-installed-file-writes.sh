@@ -256,6 +256,34 @@ assert_eq "extract: >> redirection"     ".loom/bin/loom "    "$(targets_of 'prin
 assert_eq "extract: tee"                ".loom/docs/a.md "   "$(targets_of 'cat f | tee -a .loom/docs/a.md')"
 assert_eq "extract: cp destination"     ".loom/roles/b.md "  "$(targets_of 'cp /tmp/b.md .loom/roles/b.md')"
 assert_eq "extract: mv destination"     ".loom/roles/b.md "  "$(targets_of 'mv a.md .loom/roles/b.md')"
+# A stderr redirect glued to its fd (`2>&1`, `2>/dev/null`) after the destination:
+# the digit is bash's IO_NUMBER, not an operand, so the destination stays the
+# last operand (#16854).
+assert_eq "extract: cp destination followed by 2>&1" \
+    ".loom/roles/b.md " "$(targets_of 'cp /tmp/b.md .loom/roles/b.md 2>&1')"
+assert_eq "extract: cp destination followed by 2>/dev/null" \
+    "/dev/null .loom/roles/b.md " "$(targets_of 'cp /tmp/b.md .loom/roles/b.md 2>/dev/null')"
+assert_eq "extract: mv destination followed by 2>&1" \
+    ".loom/roles/b.md " "$(targets_of 'mv /tmp/b.md .loom/roles/b.md 2>&1')"
+assert_eq "extract: install destination followed by 2>/dev/null" \
+    "/dev/null .loom/bin/x " "$(targets_of 'install -m 644 /tmp/loom .loom/bin/x 2>/dev/null')"
+assert_eq "extract: the fd digit of a redirect is never a target" \
+    ".loom/docs/a.md " "$(targets_of 'cat f | tee .loom/docs/a.md 2>&1')"
+assert_eq "extract: a redirect-only idiom keeps naming its target" \
+    ".loom/hooks/y " "$(targets_of 'echo x >.loom/hooks/y 2>&1')"
+assert_eq "extract: a spaced digit before > is an operand, not an fd number" \
+    "/dev/null 2 " "$(targets_of 'cp /tmp/b.md .loom/roles/b.md 2 >/dev/null')"
+assert_eq "extract: a quoted digit before > is an operand, not an fd number" \
+    "/dev/null 2 " "$(targets_of "cp /tmp/b.md .loom/roles/b.md '2'>/dev/null")"
+# Under a UTF-8 collation a `[0-9]` RANGE also matches other Unicode digits,
+# which bash never takes for an fd number: the fd test spells its digits out.
+IFW_UTF8_LOCALE="$(locale -a 2>/dev/null | grep -m1 -ixE 'en_US\.utf-?8|C\.utf-?8')"
+if [[ -n "$IFW_UTF8_LOCALE" ]]; then
+    assert_eq "extract: a non-ASCII digit before > is an operand under a UTF-8 locale" \
+        "/dev/null ٢ " "$(export LC_ALL=$IFW_UTF8_LOCALE; targets_of "cp /tmp/b.md .loom/roles/b.md ٢>/dev/null")"
+else
+    echo "SKIP: no UTF-8 locale installed -- non-ASCII digit fd probe not applicable"
+fi
 assert_eq "extract: cp SOURCE is not a target" "/tmp/out " "$(targets_of 'cp .loom/hooks/x.sh /tmp/out')"
 assert_eq "extract: a read is not a write"     ""          "$(targets_of 'grep -rn foo .loom/hooks/')"
 assert_eq "extract: running an installed script is not a write" "" \
@@ -366,6 +394,20 @@ assert_deny "consumer repo: cp INTO .loom/roles/ -> deny" \
     "$(run_bash_hook "$CONSUMER" "cp /tmp/b.md .loom/roles/builder.md")"
 assert_deny "consumer repo: mv INTO .claude/commands/loom/ -> deny" \
     "$(run_bash_hook "$CONSUMER" "mv /tmp/x.md .claude/commands/loom/x.md")"
+assert_deny "consumer repo: cp INTO .loom/roles/ followed by 2>&1 -> deny (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cp /tmp/b.md .loom/roles/builder.md 2>&1")"
+assert_deny "consumer repo: cp INTO .loom/roles/ followed by 2>/dev/null -> deny (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cp /tmp/b.md .loom/roles/builder.md 2>/dev/null")"
+assert_deny "consumer repo: mv INTO .claude/commands/loom/ followed by 2>&1 -> deny (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "mv /tmp/x.md .claude/commands/loom/x.md 2>&1")"
+assert_deny "consumer repo: install INTO .loom/bin/ followed by 2>/dev/null -> deny (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "install -m 755 /tmp/loom .loom/bin/loom 2>/dev/null")"
+assert_allow "consumer repo: cp FROM the installed tree, stderr redirected -> allow (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cp .loom/hooks/guard-destructive.sh /tmp/backup.sh 2>&1")"
+assert_deny "consumer repo: '>' redirection into .loom/hooks/ followed by 2>&1 -> deny (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "echo x > .loom/hooks/guard-destructive.sh 2>&1")"
+assert_allow "consumer repo: READING an installed file, stderr redirected -> allow (#16854)" \
+    "$(run_bash_hook "$CONSUMER" "cat .loom/hooks/guard-destructive.sh 2>&1")"
 
 assert_allow "consumer repo: READING an installed file -> allow" \
     "$(run_bash_hook "$CONSUMER" "cat .loom/hooks/guard-destructive.sh")"
