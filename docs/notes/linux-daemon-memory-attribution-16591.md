@@ -1,15 +1,18 @@
 # Linux daemon memory attribution during dispatch (#16591, parent #16587)
 
-Dated 2026-12-03, two passes. This note extends
+Dated 2026-12-03, three passes. This note extends
 [`ci-telemetry-memory-attribution-11114.md`](ci-telemetry-memory-attribution-11114.md),
 which measured idle and CI-telemetry polling and left the dispatch-time
 baseline unresolved. Pass 1 (PR #16615) records a passive 32-minute window on a
 v0.20.70 glibc daemon and ships the read-only `loom-daemon allocator-probe`
-sampler. Pass 2 enables jemalloc statistics (`--enable-stats`) in the Linux
+sampler. Pass 2 (PR #16702) enables jemalloc statistics (`--enable-stats`) in the Linux
 daemon binary, pairs fresh in-process `stats.*` counters with `allocator-probe`
 and `daemon.log`, exercises the 20,000-child `proc_exec::run_bounded` replay
 under the daemon's linked jemalloc, and records an 80-minute passive check on a
-live v0.20.78 jemalloc daemon.
+live v0.20.78 jemalloc daemon. Pass 3 pairs those counters with `allocator-probe`
+over a full hour of dispatch on v0.20.84, locates the growth that #16645 left
+in glibc's arenas for the bundled C libraries, pins them at startup, and ships
+`loom-daemon allocator-report` for the six-hour verdict.
 **In this note "MB" means MiB (2^20 bytes)**, as in the October report.
 
 > **Allocator history (#16645, Pass 2).** Pass 1 measured v0.20.70 on glibc
@@ -20,10 +23,9 @@ live v0.20.78 jemalloc daemon.
 > log reader. Pass 2 enables `stats` on `tikv-jemallocator` / `tikv-jemalloc-sys`
 > and exposes refreshed `stats.allocated`, `stats.active`, `stats.resident` and
 > `stats.retained` values on both `Request::AllocatorStats` (paired into
-> `allocator-probe`) and the periodic `allocator:` log line. Once a release
-> carrying Pass 2 is deployed, one uninterrupted six-hour `allocator-probe`
-> window on a production Linux daemon completes both the 30-minute paired
-> counter check and the six-hour post-fix verification on #16591.
+> `allocator-probe`) and the periodic `allocator:` log line. Pass 3 found that
+> this moves only Rust allocations: the bundled C libraries stay on glibc, whose
+> arenas still grow, so it pins glibc as well (`allocator/glibc.rs`).
 
 ## Verdict
 
@@ -53,6 +55,12 @@ live v0.20.78 jemalloc daemon.
   a glibc threshold pin, which this PR does not ship) is the mitigation. The
   six-hour same-PID window the issue requires cannot be run from a builder
   session; #16591 stays open for it.
+- **Pass 3: #16645 moved the larger share, and what remains is still glibc.**
+  On v0.20.84 the daemon grew 433 MiB of RSS in its first hour; 86.7 % of the
+  anonymous growth sat in glibc's arenas, which now serve only the bundled C
+  libraries, against a flat live Rust heap. The daemon pins glibc at startup
+  (`M_ARENA_MAX` 4, thresholds 128 KiB) and the same churn leaves 3 reservations
+  instead of 25-49. The six-hour post-fix window is still open.
 
 ## Environment
 
@@ -237,12 +245,215 @@ While building and running Pass 2 on `loom-crew-1`, `/proc/3669355` (`loom-daemo
 
 Over 80 minutes of active fleet dispatch (hours 3.0-4.3), RSS moved **-64.7 MB** (`768.1 -> 703.5 MB`) and Anonymous **-66.7 MB** (`724.3 -> 657.6 MB`), with `VmHWM` unchanged at **941.2 MB** (`963,820 kB`) since start — contrasting directly with v0.20.70 glibc (`7,324.6 MB` at hour 5.1, `+11.98 MB/min`, zero shrinks). Because `0.20.78` predates `Request::AllocatorStats` and `--enable-stats`, `allocator-probe` degraded cleanly to `NA` on the four jemalloc columns.
 
+## Pass 3 (2026-12-03): post-roll paired capture on v0.20.84, the residual growth located, and `allocator-report`
+
+### What shipped
+
+- **`loom-daemon allocator-report <tsv>`** reads an `allocator-probe` capture back and applies
+  the window rule this issue sets for the six-hour check. The daemon's first hour is warm-up
+  (`--warmup-secs`, default 3600) and enters no median; buckets of daemon age (`--bucket-secs`,
+  default 3600) list median and peak RSS, PSS and anonymous memory beside the paired jemalloc
+  counters; a bucket counts only once it holds at least half its expected samples; and once the
+  capture spans `--min-duration-secs` (default 21600) the verdict compares the last minus the
+  first counting bucket's RSS median with `--tolerance-mib` (default 300). Exit `0` within
+  tolerance, `6` over it, `3` when it cannot decide: a short window, a probe that did not close
+  with `# done`, a PID change, unparsable rows, an unknown daemon start, or fewer than two
+  counting buckets.
+- **`# daemon_started=`** in the probe's metadata: the sampled process's wall-clock start time
+  (`/proc/stat` `btime` plus `starttime`), so a capture can be placed against the daemon's age on
+  any host. `allocator-report` takes it from the TSV, then `--daemon-started`, then this host's
+  boot time.
+- **`heap_regions`, `heap_rss_kb` and `glibc_*` fields on the ten-minute `allocator:` line**, so
+  the daemon's own series carries the 64 MiB reservations and the glibc policy below without an
+  external sampler.
+- **glibc pinned for the C libraries** (`loom-daemon/src/allocator/glibc.rs`, the first call in
+  `main`): `mallopt(M_ARENA_MAX, 4)`, `mallopt(M_TRIM_THRESHOLD, 128 KiB)` and
+  `mallopt(M_MMAP_THRESHOLD, 128 KiB)`. Setting the thresholds explicitly switches off glibc's
+  dynamic mmap-threshold adjustment, and the cap replaces eight arenas per core. Rust allocations
+  never reach glibc, so the policy shapes only the bundled C libraries' footprint; the cost is
+  that their allocating threads share four arenas.
+
+### Why glibc still matters after #16645
+
+`#[global_allocator] = tikv_jemallocator::Jemalloc` moves Rust allocations to jemalloc. The C
+libraries the binary bundles — `libsqlite3-sys`, `zstd-sys`, `aws-lc-sys` and `ring` — keep
+allocating through glibc malloc, and glibc gives every concurrently allocating thread its own
+arena: the 64 MiB reservation that Pass 1 found never shrinking. The v0.20.84 daemon carries
+both allocators: `libjemalloc` is absent from `/proc/2596936/maps` (only `tikv-jemalloc-sys` is
+linked, statically), and `LD_PRELOAD`, `MALLOC_*` and `GLIBC_TUNABLES` are unset in its
+environment. Pass 2's v0.20.78 daemon on this host ran with
+`LD_PRELOAD=libjemalloc.so.2`, which is why its `heap_regions` were `0` and its RSS fell.
+
+### Environment (capture)
+
+| item | value |
+|---|---|
+| host | `loom-crew-1`, AWS Linux, 8 vCPU shared dispatch worker (load average 16-18 during the window) |
+| daemon | PID 2596936, started 2026-12-03T22:51:02Z, `loom-daemon 0.20.84 (commit 1665012, built 2026-12-03T22:29:49Z)`, no flags, supervised by systemd (`loom-daemon.service`, `Restart=always`), `LOOM_WORKSPACE=/home/ubuntu/loom-daemon` |
+| build | `1665012` is tag `v0.20.84` and contains the #16702 merge `6e125d709`: the first deployed daemon able to serve `Request::AllocatorStats` |
+| allocator | Rust: linked jemalloc 5.3 with `--enable-stats`. C libraries: glibc 2.39 malloc, default policy |
+| RSS restart mitigation | absent: #16593 is not on `main`, so nothing restarts the daemon on RSS and the condition holds by absence |
+| access | same user, read-only `/proc` plus the daemon socket through `allocator-probe`; no attach, no signals |
+| sampling | `loom-daemon allocator-probe --pid 2596936 --duration-secs 3600 --interval-secs 5` from the installed v0.20.84 |
+
+### Paired series (720 samples, 23:00:15Z to 00:00:12Z, 60.0 min)
+
+The daemon was 9 min 13 s old at the first sample and 69 min 10 s old at the last. The window
+closed with `# done rows=720` on the same PID (`starttime` 20465732 throughout); 718 samples
+carry all four jemalloc columns (two socket queries timed out and read `NA`).
+
+| figure | first | last | min | max | median | change | slope |
+|---|---|---|---|---|---|---|---|
+| RSS (MiB) | 636.2 | 1,069.6 | 620.9 | 1,250.2 | 917.0 | +433.4 | +7.78 MiB/min |
+| PSS (MiB) | 607.4 | 1,066.1 | 516.4 | 1,226.8 | 891.1 | +458.7 | +7.95 MiB/min |
+| Anonymous (MiB) | 584.0 | 1,063.2 | 568.4 | 1,206.1 | 874.7 | +479.2 | +8.06 MiB/min |
+| jemalloc `allocated` (MiB) | 357.2 | 377.6 | 343.2 | 541.2 | 401.2 | +20.4 | +0.66 MiB/min |
+| jemalloc `active` (MiB) | 447.2 | 501.1 | 444.8 | 641.9 | 516.5 | +53.8 | +1.12 MiB/min |
+| jemalloc `resident` (MiB) | 539.4 | 600.3 | 522.3 | 804.4 | 642.9 | +60.9 | +1.25 MiB/min |
+| jemalloc `retained`, virtual (MiB) | 1,191.6 | 3,676.4 | 1,191.6 | 3,676.4 | 2,938.4 | +2,484.8 | +32.90 MiB/min |
+| glibc 64 MiB reservations, resident (MiB) | 63.7 | 479.3 | 63.7 | 479.3 | 255.5 | +415.6 | +6.77 MiB/min |
+| other anonymous (MiB) | 511.8 | 570.8 | 496.1 | 752.9 | 610.0 | +59.0 | +1.25 MiB/min |
+| thread stacks (MiB) | 7.1 | 11.7 | 7.0 | 19.3 | 11.5 | +4.6 | |
+| anonymous minus jemalloc `resident` (MiB) | 44.5 | 462.9 | 8.6 | 497.3 | 237.1 | +418.4 | |
+
+Threads ran 44 to 436 (median 72); `heap_regions` stayed at 127 for the whole hour (128 at
+00:05Z). `VmHWM` rose from 748.0 to 1,307.8 MiB.
+
+5-minute medians (MiB, threads):
+
+| minutes | 0-5 | 5-10 | 10-15 | 15-20 | 20-25 | 25-30 | 30-35 | 35-40 | 40-45 | 45-50 | 50-55 | 55-60 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| RSS | 704.0 | 775.7 | 811.3 | 823.0 | 874.9 | 874.1 | 949.7 | 974.7 | 1,020.6 | 1,074.7 | 1,106.5 | 1,149.4 |
+| Anonymous | 651.3 | 722.6 | 761.2 | 779.6 | 826.2 | 837.3 | 908.6 | 941.3 | 986.9 | 1,030.9 | 1,064.4 | 1,105.1 |
+| glibc reservations | 93.4 | 124.9 | 162.2 | 191.5 | 221.3 | 251.2 | 283.9 | 316.7 | 351.5 | 395.9 | 434.3 | 474.0 |
+| jemalloc `allocated` | 389.0 | 384.9 | 391.6 | 391.1 | 395.2 | 388.4 | 396.6 | 406.3 | 420.8 | 418.6 | 418.6 | 410.4 |
+| jemalloc `resident` | 595.1 | 621.2 | 633.8 | 616.9 | 635.9 | 616.5 | 644.1 | 648.1 | 663.8 | 675.0 | 665.6 | 672.5 |
+| Threads | 68 | 74 | 76 | 76 | 86 | 70 | 70 | 74 | 70 | 58 | 68 | 65 |
+
+### Where the growth is
+
+- **86.7 % of the hour's anonymous growth (+415.6 of +479.2 MiB) is resident bytes inside the
+  64 MiB reservations, and that series only rises**: its first sample is its minimum and its last
+  its maximum, and every 5-minute median is higher than the one before. Their shapes are glibc's,
+  not jemalloc's: at 23:28:37Z 98 of the 127 reservations held a single 132 KiB readable VMA at
+  the 64 MiB boundary (a fresh non-main arena), seven held 24 MiB, none was fully committed.
+- **The live Rust heap is flat.** jemalloc `allocated` stayed between 343 and 541 MiB with a
+  5-minute median near 390-420 MiB while the thread count swung 44 to 436; it ended +20.4 MiB
+  from where it began.
+- **jemalloc's resident pages lag the live heap and give memory back.** `resident` fell in
+  three of the twelve blocks (633.8 -> 616.9, 635.9 -> 616.5 and 675.0 -> 665.6) and ended
+  +60.9 MiB; its growth tracks `metadata` (6.2 -> 64.7 MiB between the daemon's startup line and
+  its 23:51:49Z line), which scales with the 2.5 GiB of virtual extents jemalloc retained, not
+  with live data.
+- **The rest of anonymous memory is accounted for.** At 00:05:53Z the daemon's 495 anonymous
+  VMAs split into 128 reservations (719.6 MiB virtual, 393.8 MiB resident) and 367 other VMAs
+  (4,299.1 MiB virtual, 602.2 MiB resident). The other VMAs are jemalloc's extents: their
+  virtual size matches `mapped` + `retained` from the daemon's own line 14 minutes earlier
+  (751.8 + 3,427.2 = 4,179.0 MiB) and their resident bytes match `resident` minus `metadata`
+  (657.3 - 64.7 = 592.6 MiB). Nothing is left unexplained once the reservations are attributed
+  to glibc.
+
+The daemon's own ten-minute lines for PID 2596936 during the window agree with the probe (MiB):
+
+| UTC | daemon age | RSS | PSS | Anonymous | `allocated` | `active` | `resident` | `retained` | `metadata` | threads |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `23:01:49Z` | 10 m 47 s | 657.6 | 628.4 | 604.9 | 369.7 | 467.9 | 570.3 | 1,375.9 | 35.1 | 57 |
+| `23:11:49Z` | 20 m 47 s | 807.3 | 777.3 | 754.9 | 411.7 | 511.4 | 642.4 | 2,212.4 | 45.4 | 90 |
+| `23:21:49Z` | 30 m 47 s | 849.9 | 822.1 | 802.9 | 406.6 | 524.5 | 630.1 | 2,691.8 | 52.0 | 104 |
+| `23:31:49Z` | 40 m 47 s | 887.4 | 864.5 | 842.8 | 357.5 | 473.4 | 620.9 | 2,993.3 | 56.7 | 107 |
+| `23:41:49Z` | 50 m 47 s | 1,008.0 | 983.5 | 964.9 | 420.0 | 542.6 | 662.9 | 3,187.9 | 60.3 | 88 |
+| `23:51:49Z` | 60 m 47 s | 1,067.8 | 1,052.0 | 1,035.7 | 404.3 | 532.3 | 657.3 | 3,427.2 | 64.7 | 58 |
+
+This attributes the original growth. Pass 1 measured v0.20.70 at +11.98 MiB/min with Rust and C
+allocations both on glibc; v0.20.84, with Rust on jemalloc, grows at +7.78 MiB/min in its first
+hour and 87 % of that is the same never-shrinking glibc arenas, now fed only by the C
+libraries. #16645 removed the larger share; it could not remove this one.
+
+### `allocator-report` on this capture
+
+The installed v0.20.84 probe predates `# daemon_started=`, so the report took the daemon's start
+from this host's boot time (`2026-12-03T22:51:02Z`, matching systemd). Under the issue's default
+rule the capture cannot decide: `verdict=inconclusive: the window spans 3602 s, shorter than the
+21600 s required` (exit `3`). With the warm-up lifted and five-minute buckets it reports the
+hour as measured (exit `6`):
+
+```text
+$ loom-daemon allocator-report /tmp/alloc-probe-16591-pass3.tsv --warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800
+allocator-report (issue #16591): pid=2596936 daemon_started=2026-12-03T22:51:02.320+00:00 (start source: host boot time)
+samples=720 skipped=0 span_secs=3602 interval_secs=5 gaps=0 longest_gap_secs=0
+first_sample=2026-12-03T23:00:15Z daemon_age_secs=553 last_sample=2026-12-04T00:00:12Z daemon_age_secs=4150
+warmup_secs=0 warmup_samples=0 post_warmup_samples=720
+jemalloc_paired_samples=718 (of 720 post-warm-up)
+buckets by daemon age (bucket_secs=300; counting needs >=50% coverage):
+    #  age_from    age_to samples coverage    rss_med  rss_peak   pss_med  anon_med      alloc    active  resident  retained  anon-resid  counting
+    1       300       600      10      17%      683.0     711.9     653.7     630.4      382.8     477.6     604.0    1208.3       41.6  no
+    2       600       900      60     100%      707.5     843.1     678.6     654.7      389.0     487.4     585.0    1731.9       71.6  yes
+    3       900      1200      60     100%      780.2     881.6     750.5     727.4      385.3     497.8     630.1    2036.0      105.9  yes
+    4      1200      1500      60     100%      809.7     910.1     780.9     761.6      389.9     498.4     631.3    2282.7      139.6  yes
+    5      1500      1800      60     100%      828.8     938.1     801.6     784.1      391.3     505.0     623.3    2522.0      171.8  yes
+    6      1800      2100      60     100%      871.4     993.3     846.4     827.5      396.0     507.2     635.9    2716.4      202.4  yes
+    7      2100      2400      60     100%      888.1     960.9     864.2     846.6      387.4     501.5     615.2    2862.2      232.7  yes
+    8      2400      2700      60     100%      957.7    1025.9     935.7     916.4      400.4     518.0     654.2    3020.2      262.5  yes
+    9      2700      3000      60     100%      982.4    1060.8     965.0     948.3      408.7     528.8     651.8    3130.4      296.0  yes
+   10      3000      3300      60     100%     1024.9    1127.4    1012.9     990.8      420.3     543.0     665.7    3213.1      333.9  yes
+   11      3300      3600      60     100%     1076.6    1173.2    1055.6    1036.3      416.0     543.7     663.2    3346.5      376.2  yes
+   12      3600      3900      60     100%     1125.4    1250.2    1100.8    1083.5      426.9     549.7     671.3    3417.1      413.7  yes
+   13      3900      4200      50      83%     1149.5    1230.7    1125.2    1105.1      407.3     534.1     667.5    3591.9      456.1  yes
+net_rss_median_change=+442.0 MiB (last counting bucket minus first) tolerance=300 MiB
+rss_slope=+467.0 MiB/hour (least squares over post-warm-up samples)
+verdict=tolerance_exceeded
+```
+
+The `anon-resid` column is anonymous memory minus jemalloc's resident bytes: it climbs 71.6 ->
+456.1 MiB while `alloc` stays near 390-427 MiB, which is the finding below in one line. The
+partial first bucket (17 % coverage) is listed but not compared.
+
+### Matched replay of the C-library churn
+
+`loom-daemon/tests/allocator_glibc.rs::c_library_churn_leaves_bounded_glibc_arenas_once_pinned`
+runs four waves of 24 fresh threads, each thread compressing and decompressing a 256 KiB buffer
+four times with the bundled zstd and filling and querying an in-memory SQLite database — the
+bundled C libraries' `malloc`/`free` churn, on a new thread each time. glibc's defaults and the
+pin run in separate child test processes (`mallopt` is process-wide and an arena is never
+destroyed). Debug test binary, same host, two runs each; MiB:
+
+| glibc policy | 64 MiB reservations after | resident in them | anonymous | RSS |
+|---|---|---|---|---|
+| defaults (8 arenas per core, dynamic thresholds) | 49 / 25 | 26.5 / 13.2 | 30.3 / 17.0 | 37.3 / 24.0 |
+| pinned (`M_ARENA_MAX` 4, thresholds 128 KiB) | 3 / 3 | 0.4 / 0.5 | 4.3 / 4.3 | 11.4 / 11.4 |
+
+The test asserts the pinned child's reservations stay at or below the cap and the unpinned
+child's exceed it.
+
+### Workload during the window
+
+`daemon.log` grew by 10.09 MiB (48,743 lines: 45,010 `INFO`, 3,347 `WARN`) between 23:00:15Z and
+23:59:59Z, 59.7 minutes; the daemon rotated the file at 00:00Z into `daemon.log.2026-12-03`.
+
+| event | total | per minute |
+|---|---|---|
+| `git_spawn exit` (`checkout_ff` 11,337, `prompt_tree` 5,434, `workspace_resync` 2,582, `daemon_root_freshness` 8) | 19,361 | 324.1 |
+| `role_runner` | 1,419 | 23.7 |
+| `ratification_lane` | 1,326 | 22.2 |
+| `sweep_registry` | 1,010 | 16.9 |
+| `self_spawn` (step leases, token ranking, lease reaping) | 729 | 12.2 |
+| `worktree_reaper` | 524 | 8.8 |
+| `claim_reconciliation` | 305 | 5.1 |
+| `merge_observation` | 270 | 4.5 |
+| `work_finder` | 246 | 4.1 |
+
+State sizes: `~/.loom/step-dispatch/stage-entry.json` 335,027 B at 23:08:58Z and 332,617 B at
+00:05Z; `activity.db` 37,527,552 -> 37,634,048 B; `ram-peaks.json` 93,840 -> 94,308 B;
+`fleet-sync-status.json` 115,390 B at 00:05Z; `lease-renew/` 53 entries (2,646 B) at 00:00Z.
+The state grew by about 100 KiB while anonymous memory grew by 479 MiB.
+
 ## Limits
 
 - Pass 1's production series (32 min on `loom-crew-6`, v0.20.70 glibc) and Pass 2's passive check (80 min on `loom-crew-1`, v0.20.78 jemalloc) had no in-process `stats.*` counters in the deployed daemon binary.
-- Heap recognition (`heap_*`) is a heuristic on 64 MB VMA reservations for glibc 2.39; jemalloc extents appear in `other_anon_rss_kb` and are broken down inside the process by `jemalloc_*_bytes`.
+- Heap recognition (`heap_*`) is a heuristic on 64 MiB VMA reservations for glibc 2.39. In the jemalloc daemon those reservations are glibc's arenas serving the bundled C libraries (Pass 3), plus any jemalloc extent that happens to start on a 64 MiB boundary; jemalloc's other extents appear in `other_anon_rss_kb` and are broken down inside the process by `jemalloc_*_bytes`.
 - PSS swings with child processes sharing the binary; Anonymous (`anon_kb`) paired with `jemalloc_allocated_bytes` and `jemalloc_resident_bytes` is the authoritative comparison.
-- Both the 30-minute production paired-counter window and the six-hour same-PID post-fix window require a deployed release containing Pass 2 (`--enable-stats` + `Request::AllocatorStats`) with RSS-triggered restarts (#16593) disabled.
+- Pass 3's paired capture is the daemon's first hour, inside the warm-up the six-hour rule excludes. It locates the residual growth and replays it; it is not the post-fix verification, which needs a deployed daemon running the glibc pin.
+- The six-hour same-PID post-fix window requires a deployed release containing Pass 3's pin. RSS-triggered restarts (#16593) are not on `main`, so the condition holds by absence until that ships.
 
 ## Reproduction and post-roll live verification
 
@@ -250,15 +461,28 @@ Over 80 minutes of active fleet dispatch (hours 3.0-4.3), RSS moved **-64.7 MB**
 # 1. Repeatable 20,000-child jemalloc regression workload (local / CI host)
 cargo test --locked -p loom-daemon --test allocator_jemalloc -- --ignored --nocapture replay_run_bounded_churn_jemalloc
 
-# 2. Post-roll 6-hour live verification + paired jemalloc counters (same PID, RSS restart disabled)
-#    Warm-up definition: first 60 minutes after daemon start (hour 0..1); compare hourly medians
-#    across hours 1..6 against the 300 MiB tolerance (last post-warm-up hourly median minus first).
-loom-daemon allocator-probe --duration-secs 21600 --interval-secs 5 --out /tmp/alloc-probe-6h.tsv
+# 2. Matched replay of the C-library churn under glibc's defaults and the pin (local / CI host)
+cargo test --locked -p loom-daemon --test allocator_glibc -- --nocapture
+
+# 3. Paired 30+ minute capture on a deployed daemon, summarised in 5-minute buckets
+loom-daemon allocator-probe --pid <pid> --duration-secs 3600 --interval-secs 5 --out /tmp/alloc-probe.tsv
+loom-daemon allocator-report /tmp/alloc-probe.tsv --warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800
+
+# 4. Post-fix 6-hour live verification (same PID, RSS restart disabled)
+#    Warm-up: the daemon's first hour. Start the probe within minutes of the daemon's start;
+#    `allocator-report` reads `# daemon_started=`, so the report may run on another host.
+loom-daemon allocator-probe --duration-secs 25200 --interval-secs 5 --out /tmp/alloc-probe-6h.tsv
+loom-daemon allocator-report /tmp/alloc-probe-6h.tsv   # exit 0: within 300 MiB; 6: over; 3: cannot decide
 ```
+
+The probe is read-only but a seven-hour run outlives a Builder session, so step 4 is a fleet
+step, not a PR. Where no external sampler can run, the daemon's own ten-minute `allocator:`
+lines are a coarse same-PID series (`anon_kb`, `heap_rss_kb` and `jemalloc_resident_bytes`).
 
 ## Acceptance criteria map
 
 - **Passive Linux baseline (complete, PR #16615):** Environment, Time series, Workload (`v0.20.70` glibc, 384 samples, 31.9 min).
-- **Early/late in-process jemalloc counters paired with `allocator-probe` over 30+ min of Linux dispatch (instrumentation shipped in Pass 2; live production run open):** `loom-daemon` now compiles jemalloc with `--enable-stats`, logs `allocator:` snapshots, and serves `Request::AllocatorStats` to `allocator-probe` (`jemalloc_allocated_bytes`, `jemalloc_active_bytes`, `jemalloc_resident_bytes`, `jemalloc_retained_bytes`). Requires a post-Pass-2 release on a Linux worker to record the live 30+ minute production series.
-- **Fix implicated source + repeatable regression workload (candidate fix #16645 exercised in Pass 2):** `tests/allocator_jemalloc.rs` exercises 160 children in CI and 20,000 `proc_exec::run_bounded` children in `replay_run_bounded_churn_jemalloc`, confirming flat live `stats.allocated` (`2.35 MB` end) and `64.5 MB` end RSS (`-64 %` vs default glibc), corroborated passively on `loom-crew-1` `v0.20.78` (`-64.7 MB` RSS over 80 min at hours 3.0-4.3, `VmHWM` `941.2 MB`). Incident stays open until the post-roll paired production series confirms no residual non-`run_bounded` growth.
-- **Six continuous hours post-fix on one PID with RSS restart disabled (open):** tracked on #16591; run the 6-hour `allocator-probe` command above once Pass 2 is deployed.
+- **Early/late in-process jemalloc counters paired with `allocator-probe` over 30+ min of Linux dispatch (complete, Pass 3):** 720 samples over 60.0 min on `loom-crew-1` v0.20.84 PID 2596936, 718 with all four `stats.*` columns, build and state sizes under "Environment (capture)" and "Workload during the window".
+- **Fix implicated source + repeatable regression workload (candidate fix #16645 exercised in Pass 2):** `tests/allocator_jemalloc.rs` exercises 160 children in CI and 20,000 `proc_exec::run_bounded` children in `replay_run_bounded_churn_jemalloc`, confirming flat live `stats.allocated` (`2.35 MB` end) and `64.5 MB` end RSS (`-64 %` vs default glibc), corroborated passively on `loom-crew-1` `v0.20.78` (`-64.7 MB` RSS over 80 min at hours 3.0-4.3, `VmHWM` `941.2 MB`).
+- **Use the paired samples to account for the original growth (complete, Pass 3):** 86.7 % of the hour's anonymous growth sits in glibc's arenas serving the bundled C libraries, 12.7 % in jemalloc's resident pages against a flat live heap, and nothing is left once the reservations are attributed. The fix is the startup pin in `allocator/glibc.rs`, replayed by `tests/allocator_glibc.rs` (49 / 25 reservations and 26.5 / 13.2 MiB under glibc's defaults, 3 and 0.4 / 0.5 MiB pinned).
+- **Six continuous hours post-fix on one PID with RSS restart disabled (open):** tracked on #16591; run step 4 above once a release containing the pin is deployed. `allocator-report` exit `0` closes it, `6` reopens the attribution with `heap_rss_kb` against `jemalloc_resident_bytes`, `3` means the window cannot decide.
