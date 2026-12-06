@@ -587,6 +587,24 @@ owned by a *different* host now PASSes (exit `0`) as no-longer-live evidence.
 Exit `4` (SUPERSEDED — a different, *fresh* lease from a live peer) is
 unaffected.
 
+**Issue #16969: an expired own lease passes when its own renewer is alive and
+could not renew it.** "Expired and owned by this sweep" was read as "this
+sweep's renewal loop died", which a forge write outage turns into a false
+abort: with every PATCH refused (an exhausted installation REST quota), the
+loop stays up and keeps trying, yet the lease comment's `updated_at` ages past
+the TTL all the same — and `check` discarded a live step's completed work at
+the push. The renewal loop now writes one local heartbeat per cycle
+([`lease-renewal.md`](lease-renewal.md#one-heartbeat-per-cycle-for-the-pre-push-fence-16969)).
+When the freshest lease is expired and this sweep's own, `check` reads the
+heartbeat of *that lease's* `(host, sweep)` and passes (exit `0`) with a
+`WARN:` line instead of exit `3` when the file was written within two renew
+intervals and says its cycle did not renew the lease. A missing, stale,
+unreadable or `ok` heartbeat keeps the abort — a dead loop is still caught —
+and a lease this sweep does not own never consults one. The lease *is* stale
+on the forge's clock, so a peer whose writes the outage does not block can
+still reclaim under Phase 2 meanwhile: the accepted trade against discarding
+a live step's work for the length of an outage.
+
 ## Yield/renewal/fence coordination gap, closed (Issue #6485)
 
 Phase 1 (renewal), Phase 2 (yield), and Phase 3 (fencing) above were each
