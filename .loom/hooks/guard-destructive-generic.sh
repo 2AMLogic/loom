@@ -12140,9 +12140,18 @@ function bs_escaped(s, p,   k) {
                     _tglue = tail_out_op(mtoks[j])
                     if (_tglue > 0) {
                         _thead = substr(toks[j], 1, length(toks[j]) - _tglue)
-                        if (j + 1 <= m && toks[j+1] != "") {
-                            if (mtoks[j+1] !~ /^&/) print curcwd SEP resolve_var_q(toks[j+1])
+                        # ONE shell word per redirect, and a word that itself ends
+                        # in an output operator (`cp src copy> a.log> b.log`) is the
+                        # operand of this redirect AND opens the next: print its
+                        # head, keep consuming, so the LAST redirect operand never
+                        # displaces the copy destination (`copy`).
+                        while (j + 1 <= m && toks[j+1] != "") {
+                            _tg2 = tail_out_op(mtoks[j+1])
+                            _tw = toks[j+1]
+                            if (_tg2 > 0) _tw = substr(_tw, 1, length(_tw) - _tg2)
+                            if (mtoks[j+1] !~ /^&/ && _tw != "") print curcwd SEP resolve_var_q(_tw)
                             j++
+                            if (_tg2 == 0) break
                         }
                         if (_thead ~ /^-/) continue
                         nf++

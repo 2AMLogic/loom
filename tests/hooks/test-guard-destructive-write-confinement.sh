@@ -2584,6 +2584,20 @@ assert_deny_reason_matches "write-confinement (#16847 control): a main-checkout 
 assert_deny_reason_matches "write-confinement (#16847): a main-checkout redirect operand glued to a SOURCE, with a later destination, denies naming the redirect operand" \
     "cp /tmp/a /tmp/c> $_16847_MAIN/p.sh /tmp/d" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
 
+# --- CHAINED redirects (judge finding on #16879): a redirect operand that
+# itself ends in an output operator opens the next redirect; the LAST operand
+# must not displace the copy destination ---
+assert_deny_reason_matches "write-confinement (#16847): cp with chained glued redirects keeps the main-checkout destination" \
+    "cp /tmp/a $_16847_MAIN/p.sh> /tmp/x1.log> /tmp/x2.log" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): mv with chained glued redirects keeps the main-checkout destination" \
+    "mv /tmp/a $_16847_MAIN/p.sh> /tmp/x1.log>> /tmp/x2.log" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): a main-checkout operand in the MIDDLE of chained redirects denies naming it" \
+    "cp /tmp/a /tmp/b> $_16847_MAIN/p.sh> /tmp/x2.log" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16847): a main-checkout operand at the END of chained redirects denies naming it" \
+    "cp /tmp/a /tmp/b> /tmp/x1.log> $_16847_MAIN/p.sh" "write to '[^']*defaults/hooks/p\.sh'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16847): cp to /tmp with chained glued redirects allows" \
+    "cp /tmp/a /tmp/b> /tmp/x1.log> /tmp/x2.log" "$WT_LINKED_DIR"
+
 # --- no new false positive: only confined writes deny. A harmless
 # destination keeps allowing with the very operator that used to hide it ---
 assert_allow "write-confinement (#16847): cp to /tmp with '> /dev/null' glued to the destination allows" \
