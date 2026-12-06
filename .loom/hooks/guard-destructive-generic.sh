@@ -3319,6 +3319,48 @@ BEGIN {
 # such a span stays LIVE exactly as before -- it really is a redirection for
 # the substituted command, so masking it would drop a real write target.
 #
+# AN ESCAPED BACKTICK INSIDE A SINGLE-QUOTED BACKTICK BODY (#16845). bash
+# ends an old-style substitution at the first backtick preceded by an EVEN
+# number of backslashes, whatever quotes surround it in the body (bash
+# 5.2.21, run for real: one and three backslashes inside single quotes escape
+# it, two do not, and a bare backtick inside single quotes closes the span).
+# That is exactly what mask_ws() models with its `esc` flag, which is why the
+# two agree on where the span ends. mask_gt() has to carry a SECOND quote
+# state inside the span (`bq`, #12076, to mask a quoted `>`), and #12076
+# suspended the escape while bq == 1 -- "a backslash has no escaping power
+# inside single quotes" -- which holds for the body's OWN parse, not for the
+# scan that finds the span's closer. So in X=`echo 'a\`b'`; cat > F the span
+# ended at the ESCAPED backtick, the body's real closing quote opened an
+# ordinary single-quote span, and the unquoted `>` after it was masked as
+# data: a worktree-write-confinement DENY became an ALLOW while real bash ran
+# the write (the two masks disagreed on that byte -- the desync this header
+# forbids). Fixed by giving `esc` the same trigger mask_ws() uses (every
+# backslash outside top-level single quotes) and deciding, in the esc branch,
+# what the escaped byte still means for `bq` alone: inside a single-quoted
+# body the backslash is literal, so a quote still closes the body quote and a
+# `>` is still masked data. Only the backtick differs. `bq` no longer
+# perturbs `esc` or `btick` at all.
+#
+# DIRECTION, STATED (this one is NOT automatically safe): mask_ws() is
+# untouched, so the token split -- and with it every toks[1]-gated idiom --
+# cannot change. Only which `>` and `<` bytes mask_gt() masks can, and only in
+# a command carrying an escaped backtick inside a single-quoted backtick
+# body. Both directions are reachable, and both match bash:
+#   * ADDS an operator after the body quote closes. bash runs that `>` as a
+#     redirect of the substituted command, and the phantom quote span used to
+#     mask it -- inside the substitution (`echo 'a\`' > F`) and after it (the
+#     issue's `; cat > F`). Fail-OPEN before the fix: these were ALLOWs.
+#   * DROPS an operator sitting directly after the escaped backtick, still
+#     inside the body's single quotes (`echo 'a\`>b'`). That `>` was a
+#     phantom: bash keeps it quoted data, so no redirect exists to confine.
+#     No verdict moved for it (allow on both sides, from either cwd).
+# Measured, not asserted: the per-assertion verdicts of all 22
+# tests/hooks/test-guard-destructive-* suites were diffed against the pre-fix
+# copy through LOOM_GUARD_OVERRIDE. The only flips are the new rows
+# themselves, every one allow -> deny; no pre-existing assertion moved in
+# either direction. See the (a)-(o) cases in
+# tests/hooks/test-guard-destructive-masking.sh.
+#
 # BACKSLASH-ESCAPED QUOTES (#6472): a bare `"`/`'"'"'` byte toggles `mode` above
 # UNCONDITIONALLY -- including one that is backslash-escaped and therefore, in
 # real shell semantics, still just literal DATA inside the CURRENTLY open span
@@ -3398,7 +3440,7 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
     tdepth = 0   # `[[...]]` test-context nesting depth (unquoted only)
     esc = 0      # previous byte was an unescaped backslash (mode 0/2 only, #6472)
     btick = 0    # inside an unquoted `...` command substitution (#8211)
-    bq = 0       # quote state INSIDE a backtick span, for masking ">" only (#12076): 0 none, 1 single, 2 double
+    bq = 0       # quote state INSIDE a backtick span, for masking ">" only (#12076): 0 none, 1 single, 2 double. Never gates the span close (#16845)
     while (i <= n) {
         c = C[i]
         if (esc) {
@@ -3407,17 +3449,39 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
             # double-quoted mode) a masking trigger. In double-quoted mode
             # every ">" is already masked regardless of escaping, so that
             # half of the ternary is a no-op there, not a behavior change.
+            #
+            # #16845: esc is set by EVERY backslash outside top-level
+            # single-quoted mode, including one inside the single-quoted
+            # body of a backtick span (see the backslash branch below), and
+            # there the backslash is still literal for the quote state of
+            # the body itself. So as far as bq goes this byte is unescaped:
+            # a quote closes the body quote and a ">" is still masked data.
+            # Only a backtick differs -- escaped for the span close, which
+            # the plain i++ below yields.
             esc = 0
             if ((mode == 2 || bq == 2) && c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
+            if (bq == 1) {
+                if (c == SQ) bq = 0
+                if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
+            }
             i++
             continue
         }
-        if (c == "\\" && mode != 1 && bq != 1) {
-            # Single-quoted mode (mode == 1, or bq == 1 inside a backtick
-            # span) is handled below and never
+        if (c == "\\" && mode != 1) {
+            # Single-quoted mode (mode == 1) is handled below and never
             # reaches here: a backslash has no escaping power inside single
             # quotes in real bash, so it must stay a plain literal byte
             # there and must never suppress the next quote-close check.
+            #
+            # #16845: this is the SAME condition mask_ws() uses, on purpose.
+            # A backslash inside a single-quoted backtick BODY (bq == 1) used
+            # to skip it, so the backtick after it toggled btick and ended the
+            # span early. bash ends an old-style substitution at the first
+            # backtick with EVEN backslash parity, whatever quotes surround
+            # it in the body -- what mask_ws() models with its own esc -- and
+            # the early close let the body quote open an ordinary span that
+            # masked a later live ">". bq never perturbs esc or btick; what
+            # the backslash means for bq alone is decided in the esc branch.
             esc = 1
             i++
             continue
@@ -3429,8 +3493,10 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
             # #12076: a quoted ">" inside that span is still data, so track a
             # SEPARATE quote state (bq) that only masks ">" bytes. It never
             # touches `mode`, so mask_ws() lockstep and the #8211 span-boundary
-            # handling are unchanged, and a backtick always closes the span
-            # (resetting bq) so a quote can never hide the real close.
+            # handling are unchanged, and an UNESCAPED backtick always closes
+            # the span (resetting bq) so a quote can never hide the real
+            # close. An escaped one never reaches this branch: esc consumed
+            # it first (#16845), the same parity rule mask_ws() applies.
             if (c == "`") { btick = 1 - btick; bq = 0; i++; continue }
             if (btick && bq == 0 && (c == SQ || c == DQ)) { bq = (c == SQ ? 1 : 2); i++; continue }
             if (btick && bq != 0) {
