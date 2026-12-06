@@ -2169,7 +2169,7 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
+function qsplit(s, join_lines_only, multiline_ops, joins,   njoin, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
@@ -2388,6 +2388,9 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             # directly above consumed every `\\` pair), so this backslash is
             # genuinely the escape character and the newline is genuinely
             # elided by the shell.
+            # Source positions removed from the segmented view, for callers
+            # that associate lexer spans with words in that view.
+            joins[++njoin] = i
             ob_run(s, C, run, i)
             i += 2
             run = i
@@ -2709,7 +2712,8 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
 # way bash delimits a word. Returns length(s) + 1 when nothing follows the
 # assignments, including an unterminated construct (the rest of the segment is
 # then not a command).
-function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
+# With first_only set, stop just past the first assignment and its blanks.
+function skip_assign_words(s, first_only,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, C) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -2763,6 +2767,10 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
                 continue
             }
             i++
+        }
+        if (first_only) {
+            while (i <= n && (C[i] == " " || C[i] == "\t")) i++
+            return i > n ? n + 1 : i
         }
         if (i > n) return n + 1
     }
@@ -2828,8 +2836,8 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
 }
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
-function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
-    buf = qsplit(s, 0, 1)
+function cwd_qsplit(s, contseg, testseg, joins,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
+    buf = qsplit(s, 0, 1, joins)
     nl_cont_flags(buf, contseg)
     if (!index(s, "[[") && !index(s, "((")) return buf
     words = cwd_word_list_re()
@@ -6205,13 +6213,13 @@ parse_force_ops() {
     # #7532: try the narrow cat-specific carve-out FIRST (it only ever matches
     # the exact unquoted `NAME=$(cat <file>)`/`` NAME=`cat <file>` `` shape);
     # then the #9312 realpath carve-out, then the #9312 open-ended cd
-    # carve-out; fall back to the shared match_assignword() for every other
-    # assignment, completely unchanged from before any of these issues.
+    # carve-out. For other assignments measure one complete shell word: a
+    # blank inside an expansion cannot end the prefix and start argv.
     function next_assignword_len(seg,   l) {
         l = match_cat_assignword(seg)
         if (l == 0) l = match_realpath_assignword(seg)
         if (l == 0) l = match_cdpwd_open_assignword(seg)
-        if (l == 0) l = match_assignword(seg)
+        if (l == 0 && seg ~ /^[A-Za-z_][A-Za-z0-9_]*=/) l = skip_assign_words(seg, 1) - 1
         return l
     }
     # ---- #16941: a substitution body is command text of its own ----
@@ -6235,73 +6243,26 @@ parse_force_ops() {
     # From a `.loom-managed` worktree each of them was one `X=$(...)` away
     # from a reset or a force-push against the main checkout, unasked.
     #
-    # pfo_mark() finds the LIVE substitution bodies of the text on the raw
-    # text (pcm_bodies, shared with resolve_primary_mutations()), takes out
-    # every body that could hold a force op and leaves a marker in its place.
-    # The segment loop scans each marked body as command text of its own
-    # (pfo_subscan -> pfo_scan, recursively), in the cwd and with the
-    # assignments in effect for the segment its opener sits in -- what
-    # pcm_text() does for the primary-checkout tier (#15505, #15523), and for
-    # the same reason: qsplit() cuts a line at a separator inside a
-    # substitution too, so a body left in the segments of the line is judged
-    # against the wrong cwd. That was wrong in both directions: allowed when
-    # the line runs in the session worktree and the op is against <main> (the
-    # bypass), and asked when the line runs in the main root and the op
-    # targets the own branch of the worktree (#5156).
-    #
-    # Only a body that passes pfo_gate() is taken out; every other body is
-    # left byte for byte, so the cwd captures the assignment scan reads off
-    # substitution TEXT -- `$(pwd)`, `$(cat <file>)`, `$(realpath <path>)` and
-    # the `$(cd <path>` + `pwd)` pair the live-`&&` split produces (#6724,
-    # #7532, #9312) -- still see exactly what they saw. A body that passes the
-    # gate and holds no force op yields no line from its own scan, and none
-    # from the blank left behind: qsplit() could only ever cut it into an
-    # assignment word plus a non-command remainder, or a tail judged against
-    # the wrong cwd.
-    #
-    # SUBSHELL SCOPE (pfo_subscan): a body starts with the cwd in effect and a
-    # COPY of the assignments made so far, and nothing it does comes back out
-    # to the line -- a cd, an assignment or a pending capture inside it never
-    # moves what a later segment is judged against.
-    #
-    # KNOWN LIMITATION (fail-open, the same one PCM_MAXD records): a
-    # substitution nested deeper than PFO_MAXD bodies is left as it was.
-    #
-    # pfo_gate(): the two tests the caller made before invoking this parser --
-    # the text mentions git and carries a force flag -- applied to one body.
-    function pfo_gate(body) {
-        return index(body, "git") > 0 && body ~ /--force|--force-with-lease|(^|[ \t\n])-f([ \t\n]|$)|--hard/
-    }
-    # t with the gated substitution bodies blanked and marked. PFO_BODY[k] is
-    # the body marker k stands for; markers are unique across the whole
-    # command, so a nested scan cannot mistake one for another. Blank and
-    # marker have the length of the body: pcm_bodies() took its positions on
-    # the raw text and they stay valid for every later body.
-    function pfo_mark(t, depth,    ne, B, k, ml) {
-        if (index(t, "$(") == 0 && index(t, "`") == 0 && index(t, "<(") == 0 && index(t, ">(") == 0) return t
-        ne = (depth < PFO_MAXD) ? pcm_bodies(t, 1, B, 0, 0) : 0
+    # Each call keeps its own ordered body table. Only positions supplied by
+    # pcm_bodies can select a body. The x in the projected text occupies one
+    # ordinary character inside the original delimiters and has no identity.
+    function pfo_project(t, depth, at, bodies,    B, ne, k, n, copied, prefix, offset) {
+        if (depth >= PFO_MAXD || (index(t, "$(") == 0 && index(t, "`") == 0 && index(t, "<(") == 0 && index(t, ">(") == 0)) return t
+        ne = pcm_bodies(t, 1, B, 0, 0)
+        copied = 1
+        ob_reset()
         for (k = 1; k <= ne; k++) {
-            if (B[k, "k"] != "b" || !pfo_gate(B[k, "t"])) continue
-            PFO_N++
-            ml = 2 + length(PFO_N "")
-            if (B[k, "e"] - B[k, "p"] < ml) continue
-            t = pcm_blank(t, B[k, "p"], B[k, "e"] - 1)
-            PFO_BODY[PFO_N] = B[k, "t"]
-            t = substr(t, 1, B[k, "p"] - 1) PFO_MK PFO_N PFO_MK substr(t, B[k, "p"] + ml)
+            if (B[k, "k"] != "b" || !index(B[k, "t"], "git") || B[k, "t"] !~ /--force|(^|[ \t\n])-f([ \t\n]|$)|--hard/) continue
+            prefix = substr(t, copied, B[k, "p"] - copied)
+            ob_lit(prefix); ob_lit("x")
+            offset += length(prefix) + 1
+            at[++n] = offset
+            bodies[n] = B[k, "t"]
+            copied = B[k, "e"]
         }
-        return t
-    }
-    # Scan the substitution bodies marked in t, in text order. A stray marker
-    # byte that is not one of ours is stepped over, never obeyed.
-    function pfo_markers(t, depth,   midx) {
-        while ((midx = index(t, PFO_MK)) > 0) {
-            t = substr(t, midx + 1)
-            if (match(t, /^[0-9]+/)) {
-                midx = substr(t, 1, RLENGTH) + 0
-                t = substr(t, RLENGTH + 1)
-                if (midx in PFO_BODY) pfo_subscan(PFO_BODY[midx], depth)
-            }
-        }
+        if (!n) return t
+        ob_lit(substr(t, copied))
+        return ob_done()
     }
     # Scan one substitution body as command text of its own: the subshell
     # scope the header above states. The cwd, cd_proven, the pending #9312
@@ -6309,6 +6270,7 @@ parse_force_ops() {
     # it, so only a COPY of varmap (the variables the subshell inherits) goes
     # in and nothing the body does comes out.
     function pfo_subscan(body, depth,    o_cwd, o_proven, o_pn, o_pp, o_bt, outer, name) {
+        if (depth >= PFO_MAXD) return
         o_cwd = curcwd; o_proven = cd_proven
         o_pn = pending_cdpwd_name; o_pp = pending_cdpwd_path; o_bt = _cdpwd_open_backtick
         for (name in varmap) outer[name] = varmap[name]
@@ -6320,33 +6282,109 @@ parse_force_ops() {
         pending_cdpwd_name = o_pn; pending_cdpwd_path = o_pp; _cdpwd_open_backtick = o_bt
     }
 
-    # pfo_scan() -- the segment loop, over the command (depth 0) or over one
-    # substitution body of it (pfo_subscan). cw is the cwd in effect for the
-    # text. Every loop variable is a local: a nested scan must not disturb the
-    # iteration state of the scan it is called from.
-    function pfo_scan(text, cw, depth,    buf, contseg, testseg, ops, nops, n, segs, i, seg, oseg, op, _cdpwd_closed, _cdpwd_rest, _cdpwd_resolved, _alen, assignword, pwdeq, pwdname, pwdval, catfile, cdpwdpath, cdpwdresolved, m, toks, cdk, ci, cdtok, cdunq, cdresolved, cdarg, cdclass, cpath, k, t, craw, cunq, cresolved, subcmd, headcpath, force, np, pos, j, rs, p, hard, rt) {
-        buf = cwd_qsplit(pfo_mark(text, depth), contseg, testseg)
+    function pfo_cdpwd_close(seg, op, backtick) {
+        sub(/^[ \t]+/, "", seg)
+        if (op != "&&" && op != ";" && op != "\n") return 0
+        return backtick ? seg ~ /^pwd[ \t]*`"?$/ : seg ~ /^pwd[ \t]*\)"?$/
+    }
+    # Use the original spelling of a whole captured RHS for the existing
+    # path validators. A flag-like directory name may have triggered the cheap
+    # prefilter. Re-segment the spelling to preserve the original boundaries
+    # (particularly the operator before pwd); never trust a partial capture.
+    function pfo_assign(word, body,    eq, name, value, raw, parts, n, path, file, resolved) {
+        eq = index(word, "=")
+        name = substr(word, 1, eq - 1)
+        value = substr(word, eq + 1)
+        if (body ~ /^(cat|realpath|cd)[ \t]/ && (value ~ /^\$\(x\)$|^"\$\(x\)"$/ || value ~ /^`x`$|^"`x`"$/)) {
+            raw = substr(value, 1, index(value, "x") - 1) body substr(value, index(value, "x") + 1)
+            n = split(qsplit(name "=" raw), parts, "\n")
+            if (n == 1 && next_assignword_len(parts[1]) == length(parts[1])) {
+                value = substr(parts[1], eq + 1)
+            } else if (n == 2 && (path = extract_cdpwd_open(substr(parts[1], eq + 1))) != "" && pfo_cdpwd_close(parts[2], qsplit_op[1], _cdpwd_open_backtick)) {
+                resolved = resolve_cdpwd_literal(path, curcwd, home)
+            }
+        }
+        if (resolved != "") varmap[name] = resolved
+        else if (curcwd != "" && (value == "$(pwd)" || value == "\"$(pwd)\"" || value == "`pwd`" || value == "\"`pwd`\"")) varmap[name] = curcwd
+        else if (cd_proven && curcwd != "" && (file = extract_cat_file(value)) != "" && file ~ /^\// && read_cwd_capture_file(file) == curcwd) varmap[name] = curcwd
+        else if ((path = extract_realpath_path(value)) != "" && (resolved = resolve_cdpwd_literal(path, curcwd, home)) != "") varmap[name] = resolved
+        else if ((path = extract_cdpwd_open(value)) != "") {
+            pending_cdpwd_name = name
+            pending_cdpwd_path = path
+        } else if (body != "") {
+            # The projected word is only for segmentation. The output of
+            # an unproven substitution cannot establish a directory.
+            varmap[name] = AMBIG
+        } else record_assign(word)
+    }
+    # Bash expands command arguments (including declaration operands) in
+    # the incoming environment. Assignment RHSs then see earlier assignment
+    # words from this simple command. Only standalone assignments and
+    # declarations persist into the following command.
+    function pfo_expand(seg, endpos, at, bodies, first, limit, depth,
+                        decl, words, stops, capture, n, span, w, k, args, name, touched, saved) {
+        decl = sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
+        if (decl) sub(/^(-[^ \t]*[ \t]+)+/, "", seg)
+        k = first
+        while ((span = next_assignword_len(seg)) > 0) {
+            words[++n] = substr(seg, 1, span)
+            sub(/[ \t]+$/, "", words[n])
+            seg = substr(seg, span + 1)
+            while (k < limit && at[k] < endpos - length(seg)) k++
+            stops[n] = k
+            if (k > first && (n == 1 || k > stops[n-1])) capture[n] = bodies[k-1]
+        }
+        args = k
+        # Evaluate argv while temporary prefix bindings are still absent.
+        for (k = (decl ? first : args); k < limit; k++) pfo_subscan(bodies[k], depth)
+        if (!decl) {
+            k = first
+            # Overlay only bindings a later RHS needs. Restore them before
+            # committing persistent bindings with the usual ambiguity rules.
+            for (w = 1; k < args; w++) {
+                while (k < stops[w]) pfo_subscan(bodies[k++], depth)
+                if (k == args) break
+                name = substr(words[w], 1, index(words[w], "=") - 1)
+                if (!(name in touched) && name in varmap) saved[name] = varmap[name]
+                touched[name] = 1
+                delete varmap[name]
+                pfo_assign(words[w], capture[w])
+            }
+            for (name in touched) {
+                delete varmap[name]
+                if (name in saved) varmap[name] = saved[name]
+            }
+        }
+        if (decl || seg == "") for (w = 1; w <= n; w++) pfo_assign(words[w], capture[w])
+        return seg
+    }
+
+    function pfo_scan(text, cw, depth,    buf, contseg, testseg, ops, nops, n, segs, i, seg, at, bodies, joins, joined, start, endpos, first, cursor, resolved, m, toks, cdk, ci, cdtok, cdunq, cdresolved, cdarg, cdclass, cpath, k, t, craw, cunq, cresolved, subcmd, headcpath, force, np, pos, j, rs, p, hard, rt) {
+        buf = cwd_qsplit(pfo_project(text, depth, at, bodies), contseg, testseg, joins)
         n = split(buf, segs, "\n")
-        # qsplit_op is global and a nested scan calls qsplit again: keep the
-        # operators of THIS text.
+        # Convert body offsets to the joined text, then walk them once in
+        # segment order. A continued line loses both the backslash and newline.
+        for (k = 1; k in at; k++) {
+            while (((joined + 1) in joins) && joins[joined+1] < at[k]) joined++
+            at[k] -= 2 * joined
+        }
         nops = qsplit_nops
         for (i = 1; i <= nops; i++) ops[i] = qsplit_op[i]
         curcwd = cw
+        start = cursor = 1
         for (i = 1; i <= n; i++) {
+            endpos = start + length(segs[i])
+            start = endpos + (ops[i] == "quoted-newline" ? 1 : length(ops[i]))
+            first = cursor
+            while ((cursor in at) && at[cursor] < endpos) cursor++
             if (i > 1 && ops[i - 1] == "quoted-newline") {
-                # The rest of a quoted multi-line argument is never a command
-                # of its own, but a marked substitution body can sit in it.
-                pfo_markers(segs[i], depth)
+                for (k = first; k < cursor; k++) pfo_subscan(bodies[k], depth)
                 continue
             }
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
-            # #16941: this segment as it reached the loop, marked substitution
-            # bodies included. They are scanned further down, after the
-            # assignment scan has recorded what this segment assigns first.
-            oseg = seg
             # #9312: if the PREVIOUS segment left an open `NAME=$(cd <path>`
             # capture pending, this segment MUST be its `pwd)`/`` pwd` ``
             # close (qsplit()'"'"'s live-substitution split always produces
@@ -6360,26 +6398,9 @@ parse_force_ops() {
             # (fail closed -- never guessed) and falls through to this
             # segment'"'"'s own normal processing.
             if (pending_cdpwd_name != "") {
-                _cdpwd_closed = 0
-                if (_cdpwd_open_backtick) {
-                    if (match(seg, /^pwd[ \t]*`/)) {
-                        _cdpwd_rest = substr(seg, RSTART + RLENGTH)
-                        if (_cdpwd_rest == "" || _cdpwd_rest == DQ) _cdpwd_closed = 1
-                    }
-                } else {
-                    if (match(seg, /^pwd[ \t]*\)/)) {
-                        _cdpwd_rest = substr(seg, RSTART + RLENGTH)
-                        if (_cdpwd_rest == "" || _cdpwd_rest == DQ) _cdpwd_closed = 1
-                    }
-                }
-                # #9405: only a `&&`/`;` split or a command newline runs
-                # `pwd` in the cd'"'"'d shell. `|`/`&` run each side in its own
-                # subshell and `||` skips `pwd` -- abandon unresolved (ask).
-                op = ops[i - 1]
-                if (op != "&&" && op != ";" && op != "\n") _cdpwd_closed = 0
-                if (_cdpwd_closed) {
-                    _cdpwd_resolved = resolve_cdpwd_literal(pending_cdpwd_path, curcwd, home)
-                    if (_cdpwd_resolved != "") varmap[pending_cdpwd_name] = _cdpwd_resolved
+                if (pfo_cdpwd_close(seg, ops[i - 1], _cdpwd_open_backtick)) {
+                    resolved = resolve_cdpwd_literal(pending_cdpwd_path, curcwd, home)
+                    if (resolved != "") varmap[pending_cdpwd_name] = resolved
                     pending_cdpwd_name = ""
                     continue
                 }
@@ -6387,94 +6408,7 @@ parse_force_ops() {
                 varmap[pending_cdpwd_name] = AMBIG
                 pending_cdpwd_name = ""
             }
-            # Record any `NAME=value` assignment(s) leading this segment into
-            # varmap for LATER segments'"'"' -C/cd resolve_var() lookups (#6152) —
-            # mirrors extract_write_targets()'"'"'s identical assignment scan
-            # (see its header comment for the full recognized-shape list and
-            # the conflicting-assignment poison rule). Consuming the
-            # assignment prefix never hides a real `cd`/`git` command in the
-            # same segment (the `A=1 cmd …` env-prefix shape) — whatever
-            # remains after the assignment words keeps flowing into the
-            # existing dispatch below.
-            if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
-                sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
-                while (seg ~ /^-/) {
-                    if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
-                }
-            }
-            while ((_alen = next_assignword_len(seg)) > 0) {
-                assignword = substr(seg, 1, _alen)
-                seg = substr(seg, _alen + 1)
-                sub(/[ \t]+$/, "", assignword)
-                # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
-                # NAME="`pwd`" -- trust curcwd instead of letting
-                # record_assign() store the un-evaluable substitution text
-                # (see the header comment above for the full rationale and
-                # the narrow scope: pwd only, never for a single-quoted
-                # literal). curcwd is ALWAYS correct here whether or not a
-                # same-command `cd` actually ran: it is seeded from startcwd
-                # (the hook'"'"'s own already-trusted invocation cwd, #9885) and
-                # only ever advanced by a real `cd` segment in THIS loop, so
-                # a bare, argument-less `pwd` evaluated before any such `cd`
-                # is -- by definition, not a guess -- startcwd itself; no
-                # cd_proven gate is needed (unlike #7532'"'"'s cat-file carve-out
-                # below, which trusts separately-written file CONTENT rather
-                # than curcwd itself, and so keeps requiring a proven `cd`).
-                pwdeq = index(assignword, "=")
-                pwdname = substr(assignword, 1, pwdeq - 1)
-                pwdval = substr(assignword, pwdeq + 1)
-                if (curcwd != "" && (pwdval == "$(pwd)" || pwdval == "\"$(pwd)\"" || pwdval == "`pwd`" || pwdval == "\"`pwd`\"")) {
-                    varmap[pwdname] = curcwd
-                } else if (cd_proven && curcwd != "" && (catfile = extract_cat_file(pwdval)) != "" && catfile ~ /^\// && read_cwd_capture_file(catfile) == curcwd) {
-                    # #7532: NAME=$(cat <file>) / NAME=`cat <file>` -- <file>
-                    # is read off disk RIGHT NOW and its (first-line) content
-                    # compared verbatim against the same-command proven
-                    # curcwd; only an EXACT match resolves varmap[NAME] =
-                    # curcwd, see the header comment above parse_force_ops()
-                    # for the full rationale and narrow scope.
-                    varmap[pwdname] = curcwd
-                } else if ((cdpwdpath = extract_realpath_path(pwdval)) != "") {
-                    # #9312: NAME=$(realpath <literal-path>) -- SELF-CONTAINED
-                    # cwd capture (no internal shell separator, so qsplit()
-                    # never splits it -- unlike the `cd <path> && pwd` shape
-                    # just below), no cd_proven gate needed (see the header
-                    # comment above parse_force_ops() for the full rationale).
-                    # Resolve the extracted literal against curcwd exactly
-                    # like a literal `cd <literal-path>` argument does a few
-                    # hundred lines below; an unresolvable join (relative
-                    # literal, no curcwd yet) falls through to record_assign()
-                    # unresolved, same fail-toward-asking default as
-                    # everywhere else in this scan.
-                    cdpwdresolved = resolve_cdpwd_literal(cdpwdpath, curcwd, home)
-                    if (cdpwdresolved != "") {
-                        varmap[pwdname] = cdpwdresolved
-                    } else {
-                        record_assign(assignword)
-                    }
-                } else if ((cdpwdpath = extract_cdpwd_open(pwdval)) != "") {
-                    # #9312: NAME=$(cd <literal-path> && pwd) / `` `cd
-                    # <literal-path> && pwd` `` -- this is the OPEN half only
-                    # (qsplit() has already split this segment right before
-                    # the live `&&`, see extract_cdpwd_open()'"'"'s header
-                    # comment); do not resolve yet -- thread it to the very
-                    # next segment via pending_cdpwd_name/pending_cdpwd_path,
-                    # where the matching `pwd)`/`` pwd` `` close (checked at
-                    # the top of this per-segment loop, above) actually
-                    # resolves it into varmap. If that close never arrives
-                    # (any other shape), the pending capture is simply
-                    # abandoned there -- fail closed, never guessed.
-                    pending_cdpwd_name = pwdname
-                    pending_cdpwd_path = cdpwdpath
-                } else {
-                    record_assign(assignword)
-                }
-            }
-            # #16941: the substitution bodies pfo_mark() took out of this
-            # segment run HERE -- in the cwd in effect for the segment and
-            # with the assignments recorded above, as a real subshell would.
-            # Their lines come out before any line of the segment they sit in:
-            # the shell evaluates a substitution before the command runs.
-            pfo_markers(oseg, depth)
+            seg = pfo_expand(seg, endpos, at, bodies, first, cursor, depth)
             if (seg == "") continue
             m = split(seg, toks, /[ \t]+/)
             if (m == 0) continue
@@ -6622,7 +6556,7 @@ parse_force_ops() {
         }
     }
 
-    BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd(); PFO_MAXD = 8; PFO_MK = sprintf("%c", 26); PFO_N = 0 }
+    BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd(); PFO_MAXD = 8 }
                                        # SEP is non-whitespace so bash read
                                        # does not trim an empty cpath.
                                        # cd_proven (#6724) tracks whether a

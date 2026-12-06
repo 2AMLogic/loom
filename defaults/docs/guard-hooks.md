@@ -2308,9 +2308,13 @@ with the same-command assignments in effect where it appears. The verdict is
 the one the bare form gets: `X=$(cd <worktree> && git reset --hard <own
 branch>)` allows like `cd <worktree> && git reset --hard <own branch>` does,
 and nothing a body does (a `cd`, an assignment) comes back out to the command
-around it. The cwd captures the force-op scan already trusted (`$(pwd)`,
-`$(cat <file>)`, `$(realpath …)`, `$(cd … && pwd)`) never mention `git`, so
-they are untouched.
+around it. The scanner checks the original spelling of path captures such as
+`$(cat <file>)` and `$(realpath <path>)` even when the path contains flag-like
+text. A substitution on an assignment’s right-hand side can read the previous
+value of its destination. Later assignment words see earlier bindings in that
+command, while ordinary command arguments expand before temporary assignments
+take effect. The scanner tracks each body by its source position and follows
+up to eight nested bodies.
 
 ### Primary-Checkout Mutation Guard (`guards.primaryCheckoutMutation` / `LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION`)
 

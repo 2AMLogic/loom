@@ -1055,6 +1055,51 @@ assert_ask_reason_matches "#16941 (capture untouched): X=\$(cd <worktree> && pwd
 assert_allow "#16941: a read-only git capture is not a force op -- the following own-branch reset allows" \
     "X=\$(git -C \"$FORCE_SUBST_REPO\" rev-parse HEAD); git -C \"$FORCE_SUBST_WT\" reset --hard origin/feature/issue-1" "$FORCE_SUBST_WT"
 
+# Review of #16941. Feed the hook dry-run command text only. Path operands
+# can contain the same substrings as a force operation.
+capture_dir="$FORCE_SUBST_WT/git--hardening"
+mkdir -p "$capture_dir"
+printf '%s\n' "$capture_dir" > "$capture_dir/cwd"
+dry_push='git -C "$P" push --dry-run --force-with-lease origin HEAD'
+assert_allow "realpath preserves a flag-like path operand" \
+    "P=\$(realpath \"$capture_dir\"); $dry_push" "$FORCE_SUBST_WT"
+assert_allow "quoted cd/pwd preserves a flag-like path operand" \
+    "P=\"\$(cd $capture_dir && pwd)\"; $dry_push" "$FORCE_SUBST_WT"
+assert_allow "cat preserves a flag-like filename after a proven cd" \
+    "cd $capture_dir && P=\$(cat \"$capture_dir/cwd\"); $dry_push" "$FORCE_SUBST_WT"
+assert_allow "pwd after the same cd retains its binding" \
+    "cd $capture_dir && P=\$(pwd); $dry_push" "$FORCE_SUBST_WT"
+assert_ask "a mismatched cwd file still needs confirmation" \
+    "cd $FORCE_SUBST_WT && P=\$(cat \"$capture_dir/cwd\"); $dry_push" "$FORCE_SUBST_WT"
+
+assert_allow "the RHS reads its destination's prior binding" \
+    "P=\"$FORCE_SUBST_WT\"; P=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_allow "a command argument expands before a temporary assignment" \
+    "P=\"$FORCE_SUBST_WT\"; P=\"$FORCE_SUBST_REPO\" echo \"\$($dry_push)\"" "$FORCE_SUBST_WT"
+assert_allow "a temporary assignment expires before the next command" \
+    "P=\"$FORCE_SUBST_WT\"; P=\"$FORCE_SUBST_REPO\" true; X=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_allow "a later assignment RHS sees an earlier temporary binding" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" X=\$($dry_push) true" "$FORCE_SUBST_WT"
+assert_allow "an unrelated multiword capture keeps later RHSs in the assignment list" \
+    "A=\$(printf data) P=\"$FORCE_SUBST_WT\" X=\$($dry_push) true" "$FORCE_SUBST_REPO"
+assert_allow "standalone assignment RHSs expand left to right" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" X=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_allow "declaration arguments expand before any declaration takes effect" \
+    "P=\"$FORCE_SUBST_WT\"; export P=\"$FORCE_SUBST_REPO\" X=\$($dry_push)" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "a temporary binding leaves the protected path visible to command arguments" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" echo \"\$($dry_push)\"" \
+    "targets protected branch" "$FORCE_SUBST_WT"
+
+# The first substitution is harmless data for the scan. The scanner must
+# locate the actual body after joined lines and both short and long operators.
+assert_ask_reason_matches "body positions survive continuations and an identical projected spelling" \
+    "P=\"$FORCE_SUBST_REPO\" && echo '\$(x)' \\
+continued; X=\$($dry_push)" "targets protected branch" "$FORCE_SUBST_WT"
+nested_push="$dry_push"
+for ((level = 0; level < 8; level++)); do nested_push="echo \"\$($nested_push)\""; done
+assert_ask_reason_matches "a body at the scan depth limit is visited" \
+    "P=\"$FORCE_SUBST_REPO\"; $nested_push" "targets protected branch" "$FORCE_SUBST_WT"
+
 # Inert text: single quotes, a backslash-escaped `\$(`, ANSI-C quoting and a
 # quoted-delimiter heredoc body are data the shell never runs.
 assert_allow "#16941 (inert): X='\$(git -C <main> reset --hard HEAD)' (single-quoted) still allows" \
