@@ -32,6 +32,25 @@ pub(crate) struct InitArgs {
     #[arg(long, value_name = "MODE", default_value = "default")]
     pub(crate) mode: crate::init::InstallMode,
 
+    /// Linked install mode (#16399): deliver the Loom payload as the layout's
+    /// directory symlinks into a host install instead of copying it in, and
+    /// commit them. `--link` alone is the `stable` channel; `--link=canary`
+    /// names another. Copy mode stays the default.
+    #[arg(
+        long,
+        value_name = "CHANNEL",
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "stable"
+    )]
+    pub(crate) link: Option<String>,
+
+    /// The link root a `--link` install points at: the directory holding
+    /// `loom/`. Committed in every symlink, so it must be the same absolute
+    /// path on every machine that opens the repository.
+    #[arg(long, value_name = "DIR", default_value = crate::init::linked::DEFAULT_LINK_ROOT)]
+    pub(crate) link_root: String,
+
     /// Print what would be done without making changes
     #[arg(long)]
     pub(crate) dry_run: bool,
@@ -46,6 +65,8 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
         defaults,
         force,
         mode,
+        link,
+        link_root,
         dry_run,
     } = args;
     let workspace_path = std::path::Path::new(&workspace);
@@ -58,6 +79,20 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
     let workspace_str = absolute_workspace
         .to_str()
         .ok_or_else(|| anyhow!("Invalid workspace path"))?;
+
+    // Linked install mode (#16399) has its own plan, its own refusals and its
+    // own report: a dry run runs the same checks and prints what would change.
+    if let Some(channel) = link {
+        return super::linked_install::run_init_link(
+            workspace_str,
+            &defaults,
+            force,
+            mode,
+            dry_run,
+            &channel,
+            &link_root,
+        );
+    }
 
     if dry_run {
         println!("Dry run mode - no changes will be made\n");

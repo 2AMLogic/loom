@@ -155,6 +155,11 @@ pub enum SpanName {
     /// with the tick's reason and selected / skipped / ran / posted counts.
     #[serde(rename = "ratification_lane.tick")]
     RatificationLaneTick,
+    /// What one ratification-lane pass did for one key of one PR at one
+    /// head (Issue #16859): an instant span, its own root, naming the repo,
+    /// PR, head, key (`ee` / `market`) and outcome.
+    #[serde(rename = "ratification_lane.key")]
+    RatificationLaneKey,
     /// One change to a repo's parked review lane (Issue #15971): an instant
     /// span, its own root, naming the repo, the cause's `ci=` token, how many
     /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
@@ -202,6 +207,7 @@ impl SpanName {
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
             Self::RatificationLaneTick => "ratification_lane.tick",
+            Self::RatificationLaneKey => "ratification_lane.key",
             Self::ReviewLanePark => "review_lane.park",
         }
     }
@@ -347,6 +353,10 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 || crate::observability::lifecycle::role_runtime::KEYS.contains(&key.as_str())
                 || crate::observability::lifecycle::role_draw::KEYS.contains(&key.as_str())
                 || crate::role_runner::ratification_lane::KEYS.contains(&key.as_str())
+                // #16859: which key and outcome on a `ratification_lane.key`
+                // span; its repo, PR and head ride the generic keys above.
+                || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
+                || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
                 && value.len() <= 256
                 && !value.chars().any(char::is_control)

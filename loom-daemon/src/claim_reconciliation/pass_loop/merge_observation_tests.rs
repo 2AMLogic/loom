@@ -96,6 +96,16 @@ impl FakeForge {
     fn comment_count(&self, n: &str) -> usize {
         self.issue(n).comments.len()
     }
+    /// How many of the issue's comments carry this AC-hold notice (its
+    /// `pr=… sha=…` key, as [`dedupe_key`] reads it).
+    fn hold_notices(&self, n: &str, key: &str) -> usize {
+        let marker = format!("<!-- champion:ac-hold {key} -->");
+        self.issue(n)
+            .comments
+            .iter()
+            .filter(|c| c.contains(&marker))
+            .count()
+    }
     fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
@@ -821,11 +831,82 @@ fn unverified_out_of_band_ac_holds_the_issue_open() {
     assert_eq!(f.comment_count("3"), 1);
     assert!(f.issue("3").comments[0].starts_with("<!-- champion:ac-hold pr=9 sha=h1 -->"));
     assert!(f.labels("3").contains(&"loom:operator".to_string()));
-    // Posting the same hold again would duplicate nothing.
-    assert!(comment_already_posted(
-        &f.issue("3").comments[0],
-        &[f.issue("3").comments[0].clone()]
-    ));
+    // A later pass that observes this merge again — another host's record
+    // store, or a record dropped at the retry TTL — reaches the hold with the
+    // notice already on the issue: it is not posted a second time, and the
+    // issue is still held (#16871).
+    let hold_posts = |f: &FakeForge| {
+        f.calls()
+            .iter()
+            .filter(|c| c.contains("champion:ac-hold"))
+            .count()
+    };
+    assert_eq!(hold_posts(&f), 1);
+    store.remove(9).unwrap();
+    run(&f, &store, true);
+    assert_eq!(*f.classify_calls.borrow(), 2, "the second pass reached the gate again");
+    assert_eq!(f.hold_notices("3", "pr=9 sha=h1"), 1);
+    assert_eq!(f.comment_count("3"), 1);
+    assert_eq!(hold_posts(&f), 1, "the second pass posted the notice again");
+    assert_eq!(f.state("3"), "open");
+    assert!(f.labels("3").contains(&"loom:operator".to_string()));
+}
+
+/// #16871: a notice for this PR and head already on the issue is recognized on
+/// the real hold path. An earlier pass posted it but its reopen did not land,
+/// so the issue is still closed: the hold reopens and labels it as on any
+/// pass, and only the comment is skipped.
+#[test]
+fn an_ac_hold_notice_already_on_the_issue_is_not_posted_again() {
+    let (mut f, dir) = close_target_fixture();
+    f.classify.insert(
+        "h1".into(),
+        (12, "out-of-band\tOut-of-band: none; all criteria are CI-checkable.".into()),
+    );
+    f.issues
+        .borrow_mut()
+        .insert("3".into(), FakeIssue::closed(&[]));
+    f.issues.borrow_mut().get_mut("3").unwrap().comments.push(
+        "<!-- champion:ac-hold pr=9 sha=h1 -->\n**Loom is holding this issue open.** (an earlier pass's \
+         wording)"
+            .into(),
+    );
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, true);
+    assert_eq!(f.state("3"), "open");
+    assert!(f.labels("3").contains(&"loom:operator".to_string()));
+    assert_eq!(f.hold_notices("3", "pr=9 sha=h1"), 1);
+    assert_eq!(f.comment_count("3"), 1);
+    assert!(
+        !f.calls().iter().any(|c| c.contains("champion:ac-hold")),
+        "the notice was posted again: {:?}",
+        f.calls()
+    );
+}
+
+/// #16871: the dedupe is keyed on the notice's own `pr=`/`sha=` marker, so a
+/// hold for another head of this PR, or posted by another PR, does not
+/// suppress this one.
+#[test]
+fn an_ac_hold_for_a_different_head_gets_its_own_notice() {
+    let (mut f, dir) = close_target_fixture();
+    f.classify
+        .insert("h1".into(), (12, "next run\tConfirm on the next real run".into()));
+    {
+        let mut issues = f.issues.borrow_mut();
+        let issue = issues.get_mut("3").unwrap();
+        issue.comments.push(
+            "<!-- champion:ac-hold pr=9 sha=OLD -->\n**Loom is holding this issue open.**".into(),
+        );
+        issue.comments.push(
+            "<!-- champion:ac-hold pr=8 sha=h0 -->\n**Loom is holding this issue open.**".into(),
+        );
+    }
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, true);
+    assert_eq!(f.comment_count("3"), 3);
+    assert!(f.issue("3").comments[2].starts_with("<!-- champion:ac-hold pr=9 sha=h1 -->"));
+    assert_eq!(f.state("3"), "open");
 }
 
 /// #13900, carried over from `test-classify-ac-verification.sh` Test 23 when
