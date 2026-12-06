@@ -1016,11 +1016,18 @@ fn a_name_and_its_email_alias_converge_in_one_batch() {
 #[test]
 #[serial_test::serial]
 fn a_fallback_only_email_cannot_join_an_acting_seats_batch() {
+    use crate::tokens_pool::{account_registry::account_inventory, paths::per_repo_accounts_file};
+
+    let workspace = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(root.path());
     let profile = root.path().join("alice");
     std::fs::create_dir(&profile).unwrap();
-    let alice = descriptor("alice", &profile.canonicalize().unwrap(), true);
+    let inventory = || account_inventory(workspace.path(), AccountProvider::Codex).unwrap();
+    let alice = inventory()
+        .into_iter()
+        .find(|a| a.id.name == "alice")
+        .unwrap();
     let email = "old@example.test";
     let mut fallback = alice.clone();
     fallback.email = Some(email.into());
@@ -1036,7 +1043,7 @@ fn a_fallback_only_email_cannot_join_an_acting_seats_batch() {
         "alice": [{"repository": URL}],
         (email): [{"repository": URL}],
     })));
-    let mut acting = [(root.path().to_path_buf(), vec![alice])];
+    let mut acting = [(workspace.path().to_path_buf(), vec![alice])];
     let mut state = ReconcileState::default();
     let pass = super::super::converge_bindings(
         &declared,
@@ -1054,7 +1061,18 @@ fn a_fallback_only_email_cannot_join_an_acting_seats_batch() {
         Some(WaitReason::AccountAbsent)
     );
 
-    acting[0].1[0].email = Some(email.into());
+    let registry = per_repo_accounts_file(workspace.path());
+    std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    std::fs::write(
+        registry,
+        json!({"version": 1, "accounts": [{
+            "provider": "codex", "name": "alice", "credential_kind": "codex_home",
+            "credential_reference": "alice", "enabled": true, "email": email
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    acting[0].1 = inventory();
     let retry = super::super::converge_bindings(
         &declared,
         &index,
