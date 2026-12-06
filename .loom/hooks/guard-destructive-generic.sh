@@ -5544,14 +5544,10 @@ dq_subst_span_text() {
 #
 # WHERE THE BODY ENDS: at the matching `)`, counting parens past quotes,
 # escapes, a nested `$( … )`, `${ … }`, backtick or substitution, and
-# arithmetic (`$(( (1) )`). NOT MODELLED, each degrading to what the first
-# scan already does with the same bytes: a `case` pattern paren
-# (`<(case $x in a) cp …;; esac)`) ends the body early, so the rest of the
-# body is read exactly as the first scan reads it; and a bare `(( x <(y) ))`
-# arithmetic command is not told apart, so its operand is spliced like a body
-# -- arithmetic text, which the scan's own `(( ))` masking (mask_gt()) keeps
-# from reading as a write. An UNTERMINATED body yields NO view at all: the
-# text is left as it was, and `bash -n` rejects the input anyway.
+# arithmetic. A case pattern terminator starts a new command segment inside
+# the same body. In a bare `(( x <(y) ))` arithmetic command, this walk can
+# splice the operand too. The scanner masks arithmetic text in mask_gt().
+# An unterminated body leaves the input unchanged.
 #
 # HEREDOCS. The walk is line-aware, the way dq_subst_spans()'s is: every
 # closed block opened from a code context (found with the masker's own
@@ -5606,12 +5602,17 @@ function psb_blank(C, a, b,   k, e) {
         if (e <= b) ob_lit("\n")
     }
 }
+# Only short, complete, unquoted words can be the grammar tokens used below.
+function psb_keyword(C, i,    j, w) {
+    for (j = i; j < i + 5 && C[j] ~ /^[a-z!{]$/; j++) w = w C[j]
+    return (C[j] == "" || C[j] ~ /^[ \t\n;|&()<>]$/) ? w : ""
+}
 # psb_view(s, depth) -- the INNER VIEW of s (the shell-comment block above):
 # s with every `<( … )` / `>( … )` body spliced out as a statement of its own.
-# The opener becomes "; " and the closer " ;", so the first command of the
-# body is the command word of its own segment. Line breaks are neither added
-# nor removed, which is what keeps the heredoc blocks where the scanner finds
-# them. A heredoc body that is data for its sink comes back BLANKED (psb_blank)
+# The body becomes a subshell group followed by a no-op for any remaining
+# arguments of the outer command. The first command in the body thus starts
+# its own segment. Keeping line breaks in place preserves heredoc boundaries.
+# A heredoc body that is data for its sink comes back BLANKED (psb_blank)
 # and one fed to a shell is walked as its own program. Returns s UNCHANGED
 # when no body was spliced, or when a spliced body never closes; PSB_SPLITS
 # counts the splices, at every depth.
@@ -5626,7 +5627,7 @@ function psb_blank(C, a, b,   k, e) {
 # Output goes through the ob_* buffer in input order; psb_view() saves and
 # restores that buffer around the nested walk of a heredoc body.
 # Per-character access is by ARRAY, never substr(str, i, 1) (#16267).
-function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx, sp, st, dep, hdn, hdd, hdsh, k, j, cur, to, trimmed, delim, closeat, body, run, popen, SQ, DQ, BT, so, sb, son, r, pcs, pw) {
+function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx, sp, st, dep, hdn, hdd, hdsh, k, j, cur, to, trimmed, delim, closeat, body, run, popen, SQ, DQ, BT, so, sb, son, r, cases, phase, pattern_depth, cmdpos, newword, key, word) {
     if (depth > 8) return s
     n = split(s, C, "")
     if (n == 0) return s
@@ -5648,7 +5649,9 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
     ob_reset()
     while (i <= n) {
         c = C[i]
+        ctx = st[sp]
         if (c == "\n") {
+            if (ctx == "c" || ctx == "p") { cmdpos[sp] = 1; newword[sp] = 1 }
             # End of a line: the heredoc blocks opened on it start HERE, one
             # body per opener, in delimiter order.
             cur = ln
@@ -5689,7 +5692,6 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             hdn = 0
             continue
         }
-        ctx = st[sp]
         nx = (i < n) ? C[i + 1] : ""
         if (ctx == "s") {
             # A backslash is an ordinary byte inside single quotes.
@@ -5709,17 +5711,11 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             if (c == "\\") { if (nx == "\n") ln++; i += 2; continue }
             if (c == DQ) { sp--; i++; continue }
             if (c == BT) { sp++; st[sp] = "b"; i++; continue }
-            if (c == "$" && nx == "(") {
-                sp++
-                dep[sp] = 0
-                if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
-                continue
-            }
-            i++
-            continue
+            # The shared command/arithmetic opener below starts a new frame.
+            if (c != "$" || nx != "(") { i++; continue }
         }
-        # ctx is u, c, a, p, b or e: shell code.
-        if (c == "\\") { if (nx == "\n") ln++; i += 2; continue }
+        # Shell code, or a substitution opener inside double quotes.
+        if (c == "\\" && nx == "\n") { ln++; i += 2; continue }
         # A comment starts at a "#" that begins a word (the mask_comment()
         # rule) and ends the line -- in code only, so the apostrophes of a
         # note cannot flip the quote state for what follows.
@@ -5728,6 +5724,52 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             while (i <= n && C[i] != "\n") i++
             continue
         }
+        # Track reserved-word positions separately in each shell program. A
+        # case reads one subject word, then "in", then patterns and arm bodies.
+        # Expansions and quoted pieces below remain parts of the current word.
+        if (ctx == "c" || ctx == "p") {
+            key = sp SUBSEP cases[sp]
+            if (c == " " || c == "\t") {
+                newword[sp] = 1
+            } else if (phase[key] == "pattern-start" && c == "(") {
+                # Optional opening paren of the first pattern, not a group.
+                phase[key] = "pattern"
+                if (ctx == "p") { ob_run(s, C, run, i); ob_lit(" "); run = i + 1 }
+                i++; continue
+            } else if ((phase[key] == "pattern" || phase[key] == "pattern-start") &&
+                       c == ")" && dep[sp] == pattern_depth[key]) {
+                phase[key] = "arm"
+                if (ctx == "p") { ob_run(s, C, run, i); ob_lit(" ; "); run = i + 1 }
+                cmdpos[sp] = 1; newword[sp] = 1
+                i++; continue
+            } else if (phase[key] == "arm" && c == ";" && (nx == ";" || nx == "&")) {
+                phase[key] = "pattern-start"
+                cmdpos[sp] = 0; newword[sp] = 1
+                i += (nx == ";" && C[i + 2] == "&") ? 3 : 2
+                continue
+            } else if (c ~ /^[;|&()]$/) {
+                cmdpos[sp] = 1; newword[sp] = 1
+            } else if (newword[sp]) {
+                word = (cmdpos[sp] || cases[sp]) ? psb_keyword(C, i) : ""
+                newword[sp] = 0
+                if (phase[key] == "subject") phase[key] = "in"
+                else if (phase[key] == "in" && word == "in") {
+                    phase[key] = "pattern-start"
+                    pattern_depth[key] = dep[sp]
+                } else if (word == "esac" && (phase[key] == "pattern-start" ||
+                           (phase[key] == "arm" && cmdpos[sp]))) {
+                    delete phase[key]
+                    delete pattern_depth[key]
+                    cases[sp]--
+                } else if (phase[key] == "pattern-start") phase[key] = "pattern"
+                else if (phase[key] != "pattern" && cmdpos[sp] && word == "case") {
+                    cases[sp]++
+                    phase[sp SUBSEP cases[sp]] = "subject"
+                }
+                cmdpos[sp] = cmdpos[sp] && word ~ /^(!|\{|if|then|elif|else|while|until|do|time)$/
+            }
+        }
+        if (c == "\\") { i += 2; continue }
         if (c == SQ) { sp++; st[sp] = "s"; i++; continue }
         if (c == DQ) { sp++; st[sp] = "d"; i++; continue }
         if (c == BT) {
@@ -5738,7 +5780,13 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             sp++
             dep[sp] = 0
             # "$((" is arithmetic, never a command.
-            if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
+            if (C[i + 2] == "(") {
+                st[sp] = "a"; i += 3
+            } else {
+                st[sp] = "c"; i += 2
+                cases[sp] = 0
+                cmdpos[sp] = newword[sp] = 1
+            }
             continue
         }
         # $-quoted word -- but not the closing "$" of "$$" (the PID).
@@ -5764,21 +5812,10 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             i += 2
             continue
         }
-        # `case`/`esac` words inside a body: a `case` pattern paren is not the
-        # body end (see "NOT MODELLED"), so a body that closes with a `case`
-        # still open is closed the way the first scan reads it.
-        if (ctx == "p" && (c == "c" || c == "e")) {
-            pv = (i > 1) ? C[i - 1] : ""
-            if (pv == " " || pv == "\t" || pv == ";" || pv == "&" || pv == "|" || pv == "(" || pv == "\n") {
-                pw = C[i] C[i + 1] C[i + 2] C[i + 3] C[i + 4]
-                if (pw == "case " || pw == "case\t") pcs[sp]++
-                else if (substr(pw, 1, 4) == "esac" && pcs[sp] > 0) pcs[sp]--
-            }
-        }
         if ((ctx == "c" || ctx == "a" || ctx == "p") && c == "(") { dep[sp]++; i++; continue }
         if (c == ")" && (ctx == "c" || ctx == "a" || ctx == "p")) {
             if (dep[sp] > 0) { dep[sp]--; i++; continue }
-            if (ctx == "p") { ob_run(s, C, run, i); ob_lit(pcs[sp] > 0 ? " ;" : " ; ) ; : "); i++; run = i; sp--; popen--; continue }
+            if (ctx == "p") { ob_run(s, C, run, i); ob_lit(" ; ) ; : "); i++; run = i; sp--; popen--; continue }
             if (ctx == "a") { sp--; i += (nx == ")") ? 2 : 1; continue }
             sp--; i++
             continue
@@ -5791,7 +5828,10 @@ function psb_view(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, nx, pv, ctx,
             pv = (i > 1) ? C[i - 1] : ""
             if (pv != "<" && (c == "<" || (pv != ">" && pv != "&"))) {
                 ob_run(s, C, run, i); ob_lit("; ( "); i += 2; run = i
-                sp++; st[sp] = "p"; dep[sp] = 0; pcs[sp] = 0; popen++; PSB_SPLITS++
+                sp++; st[sp] = "p"; dep[sp] = 0
+                cases[sp] = 0
+                cmdpos[sp] = newword[sp] = 1
+                popen++; PSB_SPLITS++
                 continue
             }
         }
@@ -12231,7 +12271,7 @@ extract_write_targets() {
     # scans above.
     procsub_inner_view "$1" || _wt_rc=$?
     if [[ -n "$_PS_INNER_VIEW" ]]; then
-        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" || _wt_rc=$?
+        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" 1 || _wt_rc=$?
     fi
     # A substitution nested inside a span the heredoc and double-quoted passes
     # above extracted (`$(echo <(cp …))` behind a double quote) is read by
@@ -12239,17 +12279,17 @@ extract_write_targets() {
     # gets the inner view too.
     procsub_inner_view "$_HD_SPAN_TEXT" || _wt_rc=$?
     if [[ -n "$_PS_INNER_VIEW" ]]; then
-        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" || _wt_rc=$?
+        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" 1 || _wt_rc=$?
     fi
     procsub_inner_view "$_DQ_SPAN_TEXT" || _wt_rc=$?
     if [[ -n "$_PS_INNER_VIEW" ]]; then
-        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" || _wt_rc=$?
+        _extract_write_targets_scan "$_PS_INNER_VIEW" "$2" 1 || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v inner_view="${3:-0}" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12425,13 +12465,23 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) {
+                    while (inner_view && changes > sw_mark[sw_depth]) {
+                        name = changed_name[changes]
+                        if (had_value[changes]) varmap[name] = old_value[changes]
+                        else delete varmap[name]
+                        changes--
+                    }
+                    curcwd = sw_stack[sw_depth--]
+                    sw_pending--
+                }
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                if (inner_view) sw_mark[sw_depth] = changes
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
@@ -12476,6 +12526,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
+                # The child inherits current bindings. Undo only its assignments
+                # on group exit, in reverse order, including newly defined names.
+                if (inner_view && sw_depth) {
+                    name = substr(assignword, 1, index(assignword, "=") - 1)
+                    changed_name[++changes] = name
+                    had_value[changes] = (name in varmap)
+                    if (had_value[changes]) old_value[changes] = varmap[name]
+                }
                 record_assign(assignword)
             }
             # A segment that was NOTHING but assignments writes nothing.

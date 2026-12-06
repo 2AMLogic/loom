@@ -239,7 +239,7 @@ ps_deny_names 'ps-body (d): in a for loop -> deny, target named' \
     'for f in a; do echo <(cp /tmp/src.txt "@MAIN@/evil.sh"); done' "$PS_MAIN/evil.sh"
 ps_deny_names 'ps-body (d): in a function body -> deny, target named' \
     'f() { echo <(cp /tmp/src.txt "@MAIN@/evil.sh"); }; f' "$PS_MAIN/evil.sh"
-ps_deny_names 'ps-body (d): a `case` pattern paren ends the body early, the cp after the inner separator is still judged -> deny, target named' \
+ps_deny_names 'ps-body (d): a `case` pattern paren starts the arm, its cp is judged -> deny, target named' \
     'X=a; echo <(case $X in a) cp /tmp/src.txt "@MAIN@/evil.sh";; esac); echo done' "$PS_MAIN/evil.sh"
 # bash does not expand the substitution when the `&&` list short-circuits;
 # the guard judges an `&&` list flat, exactly as it does `false && cp …`.
@@ -373,6 +373,23 @@ ps_deny_names 'ps-body (e4) control: a write inside the body after a cd still de
     'cat <(cd "@MAIN@" && cp /tmp/src.txt f.txt)' "$PS_MAIN/f.txt"
 ps_deny_names 'ps-body (e5) control: the outer write after the substitution still denies' \
     'cat <(echo x) > "@MAIN@/out.txt"' "$PS_MAIN/out.txt"
+
+ps_allow_wt 'a literal case argument in a filter leaves the search pattern attached to rg' \
+    'rg --ignore-file <(grep case ignore-patterns) mkdir "@MAIN@/README.md"'
+ps_allow_wt 'a literal case argument after cd leaves the outer redirection in the worktree' \
+    'cat <(cd "@MAIN@" && printf "%s\n" case study) > snapshot.txt'
+ps_allow_wt 'a case arm after cd leaves the outer redirection in the worktree' \
+    'cat <(cd "@MAIN@" && case a in a) pwd;; esac) > snapshot.txt'
+ps_allow_wt 'nested case statements and alternative patterns preserve the outer search arguments' \
+    'rg --ignore-file <(case x in (a|x) case y in y) printf vendor/;; esac;; *) :;; esac) mkdir "@MAIN@/README.md"'
+ps_allow_wt 'an esac argument in an arm preserves the case statement across arms' \
+    'cat <(cd "@MAIN@" && case x in y) printf esac;; x) pwd;; esac) > snapshot.txt'
+ps_allow_wt 'an assignment in a child leaves the caller variable available for redirection' \
+    'D="@WT@"; cat <(D=/tmp; printf "%s\n" "$D") > "$D/vars.txt"'
+ps_allow_wt 'an assignment in a child leaves the caller variable available for a later command' \
+    'D="@WT@"; cat <(D=/tmp; pwd); mkdir "$D/reports"'
+ps_allow_wt 'a sibling substitution inherits the caller variable' \
+    'D="@WT@"; diff <(D=/tmp; pwd) <(mkdir "$D/reports")'
 
 rm -rf "$PS_MAIN"
 
