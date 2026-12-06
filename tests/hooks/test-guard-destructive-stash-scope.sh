@@ -669,6 +669,106 @@ rm -rf "$CD_ST_SPACE_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- Stash-stack scope: a cd behind sudo is not the builtin (#17008) ---${NC}"
+# =========================================================================
+#
+# resolve_stash_cwd()'s segment loop strips a leading `sudo ` before it
+# classifies the command word, so the shared recognizer read `sudo cd <dir>`
+# as the bare builtin and threaded <dir> as the cwd. sudo runs an EXTERNAL
+# command and cd is not one, so the shell never leaves the directory it is
+# in. With the hook cwd at a linked worktree, `cd "<main>" >/dev/null; sudo
+# cd "<worktree>"; git stash drop` was judged against the worktree and
+# ALLOWED while real bash (5.2.21, run as `sudo -n cd`: "cd: command not
+# found") dropped the MAIN checkout's stash entry, with `pwd` still the main
+# checkout. Same strip, same fix, as the write-confinement tracker (#16998).
+#
+# The strip itself stays: `git` behind sudo runs exactly as a bare `git`
+# does, so `sudo git stash drop` is still the recovery segment. Only a cd it
+# uncovers stops moving the tracked cwd, and only a word the recognizer
+# PROVES to be cd is released -- one it cannot resolve still makes the cwd
+# unknown (fail closed, unchanged).
+
+SUDO_CD_REPO=$(make_wt_repo_linked)
+SUDO_CD_MAIN="$SUDO_CD_REPO"
+SUDO_CD_WT="$SUDO_CD_REPO/.loom/worktrees/issue-1"
+
+# --- The six reproductions. Hook cwd = the linked worktree; the command
+# cd's into the main checkout, then names the worktree behind sudo. ---
+assert_ask_reason_matches "stash-scope (#17008): 'cd MAIN >/dev/null; sudo cd <worktree>/src; git stash drop' asks citing the main checkout (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; sudo cd \"$SUDO_CD_WT/src\"; git stash drop" "MAIN checkout" "$SUDO_CD_WT"
+assert_ask_reason_matches "stash-scope (#17008): 'cd MAIN >/dev/null; sudo cd <worktree> >/dev/null; git stash drop' asks citing the main checkout (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; sudo cd \"$SUDO_CD_WT\" >/dev/null; git stash drop" "MAIN checkout" "$SUDO_CD_WT"
+assert_ask_reason_matches "stash-scope (#17008): 'cd MAIN >/dev/null; sudo cd <worktree> >/dev/null; git stash pop' asks citing the main checkout (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; sudo cd \"$SUDO_CD_WT\" >/dev/null; git stash pop" "MAIN checkout" "$SUDO_CD_WT"
+assert_ask_reason_matches "stash-scope (#17008): 'cd MAIN >/dev/null; sudo cd <worktree> >/dev/null; git stash clear' asks citing the main checkout (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; sudo cd \"$SUDO_CD_WT\" >/dev/null; git stash clear" "MAIN checkout" "$SUDO_CD_WT"
+
+# --- The six reproductions. Hook cwd = the main checkout. ---
+assert_ask_reason_matches "stash-scope (#17008): 'sudo cd <worktree>/src; git stash pop' asks citing the main checkout (hook cwd=main)" \
+    "sudo cd \"$SUDO_CD_WT/src\"; git stash pop" "MAIN checkout" "$SUDO_CD_MAIN"
+assert_ask_reason_matches "stash-scope (#17008): 'sudo cd <worktree> >/dev/null; git stash clear' asks citing the main checkout (hook cwd=main)" \
+    "sudo cd \"$SUDO_CD_WT\" >/dev/null; git stash clear" "MAIN checkout" "$SUDO_CD_MAIN"
+
+# --- The same defect in other spellings. However the cd behind sudo is
+# spelled or joined, the tracked cwd is the one the shell is really in. ---
+assert_ask_reason_matches "stash-scope (#17008): a RELATIVE 'sudo cd <worktree>/src; git stash pop' asks citing the main checkout (hook cwd=main)" \
+    "sudo cd .loom/worktrees/issue-1/src; git stash pop" "MAIN checkout" "$SUDO_CD_MAIN"
+assert_ask_reason_matches "stash-scope (#17008): '&&'-joined 'sudo cd <worktree> >/dev/null && git stash drop' asks citing the main checkout after a real cd to MAIN (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; sudo cd \"$SUDO_CD_WT\" >/dev/null && git stash drop" "MAIN checkout" "$SUDO_CD_WT"
+assert_ask_reason_matches "stash-scope (#17008): two spaces between sudo and cd are stripped the same way, so it asks citing the main checkout (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; sudo  cd \"$SUDO_CD_WT/src\"; git stash drop" "MAIN checkout" "$SUDO_CD_WT"
+
+# --- The controls keep their verdicts ---
+assert_ask_reason_matches "stash-scope (#17008 control): 'cd MAIN >/dev/null; git stash drop' still asks citing the main checkout (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; git stash drop" "MAIN checkout" "$SUDO_CD_WT"
+assert_ask_reason_matches "stash-scope (#17008 control): 'git stash drop' in the main checkout still asks citing the main checkout (hook cwd=main)" \
+    "git stash drop" "MAIN checkout" "$SUDO_CD_MAIN"
+# Verdict only. Before the fix this asked as cd-unresolved, because the scan
+# believed the shell had moved to /tmp. It still asks, now for the reason
+# that is true: the drop runs in the main checkout the REAL cd selected.
+assert_ask "stash-scope (#17008 control): 'cd MAIN >/dev/null; sudo cd /tmp; git stash drop' still asks (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_MAIN\" >/dev/null; sudo cd /tmp; git stash drop" "$SUDO_CD_WT"
+assert_allow "stash-scope (#17008 control): 'cd <worktree> >/dev/null; git stash drop' still allows -- a real cd (hook cwd=worktree)" \
+    "cd \"$SUDO_CD_WT\" >/dev/null; git stash drop" "$SUDO_CD_WT"
+
+# --- What the fix must NOT change ---
+# The `sudo ` strip is load-bearing: `sudo git stash drop` is the recovery
+# segment, so the cwd is the one at THAT segment, not the worktree that the
+# later, real cd names.
+assert_ask_reason_matches "stash-scope (#17008 control): 'sudo git stash drop; cd <worktree>' still asks citing the main checkout -- the sudo strip stays" \
+    "sudo git stash drop; cd \"$SUDO_CD_WT\"" "MAIN checkout" "$SUDO_CD_MAIN"
+# A cd behind sudo changes nothing, so from the worktree itself the operation
+# really runs there and stays ungated.
+assert_allow "stash-scope (#17008 control): 'sudo cd <worktree>/src; git stash drop' from the worktree still allows (the sudo cd is a no-op)" \
+    "sudo cd \"$SUDO_CD_WT/src\"; git stash drop" "$SUDO_CD_WT"
+# Only the bare `sudo ` prefix is ever stripped, so these already judged the
+# cwd the shell is really in, the main checkout, and keep asking.
+assert_ask_reason_matches "stash-scope (#17008 control): 'sudo -n cd <worktree>/src; git stash drop' still asks citing the main checkout (hook cwd=main)" \
+    "sudo -n cd \"$SUDO_CD_WT/src\"; git stash drop" "MAIN checkout" "$SUDO_CD_MAIN"
+assert_ask_reason_matches "stash-scope (#17008 control): '/usr/bin/sudo cd <worktree>/src; git stash drop' still asks citing the main checkout (hook cwd=main)" \
+    "/usr/bin/sudo cd \"$SUDO_CD_WT/src\"; git stash drop" "MAIN checkout" "$SUDO_CD_MAIN"
+# A word the recognizer cannot PROVE is cd is not released: an expanded
+# spelling behind sudo still makes the cwd unknown, and a recovery still
+# asks -- fail closed, exactly as before the fix.
+assert_ask_reason_matches "stash-scope (#17008 control): 'sudo \${C:-c}d <worktree>; git stash drop' from the worktree still asks as unknown-cwd (only a proven cd is released)" \
+    "sudo \${C:-c}d \"$SUDO_CD_WT\"; git stash drop" "cannot resolve statically" "$SUDO_CD_WT"
+
+# --- Worktree-collision consistency (#4821), the usual production shape.
+# With >=2 managed worktrees the same command asked before the fix too, but
+# for the collision reason, judged against the worktree the sudo cd names.
+# The pop really runs in the main checkout, so the ask now cites that. ---
+SUDO_CD_REPO2=$(make_wt_repo_two_linked)
+assert_ask_reason_matches "stash-scope (#17008): with >=2 managed worktrees, 'cd MAIN >/dev/null; sudo cd <worktree-2>; git stash pop' asks citing the main checkout, not the collision (hook cwd=worktree-1)" \
+    "cd \"$SUDO_CD_REPO2\" >/dev/null; sudo cd \"$SUDO_CD_REPO2/.loom/worktrees/issue-2\" >/dev/null; git stash pop" "MAIN checkout" "$SUDO_CD_REPO2/.loom/worktrees/issue-1"
+assert_ask_reason_matches "stash-scope (#17008 control): with >=2 managed worktrees, a REAL 'cd <worktree-2> && git stash pop' still asks with the collision reason (hook cwd=worktree-1)" \
+    "cd \"$SUDO_CD_REPO2/.loom/worktrees/issue-2\" && git stash pop" "ANOTHER builder's WIP" "$SUDO_CD_REPO2/.loom/worktrees/issue-1"
+rm -rf "$SUDO_CD_REPO2"
+
+rm -rf "$SUDO_CD_REPO"
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- Stash-stack scope: worktree-confined baseline stash via worktree.sh stash-push/stash-pop (#5217) ---${NC}"
 # =========================================================================
 #

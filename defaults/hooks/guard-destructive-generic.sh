@@ -6398,7 +6398,9 @@ resolve_stash_cwd() {
             if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
             wseg = segs[i]
             sub(/^[ \t]+/, "", wseg)
-            sub(/^sudo[ \t]+/, "", wseg)
+            # Remember whether THIS segment wore a `sudo ` prefix (#17008): the
+            # cd arm below must not take the word the strip hands it.
+            seg_sudo = sub(/^sudo[ \t]+/, "", wseg)
             sub(/^[ \t]+/, "", wseg)
             if (wseg == "") continue
             # Quote-aware whitespace masking (#6552, same technique as
@@ -6432,6 +6434,21 @@ resolve_stash_cwd() {
             # quoted cd argument with a space stays ONE word (#6552).
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(wseg)
             if (cdk == "unknown") { curcwd = UNK; continue }
+            # A cd that the sudo strip above uncovered is not the builtin
+            # (#17008). sudo runs an EXTERNAL command and cd is not one, so
+            # the shell stays in the directory it is really in and the stash
+            # op after it runs THERE. Threading the argument as the new cwd
+            # judged that op against a directory the shell never entered:
+            # from a worktree cwd, `cd <main> >/dev/null; sudo cd <worktree>;
+            # git stash drop` allowed while real bash dropped an entry of the
+            # main checkout stash stack. The segment now keeps the cwd it
+            # started with. The strip itself stays -- `git` behind sudo runs
+            # exactly as a bare `git` does, so `sudo git stash drop` is still
+            # the recovery segment below. Only the word the recognizer
+            # PROVES to be cd is released: one it cannot resolve still makes
+            # the cwd unknown, as before (fail closed). Same fix as the
+            # write-confinement scan (#16998).
+            if (seg_sudo && cdk == "cd") cdk = ""
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
                 if (cdtok != "" && cdtok != "-") {
