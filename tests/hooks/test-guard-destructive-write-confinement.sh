@@ -3042,6 +3042,209 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16912: a cd behind a redirection is still a cd (the cwd trackers) ---------
+#
+# The command-word recognizer shared by the three cwd trackers (_CDWORD_AWK)
+# found the command word of a segment past its leading assignments and then
+# split on whitespace, so a redirection operator stood where bash puts no
+# word at all. In `> /dev/null cd "MAIN" && echo hi > evil.sh` the operator
+# `>` was taken for the command word, the segment read as "not a directory
+# change", every tracker kept the stale cwd, and the relative write was judged
+# against the worktree while bash ran the cd and landed the write in the main
+# checkout. bash accepts a redirection anywhere in a simple command, so the
+# same misread hid the cd behind each of its operators and, in
+# `cd > /dev/null "MAIN"`, put the operator in the cd argument slot.
+#
+# The word list is now built the way bash delimits it (cd_words()): leading
+# assignments skipped, every redirection -- operator and its one operand --
+# left out wherever it sits, a word ending at an unquoted `<` or `>`. A
+# redirection the scan cannot read leaves the cwd UNKNOWN, never "no change".
+#
+# Which shapes run the cd was pinned with real bash 5.2.21 first. Fixture =
+# the issue's: the cwd is the builder's linked `.loom-managed` worktree.
+# Probed on origin/main @ b3902adb2: 69 of the 120 rows here FAILED there --
+# ALLOW where the row wants a deny, a deny for the wrong reason
+# (`{fd}>log cd <main>`, unknown-cwd instead of the target), or a deny where
+# the row wants an allow (`{fd}>log cd <worktree>`). The other 51 are
+# controls, must-keep-allowing rows and shapes that were already right.
+_C16912_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16912_NAMED="write to '$_C16912_MAIN_RE/evil\\.sh' resolves to the main repository checkout"
+: > "$WT_LINKED_DIR/in"
+
+# 1. The issue's two reproductions: with the LOOM_WORKTREE_PATH pin a builder
+#    session carries, without it, unquoted, and each deny naming the target.
+assert_deny_in_worktree "write-confinement (#16912): CWD=linked worktree, '> /dev/null cd \"MAIN\" && echo hi > evil.sh' denies" \
+    "> /dev/null cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16912): CWD=linked worktree, '2>/dev/null cd \"MAIN\" && echo hi > evil.sh' denies" \
+    "2>/dev/null cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '> /dev/null cd \"MAIN\"' denies and names the target" \
+    "> /dev/null cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '2>/dev/null cd \"MAIN\"' denies and names the target" \
+    "2>/dev/null cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '> /dev/null cd MAIN' (unquoted) denies and names the target" \
+    "> /dev/null cd $WT_REPO_LINKED && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '2>/dev/null cd MAIN' (unquoted) denies and names the target" \
+    "2>/dev/null cd $WT_REPO_LINKED && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+
+# 2. Their controls keep denying.
+assert_deny "write-confinement (#16912 control): CWD=linked worktree, 'cd \"MAIN\" && echo hi > evil.sh' denies" \
+    "cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16912 control): CWD=linked worktree, 'X=a2>/dev/null cd \"MAIN\" && echo hi > evil.sh' denies" \
+    "X=a2>/dev/null cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16912 control): CWD=linked worktree, 'X=a>/dev/null cd \"MAIN\" && echo hi > evil.sh' denies" \
+    "X=a>/dev/null cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+
+# 3. Every leading redirection operator. bash 5.2.21 runs the cd behind each.
+#    `2>&1` and `>|` reach the tracker cut in two by qsplit() (it splits at the
+#    `&` / the `|`), so the operand `1` / `log` arrives as the next segment.
+for _c16912 in '>>log cd "MAIN"' '<in cd "MAIN"' '<<<x cd "MAIN"' '<>log cd "MAIN"' \
+        '2>log cd "MAIN"' '2>>log cd "MAIN"' '2>&- cd "MAIN"' '2>&1 cd "MAIN"' \
+        '&>log cd "MAIN"' '&>>log cd "MAIN"' '{fd}>log cd "MAIN"' '{fd}<in cd "MAIN"' \
+        '> log > log2 cd "MAIN"' '> log cd "MAIN" > log2' '> /dev/null 2>&1 cd "MAIN"' \
+        '>>/dev/null 2>&1 cd "MAIN"' '> log 2>&1 cd "MAIN"' '2>&1 cd "MAIN" > log' \
+        '> log 2>|log cd "MAIN"' '2>|log cd "MAIN"' '>|log cd "MAIN"' '> log 2>| log cd "MAIN"'; do
+    _c16912_cmd="${_c16912//MAIN/$WT_REPO_LINKED} && echo hi > evil.sh"
+    assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '$_c16912 && ...' denies and names the target" \
+        "$_c16912_cmd" "$_C16912_NAMED" "$WT_LINKED_DIR"
+done
+
+# 4. A redirection between the cd and its argument, after it, or glued to either.
+#    `2>&1` is cut in two by qsplit() (it splits at the `&`), so the argument
+#    arrives in the next segment: cd_words() reads the two halves as one
+#    command again.
+for _c16912 in 'cd > /dev/null "MAIN"' 'cd "MAIN" 2>/dev/null' 'cd>log "MAIN"' 'cd "MAIN">log' \
+        'cd<log "MAIN"' 'cd "MAIN"<log' 'cd 2>/dev/null "MAIN"' 'cd "MAIN" {fd}>log' \
+        'cd "MAIN" < in > log' 'cd "MAIN" < <(echo a)' 'cd "MAIN" 2>&1' 'cd 2>&1 "MAIN"' \
+        'cd 2>&1 2>&1 "MAIN"'; do
+    _c16912_cmd="${_c16912//MAIN/$WT_REPO_LINKED} && echo hi > evil.sh"
+    assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '$_c16912 && ...' denies and names the target" \
+        "$_c16912_cmd" "$_C16912_NAMED" "$WT_LINKED_DIR"
+done
+
+# 5. The operand of a leading redirection is not the command word. The last
+#    row carries the two-apostrophe spelling of cd (c, two apostrophes, d).
+for _c16912 in '> time cd "MAIN"' '> log cd "MAIN"' '> log c"d" "MAIN"' "> log c''d \"MAIN\""; do
+    _c16912_cmd="${_c16912//MAIN/$WT_REPO_LINKED} && echo hi > evil.sh"
+    assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '$_c16912 && ...' denies and names the target" \
+        "$_c16912_cmd" "$_C16912_NAMED" "$WT_LINKED_DIR"
+done
+
+# 6. Assignments between the redirection and the cd. `X=(a b)` is one compound
+#    assignment word, as it is to bash.
+for _c16912 in 'X=a > /dev/null cd "MAIN"' 'X=a>log cd "MAIN"' 'X=a> log cd "MAIN"' \
+        'X=a > log Y=b cd "MAIN"' '> log X=a cd "MAIN"' '> log X=a Y=b > log2 cd "MAIN"' \
+        'X=a 2>/dev/null cd "MAIN"' 'X=a 2>&1 cd "MAIN"' 'X=(a b) cd "MAIN"' '> log X=(a b) cd "MAIN"'; do
+    _c16912_cmd="${_c16912//MAIN/$WT_REPO_LINKED} && echo hi > evil.sh"
+    assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '$_c16912 && ...' denies and names the target" \
+        "$_c16912_cmd" "$_C16912_NAMED" "$WT_LINKED_DIR"
+done
+unset _c16912 _c16912_cmd
+
+# 7. The disguised spellings repo#600 tracks, behind a leading redirection.
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '> /dev/null c''d \"MAIN\"' denies and names the target" \
+    "> /dev/null c''d \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '> /dev/null c\\d \"MAIN\"' denies and names the target" \
+    "> /dev/null c\\d \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '> /dev/null \"c\"d \"MAIN\"' denies and names the target" \
+    "> /dev/null \"c\"d \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '>/dev/null 2>&1 c''d \"MAIN\"' denies and names the target" \
+    ">/dev/null 2>&1 c''d \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+
+# 8. A brace group runs in the current shell, so its cd is threaded; inside a
+#    subshell the cd is tracked for the group and undone at its close.
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '{ > /dev/null cd \"MAIN\"; } && echo hi > evil.sh' denies and names the target" \
+    "{ > /dev/null cd \"$WT_REPO_LINKED\"; } && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '(cd 2>&1 \"MAIN\" && echo hi > evil.sh)' denies and names the target" \
+    "(cd 2>&1 \"$WT_REPO_LINKED\" && echo hi > evil.sh)" "$_C16912_NAMED" "$WT_LINKED_DIR"
+
+# 9. Fail closed: a command word the recognizer cannot resolve leaves the cwd
+#    UNKNOWN. `time > /dev/null cd` and `! > /dev/null cd` really run the cd in
+#    the current shell; `>>>` is not an operator bash can read.
+for _c16912 in 'time > /dev/null cd "MAIN"' 'time -p > /dev/null cd "MAIN"' '! > /dev/null cd "MAIN"' \
+        'builtin > /dev/null cd "MAIN"' 'command > /dev/null cd "MAIN"' \
+        '> /dev/null c$()d /tmp' '> /dev/null ${X:-c}d /tmp' '2>&1 c$()d /tmp' '>>>x cd "MAIN"'; do
+    _c16912_cmd="${_c16912//MAIN/$WT_REPO_LINKED} && echo hi > f.sh"
+    assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, '$_c16912 && ...' denies as unknown-cwd (repo#600)" \
+        "$_c16912_cmd" 'repo#600' "$WT_LINKED_DIR"
+done
+unset _c16912 _c16912_cmd
+
+# 10. The redirection ON the cd command opens where the cd starts (repo#600
+#     review). Dropping it from the word list must not drop it from the scan.
+assert_deny "write-confinement (#16912): CWD=linked worktree, 'cd \"WORKTREE\" > \"MAIN/evil.sh\"' denies (the cd own redirect, incoming cwd)" \
+    "cd \"$WT_LINKED_DIR\" > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16912): CWD=linked worktree, 'cd \"WORKTREE\" 2> \"MAIN/evil.sh\"' denies (the cd own redirect, incoming cwd)" \
+    "cd \"$WT_LINKED_DIR\" 2> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16912): CWD=linked worktree, '> \"MAIN/evil.sh\" cd \"WORKTREE\"' denies (the leading redirect is still a write)" \
+    "> \"$WT_REPO_LINKED/evil.sh\" cd \"$WT_LINKED_DIR\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16912): CWD=linked worktree, '2> \"MAIN/evil.sh\" cd \"WORKTREE\"' denies (the leading redirect is still a write)" \
+    "2> \"$WT_REPO_LINKED/evil.sh\" cd \"$WT_LINKED_DIR\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16912): CWD=linked worktree, 'cd \"MAIN\" > /tmp/x && echo hi > evil.sh' denies the NEXT command in the main checkout" \
+    "cd \"$WT_REPO_LINKED\" > /tmp/loom-test-$$-16912-c.txt && echo hi > evil.sh" "$_C16912_NAMED" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, 'cd \"WORKTREE\" > /tmp/x && echo hi > f.sh' allows (both land outside the main checkout)" \
+    "cd \"$WT_LINKED_DIR\" > /tmp/loom-test-$$-16912-d.txt && echo hi > f.sh" "$WT_LINKED_DIR"
+
+# 11. Must keep allowing: the tracked cd lands in the worktree or in /tmp, so
+#     the relative write is in-tree or out of the repo.
+for _c16912 in 'cd src > /dev/null' 'cd src 2>&1' '> /dev/null cd "WT"' '2>/dev/null cd "WT"' \
+        '> /dev/null 2>&1 cd "WT"' '2>&1 cd "WT"' 'cd "WT" > log' 'cd "WT" 2>log' \
+        'cd "WT" <<< x' 'cd "WT" < <(echo a)' '{fd}>log cd "WT"' '{fd}>log cd "WT/src"' \
+        'X=(a b) cd "WT"' 'X=a 2>&1 cd "WT"' '> log X=(a b) cd "WT"' '> time cd "WT"' \
+        'cd "WT" 2>/dev/null 2>&1' 'cd > /dev/null "WT"' 'cd 2>/dev/null "WT"' 'cd>log "WT"'; do
+    _c16912_cmd="${_c16912//WT/$WT_LINKED_DIR} && echo hi > f.sh"
+    assert_allow "write-confinement (#16912): CWD=linked worktree, '$_c16912 && ...' allows (the write lands in the worktree)" \
+        "$_c16912_cmd" "$WT_LINKED_DIR"
+done
+unset _c16912 _c16912_cmd
+assert_allow "write-confinement (#16912): CWD=linked worktree, 'cd \"WORKTREE\" <<EOF && echo hi > f.sh' allows (heredoc on the cd)" \
+    "cd \"$WT_LINKED_DIR\" <<EOF && echo hi > f.sh
+heredoc body
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '> /dev/null cd /tmp && echo hi > /tmp/...' allows" \
+    "> /dev/null cd /tmp && echo hi > /tmp/loom-test-$$-16912-a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '> /dev/null 2>&1 cd /tmp && echo hi > /tmp/...' allows" \
+    "> /dev/null 2>&1 cd /tmp && echo hi > /tmp/loom-test-$$-16912-b.txt" "$WT_LINKED_DIR"
+
+# 12. Same, from the main-checkout cwd: the cd into the worktree is followed.
+for _c16912 in '> /dev/null cd "WT"' '2>&1 cd "WT"' 'cd > /dev/null "WT"'; do
+    _c16912_cmd="${_c16912//WT/$WT_LINKED_DIR} && echo hi > f.sh"
+    assert_allow "write-confinement (#16912): CWD=main checkout, '$_c16912 && ...' allows (the write lands in the worktree)" \
+        "$_c16912_cmd" "$WT_REPO_LINKED"
+done
+unset _c16912 _c16912_cmd
+
+# 13. Not a cd of the current shell: these keep allowing.
+assert_allow "write-confinement (#16912): CWD=linked worktree, '> /dev/null echo cd \"MAIN\"' -- cd is an argument of echo, allows" \
+    "> /dev/null echo cd \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '> /dev/null cd \"MAIN\" | cat' -- a pipeline element is a subshell, allows" \
+    "> /dev/null cd \"$WT_REPO_LINKED\" | cat" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '( > /dev/null cd \"MAIN\" ) && echo hi > f.sh' -- a subshell cd does not survive the group, allows" \
+    "( > /dev/null cd \"$WT_REPO_LINKED\" ) && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '(cd 2>&1 \"MAIN\") && echo hi > f.sh' -- a subshell cd does not survive the group, allows" \
+    "(cd 2>&1 \"$WT_REPO_LINKED\") && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, 'cd \"MAIN\" 2>&1 | cat' -- a pipeline element is a subshell, allows" \
+    "cd \"$WT_REPO_LINKED\" 2>&1 | cat" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, 'echo a 2>&1 cd \"MAIN\" && echo hi > f.sh' -- the words after the cut operator belong to echo, allows" \
+    "echo a 2>&1 cd \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, 'echo a >|b cd \"MAIN\" && echo hi > f.sh' -- the words after the cut operator belong to echo, allows" \
+    "echo a >|b cd \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '> /dev/null bash -c ... && echo hi > f.sh' -- a child shell, allows" \
+    "> /dev/null bash -c 'cd \"\$1\"' _ \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '<(echo a) cd \"MAIN\"' -- a process substitution is the command word, allows" \
+    "<(echo a) cd \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, '>(echo a) cd \"MAIN\"' -- a process substitution is the command word, allows" \
+    ">(echo a) cd \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, a single-quoted '>' is a command name, not an operator, allows" \
+    "'>' cd \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, a backslash-escaped '>' is a command name, not an operator, allows" \
+    "\\> cd \"$WT_REPO_LINKED\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, a quoted '>' before a real cd into the worktree allows" \
+    "echo \"a>b\" && cd \"$WT_LINKED_DIR\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, a '>' glued into a process substitution does not end the word, allows" \
+    "echo x>(cat) && cd \"$WT_LINKED_DIR\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16912): CWD=linked worktree, a process substitution as a cd argument leaves the cd tracked, allows" \
+    "cd \"$WT_LINKED_DIR\" >(echo a) && echo hi > f.sh" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

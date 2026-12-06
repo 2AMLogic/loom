@@ -592,6 +592,29 @@ assert_ask_reason_matches "stash-scope (#5372): unbalanced leading single-quote 
 assert_ask_reason_matches "stash-scope (#5372): cd quoted main root then stash pop still asks (hook cwd=worktree)" \
     "cd '$CD_ST_REPO' && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
 
+# #16912: resolve_stash_cwd() reads the cd word through the recognizer the
+# write-confinement tracker uses (_CDWORD_AWK). It found that word with a
+# whitespace split, so the operator of a leading redirection stood in the
+# command position and the cd behind it was not tracked: a stash op behind
+# `> /dev/null cd <main>` was judged against the hook cwd and ALLOWED, and one
+# behind `> /dev/null cd <worktree>` asked as if it ran in the main checkout.
+# Verdicts probed on origin/main @ b3902adb2: the `> /dev/null` and
+# `2>/dev/null` ask rows ALLOWED there, the allow rows asked, and
+# `cd > /dev/null <main>` asked for an unresolved cd target.
+assert_ask_reason_matches "stash-scope (#16912): cd into main root behind a leading redirection then stash pop still asks (hook cwd=worktree)" \
+    "> /dev/null cd $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+assert_ask_reason_matches "stash-scope (#16912): '2>/dev/null cd <main> && git stash drop' still asks (hook cwd=worktree)" \
+    "2>/dev/null cd $CD_ST_REPO && git stash drop" "MAIN checkout" "$CD_ST_WT_DIR"
+# A reason row: an untracked cd asked for an unresolved cd target before.
+assert_ask_reason_matches "stash-scope (#16912): 'cd > /dev/null <main> && git stash pop' asks with the MAIN-checkout reason (the cd is tracked)" \
+    "cd > /dev/null $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+assert_ask_reason_matches "stash-scope (#16912): a cd behind 'time > /dev/null' is a cwd the guard cannot resolve statically -- asks (unknown-cwd)" \
+    "time > /dev/null cd $CD_ST_REPO && git stash drop" "cannot resolve statically" "$CD_ST_WT_DIR"
+assert_allow "stash-scope (#16912): cd into worktree behind a leading redirection then stash pop allows (hook cwd=main root)" \
+    "> /dev/null cd $CD_ST_WT_DIR && git stash pop" "$CD_ST_REPO"
+assert_allow "stash-scope (#16912): 'cd > /dev/null <worktree> && git stash drop' allows (hook cwd=main root)" \
+    "cd > /dev/null $CD_ST_WT_DIR && git stash drop" "$CD_ST_REPO"
+
 rm -rf "$CD_ST_REPO"
 
 # Worktree-collision (#4821) consistency: the SAME cd-threaded
