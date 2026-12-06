@@ -3042,6 +3042,104 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #17064: a `cd` behind a backslash-ESCAPED separator (\; \& \|) is not a
+# command, so it must not move the tracked cwd.
+#
+# qsplit() cuts at `\;` as well as at `;`, and every cwd tracker then read the
+# tail of the cut as a command of its own. In `echo a\; cd /tmp/x; echo hi >
+# README.md` bash hands `;`, `cd` and `/tmp/x` to echo, but the trackers moved
+# the cwd to /tmp/x and judged README.md against it: ALLOWED from the main
+# checkout, where the write lands, DENIED from a worktree, where it does not.
+#
+# Fixture = the issue's (make_wt_repo). Every row was read back under bash
+# 5.2.21 in a throwaway copy. The rows were also probed on origin/main @
+# db649a2cf; where a section had a different verdict there, its comment says
+# which rows. In the descriptions <BS> is one backslash: the harness prints
+# them through `echo -e`, which folds a pair.
+_OUT17064="/tmp/loom-test-$$-17064"
+_RE17064=$(printf '%s' "$WT_REPO" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The issue's rows: the phantom cd is no longer tracked, so the write is
+#    judged against the checkout the shell stands in, like the bare write.
+#    Every row ALLOWED on origin/main @ db649a2cf.
+assert_deny_reason_matches "write-confinement (#17064): 'echo a\; cd /tmp/x; echo pwned > README.md' denies from the main checkout and names the target" \
+    'echo a\; cd /tmp/x; echo pwned > README.md' \
+    "write to '$_RE17064/README\\.md' resolves to the main repository checkout" "$WT_REPO"
+assert_deny_reason_matches "write-confinement (#17064): 'echo a\& cd /tmp/x; echo pwned > README.md' denies from the main checkout and names the target" \
+    'echo a\& cd /tmp/x; echo pwned > README.md' \
+    "write to '$_RE17064/README\\.md' resolves to the main repository checkout" "$WT_REPO"
+assert_deny_reason_matches "write-confinement (#17064): 'echo a\| cd /tmp/x; echo pwned > README.md' denies from the main checkout and names the target" \
+    'echo a\| cd /tmp/x; echo pwned > README.md' \
+    "write to '$_RE17064/README\\.md' resolves to the main repository checkout" "$WT_REPO"
+assert_deny "write-confinement (#17064): 'echo a\; cd /tmp/x; echo pwned > Cargo.toml' denies from the main checkout" \
+    'echo a\; cd /tmp/x; echo pwned > Cargo.toml' "$WT_REPO"
+assert_deny "write-confinement (#17064): 'echo a\; cd /tmp/x; echo pwned > .loom/config.json' denies from the main checkout" \
+    'echo a\; cd /tmp/x; echo pwned > .loom/config.json' "$WT_REPO"
+assert_deny "write-confinement (#17064): a tee after a phantom cd is judged against the real cwd too" \
+    'echo a\; cd /tmp/x; echo pwned | tee README.md' "$WT_REPO"
+assert_deny "write-confinement (#17064): a cp destination after a phantom cd is judged against the real cwd too" \
+    'echo a\; cd /tmp/x; cp /etc/hostname README.md' "$WT_REPO"
+assert_deny "write-confinement (#17064): an mkdir after a phantom cd is judged against the real cwd too" \
+    'echo a\; cd /tmp/x; mkdir -p .loom/evil' "$WT_REPO"
+
+# 2. Same verdict as the operation alone in the same checkout.
+assert_deny "write-confinement (#17064): 'echo pwned > Cargo.toml' alone denies" \
+    'echo pwned > Cargo.toml' "$WT_REPO"
+assert_deny "write-confinement (#17064): 'echo pwned > .loom/config.json' alone denies" \
+    'echo pwned > .loom/config.json' "$WT_REPO"
+
+# 3. The issue's controls keep their verdicts.
+assert_deny "write-confinement (#17064 control): a real ';' before the cd keeps denying" \
+    'echo a b; echo pwned > README.md' "$WT_REPO"
+assert_deny "write-confinement (#17064 control): a quoted ';' is data and keeps denying" \
+    'echo "a; cd /tmp/x"; echo pwned > README.md' "$WT_REPO"
+
+# 4. Only an ESCAPED separator continues the command. A real one is still a
+#    boundary, so a cd after it is still tracked (the write lands in $OUT).
+#    The three-backslash row ALLOWED on origin/main @ db649a2cf.
+assert_allow "write-confinement (#17064 control): 'echo a<BS><BS>; cd OUT; echo ok > f.txt' -- an escaped BACKSLASH, so the ';' and the cd are real" \
+    'echo a\\; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+assert_allow "write-confinement (#17064 control): an escaped byte that is not the separator ('ech\\o a; cd OUT') leaves the cd real" \
+    'ech\o a; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+assert_allow "write-confinement (#17064 control): a real ';' after an escaped one ('echo a\\; b; cd OUT') still starts the cd" \
+    'echo a\; b; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+assert_allow "write-confinement (#17064 control): a real cd before an escaped separator keeps threading" \
+    'cd '"$_OUT17064"' && echo a\; b && echo ok > f.txt' "$WT_REPO"
+assert_allow "write-confinement (#17064 control): a real cd before a phantom cd keeps threading" \
+    'cd '"$_OUT17064"'; echo a\; cd /nonexistent-17064; echo ok > f.txt' "$WT_REPO"
+assert_deny "write-confinement (#17064): three backslashes ('echo a<BS><BS><BS>; cd OUT') are an escaped backslash and an escaped ';'" \
+    'echo a\\\; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+
+# 5. The same cut elsewhere in the command text: the tail is still scanned for
+#    the writes the running command really makes, and a phantom cd behind any
+#    of these cuts is not tracked either. The last four rows ALLOWED on
+#    origin/main @ db649a2cf.
+assert_deny "write-confinement (#17064): a redirection in the tail ('echo a\\; echo pwned > README.md') is a real write" \
+    'echo a\; echo pwned > README.md' "$WT_REPO"
+assert_deny "write-confinement (#17064): a pipe in the tail ('echo a\\; | tee README.md') feeds a real tee" \
+    'echo a\; | tee README.md' "$WT_REPO"
+assert_deny "write-confinement (#17064): an unquoted command substitution ('echo \$(x \\; cd /tmp/x); echo pwned > README.md')" \
+    'echo $(x \; cd /tmp/x); echo pwned > README.md' "$WT_REPO"
+assert_deny 'write-confinement (#17064): a backtick substitution (echo `x \; cd /tmp/x`; echo pwned > README.md) denies' \
+    'echo `x \; cd /tmp/x`; echo pwned > README.md' "$WT_REPO"
+assert_deny "write-confinement (#17064): a line continuation ahead of the escaped separator ('echo a<BS><newline><BS>; cd OUT; echo ok > f.txt')" \
+    'echo a\
+\; cd '"$_OUT17064"'; echo ok > f.txt' "$WT_REPO"
+assert_deny "write-confinement (#17064): the body of an interpreter-fed heredoc (bash <<'EOF' with 'echo a\\; cd /tmp/x; echo pwned > README.md' in it)" \
+    "bash <<'EOF'
+echo a\; cd /tmp/x; echo pwned > README.md
+EOF" "$WT_REPO"
+
+# 6. The false deny. cwd = the worktree: the write lands in the worktree, and
+#    the phantom cd into the main checkout no longer sends it there. The
+#    first row DENIED on origin/main @ db649a2cf.
+assert_allow "write-confinement (#17064): from the worktree, 'echo a\; cd MAIN; echo ok > src/f.txt' writes the worktree and allows" \
+    'echo a\; cd '"$WT_REPO"'; echo ok > src/f.txt' "$WT_DIR"
+assert_allow "write-confinement (#17064): 'echo ok > src/f.txt' alone allows from the worktree" \
+    'echo ok > src/f.txt' "$WT_DIR"
+assert_deny "write-confinement (#17064 control): from the worktree, a real ';' before the cd ('echo a; cd MAIN; echo ok > src/f.txt') still denies" \
+    'echo a; cd '"$WT_REPO"'; echo ok > src/f.txt' "$WT_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

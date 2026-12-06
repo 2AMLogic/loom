@@ -2140,7 +2140,14 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # closing quote (#8166) -- and for nothing else. One consequence remains:
 #   * An escaped separator (`\;`, `\|`, `\&`) is still split on, though the
 #     real shell treats it as a literal character. Over-splitting yields MORE
-#     command words to check -- fail-closed, at worst a false positive.
+#     command words to check -- fail-closed for a scan keyed on a command
+#     word, at worst a false positive. It is NOT fail-closed for a scan that
+#     tracks cwd: the tail of the cut is the middle of the PREVIOUS command,
+#     and reading its first word as a command tracked a cd that never ran and
+#     judged the next write against a directory the shell never entered
+#     (fail-OPEN, #17064). The cwd trackers mark that boundary as a
+#     continuation instead (esc_sep_flags(), _CDWORD_AWK); every qsplit_op
+#     reader keeps the plain operator and its fail-closed read.
 # Do not restate this as "harmless": state the direction.
 #
 # Shared as a single awk source string so the three parsers cannot drift.
@@ -2826,11 +2833,41 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
     ob_run(s, C, run, n + 1)
     return ob_done()
 }
+# esc_sep_flags(buf, contseg) -- set contseg[k] = 1 when the newline before
+# segment k of buf replaced a BACKSLASH-ESCAPED separator (\; \& \|), which
+# qsplit() still cuts on (its KNOWN LIMITATION). That tail is the middle of
+# the PREVIOUS command word list, the same fact nl_cont_flags() records for
+# the tail of a multi-line quoted argument: `echo a\; cd /tmp/x; echo hi > f`
+# runs no cd, and classifying the tail as one judged the write against /tmp/x
+# while it landed in the checkout the shell stood in (#17064, fail-open from
+# the main checkout, a false deny from a worktree). qsplit() keeps every other
+# byte, so the escaping backslash still sits right before the newline: an ODD
+# backslash run is an escaped separator, an EVEN run is an escaped backslash
+# and a real separator (`a\\; cd x` does change directory and stays tracked).
+# Nothing else puts a backslash there: a real newline after an odd run is a
+# line continuation, which qsplit() emits as no boundary at all, and a quoted
+# newline after one is already marked by nl_cont_flags(). Inside a legacy
+# backtick span bash folds the run once more, so the count can read
+# differently there; that span is a child shell either way, so an odd run is
+# still safe to leave untracked.
+# Skipped unless a backslash directly precedes a newline, so the common
+# command pays one index().
+function esc_sep_flags(buf, contseg,   n, C, i, k, bs) {
+    if (index(buf, "\\\n") == 0) return
+    n = split(buf, C, "")
+    k = 1; bs = 0
+    for (i = 1; i <= n; i++) {
+        if (C[i] == "\\") { bs++; continue }
+        if (C[i] == "\n") { k++; if (bs % 2 == 1) contseg[k] = 1 }
+        bs = 0
+    }
+}
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
 function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
     buf = qsplit(s, 0, 1)
     nl_cont_flags(buf, contseg)
+    esc_sep_flags(buf, contseg)
     if (!index(s, "[[") && !index(s, "((")) return buf
     words = cwd_word_list_re()
     n = split(buf, a, "\n")
