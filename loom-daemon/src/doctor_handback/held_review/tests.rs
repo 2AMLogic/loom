@@ -156,6 +156,53 @@ fn retry_after_the_queue_add_uses_the_same_intent_and_never_acts_with_a_peer() {
 }
 
 #[test]
+fn pending_ratification_handoff_keeps_the_approved_head_for_doctor_and_recovery() {
+    for mode in [Mode::Doctor, Mode::Recover] {
+        let mut forge = Fixture::new(HoldKind::Ratification);
+        let hold = champion_hold::ratification::HOLD_MARKER;
+        forge.trusted[1]["body"] = json!(format!(
+            "{hold}\n<!-- champion:hold-state head={A} -->\n<!-- champion:ratification-doctor-pending -->"
+        ));
+        if mode == Mode::Recover {
+            // Recovery resumes the intent recorded before the live Doctor stopped.
+            forge.idle = false;
+            assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
+            assert_eq!(forge.writes, ["intent"]);
+            forge.idle = true;
+            forge.owner = false;
+            forge.labels.retain(|label| label != CLAIM);
+        }
+        assert_eq!(route(&mut forge, mode, B), Outcome::Requeued, "{mode:?}");
+        assert_eq!(forge.confirmed, [B]);
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+    }
+}
+
+#[test]
+fn recovery_honors_the_recorded_repair_after_a_late_key_review() {
+    for kind in [
+        HoldKind::CriticalFile,
+        HoldKind::MergeRisk,
+        HoldKind::Ratification,
+    ] {
+        let mut forge = Fixture::new(kind);
+        // Interrupt just after Doctor records its verified A-to-B handback.
+        forge.idle = false;
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
+        assert_eq!(forge.writes, ["intent"]);
+        forge.trusted.push(json!({"id":4,"body":format!(
+            "<!-- RATIFY-KEY: market verdict=competitive block=o/r#7 sha={A} reviewer=market date=2026-12-03 -->"
+        )}));
+        forge.idle = true;
+        forge.owner = false;
+        forge.labels.retain(|label| label != CLAIM);
+        assert_eq!(route(&mut forge, Mode::Recover, B), Outcome::Requeued, "{kind:?}");
+        assert_eq!(forge.confirmed, [B]);
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+    }
+}
+
+#[test]
 fn blocked_approval_with_no_exact_intent_is_never_recovered() {
     let mut forge = Fixture::new(HoldKind::CriticalFile);
     forge.owner = false;

@@ -49,12 +49,11 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
             include_str!("../../../defaults/docs/native-sweep.md").to_string(),
         )
     } else {
-        let installed = root.join(".loom/roles").join(format!("{canonical}.md"));
-        let path = if installed.is_file() {
-            installed
-        } else {
-            root.join("defaults/roles").join(format!("{canonical}.md"))
-        };
+        let file = format!("{canonical}.md");
+        let path = crate::runtime_admission::role_file_candidates(root, &file)
+            .into_iter()
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| root.join("defaults/roles").join(file));
         let text = std::fs::read_to_string(&path).map_err(|e| {
             LaunchError::config(format!("cannot read role instructions {}: {e}", path.display()))
         })?;
@@ -129,6 +128,26 @@ mod tests {
         );
         assert_eq!(role_invocation("/loom:builder"), Some(("builder", "")));
         assert_eq!(role_invocation("plain text prompt"), None);
+    }
+
+    #[test]
+    fn native_prompt_prefers_project_role_with_or_without_a_managed_copy() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let expand_builder = || expand(root, "/loom:builder 42").unwrap();
+        for (dir, text) in [
+            ("defaults/roles", "defaults"),
+            (".loom/roles", "managed"),
+            (".loom-project/roles", "project"),
+        ] {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("builder.md");
+            std::fs::write(&path, format!("{text} prompt $ARGUMENTS")).unwrap();
+            assert!(expand_builder().contains(&format!("\n{text} prompt 42\n")));
+        }
+        std::fs::remove_file(root.join(".loom/roles/builder.md")).unwrap();
+        assert!(expand_builder().contains("\nproject prompt 42\n"));
     }
 
     #[test]
