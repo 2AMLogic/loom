@@ -121,22 +121,26 @@ TRACKED_DESC=(
 )
 EXPECTED_COUNT=${#TRACKED[@]}
 
-FIXTURES=()
+FIXTURE_ROOT=""
 cleanup() {
-    local d
-    for d in ${FIXTURES[@]+"${FIXTURES[@]}"}; do
-        rm -rf -- "$d"
-    done
+    if [[ -n "$FIXTURE_ROOT" ]]; then
+        rm -rf -- "$FIXTURE_ROOT"
+    fi
 }
 trap cleanup EXIT
 
+FIXTURE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/loom-vnewline-suite.XXXXXX") || exit 1
+if [[ ! -d "$FIXTURE_ROOT" || ! -w "$FIXTURE_ROOT" || ! -x "$FIXTURE_ROOT" ]]; then
+    printf 'ERROR: could not allocate the fixture root directory (%s)\n' "${TMPDIR:-/tmp}" >&2
+    exit 1
+fi
+
 allocate_fixture() {
-    local template="${TMPDIR:-/tmp}/$1.XXXXXX" dir
+    local template="$FIXTURE_ROOT/$1.XXXXXX" dir
     if ! dir=$(mktemp -d "$template") || [[ ! -d "$dir" || ! -w "$dir" || ! -x "$dir" ]]; then
         printf 'ERROR: could not allocate fixture directory (%s)\n' "$template" >&2
         return 1
     fi
-    FIXTURES+=("$dir")
     printf '%s\n' "$dir"
 }
 
