@@ -73,7 +73,7 @@ default.
    EVALUATED_SHA=$(printf '%s' "$PR_JSON" | jq -r 'select(.state == "open" and any(.labels[]; .name == "loom:pr") and (any(.labels[]; .name | startswith("loom:operator")) | not)) | .head.sha // empty')
    CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
    mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY"
-   rm -f "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"
+   if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"; fi
    [ -n "$EVALUATED_SHA" ] && printf '%s %s\n' "$EVALUATED_SHA" "$PPID" > "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"
    echo "EVALUATED_SHA=${EVALUATED_SHA:-none}"
    ```
@@ -81,7 +81,11 @@ default.
    Write `N` in the two pin-file paths as the PR number's digits (not `$PR_NUMBER`):
    the worktree-write guard admits only that exact spelling and fails closed on a
    variable path (#13180). A step whose own pin or facts write a guard refused is
-   released with `reason=guard_refused`.
+   released with `reason=guard_refused`. Remove the pin with `rm --` behind an
+   existence test, never `rm -f`: a runtime's own command review refuses
+   force-style `rm` (the Codex CLI does), and this block is a step's first
+   action — refused there, an approved PR ended `skipped reason=guard_refused`
+   before any criterion ran (#17033).
 
    `TRIAGE=yes` (open, not a draft, no stage label, no hold, no claim):
    run **"`--pr N` on an unlabelled PR: triage"** below instead of the rest
@@ -99,7 +103,7 @@ default.
    agent process it records still runs (#11902, up to 24h), a Step 3 run without
    that `EXPECTED_HEAD` prints `CHAMPION-PIN-MISSING` and merges nothing.
    **Last action, whatever the outcome:**
-   `rm -f "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"` (`CHAMPION_KEY` as in step 1)
+   `if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"; fi` (`CHAMPION_KEY` as in step 1)
    (and the PR facts file, `/tmp/loom-champion/$CHAMPION_KEY/facts-pr-N.json`, beside it)
 3. **Run `champion-pr-merge.md` for this one PR, as one batch row.** The
    Verdict-State Janitor (Parts 1 and 2), "0. PR facts" (one read for every

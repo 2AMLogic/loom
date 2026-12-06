@@ -91,11 +91,11 @@ fn reap_runs_the_reap_verb_once_per_listed_lease() {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let reaper = Reaper::plan(dir.path(), "role-judge-2");
     // Nothing listed: nothing run.
-    assert_eq!(reaper.reap(&bin, REASON_TIMEOUT, |_| {}), 0);
+    assert_eq!(reaper.reap(&bin, REASON_TIMEOUT, None, |_| {}), 0);
     assert!(!log.exists());
     record_in(reaper.path(), &judge(77, "s1"));
     record_in(reaper.path(), &judge(78, "s1"));
-    let ok = reaper.reap(&bin, REASON_TIMEOUT, |cmd| {
+    let ok = reaper.reap(&bin, REASON_TIMEOUT, None, |cmd| {
         cmd.env("MARK", "1");
     });
     assert_eq!(ok, 2);
@@ -117,13 +117,82 @@ fn reap_runs_the_reap_verb_once_per_listed_lease() {
     );
 }
 
+/// #17033: the dead Champion merge step's own outcome rides its lease's reap
+/// as `--outcome <word> [--gate <token>]`, after the reap's own `--reason`,
+/// and on the `champion` lease alone — another role's record has no field
+/// for it. A step that named no gate passes no `--gate`.
+#[test]
+fn a_reap_carries_the_dead_champion_step_outcome_on_its_champion_lease_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("argv");
+    let bin = dir.path().join("fake-daemon");
+    std::fs::write(&bin, format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display())).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let reaper = Reaper::plan(dir.path(), "step-champion_merge-77-1");
+    let champion = |pr: u64, sweep: &str| Held {
+        role: "champion".into(),
+        ..judge(pr, sweep)
+    };
+    record_in(reaper.path(), &champion(77, "s1"));
+    record_in(reaper.path(), &champion(78, "s2"));
+    record_in(reaper.path(), &judge(79, "s3"));
+    let typed = |word: &str, gate: Option<&str>| TypedOutcome {
+        word: word.into(),
+        gate: gate.map(str::to_string),
+    };
+    assert_eq!(
+        reaper.reap(&bin, "exited", Some(&typed("skipped", Some("guard_refused"))), |_| {}),
+        3
+    );
+    let root = dir.path().display();
+    let argv = |log: &Path| -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        argv(&log),
+        vec![
+            format!(
+                "lease pr reap 77 --role champion --host host-a1b2c3d4 --sweep-id s1 --reason \
+                 exited --outcome skipped --gate guard_refused --workspace {root}"
+            ),
+            format!(
+                "lease pr reap 78 --role champion --host host-a1b2c3d4 --sweep-id s2 --reason \
+                 exited --outcome skipped --gate guard_refused --workspace {root}"
+            ),
+            format!(
+                "lease pr reap 79 --role judge --host host-a1b2c3d4 --sweep-id s3 --reason \
+                 exited --workspace {root}"
+            ),
+        ]
+    );
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(reaper.reap(&bin, "timeout", Some(&typed("held", None)), |_| {}), 3);
+    assert!(
+        argv(&log)[0].contains(
+            "lease pr reap 77 --role champion --host host-a1b2c3d4 --sweep-id s1 --reason \
+             timeout --outcome held --workspace "
+        ),
+        "{:?}",
+        argv(&log)
+    );
+    assert!(
+        argv(&log).iter().all(|line| !line.contains("--gate")),
+        "a step that named no gate passes none: {:?}",
+        argv(&log)
+    );
+}
+
 #[test]
 fn a_failing_reap_is_not_counted() {
     let dir = tempfile::tempdir().unwrap();
     let reaper = Reaper::plan(dir.path(), "role-judge-3");
     record_in(reaper.path(), &judge(77, "s1"));
-    assert_eq!(reaper.reap(Path::new("/bin/false"), REASON_TIMEOUT, |_| {}), 0);
-    assert_eq!(reaper.reap(&dir.path().join("missing"), REASON_TIMEOUT, |_| {}), 0);
+    assert_eq!(reaper.reap(Path::new("/bin/false"), REASON_TIMEOUT, None, |_| {}), 0);
+    assert_eq!(reaper.reap(&dir.path().join("missing"), REASON_TIMEOUT, None, |_| {}), 0);
 }
 
 /// The deadline takes the reap child's whole process group, so a `gh` it

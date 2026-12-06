@@ -19,7 +19,9 @@
 //!   other step this one.
 //! - **Reap**, when the step ends: `lease pr reap` for every lease still
 //!   listed, as the role runner does for a timed-out run (#11931), so a peer
-//!   need not wait out the TTL.
+//!   need not wait out the TTL. A Champion merge step's reap carries that
+//!   step's own `CHAMPION-STEP` outcome, read from its log (#17033), so the
+//!   lease a session leaves unreleased records what the step decided.
 
 use super::*;
 use crate::pr_lease_reap::{self, Reaper};
@@ -315,17 +317,26 @@ impl SweepRegistry {
 
     /// Reap every PR lease the step `sweep_id` still lists (#11931's reap),
     /// on a detached thread, recording `reason`. The lease file is removed
-    /// afterwards. A no-op when the step listed none.
-    pub(crate) fn reap_step_leases(&self, sweep_id: &str, reason: &'static str) {
+    /// afterwards. A no-op when the step listed none. `typed` is a Champion
+    /// merge step's own `CHAMPION-STEP` outcome, read from its log (#17033):
+    /// the reap records it on the lease the session left, instead of
+    /// `outcome=none`.
+    pub(crate) fn reap_step_leases(
+        &self,
+        sweep_id: &str,
+        reason: &'static str,
+        typed: Option<&crate::pr_lease_reap::TypedOutcome>,
+    ) {
         let reaper = Reaper::existing(&self.config.workspace_root, sweep_id);
         if reaper.held().is_empty() {
             return;
         }
         let id = sweep_id.to_string();
+        let typed = typed.cloned();
         let spawned = std::thread::Builder::new()
             .name("step-lease-reap".to_string())
             .spawn(move || {
-                let reaped = reaper.reap_with_daemon(reason);
+                let reaped = reaper.reap_with_daemon(reason, typed.as_ref());
                 log::info!("sweep_registry: {id}: reaped {reaped} lease(s) ({reason}, #11906)");
             });
         if let Err(e) = spawned {

@@ -43,7 +43,9 @@
 //! - **reap** (hidden) is `release` on a dead claimant's behalf: the role
 //!   runner runs it for every lease a run it terminated at the timeout
 //!   ceiling still held (#11931, `crate::pr_lease_reap`). A Judge's or a
-//!   Doctor's reap records the no-change pass whatever the CI state.
+//!   Doctor's reap records the no-change pass whatever the CI state. A
+//!   Champion merge step's reap records that step's own `CHAMPION-STEP`
+//!   outcome when its log has one, and why the daemon released (#17033).
 //! - **check** reports [`ClaimState`] (`free`, `held-self`, `held-peer`,
 //!   `unknown`) — the PR-phase shape of #11118's proposed `claim_state(item)`.
 //! - **backstop-clear** (operator, #15096) releases Judge no-verdict
@@ -1173,6 +1175,17 @@ pub(crate) struct ReapArgs {
     /// Why the claimant could not release (the record's `reaped=` field).
     #[arg(long, default_value = crate::pr_lease_reap::REASON_TIMEOUT)]
     pub(crate) reason: String,
+    /// The dead Champion step's own `CHAMPION-STEP` outcome word (#12616),
+    /// which the daemon read from the step's log after it ended without
+    /// releasing (#17033). Recorded on the reaped lease as `outcome=<word>`;
+    /// absent, the lease records `outcome=none`.
+    #[arg(long, value_name = "WORD")]
+    pub(crate) outcome: Option<String>,
+    /// The gate that word named (#12715), recorded beside it as `reason=`.
+    /// `reap`'s own `--reason` is why the claimant was reaped; this is why
+    /// its step stopped.
+    #[arg(long, value_name = "TOKEN")]
+    pub(crate) gate: Option<String>,
     #[arg(long, default_value = ".")]
     pub(crate) workspace: PathBuf,
 }
@@ -1265,7 +1278,9 @@ impl PrLeaseAction {
                     // The released marker keeps the row's own `runtime=`.
                     runtime: None,
                 };
-                with_context_as(&common, Some(&r.host), EXIT_HELD, true, |ctx| ctx.reap(&r.reason))
+                with_context_as(&common, Some(&r.host), EXIT_HELD, true, |ctx| {
+                    ctx.reap(&r.reason, r.outcome.as_deref(), r.gate.as_deref())
+                })
             }
             // An operator verb, not a claimant's: it has no lease identity,
             // so it resolves its own context (cli/pr_lease/backstop.rs).
@@ -1760,8 +1775,19 @@ impl Ctx {
     /// `reap`: [`release`](Self::release) on behalf of a claimant the role
     /// runner terminated (#11931). A Judge's reap records the no-verdict pass
     /// whatever the head's CI is doing ([`backstop::reaped_release_fields`]).
-    pub(crate) fn reap(&self, reason: &str) -> i32 {
-        self.release_with(Some(reason), None, None, None).0
+    /// A Champion merge step's reap may carry the step's own typed outcome,
+    /// which the daemon read from its log (#17033): `outcome` is its
+    /// `CHAMPION-STEP` word and `stop_reason` the gate it named, and the
+    /// reaped lease records them where a reap without them records
+    /// `outcome=none`.
+    pub(crate) fn reap(
+        &self,
+        reason: &str,
+        outcome: Option<&str>,
+        stop_reason: Option<&str>,
+    ) -> i32 {
+        self.release_with(Some(reason), None, outcome, stop_reason)
+            .0
     }
 
     fn release_with(
@@ -1844,16 +1870,20 @@ impl Ctx {
             };
             let record = crate::judge_backstop::parse(&holder.released_marker_with(&extra));
             // The released marker keeps the lease's own step.
-            // A Champion merge step's release records its outcome (#12616);
-            // a reaped one died without releasing, so it has none.
-            let typed = backstop::champion_outcome(
-                self.me.role,
-                holder.step,
-                outcome.filter(|_| reaped.is_none()),
-                stop_reason.filter(|_| reaped.is_none()),
-            );
+            // A Champion merge step's release records its outcome (#12616).
+            // A reap carries one only when the daemon read the dead step's
+            // own `CHAMPION-STEP` line (#17033) — the session wrote it and
+            // ended without releasing; a step that wrote none keeps `none`,
+            // and the `reaped=` field beside it says why the daemon released.
+            let typed = backstop::champion_outcome(self.me.role, holder.step, outcome, stop_reason);
             let champion = match &typed {
-                Some((word, reason)) => backstop::format_champion_outcome(word, reason.as_deref()),
+                Some((word, reason)) => {
+                    let mut fields = backstop::format_champion_outcome(word, reason.as_deref());
+                    if let Some(reason) = reaped {
+                        fields.push_str(&backstop::format_champion_reaped(reason));
+                    }
+                    fields
+                }
                 None => String::new(),
             };
             // #14807: the prose is rewritten too — the live record's text

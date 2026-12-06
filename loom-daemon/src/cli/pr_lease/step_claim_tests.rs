@@ -42,7 +42,7 @@ fn a_timed_out_steps_lease_is_reaped_by_its_sweep_identity() {
     assert_eq!(ctx(dir.path(), pre).claim(), EXIT_HELD);
     let reaper =
         Identity::new(Role::Curator, "host-a".into(), "step-curator-77-1".into(), None).unwrap();
-    assert_eq!(ctx(dir.path(), reaper).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), reaper).reap("timeout", None, None), EXIT_HELD);
     assert!(
         patched(dir.path()).contains("loom:pr-lease-released role=curator"),
         "{}",

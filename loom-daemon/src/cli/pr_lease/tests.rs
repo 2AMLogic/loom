@@ -1138,7 +1138,7 @@ fn release_and_reap_describe_only_the_departing_lease() {
             .unwrap();
         let departing_ctx = ctx(dir.path(), departing.clone());
         let result = if reaped {
-            departing_ctx.reap("timeout")
+            departing_ctx.reap("timeout", None, None)
         } else {
             departing_ctx.release(None, None, None)
         };
@@ -1251,16 +1251,104 @@ fn a_champion_stop_release_records_its_gate() {
     }
 }
 
-/// #12616: the daemon's reap of a dead Champion records `outcome=none`.
+/// #12616, #17033: the daemon's reap of a Champion step that wrote no
+/// `CHAMPION-STEP` line records `outcome=none` — and now says why the daemon
+/// released the lease (`reaped=<reason>`), where it used to leave a bare
+/// `outcome=none` with no trace of why the merge did not happen.
 #[test]
-fn a_reaped_champion_records_no_outcome() {
+fn a_reaped_champion_that_wrote_no_line_records_none_and_why_it_was_reaped() {
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());
     let dead = who(Role::Champion, "sweep-c");
     fs::write(dir.path().join("rows"), live_row(100, &dead)).unwrap();
-    assert_eq!(ctx(dir.path(), dead.clone()).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), dead.clone()).reap("launch_rejected", None, None), EXIT_HELD);
     let patched = fs::read_to_string(dir.path().join("patched")).unwrap();
-    assert!(patched.contains(&dead.released_marker_with(" outcome=none")), "{patched}");
+    assert!(
+        patched.contains(&dead.released_marker_with(" outcome=none reaped=launch_rejected")),
+        "{patched}"
+    );
+    assert!(patched.contains("was reaped."), "{patched}");
+    assert!(!patched.contains("reason="), "no gate was named: {patched}");
+}
+
+/// #17033: a Champion merge step can write its `CHAMPION-STEP` line and end
+/// without releasing its lease. The daemon's reap then records the outcome it
+/// read in the step's log — the word and, for a stop, the gate — so the PR
+/// shows why the merge did not happen instead of `outcome=none`. Every stop
+/// gate of the closed set, and `merge_rc<N>`, survive the reap verbatim.
+#[test]
+fn a_reaped_champion_stop_records_its_outcome_and_gate() {
+    use crate::observability::step_verdict::champion::STOP_REASONS;
+    let reap = |outcome: Option<&str>, gate: Option<&str>| {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        let dead = who(Role::Champion, "sweep-c");
+        fs::write(dir.path().join("rows"), live_row(100, &dead)).unwrap();
+        assert_eq!(ctx(dir.path(), dead.clone()).reap("exited", outcome, gate), EXIT_HELD);
+        (dead.clone(), fs::read_to_string(dir.path().join("patched")).unwrap())
+    };
+    let mut gates: Vec<&str> = STOP_REASONS.to_vec();
+    gates.extend(["merge_rc3", "merge_rc12"]);
+    for (outcome, gate) in gates
+        .iter()
+        .flat_map(|gate| [("skipped", *gate), ("requeued", *gate)])
+    {
+        let (dead, patched) = reap(Some(outcome), Some(gate));
+        assert!(
+            patched.contains(
+                &dead.released_marker_with(&format!(
+                    " outcome={outcome} reason={gate} reaped=exited"
+                ))
+            ),
+            "{outcome} {gate}: {patched}"
+        );
+        assert!(patched.contains("was reaped."), "{patched}");
+        assert!(!patched.contains("outcome=none"), "{patched}");
+    }
+    // A stop that named no gate is `unspecified`, as the session's own
+    // release would record it.
+    let (dead, patched) = reap(Some("skipped"), None);
+    assert!(
+        patched.contains(
+            &dead.released_marker_with(" outcome=skipped reason=unspecified reaped=exited")
+        ),
+        "{patched}"
+    );
+    // A word that is not a stop records no gate.
+    for word in ["held", "rejected", "not-eligible", "head-moved", "triaged"] {
+        let (dead, patched) = reap(Some(word), Some("guard_refused"));
+        let expected = format!(" outcome={word} reaped=exited");
+        assert!(patched.contains(&dead.released_marker_with(&expected)), "{word}: {patched}");
+    }
+    // A merge keeps only its identity, as a session's own release does.
+    let (dead, patched) = reap(Some("merged"), None);
+    assert!(patched.contains(&dead.released_marker_with("")), "{patched}");
+    assert!(!patched.contains("outcome="), "{patched}");
+    // The reap reason is bounded to the marker's token charset.
+    let (_, patched) = reap(None, None);
+    assert!(patched.contains("outcome=none reaped=exited"), "{patched}");
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let dead = who(Role::Champion, "sweep-c");
+    fs::write(dir.path().join("rows"), live_row(100, &dead)).unwrap();
+    assert_eq!(ctx(dir.path(), dead.clone()).reap("a b-->x", None, None), EXIT_HELD);
+    let patched = fs::read_to_string(dir.path().join("patched")).unwrap();
+    assert!(
+        patched.contains(&dead.released_marker_with(" outcome=none reaped=ab--x")),
+        "{patched}"
+    );
+    // The reap of another role's lease is unchanged: no outcome, no reap field.
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let judge = who(Role::Judge, "sweep-j");
+    fs::write(dir.path().join("rows"), live_row(100, &judge)).unwrap();
+    assert_eq!(
+        ctx(dir.path(), judge.clone()).reap("exited", Some("skipped"), Some("guard_refused")),
+        EXIT_HELD
+    );
+    let patched = fs::read_to_string(dir.path().join("patched")).unwrap();
+    assert!(patched.contains(&judge.released_marker_with("")), "{patched}");
+    assert!(!patched.contains("outcome="), "{patched}");
 }
 
 #[test]
@@ -1447,7 +1535,7 @@ fn a_successful_release_journals_its_typed_outcome_and_a_reap_does_not() {
     let dir = stage(&me);
     let journal = journal_for(dir.path());
     set_test_journal(Some(journal.clone()));
-    assert_eq!(ctx(dir.path(), me.clone()).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), me.clone()).reap("timeout", None, None), EXIT_HELD);
     set_test_journal(None);
     assert!(fs::read_to_string(journal).unwrap_or_default().is_empty());
 
@@ -1520,7 +1608,7 @@ fn a_timed_out_judge_is_reaped_into_a_record_that_holds_the_pr_on_every_host() {
     let listed = crate::pr_lease_reap::parse_file(&fs::read_to_string(&lease_file).unwrap());
     assert_eq!(listed, vec![claimant.held()]);
     // The run times out; the role runner reaps on the claimant's behalf.
-    assert_eq!(ctx(dir.path(), dead.clone()).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), dead.clone()).reap("timeout", None, None), EXIT_HELD);
     let patch = patched(dir.path());
     assert!(
         patch.contains(&dead.released_marker_with(&format!(
@@ -1561,7 +1649,11 @@ fn a_sandbox_unavailable_judge_is_reaped_without_a_record_and_a_peer_claims_at_o
         vec![claimant.held()]
     );
     assert_eq!(
-        ctx(dir.path(), dead.clone()).reap(crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE),
+        ctx(dir.path(), dead.clone()).reap(
+            crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE,
+            None,
+            None
+        ),
         EXIT_HELD
     );
     let patch = patched(dir.path());
@@ -1595,7 +1687,7 @@ fn release_drops_the_lease_from_the_runs_list_and_a_verdict_is_never_recorded() 
     .unwrap();
     let a = on("host-a", "run-1");
     assert_eq!(ctx(dir.path(), a.clone()).claim(), EXIT_HELD);
-    assert_eq!(ctx(dir.path(), a.clone()).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), a.clone()).reap("timeout", None, None), EXIT_HELD);
     assert!(patched(dir.path()).contains(&format!("body={}", a.released_marker())));
     assert!(!patched(dir.path()).contains("verdict=none"));
 }
@@ -1658,7 +1750,7 @@ fn a_timed_out_judge_run_counts_toward_the_three_per_day_cap() {
     let third = on("host-a", "run-3");
     assert_eq!(ctx(dir.path(), third.clone()).claim(), EXIT_HELD);
     // It times out and is reaped: the third record.
-    assert_eq!(ctx(dir.path(), third).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), third).reap("timeout", None, None), EXIT_HELD);
     // No host gets a fourth run until the first record leaves the window.
     let c = ctx(dir.path(), on("host-b", "run-4"));
     assert_eq!(c.claim(), backstop::EXIT_BACKSTOP);
@@ -2505,7 +2597,7 @@ fn a_step_less_reap_reaps_a_stepped_lease() {
         Identity::new(Role::Judge, "host-a".into(), "run-1".into(), Some(StepRole::Judge)).unwrap();
     fs::write(dir.path().join("rows"), live_row(100, &stepped)).unwrap();
     let plain = Identity::new(Role::Judge, "host-a".into(), "run-1".into(), None).unwrap();
-    assert_eq!(ctx(dir.path(), plain).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), plain).reap("timeout", None, None), EXIT_HELD);
     let patch = patched(dir.path());
     assert!(patch.contains("repos/acme/widgets/issues/comments/100"), "{patch}");
     assert!(

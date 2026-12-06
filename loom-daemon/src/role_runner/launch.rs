@@ -602,7 +602,7 @@ pub(super) fn run_role_with_timeout(
                         terminate_timed_out(&mut child, pid, script, &log_path, load_per_core);
                     // #11931: the agent never reached `lease pr release`; do
                     // it on its behalf, before any peer can take the PR.
-                    lease_reap.reap_with_daemon(crate::pr_lease_reap::REASON_TIMEOUT);
+                    lease_reap.reap_with_daemon(crate::pr_lease_reap::REASON_TIMEOUT, None);
                     // A load-saturated ceiling is `skipped_load`, not a failure.
                     if matches!(outcome, RoleTickOutcome::Failure(_)) {
                         hold.failure(failure_class::timed_out(timeout));

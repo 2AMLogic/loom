@@ -471,6 +471,19 @@ pub fn parse_champion_line(
     step: StepRole,
     target: u32,
 ) -> Option<(StepOutcome, Option<&str>)> {
+    parse_champion_line_worded(output, step, target).map(|(outcome, reason, _)| (outcome, reason))
+}
+
+/// [`parse_champion_line`] beside the outcome word the line wrote, verbatim
+/// (#17033). The fold replaces the word of a stop that names the placement
+/// miss (#16588), so a reader that records what the session itself said — a
+/// released lease's `outcome=` — takes the word from here, not from the fold.
+#[must_use]
+pub(crate) fn parse_champion_line_worded(
+    output: &str,
+    step: StepRole,
+    target: u32,
+) -> Option<(StepOutcome, Option<&str>, &str)> {
     output.lines().rev().find_map(|line| {
         let line = line.trim();
         let at = line.find(CHAMPION_LINE_PREFIX)?;
@@ -480,7 +493,8 @@ pub fn parse_champion_line(
             return None;
         }
         let reason = f.get("reason").copied();
-        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|mut outcome| {
+        let word = *f.get("outcome")?;
+        champion_outcome(step.acts_on_pr(), word).map(|mut outcome| {
             if step.acts_on_pr() && outcome.reason == "held" {
                 outcome.evaluated_head = f
                     .get("head")
@@ -497,7 +511,7 @@ pub fn parse_champion_line(
             } else {
                 outcome
             };
-            (outcome, reason)
+            (outcome, reason, word)
         })
     })
 }
