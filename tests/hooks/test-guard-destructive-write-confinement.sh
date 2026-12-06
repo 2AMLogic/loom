@@ -684,6 +684,122 @@ assert_deny "write-confinement (#16837): mv -t\"\" <main>/a <main>/b denies (reg
 assert_allow "write-confinement (#16837): cp -t\"\" /tmp/d <main>/src allows (dir is /tmp/d)" \
     "cp -t\"\" /tmp/d $TD_MAIN/src" "$WT_LINKED_DIR"
 
+# --- statically assigned option spellings and proven-empty attached arguments:
+# a bare $VAR with a proven literal assignment in varmap resolves inline for
+# option classification and empty-remainder detection (both -S and -t); an
+# unset, ambiguous, or command-prefix variable stays fail-closed.
+assert_allow "write-confinement (#16837): flag=v then cp -\"\$flag\" <main>/src /tmp/out allows (ordinary copy)" \
+    "flag=v
+cp -\"\$flag\" $TD_MAIN/g $TD_OUT/file" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): flag=v then cp -t /tmp/out -\"\$flag\" <main>/src allows (-t before option)" \
+    "flag=v
+cp -t $TD_OUT -\"\$flag\" $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): flag=v then cp -\"\$flag\" -t /tmp/out <main>/src allows (-t after option)" \
+    "flag=v
+cp -\"\$flag\" -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): flag=v then POSIXLY_CORRECT=1 cp -\"\$flag\" -t /tmp/out <main>/src allows" \
+    "flag=v
+POSIXLY_CORRECT=1 cp -\"\$flag\" -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): flag=v then cp -\$flag <main>/src /tmp/out allows (unquoted literal var)" \
+    "flag=v
+cp -\$flag $TD_MAIN/g $TD_OUT/file" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): flag=v then cp -\"\${flag}\" <main>/src /tmp/out allows (braced literal var)" \
+    "flag=v
+cp -\"\${flag}\" $TD_MAIN/g $TD_OUT/file" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): opt=verbose then cp --\"\$opt\" <main>/src /tmp/out allows (long option)" \
+    "opt=verbose
+cp --\"\$opt\" $TD_MAIN/g $TD_OUT/file" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): flag=v then cp -\"\$flag\" src <main>/dst still denies protected destination" \
+    "flag=v
+cp -\"\$flag\" /tmp/src.txt $TD_MAIN/dst" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): flag=t then cp -\"\$flag\" <main> src denies (known literal -t)" \
+    "flag=t
+cp -\"\$flag\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): flag=t then cp -\"\$flag\" /tmp/out <main>/src allows (known literal -t)" \
+    "flag=t
+cp -\"\$flag\" $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): flag=t<main> then cp -\"\$flag\" src denies (attached dir inside resolved var)" \
+    "flag=t$TD_MAIN
+cp -\"\$flag\" /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): ambiguous flag assignment stays fail-closed on cp -\"\$flag\"" \
+    "flag=v
+flag=t
+cp -\"\$flag\" $TD_MAIN/g $TD_OUT/file" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): unset flag variable stays fail-closed on cp -\"\$flag\"" \
+    "cp -\"\$UNSET_FLAG_16837\" $TD_MAIN/g $TD_OUT/file" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): prefix assignment flag=v cp -\"\$flag\" does not prove cp own argv" \
+    "flag=v cp -\"\$flag\" $TD_MAIN/g $TD_OUT/file" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): unquoted option variable containing whitespace stays fail-closed" \
+    "flag=\"v -t\"
+cp -\$flag $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16837): cp -S\"\" .bak -t /tmp/out <main>/src allows (literal empty suffix)" \
+    "cp -S\"\" .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): suffix=\"\" then cp -S\"\$suffix\" .bak -t /tmp/out <main>/src allows" \
+    "suffix=\"\"
+cp -S\"\$suffix\" .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): suffix=\"\" then POSIXLY_CORRECT=1 cp -S\"\$suffix\" .bak -t /tmp/out <main>/src allows" \
+    "suffix=\"\"
+POSIXLY_CORRECT=1 cp -S\"\$suffix\" .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): suffix=\"\" then cp -S\$suffix .bak -t /tmp/out <main>/src allows (unquoted)" \
+    "suffix=\"\"
+cp -S\$suffix .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): suffix=\"\" then cp -S\"\${suffix}\" .bak -t /tmp/out <main>/src allows (braced)" \
+    "suffix=\"\"
+cp -S\"\${suffix}\" .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): suffix=\"\" then cp -S\"\$suffix\" .bak -t <main> src denies" \
+    "suffix=\"\"
+cp -S\"\$suffix\" .bak -t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): suffix=\"\" then cp -S\"\$suffix\" -t src <main>/dst denies (-S consumes -t)" \
+    "suffix=\"\"
+cp -S\"\$suffix\" -t /tmp/src.txt $TD_MAIN/dst" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): suffix=\"\" then mv -S\"\$suffix\" .bak -t /tmp/out <main>/src denies (mv source)" \
+    "suffix=\"\"
+mv -S\"\$suffix\" .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): suffix=.bak then cp -S\"\$suffix\" -t /tmp/out <main>/src allows (attached suffix)" \
+    "suffix=.bak
+cp -S\"\$suffix\" -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): suffix=.bak then cp -S\"\$suffix\" -t <main> src denies (attached suffix)" \
+    "suffix=.bak
+cp -S\"\$suffix\" -t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): unknown suffix var fails closed on cp -S\"\$UNSET\" .bak -t /tmp/out <main>/src" \
+    "cp -S\"\$UNSET_SFX_16837\" .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): unknown suffix var fails closed on cp -S\"\$UNSET\" -t <main> src" \
+    "cp -S\"\$UNSET_SFX_16837\" -t $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): ambiguous suffix var fails closed on cp -S\"\$suffix\" .bak -t /tmp/out <main>/src" \
+    "suffix=\"\"
+suffix=.bak
+cp -S\"\$suffix\" .bak -t $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+
+assert_deny "write-confinement (#16837): d=\"\" then cp -t\"\$d\" <main> src denies (proven empty -t is separate)" \
+    "d=\"\"
+cp -t\"\$d\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): d=\"\" then cp -t\$d <main> src denies (unquoted proven empty -t)" \
+    "d=\"\"
+cp -t\$d $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): d=\"\" then cp -t\"\$d\" /tmp/out <main>/src allows (proven empty -t)" \
+    "d=\"\"
+cp -t\"\$d\" $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): d=\"\" then mv -t\"\$d\" <main> src denies (mv twin)" \
+    "d=\"\"
+mv -t\"\$d\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): d=\"\" then mv -t\"\$d\" /tmp/out <main>/src denies (mv source)" \
+    "d=\"\"
+mv -t\"\$d\" $TD_OUT $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): d=\"\" then cp -t\"\$d\" <main>/a <main>/b denies" \
+    "d=\"\"
+cp -t\"\$d\" $TD_MAIN/a $TD_MAIN/b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16837): d=/tmp/out then cp -t\"\$d\" <main>/src allows (proven non-empty attached -t)" \
+    "d=$TD_OUT
+cp -t\"\$d\" $TD_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): d=<main> then cp -t\"\$d\" src denies (proven non-empty attached -t)" \
+    "d=$TD_MAIN
+cp -t\"\$d\" /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): unknown -t var fails closed on cp -t\"\$UNSET\" <main> src" \
+    "cp -t\"\$UNSET_DIR_16837\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16837): backtick substitution in -t remainder fails closed" \
+    "cp -t\"\`true\`\" $TD_MAIN /tmp/src.txt" "$WT_LINKED_DIR"
+
 # --- the directory reaches the ordinary write-target path, so a quoted token
 # and the same-command $VAR resolution behave exactly as for a plain
 # destination (#4881 / #6444), and an unresolvable one fails closed (#4921).
