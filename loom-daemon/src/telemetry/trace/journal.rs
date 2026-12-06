@@ -13,6 +13,9 @@ use std::{
 /// #16148: the model a closing `loom.role_attempt` carries, off its run spans.
 pub mod role_model;
 
+/// #16653: the forge outputs a closing `loom.role_attempt` carries.
+pub mod forge_output;
+
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
@@ -219,7 +222,23 @@ impl Journal {
         super::provenance::stamp(&mut attributes);
         if name == SpanName::RoleAttempt {
             let role = attributes.get("loom.role");
-            let attempt = entries.iter().filter(|e| matches!(e, Entry::Started(s) if s.record.name == name && s.record.attributes.get("loom.role") == role)).count() + 1;
+            // Count distinct attempt spans: a span's `Started` record is
+            // re-appended on every annotation / recorded forge output (#16653),
+            // so counting entries would skip attempt numbers.
+            let attempt = entries
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Started(s)
+                        if s.record.name == name
+                            && s.record.attributes.get("loom.role") == role =>
+                    {
+                        Some(s.record.context.span_id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                + 1;
             attributes
                 .entry("loom.attempt".into())
                 .or_insert_with(|| attempt.to_string());
@@ -272,11 +291,36 @@ impl Journal {
         let mut record = active.record.clone();
         record.ended_at = at.max(record.started_at);
         record.status = status;
+        if active.record.name == SpanName::RoleAttempt {
+            forge_output::carry_recorded(&mut record, &entries);
+        }
         record.attributes.extend(attributes);
         if active.record.name == SpanName::RoleAttempt {
             Self::carry_launched(&mut record, &role_model::by_parent(&entries));
         }
         Self::append(&mut file, &Entry::Completed(record.bounded()))
+    }
+    /// Fold one [`forge_output::ForgeOutput`] into the active enclosing
+    /// `loom.role_attempt` span for `caller` (#16653).
+    ///
+    /// Uses the same `Entry::Started` re-append as [`Self::annotate_active`]
+    /// so no new journal entry variant is introduced; returns `false` when no
+    /// active `RoleAttempt` ancestor exists in `caller`'s trace.
+    pub fn record_forge_output(
+        &self,
+        caller: &TraceContext,
+        output: &forge_output::ForgeOutput,
+    ) -> Result<bool> {
+        let mut file = self.lock()?;
+        let Some(mut attempt) =
+            forge_output::find_active_role_attempt(Self::entries(&mut file)?, caller)
+        else {
+            return Ok(false);
+        };
+        forge_output::fold(&mut attempt.record.attributes, output);
+        attempt.record = attempt.record.bounded();
+        Self::append(&mut file, &Entry::Started(attempt))?;
+        Ok(true)
     }
     pub fn set_owner(&self, context: &TraceContext, pid: u32) -> Result<()> {
         let mut file = self.lock()?;
