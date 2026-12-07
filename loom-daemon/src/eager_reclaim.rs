@@ -1418,6 +1418,7 @@ mod tests {
                     .into(),
             )),
             elapsed: std::time::Duration::from_millis(300),
+            image: None,
         };
         let report = SeatReclaimReport {
             skipped: None,

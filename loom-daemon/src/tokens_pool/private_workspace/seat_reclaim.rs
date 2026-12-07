@@ -3371,6 +3371,7 @@ mod tests {
             account: "agent-1".into(),
             result: Ok(outcome),
             elapsed: std::time::Duration::from_millis(300),
+            image: None,
         }]);
         assert!(report.unusable_cause().is_none() && report.unusable_warning().is_none());
         let logs = crate::test_log_capture::capture_logs(|| {
