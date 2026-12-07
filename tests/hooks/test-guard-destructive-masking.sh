@@ -992,6 +992,18 @@ assert_deny "#17076 case 13c: '#' inside a '\${...}' expansion; buffer untouched
 assert_deny "#17076 case 13d (accepted over-deny): a whole-line comment quoting a phrase in a buffer that also carries '\${' is not masked and denies" \
     "$(printf "echo \${VAR}\n# %s mentioned here only" "$_DPRUNE")" "$WT17076_DIR"
 
+# 14. Judge round 2 (R1-R4): inside `(( ... ))`, `for (( ... ))` or a backtick
+# substitution bash starts no comment at `#` and the newline does not end the
+# construct, so the `#`-led next line RUNS (measured, bash 5.2.21). Fail closed.
+assert_deny "#17076 R1: '(( 0 #'' / '#x' )); <prune> -f' executes in bash, denies" \
+    "$(printf "(( 0 #'\n#x' )); %s -f" "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 R2: '((#'' / '#x' )); <prune> -f' executes in bash, denies" \
+    "$(printf "((#'\n#x' )); %s -f" "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 R3: 'for (( i=0 #'' arithmetic header, denies" \
+    "$(printf "for (( i=0 #'\n#x' ; i<0; i++ )); do :; done; %s -f" "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 R4: backtick substitution then '#'' / '#x'\`; <prune> -f', denies" \
+    "$(printf "echo \`true #'\n#x'\`; %s -f" "$_DPRUNE")" "$WT17076_DIR"
+
 rm -rf "$WT17076_REPO"
 
 echo ""

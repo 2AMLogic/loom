@@ -8511,7 +8511,7 @@ mask_catastrophic_forloop_wordlist() {
 #      line is bash's. A separator that is itself backslash-escaped (an odd
 #      run of backslashes right before it: `\ #`, `\;#`) does not end a word
 #      for bash, so the `#` after it stays ordinary word text here as well.
-#      Three shapes are NOT modelled: there bash's answer depends on context
+#      These shapes are NOT modelled: there bash's answer depends on context
 #      this pass does not track, and guessing "comment" would hide a real
 #      quote. Each fails closed for the WHOLE buffer exactly like `<<`
 #      (contract #3), which can only ever deny more:
@@ -8521,6 +8521,10 @@ mask_catastrophic_forloop_wordlist() {
 #        * `)#`       -- after a plain `)` (`( : )#`) it begins a comment;
 #                        after the `)` that closes `$(...)` / `$((...))` /
 #                        `<(...)` it is word text;
+#        * `((`, "`" -- an arithmetic command (`(( ... ))`, `for ((`) or a
+#                        backtick substitution: a `#` inside is not a comment
+#                        and the newline does not end it, so the `#`-led next
+#                        line runs (R1-R4, measured);
 #        * `(?#` etc. -- with extglob on, a `(` directly after `? * + @ !`
 #                        opens a pattern, not a subshell, so the `#` after
 #                        it is word text.
@@ -8566,6 +8570,7 @@ mask_catastrophic_comment_lines() {
             mode = 0      # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
             atline = 1    # true at buffer start and right after an unquoted \n
             failclosed = 0
+            opener = 0
             while (i <= n) {
                 c = substr(s, i, 1)
                 if (mode == 0) {
@@ -8577,7 +8582,15 @@ mask_catastrophic_comment_lines() {
                     # text depends on nesting this pass does not model -- fail
                     # closed for the whole buffer (contract #4).
                     if (c == "$" && substr(s, i + 1, 1) == "{") { failclosed = 1; break }
+                    # "((" (arithmetic command, incl. "for ((") or a backtick
+                    # substitution: bash does not start a comment at a "#"
+                    # inside it and the newline does not end it, so a later
+                    # "#"-led line is live text. Remember it was opened; any
+                    # later "#" then fails closed (contract #4). Never cleared:
+                    # over-approximating only denies more.
+                    if (c == "`" || (c == "(" && substr(s, i + 1, 1) == "(")) opener = 1
                     if (c == "#") {
+                        if (opener) { failclosed = 1; break }
                         if (atline) {
                             # Whole-line comment: drop through to (but not
                             # including) the terminating newline, mirroring the
