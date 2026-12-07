@@ -3568,6 +3568,24 @@ fn builders_completion_section_requires_a_parseable_outcome_line() {
     assert_eq!(parsed.target, 13176);
 }
 
+#[test]
+fn a_step_prompt_states_its_invocation_in_its_first_and_last_line() {
+    let repo = tempdir().unwrap();
+    let roles = repo.path().join("defaults/roles");
+    std::fs::create_dir_all(&roles).unwrap();
+    for role in StepRole::ALL {
+        std::fs::write(roles.join(format!("{}.md", role.role_name())), "ROLE $ARGUMENTS").unwrap();
+        let invocation = role.prompt(13_521);
+        let expanded = crate::worker_spawn::prompt::expand(repo.path(), &invocation).unwrap();
+        let first = expanded.lines().next().unwrap();
+        let last = expanded.lines().next_back().unwrap();
+        assert!(first.contains(&format!("`{invocation}`")), "{role}: {first}");
+        assert_eq!(first, last, "{role}");
+        let arguments = invocation.split_once(' ').map_or("", |(_, rest)| rest);
+        assert!(expanded.contains(&format!("\nROLE {arguments}\n")), "{role}: {arguments}");
+    }
+}
+
 /// #13521: the capture-side class splits the same way, and only for it.
 #[test]
 fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
