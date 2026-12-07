@@ -492,6 +492,8 @@ processors:
           # withheld class | capped | deferred); the repo, PR and head ride the
           # generic loom.repo, loom.pr_number and loom.head_sha, so the store can
           # say which PRs were minted twice, capped or withheld at a head.
+          # #15329: the same keys, with outcome post_failed, on one
+          # ratification_lane.post_failed span per failed post the lane counted.
           # loom.reaper.{class,phase,scanned,removed,failed,preserved,bytes} and
           # loom.reaper.preserved.<reason> (#12461), plus loom.reaper.backed_up,
           # loom.reaper.backup_refs and preserved.backup_failed (#12458, the
