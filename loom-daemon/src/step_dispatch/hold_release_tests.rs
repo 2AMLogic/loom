@@ -118,3 +118,31 @@ fn a_fingerprint_is_cached_per_head_for_its_ttl_and_pruned() {
     assert_eq!(cache.len(), 1);
     assert!(cache.contains_key(&(String::from("o/r"), OTHER.to_string())));
 }
+
+/// The shape `release_holds` runs on a cache miss: look the head up, read CI,
+/// store it. The lookup must not still hold the cache's lock when the store
+/// runs (it did, through a guard living in a `match` scrutinee, and the work
+/// finder's thread deadlocked on itself). Run on its own thread so a
+/// regression fails the test instead of hanging the suite.
+#[test]
+fn a_cache_miss_stores_its_read_without_deadlocking() {
+    const SLUG: &str = "deadlock/regression";
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let now = Instant::now();
+        let read = match lookup_ci(SLUG, HEAD, now) {
+            Some(ci) => ci,
+            None => {
+                let ci: Option<HeadCi> = None;
+                store_ci(SLUG, HEAD, ci.clone(), now);
+                ci
+            }
+        };
+        let _ = done.send((read, lookup_ci(SLUG, HEAD, now)));
+    });
+    let (read, cached) = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a miss that stores its read must not block on the cache it just looked up");
+    assert_eq!(read, None);
+    assert_eq!(cached, Some(None), "the read is cached, as unreadable here");
+}

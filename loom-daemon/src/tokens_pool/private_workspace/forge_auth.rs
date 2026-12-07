@@ -306,10 +306,11 @@ pub(crate) enum WriterState {
     },
     /// A matched directory's sidecar proves its token expired, and no token
     /// was read from any fresher one — the state a launch refuses as
-    /// expired.
+    /// expired. Each directory carries its own credential, `None` only if
+    /// `hosts.yml` vanished between the lookup and the report.
     Expired {
-        passed_over: Vec<(PathBuf, Source)>,
-        credentials: Vec<crate::credential_preflight::PublishedCredential>,
+        passed_over:
+            Vec<(PathBuf, Source, Option<crate::credential_preflight::PublishedCredential>)>,
     },
     /// No directory matched the owner: no writer was published for it.
     None,
@@ -393,10 +394,10 @@ impl WriterView {
                         .map_or_else(|| "age and expiry unknown".to_owned(), |c| c.describe())
                 )
             }
-            WriterState::Expired { passed_over, .. } => {
+            WriterState::Expired { passed_over } => {
                 let named: Vec<String> = passed_over
                     .iter()
-                    .map(|(dir, _)| dir.display().to_string())
+                    .map(|(dir, _, _)| dir.display().to_string())
                     .collect();
                 format!(
                     "every published writer is expired ({}); no fresher one was found",
@@ -436,18 +437,13 @@ impl WriterView {
             object["source"] = json!(source.as_str());
             object["credential"] = credential.map_or(serde_json::Value::Null, credential_json);
         }
-        if let WriterState::Expired {
-            passed_over,
-            credentials,
-        } = &self.state
-        {
+        if let WriterState::Expired { passed_over } = &self.state {
             object["passedOver"] = json!(passed_over
                 .iter()
-                .zip(credentials)
-                .map(|((dir, source), credential)| json!({
+                .map(|(dir, source, credential)| json!({
                     "dir": dir.display().to_string(),
                     "source": source.as_str(),
-                    "credential": credential_json(credential),
+                    "credential": credential.as_ref().map_or(serde_json::Value::Null, credential_json),
                 }))
                 .collect::<Vec<_>>());
         }
@@ -538,14 +534,12 @@ pub(crate) fn writer_view(
         daemon_root,
     );
     let state = if auth.expired {
-        let credentials = auth
-            .expired_dirs
-            .iter()
-            .filter_map(|(dir, _)| creds::published_credential(dir, now))
-            .collect();
         WriterState::Expired {
-            passed_over: auth.expired_dirs.clone(),
-            credentials,
+            passed_over: auth
+                .expired_dirs
+                .iter()
+                .map(|(dir, source)| (dir.clone(), *source, creds::published_credential(dir, now)))
+                .collect(),
         }
     } else if let Some((dir, source)) = &auth.chosen {
         let credential = creds::published_credential(dir, now);
@@ -597,21 +591,13 @@ pub(super) fn stamp_hosts_yml(dir: &Path, at: SystemTime) {
 }
 
 /// The `owner/repo` of a GitHub repository URL, or `None` for any other forge
-/// (a Gitea under a sub-path, a different host).
+/// (a Gitea under a sub-path, a different host) or a non-HTTPS remote: the
+/// shared parser, behind this module's HTTPS-only contract.
 pub(super) fn github_slug(repository: &str, gh_host: &str) -> Option<String> {
-    let url = reqwest::Url::parse(repository).ok()?;
-    if url.scheme() != "https" || url.host_str()? != gh_host || url.port().is_some() {
+    if !crate::forge_slug::is_https_url(repository) {
         return None;
     }
-    let segments: Vec<&str> = url.path().trim_matches('/').split('/').collect();
-    let [owner, name] = segments[..] else {
-        return None;
-    };
-    let name = name.strip_suffix(".git").unwrap_or(name);
-    if owner.is_empty() || name.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{name}"))
+    crate::forge_slug::github_slug_from_url(repository, gh_host)
 }
 
 /// The daemon's primary workspace root, where the refresh tick publishes every
@@ -779,21 +765,8 @@ fn root_github_owner(root: &Path, gh_host: &str) -> Option<String> {
 }
 
 fn remote_github_owner(url: &str, gh_host: &str) -> Option<String> {
-    let path = if let Some(rest) = url.strip_prefix("git@") {
-        let (host, path) = rest.split_once(':')?;
-        (host == gh_host).then_some(path)?
-    } else if let Some(rest) = url.strip_prefix("ssh://") {
-        let rest = rest.strip_prefix("git@").unwrap_or(rest);
-        let (host, path) = rest.split_once('/')?;
-        (host == gh_host).then_some(path)?
-    } else {
-        let slug = github_slug(url, gh_host)?;
-        return Some(crate::credential_preflight::owner_of_nwo(&slug).to_owned());
-    };
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, name) = path.split_once('/')?;
-    (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then(|| owner.to_owned())
+    crate::forge_slug::github_slug_from_url(url, gh_host)
+        .map(|slug| crate::credential_preflight::owner_of_nwo(&slug).to_owned())
 }
 
 /// `gh auth token` under `dir`, through the `gh` choke point. stdout is held
@@ -1496,6 +1469,10 @@ mod tests {
             "https://github.com/Own/repo.git",
             "git@github.com:Own/repo.git",
             "ssh://git@github.com/Own/repo",
+            // The shared parser's forms: a mixed-case host, the default port.
+            "https://GitHub.com:443/Own/repo.git",
+            "git@GitHub.com:Own/repo.git",
+            "ssh://git@GitHub.com:22/Own/repo",
         ] {
             assert_eq!(remote_github_owner(url, "github.com").as_deref(), Some("Own"), "{url}");
         }
@@ -1504,6 +1481,8 @@ mod tests {
             "git@ghe.example:Own/repo.git",
             "ssh://git@ghe.example/Own/repo",
             "git@github.com:Own/a/b",
+            "ssh://git@github.com:2222/Own/repo",
+            "git@github.com:Own/..",
         ] {
             assert_eq!(remote_github_owner(url, "github.com"), None, "{url}");
         }
@@ -1512,9 +1491,26 @@ mod tests {
     #[test]
     fn github_slug_accepts_only_owner_repo_on_the_github_host() {
         assert_eq!(github_slug("https://github.com/o/r.git", "github.com").as_deref(), Some("o/r"));
+        assert_eq!(
+            github_slug("https://GitHub.com:443/o/r.git", "github.com").as_deref(),
+            Some("o/r")
+        );
+        // The scheme is case-insensitive, as it was before the shared parser.
+        assert_eq!(
+            github_slug("HTTPS://github.com/team/project", "github.com").as_deref(),
+            Some("team/project")
+        );
         assert_eq!(github_slug("https://github.com/a/b/c", "github.com"), None);
         assert_eq!(github_slug("https://forge.example/o/r", "github.com"), None);
         assert_eq!(github_slug("https://ghe.example/o/r", "ghe.example").as_deref(), Some("o/r"));
+        // HTTPS only: the other remote forms name no repository here.
+        assert_eq!(github_slug("git@github.com:o/r.git", "github.com"), None);
+        assert_eq!(github_slug("ssh://git@github.com/o/r", "github.com"), None);
+        // The slug is validated, not just split.
+        assert_eq!(github_slug("https://github.com/o/..", "github.com"), None);
+        assert_eq!(github_slug("https://github.com/o/-r", "github.com"), None);
+        assert_eq!(github_slug("https://github.com/team/./project", "github.com"), None);
+        assert_eq!(github_slug("https://github.com/o/r.git?x=1", "github.com"), None);
     }
 
     /// #14534: a CLI process outside the daemon's unit has neither the env var
@@ -2008,6 +2004,66 @@ mod tests {
             view.to_json()["passedOver"][0]["source"],
             "the owner's App directory under the primary root"
         );
+
+        // Two expired candidates: each entry carries its own directory's
+        // credential, never its neighbour's (#15124). The workspace copy was
+        // published last, so it is passed over first.
+        let newer = owner_dir(seat.path(), "acme-14936", Some("2020-01-01T00:00:00Z"));
+        stamp_hosts_yml(&expired, published + minutes(10));
+        stamp_hosts_yml(&newer, published + minutes(20));
+        let view = writer_view(
+            seat.path(),
+            Some(repo),
+            &none,
+            &read,
+            Some(primary.path()),
+            &down,
+            published + minutes(30),
+        );
+        let WriterState::Expired { passed_over } = &view.state else {
+            panic!("every published writer expired: {:?}", view.state);
+        };
+        assert_eq!(passed_over.len(), 2, "{view:?}");
+        let json = view.to_json();
+        assert_eq!(json["passedOver"][0]["dir"], newer.display().to_string());
+        assert_eq!(
+            json["passedOver"][0]["source"],
+            "the owner's App directory under this workspace"
+        );
+        assert_eq!(json["passedOver"][0]["credential"]["ageSeconds"], 600);
+        assert_eq!(json["passedOver"][1]["dir"], expired.display().to_string());
+        assert_eq!(
+            json["passedOver"][1]["source"],
+            "the owner's App directory under the primary root"
+        );
+        assert_eq!(json["passedOver"][1]["credential"]["ageSeconds"], 1200);
+
+        // The first candidate's `hosts.yml` vanished between the lookup and
+        // the report (a concurrent refresh replacing the directory), so its
+        // credential is unreadable: the entry stays, paired with `null`, and
+        // the second entry keeps its own credential (#15124).
+        let kept =
+            crate::credential_preflight::published_credential(&expired, published + minutes(30))
+                .unwrap();
+        let view = WriterView {
+            repository: Some(repo.to_owned()),
+            owner: Some("acme-14936".to_owned()),
+            primary_root: Some(primary.path().to_path_buf()),
+            primary_root_source: "LOOM_MACHINE_CHECKOUT",
+            state: WriterState::Expired {
+                passed_over: vec![
+                    (newer.clone(), Source::WorkspaceOwner, None),
+                    (expired.clone(), Source::PrimaryOwner, Some(kept)),
+                ],
+            },
+        };
+        let json = view.to_json();
+        assert_eq!(json["passedOver"].as_array().map(Vec::len), Some(2), "{json}");
+        assert_eq!(json["passedOver"][0]["dir"], newer.display().to_string());
+        assert_eq!(json["passedOver"][0]["credential"], serde_json::Value::Null);
+        assert_eq!(json["passedOver"][1]["dir"], expired.display().to_string());
+        assert_eq!(json["passedOver"][1]["credential"]["ageSeconds"], 1200);
+        std::fs::remove_dir_all(&newer).unwrap();
 
         // No writer published: the owner and the root looked under are named.
         std::fs::remove_dir_all(&expired).unwrap();

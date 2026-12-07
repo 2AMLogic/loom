@@ -220,10 +220,9 @@ pub fn read_worktree_reaper_config(repo_root: &Path) -> WorktreeReaperConfig {
 /// Resolve whether the loop runs — precedence **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &WorktreeReaperConfig) -> bool {
-    if let Ok(v) = std::env::var(WORKTREE_REAPER_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(WORKTREE_REAPER_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the reap cadence — precedence **env > config > default**. A zero or
@@ -918,6 +917,13 @@ pub fn reap_repo(repo_root: &Path, config: &WorktreeReaperConfig) -> ReapReport 
     // improvised prefixes. Own per-repo cooldown, shared with the eager tier.
     let _ = crate::target_orphan_reclaim::run_for(repo_root);
 
+    // #16376: the per-host OpenCode session store grows without bound (10–21 GB
+    // on the crew hosts). Host-level like the passes above, own host-wide
+    // evaluation cooldown; the expensive step runs only in a moment no process
+    // holds the store, so a busy host pays a `/proc` walk per tick. See
+    // `crate::opencode_db_rotation`'s module docs.
+    crate::opencode_db_rotation::run_for(repo_root);
+
     report
 }
 
@@ -1134,15 +1140,14 @@ pub fn spawn_multi_worktree_reaper_task(
         loop {
             ticker.tick().await;
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "worktree_reaper: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "worktree_reaper",
+                module_path!(),
+                &fallback_root,
+            );
 
+            // Registered roots share the same machine-level Codex history.
+            let mut codex_sessions_reported = false;
             for root in roots.clone() {
                 // Orphaned *process* trees first (#5110): a runaway driver
                 // inside an issue worktree pins the worktree's "active
@@ -1160,6 +1165,12 @@ pub fn spawn_multi_worktree_reaper_task(
                 // traffic, and one loop per registered root is simpler to
                 // reason about than three.
                 crate::primary_checkout_reaper::reap_primary_checkout_for(&root).await;
+
+                crate::codex_session_reaper::reap_codex_sessions_for(
+                    &root,
+                    &mut codex_sessions_reported,
+                )
+                .await;
 
                 let config = read_worktree_reaper_config(&root);
                 if !resolve_enabled(&config) {

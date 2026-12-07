@@ -27,71 +27,121 @@
 //! CLI's state tree, fails a test that says why. Every open is read-only.
 //!
 //! What is lifted *out* of the log is equally narrow: a model id the CLI
-//! itself wrote, and — once a capture records the shape — the counters of its
-//! `result` event. Nothing the model printed, no tool argument or result, is
-//! retained.
+//! itself wrote, and the counters of its `result` event. Nothing the model
+//! printed, no tool argument or result, is retained.
 //!
-//! # Schema provenance — what is recorded, and what is not
+//! # Schema provenance
 //!
-//! No host this reader was built on had `agy` installed, so nothing below was
-//! observed first-hand. The **recorded** facts come from the pooled live run
-//! on build `1.5.18-6386224290725888` (linux-x64, 2026-11-27, four launches
-//! through `LOOM_RUNTIME=agy .loom/scripts/spawn-worker.sh` with
-//! `--output-format stream-json` passed as an extra argument;
-//! https://github.com/2AMLogic/loom/issues/15474#issuecomment-7206255449,
-//! summarised in the `agy` section of `defaults/docs/runtime-adapters.md`):
+//! Recorded on build `1.5.18-6386224290725888` (linux-x64) on 2026-12-02, on
+//! a host that ran the recorded pin out of a scratch directory: one pooled
+//! launch through `LOOM_RUNTIME=agy .loom/scripts/spawn-worker.sh -p …` with
+//! `--output-format stream-json` passed as an extra argument, on the `gemini`
+//! pool. What the CLI wrote to stdout and stderr is committed byte for byte
+//! as `loom-daemon/tests/fixtures/agy/stream-json-1.5.18-6386224290725888.jsonl`
+//! (8 lines) and read by every test below. The earlier pooled run on #15474
+//! (2026-11-27, same build, four launches) agrees wherever both record a
+//! fact: the `init` event's fields, and a `result` total of the same order
+//! (12,349 / 15,473 / 12,541 / 12,407 there, 12,087 here).
 //!
-//! - the `init` event carried `model` (`gemini-4-neon`, the id as requested),
-//!   `cwd`, `permission_mode` (`request-review`) and a 60-entry `tools` list;
-//! - the CLI's own log carried
-//!   `model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"` — the
-//!   **effort variant lives on this line**, not in the `init` id;
-//! - a `result` event carried a per-launch total token count (12,349 / 15,473
-//!   / 12,541 / 12,407 across the four launches).
+//! The stream is NDJSON, one object per line, discriminated by `"event"` —
+//! not `"type"` — with the payload under a key of the event's own name:
 //!
-//! **Not recorded**: the `result` event's field names, and whether it splits
-//! input / cached / output at all; and the `type` discriminator of the `init`
-//! event (the record names the event `init`; `"type":"init"` is the
-//! stream-json convention, unconfirmed on this build).
+//! - `{"event":"init","conversation_id":…,"init":{"model":"gemini-4-neon",
+//!   "cwd":…,"tools":[60 names],"permission_mode":"request-review"}}` opens
+//!   the launch. `init.model` is the id as **requested**.
+//! - `{"event":"step_update","step_update":{…}}` narrates the turn; an
+//!   `agent_response` step that reaches `DONE` carries that step's `usage`.
+//! - `{"event":"result","result":{"conversation_id":…,"status":"SUCCESS",
+//!   "response":…,"duration_seconds":…,"num_turns":…,"usage":{"input_tokens":
+//!   11850,"output_tokens":237,"thinking_tokens":170,"cache_read_tokens":7502,
+//!   "total_tokens":12087}}}` closes it: `result.usage` is the launch's total.
 //!
-//! The consequence is deliberate: **no counter is decoded here yet.** A
-//! parser written against guessed field names would either find nothing —
-//! misreporting a counted run as uncounted — or, worse, publish a wrong
-//! number, and the Gemini-on-OpenCode vs Gemini-on-Antigravity comparison this
-//! reader exists to serve is only as good as its counts. [`close`] therefore
-//! reads the log, names why it could not count, and never returns a row; the
-//! first capture on a host that has the binary (#16152's live step) supplies
-//! the shape the decode is written against.
+//! # Mapping to [`ModelUsageTotals`]
+//!
+//! The capture settles the arithmetic in all three of its `usage` objects
+//! (two `agent_response` steps, one `result`):
+//!
+//! - `total_tokens == input_tokens + output_tokens` in each (9,559 + 121 =
+//!   9,680; 2,291 + 116 = 2,407; 11,850 + 237 = 12,087), and the `result`'s
+//!   counters are the sum of the steps' — so the `result` alone is read, and
+//!   a step's `usage` is never added to it.
+//! - `cache_read_tokens` is **outside** `input_tokens`: the second step
+//!   reported 7,502 cached against 2,291 input, which no subset could be.
+//!   `input_tokens` is therefore the uncached prompt and maps one-to-one to
+//!   `input`, exactly as Pi's and Claude's `input` do; `cache_read_tokens`
+//!   maps to `cache_read`.
+//! - `thinking_tokens` is never added to `output`: the CLI's own total does
+//!   not add it, and in each object it is at most `output_tokens` (83 of 121,
+//!   87 of 116, 170 of 237) — the shape of a subset. It is kept for display.
+//! - There is no cache-write counter; both write buckets stay `0`.
+//!
+//! [`AgyLaunchUsage::is_measured`] enforces the first rule: a `usage` whose
+//! `total_tokens` is not `input_tokens + output_tokens` was written under
+//! arithmetic this mapping was not recorded against, and is not a row. An
+//! all-zero `usage` is not one either — the guard Pi's reader keeps against a
+//! fabricated zero-token badge.
+//!
+//! A log is counted whole or not at all ([`results_in_stream`]): one `result`
+//! that is unmeasured, or that neither an alias line nor an `init` names a
+//! model for, yields no row for the log rather than a sum it hides inside.
 //!
 //! # The effort variant (#15059)
 //!
 //! `agy models` lists `-low/medium/high/xhigh` variants, and on the recorded
-//! build a bare `gemini-4-neon` resolved to `gemini-4-neon-medium`. A row's
-//! `model` is therefore the id the CLI **resolved** ([`resolved_model`]), and
-//! the `init` id only when the CLI logged no resolution ([`model`]): the
-//! variant is carried by the model string exactly as the CLI wrote it, never
-//! stripped to the requested alias and never inferred.
+//! build a bare `gemini-4-neon` resolved to `gemini-4-neon-medium`. The
+//! resolution is logged as `model alias "<requested>" resolved to
+//! "<resolved>"`, and a row's `model` is that resolved id whenever the launch
+//! log carries the line ([`resolved_model`]), else the `init` id
+//! ([`requested_model`]): the variant is carried by the model string exactly
+//! as the CLI wrote it, never stripped and never inferred.
+//!
+//! **On the recorded build the CLI writes that line only to its own log.** It
+//! lands under the per-launch `HOME` (`.gemini/antigravity-cli/log/cli-<ts>.log`
+//! or `log/cli-<ts>.log`), not on stdout or stderr (`agy --help` lists
+//! `--log-file` as an override for that path and no stderr sink). Per the
+//! 2026-12-02 operator ruling on #16152, `spawn-agy.sh` runs headless launches
+//! as a child and afterward copies only this launch's first non-JSON `model
+//! alias "<requested>" resolved to "<resolved>"` line onto `stderr`, so this
+//! reader stays launch-log-only (verified offline against a stub; live
+//! confirmation in the attended tick). Because that copied line follows
+//! `{"event":"result",…}` and `# LOOM_TERMINAL_RESULT`, [`results_in_stream`]
+//! resolves an alias line anywhere within the same `# LOOM_LAUNCH` segment. An
+//! explicitly requested variant (`--model gemini-4-neon-high`) is expected to
+//! be reported as requested in `init.model`; that was not run.
 //!
 //! # Cost
 //!
-//! A row would be priced by the existing `observability::runtime_usage::cost`
-//! path off the same Gemini rows the OpenCode route uses — with one gap the
-//! live step inherits: the card aliases `gemini-4-neon` exactly, so a
-//! resolved `gemini-4-neon-medium` is unpriced (and warned about) until the
-//! effort ids are aliased onto that row.
+//! `observability::runtime_usage::cost` uses the same Gemini rates as OpenCode.
+//! The card prices `gemini-4-neon` and its low, medium, high and xhigh thinking
+//! levels at the Neon rate, including a resolved `gemini-4-neon-medium` (#16165).
+//! An unlisted model such as `gemini-4-neon-medium-lite` stays unpriced and
+//! logs a warning the first time it has token usage.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
 use serde_json::Value;
 
+use crate::api_keys_pool::ingest::LAUNCH_RECORD_PREFIX;
 use crate::observability::runtime_usage::missing::UsageMissing;
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
 
-/// The `init` event of `--output-format stream-json` (see "Schema
-/// provenance": the event's name is recorded; the discriminator is the
-/// stream-json convention).
+/// The `speed`/`service_tier` bucket every `agy` row is grouped under: the
+/// stream has neither axis (see "Mapping").
+const DEFAULT_BUCKET: &str = "standard";
+
+/// The key every stream line discriminates on, and the two event names read.
+const EVENT_KEY: &str = "event";
 const INIT_EVENT: &str = "init";
+const RESULT_EVENT: &str = "result";
+
+/// `result.usage`'s counters, as the recorded build names them.
+const INPUT_TOKENS: &str = "input_tokens";
+const OUTPUT_TOKENS: &str = "output_tokens";
+const THINKING_TOKENS: &str = "thinking_tokens";
+const CACHE_READ_TOKENS: &str = "cache_read_tokens";
+const TOTAL_TOKENS: &str = "total_tokens";
 
 /// The CLI's own log line, up to the requested alias: `model alias "`.
 const ALIAS_ANCHOR: &str = "model alias \"";
@@ -99,59 +149,11 @@ const ALIAS_ANCHOR: &str = "model alias \"";
 /// The rest of that line between the two ids: `" resolved to "`.
 const RESOLVED_TO: &str = "\" resolved to \"";
 
-/// Whether `path` is a Loom launch log this reader may open: a
-/// `sweep-issue-<N>.log`, `role-<name>.log` or `step-<role>-<item>.log` whose
-/// parent directory is `logs` inside a `.loom` directory. Everything else —
-/// a per-launch `HOME`, the operator's own state — is refused before any
-/// open.
-///
-/// The step shape is here because the daemon dispatches every role session
-/// as a step (#11898), logging to `step-<role>-<item>.log` — a sweep log name
-/// alone would refuse the very file a step-dispatched launch writes.
-#[must_use]
-pub fn is_launch_log_path(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let in_loom_logs = parent.file_name().is_some_and(|n| n == "logs")
-        && parent
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == ".loom");
-    if !in_loom_logs {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let Some(stem) = name.strip_suffix(".log") else {
-        return false;
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some(issue) = stem.strip_prefix("sweep-issue-") {
-        return digits(issue);
-    }
-    if let Some(role) = stem.strip_prefix("role-") {
-        return is_name_segment(role);
-    }
-    if let Some(rest) = stem.strip_prefix("step-") {
-        let Some((role, item)) = rest.rsplit_once('-') else {
-            return false;
-        };
-        return is_name_segment(role) && digits(item);
-    }
-    false
-}
+/// The role runner's per-invocation header, as it begins a line: that log is
+/// append-only across every invocation of the role.
+const ROLE_RUNNER_HEADER: &str = "\n==== loom-daemon role_runner:";
 
-/// A role-shaped log-name segment: non-empty, and only the characters a role
-/// name is written with — which also rules out every path separator and dot,
-/// so no `..` can ride in through a name.
-fn is_name_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+pub use crate::launch_record::is_launch_log_path;
 
 /// Read a launch log, or `None` when `path` is not one ([`is_launch_log_path`])
 /// or cannot be read. The single file open in this module.
@@ -212,23 +214,38 @@ fn non_empty_str(value: &Value, field: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The model as **requested**, off the `init` event's `model` in `region`.
-/// On the recorded build this is the bare alias (`gemini-4-neon`), which does
-/// not say which effort ran; it is a fallback for [`model`], not the id a row
-/// is published under when the CLI logged a resolution. `None` when no
-/// `init` event carried a non-empty `model`.
+/// The `model` of an `init` event: a JSON object whose `event` is `init`
+/// whose `init` payload carries it. Any other shape names nothing — the
+/// reader was recorded against this one and reads no field by position.
+fn init_model(value: &Value) -> Option<String> {
+    (value.get(EVENT_KEY).and_then(Value::as_str) == Some(INIT_EVENT))
+        .then(|| value.get(INIT_EVENT))
+        .flatten()
+        .and_then(|init| non_empty_str(init, "model"))
+}
+
+/// The `usage` of a `result` event: a JSON object whose `event` is `result`
+/// whose `result` payload carries a `usage` object.
+fn result_usage(value: &Value) -> Option<&Value> {
+    (value.get(EVENT_KEY).and_then(Value::as_str) == Some(RESULT_EVENT))
+        .then(|| value.get(RESULT_EVENT))
+        .flatten()
+        .and_then(|result| result.get("usage"))
+        .filter(|usage| usage.is_object())
+}
+
+/// The model as **requested**, off the `init` event's `init.model` in
+/// `region`. On the recorded build this is the bare alias (`gemini-4-neon`),
+/// which does not say which effort ran; it is a fallback for [`model`], not
+/// the id a row is published under when the launch log carries a resolution.
+/// `None` when no `init` event carried a non-empty `model`.
 #[must_use]
 pub fn requested_model(region: &str) -> Option<String> {
     region
         .lines()
         .map(str::trim)
         .filter(|line| line.starts_with('{'))
-        .find_map(|line| {
-            let event = serde_json::from_str::<Value>(line).ok()?;
-            (event.get("type").and_then(Value::as_str) == Some(INIT_EVENT))
-                .then(|| non_empty_str(&event, "model"))
-                .flatten()
-        })
+        .find_map(|line| init_model(&serde_json::from_str::<Value>(line).ok()?))
 }
 
 /// The model a row is published under: the id the CLI resolved
@@ -240,16 +257,187 @@ pub fn model(region: &str) -> Option<String> {
     resolved_model(region).or_else(|| requested_model(region))
 }
 
-/// Read one launch log and say what could be counted off it.
+/// A non-negative integer counter, or `None` when absent or not a number.
+fn counter(usage: &Value, field: &str) -> Option<i64> {
+    let value = usage.get(field)?;
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().filter(|v| v.is_finite()).map(|v| v as i64))
+        .map(|v| v.max(0))
+}
+
+/// One launch's `result` event, as the CLI reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyLaunchUsage {
+    /// The id the row is published under ([`model`]): the CLI's resolved id
+    /// when its alias line is in the launch log, else the `init` id.
+    pub model: String,
+    /// `input_tokens`: the uncached prompt.
+    pub input: i64,
+    /// `output_tokens`: the completion, thinking included.
+    pub output: i64,
+    /// `thinking_tokens`, kept for display: never added to `output`.
+    pub thinking: Option<i64>,
+    /// `cache_read_tokens`.
+    pub cache_read: i64,
+    /// `total_tokens`, when the CLI reported it.
+    pub total: Option<i64>,
+}
+
+impl AgyLaunchUsage {
+    /// Whether this is a row: at least one token counted, and — when the CLI
+    /// reported a total — the arithmetic the mapping was recorded against
+    /// (`total_tokens == input_tokens + output_tokens`). An all-zero `usage`
+    /// would publish a fabricated zero-token badge, and a total that does not
+    /// add up was written under rules this reader does not know.
+    #[must_use]
+    pub fn is_measured(&self) -> bool {
+        let counted = self.input != 0 || self.output != 0 || self.cache_read != 0;
+        counted
+            && self
+                .total
+                .is_none_or(|total| total == self.input.saturating_add(self.output))
+    }
+}
+
+/// Decode a `result` event's `usage` under `model`. `None` for a `usage` that
+/// reports neither `input_tokens` nor `output_tokens` (unmeasured, not zero)
+/// or that is not [`AgyLaunchUsage::is_measured`].
+fn decode_usage(usage: &Value, model: String) -> Option<AgyLaunchUsage> {
+    let input = counter(usage, INPUT_TOKENS);
+    let output = counter(usage, OUTPUT_TOKENS);
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    let launch = AgyLaunchUsage {
+        model,
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        thinking: counter(usage, THINKING_TOKENS),
+        cache_read: counter(usage, CACHE_READ_TOKENS).unwrap_or(0),
+        total: counter(usage, TOTAL_TOKENS),
+    };
+    launch.is_measured().then_some(launch)
+}
+
+/// Every launch's `result` in a captured stream, in stream order — `None`
+/// when there is none, or when any one of them is not a measured, attributed
+/// launch: a log is counted whole or not at all, so a launch whose count is
+/// unknown never hides inside a sum.
+///
+/// Line-oriented and lenient the way every reader of these logs is: any line
+/// that is not JSON is skipped, unless it is the CLI's alias line. Each
+/// `# LOOM_LAUNCH` record bounds one launch segment, and the first valid alias
+/// line anywhere inside that segment — including one `spawn-agy.sh` copies onto
+/// `stderr` after `{"event":"result",…}` and `# LOOM_TERMINAL_RESULT` — resolves
+/// that segment's model without leaking across `# LOOM_LAUNCH` boundaries in
+/// either direction.
+#[must_use]
+pub fn results_in_stream(text: &str) -> Option<Vec<AgyLaunchUsage>> {
+    let trimmed: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut found = Vec::new();
+    let mut start = 0;
+    for (idx, line) in trimmed.iter().enumerate() {
+        if line.starts_with(LAUNCH_RECORD_PREFIX) {
+            decode_segment(&trimmed[start..idx], &mut found)?;
+            start = idx + 1;
+        }
+    }
+    decode_segment(&trimmed[start..], &mut found)?;
+    (!found.is_empty()).then_some(found)
+}
+
+fn decode_segment(segment: &[&str], found: &mut Vec<AgyLaunchUsage>) -> Option<()> {
+    let resolved = segment.iter().copied().find_map(resolved_model_line);
+    let mut requested: Option<String> = None;
+    for &line in segment {
+        if !line.starts_with('{') {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            let event = value.get(EVENT_KEY).and_then(Value::as_str);
+            if event == Some(INIT_EVENT) {
+                requested = init_model(&value);
+            } else if event == Some(RESULT_EVENT) {
+                let model = resolved.clone().or_else(|| requested.clone())?;
+                found.push(decode_usage(result_usage(&value)?, model)?);
+            }
+        }
+    }
+    Some(())
+}
+
+/// [`results_in_stream`] over one launch log: `None` when `path` is refused
+/// or unreadable, or when the stream yielded nothing.
+#[must_use]
+pub fn results_in_log(log_path: &Path) -> Option<Vec<AgyLaunchUsage>> {
+    read_log(log_path).and_then(|text| results_in_stream(&text))
+}
+
+/// The lines of the **last** invocation in a per-role log — after the last
+/// line-anchored `==== loom-daemon role_runner:` header — or the whole text
+/// when there is none. That log is append-only across every invocation of the
+/// role and a tick reads it at its own end, so the last invocation is the
+/// tick's own: without this the Nth tick's span would carry every earlier
+/// tick's usage too. A header quoted inside a line — a model's text, inside
+/// an event — does not begin an invocation.
+#[must_use]
+pub fn last_invocation(text: &str) -> &str {
+    text.rfind(ROLE_RUNNER_HEADER)
+        .map_or(text, |at| &text[at + 1..])
+}
+
+/// Fold launches into per-model totals — the whole of this module's
+/// arithmetic (see the module doc's "Mapping" section).
+#[must_use]
+pub fn fold_launches(
+    launches: impl IntoIterator<Item = AgyLaunchUsage>,
+) -> Option<Vec<ModelUsageTotals>> {
+    let mut totals: BTreeMap<String, ModelUsageTotals> = BTreeMap::new();
+    for launch in launches {
+        let entry = totals
+            .entry(launch.model.clone())
+            .or_insert_with(|| ModelUsageTotals {
+                model: launch.model.clone(),
+                speed: DEFAULT_BUCKET.to_string(),
+                service_tier: DEFAULT_BUCKET.to_string(),
+                ..ModelUsageTotals::default()
+            });
+        entry.input = entry.input.saturating_add(launch.input);
+        entry.output = entry.output.saturating_add(launch.output);
+        entry.cache_read = entry.cache_read.saturating_add(launch.cache_read);
+    }
+    (!totals.is_empty()).then(|| totals.into_values().collect())
+}
+
+/// Read one launch log — a step's or a sweep's, holding one launch or one
+/// sweep's worth — and say what could be counted off it.
 ///
 /// `Err(StoreUnreadable)` when `log_path` is not a Loom launch log or cannot
 /// be read; otherwise `Err(NoAttributableUsage)` — the log was read, and no
-/// counter was decoded (see "Schema provenance"). Never `Ok`: until a capture
-/// records the `result` event's shape there is no row this reader can stand
-/// behind, and an unknown count is not `0`.
+/// `result` event in it is a measured, attributed launch. Never a row for a
+/// count the CLI did not report: an unknown count is not `0`.
 pub fn close(log_path: &Path) -> Result<Vec<ModelUsageTotals>, UsageMissing> {
-    read_log(log_path).ok_or(UsageMissing::StoreUnreadable)?;
-    Err(UsageMissing::NoAttributableUsage)
+    close_region(log_path, None)
+}
+
+/// [`close`] for a per-role log, of which only its [last
+/// invocation](last_invocation) is this tick's.
+pub fn close_last_invocation(log_path: &Path) -> Result<Vec<ModelUsageTotals>, UsageMissing> {
+    close_region(log_path, Some(last_invocation))
+}
+
+fn close_region(
+    log_path: &Path,
+    region: Option<fn(&str) -> &str>,
+) -> Result<Vec<ModelUsageTotals>, UsageMissing> {
+    let Some(text) = read_log(log_path) else {
+        return Err(UsageMissing::StoreUnreadable);
+    };
+    let text = region.map_or(text.as_str(), |select| select(&text));
+    results_in_stream(text)
+        .and_then(fold_launches)
+        .ok_or(UsageMissing::NoAttributableUsage)
 }
 
 #[cfg(test)]

@@ -90,11 +90,13 @@ impl HoldKind {
 ///
 /// - Ratification (#12992): the latest of its three markers, as for the
 ///   critical-file hold. It is read first and never waived by a standing
-///   authorization class.
+///   authorization class. A person's release, the two approving keys (#16711)
+///   and the ee key's rejection routed to Doctor (#16715, a released marker
+///   with its doctor line) all end the episode on that same marker.
 ///
 /// A critical-file hold wins over merge-risk when both stand: it never
 /// auto-merges, so it is the stricter of the two. A ratification hold wins over
-/// both: only a person's release ends it.
+/// both: nothing but its own release ends it.
 #[must_use]
 pub fn standing_hold<S: AsRef<str>>(comments: &[S]) -> Option<HoldKind> {
     let last = |pred: &dyn Fn(&str) -> bool| comments.iter().rposition(|c| pred(c.as_ref()));
@@ -193,6 +195,44 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     let body = trusted[at].as_ref();
     let head = crate::merge_pr::hold_state::recorded_head(body)?;
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
+}
+
+/// Champion may skip a held head while its ratification notice still covers
+/// the effective reviews. Doctor's repair intent only needs the recorded hold.
+pub(crate) fn hold_at_reviewed_head(
+    bodies: &[String],
+    records: &[serde_json::Value],
+    nwo: &str,
+    pr: u32,
+) -> Option<(String, Option<String>)> {
+    use ratification::Episode;
+    let record = unreleased_hold(bodies)?;
+    let Some((episode, notice)) = ratification::latest_episode(bodies.iter().map(String::as_str))
+    else {
+        return Some(record);
+    };
+    let current_keys = || ratification::trusted_key_status(nwo, u64::from(pr), &record.0, records);
+    let current = match episode {
+        Episode::Held {
+            head,
+            retry_pending,
+        } => {
+            !retry_pending
+                && head.as_ref() == Some(&record.0)
+                && ratification::notice_covers_reviews(
+                    notice,
+                    &ratification::review_stamp(current_keys().as_ref()),
+                )
+        }
+        Episode::KeysReleased { head } => {
+            head.as_ref() == Some(&record.0)
+                && current_keys().is_some_and(|keys| {
+                    crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
+                })
+        }
+        _ => true,
+    };
+    current.then_some(record)
 }
 
 /// A short digest of the effective `champion.standingAuthorizations` for the
@@ -404,11 +444,73 @@ pub fn held_approval_shape<L: AsRef<str>>(labels: &[L]) -> bool {
 }
 
 /// Whether Doctor may work a PR (#11861): [`doctor_shape`] labels, a Champion
-/// hold standing in its **trusted** comments, and the Doctor-cycle cap not hit
-/// since the hold.
+/// hold standing in its **trusted** comments, the Doctor-cycle cap not hit
+/// since the hold, and no park record in the PR body superseding that hold
+/// ([`superseding_park`], #17037). `body` is the PR description; `None`
+/// reads none, so the trusted comments alone decide.
 #[must_use]
-pub fn doctor_may_work<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trusted: &[C]) -> bool {
-    doctor_shape(labels) && standing_hold(trusted).is_some() && !doctor_cycle_capped(trusted)
+pub fn doctor_may_work<L: AsRef<str>, C: AsRef<str>>(
+    labels: &[L],
+    trusted: &[C],
+    body: Option<&str>,
+) -> bool {
+    doctor_shape(labels)
+        && standing_hold(trusted).is_some()
+        && !doctor_cycle_capped(trusted)
+        && !body.is_some_and(superseding_park)
+}
+
+/// Whether one park record is a Champion hold's own reason-only record.
+fn is_hold_record(r: &crate::park_record::ParkRecord) -> bool {
+    r.blocker.is_none()
+        && r.reason.as_deref().is_some_and(|x| {
+            x == MERGE_RISK_HOLD_REASON
+                || x == CRITICAL_FILE_HOLD_REASON
+                || x == ratification::HOLD_REASON
+        })
+}
+
+fn dated(r: &crate::park_record::ParkRecord) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    r.at.as_deref()
+        .and_then(|a| chrono::DateTime::parse_from_rfc3339(a.trim()).ok())
+}
+
+/// Whether `body` carries a park record that supersedes the Champion hold in
+/// it (#17037): a reason-only, non-transient record of any other kind, newer
+/// than the newest hold record — the `by=human` park an operator writes over
+/// a held PR ("parked until after …"). Newer is by `at=` when both records
+/// carry a parseable one (the #16111 rule, `park-record.md`), else by
+/// position: `park-record apply` appends.
+///
+/// Only a reason-only record counts. A `Blocked by:` record keeps its own
+/// release path (Guide's dependency sweep), Champion's evidence-gate record
+/// included, and a `--transient` one expires on its own. A body with no hold
+/// record, or whose newest park is the hold itself, supersedes nothing. The
+/// label does the rest: both dispatch surfaces ask this of a PR that already
+/// carries `loom:blocked`, so a leftover record on an unblocked PR is never
+/// read.
+#[must_use]
+pub fn superseding_park(body: &str) -> bool {
+    let records = crate::park_record::parse(body);
+    let holds: Vec<(usize, Option<chrono::DateTime<chrono::FixedOffset>>)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| is_hold_record(r))
+        .map(|(i, r)| (i, dated(r)))
+        .collect();
+    let Some((hold_pos, _)) = holds.last() else {
+        return false;
+    };
+    let hold_at = holds.iter().filter_map(|(_, t)| *t).max();
+    records.iter().enumerate().any(|(i, r)| {
+        if is_hold_record(r) || r.blocker.is_some() || r.transient.is_some() {
+            return false;
+        }
+        match (dated(r), hold_at) {
+            (Some(t), Some(h)) => t > h,
+            _ => i > *hold_pos,
+        }
+    })
 }
 
 /// Whether Judge may review a PR (#11861): [`judge_shape`] labels and a
@@ -424,14 +526,7 @@ pub fn judge_may_review<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trusted: &[C
 /// decides what Doctor actually works.
 #[must_use]
 pub fn body_declares_hold(body: &str) -> bool {
-    crate::park_record::parse(body).iter().any(|r| {
-        r.blocker.is_none()
-            && r.reason.as_deref().is_some_and(|x| {
-                x == MERGE_RISK_HOLD_REASON
-                    || x == CRITICAL_FILE_HOLD_REASON
-                    || x == ratification::HOLD_REASON
-            })
-    })
+    crate::park_record::parse(body).iter().any(is_hold_record)
 }
 
 #[cfg(test)]
@@ -534,15 +629,80 @@ mod tests {
     fn doctor_works_a_champion_held_pr_only_with_a_trusted_marker() {
         let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
         let shape = ["loom:changes-requested", "loom:blocked"];
-        assert!(doctor_may_work(&shape, &[hold.as_str()]));
+        assert!(doctor_may_work(&shape, &[hold.as_str()], None));
         // No standing marker: a Doctor-cycle-cap park, not Doctor's.
-        assert!(!doctor_may_work::<&str, &str>(&shape, &[]));
+        assert!(!doctor_may_work::<&str, &str>(&shape, &[], None));
         // Another park beside it, or no changes requested: never.
         for extra in ["loom:operator", "loom:operator-only", "loom:frozen"] {
             let l = ["loom:changes-requested", "loom:blocked", extra];
-            assert!(!doctor_may_work(&l, &[hold.as_str()]), "{extra}");
+            assert!(!doctor_may_work(&l, &[hold.as_str()], None), "{extra}");
         }
-        assert!(!doctor_may_work(&["loom:pr", "loom:blocked"], &[hold.as_str()]));
+        assert!(!doctor_may_work(&["loom:pr", "loom:blocked"], &[hold.as_str()], None));
+    }
+
+    /// #17037: a park record newer than the Champion hold — the `by=human`
+    /// park an operator writes over a held PR (gf180-antifuse#640) — takes the
+    /// PR out of Doctor's hands; the verified hold alone keeps its round trip.
+    #[test]
+    fn a_park_newer_than_the_hold_supersedes_it_for_doctor() {
+        let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
+        let shape = ["loom:changes-requested", "loom:blocked"];
+        let rec = |by: &str, at: &str, reason: &str| {
+            crate::park_record::render_park(&[], Some(by), Some(at), Some(reason))
+        };
+        let champion = rec(HOLD_BY, "2026-11-30T22:59:34Z", ratification::HOLD_REASON);
+        let human =
+            rec("human", "2026-12-05T04:27:21Z", "parked until after the Run 3 GDS (2026-12-16)");
+        let superseded = format!("A change.\n\n{champion}\n\n{human}\n");
+        assert!(superseding_park(&superseded));
+        assert!(!doctor_may_work(&shape, &[hold.as_str()], Some(&superseded)));
+        // The verified hold alone, or no body to read, stays Doctor work.
+        let alone = format!("A change.\n\n{champion}\n");
+        assert!(!superseding_park(&alone));
+        assert!(doctor_may_work(&shape, &[hold.as_str()], Some(&alone)));
+        assert!(doctor_may_work(&shape, &[hold.as_str()], None));
+        // Newer is `at=` first, wherever each record sits in the body: a
+        // human park from before the hold is an older leftover, and a later
+        // one supersedes the hold even when it is pasted above it.
+        let earlier = rec("human", "2026-11-29T00:00:00Z", "wait");
+        let later = rec("human", "2026-12-01T00:00:00Z", "wait");
+        for older in [
+            format!("A change.\n\n{earlier}\n\n{champion}\n"),
+            format!("A change.\n\n{champion}\n\n{earlier}\n"),
+        ] {
+            assert!(!superseding_park(&older), "{older}");
+            assert!(doctor_may_work(&shape, &[hold.as_str()], Some(&older)), "{older}");
+        }
+        assert!(superseding_park(&format!("A change.\n\n{later}\n\n{champion}\n")));
+        // An undated record is placed by position: appended after the hold
+        // it supersedes, written before it does not.
+        let undated = r#"<!-- loom:park Blocked by: (unstated) by=human reason="hold" -->"#;
+        assert!(superseding_park(&format!("{alone}\n{undated}")));
+        assert!(!superseding_park(&format!("{undated}\n{alone}")));
+        // Champion's evidence-gate record and a transient park keep their own
+        // release paths: neither supersedes the hold, whatever their date.
+        let gate = crate::park_record::render_park(
+            &[crate::park_record::BlockerRef::local(8301)],
+            Some(HOLD_BY),
+            Some("2026-12-05T04:27:21Z"),
+            Some("champion merge-risk hold: human evidence gate"),
+        );
+        assert!(!superseding_park(&format!("{alone}\n{gate}")));
+        let transient = crate::park_record::render(&crate::park_record::ParkRecord {
+            blocker: None,
+            by: Some("builder".into()),
+            at: Some("2026-12-05T04:27:21Z".into()),
+            reason: None,
+            transient: Some(crate::park_record::Transient {
+                cause: "capacity:batch".into(),
+                attempt: 1,
+                until: Some("2026-12-06T00:00:00Z".into()),
+            }),
+        });
+        assert!(!superseding_park(&format!("{alone}\n{transient}")));
+        // No hold record at all, or no record: nothing to supersede.
+        assert!(!superseding_park(&human));
+        assert!(!superseding_park("no record"));
     }
 
     #[test]
@@ -561,19 +721,19 @@ mod tests {
         let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
         let cap = "PR #7 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s)";
         let shape = ["loom:changes-requested", "loom:blocked"];
-        assert!(!doctor_may_work(&shape, &[hold.as_str(), cap]));
+        assert!(!doctor_may_work(&shape, &[hold.as_str(), cap], None));
         // A cap from before the current hold episode does not count.
-        assert!(doctor_may_work(&shape, &[cap, hold.as_str()]));
+        assert!(doctor_may_work(&shape, &[cap, hold.as_str()], None));
         // The durable marker is the cap record (#11861).
         let marked = format!("{DOCTOR_CYCLE_CAP_MARKER}\nPR #7 parked");
-        assert!(!doctor_may_work(&shape, &[hold.as_str(), marked.as_str()]));
+        assert!(!doctor_may_work(&shape, &[hold.as_str(), marked.as_str()], None));
         // The emitted terminal line with its optional human-attention suffix
         // (`sweep-wave-lifecycle.md`, `sweep-mode-c-lifecycle.md`) is a cap in
         // either episode position.
         let attention =
             "PR #7 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s); human attention required";
-        assert!(!doctor_may_work(&shape, &[hold.as_str(), attention]));
-        assert!(doctor_may_work(&shape, &[attention, hold.as_str()]));
+        assert!(!doctor_may_work(&shape, &[hold.as_str(), attention], None));
+        assert!(doctor_may_work(&shape, &[attention, hold.as_str()], None));
     }
 
     #[test]
@@ -589,9 +749,12 @@ mod tests {
             "Sweep (run sweep-20261005T094112Z-3364552-5dbe0b3b): PR #10406 blocked: doctor cycle exhausted after 2 Doctor→Judge rounds (one grace cycle granted); human attention required. Two Judges disagreed at head 7c03fea1c.",
         ];
         for report in retained_reports {
-            assert!(!doctor_may_work(&shape, &[hold.as_str(), report]), "{report}");
-            assert!(doctor_may_work(&shape, &[report, hold.as_str()]), "{report}");
-            assert!(doctor_may_work(&shape, &[hold.as_str(), &format!("> {report}")]), "{report}");
+            assert!(!doctor_may_work(&shape, &[hold.as_str(), report], None), "{report}");
+            assert!(doctor_may_work(&shape, &[report, hold.as_str()], None), "{report}");
+            assert!(
+                doctor_may_work(&shape, &[hold.as_str(), &format!("> {report}")], None),
+                "{report}"
+            );
         }
     }
 
@@ -599,18 +762,18 @@ mod tests {
     fn trusted_prose_quoting_the_cap_phrase_is_not_a_cap() {
         let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
         let shape = ["loom:changes-requested", "loom:blocked"];
-        assert!(doctor_may_work(&shape, &[hold.as_str()]));
+        assert!(doctor_may_work(&shape, &[hold.as_str()], None));
         // #14862: a trusted audit denies a cap while quoting the legacy
         // phrase — the capped-PR recovery pass did not apply, so the PR keeps
         // its Doctor round trip under the standing hold.
         let audit = "Audit: no Doctor cap exists on this PR. The phrase \"doctor cycle exhausted\" was quoting the cap rule, not recording one, so the capped-PR recovery pass did not apply.";
-        assert!(doctor_may_work(&shape, &[hold.as_str(), audit]));
+        assert!(doctor_may_work(&shape, &[hold.as_str(), audit], None));
         // Prose carrying the record's words mid-line, not as the record, is
         // prose: the whole line must be the terminal record.
         let quoted = "The earlier sweep logged PR #7 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s) before this hold episode began.";
-        assert!(doctor_may_work(&shape, &[hold.as_str(), quoted]));
+        assert!(doctor_may_work(&shape, &[hold.as_str(), quoted], None));
         // A bare mention of the phrase alone is not a record either.
-        assert!(doctor_may_work(&shape, &[hold.as_str(), "doctor cycle exhausted"]));
+        assert!(doctor_may_work(&shape, &[hold.as_str(), "doctor cycle exhausted"], None));
     }
 
     #[test]

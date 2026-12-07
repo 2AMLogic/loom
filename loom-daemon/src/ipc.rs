@@ -1,4 +1,4 @@
-use crate::activity::{ActivityDb, AgentInput, AgentOutput, InputContext, InputType};
+use crate::activity::{ActivityDb, AgentInput, InputContext, InputType};
 use crate::config_resolver;
 use crate::errors::DaemonError;
 use crate::event_bus::EventBus;
@@ -16,7 +16,7 @@ use crate::workspace_pool::WorkspacePool;
 use crate::workspace_registry::WorkspaceRegistry;
 use anyhow::Result;
 use chrono::Utc;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -284,8 +284,7 @@ pub fn in_flight_sweep_ids(
     workspace_pool: &Arc<WorkspacePool>,
     fallback_root: &Path,
 ) -> Vec<String> {
-    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = WorkspaceRegistry::load_effective_roots(fallback_root);
     let mut ids = Vec::new();
     for root in &roots {
         let registry = workspace_pool.get_or_provision(root);
@@ -308,9 +307,8 @@ pub fn in_flight_sweeps(
     workspace_pool: &Arc<WorkspacePool>,
     fallback_root: &Path,
 ) -> Vec<crate::host_loss::InFlight> {
-    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
     let mut out = Vec::new();
-    for root in &workspace_registry.effective_roots(fallback_root) {
+    for root in &WorkspaceRegistry::load_effective_roots(fallback_root) {
         let registry = workspace_pool.get_or_provision(root);
         let sr = registry
             .lock()
@@ -334,8 +332,7 @@ pub fn in_flight_sweeps(
 /// only on the rare force-timeout path, moments before the process exits.
 // A poisoned registry mutex is recovered rather than crashed (#4279).
 fn cancel_all_in_flight(workspace_pool: &Arc<WorkspacePool>, fallback_root: &Path) -> usize {
-    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = WorkspaceRegistry::load_effective_roots(fallback_root);
     let mut cancelled = 0;
     for root in &roots {
         let registry = workspace_pool.get_or_provision(root);
@@ -448,8 +445,7 @@ pub struct IpcServer {
     /// registry is seeded into it, and the autonomous loops provision the other
     /// managed repos' registries on demand. Threaded into the IPC handler so a
     /// request carrying an explicit `workspace_root` can observe/address a sweep
-    /// in a managed repo other than the default workspace, and so
-    /// `DeregisterWorkspace` can evict the in-memory entry.
+    /// in a managed repo other than the default workspace.
     workspace_pool: Arc<WorkspacePool>,
     /// The daemon's primary workspace root (`sweep_workspace`), used as the
     /// `effective_roots` fallback when the machine-level workspace registry is
@@ -2366,55 +2362,6 @@ fn dispatch_would_meet_or_exceed_headroom(h: &DispatchHeadroom) -> bool {
 /// or falsely flip repo B's advisory.
 static DISPATCH_HEADROOM_STATE: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
 
-// ============================================================================
-// Per-terminal input correlation (Issue #4554)
-// ============================================================================
-// `Request::SendInput` and `Request::GetTerminalOutput` are separate IPC round
-// trips for the same agent turn: `SendInput` records the `agent_inputs` row and
-// returns its id, but the forge-event (`prompt_github`) and resource-usage
-// (`resource_usage`) rows recorded from the *output* of that turn are written
-// by a later, independent `GetTerminalOutput` call that has no direct handle
-// on that id. Before this fix both writes hardcoded `input_id: None`, so the
-// `resource_usage -> agent_inputs -> prompt_github` join backing
-// `get_cost_by_issue`/`get_cost_by_pr` could never match in production (#4554).
-//
-// This process-global map tracks the most recently recorded `agent_inputs.id`
-// per terminal so `GetTerminalOutput` can look it up and correlate its writes
-// to the input that (most likely) produced the output being parsed. It is a
-// best-effort correlation, not a strict transactional link: concurrent input on
-// the same terminal between the `SendInput` and the next `GetTerminalOutput`
-// poll would attribute cost to the wrong turn, but every turn still lands on
-// *some* real input row for that terminal (and thus its issue/PR), which is a
-// strict improvement over the always-`None` status quo. Entries are
-// intentionally never evicted on `DestroyTerminal` — a stale mapping is
-// harmless (worst case: one extra analytics write correlates to an older input
-// row for a terminal that no longer exists).
-static LAST_INPUT_ID_BY_TERMINAL: std::sync::LazyLock<Mutex<HashMap<String, i64>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Record `input_id` as the most recent `agent_inputs` row for `terminal_id`.
-/// `0` is the "recording failed" sentinel used by `Request::SendInput` (see
-/// below) and is never a real row id, so it is not recorded.
-fn record_last_input_id(terminal_id: &str, input_id: i64) {
-    if input_id == 0 {
-        return;
-    }
-    LAST_INPUT_ID_BY_TERMINAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(terminal_id.to_string(), input_id);
-}
-
-/// Look up the most recently recorded `agent_inputs.id` for `terminal_id`, if
-/// any turn has been recorded for it yet.
-fn last_input_id_for_terminal(terminal_id: &str) -> Option<i64> {
-    LAST_INPUT_ID_BY_TERMINAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(terminal_id)
-        .copied()
-}
-
 /// Build the advisory/recovery message for a `dispatch_sweep` headroom
 /// transition. Split out from [`emit_dispatch_headroom_advisory_on_change`] so
 /// the message text itself is unit-testable without the global dedup state.
@@ -2499,6 +2446,11 @@ fn handle_request(
 ) -> Response {
     match request {
         Request::Ping => Response::Pong,
+
+        Request::AllocatorStats => Response::AllocatorStats {
+            pid: std::process::id(),
+            stats: crate::allocator::jemalloc_stats(),
+        },
 
         // Structurally unreachable: `handle_client` answers it from
         // `fallback_root` before dispatching here (#14534).
@@ -2610,13 +2562,6 @@ fn handle_request(
                 0
             };
 
-            // Track this input as the terminal's most recent turn so a later
-            // `GetTerminalOutput` call can correlate its forge-event / resource-
-            // usage writes back to it (#4554). Recorded unconditionally (even if
-            // `tm.send_input` below fails) since the `agent_inputs` row itself was
-            // already written above regardless of delivery outcome.
-            record_last_input_id(&id, input_id);
-
             // Send input to terminal
             match tm.send_input(&id, &data) {
                 Ok(()) => Response::InputSent {
@@ -2624,335 +2569,6 @@ fn handle_request(
                     before_commit,
                 },
                 Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
-        Request::GetTerminalOutput { id, start_byte } => {
-            use base64::{engine::general_purpose, Engine as _};
-
-            // Get terminal info first (before releasing lock for output)
-            let terminal_info = {
-                let mut tm = terminal_manager
-                    .lock()
-                    .expect("Terminal manager mutex poisoned");
-                tm.list_terminals().into_iter().find(|t| t.id == id)
-            };
-            // Resolved outside both locks; cached per workspace (#11486).
-            let forge_host = crate::forge_host::host_for_terminal(terminal_info.as_ref());
-
-            let tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            match tm.get_terminal_output(&id, start_byte) {
-                Ok((output_bytes, byte_count)) => {
-                    // Record output sample to activity database if there's new data
-                    if !output_bytes.is_empty() {
-                        let output_str = String::from_utf8_lossy(&output_bytes).to_string();
-                        // Take first 1024 characters (not bytes) to avoid slicing multi-byte UTF-8 chars
-                        let preview = if output_str.chars().count() > 1024 {
-                            output_str.chars().take(1024).collect::<String>()
-                        } else {
-                            output_str.clone()
-                        };
-
-                        // Correlate this output batch with the most recently recorded
-                        // input for this terminal (#4554) — `SendInput` and
-                        // `GetTerminalOutput` are separate IPC round trips for the
-                        // same turn, and this is the only link between them.
-                        let correlated_input_id = last_input_id_for_terminal(&id);
-
-                        let output_record = AgentOutput {
-                            id: None,
-                            input_id: correlated_input_id,
-                            terminal_id: id.clone(),
-                            timestamp: Utc::now(),
-                            content: Some(output_str.clone()),
-                            content_preview: Some(preview),
-                            exit_code: None,
-                            metadata: None,
-                        };
-
-                        if let Ok(db) = activity_db.lock() {
-                            if let Err(e) = db.record_output(&output_record) {
-                                log::warn!("Failed to record output to activity database: {e}");
-                            }
-
-                            // Forge events, matched on this terminal's forge host (#11486).
-                            crate::forge_host::record_forge_events(
-                                &db,
-                                &output_str,
-                                forge_host.as_deref(),
-                                correlated_input_id,
-                            );
-
-                            // Parse terminal output for resource usage (token counts, costs)
-                            match db.record_resource_usage_from_output(
-                                correlated_input_id,
-                                &output_str,
-                                None,
-                            ) {
-                                Ok(Some(usage_id)) => {
-                                    log::debug!(
-                                        "Recorded resource usage (id: {usage_id}) from terminal output"
-                                    );
-                                }
-                                Ok(None) => {
-                                    // No resource usage found in output - this is normal
-                                }
-                                Err(e) => {
-                                    log::warn!("Failed to record resource usage: {e}");
-                                }
-                            }
-
-                            // Parse terminal output for quality metrics (test results, lint errors, build status)
-                            // Issue #1054: Track test and quality outcomes
-                            // Skipped when no input correlates (#13100): a row with a
-                            // placeholder input_id would never match the stats joins.
-                            if let Some(input_id) = correlated_input_id {
-                                match db.record_quality_from_output(input_id, &output_str) {
-                                    Ok(Some(metrics_id)) => {
-                                        log::debug!(
-                                            "Recorded quality metrics (id: {metrics_id}) from terminal output"
-                                        );
-                                    }
-                                    Ok(None) => {
-                                        // No quality metrics found in output - this is normal
-                                    }
-                                    Err(e) => {
-                                        log::warn!("Failed to record quality metrics: {e}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Encode bytes as base64 for JSON transmission
-                    let output = general_purpose::STANDARD.encode(&output_bytes);
-                    log::debug!(
-                        "GetTerminalOutput: {} raw bytes -> {} base64 chars, total byte_count={}",
-                        output_bytes.len(),
-                        output.len(),
-                        byte_count
-                    );
-                    Response::TerminalOutput { output, byte_count }
-                }
-                Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
-        Request::CheckSessionHealth { id } => {
-            let tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            match tm.has_tmux_session(&id) {
-                Ok(has_session) => Response::SessionHealth { has_session },
-                Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
-        Request::GetTerminalActivity { id, limit } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.get_terminal_activity(&id, limit) {
-                    Ok(entries) => Response::TerminalActivity { entries },
-                    Err(e) => {
-                        log::error!("Failed to get terminal activity: {e}");
-                        Response::StructuredError(DaemonError::activity_query_failed(
-                            "get terminal activity",
-                            &e.to_string(),
-                        ))
-                    }
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetCurrentCommit { working_dir } => {
-            let working_path = std::path::Path::new(&working_dir);
-            let commit = git_utils::get_current_commit(working_path);
-            Response::CurrentCommit { commit }
-        }
-
-        // ====================================================================
-        // Issue Claim Registry Handlers (Issue #1159)
-        // ====================================================================
-        Request::ClaimIssue {
-            number,
-            claim_type,
-            terminal_id,
-            label,
-            agent_role,
-            stale_threshold_secs,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.claim_issue(
-                    number,
-                    claim_type,
-                    &terminal_id,
-                    label.as_deref(),
-                    agent_role.as_deref(),
-                    stale_threshold_secs,
-                ) {
-                    Ok(result) => Response::ClaimResult(result),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "claim issue",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::ReleaseClaim {
-            number,
-            claim_type,
-            terminal_id,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.release_claim(number, claim_type, terminal_id.as_deref()) {
-                    Ok(released) => {
-                        if released {
-                            Response::Success
-                        } else {
-                            Response::StructuredError(
-                                DaemonError::new(
-                                    crate::errors::ErrorDomain::Activity,
-                                    crate::errors::ErrorCode::ACTIVITY_QUERY_FAILED,
-                                    "Claim not found or not owned",
-                                )
-                                .recoverable(false),
-                            )
-                        }
-                    }
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "release claim",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::HeartbeatClaim {
-            number,
-            claim_type,
-            terminal_id,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.heartbeat_claim(number, claim_type, &terminal_id) {
-                    Ok(updated) => {
-                        if updated {
-                            Response::Success
-                        } else {
-                            Response::StructuredError(
-                                DaemonError::new(
-                                    crate::errors::ErrorDomain::Activity,
-                                    crate::errors::ErrorCode::ACTIVITY_QUERY_FAILED,
-                                    "Claim not found or not owned",
-                                )
-                                .recoverable(false),
-                            )
-                        }
-                    }
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "update heartbeat",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetClaim { number, claim_type } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.get_claim(number, claim_type) {
-                    Ok(claim) => Response::Claim(claim),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get claim",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetTerminalClaims { terminal_id } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.get_claims_by_terminal(&terminal_id) {
-                    Ok(claims) => Response::Claims(claims),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get terminal claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetAllClaims => {
-            if let Ok(db) = activity_db.lock() {
-                match db.get_all_claims() {
-                    Ok(claims) => Response::Claims(claims),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get all claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetClaimsSummary {
-            stale_threshold_secs,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                let threshold = stale_threshold_secs.unwrap_or(3600);
-                match db.get_claims_summary(threshold) {
-                    Ok(summary) => Response::ClaimsSummary(summary),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get claims summary",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::ReleaseStaleCliams {
-            stale_threshold_secs,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                let threshold = stale_threshold_secs.unwrap_or(3600);
-                match db.release_stale_claims(threshold) {
-                    Ok(count) => Response::ClaimsReleased { count },
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "release stale claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::ReleaseTerminalClaims { terminal_id } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.release_terminal_claims(&terminal_id) {
-                    Ok(count) => Response::ClaimsReleased { count },
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "release terminal claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
             }
         }
 
@@ -3036,8 +2652,7 @@ fn handle_request(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     sr.config().workspace_root.clone()
                 };
-                let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-                let roots = workspace_registry.effective_roots(&fallback_root);
+                let roots = WorkspaceRegistry::load_effective_roots(&fallback_root);
                 let mut sweeps = Vec::new();
                 for root in &roots {
                     let registry = workspace_pool.get_or_provision(root);
@@ -3190,8 +2805,7 @@ fn handle_request(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         sr.config().workspace_root.clone()
                     };
-                    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-                    let roots = workspace_registry.effective_roots(&fallback_root);
+                    let roots = WorkspaceRegistry::load_effective_roots(&fallback_root);
                     let mut entries = Vec::new();
                     for root in &roots {
                         let registry = workspace_pool.get_or_provision(root);
@@ -3345,18 +2959,6 @@ fn handle_request(
         }
 
         // ====================================================================
-        // Workspace Registry Handlers (Issue #3926 — phase 1 of #3835)
-        // ====================================================================
-        Request::RegisterWorkspace {
-            root,
-            config_overrides,
-        } => handle_register_workspace(&root, config_overrides),
-
-        Request::DeregisterWorkspace { root } => handle_deregister_workspace(&root, workspace_pool),
-
-        Request::ListWorkspaces => handle_list_workspaces(),
-
-        // ====================================================================
         // Durable Watch Registry Handlers (Issue #3971)
         // ====================================================================
         Request::RegisterWatch {
@@ -3412,132 +3014,10 @@ fn handle_request(
     }
 }
 
-/// Load, mutate, and persist the machine-level workspace registry for a
-/// `RegisterWorkspace` request. Both the CLI and this IPC handler operate on the
-/// same `~/.loom/workspaces.json` file, so an edit through either surface is
-/// visible to the other (hot-apply).
-fn handle_register_workspace(root: &str, config_overrides: Option<serde_json::Value>) -> Response {
-    use crate::workspace_registry::{default_registry_path, AddOutcome, WorkspaceRegistry};
-
-    let path = match default_registry_path() {
-        Ok(p) => p,
-        Err(e) => {
-            return Response::Error {
-                message: format!("register_workspace: {e}"),
-            }
-        }
-    };
-    let mut registry = match WorkspaceRegistry::load(&path) {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::Error {
-                message: format!("register_workspace: load failed: {e}"),
-            }
-        }
-    };
-    match registry.add(Path::new(root), config_overrides) {
-        Ok(AddOutcome::AlreadyPresent { canonical }) => Response::WorkspaceRegistered {
-            root: canonical,
-            already_present: true,
-            looks_like_workspace: true,
-        },
-        Ok(AddOutcome::Added {
-            canonical,
-            looks_like_workspace,
-        }) => {
-            if let Err(e) = registry.save(&path) {
-                return Response::Error {
-                    message: format!("register_workspace: save failed: {e}"),
-                };
-            }
-            Response::WorkspaceRegistered {
-                root: canonical,
-                already_present: false,
-                looks_like_workspace,
-            }
-        }
-        Err(e) => Response::Error {
-            message: format!("register_workspace: {e}"),
-        },
-    }
-}
-
-/// Load, mutate, and persist the workspace registry for a `DeregisterWorkspace`
-/// request, then evict the deregistered repo's in-memory sweep registry from the
-/// [`WorkspacePool`] (Issue #3929) so its background reaper stops and it does not
-/// leak. The seeded default workspace is guarded inside [`WorkspacePool::evict`]
-/// (a no-op there), and a live sweep child is never killed — only the in-memory
-/// tracking goes away.
-fn handle_deregister_workspace(root: &str, workspace_pool: &Arc<WorkspacePool>) -> Response {
-    use crate::workspace_registry::{default_registry_path, normalize_path, WorkspaceRegistry};
-
-    let path = match default_registry_path() {
-        Ok(p) => p,
-        Err(e) => {
-            return Response::Error {
-                message: format!("deregister_workspace: {e}"),
-            }
-        }
-    };
-    let mut registry = match WorkspaceRegistry::load(&path) {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::Error {
-                message: format!("deregister_workspace: load failed: {e}"),
-            }
-        }
-    };
-    let canonical = normalize_path(Path::new(root));
-    let was_present = registry.remove(Path::new(root));
-    if was_present {
-        if let Err(e) = registry.save(&path) {
-            return Response::Error {
-                message: format!("deregister_workspace: save failed: {e}"),
-            };
-        }
-    }
-    // Evict the in-memory pool entry (best-effort, idempotent). The pool keys on
-    // the same normalized root the registry stores, and guards the seeded
-    // default workspace internally.
-    let evicted = workspace_pool.evict(&canonical);
-    if evicted {
-        log::info!(
-            "deregister_workspace: evicted pooled sweep registry for {}",
-            canonical.display()
-        );
-    }
-    Response::WorkspaceDeregistered {
-        root: canonical,
-        was_present,
-    }
-}
-
-/// Load and return the workspace registry for a `ListWorkspaces` request.
-fn handle_list_workspaces() -> Response {
-    use crate::workspace_registry::{default_registry_path, WorkspaceRegistry};
-
-    let path = match default_registry_path() {
-        Ok(p) => p,
-        Err(e) => {
-            return Response::Error {
-                message: format!("list_workspaces: {e}"),
-            }
-        }
-    };
-    match WorkspaceRegistry::load(&path) {
-        Ok(registry) => Response::WorkspaceList {
-            workspaces: registry.workspaces,
-        },
-        Err(e) => Response::Error {
-            message: format!("list_workspaces: load failed: {e}"),
-        },
-    }
-}
-
 /// Register a durable watch (Issue #3971). Operates on the machine-level watches
-/// file (`~/.loom/watches.json`) directly — like [`handle_register_workspace`],
-/// the daemon's monitor loop re-reads the file each tick (hot-apply), so a watch
-/// added here is picked up without any in-memory registration.
+/// file (`~/.loom/watches.json`) directly: the daemon's monitor loop re-reads the
+/// file each tick (hot-apply), so a watch added here is picked up without any
+/// in-memory registration.
 fn handle_register_watch(
     kind: crate::watch_registry::WatchKind,
     number: u32,

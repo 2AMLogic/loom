@@ -81,6 +81,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 
 use crate::fs_util::human_size;
+use crate::host_wide_cooldown::PerRepoCooldown;
 
 mod mount_boundary;
 mod process_activity;
@@ -523,51 +524,17 @@ pub fn parent_repo_of(worktree: &Path) -> Option<PathBuf> {
 }
 
 /// The `origin` remote URL of `worktree`, or `None` (no origin / git failed).
+/// The shared cached read (#16638): asked once per root, again when the
+/// checkout's config changes.
 #[must_use]
 pub fn origin_url(worktree: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if url.is_empty() {
-        None
-    } else {
-        Some(url)
-    }
+    crate::git_utils::origin_url(worktree)
 }
 
-/// `owner/repo` for a GitHub `origin` URL (`https://` or `ssh`/`scp` forms),
-/// or `None` for any other host/shape — a non-GitHub forge is unresolvable
-/// and the root is preserved, never removed on a guess.
-#[must_use]
-pub fn github_slug_from_url(url: &str, gh_host: &str) -> Option<String> {
-    let parsed;
-    let (host, path) = if let Some(rest) = url.strip_prefix("git@") {
-        rest.split_once(':')?
-    } else if url.starts_with("https://") || url.starts_with("ssh://") {
-        parsed = reqwest::Url::parse(url).ok()?;
-        // HTTPS parsing already folds its default port; SSH retains explicit :22.
-        if !matches!((parsed.scheme(), parsed.port()), ("https", None) | ("ssh", None | Some(22)))
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return None;
-        }
-        (parsed.host_str()?, parsed.path())
-    } else {
-        return None;
-    };
-    let path = path.trim_matches('/');
-    let slug = path.strip_suffix(".git").unwrap_or(path);
-    (host.eq_ignore_ascii_case(gh_host) && crate::forge_slug::valid_slug(slug))
-        .then(|| slug.to_owned())
-}
+/// The `owner/repo` for a GitHub `origin` URL, shared with every other
+/// strict GitHub remote parser (#16605); see
+/// [`crate::forge_slug::github_slug_from_url`].
+pub use crate::forge_slug::github_slug_from_url;
 
 /// Read the origin of this checkout only. Git would otherwise walk up to
 /// an enclosing repository when a registered checkout has disappeared.
@@ -1067,35 +1034,12 @@ pub fn log_report(report: &ScratchRootReport) {
 // Process-global per-repo cooldown state
 // ============================================================================
 
-static LAST_RUN_AT: OnceLock<Mutex<std::collections::BTreeMap<PathBuf, DateTime<Utc>>>> =
-    OnceLock::new();
-
-fn last_run_slot() -> &'static Mutex<std::collections::BTreeMap<PathBuf, DateTime<Utc>>> {
-    LAST_RUN_AT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
-}
-
-fn last_run_at(repo_root: &Path) -> Option<DateTime<Utc>> {
-    last_run_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(repo_root)
-        .copied()
-}
-
-fn record_run(repo_root: &Path, now: DateTime<Utc>) {
-    last_run_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(repo_root.to_path_buf(), now);
-}
+static COOLDOWN: PerRepoCooldown = PerRepoCooldown::new();
 
 /// Drop cooldown state. Test-only seam.
 #[doc(hidden)]
 pub fn reset_state_for_test() {
-    last_run_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    COOLDOWN.reset();
 }
 
 /// The production ticket probe: REST issue state of `<owner>/<repo>`'s
@@ -1172,25 +1116,20 @@ fn run_for_roots(
     }
 
     let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&config);
-    if let Some(last) = last_run_at(repo_root) {
-        let since_secs = (now - last).num_seconds();
-        if since_secs >= 0 && since_secs < i64::try_from(min_interval_secs).unwrap_or(i64::MAX) {
-            let report = ScratchRootReport {
-                repo_root: repo_root.to_path_buf(),
-                enabled: true,
-                dry_run,
-                candidates: 0,
-                removed: Vec::new(),
-                planned: Vec::new(),
-                preserved: Vec::new(),
-                deferred: Some(format!(
-                    "a pass ran {since_secs}s ago (cooldown {min_interval_secs}s)"
-                )),
-                at: now,
-            };
-            log_report(&report);
-            return report;
-        }
+    if let Some(reason) = COOLDOWN.deferred_reason(repo_root, now, min_interval_secs) {
+        let report = ScratchRootReport {
+            repo_root: repo_root.to_path_buf(),
+            enabled: true,
+            dry_run,
+            candidates: 0,
+            removed: Vec::new(),
+            planned: Vec::new(),
+            preserved: Vec::new(),
+            deferred: Some(reason),
+            at: now,
+        };
+        log_report(&report);
+        return report;
     }
 
     let max_age_secs =
@@ -1203,7 +1142,7 @@ fn run_for_roots(
     };
     let owner = unique_workspace_slug(repo_root);
     let report = sweep(repo_root, owner.as_deref(), roots, &probes, dry_run, recorder);
-    record_run(repo_root, now);
+    COOLDOWN.record(repo_root, now);
     log_report(&report);
     report
 }

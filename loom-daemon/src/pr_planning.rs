@@ -16,9 +16,13 @@ mod listing;
 mod tests;
 #[cfg(test)]
 mod workflow_shaped_tests;
-pub use ci_gate::{cached_answer as ci_pending_cached, ci_pending};
+pub use ci_gate::{
+    cached_answer as ci_pending_cached, cached_facts as ci_gate_cached_facts, ci_pending,
+    CiGateFacts,
+};
 pub use listing::{
     ci_pending_at_sha, ci_pending_head, fetch_queue, has_judge_fallback, has_judge_work,
+    CiGateReading,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -139,7 +143,8 @@ fn champion_reads_hold(role: PrRole, park: &str) -> bool {
 /// `crate::champion_hold::doctor_may_work`) or handed back to Judge
 /// (`loom:review-requested` / `loom:reviewing` + `loom:blocked`,
 /// `crate::champion_hold::judge_may_review`), each with a standing trusted
-/// hold marker.
+/// hold marker; Doctor's also with no park record in the PR body newer than
+/// the hold (#17037).
 pub const CHAMPION_HOLD_FIELD: &str = "championHold";
 
 /// Whether Doctor's or Judge's queue keeps `park` on `row` (#11861): the

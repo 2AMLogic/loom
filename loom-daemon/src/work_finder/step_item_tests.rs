@@ -182,7 +182,7 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
                 labels: labels(&[APPROVED, "loom:blocked"]),
                 head_ref: Some(parent_branch.into()),
                 same_repo: true,
-                markers: PullMarkers::from_trusted(&trusted(&[MERGE_RISK_HOLD_MARKER])),
+                markers: PullMarkers::from_trusted(&trusted(&[MERGE_RISK_HOLD_MARKER]), "o/r", 5),
                 ..PullInput::default()
             },
             PullInput {
@@ -258,13 +258,78 @@ fn sequencing_exception_preserves_follower_holds_and_requires_both_labels() {
             pulls: vec![PullInput {
                 number: 21,
                 labels: labels(&[SEQUENCED, CHANGES_REQUESTED, MERGE_CONFLICT, hold]),
-                markers: PullMarkers::from_trusted(&trusted(comments)),
+                markers: PullMarkers::from_trusted(&trusted(comments), "o/r", 5),
                 ..PullInput::default()
             }],
             ..Inputs::default()
         });
         assert_eq!(items[0].verdict, expected, "{hold} {comments:?}");
     }
+}
+
+/// #17037: the Doctor repair of a verified Champion hold is drawn while the
+/// hold is the newest park in the PR body, and passes `blocked` once a newer
+/// reason-only park record (an operator's `by=human` park) supersedes it.
+#[test]
+fn a_park_newer_than_the_champion_hold_passes_the_pr_instead_of_drawing_doctor() {
+    let rec = |by: &str, at: &str, reason: &str| {
+        crate::park_record::render_park(&[], Some(by), Some(at), Some(reason))
+    };
+    let champion = rec(
+        crate::champion_hold::HOLD_BY,
+        "2026-11-30T22:59:34Z",
+        "champion ratification hold",
+    );
+    let human = rec("human", "2026-12-05T04:27:21Z", "parked until after the Run 3 GDS");
+    let superseded = format!("A change.\n\n{champion}\n\n{human}\n");
+    let alone = format!("A change.\n\n{champion}\n");
+    for (body, state, verdict) in [
+        (Some(alone), ItemState::Held, Verdict::Step(Step::Doctor)),
+        // A body that could not be read: the trusted marker alone decides.
+        (None, ItemState::Held, Verdict::Step(Step::Doctor)),
+        (Some(superseded), ItemState::Blocked, Verdict::Pass(PassReason::Blocked)),
+    ] {
+        let items = classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 640,
+                labels: labels(&[CHANGES_REQUESTED, "loom:blocked"]),
+                body,
+                markers: PullMarkers::from_trusted(&trusted(&[MERGE_RISK_HOLD_MARKER]), "o/r", 640),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        });
+        assert_eq!((items[0].state, items[0].verdict), (state, verdict));
+    }
+}
+
+/// #17037: a PR a Judge parked for a cancelled check — `loom:review-requested`
+/// beside `loom:blocked` and the `by=judge` park record — passes `blocked`, so
+/// the evidence that parked it cannot redraw Judge.
+#[test]
+fn a_pr_parked_for_a_cancelled_check_is_not_drawn_for_review() {
+    let record = crate::park_record::render_park(
+        &[],
+        Some("judge"),
+        Some("2026-12-04T10:51:00Z"),
+        Some(
+            "CI check design netlist checks cancelled at head 333333333333; the one rerun \
+             allowed for this head did not replace it",
+        ),
+    );
+    let items = classify(&Inputs {
+        pulls: vec![PullInput {
+            number: 744,
+            labels: labels(&[REVIEW_REQUESTED, "loom:blocked"]),
+            body: Some(format!("A change.\n\n{record}\n")),
+            ..PullInput::default()
+        }],
+        ..Inputs::default()
+    });
+    assert_eq!(
+        (items[0].state, items[0].verdict),
+        (ItemState::Blocked, Verdict::Pass(PassReason::Blocked))
+    );
 }
 
 #[test]
@@ -308,26 +373,27 @@ fn park_kind_and_capabilities_read_a_capability_only_park() {
 }
 
 fn trusted(bodies: &[&str]) -> TrustedComments {
-    TrustedComments(bodies.iter().map(|b| (*b).to_string()).collect())
+    TrustedComments(bodies.iter().map(|b| (*b).to_string()).collect(), Vec::new())
 }
 
 #[test]
 fn pull_markers_come_from_trusted_comments() {
-    assert_eq!(PullMarkers::from_trusted(&trusted(&[])), PullMarkers::default());
+    assert_eq!(PullMarkers::from_trusted(&trusted(&[]), "o/r", 5), PullMarkers::default());
     let hold = format!("{CRITICAL_FILE_HOLD_MARKER}\nheld");
-    let marked = PullMarkers::from_trusted(&trusted(&[&hold]));
+    let marked = PullMarkers::from_trusted(&trusted(&[&hold]), "o/r", 5);
     assert!(marked.champion_hold && !marked.doctor_cycle_capped);
     let cap = format!("{DOCTOR_CYCLE_CAP_MARKER}\ncapped");
-    let capped = PullMarkers::from_trusted(&trusted(&[&hold, &cap]));
+    let capped = PullMarkers::from_trusted(&trusted(&[&hold, &cap]), "o/r", 5);
     assert!(capped.champion_hold && capped.doctor_cycle_capped);
 }
 
 #[test]
 fn pull_markers_record_the_hold_head_until_a_release() {
     let hold = format!("{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head=abc1234 -->");
-    let m = PullMarkers::from_trusted(&trusted(&[&hold]));
+    let m = PullMarkers::from_trusted(&trusted(&[&hold]), "o/r", 5);
     assert_eq!(m.hold_head.as_deref(), Some("abc1234"));
-    let released = PullMarkers::from_trusted(&trusted(&[&hold, "clear the hold \u{2014} ok"]));
+    let released =
+        PullMarkers::from_trusted(&trusted(&[&hold, "clear the hold \u{2014} ok"]), "o/r", 5);
     assert_eq!(released.hold_head, None);
 }
 
@@ -618,4 +684,79 @@ fn held_non_closing_link_waits_for_branch_metadata() {
     assert_eq!(held[0].operator_hold_issue, Some(9));
     inputs.pulls[0].head_ref = Some("topic".into());
     assert_eq!(classify(&inputs)[0].step(), Some(Step::Judge));
+}
+
+/// #16709: a held, approved PR one runtime short of its two-runtime proof is
+/// a Judge step carrying the runtimes to avoid, not a Champion re-evaluation;
+/// a complete proof (or none asked for) keeps the Champion row.
+#[test]
+fn a_held_pr_short_one_runtime_draws_the_second_judge() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let lease = |id: u64, s: &str, r: &str| {
+        serde_json::json!({
+            "id": id,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": format!("<!-- loom:pr-lease-released role=judge host=h sweep={s} step=judge runtime={r} -->"),
+        })
+    };
+    let approval = |id: u64, s: &str, r: &str| {
+        serde_json::json!({
+            "id": id,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": format!(
+                "ok\n<!-- loom:verdict-runtime runtime={r} session={s} -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+            ),
+        })
+    };
+    let hold = serde_json::json!({"id": 30, "body": format!("{MERGE_RISK_HOLD_MARKER}\nheld")});
+    let markers = |records: Vec<serde_json::Value>| {
+        let bodies = records
+            .iter()
+            .filter_map(|r| r["body"].as_str().map(str::to_string))
+            .collect();
+        PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 5)
+    };
+    let item_for = |m: PullMarkers| {
+        let inputs = Inputs {
+            pulls: vec![PullInput {
+                number: 20,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                markers: m,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        };
+        classify(&inputs).remove(0)
+    };
+    let one = markers(vec![
+        lease(1, "step-judge-20-1", "claude"),
+        approval(10, "step-judge-20-1", "claude"),
+        hold.clone(),
+    ]);
+    assert!(one.champion_hold);
+    let item = item_for(one);
+    assert_eq!(item.step(), Some(Step::Judge));
+    assert_eq!(item.target(), Some(20));
+    let review = item
+        .second_review
+        .expect("the runtimes to avoid ride on the item");
+    assert_eq!(
+        (review.head.as_str(), review.exclude_runtimes),
+        (HEAD, vec!["claude".to_string()])
+    );
+
+    let two = markers(vec![
+        lease(1, "step-judge-20-1", "claude"),
+        lease(2, "step-judge-20-2", "codex"),
+        approval(10, "step-judge-20-1", "claude"),
+        hold.clone(),
+        approval(40, "step-judge-20-2", "codex"),
+    ]);
+    let item = item_for(two);
+    assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(item.second_review, None);
+
+    // An approval no daemon dispatch binds asks for nothing.
+    let item = item_for(markers(vec![approval(10, "step-judge-20-1", "claude"), hold]));
+    assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
 }

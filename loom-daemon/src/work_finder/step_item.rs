@@ -54,8 +54,9 @@
 //! | PR in GitHub's merge queue | pass `queued` |
 //! | issue's linked PR is another item's | pass `shared_pr` |
 //! | PR `loom:sequenced` without both `loom:changes-requested` and `loom:merge-conflict` | pass `sequenced` |
+//! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, the newest verdict an approval one runtime short of the two-runtime proof (#16709) | Judge (independent second review, on another runtime) |
 //! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker | Champion hold re-evaluation |
-//! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped | Doctor |
+//! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
 //! | PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
 //! | any other blocked PR | pass `blocked` |
 //! | PR `loom:changes-requested` | Doctor |
@@ -103,6 +104,11 @@
 //!   Champion `--issue`'s "every blocker closed" check would be vacuously true
 //!   for them (`champion-targeted.md`, `--issue` step 1). A hold record beside
 //!   a dependency record keeps the hold's kind: fail closed.
+//! - **A superseded hold.** A reason-only park record newer than the
+//!   Champion hold in the PR body — an operator's `by=human` park over a
+//!   held PR — is the current hold, and the authorized Doctor repair is off
+//!   until a person lifts it ([`crate::champion_hold::superseding_park`],
+//!   #17037): the row passes `blocked`. The hold alone keeps its row.
 //! - **Triage.** An unlabelled PR (hand-opened, or a role stopped before
 //!   labelling it) is Champion's, not Judge's (#12499): Champion adds
 //!   `loom:review-requested`, or blocks it with a reason, or asks the
@@ -321,7 +327,14 @@ pub struct PullMarkers {
     /// (#12933); `None` for a legacy hold, which is redrawn once.
     #[serde(default)]
     pub hold_auth: Option<String>,
+    /// The independent second review the verdict record still asks for
+    /// (#16709, [`crate::verdict_gate::independent::second_review_wanted`]):
+    /// the approved head and the runtimes that already approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_review: Option<SecondReview>,
 }
+
+pub use crate::verdict_gate::independent::SecondReview;
 
 /// One repository's lanes this tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +394,16 @@ pub struct Item {
     /// Absent when the label is on the PR itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_hold_issue: Option<u32>,
+    /// What the draw saw of the step's PR (#16722): set by the step tick's
+    /// gather for a step compared by input, from reads it already made, and
+    /// sent with the captain claim. Never a draw term; not serialized.
+    #[serde(skip)]
+    pub inputs: Option<crate::step_dispatch::input_fingerprint::InputFingerprint>,
+    /// #16709: set on a Judge step drawn as an independent second review;
+    /// the spawn refuses the runtimes it names. The step path re-checks its
+    /// head against the PR's live head (`step_dispatch::gather`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_review: Option<SecondReview>,
 }
 
 impl Item {
@@ -845,11 +868,15 @@ fn classify_item(
         story_points: None,
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
         pr_review: !shared && is_review_pr(&pr_labels),
+        inputs: None,
         operator_hold_issue: if verdict == Verdict::Pass(PassReason::Operator) {
             holding_issue
         } else {
             None
         },
+        second_review: pr
+            .filter(|_| state == ItemState::Held && verdict == Verdict::Step(Step::Judge))
+            .and_then(|p| p.markers.second_review.clone()),
     }
 }
 
@@ -925,9 +952,23 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     if super::is_blocked_hold(labels) {
         let hold = pr.markers.champion_hold;
         if hold && has(labels, APPROVED) && !changes_requested {
+            // #16709: a protected PR one runtime short of its two-runtime
+            // proof gets the independent second Judge first; once that
+            // verdict lands (a release signal for the hold), Champion
+            // re-evaluates as before.
+            if pr.markers.second_review.is_some() && !has(labels, REVIEW_REQUESTED) {
+                return step(ItemState::Held, Step::Judge);
+            }
             return step(ItemState::Held, Step::ChampionHoldReevaluate);
         }
-        if hold && !pr.markers.doctor_cycle_capped && crate::champion_hold::doctor_shape(labels) {
+        // A newer park record in the body (an operator's `by=human` park)
+        // supersedes the hold: the PR is parked for a person, not repaired
+        // (#17037).
+        if hold
+            && !pr.markers.doctor_cycle_capped
+            && crate::champion_hold::doctor_shape(labels)
+            && !crate::champion_hold::superseding_park(pr.body.as_deref().unwrap_or_default())
+        {
             return step(ItemState::Held, Step::Doctor);
         }
         if hold && crate::champion_hold::judge_shape(labels) {
@@ -1148,7 +1189,7 @@ pub fn declared_capabilities(body: &str) -> Vec<String> {
 /// constructors take this type, so a marker from an untrusted author (prose,
 /// not state) cannot reach the classifier by accident.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TrustedComments(Vec<String>);
+pub struct TrustedComments(Vec<String>, Vec<serde_json::Value>);
 
 impl TrustedComments {
     /// The bodies of the comments in `comments` (REST or GraphQL comment
@@ -1158,7 +1199,15 @@ impl TrustedComments {
         policy: &crate::comment_trust::TrustPolicy,
         comments: Vec<serde_json::Value>,
     ) -> Self {
-        Self(crate::comment_trust::records::bodies(&policy.filter(comments)))
+        let records = policy.filter(comments);
+        Self(crate::comment_trust::records::bodies(&records), records)
+    }
+
+    /// The trusted comment objects themselves (ids and authors kept), oldest
+    /// first: the two-runtime proof's binding reads them (#16709).
+    #[must_use]
+    pub fn records(&self) -> &[serde_json::Value] {
+        &self.1
     }
 
     /// The trusted bodies, oldest first.
@@ -1214,14 +1263,20 @@ impl IssueMarkers {
 impl PullMarkers {
     /// From a PR's trusted comments.
     #[must_use]
-    pub fn from_trusted(trusted: &TrustedComments) -> Self {
+    pub fn from_trusted(trusted: &TrustedComments, nwo: &str, pr: u32) -> Self {
+        use crate::champion_hold;
         let bodies = trusted.bodies();
-        let (hold_head, hold_auth) = crate::champion_hold::unreleased_hold(bodies).unzip();
+        let standing = champion_hold::standing_hold(bodies);
+        let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
+        let (hold_head, hold_auth) = record.unzip();
         Self {
-            champion_hold: crate::champion_hold::standing_hold(bodies).is_some(),
+            champion_hold: standing.is_some(),
             doctor_cycle_capped: crate::champion_hold::doctor_cycle_capped(bodies),
             hold_head,
             hold_auth: hold_auth.flatten(),
+            second_review: crate::verdict_gate::independent::second_review_wanted(
+                trusted.records(),
+            ),
         }
     }
 }

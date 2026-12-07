@@ -316,8 +316,8 @@ pub(crate) enum LeaseOrderDecision {
 /// justifies it).
 #[must_use]
 pub fn resolve_collision_detection(repo_root: &Path) -> bool {
-    if let Ok(v) = std::env::var(COLLISION_DETECT_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    if let Some(enabled) = crate::env_flag::env_flag(COLLISION_DETECT_ENV) {
+        return enabled;
     }
     let effective = crate::config_resolver::resolve_effective_config(repo_root);
     crate::config_resolver::get_path(&effective, "autonomous")
@@ -1184,6 +1184,8 @@ impl SweepRegistry {
             crate::forge_repo_facts::Lookup::Unavailable
             | crate::forge_repo_facts::Lookup::Legacy => {}
         }
+        // audited (#16431): the arm only returns; the gh call runs after the guard drops
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(cached) = self
             .owner_repo_cache
             .lock()
@@ -1278,9 +1280,7 @@ impl SweepRegistry {
     /// can agree on without risking silent divergence between the writer and
     /// the sweep-side fencing reader.
     fn lease_publish_raw_hostname(&self) -> bool {
-        std::env::var(LEASE_PUBLISH_HOSTNAME_ENV)
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false)
+        crate::env_flag::env_flag(LEASE_PUBLISH_HOSTNAME_ENV).unwrap_or(false)
     }
 
     /// The host identity to PUBLISH in a `loom:lease`/`loom:lease-yield`
@@ -2669,12 +2669,14 @@ exit 0
         let cwds: Vec<_> = recorded.lines().filter(|l| !l.is_empty()).collect();
         assert_eq!(
             cwds.len(),
-            5,
+            6,
             "expected the flip (1 call) + restore (#11480's one issue-signals read for the \
              shared veto and #9463's closed state — the fake `gh` prints nothing, so it fails \
              open, and #11852's open-PR probe is skipped for an unverified state — Issue \
              #4653's `is_pr` `resolve_owner_repo` lookup, which bails, Issue #10955's \
-             label-history read, then the edit — 4 calls) to invoke gh 5 times; got cwds: \
+             label-history read, then Issue #17222's split-state probe — its own \
+             `resolve_owner_repo` lookup, which bails the same way, a failed resolve never \
+             being cached — then the edit — 5 calls) to invoke gh 6 times; got cwds: \
              {cwds:?}"
         );
         for cwd in &cwds {

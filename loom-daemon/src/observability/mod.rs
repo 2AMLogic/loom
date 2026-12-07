@@ -1059,6 +1059,9 @@ pub fn spawn_task(
         ops_handles.push(ops::liveness::spawn_task());
         // IPC request latency by kind (#10765), on its own ticker too.
         ops_handles.push(ops::ipc_latency::spawn_task());
+        // OpenCode `bootstrapping`→`init` from every `opencode.log` on the
+        // host (#16377), on its own ticker for the same reason.
+        ops_handles.push(ops::bootstrap::spawn_task());
     }
     // `daemon.start` (#11197): exactly one lifecycle record per process,
     // offered once the exporters are up — every disabled/under-configured

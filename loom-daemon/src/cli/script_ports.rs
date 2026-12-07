@@ -126,6 +126,14 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     CargoTargetDir(super::cargo_target_dir::CargoTargetDirCommand),
 
+    /// `loom-daemon scratch dir <name>` (#16718): create this session's
+    /// private directory under the session-scratch root, with the ownership
+    /// marker the rm-scope carve-out (#8460) requires, and print its path.
+    ///
+    /// Creates only; removal stays the guard's decision. New logic, not a shell port.
+    #[command(subcommand)]
+    Scratch(super::scratch::ScratchCommand),
+
     /// `worktree.sh`'s WIP-shelving verbs (#8195, slice 2): `snapshot`,
     /// `stash-push`, `stash-pop`. The part of that script whose entire purpose
     /// is not losing somebody's uncommitted work — and whose `stash-push` runs
@@ -328,14 +336,19 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     WorkDocs(super::work_docs_archive::WorkDocsCommand),
 
-    /// Guide Step 3's WORK_PLAN.md write path (#15219): `work-plan-receipt
-    /// record|reset|read` owns the `.loom-work-plan-receipt` file, and
-    /// `work-plan-splice` replaces the `guide:plan-body` marker region from
-    /// stdin. Behind a verb because the role prompt pastes Step 3 into a
-    /// Bash tool call verbatim: the inline `rm`/redirect/`mktemp` shapes it
-    /// used were denied by the default guard before execution, leaving the
-    /// #13923 provenance gate unreachable from a guarded shell. Not a port:
-    /// the shell it replaces lived inline in the role prompt.
+    /// Guide's document-maintenance phase, behind verbs because the role
+    /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
+    /// on a runtime that reads them as a spec, hand-written around: `guide
+    /// work-plan-receipt record|reset|read` owns the
+    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
+    /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
+    /// default guard before execution, leaving the #13923 provenance gate
+    /// unreachable from a guarded shell); `create-docs-pr` is all of Step 5
+    /// (#15851 — the inline function's commit message, PR body and WORK_PLAN
+    /// receipt line never reached the PR when the tick re-implemented the
+    /// tail by hand). Not a port: the shell they replace lived inline in the
+    /// role prompt.
     #[command(subcommand)]
     Guide(super::guide_work_plan::GuideCommand),
 
@@ -434,7 +447,8 @@ pub(crate) enum ScriptPortCommand {
     /// Guard configuration diagnostics (#10434): `guards status` shows each
     /// guard category's effective value and source, hook wiring, a decision-log
     /// summary, and misconfiguration warnings. Read-only; always exits 0.
-    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568).
+    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568);
+    /// `guards verdict` journals the generic guard's ask/deny span (#17177).
     #[command(subcommand)]
     Guards(super::guards_status::GuardsCommand),
 
@@ -570,6 +584,14 @@ pub(crate) enum ScriptPortCommand {
     /// shell-language policy.
     HooksHome(super::hooks_home_cmd::HooksHomeArgs),
 
+    /// Linked install mode (#16399): install this release once per machine
+    /// under `<link-root>/loom/versions/<version>/` and point `stable` /
+    /// `canary` channels at it (`install`, `activate`, `list`, `prune`). The
+    /// consumer side is `loom-daemon init --link`. Not a port: brand-new
+    /// logic, native per the shell-language policy.
+    #[command(subcommand)]
+    LinkedInstall(super::linked_install::LinkedCommand),
+
     /// Print this host's identity (#11530): `fleet.hostId` > `LOOM_HOST_ID` >
     /// the persisted `~/.loom/host-id`, never the hostname. One line on
     /// stdout, exit 0; exits non-zero (nothing on stdout) on `unknown-host`.
@@ -608,6 +630,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::MergePrRefs(cmd) => cmd.run(),
             ScriptPortCommand::Worktree(cmd) => cmd.run(),
             ScriptPortCommand::CargoTargetDir(cmd) => cmd.run(),
+            ScriptPortCommand::Scratch(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeWip(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeReset(args) => args.run(),
             ScriptPortCommand::WorktreeUpstream(args) => args.run(),
@@ -618,6 +641,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::DaemonWatchdog(args) => args.run(),
             ScriptPortCommand::DaemonStart(args) => args.run(),
             ScriptPortCommand::Host(cmd) => cmd.run(),
+            ScriptPortCommand::LinkedInstall(args) => args.run(),
             ScriptPortCommand::DaemonUpdate(args) => args.run(),
             ScriptPortCommand::InstallBinary(cmd) => cmd.run(),
             ScriptPortCommand::FleetSend(args) => args.run(),
@@ -657,7 +681,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
             ScriptPortCommand::SecretScan(args) => args.run(),
-            ScriptPortCommand::NotifyClearedBlockers(args) => args.run(),
+            ScriptPortCommand::NotifyClearedBlockers(args) => {
+                args.run_gated(crate::tools_mode::Entry::Daemon)
+            }
             ScriptPortCommand::LabelDuplicates(args) => args.run(),
             ScriptPortCommand::ForgeInventory(cmd) => cmd.run(),
             ScriptPortCommand::CiDocsOnly(args) => args.run(),
@@ -735,6 +761,11 @@ pub(crate) enum MergePrCommand {
     /// nothing (#9686) — the read-only replay surface: groups, chain edges,
     /// and what the sequencing pass would apply this tick.
     SequencePlan(super::merge_pr_sequence::SequencePlanArgs),
+
+    /// List, as JSON, the aged bare `loom:sequenced` holds that outlived
+    /// their subject (#17035) — what Champion's operator digest renders.
+    /// Read-only; exit 1 when the open-PR listing fails.
+    AgedHolds(super::merge_pr_sequence::AgedHoldsArgs),
 
     /// Prepare a combined candidate PR from an eligible group of component
     /// PRs (#9688, contract ADR-0023): verify eligibility fresh, construct
@@ -894,13 +925,6 @@ pub(crate) enum MergePrCommand {
     /// decision — see `cli::merge_pr_closed_building`.
     ClosedBuilding(super::merge_pr_closed_building::ClosedBuildingArgs),
 
-    /// Did THIS PR's merge close `--issue` (#8942)? The gate in front of
-    /// Champion Step 4's negated-reference reopen. Facts on stdin (the
-    /// `--print-query` GraphQL response and/or REST issue + pull objects);
-    /// exit 0 = yes, 1 = no, 3 = could not answer, each with one
-    /// `LOOM-CLOSED-BY-MERGE` line — see `cli::merge_pr_closed_by_merge`.
-    ClosedByMerge(super::merge_pr_closed_by_merge::ClosedByMergeArgs),
-
     /// The post-merge stacked-child reconcile PLAN (#3747 item 1): the
     /// parent-branch gate, the `[{number, headRefName}]` children-rollup parse
     /// (on stdin) and each child's derived issue number. Prints
@@ -967,6 +991,14 @@ pub(crate) enum MergePrCommand {
     /// see `cli::merge_pr_pr_state`.
     PrState(super::merge_pr_pr_state::PrStateArgs),
 
+    /// The synchronous merge-retry loop and post-merge verification (#8191
+    /// slice): executes `forge_merge_pr`, classifies failures in-process
+    /// (`merge_pr::response`), routes retries in-process (`merge_pr::merge_route`),
+    /// and verifies `.merged` twice. Emits `LEVEL<TAB>msg` records ending in a
+    /// `LOOM-MERGE-EXEC ` sentinel, exiting 0 (merged), 1 (failed), 3 (head
+    /// moved), 5 (required check hold), or the status of a failed text helper.
+    MergeExec(super::merge_pr_merge_exec::MergeExecArgs),
+
     /// The per-attempt route of the synchronous merge-retry loop (#8191
     /// slice): stdin is the failed merge's response; prints `LOOM-MERGE-ROUTE
     /// AWAIT|SYNC|FAIL` plus its narration, exit 0. The shell routes on the
@@ -988,12 +1020,6 @@ pub(crate) enum MergePrCommand {
     /// terminator, or `LOOM-NEED close-targets` (exit 3, nothing done) — see
     /// `cli::merge_pr_post_merge_bookkeeping`.
     PostMergeBookkeeping(super::merge_pr_post_merge_bookkeeping::PostMergeBookkeepingArgs),
-
-    /// The whole post-merge stacked-child reconcile pass (#8191 slice 3): plan,
-    /// per-child route, deferral comment or `reconcile-stack.sh`. Snapshot on
-    /// stdin; `LEVEL<TAB>message` records ended by `LOOM-STACKED-RECONCILE DONE`
-    /// — see `cli::merge_pr_stacked_reconcile`.
-    StackedReconcile(super::merge_pr_stacked_reconcile::StackedReconcileArgs),
 }
 
 impl MergePrCommand {
@@ -1008,6 +1034,7 @@ impl MergePrCommand {
             MergePrCommand::HoldState(args) => args.run(),
             MergePrCommand::SequenceEval(args) => args.run(),
             MergePrCommand::SequencePlan(args) => args.run(),
+            MergePrCommand::AgedHolds(args) => args.run(),
             MergePrCommand::ConsolidatePrepare(args) => args.run(),
             MergePrCommand::ConsolidateAbort(args) => args.run(),
             MergePrCommand::ConsolidateReconcile(args) => args.run(),
@@ -1028,7 +1055,6 @@ impl MergePrCommand {
             MergePrCommand::PartialComment(args) => args.run(),
             MergePrCommand::ClassifyResponse(args) => args.run(),
             MergePrCommand::ClosedBuilding(args) => args.run(),
-            MergePrCommand::ClosedByMerge(args) => args.run(),
             MergePrCommand::ReconcilePlan(args) => args.run(),
             MergePrCommand::ReconcileChild(args) => args.run(),
             MergePrCommand::RetargetChildren(args) => args.run(),
@@ -1036,11 +1062,11 @@ impl MergePrCommand {
             MergePrCommand::RemoveGate(args) => args.run(),
             MergePrCommand::DiscoveredWorktree(args) => args.run(),
             MergePrCommand::PrState(args) => args.run(),
+            MergePrCommand::MergeExec(args) => args.run(),
             MergePrCommand::MergeRoute(args) => args.run(),
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
-            MergePrCommand::StackedReconcile(args) => args.run(),
         }
     }
 }

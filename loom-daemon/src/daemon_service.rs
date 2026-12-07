@@ -21,7 +21,6 @@ use loom_daemon::daemon_startup_reconciliation;
 use loom_daemon::epic_supervisor;
 use loom_daemon::event_bus::EventBus;
 use loom_daemon::extract_configured_terminal_ids;
-use loom_daemon::health_monitor;
 use loom_daemon::hyperparams;
 use loom_daemon::idle_exit;
 use loom_daemon::install_self_check;
@@ -95,6 +94,10 @@ mod gh_token_guard_tests;
 /// in the IPC accept loop (which only returns on a startup failure — a running
 /// daemon leaves via one of the `std::process::exit` paths instead).
 pub(crate) async fn run_daemon() -> Result<()> {
+    // #17211: started as `sccache` (a dispatched worker's `RUSTC_WRAPPER`
+    // shim) — before anything else, since it is on every `rustc` the worker
+    // runs; it execs the real `sccache` and never returns.
+    loom_daemon::worker_spawn::sccache_server::dispatch_if_shim();
     // #10331: started as `gh`, or `loom-daemon gh|gh-shim …` — before clap.
     loom_daemon::agent_gh::dispatch_if_front();
     let cli = Cli::parse();
@@ -218,6 +221,11 @@ pub(crate) async fn run_daemon() -> Result<()> {
     // Setup logging to ~/.loom/daemon.log
     setup_logging()?;
 
+    // #16591: record `/proc/self/smaps_rollup` alongside fresh in-process
+    // jemalloc counters at startup so every daemon lifetime has an early
+    // baseline in `daemon.log`.
+    loom_daemon::allocator::log_snapshot("startup");
+
     // Check tmux
     check_tmux_installed()?;
 
@@ -240,27 +248,6 @@ pub(crate) async fn run_daemon() -> Result<()> {
     let activity_db = ActivityDb::new(db_path.clone())?;
     log::info!("Activity database initialized");
 
-    // Crash recovery: Release stale claims on startup (Issue #1159)
-    // Claims older than 1 hour without heartbeat are considered stale
-    let stale_threshold_secs = std::env::var("LOOM_CLAIM_TTL_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3600); // Default: 1 hour
-
-    match activity_db.release_stale_claims(stale_threshold_secs) {
-        Ok(count) if count > 0 => {
-            log::warn!(
-                "Crash recovery: Released {count} stale claims (older than {stale_threshold_secs}s)"
-            );
-        }
-        Ok(_) => {
-            log::debug!("No stale claims to release on startup");
-        }
-        Err(e) => {
-            log::warn!("Failed to release stale claims on startup: {e}");
-        }
-    }
-
     let activity_db = Arc::new(Mutex::new(activity_db));
 
     // Load configured terminal IDs for config-based session filtering (Issue #1952)
@@ -281,14 +268,6 @@ pub(crate) async fn run_daemon() -> Result<()> {
     loom_daemon::terminal_restore::restore_and_clean_at_startup(&mut tm, configured_ids.as_ref())?;
 
     let tm = Arc::new(Mutex::new(tm));
-
-    // Start health monitoring (enabled by default)
-    if let Some(interval) = health_monitor::check_env_enabled() {
-        let (_health_handle, _health_state) = health_monitor::start_tmux_health_monitor(interval);
-        log::info!("tmux health monitoring enabled (interval: {interval}s)");
-        // Note: health_handle is dropped here, but the thread keeps running
-        // health_state could be stored for querying crash status if needed
-    }
 
     // Initialize the sweep registry (Issue #3452 — Phase A of #3449).
     // The registry tracks `/loom:sweep` children dispatched via the
@@ -312,15 +291,14 @@ pub(crate) async fn run_daemon() -> Result<()> {
 
     // Start the background maintenance threads the activity module owns:
     // (1) transcript token ingestion (Issue #8059; on by default since #8477
-    // — see that module's doc for why). This is the only writer
-    // `resource_usage` has on a dispatch-driven host — the IPC
-    // `GetTerminalOutput` path a `claude -p` sweep never traverses is the
-    // other one; (2) since #8758, the scheduled raw-transcript archive pass
-    // (opt-in via `autonomous.transcriptArchive`). For both, `sweep_workspace`
-    // is read only to resolve the `autonomous.*` config block — the passes
-    // themselves are workspace-independent, reading every project's
-    // transcripts under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Handles
-    // dropped, threads run on.
+    // — see that module's doc for why). On a daemon host this is the only
+    // writer `resource_usage` has: the terminal-output scraper that was the
+    // other one was retired in #15568. (2) Since #8758, the scheduled
+    // raw-transcript archive pass (opt-in via `autonomous.transcriptArchive`).
+    // For both, `sweep_workspace` is read only to resolve the `autonomous.*`
+    // config block — the passes themselves are workspace-independent, reading
+    // every project's transcripts under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`.
+    // Handles dropped, threads run on.
     let (_ingest_handle, _transcript_archive_handle) =
         activity::start_maintenance_threads(&db_path, &sweep_workspace);
 
@@ -657,9 +635,9 @@ pub(crate) async fn run_daemon() -> Result<()> {
     //
     // Best-effort and never fatal — see `startup_adoption`'s module docs.
     {
-        let roots = loom_daemon::workspace_registry::WorkspaceRegistry::load_default()
-            .unwrap_or_default()
-            .effective_roots(&sweep_workspace);
+        let roots = loom_daemon::workspace_registry::WorkspaceRegistry::load_effective_roots(
+            &sweep_workspace,
+        );
         let _ = loom_daemon::startup_adoption::seed_capacity_from_journal(&workspace_pool, &roots);
     }
 
@@ -1524,6 +1502,13 @@ pub(crate) async fn run_daemon() -> Result<()> {
     });
 
     log::info!("Loom daemon starting...");
+    // #16591: periodic `allocator:` line pairing `/proc/self` RSS/anonymous
+    // memory with refreshed jemalloc `stats.*` byte counters (`0` disables).
+    loom_daemon::allocator::spawn_monitor(loom_daemon::allocator::monitor_interval(
+        std::env::var(loom_daemon::allocator::MONITOR_INTERVAL_ENV)
+            .ok()
+            .as_deref(),
+    ));
     server.run().await?;
 
     Ok(())

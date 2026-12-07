@@ -1,28 +1,24 @@
-//! Resource usage parsing and cost calculation.
+//! Resource usage records and cost calculation.
 //!
 //! This module provides functionality for:
-//! - Parsing token usage from Claude Code terminal output
+//! - The `ResourceUsage` record written to the `resource_usage` table
 //! - Calculating costs based on model pricing
-//! - Creating `ResourceUsage` records
 //!
 //! # Usage
 //!
 //! ```ignore
-//! use loom_daemon::activity::resource_usage::{parse_resource_usage, ModelPricing};
+//! use loom_daemon::activity::resource_usage::ModelPricing;
 //!
-//! let output = "Tokens: 1,234 in / 567 out\nModel: claude-3-5-sonnet";
-//! if let Some(usage) = parse_resource_usage(output, Some(1500)) {
-//!     println!("Cost: ${:.4}", usage.cost_usd);
-//! }
+//! let pricing = ModelPricing::for_model("claude-3-5-sonnet");
+//! let cost = pricing.calculate_cost(1_234, 567, None, None);
+//! println!("Cost: ${cost:.4}");
 //! ```
 
 use chrono::{DateTime, Utc};
-use regex::Regex;
-use std::sync::LazyLock;
 
 use super::pricing_card::{self, PricingCard};
 
-/// Parsed resource usage data from terminal output
+/// One recorded turn's token usage and cost
 #[derive(Debug, Clone, Default)]
 pub struct ResourceUsage {
     pub input_id: Option<i64>,
@@ -237,13 +233,15 @@ impl ModelPricing {
     /// tokens. An API LIST-price estimate, not billed cost; long-context and
     /// Batch/Flex/Fast tiers are not modelled.
     ///
-    /// The `gpt-6.2-astra` row was verified on **2026-11-20** (Issue #14741).
-    /// Its published 30-minute write price supplies the default estimate in
-    /// both legacy write fields. The 12-hour write tier is not modelled.
+    /// The `gpt-6.2-astra` row was verified on **2026-11-20** (Issue #14741),
+    /// and `gpt-6.2-sol` on **2026-12-06**. Their published 30-minute write
+    /// prices supply the default estimate in both legacy write fields. The
+    /// 12-hour write tier is not modelled.
     ///
     /// | Row | Input | Output | Cache read | Cache write |
     /// |---|---|---|---|---|
     /// | `gpt-6.2-astra` | 0.008 | 0.04 | 0.0004 | 0.01 |
+    /// | `gpt-6.2-sol` | 0.002 | 0.01 | 0.0001 | 0.0025 |
     /// | `gpt-6.1-sol` | 0.002 | 0.01 | 0.0001 | 0.0025 |
     /// | `gpt-6-astra` | 0.01 | 0.05 | 0.001 | 0.0125 |
     /// | `gpt-6-sol` | 0.002 | 0.01 | 0.0002 | 0.0025 |
@@ -272,7 +270,7 @@ impl ModelPricing {
     /// | `glm-5.3-flash` | 0.00015 | 0.0005 | 0.00003 | *(= input)* |
     /// | `gemini-3.5-flash` / `gemini-3.6-flash` | 0.00075 | 0.00375 | 0.000075 | *(= input)* |
     /// | `gemini-4-carbon` | 0.004 | 0.02 | 0.0002 | *(= input)* |
-    /// | `gemini-4-neon` | 0.003 | 0.015 | 0.00015 | *(= input)* |
+    /// | `gemini-4-neon` and its thinking levels (#16165) | 0.003 | 0.015 | 0.00015 | *(= input)* |
     ///
     /// # Matching
     ///
@@ -428,6 +426,9 @@ impl ModelPricing {
         if m.contains("gpt-6.2-astra") {
             return Some(Self::openai(0.008, 0.04, 0.000_4, 0.01));
         }
+        if m.contains("gpt-6.2-sol") {
+            return Some(Self::openai(0.002, 0.01, 0.000_1, 0.002_5));
+        }
         if m.contains("gpt-6.1-sol") {
             return Some(Self::openai(0.002, 0.01, 0.000_1, 0.002_5));
         }
@@ -447,8 +448,9 @@ impl ModelPricing {
         // `gemini-3.5-flash` of `gemini-3.5-flash-lite`, so a substring row
         // hands a near-miss the nearest listed rate (#14842's curator
         // reproduced exactly that with the deployed v0.20.8 parser). Only the
-        // bare id and the shipped provider-qualified spellings match; any
-        // other variant stays unpriced — deliberately NO family catch-all,
+        // bare id, the shipped provider-qualified spellings and — for
+        // `gemini-4-neon` — its thinking-level spellings match; any other
+        // variant stays unpriced — deliberately NO family catch-all,
         // for the same reason the gpt-6 block has none. The shipped asset
         // expresses the same exactness through alias-selected `#` rows (see
         // defaults/pricing.json notes) because the deployed parser cannot
@@ -488,7 +490,23 @@ impl ModelPricing {
         if ["gemini-4-carbon", "google/gemini-4-carbon"].contains(&m) {
             return Some(Self::glm_gemini(0.004, 0.02, 0.000_2));
         }
-        if ["gemini-4-neon", "google/gemini-4-neon"].contains(&m) {
+        // `gemini-4-neon-low/-medium/-high/-xhigh` are the thinking LEVELS of
+        // that one SKU (#16165): the `agy` CLI records the level it resolved
+        // (#15474), and Google publishes one Standard price for all of them.
+        if [
+            "gemini-4-neon",
+            "google/gemini-4-neon",
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
+        ]
+        .contains(&m)
+        {
             return Some(Self::glm_gemini(0.003, 0.015, 0.000_15));
         }
 
@@ -757,187 +775,10 @@ pub fn detect_provider(model: &str) -> &'static str {
     }
 }
 
-// Regex patterns for parsing Claude Code output
-// These are compiled once and reused
-// Note: expect() is appropriate here since these are compile-time constant patterns
-
-/// Pattern: "Total tokens: 1,234 in / 567 out"
-#[allow(clippy::expect_used)]
-static TOKEN_PATTERN_SLASH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:total\s+)?tokens?:\s*([\d,]+)\s*(?:in|input)\s*/\s*([\d,]+)\s*(?:out|output)",
-    )
-    .expect("Invalid regex")
-});
-
-/// Pattern: "Input: 1,234 tokens, Output: 567 tokens"
-#[allow(clippy::expect_used)]
-static TOKEN_PATTERN_LABELED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)input:\s*([\d,]+)\s*tokens?.*?output:\s*([\d,]+)\s*tokens?")
-        .expect("Invalid regex")
-});
-
-/// Pattern: "Cache read: 1,234 tokens" or `cache_read_input_tokens`: 1234
-#[allow(clippy::expect_used)]
-static CACHE_READ_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // Match both "cache read: 200 tokens" and "cache_read_input_tokens: 200"
-    Regex::new(r"(?i)cache[_\s]*read[_\s]*(?:input[_\s]*)?(?:tokens?)?[:\s]*([\d,]+)")
-        .expect("Invalid regex")
-});
-
-/// Pattern: "Cache write: 1,234 tokens" or `cache_creation_input_tokens`: 1234
-#[allow(clippy::expect_used)]
-static CACHE_WRITE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // Match both "cache write: 50 tokens" and "cache_creation_input_tokens: 50"
-    Regex::new(r"(?i)cache[_\s]*(?:write|creation)[_\s]*(?:input[_\s]*)?(?:tokens?)?[:\s]*([\d,]+)")
-        .expect("Invalid regex")
-});
-
-/// Pattern: Model name detection - "Model: claude-3-5-sonnet" or "using claude-sonnet-4"
-#[allow(clippy::expect_used)]
-static MODEL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:model[:\s]+|using\s+)(claude[a-z0-9-]+|gpt-[a-z0-9.-]+|o1[a-z0-9-]*|gemini[a-z0-9-]*)")
-        .expect("Invalid regex")
-});
-
-/// Pattern for extracting duration: "Duration: 5.2s" or "took 5200ms"
-#[allow(clippy::expect_used)]
-static DURATION_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:duration|took|time)[:\s]*([\d.]+)\s*(ms|s|seconds?|milliseconds?)")
-        .expect("Invalid regex")
-});
-
-/// Parse a number that may contain commas
-fn parse_token_count(s: &str) -> Option<i64> {
-    s.replace(',', "").parse().ok()
-}
-
-/// Parse resource usage from terminal output
-///
-/// Attempts to extract token usage, model information, and timing from
-/// Claude Code or similar AI tool output.
-pub fn parse_resource_usage(output: &str, duration_ms: Option<i64>) -> Option<ResourceUsage> {
-    // Try to extract input/output tokens
-    let (tokens_input, tokens_output) = extract_tokens(output)?;
-
-    // Extract cache tokens (optional)
-    let tokens_cache_read = CACHE_READ_PATTERN
-        .captures(output)
-        .and_then(|c| c.get(1))
-        .and_then(|m| parse_token_count(m.as_str()));
-
-    let tokens_cache_write = CACHE_WRITE_PATTERN
-        .captures(output)
-        .and_then(|c| c.get(1))
-        .and_then(|m| parse_token_count(m.as_str()));
-
-    // Extract model name. When the output carries none, fall back to the
-    // current default tier rather than to a retired generation: before #8060
-    // this named `claude-sonnet-4`, so every model-less record was costed at a
-    // superseded rate forever.
-    let model = MODEL_PATTERN
-        .captures(output)
-        .and_then(|c| c.get(1))
-        .map_or_else(|| "claude-sonnet-5".to_string(), |m| m.as_str().to_string());
-
-    // Extract or use provided duration
-    let duration = duration_ms.or_else(|| extract_duration(output));
-
-    // Determine provider
-    let provider = detect_provider(&model).to_string();
-
-    // Calculate cost
-    let pricing = ModelPricing::for_model(&model);
-    let cost_usd =
-        pricing.calculate_cost(tokens_input, tokens_output, tokens_cache_read, tokens_cache_write);
-
-    Some(ResourceUsage {
-        input_id: None,
-        model,
-        tokens_input,
-        tokens_output,
-        tokens_cache_read,
-        tokens_cache_write,
-        cost_usd,
-        duration_ms: duration,
-        provider,
-        timestamp: Utc::now(),
-    })
-}
-
-/// Extract input and output token counts from text
-fn extract_tokens(text: &str) -> Option<(i64, i64)> {
-    // Try "X in / Y out" pattern first
-    if let Some(caps) = TOKEN_PATTERN_SLASH.captures(text) {
-        let input = caps.get(1).and_then(|m| parse_token_count(m.as_str()))?;
-        let output = caps.get(2).and_then(|m| parse_token_count(m.as_str()))?;
-        return Some((input, output));
-    }
-
-    // Try "Input: X, Output: Y" pattern
-    if let Some(caps) = TOKEN_PATTERN_LABELED.captures(text) {
-        let input = caps.get(1).and_then(|m| parse_token_count(m.as_str()))?;
-        let output = caps.get(2).and_then(|m| parse_token_count(m.as_str()))?;
-        return Some((input, output));
-    }
-
-    None
-}
-
-/// Extract duration from text
-#[allow(clippy::cast_possible_truncation)]
-fn extract_duration(text: &str) -> Option<i64> {
-    let caps = DURATION_PATTERN.captures(text)?;
-    let value: f64 = caps.get(1)?.as_str().parse().ok()?;
-    let unit = caps.get(2)?.as_str().to_lowercase();
-
-    let ms = if unit.starts_with("ms") || unit.starts_with("milli") {
-        value as i64
-    } else {
-        // Assume seconds
-        (value * 1000.0) as i64
-    };
-
-    Some(ms)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_tokens_slash_format() {
-        let output = "Tokens: 1,234 in / 567 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.tokens_input, 1234);
-        assert_eq!(usage.tokens_output, 567);
-    }
-
-    #[test]
-    fn test_parse_tokens_labeled_format() {
-        let output = "Input: 1500 tokens, Output: 800 tokens";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.tokens_input, 1500);
-        assert_eq!(usage.tokens_output, 800);
-    }
-
-    #[test]
-    fn test_parse_cache_tokens() {
-        let output = "Tokens: 1000 in / 500 out\nCache read: 200 tokens\nCache write: 50 tokens";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.tokens_input, 1000);
-        assert_eq!(usage.tokens_output, 500);
-        assert_eq!(usage.tokens_cache_read, Some(200));
-        assert_eq!(usage.tokens_cache_write, Some(50));
-    }
-
-    #[test]
-    fn test_parse_model_name() {
-        let output = "Model: claude-3-5-sonnet\nTokens: 1000 in / 500 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.model, "claude-3-5-sonnet");
-    }
 
     #[test]
     fn test_detect_provider() {
@@ -1044,6 +885,9 @@ mod tests {
         "gpt-6.2-astra",
         "openai/gpt-6.2-astra",
         "codex/gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "openai/gpt-6.2-sol",
+        "codex/gpt-6.2-sol",
         "gpt-6.1-sol",
         "gpt-6-astra",
         "gpt-6-sol",
@@ -1053,9 +897,12 @@ mod tests {
 
     /// Z.AI GLM and Google Gemini ids (Issue #14842): the bundled profile
     /// models, their provider-qualified OpenCode/Pi spellings, and the
-    /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route. These rows
-    /// match EXACTLY (see the lookup block), so every spelling has to be
-    /// listed; a near-miss staying unpriced is covered by
+    /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route — plus, since
+    /// #16165, the `agy` effort spellings of `gemini-4-neon` (`-low`,
+    /// `-medium`, `-high`, `-xhigh`: thinking levels of that one SKU, so they
+    /// share its row and rate). These rows match EXACTLY (see the lookup
+    /// block), so every spelling has to be listed; a near-miss staying
+    /// unpriced is covered by
     /// `glm_and_gemini_rows_carry_their_published_rates_on_both_cards`.
     const GLM_GEMINI_MODEL_IDS: &[&str] = &[
         "glm-5.3",
@@ -1072,6 +919,14 @@ mod tests {
         "google/gemini-4-carbon",
         "gemini-4-neon",
         "google/gemini-4-neon",
+        "gemini-4-neon-low",
+        "google/gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "google/gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "google/gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "google/gemini-4-neon-xhigh",
     ];
 
     #[test]
@@ -1087,6 +942,18 @@ mod tests {
         assert!((sol6.cache_read_cost_per_1k - 0.000_2).abs() < f64::EPSILON);
         // An unrecognized gpt-6 variant is deliberately unpriced.
         assert!(ModelPricing::lookup("gpt-6-nova").is_none());
+    }
+
+    #[test]
+    fn gpt_6_2_sol_pricing_uses_its_own_short_context_rates() {
+        for id in ["gpt-6.2-sol", "openai/gpt-6.2-sol", "codex/gpt-6.2-sol"] {
+            let pricing = ModelPricing::lookup(id).unwrap();
+            assert!((pricing.input_cost_per_1k - 0.002).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.output_cost_per_1k - 0.01).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_read_cost_per_1k - 0.000_1).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_write_cost_per_1k - 0.002_5).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_write_1h_cost_per_1k - 0.002_5).abs() < f64::EPSILON, "{id}");
+        }
     }
 
     #[test]
@@ -1163,6 +1030,8 @@ mod tests {
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
+            "google/gemini-4-neon-foo",
         ] {
             assert!(ModelPricing::lookup(id).is_none(), "{id} must stay unpriced (compiled)");
             assert!(card.lookup(id).is_none(), "{id} must stay unpriced (asset)");
@@ -1750,6 +1619,7 @@ mod tests {
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
         ]) {
             let from_asset = ModelPricing::for_model_with(Some(&card), id);
             let from_compiled = ModelPricing::for_model_with(None, id);
@@ -1787,47 +1657,5 @@ mod tests {
                 "{id} must still price off the compiled fallback"
             );
         }
-    }
-
-    #[test]
-    fn test_parse_duration_seconds() {
-        let output = "Tokens: 1000 in / 500 out\nDuration: 5.2s";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.duration_ms, Some(5200));
-    }
-
-    #[test]
-    fn test_parse_duration_milliseconds() {
-        let output = "Tokens: 1000 in / 500 out\ntook 3500ms";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.duration_ms, Some(3500));
-    }
-
-    #[test]
-    fn test_provided_duration_overrides() {
-        let output = "Tokens: 1000 in / 500 out\nDuration: 5s";
-        let usage = parse_resource_usage(output, Some(1234)).unwrap();
-        assert_eq!(usage.duration_ms, Some(1234));
-    }
-
-    #[test]
-    fn test_no_tokens_returns_none() {
-        let output = "Some random output without token information";
-        assert!(parse_resource_usage(output, None).is_none());
-    }
-
-    #[test]
-    fn test_cost_calculation_included() {
-        let output = "Model: claude-3-5-sonnet\nTokens: 1000 in / 500 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert!(usage.cost_usd > 0.0);
-        assert!((usage.cost_usd - 0.0105).abs() < 0.0001);
-    }
-
-    #[test]
-    fn test_provider_set_correctly() {
-        let output = "Model: claude-opus-4\nTokens: 1000 in / 500 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.provider, "anthropic");
     }
 }

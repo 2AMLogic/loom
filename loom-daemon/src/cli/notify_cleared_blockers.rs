@@ -29,8 +29,9 @@
 //! merge, plus three or more per citer — thousands of points a day. Now: one
 //! ETag'd REST listing, a comment walk only where there are comments (mostly
 //! `304`s, and warmed by the sweep's `check-stale-blocked` pass), and at most
-//! one GraphQL point per 100 citers. The one remaining GraphQL read is `--pr`'s
-//! closing references.
+//! one GraphQL point per 100 citers. The one remaining GraphQL read of the
+//! scan is `--pr`'s closing references. Off the scan, an unpark of an issue
+//! that still carries `loom:issue` adds the split state's two reads (below).
 //!
 //! # This command WRITES, unlike `check-stale-blocked`
 //!
@@ -38,7 +39,10 @@
 //! one carve-out of #13331 ([`unpark_eligible`]): an issue parked by the
 //! Curator whose every blocker has resolved gets `loom:blocked` swapped for
 //! `loom:curated` (never `loom:issue` — promotion stays Champion/human), and
-//! the comment states the transition. Every other case stays comment-only.
+//! the comment states the transition. A finished split tracker — children
+//! exist and are all closed — also loses the `loom:issue` it still carries
+//! ([`finished_split_children`], #17222): the children carry the code, so the
+//! unpark must not leave it dispatchable. Every other case stays comment-only.
 //! `--dry-run` restores a read-only preview.
 //!
 //! # Idempotency
@@ -61,9 +65,11 @@ use anyhow::Result;
 use crate::cmd_out::CmdOutcome;
 use crate::fleet_curation_broker::{Broker, Transport};
 use crate::gh_invocation::GhTarget;
+use crate::parent_link;
 use crate::script_helpers::{gh_read, gh_write};
 use crate::stale_blocked::notify::{self, marker_for};
 use crate::stale_blocked::{batch, budget, classify, resolved, Artifact, Evidence, Verdict};
+use crate::tools_mode::{curation_broker, workflow_gate, Entry};
 use crate::write_scope::Verdict as Scope;
 
 use super::stale_blocked::DEFAULT_LIMIT;
@@ -157,6 +163,11 @@ struct Dispatch<'a> {
     reasons: &'a [String],
     evidence: &'a Evidence,
     eligible: bool,
+    had_curated: bool,
+    /// Children of a finished split tracker about to be unparked (#17222):
+    /// the edit also drops the `loom:issue` the issue carries. Empty when it
+    /// is not one.
+    split_children: Vec<u32>,
     root: &'a Path,
     repo: Option<&'a str>,
     scanned: Option<&'a str>,
@@ -181,6 +192,24 @@ impl NotifyClearedBlockersArgs {
     /// is reported per dependent — nothing falls back to a local writer.
     pub fn run_fleet<T: Transport>(&self, broker: &Broker<T>) -> Result<()> {
         self.run_routed(Some(broker))
+    }
+
+    /// Run on the route `mode` selects for `entry` (#14465, #15254): the
+    /// fleet route sends every write to the scoped broker
+    /// ([`Self::run_fleet`]); every other route is [`Self::run`]. One gate
+    /// call: its notes and env side effects happen once. A dry run evaluates
+    /// it with `writes = false`, so a preview is never refused, and never
+    /// takes the broker route (#15260).
+    pub fn run_gated(self, entry: Entry) -> Result<()> {
+        let root = self
+            .repo_root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if workflow_gate(&root, !self.dry_run, entry)? && !self.dry_run {
+            self.run_fleet(&curation_broker()?)
+        } else {
+            self.run()
+        }
     }
 
     fn run_routed<T: Transport>(&self, broker: Option<&Broker<T>>) -> Result<()> {
@@ -269,6 +298,14 @@ impl NotifyClearedBlockersArgs {
             if self.resweep && !eligible {
                 continue;
             }
+            // #17222: the local route's unpark must not leave `loom:issue` on
+            // a finished split tracker. A dry run writes nothing, and the
+            // fleet route's transition is the broker's own, so neither reads.
+            let split_children = if eligible && broker.is_none() && !self.dry_run {
+                finished_split_children(&root, scanned.as_deref(), g.number, &g.labels)
+            } else {
+                Vec::new()
+            };
             let (posted, unparked, why) = match self.dispatch_writes(
                 broker,
                 Dispatch {
@@ -278,6 +315,8 @@ impl NotifyClearedBlockersArgs {
                     reasons: &reasons,
                     evidence: &evidence,
                     eligible,
+                    had_curated: g.labels.iter().any(|l| l == "loom:curated"),
+                    split_children,
                     root: &root,
                     repo,
                     scanned: scanned.as_deref(),
@@ -327,11 +366,38 @@ impl NotifyClearedBlockersArgs {
             reasons,
             evidence,
             eligible,
+            had_curated,
+            split_children,
             root,
             repo,
             scanned,
             permission,
         } = d;
+        // #17222: a finished split tracker leaves the park without `loom:issue`.
+        let drop_ready = !split_children.is_empty();
+        let record = |posted: bool, unparked: bool| {
+            use crate::telemetry::trace::journal::forge_output::{
+                record_ambient, record_labels, ForgeOutput,
+            };
+            let Ok(item) = u64::try_from(number) else {
+                return;
+            };
+            if posted {
+                record_ambient(&ForgeOutput::Comment(item));
+            }
+            if unparked {
+                let added = if had_curated {
+                    vec![]
+                } else {
+                    vec!["loom:curated".into()]
+                };
+                let mut removed = vec!["loom:blocked".into()];
+                if drop_ready {
+                    removed.push("loom:issue".into());
+                }
+                record_labels(item, added, removed);
+            }
+        };
         let kind_label = kind.label();
         if self.dry_run {
             return WriteOutcome::Preview;
@@ -356,7 +422,7 @@ impl NotifyClearedBlockersArgs {
             };
             // Label first, comment second: the comment is the audit trail and
             // must only claim a transition that actually happened.
-            let unparked = eligible && target.is_none_or(|r| unpark(number, r, root));
+            let unparked = eligible && target.is_none_or(|r| unpark(number, r, root, drop_ready));
             // Resweep has no marker short-circuit, so a comment posted after a
             // failed unpark would repeat on every run. Report it instead.
             if resweep_skips_comment(self.resweep, self.dry_run, unparked) {
@@ -365,9 +431,11 @@ impl NotifyClearedBlockersArgs {
                 ));
             }
             let posted = target.is_some_and(|r| {
-                let body = comment_body_for(kind, cited, reasons, unparked, self.resweep);
+                let body =
+                    comment_body_for(kind, cited, reasons, unparked, self.resweep, &split_children);
                 post_comment(kind, number, &body, r, root)
             });
+            record(posted, unparked);
             return WriteOutcome::Done {
                 posted,
                 unparked,
@@ -393,7 +461,12 @@ impl NotifyClearedBlockersArgs {
         let mut why: Option<String> = None;
         for closed in closed_set {
             match broker.notify_cleared_blocker(repo, number, closed) {
-                Ok(outcome) => unparked |= outcome.unblocked,
+                Ok(outcome) => {
+                    if !outcome.replayed {
+                        record(outcome.comment.is_some(), outcome.unblocked);
+                    }
+                    unparked |= outcome.unblocked;
+                }
                 Err(e) => {
                     posted = false;
                     why.get_or_insert_with(|| format!("#{closed}: {e}"));
@@ -523,17 +596,21 @@ fn unticked_reason(resolved_refs: &[String], unparsed: usize) -> String {
 /// unit-tested; production code goes through [`comment_body_for`].
 #[cfg(test)]
 fn comment_body(kind: Artifact, cited: &[i64], reasons: &[String], unparked: bool) -> String {
-    comment_body_for(kind, cited, reasons, unparked, false)
+    comment_body_for(kind, cited, reasons, unparked, false, &[])
 }
 
 /// [`comment_body`] with the `--resweep` wording: there is no close event, so
 /// the cited blockers are described as closed, not "just closed".
+///
+/// `split_children` are the children of a finished split tracker whose unpark
+/// also removed `loom:issue` (#17222); empty for every other unpark.
 fn comment_body_for(
     kind: Artifact,
     cited: &[i64],
     reasons: &[String],
     unparked: bool,
     resweep: bool,
+    split_children: &[u32],
 ) -> String {
     let refs: Vec<String> = cited.iter().map(|n| format!("#{n}")).collect();
     let when = if resweep { "closed" } else { "just closed" };
@@ -549,9 +626,20 @@ fn comment_body_for(
     if unparked {
         body.push_str(
             "\n**Unparked**: every blocker in this issue's Curator park record has resolved, \
-             so `loom:blocked` was removed and `loom:curated` restored (#13331). Promotion to \
-             `loom:issue` is unchanged: Champion or a human decides.\n",
+             so `loom:blocked` was removed and `loom:curated` restored (#13331). ",
         );
+        if split_children.is_empty() {
+            body.push_str("Promotion to `loom:issue` is unchanged: Champion or a human decides.\n");
+        } else {
+            let kids: Vec<String> = split_children.iter().map(|n| format!("#{n}")).collect();
+            body.push_str(&format!(
+                "This is a split tracker whose children are all closed ({}): the children \
+                 carry the code, so `loom:issue` was removed rather than left in place — a \
+                 Builder has nothing to build (#17222). It re-enters intake/curation, where \
+                 Curator can close it as already covered.\n",
+                kids.join(" ")
+            ));
+        }
     } else {
         body.push_str(
             "\nRe-check whether the block still applies and remove `loom:blocked` if not.\n",
@@ -625,23 +713,58 @@ fn unpark_eligible(kind: Artifact, labels: &[String], body: &str, ev: &Evidence)
         && ev.remote.iter().all(|r| resolved(&r.state))
 }
 
-/// Swap `loom:blocked` for `loom:curated`. Returns whether `gh` reported success.
-fn unpark(number: i64, repo: &str, root: &Path) -> bool {
-    let n = number.to_string();
+/// The children of a finished split tracker an unpark is about to release
+/// (#17222): a parent whose children exist and are all closed. Only an issue
+/// that still carries `loom:issue` has a queue label to drop, so only that
+/// one is read. An unreadable split state is never evidence, and the guard
+/// logs that fail-open.
+fn finished_split_children(
+    root: &Path,
+    scanned: Option<&str>,
+    number: i64,
+    labels: &[String],
+) -> Vec<u32> {
+    if !labels.iter().any(|l| l == "loom:issue") {
+        return Vec::new();
+    }
+    let (Some(slug), Ok(parent)) = (scanned, u32::try_from(number)) else {
+        return Vec::new();
+    };
+    parent_link::finished_split_tracker(
+        "notify-cleared-blockers: unpark",
+        Path::new(&crate::gh_invocation::gh_bin()),
+        root,
+        slug,
+        parent,
+        crate::cmd_out::DEFAULT_TIMEOUT,
+    )
+    .unwrap_or_default()
+}
+
+/// The argv of the unpark edit (#13331): `loom:blocked` goes and
+/// `loom:curated` returns. A finished split tracker (`drop_ready`, #17222)
+/// also loses the `loom:issue` it carries — the children carry the code, so
+/// the tracker must not stay dispatchable. Pure, so tested.
+fn unpark_args(number: &str, drop_ready: bool) -> Vec<&str> {
+    let mut args = vec!["issue", "edit", number, "--remove-label", "loom:blocked"];
+    if drop_ready {
+        // Asked only where the label is present: removing an absent one can
+        // fail (#11795).
+        args.extend(["--remove-label", "loom:issue"]);
+    }
+    args.extend(["--add-label", "loom:curated"]);
+    args
+}
+
+/// Swap `loom:blocked` for `loom:curated` ([`unpark_args`]). Returns whether
+/// `gh` reported success.
+fn unpark(number: i64, repo: &str, root: &Path, drop_ready: bool) -> bool {
     write(
         number,
         repo,
         root,
         "notify.unpark",
-        &[
-            "issue",
-            "edit",
-            &n,
-            "--remove-label",
-            "loom:blocked",
-            "--add-label",
-            "loom:curated",
-        ],
+        &unpark_args(&number.to_string(), drop_ready),
     )
 }
 

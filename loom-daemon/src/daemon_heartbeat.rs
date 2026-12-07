@@ -46,6 +46,7 @@
 //! (`LOOM_DAEMON_HEARTBEAT=0` / `autonomous.heartbeat.enabled=false`); the
 //! watchdog degrades to a liveness-only check when no heartbeat is present.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -69,6 +70,12 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// Basename of the heartbeat file under the resolved loom dir.
 pub const HEARTBEAT_FILENAME: &str = "daemon.heartbeat";
 
+/// Leading part of the name [`write_heartbeat`] stages its temp file under.
+const STAGING_PREFIX: &str = ".daemon-heartbeat.";
+
+/// Length of the random suffix after [`STAGING_PREFIX`].
+const STAGING_RAND_LEN: usize = 8;
+
 // ============================================================================
 // Path resolution
 // ============================================================================
@@ -91,12 +98,17 @@ pub fn resolve_heartbeat_path() -> Option<PathBuf> {
 /// **mtime** for staleness, but the content is human-legible for diagnostics.
 ///
 /// Returns `Err` with a human-readable reason on any I/O failure; the caller
-/// logs and continues (a failed heartbeat write is never fatal).
+/// logs and continues (a failed heartbeat write is never fatal). Whatever the
+/// failure, no staging file outlives the call.
 pub fn write_heartbeat(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return Err(format!("could not create {}: {e}", parent.display()));
-        }
+    // `tempfile_in` resolves a relative base against the current directory, so
+    // a `path` with no directory component stages in `.` explicitly.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Err(format!("could not create {}: {e}", dir.display()));
     }
     let now = chrono::Utc::now();
     // Issue #8504: `Z`, not `+00:00` — every UTC stamp this crate writes uses
@@ -109,14 +121,30 @@ pub fn write_heartbeat(path: &Path) -> Result<(), String> {
         now.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
     );
     // Temp file in the same dir so the rename is atomic (same filesystem).
-    let tmp = path.with_extension(format!("heartbeat.tmp.{}", uuid::Uuid::new_v4()));
-    if let Err(e) = std::fs::write(&tmp, &contents) {
-        return Err(format!("could not write temp heartbeat {}: {e}", tmp.display()));
+    // Deliberately not `fs_util::write_atomic` (#14969, #15296, #15607,
+    // #16512): a per-tick liveness record is not worth an fsync. The staged
+    // file is owned by `tmp`, so every failure below removes it (#17134).
+    let mut tmp = tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .rand_bytes(STAGING_RAND_LEN)
+        .tempfile_in(dir)
+        .map_err(|e| format!("could not create temp heartbeat in {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // `tempfile` creates the file `0600`; the record is public state, so
+        // it gets the `0644` `fs_util::write_atomic` gives non-private files.
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| {
+                format!("could not set mode on temp heartbeat {}: {e}", tmp.path().display())
+            })?;
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not rename heartbeat into place {}: {e}", path.display()));
-    }
+    tmp.write_all(contents.as_bytes())
+        .map_err(|e| format!("could not write temp heartbeat {}: {e}", tmp.path().display()))?;
+    tmp.persist(path).map_err(|e| {
+        format!("could not rename heartbeat into place {}: {}", path.display(), e.error)
+    })?;
     Ok(())
 }
 
@@ -165,10 +193,9 @@ pub fn read_heartbeat_config(repo_root: &Path) -> HeartbeatConfig {
 /// default(true)** — default-on (see module docs).
 #[must_use]
 pub fn resolve_enabled(config: &HeartbeatConfig) -> bool {
-    if let Ok(v) = std::env::var(HEARTBEAT_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(HEARTBEAT_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the heartbeat cadence with precedence **env > config > default**. A
@@ -239,6 +266,15 @@ mod tests {
         fs::write(root.join(".loom").join("config.json"), contents).unwrap();
     }
 
+    fn entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     // ===================================================================
     // write_heartbeat
     // ===================================================================
@@ -254,6 +290,11 @@ mod tests {
         // First token is a unix timestamp (all digits).
         let first = contents.split_whitespace().next().unwrap();
         assert!(first.chars().all(|c| c.is_ascii_digit()), "{first:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        }
     }
 
     #[test]
@@ -280,12 +321,72 @@ mod tests {
         let second = fs::read_to_string(&path).unwrap();
         assert_ne!(first, second, "second write should carry a newer timestamp");
         // No stray temp files left behind.
-        let leftovers: Vec<_> = fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
-            .collect();
-        assert!(leftovers.is_empty(), "temp files should be renamed away: {leftovers:?}");
+        assert_eq!(entry_names(tmp.path()), vec!["daemon.heartbeat"]);
+    }
+
+    #[test]
+    fn test_write_heartbeat_failed_rename_leaves_no_staging_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A non-empty directory cannot be replaced by a file, so the rename fails.
+        let path = tmp.path().join("occupied");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("occupant"), b"x").unwrap();
+        let err = write_heartbeat(&path).unwrap_err();
+        assert!(err.contains("could not rename heartbeat into place"), "{err}");
+        assert_eq!(entry_names(tmp.path()), vec!["occupied"]);
+        assert_eq!(entry_names(&path), vec!["occupant"]);
+    }
+
+    /// #17134: a write that fails *after* the staging file was created (ENOSPC
+    /// on a full disk) must not leave that file behind. Reproduced without root
+    /// the way `test-check-promotion-landed.sh` does it (#15253): a child
+    /// process drops `RLIMIT_FSIZE` to zero and ignores `SIGXFSZ`, so creating
+    /// a file still succeeds while every `write` to it fails with `EFBIG`.
+    /// Both settings are process-wide, hence the child.
+    #[cfg(unix)]
+    #[test]
+    fn test_write_heartbeat_failed_write_leaves_no_staging_file() {
+        const CHILD: &str = "LOOM_TEST_HEARTBEAT_FAILED_WRITE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test =
+                format!("{module}::test_write_heartbeat_failed_write_leaves_no_staging_file");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            return;
+        }
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid, initialised `rlimit` to read into.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) }, 0);
+        limit.rlim_cur = 0;
+        // SAFETY: `&limit` is a valid `rlimit`; lowering only the soft limit
+        // needs no privilege.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
+        // SAFETY: `SIG_IGN` is a valid handler; ignoring `SIGXFSZ` turns the
+        // over-limit signal into the `EFBIG` error instead of killing this process.
+        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("daemon.heartbeat");
+        let result = write_heartbeat(&path);
+        let err = result
+            .expect_err("RLIMIT_FSIZE = 0 must fail the write, or nothing below is exercised");
+        assert!(err.contains("could not write temp heartbeat"), "{err}");
+        let left = entry_names(tmp.path());
+        assert!(left.is_empty(), "the failed write left its staging file behind: {left:?}");
     }
 
     // ===================================================================

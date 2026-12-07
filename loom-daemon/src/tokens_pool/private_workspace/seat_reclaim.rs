@@ -14,7 +14,10 @@
 //!
 //! - **Scratch**: `cache/<role>-<n>.*` entries and top-level step dirs
 //!   (`<role>-<n>.*`, `*-tmp`) older than the existing
-//!   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`.
+//!   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`. A step's own
+//!   scratch directory ([`step_scratch_dir`], #17174) is one of these entries:
+//!   the worker removes it when the invocation ends, and this pass removes one
+//!   a killed worker left behind, past the same floor.
 //! - **Worktrees**: linked checkouts under `repo` and `work/<slug>` that are
 //!   clean, fully published, and whose branch has a confirmed **merged** PR
 //!   at that exact tip past the existing reaper grace
@@ -83,6 +86,15 @@
 //! with the host walk ([`last_walk_cause`]) for the eager-reclaim alert,
 //! which used to claim every tier had run out of candidates — for any root
 //! whose pass asks, not only the one whose trigger started the walk.
+//!
+//! The same walk exports what it did to the store (#17217): one
+//! `loom.seat_reclaim` span per seat — ran or skipped — with the seat, the
+//! host, the session image (the in-container verb's version proxy), the
+//! outcome, what it freed and how long it took. A host log line was the only
+//! record of days of `skip(image)` walks while seat volumes filled
+//! (2AMLogic/.loom#822); the spans are what "is reclaim running, and what
+//! does it free?" is asked against, and a walk that reached no seat marks
+//! every one of them an error, so one alert rule matches it.
 //!
 //! # Ownership vs per-job preparation (#14483)
 //!
@@ -332,6 +344,53 @@ pub fn is_step_scratch_name(name: &str) -> bool {
 #[must_use]
 pub fn is_tmp_step_name(name: &str) -> bool {
     name.len() > 4 && name.ends_with("-tmp")
+}
+
+/// The env entry a private-clone exec carries whose value is the step's
+/// scratch directory on the seat volume ([`step_scratch_dir`]): the host names
+/// it, the session-exec worker creates it, points the step's `TMPDIR` at it
+/// and removes it when the invocation ends (#17174).
+pub const STEP_SCRATCH_ENV: &str = "LOOM_PRIVATE_SCRATCH";
+
+/// The per-step scratch directory one job runs with:
+/// [`super::CACHE`]/`<role>-<issue>.<id>`, a name [`is_step_scratch_name`]
+/// accepts, so a directory a killed worker leaves behind is an ordinary
+/// scratch entry to [`reclaim_scratch`] and its age floor. `role` is the job's
+/// `LOOM_ROLE` with every character that is not a plain identifier rewritten,
+/// else `step`; `issue` is the job's, `0` without one. Pure.
+#[must_use]
+pub fn step_scratch_dir(role: Option<&str>, issue: Option<u64>, id: &str) -> String {
+    let role: String = role
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let role = if role.is_empty() { "step" } else { &role };
+    let id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let id = if id.is_empty() { "0" } else { &id };
+    format!("{}/{role}-{}.{id}", super::CACHE, issue.unwrap_or(0))
+}
+
+/// Whether `path` is a directory [`step_scratch_dir`] could have named under
+/// `root`: exactly one component below it, of the step-scratch shape. The
+/// worker acts on the entry only in this shape, so a value naming anything
+/// else — a clone, a cache, a path off the volume — is ignored. Pure.
+#[must_use]
+pub fn is_step_scratch_dir(root: &str, path: &str) -> bool {
+    path.strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !name.contains('/') && is_step_scratch_name(name))
 }
 
 /// The item's path relative to the volume root (#14889): the record names
@@ -997,6 +1056,67 @@ pub struct SeatWalkResult {
     pub account: String,
     pub result: Result<SeatReclaimOutcome, SeatSkip>,
     pub elapsed: Duration,
+    /// The session image reference the container runs (`Config.Image`), as
+    /// the attempt's own `docker inspect` read it (#17217): the in-container
+    /// verb's version proxy, which no outcome carries. `None` for an attempt
+    /// that returned before the container was inspected — a seat whose
+    /// account lease was busy, or a state-dir error.
+    pub image: Option<String>,
+}
+
+/// The outcome one seat attempt's `loom.seat_reclaim` span carries (#17217):
+/// the completion line's per-seat class as a fixed token. `Ok` is
+/// `reclaimed` whether or not the verb freed anything, so "ran and found
+/// nothing" stays distinguishable from "never ran"; a skip is
+/// `skip(<class>)` for the benign classes and for an image the verb could
+/// not be driven on, and `error` for [`SeatSkip::Other`] — the names the
+/// completion line already prints. Never the skip's free-text reason. Pure.
+#[must_use]
+pub fn seat_outcome(result: &Result<SeatReclaimOutcome, SeatSkip>) -> &'static str {
+    match result {
+        Ok(_) => "reclaimed",
+        Err(SeatSkip::Busy) => "skip(busy)",
+        Err(SeatSkip::Stopped) => "skip(stopped)",
+        Err(SeatSkip::NotIdle) => "skip(not-idle)",
+        Err(SeatSkip::EndpointUnusable(_)) => "skip(image)",
+        Err(SeatSkip::Other(_)) => "error",
+    }
+}
+
+impl SeatWalkResult {
+    /// The attempt as its `loom.seat_reclaim` span carries it (#17217). A
+    /// skipped seat freed nothing, so its bytes and counts are zeros rather
+    /// than absent attributes. `walk_unreachable` is the walk's
+    /// [`SeatReclaimReport::walk_unreachable`], which decides the severity.
+    #[must_use]
+    pub fn span_attempt(
+        &self,
+        walk_unreachable: Option<(usize, usize)>,
+    ) -> crate::observability::ops::reaper::SeatAttempt<'_> {
+        let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
+            match &self.result {
+                Ok(outcome) => (
+                    outcome.bytes,
+                    outcome.scratch_removed,
+                    outcome.worktrees_removed,
+                    outcome.trees_removed,
+                    outcome.clones_removed,
+                ),
+                Err(_) => (0, 0, 0, 0, 0),
+            };
+        crate::observability::ops::reaper::SeatAttempt {
+            account: &self.account,
+            outcome: seat_outcome(&self.result),
+            image: self.image.as_deref(),
+            bytes,
+            scratch_removed,
+            worktrees_removed,
+            trees_removed,
+            clones_removed,
+            elapsed: self.elapsed,
+            walk_unreachable,
+        }
+    }
 }
 
 /// One host-wide pass's outcome over every private-workspace seat.
@@ -1183,6 +1303,19 @@ impl SeatReclaimReport {
                 ""
             },
         ))
+    }
+
+    /// The walk's severity for its `loom.seat_reclaim` spans (#17217):
+    /// `Some((unreachable seats, seats in the walk))` exactly when
+    /// [`Self::unusable_cause`] is `Some` — no seat ran and at least one skip
+    /// needs an operator — so every span of such a walk is an error an alert
+    /// rule can match. That method stays the one definition of "the walk
+    /// could not run"; this only hands its verdict to the spans.
+    #[must_use]
+    pub fn walk_unreachable(&self) -> Option<(usize, usize)> {
+        self.unusable_cause()
+            .is_some()
+            .then(|| (self.unusable_seats().len(), self.seats.len()))
     }
 }
 
@@ -1563,10 +1696,24 @@ impl SeatWalkTrigger {
 /// cooldown, never per seat — then the completion line the #14777 baseline
 /// reads, with each skipped seat's class where a bare `:skip` used to hide
 /// eight days of stale-image skips.
+///
+/// The walk also exports the completion line's facts to the store (#17217):
+/// one `loom.seat_reclaim` span per seat, ran or skipped, since a walk that
+/// skipped every seat freed nothing and, with only a host log line to show
+/// for it, filled three roots to ENOSPC unseen (2AMLogic/.loom#822). The
+/// walk's severity is decided once here, by [`SeatReclaimReport::unusable_cause`].
 fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
     if report.skipped.is_some() {
         return;
     }
+    use crate::observability::ops::reaper;
+    let unreachable = report.walk_unreachable();
+    reaper::publish_seat_reclaim(
+        report
+            .seats
+            .iter()
+            .map(|seat| seat.span_attempt(unreachable)),
+    );
     if let Some(warning) = report.unusable_warning() {
         log::warn!("{warning}");
     }
@@ -1715,17 +1862,17 @@ pub(crate) fn schedule_with_for_test(
 }
 
 /// Whether the host-wide cooldown suppresses a pass at `now`. Pure: the
-/// decision the report's `skipped` reason is built from.
+/// decision the report's `skipped` reason is built from. The window and its
+/// wording are the shared [`crate::host_wide_cooldown::deferred_reason`]; the
+/// `last_run_at` it is handed stays under the [`WalkState`] lock, so the
+/// single-flight admission and the cooldown recording stay one step.
 #[must_use]
 pub fn cooldown_skip(
     last: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     min_interval_secs: u64,
 ) -> Option<String> {
-    let last = last?;
-    let since = (now - last).num_seconds();
-    (since >= 0 && since < i64::try_from(min_interval_secs).unwrap_or(i64::MAX))
-        .then(|| format!("a pass ran {since}s ago (cooldown {min_interval_secs}s)"))
+    crate::host_wide_cooldown::deferred_reason(last, now, min_interval_secs)
 }
 
 #[cfg(test)]
@@ -1885,6 +2032,58 @@ mod tests {
         assert!(is_tmp_step_name("curator-repro-tmp"));
         assert!(!is_tmp_step_name("tmp"));
         assert!(!is_tmp_step_name("work"));
+    }
+
+    /// #17174: the directory a job's step scratch lives in is a step-scratch
+    /// entry directly under the cache root, whatever the role and issue look
+    /// like — so the idle pass reclaims one a killed worker leaves behind —
+    /// and nothing else is mistaken for it.
+    #[test]
+    fn a_per_step_scratch_dir_is_a_step_scratch_entry_under_the_cache_root() {
+        for (role, issue, id, dir) in [
+            (
+                Some("builder"),
+                Some(17174),
+                "1a2b3c4d",
+                "/workspace/cache/builder-17174.1a2b3c4d",
+            ),
+            (Some("sweep-lifecycle"), None, "0a1b", "/workspace/cache/sweep_lifecycle-0.0a1b"),
+            (None, Some(7), "ff", "/workspace/cache/step-7.ff"),
+            (Some("role_1"), Some(2), "a1b2", "/workspace/cache/role_1-2.a1b2"),
+            (Some("!!!"), Some(1), "a/b", "/workspace/cache/___-1.ab"),
+            (Some(""), Some(1), "", "/workspace/cache/step-1.0"),
+        ] {
+            let named = step_scratch_dir(role, issue, id);
+            assert_eq!(named, dir);
+            let name = Path::new(&named).file_name().unwrap().to_str().unwrap();
+            assert!(is_step_scratch_name(name), "{named}");
+            assert!(is_step_scratch_dir(super::super::CACHE, &named), "{named}");
+        }
+        for path in [
+            "",
+            "/workspace/cache",
+            "/workspace/cache/",
+            "/workspace/cache/uv",
+            "/workspace/cache/builder-x",
+            "/workspace/cache/builder-1714.x/y",
+            "/workspace/cache/../repo/builder-1.x",
+            "/tmp/builder-17174.1a2b3c4d",
+            "/workspace/cachex/builder-1.x",
+        ] {
+            assert!(!is_step_scratch_dir(super::super::CACHE, path), "{path}");
+        }
+        // The names the filing found filling a seat's `/tmp` are of no shape
+        // the lease-end drain matches: that is why they survived it, and why
+        // a step's scratch now goes in a directory that goes whole.
+        for name in [
+            "loom-judge-1414.VITbTlZZ",
+            "judge497-release.vWFeYu",
+            "tpor574-loom.nUOMhzok",
+        ] {
+            assert!(!is_step_scratch_name(name), "{name}");
+            assert!(!is_tmp_step_name(name), "{name}");
+            assert!(!is_step_scratch_dir(super::super::CACHE, &format!("/workspace/cache/{name}")));
+        }
     }
 
     // ===================================================================
@@ -2107,6 +2306,47 @@ mod tests {
         assert_eq!(outcome.scratch_removed, 1);
         assert_eq!(outcome.worktrees_removed, 0);
         assert!(volume.repo().join("stray").exists(), "the dirty main checkout is untouched");
+    }
+
+    /// #17174: a step's scratch directory a killed worker left behind is an
+    /// ordinary scratch entry to the idle pass — removed whole once older than
+    /// the age floor and recorded like any other — while a younger one and the
+    /// long-lived caches beside it stay.
+    #[test]
+    fn a_leftover_per_step_scratch_dir_is_reclaimed_by_the_seat_pass() {
+        let volume = Volume::new();
+        let cache = volume.root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let name = |role: &str, issue: u64, id: &str| {
+            Path::new(&step_scratch_dir(Some(role), Some(issue), id))
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let leftover_name = name("builder", 17174, "1a2b3c4d");
+        let leftover = cache.join(&leftover_name);
+        std::fs::create_dir_all(leftover.join("tmp.a1B2c3Dd4e")).unwrap();
+        std::fs::write(leftover.join("tmp.a1B2c3Dd4e/loom-judge-1414.VITbTlZZ"), "105 MB").unwrap();
+        let fresh = cache.join(name("judge", 9661, "deadbeef"));
+        std::fs::create_dir(&fresh).unwrap();
+        let uv = cache.join("uv");
+        std::fs::create_dir(&uv).unwrap();
+        let now = Utc::now();
+        set_mtime(&leftover, now - Duration::hours(48));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now)
+                .unwrap();
+
+        assert!(!leftover.exists(), "a leftover older than the floor is reclaimed");
+        assert_eq!(outcome.scratch_removed, 1);
+        assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
+        assert_eq!(outcome.removed[0].kind, "scratch");
+        assert_eq!(outcome.removed[0].path, format!("cache/{leftover_name}"));
+        assert!(fresh.exists(), "a directory younger than the floor is kept");
+        assert!(uv.exists(), "a long-lived cache is never step scratch");
     }
 
     // ===================================================================
@@ -2466,11 +2706,13 @@ mod tests {
                     account: "agent-1".into(),
                     result: Ok(one),
                     elapsed: std::time::Duration::from_secs(3),
+                    image: Some("ghcr.io/2amlogic/loom-worker-session:0.20.1313".into()),
                 },
                 SeatWalkResult {
                     account: "agent-2".into(),
                     result: Err(SeatSkip::Busy),
                     elapsed: std::time::Duration::from_millis(12),
+                    image: None,
                 },
             ],
         };
@@ -2501,6 +2743,7 @@ mod tests {
                 ..SeatReclaimOutcome::default()
             }),
             elapsed: std::time::Duration::from_secs(4),
+            image: None,
         }]);
         assert_eq!(clones.clones_removed(), 1);
         assert_eq!(clones.trees_removed(), 0);
@@ -2514,6 +2757,7 @@ mod tests {
                 ..SeatReclaimOutcome::default()
             }),
             elapsed: std::time::Duration::from_secs(1),
+            image: None,
         }]);
         assert!(residue.reclaimed_anything(), "a sweep that freed bytes is a reclaim");
     }
@@ -2752,6 +2996,7 @@ mod tests {
             account: account.into(),
             result: Err(skip),
             elapsed: std::time::Duration::from_millis(elapsed_ms),
+            image: None,
         }
     }
 
@@ -2760,7 +3005,15 @@ mod tests {
             account: account.into(),
             result: Ok(SeatReclaimOutcome::default()),
             elapsed: std::time::Duration::from_millis(elapsed_ms),
+            image: None,
         }
+    }
+
+    /// `seat`, on the session image its container runs — the fact the walk's
+    /// `docker inspect` supplies and the span carries (#17217).
+    fn on_image(mut seat: SeatWalkResult, image: &str) -> SeatWalkResult {
+        seat.image = Some(image.into());
+        seat
     }
 
     fn walk(seats: Vec<SeatWalkResult>) -> SeatReclaimReport {
@@ -2772,21 +3025,28 @@ mod tests {
 
     /// The incident's shape: thirteen idle seats, every one skipped because
     /// the image's binary rejected the verb (`agent-1` cost 1.4s, the rest
-    /// 0.8s — the line the issue quotes).
+    /// 0.8s — the line the issue quotes). Each carries the image its
+    /// container runs, as the walk's own inspect read it — a stale seat is
+    /// skipped only after that inspection (#17217).
     fn stale_image_walk() -> SeatReclaimReport {
+        const STALE_IMAGE: &str = "example/private-session:0.19.1313";
         walk(
             (1..=13)
                 .map(|i| {
-                    skipped(
-                    &format!("agent-{i}"),
-                    if i == 1 { 1400 } else { 800 },
-                    SeatSkip::EndpointUnusable(
-                        "private workspace endpoint failed; use a current session image supporting \
-                         private-workspace protocol: Docker exec failed; inspect the session with \
-                         Docker locally (session image example/private-session:0.19.1313)"
-                            .into(),
-                    ),
-                )
+                    on_image(
+                        skipped(
+                            &format!("agent-{i}"),
+                            if i == 1 { 1400 } else { 800 },
+                            SeatSkip::EndpointUnusable(
+                                "private workspace endpoint failed; use a current session image \
+                                 supporting private-workspace protocol: Docker exec failed; inspect \
+                                 the session with Docker locally (session image \
+                                 example/private-session:0.19.1313)"
+                                    .into(),
+                            ),
+                        ),
+                        STALE_IMAGE,
+                    )
                 })
                 .collect(),
         )
@@ -3036,6 +3296,285 @@ mod tests {
             report_walk(Path::new("/origin"), &not_run, std::time::Duration::from_secs(4));
         })
         .is_empty());
+    }
+
+    /// The span's outcome is the completion line's class for every skip, and
+    /// `reclaimed` for a seat that ran whether or not it freed anything
+    /// (#17217). A skipped seat's attempt carries zeros for what it freed and
+    /// no image of its own unless the walk inspected the container.
+    #[test]
+    fn the_span_outcome_is_the_completion_lines_class_per_seat() {
+        for (skip, class) in [
+            (SeatSkip::Busy, "skip(busy)"),
+            (SeatSkip::Stopped, "skip(stopped)"),
+            (SeatSkip::NotIdle, "skip(not-idle)"),
+            (
+                SeatSkip::EndpointUnusable(
+                    "private workspace endpoint protocol mismatch; update session image".into(),
+                ),
+                "skip(image)",
+            ),
+            (SeatSkip::Other("Docker unavailable: no such file".into()), "error"),
+        ] {
+            assert_eq!(seat_outcome(&Err(skip.clone())), class);
+            let seat = skipped("agent-1", 12, skip.clone());
+            let attempt = seat.span_attempt(None);
+            assert_eq!(attempt.outcome, class);
+            assert_eq!(attempt.account, "agent-1");
+            assert_eq!(attempt.image, None);
+            assert_eq!(attempt.walk_unreachable, None);
+            assert_eq!(
+                (
+                    attempt.bytes,
+                    attempt.scratch_removed,
+                    attempt.worktrees_removed,
+                    attempt.trees_removed,
+                    attempt.clones_removed,
+                ),
+                (0, 0, 0, 0, 0),
+                "{class}: a skipped seat freed nothing"
+            );
+            assert_eq!(attempt.elapsed, std::time::Duration::from_millis(12));
+            // Every skip class keeps the token the completion line prints.
+            if !matches!(skip, SeatSkip::Other(_)) {
+                assert_eq!(class, format!("skip({})", skip.token()));
+            }
+        }
+        assert_eq!(seat_outcome(&Ok(SeatReclaimOutcome::default())), "reclaimed");
+        assert_eq!(
+            seat_outcome(&Ok(SeatReclaimOutcome {
+                bytes: 1,
+                ..SeatReclaimOutcome::default()
+            })),
+            "reclaimed"
+        );
+        let seat = on_image(ran("agent-4", 2100), "example/private-session:0.20.59");
+        let attempt = seat.span_attempt(Some((12, 13)));
+        assert_eq!(attempt.outcome, "reclaimed");
+        assert_eq!(attempt.image, Some("example/private-session:0.20.59"));
+        assert_eq!(attempt.walk_unreachable, Some((12, 13)));
+        assert_eq!(attempt.elapsed, std::time::Duration::from_millis(2100));
+    }
+
+    /// The `loom.seat_reclaim` spans one walk exports, through the test
+    /// capture of the ops sink.
+    fn exported_spans(report: &SeatReclaimReport) -> Vec<crate::telemetry::trace::SpanRecord> {
+        crate::observability::ops::capture::capture(|| {
+            report_walk(Path::new("/origin/loom"), report, std::time::Duration::from_secs(4));
+        })
+        .1
+        .spans
+    }
+
+    /// AC (#17217): a walk over `{ran, skip(image), skip(busy)}` exports
+    /// exactly three `loom.seat_reclaim` spans with the right outcome each,
+    /// carrying the seat, the host, the image, the bytes, the four counts and
+    /// the wall time — and neither the origin path nor a skip's wording.
+    #[test]
+    fn a_walk_exports_one_seat_reclaim_span_per_seat_ran_or_skipped() {
+        use crate::telemetry::trace::{SpanName, SpanStatus};
+        let image = "ghcr.io/2amlogic/loom-worker-session:0.20.59";
+        let freed = SeatReclaimOutcome {
+            worktrees_removed: 1,
+            scratch_removed: 2,
+            trees_removed: 3,
+            clones_removed: 4,
+            bytes: 4096,
+            ..SeatReclaimOutcome::default()
+        };
+        let report = walk(vec![
+            on_image(
+                SeatWalkResult {
+                    result: Ok(freed),
+                    ..ran("agent-1", 2100)
+                },
+                image,
+            ),
+            on_image(
+                skipped(
+                    "agent-2",
+                    1400,
+                    SeatSkip::EndpointUnusable(
+                        "private workspace endpoint failed; Docker exec failed; inspect the \
+                         session with Docker locally"
+                            .into(),
+                    ),
+                ),
+                image,
+            ),
+            on_image(skipped("agent-3", 12, SeatSkip::Busy), image),
+        ]);
+        let spans = exported_spans(&report);
+        assert_eq!(spans.len(), 3, "exactly one span per seat: {spans:?}");
+        let host = crate::host_identity::host_identity();
+        let counts = [
+            "loom.seat_reclaim.scratch_removed",
+            "loom.seat_reclaim.worktrees_removed",
+            "loom.seat_reclaim.trees_removed",
+            "loom.seat_reclaim.clones_removed",
+        ];
+        for (span, (seat, outcome, bytes, duration_ms)) in spans.iter().zip([
+            ("agent-1", "reclaimed", "4096", "2100"),
+            ("agent-2", "skip(image)", "0", "1400"),
+            ("agent-3", "skip(busy)", "0", "12"),
+        ]) {
+            assert_eq!(span.name, SpanName::SeatReclaim);
+            assert_eq!(span.status, SpanStatus::Ok, "a seat ran, so the walk is not an error");
+            assert!(span.parent_span_id.is_none(), "its own root");
+            assert!(span.validate().is_ok());
+            // `.bounded()` is what the exporter keeps: every key must survive it.
+            let bounded = span.clone().bounded();
+            for (key, want) in [
+                ("loom.seat_reclaim.seat", seat),
+                ("loom.seat_reclaim.outcome", outcome),
+                ("loom.seat_reclaim.host", host.as_str()),
+                ("loom.seat_reclaim.image", image),
+                ("loom.seat_reclaim.bytes", bytes),
+                ("loom.seat_reclaim.duration_ms", duration_ms),
+            ] {
+                assert_eq!(
+                    bounded.attributes.get(key).map(String::as_str),
+                    Some(want),
+                    "{key} on {span:?}"
+                );
+            }
+            for key in counts {
+                assert!(bounded.attributes.contains_key(key), "{key} is never omitted: {span:?}");
+            }
+            assert!(
+                span.attributes.values().all(|v| !v.contains("/origin")),
+                "never the origin path: {span:?}"
+            );
+            assert!(
+                span.attributes
+                    .values()
+                    .all(|v| !v.contains("Docker exec failed")),
+                "never a skip's wording: {span:?}"
+            );
+        }
+        // The seat that ran carries what it freed; the skipped seats, zeros.
+        for (key, want) in counts.iter().zip(["2", "1", "3", "4"]) {
+            assert_eq!(spans[0].attributes[*key], want);
+        }
+        for span in &spans[1..] {
+            for key in counts {
+                assert_eq!(span.attributes[key], "0", "{key} on {span:?}");
+            }
+        }
+        // One walk, three seats: three traces, one per seat.
+        let traces: BTreeSet<String> = spans
+            .iter()
+            .map(|span| span.context.trace_id.as_str().to_owned())
+            .collect();
+        assert_eq!(traces.len(), 3);
+    }
+
+    /// AC (#17217): a walk where every seat is `skip(image)` exports its
+    /// thirteen spans as errors with one fixed status message — the shape an
+    /// alert rule matches. A walk where a seat ran, or whose skips were all
+    /// benign, exports `ok` spans (the unreachable seat is still told apart
+    /// by its outcome); a walk that did not run and an empty host export
+    /// nothing.
+    #[test]
+    fn only_a_walk_that_reached_no_seat_exports_error_spans() {
+        use crate::telemetry::trace::{SpanName, SpanStatus, STATUS_MESSAGE};
+        let all_stale = exported_spans(&stale_image_walk());
+        assert_eq!(all_stale.len(), 13);
+        assert!(all_stale
+            .iter()
+            .all(|span| span.name == SpanName::SeatReclaim && span.status == SpanStatus::Error));
+        let message = all_stale[0].attributes[STATUS_MESSAGE].clone();
+        assert_eq!(
+            message,
+            "seat reclaim reached no seat: 13 of 13 seat(s) skipped, at least one for a reason \
+             an operator must act on"
+        );
+        assert!(
+            all_stale
+                .iter()
+                .all(|span| span.attributes[STATUS_MESSAGE] == message),
+            "one message for the walk"
+        );
+        assert!(all_stale[0]
+            .clone()
+            .bounded()
+            .attributes
+            .contains_key(STATUS_MESSAGE));
+        assert!(all_stale
+            .iter()
+            .all(|span| span.attributes["loom.seat_reclaim.outcome"] == "skip(image)"));
+        // The stale image the alert has to name is on every span, as its own
+        // attribute — never inside the skip's wording, which never exports.
+        assert!(all_stale
+            .iter()
+            .all(|span| span.attributes["loom.seat_reclaim.image"]
+                == "example/private-session:0.19.1313"));
+        assert!(all_stale.iter().all(|span| !span
+            .attributes
+            .values()
+            .any(|v| v.contains("Docker exec failed"))));
+
+        // An unreachable seat beside one that ran: the walk is not an error,
+        // and the seat's outcome still says it.
+        let mixed = exported_spans(&walk(vec![
+            skipped(
+                "agent-1",
+                900,
+                SeatSkip::EndpointUnusable("protocol mismatch; update session image".into()),
+            ),
+            ran("agent-2", 2100),
+        ]));
+        assert_eq!(mixed.len(), 2);
+        assert!(mixed.iter().all(|span| span.status == SpanStatus::Ok));
+        assert!(mixed
+            .iter()
+            .all(|span| !span.attributes.contains_key(STATUS_MESSAGE)));
+        assert_eq!(mixed[0].attributes["loom.seat_reclaim.outcome"], "skip(image)");
+        assert_eq!(mixed[1].attributes["loom.seat_reclaim.outcome"], "reclaimed");
+        assert!(
+            mixed.iter().all(|span| !span
+                .attributes
+                .values()
+                .any(|v| v.contains("protocol mismatch"))),
+            "never the skip's wording"
+        );
+
+        // Benign skips only: the pass retried, it did not fail.
+        let benign = exported_spans(&walk(vec![
+            skipped("agent-1", 12, SeatSkip::Busy),
+            skipped("agent-2", 0, SeatSkip::Stopped),
+            skipped("agent-3", 1400, SeatSkip::NotIdle),
+        ]));
+        assert_eq!(benign.len(), 3);
+        assert!(benign.iter().all(|span| span.status == SpanStatus::Ok));
+        assert_eq!(benign[2].attributes["loom.seat_reclaim.outcome"], "skip(not-idle)");
+
+        // A walk of `error` seats is just as unreachable, and just as clean.
+        let errors = exported_spans(&walk(vec![skipped(
+            "agent-9",
+            300,
+            SeatSkip::Other("container id unavailable".into()),
+        )]));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].status, SpanStatus::Error);
+        assert_eq!(errors[0].attributes["loom.seat_reclaim.outcome"], "error");
+        assert!(errors[0]
+            .attributes
+            .values()
+            .all(|v| !v.contains("container id unavailable")));
+
+        let not_run = SeatReclaimReport {
+            skipped: Some("disabled".into()),
+            seats: Vec::new(),
+        };
+        assert!(exported_spans(&not_run).is_empty(), "a walk that did not run");
+        assert!(exported_spans(&walk(Vec::new())).is_empty(), "an empty host");
+        assert_eq!(
+            walk(Vec::new()).walk_unreachable(),
+            None,
+            "`unusable_cause` stays the one definition"
+        );
+        assert_eq!(stale_image_walk().walk_unreachable(), Some((13, 13)));
     }
 
     /// AC: at most one warning per host per cooldown. The warning rides the
@@ -4110,6 +4649,7 @@ mod tests {
                 ..SeatReclaimOutcome::default()
             }),
             elapsed: std::time::Duration::from_secs(2),
+            image: None,
         }])
     }
 

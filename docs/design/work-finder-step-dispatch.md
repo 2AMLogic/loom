@@ -119,7 +119,7 @@ The classifier (`work_finder/step_item.rs`, `classify`) checks these rows in ord
 | the issue's open PR is another item's (`shared_pr`) | none |
 | PR `loom:sequenced` | none |
 | linked PR `loom:pr` + `loom:blocked` + Champion hold marker | Champion hold re-evaluation |
-| linked PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped | Doctor |
+| linked PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
 | linked PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
 | any other blocked PR | none |
 | linked PR `loom:changes-requested` | Doctor |
@@ -230,7 +230,7 @@ A step that wrote its verdict and died still holding its claim only loses the cl
 | landed (`verdict:closed`) | Reclassify the item. No more Builder steps. |
 | `noop` | Cooldown per `(item, step)` |
 | fast `failed` | Builder: the #11872 ladder. Every other step (Curator, Champion promote, Judge, Doctor, Champion merge): a ledger-local doubling window capped at 24 h, never the issue quarantine, whose release restores `loom:issue` (#11969) |
-| Champion re-evaluation left the item held or blocked | Ladder of 1, 1, 1, 2, 4, 8, 24, 48, 96 h, then 7 d (#12513; 6 h → 7 d before it), **stored on the forge**: a `<!-- loom:reeval step=… rung=… next=… -->` line in the item's body, beside its park record or under its hold marker. A marker whose `next=` is further off than its rung's delay (written under the old ladder) is due now, once. Not counted toward the repeat cap, unless the forge write failed: then the rung's window is held locally (restored after a restart) and the run counts (#12516) |
+| Champion re-evaluation left the item held or blocked | Ladder of 1, 1, 1, 2, 4, 8, 24, 48, 96 h, then 7 d (#12513; 6 h → 7 d before it), **stored on the forge**: a `<!-- loom:reeval step=… rung=… next=… -->` line in the item's body, beside its park record or under its hold marker. A marker whose `next=` is further off than its rung's delay (written under the old ladder) is due now, once. A PR's rung records the SHA from Champion's `held` decision (`head=<sha>`, #16798). After a push the draw ignores markers and mirrors for earlier heads, keeps the latest applicable deadline and any independent cooldown, and logs the final dispatch or the reason for deferral when it changes. Outcomes without a SHA retain the time-based delay. The repeat cap applies only when the forge write fails: then the rung's window is held locally (restored after a restart) and the run counts (#12516) |
 | `refused`, `pool_gate` or `claimed` | A short cooldown per `(item, step)`, in force before the next tick |
 | `refused`, `claim_lost` | Redraw; counted. A second in a row on the same `(item, step)` arms the refusal cooldown, doubling to 24 h (#11969) |
 | any other `refused` | Reclassify the item |
@@ -318,7 +318,7 @@ Each owner doc carries a short pointer to this section. Since #11909 every depar
 |---|---|
 | `defaults/docs/priority-model.md` | The within-workspace pick (`main_red_fix → level → created_at → number`) is the seeded weighted item draw (§4.2) |
 | `defaults/docs/promotion-throughput.md` | Promotion is a per-item, terminal Champion step. `prSlice`, `promotionSlice` and `tier2Cap` don't drive it. |
-| `defaults/docs/dispatch-plan.md` | Every plan row carries its `step`; the fleet merge folds by `repo#issue` + `step`, pinned by the shared fixture |
+| `defaults/docs/dispatch-plan.md` | Every plan row carries its `step`; the fleet merge rule folds by `repo#issue` + `step` |
 | `defaults/docs/telemetry-kind-pick-decision.md` | Work-finder records carry `item_draw` (step, weight terms, `age_source`). The per-role cadence volume table does not hold for item roles. |
 | `defaults/docs/daemon-reference.md` (role runner) | The item roles do not run on intervals and `demandWidth` doesn't apply to them; Champion runs `--non-item`. The two concurrency budgets merge in #11911. |
 | `defaults/docs/label-state-machine.md` | The `queued` item state. `stale_after_minutes` is live (curating, evaluating and reviewing 45 min). Per-role restore. |

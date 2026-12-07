@@ -1,5 +1,5 @@
 //! Champion's projections (#12027): its merge-gate decisions
-//! (`champion_merge_v2`), its promotion verdicts (`champion_promotion_v1`)
+//! (`champion_merge_v3`), its promotion verdicts (`champion_promotion_v1`)
 //! and its PR triage (`champion_triage_v1`, #12499), each a closed, versioned
 //! reason set. A new
 //! reason is a new version, never a silent addition.
@@ -13,7 +13,7 @@
 use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector, StoreOp};
 
 /// The merge gate's reason set.
-pub const MERGE_REASON_SET: &str = "champion_merge_v2";
+pub const MERGE_REASON_SET: &str = "champion_merge_v3";
 
 /// The promotion verdict's reason set.
 pub const PROMOTION_REASON_SET: &str = "champion_promotion_v1";
@@ -29,8 +29,10 @@ pub const TRIAGE_REASONS: [&str; 3] = ["review_requested", "blocked", "operator"
 ///
 /// v2 (#12715) adds the stop gates a non-merging step names with `reason=`
 /// ([`STOP_REASONS`], plus `merge_rc<N>`, see [`stop_reason`]) and
-/// `unspecified` for a stop that named none.
-pub const MERGE_REASONS: [&str; 22] = [
+/// `unspecified` for a stop that named none. v3 (#16588) adds
+/// `broker_unavailable`: the step's execution context could not resolve or
+/// probe the status broker the target requires — a session-placement miss.
+pub const MERGE_REASONS: [&str; 23] = [
     "merged",
     "ci_failing",
     "conflict",
@@ -51,6 +53,7 @@ pub const MERGE_REASONS: [&str; 22] = [
     "mergeable_unknown",
     "pin_missing",
     "guard_refused",
+    "broker_unavailable",
     "unspecified",
     "skipped",
 ];
@@ -58,7 +61,7 @@ pub const MERGE_REASONS: [&str; 22] = [
 /// The `reason=` tokens a `requeued` or `skipped` step may name, besides
 /// `merge_rc<N>`: the gate it stopped at. `ci_pending` is one of them only
 /// when the step says so, never by default.
-pub const STOP_REASONS: [&str; 7] = [
+pub const STOP_REASONS: [&str; 8] = [
     "facts_unread",
     "janitor_rc3",
     "verdict_rc11",
@@ -66,6 +69,7 @@ pub const STOP_REASONS: [&str; 7] = [
     "mergeable_unknown",
     "pin_missing",
     "guard_refused",
+    "broker_unavailable",
 ];
 
 /// Every reason of [`PROMOTION_REASON_SET`].
@@ -306,10 +310,25 @@ fn project_merge(e: &Evidence) -> Option<Projection> {
         },
         Some("not-eligible") => projection("refused", "not_eligible", set),
         Some("failed") => projection("failed", "failed", set),
-        _ if e.step_path => projection("failed", "unclassified", set),
+        _ if e.step_path => Projection {
+            detail: Some(unclassified_detail(outcome)),
+            ..projection("failed", "unclassified", set)
+        },
         _ => return None,
     };
     Some(p)
+}
+
+/// Why the merge gate's catch-all was reached (#17195), for the record's
+/// `detail`: the step log carries no `CHAMPION-STEP` line for the item (and
+/// no released lease names an outcome); the line carries no `outcome=`; or
+/// its word is one no row above matches, kept in token characters only.
+fn unclassified_detail(outcome: Option<&str>) -> String {
+    match outcome {
+        None => "no_step_line".to_string(),
+        Some("") => "missing_outcome".to_string(),
+        Some(word) => format!("unknown_outcome:{}", sanitize_detail(word)),
+    }
 }
 
 fn project_promotion(e: &Evidence) -> Option<Projection> {

@@ -20,6 +20,12 @@
 //! on-disk entry so short-lived `loom-daemon forge may-write` invocations from
 //! shell share one probe); an `Unknown` is kept for a minute only.
 //!
+//! **The on-disk entry outlives the process.** It lives at the one temp root
+//! every loom process of this user on the host shares, never under a
+//! session's private `TMPDIR` ([`cache_dir`]): that is reclaimed with the
+//! session, and a WRITE remembered only there could not carry the
+//! stale-while-unverifiable grace into the next dispatch (#17002).
+//!
 //! **The two TTLs stack.** The installation leg is answered from the writer's
 //! installation snapshot ([`crate::forge_repo_facts::installation`], W8),
 //! which is itself up to an hour old when this probe reads it, and the
@@ -484,7 +490,7 @@ pub(crate) fn gitea_get(
     cfg: &crate::forge_cmd::GiteaConfig,
     path: &str,
 ) -> Result<(u16, String), String> {
-    gitea_get_formatted(cfg, path, "\n%{http_code}")
+    gitea_get_formatted(cfg, path, false)
 }
 
 /// Include Gitea's optional advertised listing size so a reader can detect a
@@ -493,28 +499,66 @@ pub(crate) fn gitea_get_counted(
     cfg: &crate::forge_cmd::GiteaConfig,
     path: &str,
 ) -> Result<(u16, String, Option<usize>), String> {
-    let (status, response) =
-        gitea_get_formatted(cfg, path, "\n%header{x-total-count}\n%{http_code}")?;
-    let (body, total) = response
-        .rsplit_once('\n')
-        .ok_or("missing Gitea response metadata")?;
-    let total = if total.is_empty() {
-        None
-    } else {
-        Some(
-            total
-                .trim()
-                .parse()
-                .map_err(|_| "invalid Gitea X-Total-Count")?,
-        )
-    };
+    // The headers are dumped ahead of the body (`-D -`), which every curl
+    // writes; curl's `--write-out` header selector needs 7.84 (#15161).
+    let (status, dumped) = gitea_get_formatted(cfg, path, true)?;
+    let (body, total) = split_counted(&dumped)?;
     Ok((status, body.to_owned(), total))
+}
+
+/// Split what `curl -D - -o -` wrote ahead of the status marker into the
+/// body and the advertised listing size. The header block ends at the first
+/// blank line, so a body holding one — or the text `X-Total-Count` — is never
+/// read as headers; `-q` and no `--location` keep curl to a single block.
+///
+/// A response that closes no header block is `Err`, never `Ok(.., None)`: an
+/// unreadable count must not pass for an answer that carries none.
+fn split_counted(dumped: &str) -> Result<(&str, Option<usize>), String> {
+    let end = header_block_end(dumped).ok_or("the Gitea API answered no header block")?;
+    let (headers, body) = dumped.split_at(end);
+    Ok((body, x_total_count(headers)?))
+}
+
+/// The byte offset just past the first blank line, which ends a dumped
+/// header block; `None` when the dump never closes one. Either line ending
+/// counts: a server may answer with bare LF.
+fn header_block_end(dumped: &str) -> Option<usize> {
+    let mut end = 0;
+    for line in dumped.split_inclusive('\n') {
+        end += line.len();
+        if line == "\n" || line == "\r\n" {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Gitea's advertised listing size from a dumped header block: `None` when
+/// the answer carries none (a single-object answer never does), exactly one
+/// readable count as `Some`, and `Err` for a count that is present but is not
+/// exactly one number.
+fn x_total_count(headers: &str) -> Result<Option<usize>, String> {
+    const INVALID: &str = "invalid Gitea X-Total-Count";
+    let mut total: Option<usize> = None;
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("x-total-count") {
+            continue;
+        }
+        if total.is_some() {
+            return Err(INVALID.into());
+        }
+        total = Some(value.trim().parse().map_err(|_| INVALID)?);
+    }
+    Ok(total)
 }
 
 fn gitea_get_formatted(
     cfg: &crate::forge_cmd::GiteaConfig,
     path: &str,
-    write_out: &str,
+    dump_headers: bool,
 ) -> Result<(u16, String), String> {
     let auth = match &cfg.username {
         // base64 of `user:password`, computed here so the credential
@@ -538,8 +582,11 @@ fn gitea_get_formatted(
         .arg("-o")
         .arg("-")
         .arg("-w")
-        .arg(write_out)
-        .arg("-H")
+        .arg("\n%{http_code}");
+    if dump_headers {
+        cmd.args(["-D", "-"]);
+    }
+    cmd.arg("-H")
         .arg("@-")
         .arg(format!("{}/api/v1/{path}", cfg.base_url))
         .stdin(Stdio::piped())
@@ -598,11 +645,60 @@ struct DiskEntry {
     cred: String,
 }
 
+/// Where the on-disk entry lives: `LOOM_WRITE_SCOPE_CACHE_DIR`, else
+/// `<host-wide temp root>/loom-write-scope`.
+///
+/// The default is the one directory every loom process of this user on the
+/// host shares, whatever `TMPDIR` this process was launched with. Both
+/// spawners hand a session a private `TMPDIR` ([`crate::agent_session::isolation`],
+/// [`crate::native_tools::provision::state`]) that is reclaimed with the
+/// session, so an entry kept under it died with the dispatch that verified
+/// it and the stale-WRITE grace was empty for exactly the next dispatch that
+/// needed it: a `create-pr.sh` that reached `forge may-write` during a REST
+/// quota outage was refused on a host that had verified the same WRITE an
+/// hour earlier (#17002). An entry is already bound to one credential and one
+/// repository by its key, so processes sharing the directory is the same
+/// trust as a daemon restart.
 pub(crate) fn cache_dir() -> PathBuf {
     match std::env::var("LOOM_WRITE_SCOPE_CACHE_DIR") {
         Ok(d) if !d.is_empty() => PathBuf::from(d),
-        _ => crate::forge_etag_store::host_tmp_base().join("loom-write-scope"),
+        _ => shared_tmp_root().join("loom-write-scope"),
     }
+}
+
+/// The temp root [`cache_dir`] is shared under: what a process with no
+/// `TMPDIR` resolves to ([`crate::forge_etag_store::host_tmp_base_from`]),
+/// never this process's own.
+///
+/// Test builds keep the `TMPDIR`-following base for a thread that pins no
+/// root, so no existing test moves and none reaches the host's real cache
+/// directory; a test of the default itself pins one with
+/// `set_test_cache_root`.
+fn shared_tmp_root() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        crate::forge_etag_store::host_tmp_base_from(None)
+    }
+    #[cfg(test)]
+    {
+        TEST_CACHE_ROOT
+            .with(|root| root.borrow().clone())
+            .unwrap_or_else(crate::forge_etag_store::host_tmp_base)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CACHE_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Pin THIS test thread's stand-in for the host-wide temp root (`None` = the
+/// base every other test already uses), so a test can drive the default
+/// [`cache_dir`] without touching the host's real cache directory.
+#[cfg(test)]
+pub(super) fn set_test_cache_root(root: Option<PathBuf>) {
+    TEST_CACHE_ROOT.with(|slot| *slot.borrow_mut() = root);
 }
 
 /// One remembered answer, and when WRITE was last actually verified.
@@ -865,5 +961,65 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["entry.json"]);
+    }
+
+    /// What `curl -D - -o -` writes ahead of the status marker: a CRLF
+    /// header block, then the body.
+    fn dumped(headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}")
+    }
+
+    #[test]
+    fn counted_read_takes_the_count_from_the_header_block_in_any_case() {
+        let raw = dumped("Content-Type: application/json\r\nX-TOTAL-COUNT: 42\r\n", "[{}]");
+        assert_eq!(split_counted(&raw), Ok(("[{}]", Some(42))));
+        let raw = dumped("x-total-count: 7\r\n", "[]");
+        assert_eq!(split_counted(&raw), Ok(("[]", Some(7))));
+        let raw = dumped("X-Total-Count: 0\r\n", "");
+        assert_eq!(split_counted(&raw), Ok(("", Some(0))));
+    }
+
+    #[test]
+    fn counted_read_keeps_a_body_blank_line_and_header_text_for_the_body() {
+        // The header block ends at the FIRST blank line: everything after it
+        // is body, however it is shaped.
+        let body = "[{\"body\":\"X-Total-Count: 9\"}]\n\nX-Total-Count: 9\n";
+        let raw = dumped("X-Total-Count: 2\r\n", body);
+        assert_eq!(split_counted(&raw), Ok((body, Some(2))));
+    }
+
+    #[test]
+    fn counted_read_answers_none_when_the_response_carries_no_count() {
+        // A single-object answer (`issues/{n}`) advertises no listing size;
+        // a reader that needs one fails closed on `None` itself.
+        let raw = dumped("Content-Type: application/json\r\n", "{\"number\":12}");
+        assert_eq!(split_counted(&raw), Ok(("{\"number\":12}", None)));
+    }
+
+    #[test]
+    fn counted_read_rejects_a_count_it_cannot_read() {
+        for headers in [
+            "X-Total-Count: many\r\n",
+            "X-Total-Count: 42, 43\r\n",
+            "X-Total-Count: 42\r\nX-Total-Count: 43\r\n",
+        ] {
+            let raw = dumped(headers, "[]");
+            assert_eq!(split_counted(&raw), Err("invalid Gitea X-Total-Count".into()));
+        }
+    }
+
+    #[test]
+    fn counted_read_rejects_a_response_without_a_header_block() {
+        // Never `Ok(.., None)`: a dump that closes no block is not an answer
+        // without a count.
+        for raw in ["[]", "HTTP/1.1 200 OK\r\nX-Total-Count: 42\r\n"] {
+            assert_eq!(split_counted(raw), Err("the Gitea API answered no header block".into()));
+        }
+    }
+
+    #[test]
+    fn counted_read_accepts_bare_lf_line_endings() {
+        let raw = "HTTP/1.1 200 OK\nX-Total-Count: 3\n\n[]";
+        assert_eq!(split_counted(raw), Ok(("[]", Some(3))));
     }
 }

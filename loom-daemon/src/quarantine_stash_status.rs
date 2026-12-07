@@ -441,15 +441,11 @@ pub fn spawn_multi_stash_summary_refresh_task(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let roots = crate::workspace_registry::WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "quarantine_stash_status: could not load workspace registry ({e}); \
-                         using fallback"
-                    );
-                    crate::workspace_registry::WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots_or_warn(
+                "quarantine_stash_status",
+                module_path!(),
+                &fallback_root,
+            );
             for root in roots {
                 let root_for_task = root.clone();
                 let joined = tokio::task::spawn_blocking(move || refresh(&root_for_task)).await;

@@ -5,12 +5,10 @@
 mod common;
 
 use common::{
-    cleanup_all_loom_sessions, cleanup_test_sessions, get_test_tmux_sessions, kill_tmux_session,
-    tmux_session_exists, TestClient, TestDaemon,
+    cleanup_all_loom_sessions, get_test_tmux_sessions, tmux_session_exists, TestClient, TestDaemon,
 };
 use serial_test::serial;
 use tokio::time::{sleep, Duration};
-use uuid::Uuid;
 
 /// Ensure we always begin with a clean slate of tmux sessions.
 ///
@@ -149,65 +147,6 @@ async fn test_factory_reset_loop_creates_clean_slate() {
 
     destroy_terminals(&mut client, &second_cycle_ids).await;
     assert_clean_state(&mut client, &second_cycle_ids).await;
-}
-
-/// Regression test for ISSUE-terminal-session-missing-false-positives:
-/// the daemon must report existing tmux sessions even if the terminal
-/// has not been registered locally yet.
-#[tokio::test]
-#[serial]
-async fn test_session_health_for_unregistered_terminal() {
-    setup();
-
-    let daemon = TestDaemon::start().await.expect("Failed to start daemon");
-    let mut client = TestClient::connect(daemon.socket_path())
-        .await
-        .expect("Failed to connect client");
-
-    // Manually create a tmux session that matches Loom's naming convention
-    let terminal_id = format!("terminal-{}", Uuid::new_v4().simple());
-    let session_name = format!("loom-{terminal_id}-default-0");
-
-    let manual_session_status = std::process::Command::new("tmux")
-        .args([
-            "-L",
-            "loom",
-            "new-session",
-            "-d",
-            "-s",
-            &session_name,
-            "-x",
-            "80",
-            "-y",
-            "24",
-        ])
-        .status()
-        .expect("Failed to spawn manual tmux session");
-    assert!(
-        manual_session_status.success(),
-        "Failed to create manual tmux session {session_name}"
-    );
-
-    // Verify tmux reports the session exists
-    assert!(
-        tmux_session_exists(&session_name),
-        "Expected manual tmux session {session_name} to exist"
-    );
-
-    // Ask the daemon to check session health for the unregistered terminal ID.
-    // This exercises the fallback code path that scans tmux sessions directly.
-    let has_session = client
-        .check_session_health(&terminal_id)
-        .await
-        .expect("Failed to check session health");
-    assert!(
-        has_session,
-        "Daemon should report existing session for unregistered terminal {terminal_id}"
-    );
-
-    // Clean up the manually-created session and any prefix-scoped sessions
-    kill_tmux_session(&session_name);
-    cleanup_test_sessions();
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

@@ -64,12 +64,62 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// merge gate fails closed on (#14915, #15639). 0.20.58 is the first with
 /// `branch-update apply`, which the Doctor prompt's update blocks call (#15913).
 /// 0.20.62 is the first with `forge pr-stack`, which the Guide and Champion
-/// prompts call (#15970).
+/// prompts call (#15970). 0.20.84 is the first with `forge verdict-proof`,
+/// which the Judge prompt's independent second review reads (#16709). It was
+/// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
+/// from the commit before #16723 merged, so it lacks the verb.
+/// The Builder, Doctor, Judge, Sweep and cargo-target-isolation prompts call
+/// `scratch dir` (#16718). Its floor is 0.20.99: versions 0.20.85 through
+/// 0.20.98 were cut before #16735 merged and lack the subcommand. It was set
+/// provisionally to 0.20.97 (`VERSION` + 1), but v0.20.97 and v0.20.98 were
+/// cut from the commit before #16735 merged, so they lack the verb (#14985,
+/// #16999).
+/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
+/// floor (0.20.92) the same constant already covers.
+/// A changed output contract counts like a new verb: 0.20.93 is the first
+/// release whose `champion-hold ratification` answers `action=doctor` and
+/// prints the `ee=` / `market=` / `gate=` columns that
+/// `champion-ratification-hold.md` reads (#16715). An older daemon answers
+/// `stands` for a head the ee key rejected. v0.20.93 through v0.20.98
+/// shipped that prompt with `requires_daemon` 0.20.92, so a 0.20.92 host was
+/// compatible with a 0.20.95 workspace and held a spec PR for six hours
+/// (#17032). The value covers it; `requires_daemon_covers_the_ratification_handoff`
+/// keeps it there.
+/// The Champion merge-digest prompt calls `merge-pr aged-holds` (#17035).
+/// Its floor is 0.20.107: releases 0.20.101 through 0.20.106 were all cut
+/// before #17086 merged and lack the verb. It was set provisionally to
+/// 0.20.106 (`VERSION` + 1, #14985), but that release was cut before the
+/// merge (#17252). Corrected once the verb was on `main` under `VERSION`
+/// 0.20.107, so every release from 0.20.107 on carries it.
+///
+/// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
+/// (#16396). Daemon 0.20.93 is the first that reads the prompt and its
+/// `suggestedModel` there. The direction B check runs the real migration
+/// and verifies both lookups with the floor daemon before and after the
+/// move (#16935).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.62";
+pub const REQUIRES_DAEMON: &str = "0.20.107";
+
+/// Installed scripts advertise this contract so a daemon can reject an old
+/// Builder recipe and helper before dispatch, without executing workspace code.
+pub(crate) const STRICT_BUILDER_CAPABILITY: &str = "# loom:capability strict-builder-ownership";
+
+pub(crate) fn require_builder_worktree(script: &Path) -> Result<(), String> {
+    let source = std::fs::read_to_string(script).map_err(|err| {
+        format!("cannot read Builder worktree helper {}: {err}", script.display())
+    })?;
+    if source.lines().any(|line| line == STRICT_BUILDER_CAPABILITY) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} lacks strict Builder ownership support; resync the installed Loom scripts before dispatch",
+            script.display()
+        ))
+    }
+}
 
 // compat:invoked-files:begin
 /// The installed files this daemon executes in a workspace. An installed tree
@@ -83,6 +133,8 @@ pub const DAEMON_INVOKED_INSTALLED_FILES: &[&str] = &[
     ".loom/scripts/claude-wrapper.sh",
     ".loom/scripts/sweep-lease-publish.sh",
     ".loom/scripts/sweep-lease-renew.sh",
+    ".loom/scripts/docs-guide-lock.sh",
+    ".loom/scripts/guide-docs-telemetry.sh",
 ];
 // compat:invoked-files:end
 
@@ -352,21 +404,8 @@ pub fn read_at_ref(repo_root: &Path, git_ref: &str) -> anyhow::Result<Option<Ins
 }
 
 fn default_branch_ref(repo_root: &Path) -> Option<String> {
-    let head = git(
-        repo_root,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-    )
-    .ok()?;
-    if head.status.success() {
-        let name = String::from_utf8_lossy(&head.stdout).trim().to_string();
-        if !name.is_empty() {
-            return Some(name);
-        }
+    if let Some(short) = crate::git_utils::remote_head_short(repo_root, "origin") {
+        return Some(short);
     }
     let main = git(
         repo_root,
@@ -447,6 +486,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge verdict-lock",
     "forge doctor-handback",
     "forge journal-ci-refusal",
+    "forge journal-pr-opened",
     "forge parent link",
     "forge merge-queue mode",
     "forge merge-queue preflight",

@@ -532,8 +532,8 @@ pub struct HealthInputs {
     /// `loom-daemon health` CLI collector via
     /// [`crate::limit_calibration::compute_with_fallback`] — claude-monitor's
     /// `usage_history` where present, else #8347's persisted
-    /// `weekly_point_samples` joined by #8348's
-    /// [`crate::activity::calibrate`] — and rendered by
+    /// `weekly_point_samples`, both joined by
+    /// [`crate::limit_calibration::join_daily_series`] — and rendered by
     /// [`calibration_section::assess_limit_calibration`].
     ///
     /// `None` means "not collected": neither source was readable on this
@@ -2770,6 +2770,9 @@ pub fn work_finder_log_tick_age_secs(
         .lines()
         .rev()
         .filter(|line| line.contains(WORK_FINDER_LOG_MARKER))
+        // The tick watchdog's stall line carries the marker but means the loop
+        // is NOT alive; counting it would turn a wedge into LogCorroborated (#16434).
+        .filter(|line| !line.contains(crate::work_finder::STALL_LINE_MARKER))
         .find_map(parse_log_line_stamp)?;
     Some(u64::try_from((now_utc - stamp).num_seconds()).unwrap_or(0))
 }

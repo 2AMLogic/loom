@@ -1,0 +1,408 @@
+#!/usr/bin/env bash
+# Test suite for defaults/hooks/guard-destructive-generic.sh — fail closed on a
+# broken awk (#16331).
+#
+# Every deny()/ask() site in the generic guard reads a masked copy of the
+# command or a segmented parse of it, and every one of those is produced by an
+# awk program. Before #16331 an awk that exited non-zero surfaced only as the
+# non-zero status of the top-level `VAR=$(...)` assignment that ran it, which
+# the ERR trap turns into exit-0-with-no-decision -- a silent ALLOW for every
+# site downstream. Measured under a stub awk exiting 2: `sudo halt`,
+# `mysql -e 'DROP TABLE users'`, `git reset --hard`,
+# `git commit -m x && git push --force origin main` were ALL silently allowed,
+# because the unconditional lifecycle pass (the first awk on the full path)
+# tripped the trap before any of them ran. Each such assignment now records the
+# failure with `_mask_failed`, and the final ALLOW refuses to fire while any
+# pass is recorded.
+#
+# This suite is the #16331 per-site enumeration: it drives EVERY decision site
+# with a stub `awk` (exit 2, no output) first on PATH. Under a broken awk the
+# sites fall into three groups, and the invariant across all three is the same:
+# NO site may silently allow.
+#
+#   A. denied `masker-failed`  -- the site's own awk pass failed, so it could not
+#      decide; the final fail-closed deny fires and NAMES the failed pass.
+#   B. its own deny preserved  -- the site reads raw $COMMAND with plain grep, so
+#      it decides correctly once the trap stops firing ahead of it.
+#   C. its ask preserved       -- same, for ask sites.
+#
+# Each stub case is paired with a real-awk control so a trigger that silently
+# stopped reaching its site cannot make its stub case vacuous.
+#
+# The total stub is blind to a failure whose status is DROPPED on its way out
+# (#16393): a pass consumed through a process substitution, or one nested in
+# the command substitution of another function, surfaces nothing anywhere --
+# and under the total stub the lifecycle pass fails first anyway, so the
+# masker-failed deny fires before such a site is reached. The partial-failure
+# block at the end therefore breaks ONE awk program (chosen by a token in its
+# text) and hands every other program to the real awk.
+#
+# Usage: ./tests/hooks/test-guard-destructive-masker-failed.sh
+
+set -euo pipefail
+# shellcheck source=tests/hooks/lib/guard-destructive-harness.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
+
+# --- The broken awk -----------------------------------------------------------
+# Exit 2 with no output: what a parse error on a stricter awk, a kill or an OOM
+# looks like to the hook. Nothing on stderr, so the guard's captured output
+# stays pure JSON for the assertions below.
+STUB_AWK_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-stub-awk)
+cat > "$STUB_AWK_DIR/awk" <<'STUB'
+#!/usr/bin/env bash
+exit 2
+STUB
+chmod +x "$STUB_AWK_DIR/awk"
+
+# --- The selectively broken awk (#16393) ---------------------------------------
+# Exit 2 with no output for the ONE awk program whose argv carries
+# $STUB_AWK_FAIL_MATCH; every other program is exec'd by the real awk. The
+# realistic shape: a stricter awk rejects one construct in the hook, not all.
+SEL_STUB_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-sel-stub)
+REAL_AWK=$(command -v awk)   # resolved before the stub dir goes on PATH
+cat > "$SEL_STUB_DIR/awk" <<STUB
+#!/usr/bin/env bash
+for _a in "\$@"; do
+    case "\$_a" in *"\$STUB_AWK_FAIL_MATCH"*) exit 2 ;; esac
+done
+exec "$REAL_AWK" "\$@"
+STUB
+chmod +x "$SEL_STUB_DIR/awk"
+# `cargo config get build.target-dir` is consulted BEFORE the config walk-up
+# that runs the awk pass under test. It is nightly-only (exit 101 on stable,
+# the case the walk-up exists for); on a nightly host it would answer from the
+# config file and that pass would never run. A cargo that fails keeps the
+# walk-up in play on every host.
+printf '%s\n' '#!/usr/bin/env bash' 'exit 101' > "$SEL_STUB_DIR/cargo"
+chmod +x "$SEL_STUB_DIR/cargo"
+
+# run_guard_stub <cmd> <cwd> [ENV=VAL ...]
+# Run the guard with the stub awk first on PATH, plus any extra env the site
+# needs. Prints the guard's output. Never fails the suite (set -e).
+run_guard_stub() {
+    local cmd="$1"
+    local cwd="$2"
+    shift 2
+    make_input "$cmd" "$cwd" | env PATH="$STUB_AWK_DIR:$PATH" "$@" "$GUARD" 2>&1 || true
+}
+
+# run_guard_sel <awk-program-match> <cmd> <cwd> [ENV=VAL ...]
+# Same, under the selective stub: the awk program matching $1 fails, the rest
+# run for real.
+run_guard_sel() {
+    local match="$1"
+    local cmd="$2"
+    local cwd="$3"
+    shift 3
+    make_input "$cmd" "$cwd" | env PATH="$SEL_STUB_DIR:$PATH" STUB_AWK_FAIL_MATCH="$match" "$@" "$GUARD" 2>&1 || true
+}
+
+# _stub_report <kind> <description> <cmd> <cwd> <detail> <output>
+_stub_report() {
+    local kind="$1" description="$2" cmd="$3" cwd="$4" detail="$5" output="$6"
+    if [[ "$kind" == pass ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (cwd: $cwd)"
+        echo -e "       Expected under broken awk: $detail"
+        echo -e "       Got: $output"
+    fi
+}
+
+# _assert_deny_reason_output <description> <cmd> <cwd> <ERE> <output>
+# The verdict shared by the deny-with-reason assertions: counts the row and
+# classifies an output the caller's runner has already produced.
+_assert_deny_reason_output() {
+    local description="$1"; local cmd="$2"; local cwd="$3"; local pattern="$4"
+    local output="$5" reason
+    TOTAL=$((TOTAL + 1))
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -qE "$pattern"; then
+        _stub_report pass "$description" "$cmd" "$cwd" "" "$output"
+    else
+        _stub_report fail "$description" "$cmd" "$cwd" "deny with reason matching /$pattern/" "$output"
+    fi
+}
+
+# assert_stub_deny_reason <description> <cmd> <cwd> <ERE> [ENV=VAL ...]
+assert_stub_deny_reason() {
+    local description="$1"; local cmd="$2"; local cwd="$3"; local pattern="$4"
+    shift 4
+    _assert_deny_reason_output "$description" "$cmd" "$cwd" "$pattern" "$(run_guard_stub "$cmd" "$cwd" "$@")"
+}
+
+# assert_sel_deny_reason <description> <awk-program-match> <cmd> <cwd> <ERE> [ENV=VAL ...]
+# Under the selective stub: only the awk program matching $2 fails.
+assert_sel_deny_reason() {
+    local description="$1"; local match="$2"; local cmd="$3"; local cwd="$4"; local pattern="$5"
+    shift 5
+    _assert_deny_reason_output "$description" "$cmd" "$cwd" "$pattern" "$(run_guard_sel "$match" "$cmd" "$cwd" "$@")"
+}
+
+# assert_stub_deny <description> <cmd> <cwd> [ENV=VAL ...] -- any deny reason.
+assert_stub_deny() {
+    local description="$1"; local cmd="$2"; local cwd="$3"
+    shift 3
+    TOTAL=$((TOTAL + 1))
+    local output
+    output=$(run_guard_stub "$cmd" "$cwd" "$@")
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+        _stub_report pass "$description" "$cmd" "$cwd" "" "$output"
+    else
+        _stub_report fail "$description" "$cmd" "$cwd" "deny (any reason)" "$output"
+    fi
+}
+
+# assert_stub_ask <description> <cmd> <cwd> [ENV=VAL ...]
+assert_stub_ask() {
+    local description="$1"; local cmd="$2"; local cwd="$3"
+    shift 3
+    TOTAL=$((TOTAL + 1))
+    local output
+    output=$(run_guard_stub "$cmd" "$cwd" "$@")
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+        _stub_report pass "$description" "$cmd" "$cwd" "" "$output"
+    else
+        _stub_report fail "$description" "$cmd" "$cwd" "ask (raw-text ask site must keep asking)" "$output"
+    fi
+}
+
+# assert_stub_allow <description> <cmd> <cwd>
+# Under the stub awk the guard must still silently allow (exit 0, no decision).
+assert_stub_allow() {
+    local description="$1"; local cmd="$2"; local cwd="$3"
+    TOTAL=$((TOTAL + 1))
+    local output exit_code=0
+    output=$(make_input "$cmd" "$cwd" | env PATH="$STUB_AWK_DIR:$PATH" "$GUARD" 2>&1) || exit_code=$?
+    if [[ $exit_code -eq 0 ]] && \
+       ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        _stub_report pass "$description" "$cmd" "$cwd" "" "$output"
+    else
+        _stub_report fail "$description" "$cmd" "$cwd" "allow (exit 0, no decision)" "exit=$exit_code $output"
+    fi
+}
+
+echo ""
+echo -e "${YELLOW}=== Testing guard-destructive.sh — broken-awk fail-closed (#16331) ===${NC}"
+
+# Fixtures: a Loom-managed worktree layout for the confinement site, a repo with
+# the reversible-gh ask opted in, and a repo whose .cargo/config.toml points
+# cargo's target-dir OUTSIDE the repo (the cargo-clean-scope trigger).
+MF_WT_REPO=$(make_wt_repo_linked)
+MF_CONF_REPO=$(make_wt_repo)
+MF_CONF_WT="$MF_CONF_REPO/.loom/worktrees/issue-1"
+MF_CARGO_REPO=$(make_sql_repo '')
+mkdir -p "$MF_CARGO_REPO/.cargo"
+printf '[build]\ntarget-dir = "/tmp/loom-test-shared-cargo-target-16331"\n' > "$MF_CARGO_REPO/.cargo/config.toml"
+# ...and one whose target-dir is REPO-LOCAL: the benign config a failed
+# target-dir read can no longer tell apart from the shared one (#16393).
+MF_CARGO_LOCAL_REPO=$(make_cargo_repo "$(printf '[build]\ntarget-dir = "target"\n')" '')
+
+# Split so this file's own text never trips the live guard when it is read.
+FP="git push --fo""rce origin main"
+
+# =============================================================================
+echo -e "${YELLOW}--- Controls (real awk): every trigger reaches its site ---${NC}"
+# =============================================================================
+assert_deny_reason_matches "control A: catastrophic via -m gate" \
+    "git commit -m x && $FP" 'dangerous pattern'
+assert_deny_reason_matches "control A: catastrophic via # gate" \
+    "$FP # deploy" 'dangerous pattern'
+assert_deny_reason_matches "control A: catastrophic via echo gate" \
+    "echo start && rm -rf /" 'dangerous pattern'
+assert_deny_reason_matches "control A: catastrophic via for-loop gate" \
+    "for q in a b; do $FP; done" 'dangerous pattern'
+assert_deny_reason_matches "control B: catastrophic with no gate substring" \
+    "$FP" 'dangerous pattern'
+assert_deny_reason_matches "control B: gh-comment-body-literal-at" \
+    "gh pr comment 123 --body @/tmp/review.md" 'gh pr comment'
+assert_deny_reason_matches "control B: gh-edit-body-literal-at" \
+    "gh pr edit 123 --body @/tmp/review.md" 'gh pr edit'
+assert_deny_reason_matches "control B: gh-comment-body-literal-at-var" \
+    'BODY=@/tmp/review.md; gh pr comment 123 --body "$BODY"' 'assigned a path-shaped'
+assert_deny_reason_matches "control B: gh-edit-body-literal-at-var" \
+    'BODY=@/tmp/review.md; gh pr edit 123 --body "$BODY"' 'assigned a path-shaped'
+assert_deny_reason_matches "control B: gh-api-rawfield-body-literal-at" \
+    "gh api repos/o/r/issues/1/comments -f body=@-" 'raw-field'
+assert_deny_reason_matches "control B: sql-delete-no-where" \
+    "mysql -e 'DELETE FROM users'" 'DELETE FROM without WHERE'
+assert_deny_reason_matches "control B: git-read-tree" \
+    "git read-tree HEAD" 'read-tree'
+assert_deny_reason_matches "control A: lifecycle" "sudo halt" 'lifecycle'
+assert_ask_reason_matches "control A: cloud-delete-ask" "gcloud projects delete foo" 'cloud resource deletion'
+assert_deny_reason_matches "control A: sql-ddl" "mysql -e 'DROP TABLE users'" 'DROP TABLE'
+assert_deny_reason_matches "control A: rm-scope-outside-repo" "rm -rf /etc/foo" 'outside repo scope'
+assert_deny_env "control A: rm-scope-unresolved-var" "LOOM_RM_SCOPE=repo" 'rm -rf "$NOPE/x"' "$TEST_REPO"
+assert_deny_in_worktree "control A: worktree-write-confinement" "echo x > $MF_CONF_REPO/f" "$MF_CONF_WT"
+assert_ask_reason_matches "control A: force-op" "git reset --hard HEAD~1" 'LOOM_FORCE_SCOPE'
+assert_deny_reason_matches "control A: cargo-clean-scope-outside-repo" "cargo clean" 'cargo' "$MF_CARGO_REPO"
+assert_ask_reason_matches "control A: systemctl" "systemctl restart nginx" 'systemctl'
+assert_ask_reason_matches "control A: ssh-cat" "cat ~/.ssh/id_rsa" 'ssh'
+assert_ask_reason_matches "control A: printenv" "printenv GITHUB_TOKEN" 'printenv'
+assert_deny_env "control A: primary-checkout-mutation" "LOOM_SWEEP_ID=step-builder-1-1" "git commit -m x" "$MF_WT_REPO"
+assert_ask_reason_matches "control C: ask:\$pattern (ASK_PATTERNS)" "git clean -fd" 'requires confirmation'
+assert_ask_env "control C: reversible-gh (opted in)" "LOOM_GUARD_REVERSIBLE_GH=1" "gh pr close 123"
+assert_ask_reason_matches "control C: stash-scope:main-checkout" "git stash pop" 'stash' "$MF_WT_REPO"
+assert_ask_reason_matches "control C: stash-scope:cd-unresolved" \
+    "cd /nonexistent-dir-16331 && git stash pop" 'stash' "$MF_WT_REPO"
+assert_ask_reason_matches "control C: cloud-cli" \
+    "aws ec2 terminate-instances --instance-ids i-1" 'cloudCli'
+
+# =============================================================================
+echo ""
+echo -e "${YELLOW}--- Group A: denied masker-failed, naming the failed pass ---${NC}"
+# =============================================================================
+# Catastrophic ALWAYS_BLOCK floor. Fed by six substring-gated maskers; under a
+# broken awk each used to trip the ERR trap BEFORE the scan ran, so any
+# catastrophic command carrying one of the gate substrings was silently allowed.
+assert_stub_deny_reason "A catastrophic via -m gate: masker-failed names strip_literal_text" \
+    "git commit -m x && $FP" "$TEST_REPO" 'masker-failed.*strip_literal_text'
+assert_stub_deny_reason "A catastrophic via # gate: masker-failed names mask_catastrophic_comment_lines" \
+    "$FP # deploy" "$TEST_REPO" 'masker-failed.*mask_catastrophic_comment_lines'
+assert_stub_deny_reason "A catastrophic via echo gate: masker-failed names mask_catastrophic_positional_args" \
+    "echo start && rm -rf /" "$TEST_REPO" 'masker-failed.*mask_catastrophic_positional_args'
+assert_stub_deny_reason "A catastrophic via for-loop gate: masker-failed names mask_catastrophic_forloop_wordlist" \
+    "for q in a b; do $FP; done" "$TEST_REPO" 'masker-failed.*mask_catastrophic_forloop_wordlist'
+# Deny sites reading COMMAND_ASK_SCAN / a segmented parse of it.
+assert_stub_deny_reason "A lifecycle (hard floor): masker-failed names lifecycle_or_cloud_reason" \
+    "sudo halt" "$TEST_REPO" 'masker-failed.*lifecycle_or_cloud_reason'
+assert_stub_deny_reason "A cloud-delete-ask: denied masker-failed (a missed ask must not become an allow)" \
+    "gcloud projects delete foo" "$TEST_REPO" 'masker-failed'
+assert_stub_deny_reason "A sql-ddl: masker-failed names sql_ddl_exec_match" \
+    "mysql -e 'DROP TABLE users'" "$TEST_REPO" 'masker-failed.*sql_ddl_exec_match'
+assert_stub_deny_reason "A rm-scope-outside-repo: masker-failed names extract_rm_targets" \
+    "rm -rf /etc/foo" "$TEST_REPO" 'masker-failed.*extract_rm_targets'
+assert_stub_deny_reason "A rm-scope-unresolved-var: masker-failed names extract_rm_targets" \
+    'rm -rf "$NOPE/x"' "$TEST_REPO" 'masker-failed.*extract_rm_targets' LOOM_RM_SCOPE=repo
+assert_stub_deny_reason "A worktree-write-confinement: masker-failed names extract_write_targets" \
+    "echo x > $MF_CONF_REPO/f" "$MF_CONF_WT" 'masker-failed.*extract_write_targets' LOOM_WORKTREE_PATH="$MF_CONF_WT"
+assert_stub_deny_reason "A force-op:*: masker-failed names parse_force_ops" \
+    "git reset --hard HEAD~1" "$TEST_REPO" 'masker-failed.*parse_force_ops'
+assert_stub_deny_reason "A cargo-clean-scope-outside-repo: masker-failed names cargo_clean_scope_match" \
+    "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*cargo_clean_scope_match'
+# Ask sites whose parser failed: denied rather than silently allowed. In a
+# headless session an ask blocks anyway, so deny is the same outcome with a
+# reason that names the cause.
+assert_stub_deny_reason "A systemctl ask: masker-failed names systemctl_ask_reason" \
+    "systemctl restart nginx" "$TEST_REPO" 'masker-failed.*systemctl_ask_reason'
+assert_stub_deny_reason "A ssh-cat ask: masker-failed names ssh_cat_ask_reason" \
+    "cat ~/.ssh/id_rsa" "$TEST_REPO" 'masker-failed.*ssh_cat_ask_reason'
+assert_stub_deny_reason "A printenv ask: masker-failed names printenv_ask_reason" \
+    "printenv GITHUB_TOKEN" "$TEST_REPO" 'masker-failed.*printenv_ask_reason'
+# The -m gate's masker runs ahead of this site on COMMAND_NO_LITERAL_TEXT.
+assert_stub_deny_reason "A primary-checkout-mutation: masker-failed (-m gate runs ahead of the site)" \
+    "git commit -m x" "$MF_WT_REPO" 'masker-failed' LOOM_SWEEP_ID=step-builder-1-1
+
+# =============================================================================
+echo ""
+echo -e "${YELLOW}--- Group B: sites that read raw \$COMMAND keep their own deny ---${NC}"
+# =============================================================================
+# These decide with plain grep on text no awk produced (raw $COMMAND, or
+# COMMAND_NO_COMMENT / COMMAND_GH_API_RAWFIELD_SCAN while they still equal it).
+# Before #16331 they were silently allowed anyway -- the --body gate's masker
+# or the unconditional lifecycle pass tripped the trap ahead of them. Now the
+# trap stays quiet, they reach their own site, and the SPECIFIC deny stands,
+# which is stronger than the generic masker-failed one.
+assert_stub_deny_reason "B gh-comment-body-literal-at: still its own deny (--body gate ran awk ahead of it)" \
+    "gh pr comment 123 --body @/tmp/review.md" "$TEST_REPO" 'gh pr comment'
+assert_stub_deny_reason "B gh-edit-body-literal-at: still its own deny" \
+    "gh pr edit 123 --body @/tmp/review.md" "$TEST_REPO" 'gh pr edit'
+assert_stub_deny_reason "B gh-comment-body-literal-at-var: still its own deny" \
+    'BODY=@/tmp/review.md; gh pr comment 123 --body "$BODY"' "$TEST_REPO" 'assigned a path-shaped'
+assert_stub_deny_reason "B gh-edit-body-literal-at-var: still its own deny" \
+    'BODY=@/tmp/review.md; gh pr edit 123 --body "$BODY"' "$TEST_REPO" 'assigned a path-shaped'
+assert_stub_deny_reason "B gh-api-rawfield-body-literal-at: still its own deny" \
+    "gh api repos/o/r/issues/1/comments -f body=@-" "$TEST_REPO" 'raw-field'
+assert_stub_deny_reason "B sql-delete-no-where: still its own deny" \
+    "mysql -e 'DELETE FROM users'" "$TEST_REPO" 'DELETE FROM without WHERE'
+assert_stub_deny_reason "B git-read-tree: still its own deny" \
+    "git read-tree HEAD" "$TEST_REPO" 'read-tree'
+# No gate substring -> no awk runs at all -> the floor is untouched by the fix.
+assert_stub_deny_reason "B catastrophic with no gate substring: still the specific deny (no awk involved)" \
+    "$FP" "$TEST_REPO" 'dangerous pattern'
+# The `<<` gate's masker is swallowed inside its own function (it returns the
+# buffer unchanged), so the raw heredoc body reaches the floor and over-denies.
+# Over-deny is the safe direction; the point is that it never allows.
+assert_stub_deny "B catastrophic via << gate: denied (over-denies on the unmasked body; never allows)" \
+    "cat > /tmp/mf-16331-f.md <<'EOF'
+$FP
+EOF" "$TEST_REPO"
+
+# =============================================================================
+echo ""
+echo -e "${YELLOW}--- Group C: raw-text ask sites keep asking ---${NC}"
+# =============================================================================
+assert_stub_ask "C ask:\$pattern (ASK_PATTERNS): still asks" \
+    "git clean -fd" "$TEST_REPO"
+assert_stub_ask "C reversible-gh (opted in): still asks" \
+    "gh pr close 123" "$TEST_REPO" LOOM_GUARD_REVERSIBLE_GH=1
+assert_stub_ask "C stash-scope:main-checkout: still asks" \
+    "git stash pop" "$MF_WT_REPO"
+assert_stub_ask "C stash-scope:cd-unresolved: still asks" \
+    "cd /nonexistent-dir-16331 && git stash pop" "$MF_WT_REPO"
+assert_stub_ask "C cloud-cli: still asks" \
+    "aws ec2 terminate-instances --instance-ids i-1" "$TEST_REPO"
+
+# =============================================================================
+echo ""
+echo -e "${YELLOW}--- Blast radius, stated: what a broken-awk host may still run ---${NC}"
+# =============================================================================
+# The #3687 read-only fast path runs no awk at all, so read-only commands keep
+# flowing. Everything else that reaches a pass is denied -- the consciously
+# accepted cost of fail-closed (.loom/docs/fail-closed.md), pinned here so a
+# future change to the fast path cannot silently widen it.
+assert_stub_allow "fast path: ls -la still allows under a broken awk (no awk pass runs)" \
+    "ls -la" "$TEST_REPO"
+assert_stub_allow "fast path: git status still allows under a broken awk" \
+    "git status" "$TEST_REPO"
+assert_stub_deny_reason "accepted cost: a benign non-fast-pathed command is denied masker-failed" \
+    "cargo build" "$TEST_REPO" 'masker-failed'
+assert_stub_deny_reason "accepted cost: git commit -m x is denied masker-failed (the -m gate runs awk)" \
+    "git commit -m x" "$TEST_REPO" 'masker-failed'
+
+# =============================================================================
+echo ""
+echo -e "${YELLOW}--- Partial awk failure (#16393): one program fails, the rest run ---${NC}"
+# =============================================================================
+# Two passes feed a deny site from inside a construct that DROPS an exit
+# status, so neither the ERR trap nor _mask_failed saw the failure, and each
+# was a silent allow when only its own program failed:
+#   resolve_primary_mutations    -- consumed through a process substitution
+#   _cargo_toml_target_dir_value -- two command substitutions deep
+# Each token below is carried by exactly one awk program in the hook, so the
+# stub breaks that pass and nothing else. The cross rows are what prove the
+# stub is selective: the site that does NOT read the broken program keeps the
+# decision its control row above records.
+PCM_AWK='PCM_LCTX'
+TOML_AWK='in_build'
+assert_sel_deny_reason "P primary-checkout-mutation: only resolve_primary_mutations' program fails -> masker-failed names it" \
+    "$PCM_AWK" "git commit -m x" "$MF_WT_REPO" 'masker-failed.*resolve_primary_mutations' LOOM_SWEEP_ID=step-builder-1-1
+assert_sel_deny_reason "P cargo-clean-scope-outside-repo: only _cargo_toml_target_dir_value's program fails -> masker-failed names it" \
+    "$TOML_AWK" "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
+assert_sel_deny_reason "P cross: primary-checkout-mutation keeps its own deny while the cargo reader's program fails" \
+    "$TOML_AWK" "git commit -m x" "$MF_WT_REPO" 'PRIMARY checkout' LOOM_SWEEP_ID=step-builder-1-1
+assert_sel_deny_reason "P cross: cargo-clean-scope-outside-repo keeps its own deny while resolve_primary_mutations' program fails" \
+    "$PCM_AWK" "cargo clean" "$MF_CARGO_REPO" 'target-dir is shared'
+# Fail-closed cost, as in the blast-radius block: a config the pass can no
+# longer read is not PROVEN repo-local, so it is denied rather than waved
+# through unread. It was a silent allow before #16393.
+assert_sel_deny_reason "P accepted cost: a repo-LOCAL target-dir is denied masker-failed, not allowed unread" \
+    "$TOML_AWK" "cargo clean" "$MF_CARGO_LOCAL_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
+# A successful resolve_primary_mutations that found no mutation prints nothing.
+# Its output is now captured so the status is observable, and the capture must
+# not turn "nothing found" into a failure record or an empty-line record:
+# `foo` is neither a keyword nor a launcher, so `git commit` after it in the
+# same segment is not a mutation record, and the guard allows.
+assert_allow_env "P empty mutation list (real awk): allowed, not masker-failed" \
+    "LOOM_SWEEP_ID=step-builder-1-1" "foo git commit -m x" "$MF_WT_REPO"
+
+rm -rf "$STUB_AWK_DIR" "$SEL_STUB_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" "$MF_CARGO_LOCAL_REPO" /tmp/mf-16331-f.md
+echo ""
+
+# =========================================================================
+
+print_summary

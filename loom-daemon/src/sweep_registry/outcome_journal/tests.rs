@@ -225,23 +225,16 @@ fn telemetry_outcome_records_cancel_as_cancelled() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
             token_name: "agent-6".into(),
             runtime: "claude".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(4706),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
             model: Some("opus".to_string()),
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(4706),
+            )
         },
     );
 
@@ -1161,6 +1154,7 @@ fn models_used_lifts_distinct_models_from_the_token_rows() {
             cache_write_5m: 0,
             cache_write_1h: 0,
             output: 1,
+            ..Default::default()
         };
     // Same model twice under different speeds must collapse to one id.
     let rows = vec![

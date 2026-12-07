@@ -539,17 +539,20 @@ pub fn count_axis_rows(axis: DebtAxis, rows: &[RestIssue]) -> usize {
 /// The listing-only hint that a parked PR is a Champion hold on its round
 /// trip (#11861): out at Doctor on the changes axis, handed back to Judge on
 /// the review axis. The body's park record is the hint; the role's
-/// `pr-queue` confirms it from the trusted hold marker before acting.
+/// `pr-queue` confirms it from the trusted hold marker before acting. On the
+/// changes axis a newer park record supersedes the hold (#17037): an
+/// operator-parked PR is no Doctor run's work.
 fn champion_round_trip(axis: DebtAxis, r: &RestIssue) -> bool {
     let shape = match axis {
         DebtAxis::Changes => crate::champion_hold::doctor_shape(&r.labels),
         DebtAxis::Review => crate::champion_hold::judge_shape(&r.labels),
         DebtAxis::Merge => false,
     };
-    shape
-        && r.body
-            .as_deref()
-            .is_some_and(crate::champion_hold::body_declares_hold)
+    let declares = |body: &str| {
+        crate::champion_hold::body_declares_hold(body)
+            && (axis != DebtAxis::Changes || !crate::champion_hold::superseding_park(body))
+    };
+    shape && r.body.as_deref().is_some_and(declares)
 }
 
 /// Whether a queue label's listing holds work its role would drain: the
@@ -593,8 +596,8 @@ pub fn record_listing(ledger: &DemandLedger, root: &Path, label: &str, rows: &[R
 /// Counts `root`'s open `loom:pr` rows. `Err` records nothing.
 pub type DemandProbe = Arc<dyn Fn(&Path) -> Result<usize, String> + Send + Sync>;
 
-/// The production merge-debt probe: one ETag-cached `loom:pr` listing (a free
-/// `304` when nothing changed), under caller [`DEMAND_CALLER`]. Operator-held
+/// The production merge-debt probe: all ETag-cached pages of `loom:pr`,
+/// under caller [`DEMAND_CALLER`]. Operator-held
 /// PRs are not counted ([`count_axis_rows`]).
 #[must_use]
 pub fn forge_merge_probe() -> DemandProbe {
@@ -603,7 +606,7 @@ pub fn forge_merge_probe() -> DemandProbe {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map_or_else(|| PathBuf::from(crate::gh_invocation::gh_bin()), PathBuf::from);
-        let listed = crate::forge_listing::list_issues_cached_as(
+        let listed = crate::forge_listing::list_issues_cached_all_as(
             DEMAND_CALLER,
             &gh_bin,
             Some(root),

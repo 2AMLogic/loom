@@ -222,10 +222,9 @@ pub fn read_eager_reclaim_config(repo_root: &Path) -> EagerReclaimConfig {
 /// default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &EagerReclaimConfig) -> bool {
-    if let Ok(v) = std::env::var(EAGER_RECLAIM_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(EAGER_RECLAIM_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the cooldown (seconds) — precedence **env > config > default**. A
@@ -1181,6 +1180,7 @@ mod tests {
                     inspection_error: None,
                 }),
                 elapsed: std::time::Duration::from_secs(2),
+                image: None,
             }],
         }
     }
@@ -1302,6 +1302,7 @@ mod tests {
             account: account.into(),
             result: Err(skip),
             elapsed: std::time::Duration::from_millis(12),
+            image: None,
         };
         let stale = |account: &str| {
             skipped(

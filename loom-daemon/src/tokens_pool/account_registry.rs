@@ -144,22 +144,15 @@ pub fn account_matches_reference(account: &AccountDescriptor, reference: &str) -
             .is_some_and(|email| email.eq_ignore_ascii_case(reference))
 }
 
-/// Launch-time credential binding. It is intentionally not serializable, and
-/// its Debug representation never prints a Claude token.
+/// Launch-time credential binding. It is intentionally not serializable.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AccountBinding {
-    ClaudeOauthToken { token_file: PathBuf, token: String },
     CodexHome { directory: PathBuf },
 }
 
 impl fmt::Debug for AccountBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ClaudeOauthToken { token_file, .. } => f
-                .debug_struct("ClaudeOauthToken")
-                .field("token_file", token_file)
-                .field("token", &"[REDACTED]")
-                .finish(),
             Self::CodexHome { directory } => f
                 .debug_struct("CodexHome")
                 .field("directory", directory)
@@ -194,7 +187,7 @@ impl fmt::Debug for SelectedAccount {
 }
 
 impl SelectedAccount {
-    /// Non-secret observability environment. Claude keeps its historical name.
+    /// Non-secret observability environment.
     #[must_use]
     pub fn identity_env(&self) -> Vec<(&'static str, String)> {
         let mut env = vec![
@@ -203,9 +196,6 @@ impl SelectedAccount {
         ];
         if let Some(upstream_id) = &self.upstream_id {
             env.push(("LOOM_ACCOUNT_UPSTREAM_ID", upstream_id.clone()));
-        }
-        if self.id.provider == AccountProvider::Claude {
-            env.push(("LOOM_TOKEN_NAME", self.id.name.clone()));
         }
         env
     }
@@ -852,56 +842,21 @@ pub(crate) fn codex_inventory_observed(workspace: &Path) -> Result<(Vec<AccountD
     codex_inventory(workspace, true)
 }
 
-/// Raw enabled candidates only; health and cooldown policy belongs to #4493.
-pub fn account_capacity(workspace: &Path, provider: AccountProvider) -> Result<usize> {
-    Ok(account_inventory(workspace, provider)?
-        .into_iter()
-        .filter(|account| account.enabled)
-        .count())
-}
-
-/// `model`, when supplied, is the model alias/pinned ID about to be
-/// dispatched (issue #8277). On the Codex arm it narrows selection to
-/// [`super::health::select_healthy_for_model_at`], so an account held only
-/// for a *different* model class (a class-scoped `MODEL_CREDITS_EXHAUSTED`
-/// mark — #8058 Phase 2) stays selectable. `None`, or a model the class
-/// classifier does not recognize, reproduces the prior class-less selection
-/// exactly — selection must never fail closed on an unrecognized name. The
-/// Claude arm does not yet consult `model` (its own `--model` narrowing lives
-/// in `select::select_token_for_model`, a separate call path); threading it
-/// here too is future work, not a regression of this change.
-pub fn select_account(
-    workspace: &Path,
-    provider: AccountProvider,
-    model: Option<&str>,
-) -> Result<SelectedAccount> {
-    match provider {
-        AccountProvider::Claude => {
-            let selected = super::select::select_token(workspace, None)?;
-            Ok(SelectedAccount {
-                id: AccountId {
-                    provider,
-                    name: selected.name,
-                },
-                binding: AccountBinding::ClaudeOauthToken {
-                    token_file: selected.file,
-                    token: selected.key,
-                },
-                mode: selected.mode,
-                upstream_id: selected.upstream_id,
-            })
-        }
-        AccountProvider::Codex => select_codex_account_where(workspace, model, |_| true),
-    }
-}
-
-/// The Codex arm of [`select_account`], restricted to the inventoried accounts
-/// `keep` accepts (issue #9390 follow-up: a private-clone account bound to
-/// another repository must never be picked for this workspace).
+/// Select a Codex account, restricted to the inventoried accounts `keep`
+/// accepts (issue #9390 follow-up: a private-clone account bound to another
+/// repository must never be picked for this workspace).
 ///
-/// Health, cooldown and model-class narrowing are exactly
-/// [`select_account`]'s; only the candidate set is smaller. An empty candidate
-/// set fails the same way an all-unhealthy pool does, never by widening.
+/// `model`, when supplied, is the model alias/pinned ID about to be dispatched
+/// (issue #8277). It narrows selection to
+/// [`super::health::select_healthy_for_model_at`], so an account held only for a
+/// *different* model class (a class-scoped `MODEL_CREDITS_EXHAUSTED` mark —
+/// #8058 Phase 2) stays selectable. `None`, or a model the class classifier
+/// does not recognize, reproduces the prior class-less selection exactly —
+/// selection must never fail closed on an unrecognized name.
+///
+/// An empty candidate set fails the same way an all-unhealthy pool does, never
+/// by widening. A seat `keep` accepted but the host sandbox cannot contain is
+/// still named as a reason when the draw fails (issue #16458).
 pub fn select_codex_account_where(
     workspace: &Path,
     model: Option<&str>,
@@ -909,9 +864,14 @@ pub fn select_codex_account_where(
 ) -> Result<SelectedAccount> {
     let provider = AccountProvider::Codex;
     use super::session_lifecycle::liveness;
-    let inventory: Vec<AccountDescriptor> = account_inventory(workspace, provider)?
+    let (inventory, sandbox_blocked): (Vec<AccountDescriptor>, Vec<AccountDescriptor>) =
+        account_inventory(workspace, provider)?
+            .into_iter()
+            .filter(|account| keep(account))
+            .partition(|account| !liveness::bare_sandbox_blocked(account));
+    let mut sandbox_blocked: Vec<String> = sandbox_blocked
         .into_iter()
-        .filter(|account| keep(account) && !liveness::bare_sandbox_blocked(account))
+        .map(|account| format!("{}=host_sandbox_blocked", account.id.name))
         .collect();
     let now = now_epoch_secs();
     // Proactive in-container auth probe (issue #6927): a session-managed
@@ -933,7 +893,15 @@ pub fn select_codex_account_where(
     let descriptor = match live {
         Some(descriptor) => descriptor,
         None => {
-            super::health::select_healthy_for_model_at(workspace, provider, &inventory, model, now)?
+            super::health::select_healthy_for_model_at(workspace, provider, &inventory, model, now)
+                .map_err(|mut error| {
+                    if let Some(no_healthy) =
+                        error.downcast_mut::<super::health::NoHealthyAccountError>()
+                    {
+                        no_healthy.reasons.append(&mut sandbox_blocked);
+                    }
+                    error
+                })?
         }
     };
     Ok(SelectedAccount {
@@ -1012,17 +980,6 @@ mod tests {
         assert_ne!(claude, codex);
         assert_eq!(HashSet::from([claude.clone(), codex.clone()]).len(), 2);
         assert_ne!(serde_json::to_string(&claude).unwrap(), serde_json::to_string(&codex).unwrap());
-    }
-
-    #[test]
-    fn binding_debug_redacts_claude_secret() {
-        let binding = AccountBinding::ClaudeOauthToken {
-            token_file: "/tmp/alice.token".into(),
-            token: "recognizable-super-secret".into(),
-        };
-        let debug = format!("{binding:?}");
-        assert!(!debug.contains("recognizable-super-secret"));
-        assert!(debug.contains("[REDACTED]"));
     }
 
     #[test]
@@ -1191,7 +1148,14 @@ mod tests {
         fs::create_dir(profiles.path().join(".quarantine")).unwrap();
         let _profile_root =
             crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
-        assert_eq!(account_capacity(workspace.path(), AccountProvider::Codex).unwrap(), 2);
+        let accounts = account_inventory(workspace.path(), AccountProvider::Codex).unwrap();
+        let mut names: Vec<_> = accounts
+            .iter()
+            .map(|account| account.id.name.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["alice", "bob"]);
+        assert!(accounts.iter().all(|account| account.enabled));
     }
 
     #[test]
@@ -1308,20 +1272,19 @@ mod tests {
     fn identity_env_includes_upstream_id_when_present() {
         let selected = SelectedAccount {
             id: AccountId {
-                provider: AccountProvider::Claude,
+                provider: AccountProvider::Codex,
                 name: "alice".into(),
             },
-            binding: AccountBinding::ClaudeOauthToken {
-                token_file: "/tmp/alice.token".into(),
-                token: "recognizable-super-secret".into(),
+            binding: AccountBinding::CodexHome {
+                directory: "/tmp/alice".into(),
             },
             mode: "ranked",
             upstream_id: Some("monitor:0f3c".into()),
         };
         let env = selected.identity_env();
         assert!(env.contains(&("LOOM_ACCOUNT_UPSTREAM_ID", "monitor:0f3c".into())));
-        assert!(env.contains(&("LOOM_ACCOUNT_PROVIDER", "claude".into())));
-        assert!(env.contains(&("LOOM_TOKEN_NAME", "alice".into())));
+        assert!(env.contains(&("LOOM_ACCOUNT_PROVIDER", "codex".into())));
+        assert!(env.contains(&("LOOM_ACCOUNT_NAME", "alice".into())));
     }
 
     // ---- AccountProvider: FromStr / Display (#5609, design D8/D9) --------

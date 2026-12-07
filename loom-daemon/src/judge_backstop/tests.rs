@@ -672,3 +672,155 @@ fn the_hold_comment_opens_with_the_reason_then_the_record_then_the_evidence() {
     assert!(blind.contains("CI at this head could not be read"), "{blind}");
     assert!(blind.contains("(default 3; currently 2)"), "{blind}");
 }
+
+/// #16721: a required context with no check run and no status on the head
+/// is pending the way `forge wait-checks` reads it, stamped with when CI
+/// began there: young inside the window, stuck past it. A head with no CI
+/// rows, a required set that is all present, and the authorization context
+/// keep the old answer.
+#[test]
+fn a_required_context_that_never_registered_is_pending_from_when_ci_began() {
+    let page = |name: &str, at: i64| {
+        serde_json::json!({"total_count": 1, "check_runs": [
+            {"name": name, "status": "completed", "conclusion": "success",
+             "started_at": t(at).to_rfc3339()}]})
+    };
+    let statuses = serde_json::json!({"state": "pending", "statuses": []});
+    let state = |checks: Value, required: &[&str], now: i64| {
+        let required: Vec<String> = required.iter().map(|s| (*s).to_string()).collect();
+        ci_state_required(HEAD, t(now), &required, |kind, _| match kind {
+            CiRead::CheckRuns => Some(checks.clone()),
+            CiRead::CommitStatus => Some(statuses.clone()),
+        })
+    };
+    // sky130-ble-baseband PR #301: only CodeQL ran; `sim` never registered.
+    assert_eq!(state(page("CodeQL", 0), &["sim"], 1), CiState::Young);
+    assert_eq!(state(page("CodeQL", 0), &["sim"], PENDING_EXEMPT_HOURS), CiState::Stuck);
+    // Present, or nothing required: concluded CI is settled as before.
+    assert_eq!(state(page("sim", 0), &["sim"], 1), CiState::Settled);
+    assert_eq!(state(page("CodeQL", 0), &[], 1), CiState::Settled);
+    // The authorization context is an output of approval, never awaited.
+    let auth = crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+    assert_eq!(state(page("CodeQL", 0), &[auth], 1), CiState::Settled);
+    // No CI rows at all: nothing registered yet is not a missing context.
+    let empty = serde_json::json!({"total_count": 0, "check_runs": []});
+    assert_eq!(state(empty, &["sim"], 1), CiState::Settled);
+    // A legacy status carries the context too.
+    let by_status = serde_json::json!({"state": "success", "statuses": [
+        {"context": "sim", "state": "success", "created_at": t(0).to_rfc3339()}]});
+    let s = ci_state_required(HEAD, t(1), &["sim".to_string()], |kind, _| match kind {
+        CiRead::CheckRuns => Some(page("CodeQL", 0)),
+        CiRead::CommitStatus => Some(by_status.clone()),
+    });
+    assert_eq!(s, CiState::Settled);
+    // `ci_state` reads no required set at all.
+    let plain = ci_state(HEAD, t(1), |kind, _| match kind {
+        CiRead::CheckRuns => Some(page("CodeQL", 0)),
+        CiRead::CommitStatus => Some(statuses.clone()),
+    });
+    assert_eq!(plain, CiState::Settled);
+}
+
+/// #17037: only a head whose every row is settled and green or cancelled, with
+/// a cancellation nothing replaced, reads as held by unreplaced cancellations.
+#[test]
+fn only_unreplaced_cancellations_hold_a_settled_head() {
+    use serde_json::json;
+    let url = |run: u64| format!("https://github.com/o/r/actions/runs/{run}/job/1");
+    let run = |name: &str, status: &str, conclusion: Option<&str>, run_id: u64| json!({"name": name, "status": status, "conclusion": conclusion, "details_url": url(run_id)});
+    let page = |rows: Vec<Value>| json!({"total_count": rows.len(), "check_runs": rows});
+    let no_status = json!({"state": "pending", "statuses": [], "total_count": 0});
+    let one = |row: Value| cancelled_only(&[page(vec![row])], Some(&no_status));
+    let design = "design netlist checks";
+    let held = || {
+        Some(vec![Cancelled {
+            name: design.into(),
+            run_id: Some("744".into()),
+        }])
+    };
+    // gf180-antifuse#744: the job ended `cancelled`, and nothing replaced it.
+    assert_eq!(one(run(design, "completed", Some("cancelled"), 744)), held());
+    // Nothing read, an empty page, or all green: no claim either way.
+    assert_eq!(cancelled_only(&[], Some(&no_status)), None);
+    assert_eq!(one(run(design, "completed", Some("success"), 744)), None);
+    // A passing row of the same name replaced it; other green rows do not.
+    let replaced = page(vec![
+        run(design, "completed", Some("cancelled"), 744),
+        run(design, "completed", Some("success"), 745),
+    ]);
+    assert_eq!(cancelled_only(&[replaced], Some(&no_status)), None);
+    for conclusion in ["success", "neutral", "skipped"] {
+        let beside = page(vec![
+            run(design, "completed", Some("cancelled"), 744),
+            run("lint", "completed", Some(conclusion), 745),
+        ]);
+        assert_eq!(cancelled_only(&[beside], Some(&no_status)), held(), "{conclusion}");
+    }
+    // A replacement still queued or running is the pending-CI handback.
+    for status in ["queued", "in_progress", "waiting"] {
+        let running = page(vec![
+            run(design, "completed", Some("cancelled"), 744),
+            run(design, status, None, 745),
+        ]);
+        assert_eq!(cancelled_only(&[running], Some(&no_status)), None, "{status}");
+        assert_eq!(one(run(design, status, None, 744)), None, "{status}");
+    }
+    // A failure about the commit is the red path, `timed_out` included.
+    for conclusion in ["failure", "timed_out", "action_required", "startup_failure"] {
+        assert_eq!(one(run(design, "completed", Some(conclusion), 744)), None, "{conclusion}");
+    }
+    // A page short of the forge's `total_count` could hide any of those.
+    let short =
+        json!({"total_count": 2, "check_runs": [run(design, "completed", Some("cancelled"), 744)]});
+    assert_eq!(cancelled_only(&[short], Some(&no_status)), None);
+    // A legacy status pending or failing is not settled either; an unreadable
+    // one contributes nothing, and a truncated listing is no answer.
+    let rows = [page(vec![run(design, "completed", Some("cancelled"), 744)])];
+    let legacy = |state: &str, total: u64| json!({"total_count": total, "statuses": [{"context": "ci/ci", "state": state}]});
+    assert_eq!(cancelled_only(&rows, Some(&legacy("pending", 1))), None);
+    assert_eq!(cancelled_only(&rows, Some(&legacy("error", 1))), None);
+    assert_eq!(cancelled_only(&rows, Some(&legacy("success", 2))), None, "truncated");
+    assert_eq!(cancelled_only(&rows, Some(&legacy("success", 1))), held());
+    assert_eq!(cancelled_only(&rows, None), held());
+    // Sorted and de-duplicated; a check no run can address carries no run id.
+    let mut bare = run("lint", "completed", Some("cancelled"), 0);
+    bare.as_object_mut().unwrap().remove("details_url");
+    let two = page(vec![
+        bare,
+        run(design, "completed", Some("cancelled"), 744),
+        run(design, "completed", Some("cancelled"), 744),
+    ]);
+    assert_eq!(
+        cancelled_only(&[two], None),
+        Some(vec![
+            Cancelled {
+                name: design.into(),
+                run_id: Some("744".into())
+            },
+            Cancelled {
+                name: "lint".into(),
+                run_id: None
+            },
+        ])
+    );
+}
+
+/// #17037: the rerun record names its head, and only a trusted comment's own
+/// first line is the record.
+#[test]
+fn the_rerun_record_names_its_head_and_only_that_head() {
+    let line = rerun_record(HEAD, &["744".to_string(), "745".to_string()]);
+    assert_eq!(line, format!("<!-- loom:judge-ci-rerun sha={HEAD} runs=744,745 -->"));
+    assert_eq!(
+        rerun_record(HEAD, &[]),
+        format!("<!-- loom:judge-ci-rerun sha={HEAD} runs=- -->")
+    );
+    let note = format!("{line}\n**Judge: CI re-run requested.**\n");
+    assert!(rerun_requested(&note, HEAD));
+    assert!(rerun_requested(&note, &HEAD.to_ascii_uppercase()));
+    assert!(!rerun_requested(&note, OTHER), "another head has its own allowance");
+    // A quote is prose, and only the first line is the record.
+    assert!(!rerun_requested(&format!("see {line}"), HEAD));
+    assert!(!rerun_requested(&format!("a note\n{line}"), HEAD));
+    assert!(!rerun_requested("", HEAD));
+}

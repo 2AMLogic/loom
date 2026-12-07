@@ -101,6 +101,25 @@
 //! a head except through `backstop-clear`, which rewrites the records inside
 //! `WINDOW_HOURS`; an older record at the same head survives it.
 
+//! ## Unreplaced cancellations (#17037)
+//!
+//! A job that hits its time limit ends its check run `completed`/`cancelled`:
+//! nothing is running, yet `forge wait-checks` has no verdict to settle on
+//! (#14571), so every Judge pass on the head reads `LOOM-CHECKS-TIMEOUT` and
+//! hands back `ci-pending` — `Settled`, hence exempt above — and is re-drawn
+//! (gf180-antifuse#744: ten passes in six hours). A Judge `release` with
+//! `--skip-reason ci-pending` therefore reads the head once more
+//! ([`cancelled_only`]). When only unreplaced cancellations hold it, the pass
+//! spends the head's **one rerun**: the record
+//! `<!-- loom:judge-ci-rerun sha=… runs=… -->` is posted first, then each run
+//! is re-run. A later pass that finds that record and the same cancellations,
+//! with nothing queued or running, parks the PR (`loom:blocked`, a `by=judge`
+//! park record, one note), and a parked PR is drawn by no role. A queued or
+//! running row — a replacement for the cancellation included — changes
+//! nothing: that is the pending handback. A cancellation no run can address
+//! parks at once, and a rerun GitHub refused spends the allowance all the
+//! same and parks too. The actor is `cli/pr_lease.rs`.
+
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -331,15 +350,43 @@ pub enum CiRead {
 /// to `repos/{o}/{r}/`: every page of its check runs, up to
 /// [`MAX_CHECK_RUN_PAGES`], then its legacy commit statuses (#11903). Stops at
 /// the first read that is [`CiState::Young`], so the usual cost is one call;
-/// an unreadable read contributes nothing.
+/// an unreadable read contributes nothing. Required contexts are not read:
+/// [`ci_state_required`] with an empty set.
 pub fn ci_state(
     sha: &str,
     now: DateTime<Utc>,
+    get: impl FnMut(CiRead, &str) -> Option<Value>,
+) -> CiState {
+    ci_state_required(sha, now, &[], get)
+}
+
+/// [`ci_state`], also counting a `required` context (the base branch's
+/// required set; empty when unknown) that has no check run and no status on
+/// the head as pending (#16721), the way `forge wait-checks` does: it waits
+/// on such a context, so a Judge's snapshot of the head reads `TIMEOUT`
+/// however long ago the rest of CI concluded. The authorization context
+/// ([`REQUIRED_CHECK_CONTEXT`]) is left out as there: it is an output of
+/// approval.
+///
+/// A missing context has no stamp of its own. It is stamped with when CI
+/// began on the head, the oldest stamp any check run or status carries, and
+/// so is [`CiState::Young`] for [`PENDING_EXEMPT_HOURS`] after that and
+/// [`CiState::Stuck`] once past it (a required job behind a path filter that
+/// never runs, sky130-ble-baseband PR #301: 46 Judge steps in one day). A
+/// head with no CI rows at all keeps today's answer: nothing has registered
+/// yet, and that is not evidence of a missing context.
+///
+/// [`REQUIRED_CHECK_CONTEXT`]: crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT
+pub fn ci_state_required(
+    sha: &str,
+    now: DateTime<Utc>,
+    required: &[String],
     mut get: impl FnMut(CiRead, &str) -> Option<Value>,
 ) -> CiState {
     let base = format!("commits/{sha}/check-runs?per_page={CI_PAGE}");
     let mut stuck = false;
     let mut read = 0;
+    let mut seen = Seen::default();
     for page in 1..=MAX_CHECK_RUN_PAGES {
         let path = if page == 1 {
             base.clone()
@@ -354,6 +401,7 @@ pub fn ci_state(
             return CiState::Young;
         }
         stuck |= !pending.is_empty();
+        seen.rows(&v, "check_runs", "name", "started_at");
         read += check_runs_listed(&v);
         if !more_check_runs(&v, read) {
             break;
@@ -366,11 +414,63 @@ pub fn ci_state(
             return CiState::Young;
         }
         stuck |= !pending.is_empty();
+        seen.rows(&v, "statuses", "context", "created_at");
+    }
+    if seen.misses(required) {
+        if pending_exempts(&seen.oldest(), now) {
+            return CiState::Young;
+        }
+        stuck = true;
     }
     if stuck {
         CiState::Stuck
     } else {
         CiState::Settled
+    }
+}
+
+/// The check names and stamps [`ci_state_required`] read, for the
+/// required-context presence test.
+#[derive(Default)]
+struct Seen {
+    names: std::collections::BTreeSet<String>,
+    stamps: Vec<DateTime<Utc>>,
+}
+
+impl Seen {
+    fn rows(&mut self, doc: &Value, list: &str, name: &str, at: &str) {
+        for row in doc
+            .get(list)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(n) = row.get(name).and_then(Value::as_str) {
+                self.names.insert(n.to_string());
+            }
+            if let Ok(t) = DateTime::parse_from_rfc3339(stamp(row, at).trim()) {
+                self.stamps.push(t.with_timezone(&Utc));
+            }
+        }
+    }
+
+    /// Whether some CI row was read and a required context is not among them.
+    fn misses(&self, required: &[String]) -> bool {
+        use crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+        !self.names.is_empty()
+            && required
+                .iter()
+                .any(|c| c != REQUIRED_CHECK_CONTEXT && !self.names.contains(c))
+    }
+
+    /// The oldest stamp read, as [`pending_exempts`] takes it (none: empty).
+    fn oldest(&self) -> Vec<String> {
+        self.stamps
+            .iter()
+            .min()
+            .map(DateTime::to_rfc3339)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -1059,6 +1159,129 @@ pub fn hold_comment(hold: &Hold, passes: &[Pass], ci: Option<&HeadCi>, limit: us
          {DEFAULT_NO_CHANGE_PASSES}; currently {limit}).\n",
     ));
     out
+}
+
+// ---------------------------------------------------------------------------
+// Unreplaced cancellations (#17037)
+// ---------------------------------------------------------------------------
+
+/// First-line prefix of the record a Judge's `ci-pending` release posts as it
+/// spends a head's one rerun ([`rerun_record`]).
+pub const RERUN_PREFIX: &str = "<!-- loom:judge-ci-rerun ";
+
+/// One check run that ended `cancelled` with nothing replacing it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cancelled {
+    /// The check's name.
+    pub name: String,
+    /// The Actions run the check belongs to, when its URL names one; `None`
+    /// for a check no rerun can address.
+    pub run_id: Option<String>,
+}
+
+/// The unreplaced completed cancellations on a head: `Some` only when every
+/// check-run row in `pages` (one commit's check-run pages, in order) and
+/// every legacy status in `status` is settled, none fails, and a `cancelled`
+/// row names a check that no passing row of the same name replaced. Sorted.
+///
+/// Anything else is `None`: a queued or running row — a replacement for a
+/// cancellation included — is the pending-CI handback; a failing one, the
+/// literal `timed_out` conclusion too, is the red path; and a read that fell
+/// short of the forge's `total_count` could hide either. An unreadable legacy
+/// status (`None`) contributes nothing, as it does for [`ci_state`].
+pub fn cancelled_only(pages: &[Value], status: Option<&Value>) -> Option<Vec<Cancelled>> {
+    if pages.is_empty() {
+        return None;
+    }
+    let mut read = 0usize;
+    let mut passing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cancelled: Vec<Cancelled> = Vec::new();
+    for page in pages {
+        for row in page.get("check_runs").and_then(Value::as_array)? {
+            if !crate::merge_pr::check_runs_rollup::is_settled(row) {
+                return None;
+            }
+            let name = crate::forge_wait_checks::verdict::name_of(row);
+            match row.get("conclusion").and_then(Value::as_str) {
+                Some("cancelled") => cancelled.push(Cancelled {
+                    name,
+                    run_id: run_id_of(row),
+                }),
+                Some("success" | "neutral" | "skipped") => {
+                    passing.insert(name);
+                }
+                _ => return None,
+            }
+        }
+        read += check_runs_listed(page);
+    }
+    // A listing short of the forge's own `total_count` — a page that could
+    // not be read, or the page cap — is no answer.
+    let total = pages.last()?.get("total_count").and_then(Value::as_u64)?;
+    if (read as u64) < total {
+        return None;
+    }
+    if let Some(statuses) = status
+        .and_then(|s| s.get("statuses"))
+        .and_then(Value::as_array)
+    {
+        let listed = statuses.len() as u64;
+        if status
+            .and_then(|s| s.get("total_count"))
+            .and_then(Value::as_u64)
+            .is_some_and(|t| t > listed)
+        {
+            return None;
+        }
+        if statuses
+            .iter()
+            .any(|s| s.get("state").and_then(Value::as_str) != Some("success"))
+        {
+            return None;
+        }
+    }
+    cancelled.retain(|c| !passing.contains(&c.name));
+    cancelled.sort();
+    cancelled.dedup();
+    (!cancelled.is_empty()).then_some(cancelled)
+}
+
+/// The Actions run a check-run row belongs to, from its `details_url` or its
+/// `html_url` (`…/actions/runs/<id>/job/<job>`).
+fn run_id_of(row: &Value) -> Option<String> {
+    ["details_url", "html_url"].iter().find_map(|key| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .and_then(crate::forge_wait_checks::verdict::actions_run_id)
+    })
+}
+
+/// The record line a release posts as it spends `head`'s one rerun
+/// ([`RERUN_PREFIX`]): the head, and the runs it asked for (`-` when no run
+/// was addressable).
+#[must_use]
+pub fn rerun_record(head: &str, runs: &[String]) -> String {
+    let runs = if runs.is_empty() {
+        "-".to_string()
+    } else {
+        runs.join(",")
+    };
+    format!("{RERUN_PREFIX}sha={head} runs={runs} -->")
+}
+
+/// Whether a **trusted** comment body is the rerun record for `head`
+/// ([`rerun_record`]). Only the comment's own first line counts.
+#[must_use]
+pub fn rerun_requested(body: &str, head: &str) -> bool {
+    let sha = format!("sha={head}");
+    body.lines().next().is_some_and(|line| {
+        line.strip_prefix(RERUN_PREFIX)
+            .and_then(|rest| rest.trim_end().strip_suffix("-->"))
+            .is_some_and(|rest| {
+                rest.split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case(&sha))
+            })
+    })
 }
 
 #[cfg(test)]

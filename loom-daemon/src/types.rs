@@ -1,4 +1,3 @@
-use crate::activity::{ActivityEntry, ClaimResult, ClaimType, ClaimsSummary, IssueClaim};
 use crate::errors::DaemonError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +18,13 @@ pub type SweepId = String;
 #[serde(tag = "type", content = "payload")]
 pub enum Request {
     Ping,
+    /// Read fresh in-process jemalloc counters from the running daemon (#16591).
+    ///
+    /// Answered synchronously from `handle_request` with
+    /// [`Response::AllocatorStats`], carrying the daemon's own PID alongside the
+    /// refreshed `stats.*` values so `allocator-probe` can verify it is pairing
+    /// counters with `/proc` figures from the exact same process.
+    AllocatorStats,
     /// Ask the daemon for the absolute path of its primary workspace root
     /// (#14534): the directory where the credential refresh publishes every
     /// owner's App `GH_CONFIG_DIR`. A CLI process launched outside the unit
@@ -40,72 +46,6 @@ pub enum Request {
     SendInput {
         id: TerminalId,
         data: String,
-    },
-    GetTerminalOutput {
-        id: TerminalId,
-        start_byte: Option<usize>,
-    },
-    CheckSessionHealth {
-        id: TerminalId,
-    },
-    GetTerminalActivity {
-        id: TerminalId,
-        limit: usize,
-    },
-    /// Get the current git commit hash for a directory
-    GetCurrentCommit {
-        working_dir: String,
-    },
-    // ========================================================================
-    // Issue Claim Registry Requests (Issue #1159)
-    // ========================================================================
-    /// Claim an issue or PR for a terminal
-    ClaimIssue {
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: TerminalId,
-        label: Option<String>,
-        agent_role: Option<String>,
-        /// Stale threshold in seconds (default: 3600 = 1 hour)
-        stale_threshold_secs: Option<i64>,
-    },
-    /// Release a claim on an issue or PR
-    ReleaseClaim {
-        number: i32,
-        claim_type: ClaimType,
-        /// Only release if owned by this terminal
-        terminal_id: Option<TerminalId>,
-    },
-    /// Update heartbeat for an active claim
-    HeartbeatClaim {
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: TerminalId,
-    },
-    /// Get a specific claim
-    GetClaim {
-        number: i32,
-        claim_type: ClaimType,
-    },
-    /// Get all claims for a terminal
-    GetTerminalClaims {
-        terminal_id: TerminalId,
-    },
-    /// Get all active claims
-    GetAllClaims,
-    /// Get claims summary
-    GetClaimsSummary {
-        /// Stale threshold in seconds (default: 3600 = 1 hour)
-        stale_threshold_secs: Option<i64>,
-    },
-    /// Release all stale claims (crash recovery)
-    ReleaseStaleCliams {
-        /// Stale threshold in seconds (default: 3600 = 1 hour)
-        stale_threshold_secs: Option<i64>,
-    },
-    /// Release all claims for a terminal
-    ReleaseTerminalClaims {
-        terminal_id: TerminalId,
     },
     // ========================================================================
     // Sweep Registry Requests (Issue #3452 — Phase A of #3449)
@@ -422,30 +362,8 @@ pub enum Request {
         sections: Vec<crate::status_section::StatusSection>,
     },
     // ========================================================================
-    // Workspace Registry Requests (Issue #3926 — phase 1 of #3835)
+    // Workspace-Scoped Issue State (#8876)
     // ========================================================================
-    /// Register a repo as a managed workspace in the machine-level registry
-    /// (`~/.loom/workspaces.json`). `root` is any path to the repo root; the
-    /// daemon normalizes it (canonicalize/absolutize) before storing, so
-    /// relative or symlinked paths dedup correctly. Idempotent — re-registering
-    /// an already-present workspace is a no-op success.
-    ///
-    /// `config_overrides` is stored verbatim as opaque JSON (per-repo config
-    /// overrides). It is only applied on a genuine insert; a re-register does
-    /// not overwrite existing overrides.
-    RegisterWorkspace {
-        root: String,
-        #[serde(default)]
-        config_overrides: Option<serde_json::Value>,
-    },
-    /// Deregister a managed workspace by root. Normalized the same way as
-    /// [`Request::RegisterWorkspace`]. Removing an absent workspace is a no-op
-    /// success (`was_present: false`).
-    DeregisterWorkspace {
-        root: String,
-    },
-    /// List the managed workspaces in the machine-level registry.
-    ListWorkspaces,
     /// Read one issue's OPEN/CLOSED state for a managed repo under the
     /// daemon's own forge routing (#8876). The only inputs are a registered
     /// root, the `owner/repo` slug of its `origin` remote, and an issue
@@ -586,6 +504,13 @@ pub enum Request {
 #[serde(tag = "type", content = "payload")]
 pub enum Response {
     Pong,
+    /// Result of [`Request::AllocatorStats`] (#16591): the daemon's PID and its
+    /// refreshed in-process jemalloc counters (`None` when the binary was not
+    /// built with jemalloc as its global allocator, e.g. macOS).
+    AllocatorStats {
+        pid: u32,
+        stats: Option<crate::allocator::JemallocStats>,
+    },
     /// Result of [`Request::GetPrimaryWorkspaceRoot`] (#14534): the daemon's
     /// absolute primary workspace root, and nothing else.
     PrimaryWorkspaceRoot {
@@ -597,39 +522,10 @@ pub enum Response {
     TerminalList {
         terminals: Vec<TerminalInfo>,
     },
-    TerminalOutput {
-        output: String,
-        byte_count: usize,
-    },
     /// Response from `SendInput` with tracking info for git changes
     InputSent {
         input_id: i64,
         before_commit: Option<String>,
-    },
-    SessionHealth {
-        has_session: bool,
-    },
-    TerminalActivity {
-        entries: Vec<ActivityEntry>,
-    },
-    /// Response with current git commit hash
-    CurrentCommit {
-        commit: Option<String>,
-    },
-    // ========================================================================
-    // Issue Claim Registry Responses (Issue #1159)
-    // ========================================================================
-    /// Result of claiming an issue
-    ClaimResult(ClaimResult),
-    /// A specific claim
-    Claim(Option<IssueClaim>),
-    /// List of claims
-    Claims(Vec<IssueClaim>),
-    /// Claims summary
-    ClaimsSummary(ClaimsSummary),
-    /// Count of claims released
-    ClaimsReleased {
-        count: usize,
     },
     Success,
     // ========================================================================
@@ -815,28 +711,8 @@ pub enum Response {
         then_exit: bool,
     },
     // ========================================================================
-    // Workspace Registry Responses (Issue #3926 — phase 1 of #3835)
+    // Workspace-Scoped Issue State (#8876)
     // ========================================================================
-    /// Result of a `RegisterWorkspace` request. `root` is the normalized root
-    /// actually stored; `already_present` is `true` when the workspace was
-    /// already registered (no-op).
-    WorkspaceRegistered {
-        root: PathBuf,
-        already_present: bool,
-        /// Whether the directory looks like a Loom-managed repo (has `.git`
-        /// and/or `.loom`) — a soft advisory, not a rejection.
-        looks_like_workspace: bool,
-    },
-    /// Result of a `DeregisterWorkspace` request. `was_present` is `false` when
-    /// no matching workspace was registered (no-op success).
-    WorkspaceDeregistered {
-        root: PathBuf,
-        was_present: bool,
-    },
-    /// Result of a `ListWorkspaces` request.
-    WorkspaceList {
-        workspaces: Vec<crate::workspace_registry::Workspace>,
-    },
     /// Result of a `ReadIssueState` request (#8876): a validated state and a
     /// non-secret route label, never a credential.
     IssueState(crate::issue_state_read::IssueStateReply),
@@ -1104,6 +980,43 @@ pub struct SweepInfo {
 
 fn default_sweep_runtime() -> String {
     "unknown".to_string()
+}
+
+/// Test-only constructor filling every field a scenario does not exercise
+/// with the values unit-test fixtures used to repeat one by one (#16523).
+///
+/// `#[cfg(test)]`-only on purpose: `SweepInfo` deliberately has no production
+/// `Default` impl, so every production constructor and the exhaustive
+/// `sweep_info_schema_snapshot` test stay compiler-checked, while adding a
+/// new optional field costs exactly one edit here instead of one per fixture.
+#[cfg(test)]
+impl SweepInfo {
+    pub(crate) fn test_fixture(
+        sweep_id: impl Into<String>,
+        kind: SweepKind,
+        pid: u32,
+        log_path: PathBuf,
+    ) -> Self {
+        Self {
+            sweep_id: sweep_id.into(),
+            kind,
+            pid,
+            pgid: None,
+            token_name: "unknown".into(),
+            runtime: "unknown".into(),
+            runtime_source: None,
+            log_path,
+            idempotency_key: None,
+            started_at: Utc::now(),
+            state: SweepState::Running,
+            latest_phase: None,
+            pr_number: None,
+            model: None,
+            effort: None,
+            depends_on: None,
+            repo: None,
+        }
+    }
 }
 
 // ========================================================================
@@ -1957,8 +1870,6 @@ pub use dispatch_plan::{
     DispatchPlanContext, PlanGate, PlanKey, PlanShard, PlanSlots, PlanState, PlanStep, RowPlan,
     PLAN_SCOPE,
 };
-mod fleet_plan;
-pub use fleet_plan::{FleetPlan, FleetPlanItem, FleetPlanObservation, HostPlan, HostPlanRow};
 pub(crate) mod work_finder_tick;
 pub use work_finder_tick::{CapView, CapacityWait, WorkFinderTickSummary};
 

@@ -133,6 +133,74 @@ fn workflow_only_changes_select_the_native_regression_suite() {
     }
 }
 
+/// #16316. The two compile-only Rust jobs gate on `rust`, which carries no
+/// `defaults/**`, so a defaults-only PR skips them; `backend-tests` keeps
+/// `backend`, which still carries it because the unit tests embed and read
+/// it. `rust` may carry nothing `backend` lacks except the two Cargo-side
+/// inputs no group had before, so a PR that lints still tests.
+#[test]
+fn compile_only_rust_jobs_gate_on_rust_and_unit_tests_keep_backend() {
+    let (ci, _) = workflows();
+    let ci = &ci;
+    let gate = |job: &str| at(ci, &["jobs", job, "if"]).as_str().unwrap();
+    for job in ["backend-lint-and-check", "macos-check"] {
+        let condition = gate(job);
+        assert!(
+            condition.contains("needs.changes.outputs.rust == 'true'"),
+            "{job} must gate on `rust`: {condition}"
+        );
+        assert!(
+            !condition.contains("outputs.backend"),
+            "{job} still gates on `backend`: {condition}"
+        );
+    }
+    for job in ["backend-tests", "backend-integration-tests"] {
+        let condition = gate(job);
+        assert!(
+            condition.contains("needs.changes.outputs.backend == 'true'"),
+            "{job} must keep `backend`: {condition}"
+        );
+        assert!(
+            !condition.contains("outputs.rust"),
+            "{job} must not gate on `rust`: {condition}"
+        );
+    }
+
+    let filters = yaml::parse(
+        at(ci, &["jobs", "changes", "env", "PR_PATH_FILTERS"])
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let group = |name: &str| -> Vec<&str> {
+        at(&filters, &[name])
+            .items()
+            .iter()
+            .filter_map(Node::as_str)
+            .collect()
+    };
+    let (rust, backend) = (group("rust"), group("backend"));
+    assert!(rust.contains(&"loom-daemon/**"), "`rust` must carry the sources: {rust:?}");
+    assert!(
+        rust.contains(&".github/workflows/ci.yml"),
+        "a ci.yml edit must exercise the jobs it defines: {rust:?}"
+    );
+    assert!(
+        !rust.iter().any(|p| p.starts_with("defaults/")),
+        "`rust` must not carry `defaults/**`: {rust:?}"
+    );
+    assert!(
+        backend.contains(&"defaults/**"),
+        "`backend` must keep `defaults/**`: {backend:?}"
+    );
+    for path in &rust {
+        assert!(
+            backend.contains(path) || matches!(*path, ".cargo/config.toml" | "rustfmt.toml"),
+            "`rust` carries {path}, which `backend` lacks: a PR touching it would lint without testing"
+        );
+    }
+}
+
 #[test]
 fn all_five_actual_guards_enable_the_canonical_repository_and_refuse_forks() {
     let (ci, release) = workflows();

@@ -15,6 +15,14 @@
 //! semantics match, `loom.host.*` names otherwise. A filtered series states
 //! its time constant in its name, which is why the constants are fixed
 //! ([`crate::host_status::HostStatusConfig`]) rather than per-host overrides.
+//!
+//! Two series sit outside the table. [`HostStatusRecord::daemon_rss_bytes`]
+//! (#16592) is the exporting daemon's own resident set size, read every tick
+//! and exported raw as `loom.daemon.rss_bytes`. It measures a process, not
+//! the host, and an operator watching memory growth wants the instantaneous
+//! value, so it is neither filtered nor given a `_ewma_` twin. The other,
+//! [`HostStatusRecord::cpu_package_energy_joules`] (#17238), is a cumulative
+//! counter exported as `loom.host.cpu_package_energy_joules_total`.
 
 use std::collections::BTreeMap;
 
@@ -267,4 +275,22 @@ pub struct HostStatusRecord {
     /// Per-volume signals.
     #[serde(default)]
     pub volumes: Vec<VolumeStatus>,
+    /// Resident set size of the exporting daemon process, in bytes, as read
+    /// on this tick (#16592). `None` when the read failed: the point is
+    /// missing, never `0`, and the next successful read is exported as it is.
+    /// Instantaneous, so it is not a [`SIGNALS`] entry (each of those is
+    /// filtered) and maps straight to `loom.daemon.rss_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_rss_bytes: Option<u64>,
+    /// Cumulative energy drawn by the host's CPU packages, in joules
+    /// (#17238): the Linux powercap `intel-rapl:<n>` package zones' counters,
+    /// each used once, summed and unwrapped across their wraps by
+    /// [`crate::host_status`]. Never decreasing while the daemon runs; a
+    /// reset, a gap or a package appearing adds nothing for that interval
+    /// rather than a jump. `None` when no package zone is readable (not
+    /// Linux, no RAPL, or a zone this daemon may not read): the point is
+    /// missing, never `0`. A counter, so it is not a [`SIGNALS`] entry and
+    /// maps straight to `loom.host.cpu_package_energy_joules_total`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_package_energy_joules: Option<f64>,
 }

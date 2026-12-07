@@ -31,8 +31,6 @@
 use crate::tokens_pool::paths::is_token_file;
 use std::path::Path;
 
-pub use crate::tokens_pool::account_registry::account_capacity;
-
 /// Count the `*.token` files directly under `dir` (no recursion).
 fn count_token_files(dir: &Path) -> usize {
     let entries = match std::fs::read_dir(dir) {
