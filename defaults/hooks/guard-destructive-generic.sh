@@ -12425,6 +12425,30 @@ function _asg_prepass(   i, s, kind, fh, base, q0, real, pd, ch, e, k, m, f, lea
         }
         if (seg_self[i] == "") seg_of[i] = (closedf > 0) ? closedf : ((_ASG_FTOP > 0) ? _asg_fstk[_ASG_FTOP] : 0)
     }
+    # An `eval "$(cat <<EOF ... EOF)"` body is text the CURRENT shell then
+    # runs (#16890): its assignments belong to the enclosing shell, although the
+    # lines sit inside a quoted substitution. _asg_hdeval[k] marks them; the
+    # scan loop records an assignment there at the top-level chain. A body
+    # whose delimiter line never appears marks nothing.
+    split("", _asg_hdeval)
+    for (i = 1; i <= n; i++) {
+        s = segs[i]
+        if (_asg_blank(s) || _asg_data(i) || seg_inq[i]) continue
+        if (s !~ /^[ \t]*eval[ \t]+"?\$\(/) continue
+        if (!match(s, /<<-?[ \t]*("[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047|\\?[A-Za-z_][A-Za-z0-9_]*)/)) continue
+        fh = substr(s, RSTART, RLENGTH)
+        lead = (fh ~ /^<<-/)
+        sub(/^<<-?[ \t]*/, "", fh); gsub(/["\047\\]/, "", fh)
+        m = 0
+        for (k = i + 1; k <= n; k++) {
+            q0 = segs[k]
+            if (lead) sub(/^\t+/, "", q0)
+            if (q0 == fh) { m = k; break }
+        }
+        if (m == 0) continue
+        for (k = i + 1; k < m; k++) _asg_hdeval[k] = 1
+        i = m
+    }
     # Pass 2 -- the chain of each segment: the subshells that enclose it,
     # innermost first, written outermost first as ",a,b," (top level: ",").
     for (i = 1; i <= n; i++) {
@@ -12800,7 +12824,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             #     later outer `$NAME` target, while the same value assigned
             #     again in the outer shell is good there too. Where no
             #     visible assignment remains the target fails closed (#4921).
-            if (_naw > 0 && !_asg_data(i) && !seg_inq[i]) {
+            if (_naw > 0 && ((!_asg_data(i) && !seg_inq[i]) || (i in _asg_hdeval))) {
                 _off = skip_assign_words(segorig)
                 _rest = (_off > length(segorig)) ? "" : substr(segorig, _off)
                 if (decl || _rest == "" || !_asg_rest_cmd(_rest)) {
