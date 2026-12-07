@@ -519,7 +519,14 @@ fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, Strin
         .run();
     match &out {
         crate::cmd_out::CmdOutcome::Ran(o) if o.status.success() => {
-            crate::forge_listing::parse_http_response(&String::from_utf8_lossy(&o.stdout))
+            let raw = String::from_utf8_lossy(&o.stdout);
+            // A truncated answer (headers with no terminating blank line) must
+            // not read as a valid empty file: the shared parser hands back an
+            // empty body for it, so require the header/body separator here.
+            if !raw.contains("\r\n\r\n") && !raw.contains("\n\n") {
+                return Err(NO_2XX_STATUS_BLOCK.to_string());
+            }
+            crate::forge_listing::parse_http_response(&raw)
                 .filter(|response| (200..=299).contains(&response.status))
                 .map(|response| response.body)
                 .ok_or_else(|| NO_2XX_STATUS_BLOCK.to_string())

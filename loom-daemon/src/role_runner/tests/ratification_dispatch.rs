@@ -675,3 +675,34 @@ fn a_zero_exit_without_a_2xx_status_block_fails_closed() {
         });
     }
 }
+
+/// A 2xx answer whose headers never reach the blank-line separator is a
+/// truncated response, not an empty file; a complete empty-body answer is
+/// still `Ok("")`.
+#[cfg(unix)]
+#[test]
+fn a_truncated_response_is_an_error_but_an_empty_file_is_not() {
+    use crate::role_runner::ratification_dispatch::read_raw;
+    let endpoint = "repos/keys/instructions/contents/ee.md?ref=x";
+    for (name, script, want_ok) in [
+        (
+            "gh-empty",
+            r"printf 'HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 1\r\n\r\n'",
+            true,
+        ),
+        ("gh-trunc", r"printf 'HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 1\r\n'", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let program = crate::gh_invocation::test_support::stub(dir.path(), name, script);
+        let reader = dir.path().join("reader");
+        std::fs::create_dir(&reader).unwrap();
+        sink_lines_under(program, &reader, || {
+            let got = read_raw(dir.path(), endpoint);
+            if want_ok {
+                assert_eq!(got.as_deref(), Ok(""), "{name}");
+            } else {
+                assert!(got.is_err(), "{name}: expected Err, got {got:?}");
+            }
+        });
+    }
+}
