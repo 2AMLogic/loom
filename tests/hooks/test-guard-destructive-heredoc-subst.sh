@@ -503,6 +503,38 @@ assert_allow_in_worktree "write-confinement (#16833, prose 'case'): the word cas
 notes: we then run echo hi > \"$WT16833_REPO/notes.txt\"
 EOF" "$WT16833_DIR"
 
+# Review round 3: nested case clauses. The inner esac must not clear the
+# outer clause's state, so the outer's second arm `)` stays data and the
+# span stays open -- the write in that arm must still deny.
+assert_deny_in_worktree "write-confinement (#16833, nested case): an inner esac does not close the outer case clause — the outer arm's write denies" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(case a in a) case b in b) echo x;; esac;;
+c)
+echo pwned > \"$WT16833_REPO/evil.sh\";; esac)
+EOF" "$WT16833_DIR"
+# A valid substitution holding a nested heredoc whose body has a literal '('
+# must still be handed to the scanners (collector defers to _hd_close_at).
+assert_deny_in_worktree "write-confinement (#16833, collector): a nested heredoc body with a literal '(' does not hide the following write" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(cat <<INNER
+x (
+INNER
+echo pwned > \"$WT16833_REPO/evil.sh\"
+)
+EOF" "$WT16833_DIR"
+# A parenthesized case pattern `(ok)` balances its own parens: the closed span
+# leaves later prose inert, same as the bare `ok)` spelling.
+assert_allow_in_worktree "write-confinement (#16833, paren pattern): a closed case span with a (ok) pattern leaves later prose inert" \
+    "cat > /tmp/side-$$.md <<EOF
+\$(case a in (ok) echo hi;; esac)
+prose line, with a > sign
+EOF" "$WT16833_DIR"
+assert_allow_in_worktree "write-confinement (#16833, bare pattern): the ok) spelling leaves the same trailing prose inert" \
+    "cat > /tmp/side-$$.md <<EOF
+\$(case a in ok) echo hi;; esac)
+prose line, with a > sign
+EOF" "$WT16833_DIR"
+
 echo ""
 
 # =========================================================================

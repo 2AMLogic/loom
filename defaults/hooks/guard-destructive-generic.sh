@@ -4713,14 +4713,14 @@ function _hd_word_at(line, k, w,   ln) {
     return 1
 }
 # (#16833) True when `case` at index k of line sits in command position (line
-# start, after ; | & ( or after then/do/else) -- prose such as `grep -i case`
+# start, after ; | & ( ) -- `)` ends a case pattern -- or after then/do/else) -- prose such as `grep -i case`
 # does not open a case clause. Newline counts as a command boundary.
 function _hd_cmdpos(line, k,   p, ch, e, w) {
     p = k - 1
     while (p >= 1 && substr(line, p, 1) ~ /^[ \t]/) p--
     if (p < 1) return 1
     ch = substr(line, p, 1)
-    if (ch == "\n" || ch ~ /^[;|&(]/) return 1
+    if (ch == "\n" || ch ~ /^[;|&()]/) return 1
     e = p
     while (p >= 1 && substr(line, p, 1) ~ /^[A-Za-z]/) p--
     w = substr(line, p + 1, e - p)
@@ -4761,13 +4761,13 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC, rest
                 _HBEF_LIVE[j] = 1
                 continue
             }
-            if (c == "$" && substr(line, k + 1, 1) == "(") {
+            if (c == "$" && substr(line, k + 1, 1) == "(" && !_HBEF_CASE) {
                 _HBEF_DEPTH++
                 _HBEF_LIVE[j] = 1
                 k++       # consume the '"'"'('"'"' as part of this same "$(" token
                 continue
             }
-            if (c == "(" && _HBEF_DEPTH > 0) {
+            if (c == "(" && _HBEF_DEPTH > 0 && !_HBEF_CASE) {
                 # A bare "(" nested inside an already-open "$(...)" still needs
                 # its own matching ")" before the span can close -- real bash
                 # counts every paren pair while locating the substitution'"'"'s
@@ -4787,8 +4787,8 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC, rest
                 continue
             }
             if (_HBEF_DEPTH > 0) {
-                if (c == "c" && _hd_word_at(line, k, "case") && _hd_cmdpos(line, k) && _hd_esac_ahead(lines, j, k + 4, to)) _HBEF_CASE = 1
-                else if (c == "e" && _hd_word_at(line, k, "esac")) _HBEF_CASE = 0
+                if (c == "c" && _hd_word_at(line, k, "case") && _hd_cmdpos(line, k) && _hd_esac_ahead(lines, j, k + 4, to)) _HBEF_CASE++
+                else if (c == "e" && _hd_word_at(line, k, "esac")) { if (_HBEF_CASE > 0) _HBEF_CASE-- }
                 else if (c == "<" && substr(line, k, 2) == "<<") {
                     nd = heredoc_delim_at(line, k)
                     if (nd != "") { _HBEF_NESTD = nd; _HBEF_NESTDASH = (substr(line, k, 3) == "<<-") }
@@ -5033,12 +5033,12 @@ function _hd_close_at(s, start,   n, j, c, dep, cs, nestd, nestp, k, t, q, SQ, D
         }
         if (q != "") { if (c == q) q = ""; j++; continue }
         if (c == SQ || c == DQ) { q = c; j++; continue }
-        if (c == "(") dep++
+        if (c == "(") { if (!cs) dep++ }
         else if (c == ")") {
             if (!cs) { dep--; if (dep == 0) return j }
         }
-        else if (c == "c" && _hd_word_at(s, j, "case") && _hd_cmdpos(s, j) && index(substr(s, j + 4), "esac") > 0) cs = 1
-        else if (c == "e" && _hd_word_at(s, j, "esac")) cs = 0
+        else if (c == "c" && _hd_word_at(s, j, "case") && _hd_cmdpos(s, j) && index(substr(s, j + 4), "esac") > 0) cs++
+        else if (c == "e" && _hd_word_at(s, j, "esac")) { if (cs > 0) cs-- }
         else if (c == "<" && substr(s, j, 2) == "<<") {
             k = index(substr(s, j), "\n")
             t = substr(s, j, k == 0 ? n - j + 1 : k - 1)
@@ -5087,11 +5087,11 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
                 else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
                 j++
             }
-            if (dep != 0) { i++; continue }   # unbalanced: not covered (above)
             # (#16833) re-locate the close, aware of `case` clauses and nested
             # heredocs; no confident close means the span runs on -- fail
             # closed and hand the rest of the body to the scanners as live.
             j = _hd_close_at(s, i + 2)
+            if (j == 0 && dep != 0) { i++; continue }   # unbalanced prose: not covered
             if (j == 0) {
                 _HDSPANS = _HDSPANS "\n" substr(s, i)
                 return
