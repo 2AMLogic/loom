@@ -1146,6 +1146,42 @@ c17060_deny_names "write-confinement (#17060 review): [[( ; cp -> the paren is a
     "$(c17060 '[[(a =~ b|#c)]] ; cp /etc/hostname @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review control): [[( ... )]] closed, genuine ;# comment after it still stripped, cp on next line -> deny" \
     "$(c17060_two "[[( a =~ x )]] ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, compound assignment | -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k|#v]=1) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, compound assignment & -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k&#v]=1) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, compound assignment ; -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k;#v]=1) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, typeset -A -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'typeset -A m=([k|#v]=1) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, readonly -A -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'readonly -A m=([k|#v]=1) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, local -A in a function -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'f() { local -A m=([k|#v]=1); }; f ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, second key -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([a]=1 [b|#c]=2) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, bare subscript assignment -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m; m[k|#v]=1 ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, += compound -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m; m+=([k|#v]=1) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, subscript += -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m; m[k|#v]+=1 ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, && cp -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k|#v]=1) && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, tee -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k|#v]=1) ; tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, redirect > -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k|#v]=1) ; echo z > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, redirect >> -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k|#v]=1) ; echo z >> @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, mkdir -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k|#v]=1) ; mkdir @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, mv -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=([k|#v]=1) ; mv /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): array subscript, quoted key control -> |#v is key text, stays visible -> deny, not truncated" \
+    "$(c17060 'declare -A m=(["k|#v"]=1) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): closed subscript, genuine ;# comment after it still stripped, cp on next line -> deny" \
+    "$(c17060_two "declare -A m=([k]=1) ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 rm -rf "$C17060_MAIN"
 
 echo ""

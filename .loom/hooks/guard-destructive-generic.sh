@@ -5632,7 +5632,11 @@ dq_subst_span_text() {
 # comments are genuine. An unquoted backtick span is tracked too: a comment in
 # it ends at the closing backtick, so the write after it really runs. Shapes bash aborts on (`let`, `declare -i`, `$[ ]`,
 # subscripts, `case` patterns, the other `[[` operators) never reach the
-# write, so their stripping costs nothing.
+# write, so their stripping costs nothing. The exception is an ASSIGNMENT
+# subscript (`m[k|#v]=1`, `declare -A m=([k|#v]=1)`): bash takes the key as
+# text and runs the statement, so the walker tracks a `[` whose first `]` is
+# followed by `=` or `+=` and keeps the `#` there. An untracked context is a
+# missed DENY, never a harmless strip.
 # =============================================================================
 _MASKCOMMENT_AWK='
 # comment_starts(s, i, prev) -- is the unquoted "#" at s[i] at the start of a
@@ -5669,9 +5673,12 @@ function comment_starts(s, i, prev) {
     # backtick, not at end of line, so the write after it still runs; keep the
     # text rather than strip past the closer (#17060 review).
     if (BT > 0) return 0
+    # Inside an array subscript `name[key]=` / `([key]=v)` the three bytes are
+    # literal key text, so the "#" after one is not a comment (#17060 review).
+    if (i < SBE) return 0
     return !escaped(s, i - 1)
 }
-function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
+function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ, j) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
@@ -5684,6 +5691,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     BR = 0       # open ${ ... } brace depth (#17060 review)
     CB = 0       # inside a [[ ... ]] conditional (#17060 review)
     BT = 0       # inside an unquoted backtick substitution (#17060 review)
+    SBE = 0      # index of the "]" closing an open array subscript (#17060 review)
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -5715,6 +5723,13 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
             # words and the "]]" of a [[:class:]] (":" before it) never closes.
             if (c == "[" && prev == "[" && CB == 0 && index(" \t\n;|&(", substr(s, i - 2, 1)) + (i < 3) > 0 && (i == n || index(" \t\n(", substr(s, i + 1, 1)) > 0)) CB = 1
             else if (c == "]" && prev == "]" && CB > 0 && !escaped(s, i) && !escaped(s, i - 1) && index(" \t\n)", substr(s, i - 2, 1)) > 0 && (i == n || index(" \t\n;|&)", substr(s, i + 1, 1)) > 0)) CB = 0
+            # Track an unquoted array subscript: a "[" whose first "]" is
+            # followed by "=" or "+=" is an assignment subscript ([[ ]] and the
+            # `[ x ]` test command are not: their "]" is never followed so).
+            if (c == "[" && prev != "[" && substr(s, i + 1, 1) != "[" && i >= SBE) {
+                j = index(substr(s, i + 1), "]")
+                if (j > 0 && (substr(s, i + j + 1, 1) == "=" || substr(s, i + j + 1, 2) == "+=")) SBE = i + j
+            }
             out = out c
             prev = c
             i++
