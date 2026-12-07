@@ -6,7 +6,7 @@
 # Hermetic: uses stub `claude` binaries under mktemp -d and explicit caller
 # credentials (LOOM_SPAWN_NO_EXPORT=1) — no real loom-daemon, token pool, or
 # network calls.
-set -uo pipefail
+set -euo pipefail
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
@@ -47,6 +47,12 @@ echo "ARGS=$*"
 STUB
 
 chmod +x "$T/bin-new/claude" "$T/bin-old/claude"
+if [[ ! -x "$T/bin-new/claude" || ! -x "$T/bin-old/claude" ]]; then
+    echo "Claude stubs require an executable TMPDIR" >&2
+    exit 1
+fi
+# Once the stubs are ready, collect failures across all cases.
+set +e
 
 run_spawn() {
     local bin_dir="$1"
