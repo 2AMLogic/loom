@@ -44,8 +44,17 @@ mod test_log_capture;
 /// destructors); the log file needs no such care because `env_logger` flushes
 /// each record as it writes it — the same assumption every other
 /// `std::process::exit` path in this daemon already makes.
+///
+/// `loom-daemon guard …` (epic #17177, ADR 0028) is dispatched first, before
+/// the tokio runtime and the jemalloc reader exist: it runs on every Bash
+/// call an agent makes, so its budget is process start alone.
+fn main() {
+    loom_daemon::guard_shadow::dispatch_if_guard();
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     loom_daemon::allocator::jemalloc::install_global_reader();
     if let Err(err) = daemon_service::run_daemon().await {
         eprintln!("Error: {err:?}");

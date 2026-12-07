@@ -1180,6 +1180,7 @@ mod tests {
                     inspection_error: None,
                 }),
                 elapsed: std::time::Duration::from_secs(2),
+                image: None,
             }],
         }
     }
@@ -1301,6 +1302,7 @@ mod tests {
             account: account.into(),
             result: Err(skip),
             elapsed: std::time::Duration::from_millis(12),
+            image: None,
         };
         let stale = |account: &str| {
             skipped(
@@ -1389,6 +1391,77 @@ mod tests {
             seats: Vec::new(),
         });
         assert!(seat_walk::last_walk_cause().is_none());
+    }
+
+    /// #17166: a walk whose every seat skipped `image` while the disk sits
+    /// below the floor is one ALERT naming the daemon inside the containers
+    /// and the release the seat pass is written against — the operator-facing
+    /// failure the walk's own `warn`, which went unread for hours, was not.
+    #[test]
+    #[serial]
+    fn an_all_image_seat_walk_alerts_with_the_in_container_and_the_required_versions() {
+        use crate::tokens_pool::private_workspace::seat_reclaim::{
+            self as seat_walk, SeatReclaimReport, SeatSkip, SeatWalkResult,
+        };
+        reset_state_for_test();
+        seat_walk::reset_state_for_test();
+        let root = Path::new("/seat-origin");
+
+        // The skip the host builds for an image too old for the verb.
+        let stale = |account: &str| SeatWalkResult {
+            account: account.into(),
+            result: Err(SeatSkip::EndpointUnusable(
+                "private workspace endpoint failed; use a current session image supporting \
+                 private-workspace protocol: Docker exec failed; inspect the session with \
+                 Docker locally; in-container loom-daemon 0.20.9 (session image \
+                 example/private-session:0.20.9)"
+                    .into(),
+            )),
+            elapsed: std::time::Duration::from_millis(300),
+            image: None,
+        };
+        let report = SeatReclaimReport {
+            skipped: None,
+            seats: vec![stale("agent-1"), stale("agent-2")],
+        };
+
+        // The eager pass that scheduled the walk deferred its verdict to it;
+        // the walk keeps its cause for the next pass below the floor.
+        assert_eq!(
+            record_report(root, &empty_tiered_pass(t(0), SeatScheduling::Pending)).empty_streak,
+            0
+        );
+        seat_walk::record_walk_cause(&report);
+        record_seat_verdict(root, &report);
+        let cause = seat_walk::last_walk_cause().expect("no seat ran");
+
+        // The next empty pass is one ALERT at `error`, naming both versions.
+        let later = empty_tiered_pass(t(601), SeatScheduling::Skipped("cooldown".into()));
+        let ledger = record_report(root, &later);
+        let alert = later
+            .empty_pass_alert(&ledger, Some(&cause))
+            .expect("an empty pass below the floor alerts");
+        for needle in ["in-container loom-daemon 0.20.9", "0.20.14", "0.20.67"] {
+            assert!(alert.contains(needle), "alert missing {needle:?}: {alert}");
+        }
+        let logs = crate::test_log_capture::capture_logs(|| {
+            log_report(&later, &ledger, Some(&cause));
+        });
+        let alerts: Vec<&str> = logs
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Error)
+            .map(|(_, line)| line.as_str())
+            .collect();
+        assert_eq!(alerts.len(), 1, "one ALERT per empty pass: {logs:?}");
+        for needle in [
+            "eager_reclaim: ALERT",
+            "free vs. floor 20G",
+            "The seat pass could not run (2 of 2 seat(s) could not be reached",
+            "in-container loom-daemon 0.20.9",
+            "update the session image",
+        ] {
+            assert!(alerts[0].contains(needle), "ALERT missing {needle:?}: {alerts:?}");
+        }
     }
 
     // ===================================================================

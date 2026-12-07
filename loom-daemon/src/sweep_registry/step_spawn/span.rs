@@ -179,7 +179,8 @@ pub(crate) fn sweep_close(
 ) -> (String, TraceAttributes) {
     let (result, _) = crate::role_tick_telemetry::classify(outcome);
     let result = crate::role_tick_telemetry::result_label(result);
-    let mut close = lifecycle::attributes(&[("loom.role", role.role_name())]);
+    let mut close =
+        lifecycle::attributes(&[("loom.role", role.role_name()), ("loom.lane", "step")]);
     if let Some(runtime) = runtime.filter(|r| !r.is_empty()) {
         close.insert(
             crate::observability::lifecycle::role_runtime::RUNTIME.into(),
@@ -196,6 +197,14 @@ pub(crate) fn sweep_close(
         (None, None) => ("none", ""),
     };
     close.insert("loom.step.outcome.class".into(), outcome_class.to_owned());
+    let effective_class = if outcome_class == "none"
+        && verdict.is_some_and(|v| matches!(v.reason.as_str(), "approved" | "changes_requested"))
+    {
+        "verdict"
+    } else {
+        outcome_class
+    };
+    close.insert("loom.step.outcome.effective_class".into(), effective_class.to_owned());
     if !outcome_reason.is_empty() {
         close.insert("loom.step.outcome.reason".into(), outcome_reason.to_owned());
     }
