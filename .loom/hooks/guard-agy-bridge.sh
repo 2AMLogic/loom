@@ -41,7 +41,7 @@
 #        `{"decision":"deny","reason":"guard-agy-bridge internal error (fail-closed) ..."}`
 #        and exits `0`.
 #   2. `Stop` (fail-open `{}`):
-#      - When `continuationActive` is not `true`, invoke
+#      - When `continuationActive` (or `continuation_active`) is not `true`, invoke
 #        `guard-uncommitted-work.sh` and translate Claude
 #        `{"decision":"block","reason":...}` ->
 #        `{"decision":"continue","reason":...}`.
@@ -308,7 +308,7 @@ run_roll_pause_if_active() {
 
 if [[ "$EVENT_NAME" == "Stop" ]]; then
     FAIL_CLOSED_ON_TRAP=0
-    CONTINUATION_ACTIVE="$(printf '%s' "$INPUT" | jq -r 'if .continuationActive == true then "true" else "false" end' 2>/dev/null)" || CONTINUATION_ACTIVE="false"
+    CONTINUATION_ACTIVE="$(printf '%s' "$INPUT" | jq -r 'if (.continuationActive // .continuation_active) == true then "true" else "false" end' 2>/dev/null)" || CONTINUATION_ACTIVE="false"
     if [[ "$CONTINUATION_ACTIVE" == "true" ]]; then
         trace '{"event":"Stop","decision":"allow","reason":"continuationActive"}'
         emit_json_and_exit '{}'

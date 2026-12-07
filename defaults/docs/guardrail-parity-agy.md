@@ -55,9 +55,9 @@ Antigravity uses camelCase protojson payloads and its own built-in tool names.
 policy stays single-source** in the existing guard scripts:
 
 ```text
-Antigravity hooks.json event (camelCase JSON on stdin)
+Antigravity hooks.json event (JSON on stdin; camelCase or snake_case spelling)
    │  { cwd, conversationId, hookEventName,
-   │    toolCall: { id, name, args }, continuationActive }
+   │    toolCall: { id, name, args }, continuationActive | continuation_active }
    ▼
 defaults/hooks/guard-agy-bridge.sh
    ├─ PreToolUse (FAIL-CLOSED via EXIT trap)
@@ -72,7 +72,7 @@ defaults/hooks/guard-agy-bridge.sh
    │          → { tool_name:"mcp__loom__<suffix>", tool_input:<args>, cwd }
    │          → guard-mcp-tools.sh
    ├─ Stop (fail-open `{}`)
-   │    └─ continuationActive != true → guard-uncommitted-work.sh
+   │    └─ continuationActive / continuation_active != true → guard-uncommitted-work.sh
    │         (translates {"decision":"block"} → {"decision":"continue"})
    └─ PreInvocation (fail-open `{}`)
         └─ non-empty lastUserInput → methodology-inject.sh + skill-router.sh
@@ -87,7 +87,7 @@ defaults/hooks/guard-agy-bridge.sh
 | Underlying guard returns `deny` | Emits `{"decision":"deny","reason":"..."}` and exits `0`. |
 | Underlying guard returns `ask` | In headless/role/sweep runs (`LOOM_HEADLESS_SESSION`, `LOOM_ROLE`, or `LOOM_SWEEP_ID` set), upgrades to `{"decision":"deny","reason":"BLOCKED ..."}`; in interactive attended sessions, passes through `{"decision":"ask","reason":"..."}`. Hard `deny` from a later guard still wins over an earlier `ask`. |
 | Underlying guard allows (or non-mutating / non-loom tool) | Emits `{"decision":"allow"}` and exits `0`. |
-| `Stop` blocked by `guard-uncommitted-work.sh` | When `continuationActive` is not `true`, translates `decision: "block"` → `{"decision":"continue","reason":"..."}`. |
+| `Stop` blocked by `guard-uncommitted-work.sh` | When `continuationActive` (or `continuation_active`) is not `true`, translates `decision: "block"` → `{"decision":"continue","reason":"..."}`. |
 | `PreInvocation` context available | Emits `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` when `lastUserInput` yields context, else `{}`. |
 
 ## Provisioning and launch-time environment

@@ -288,6 +288,9 @@ assert_eq "missing sub-guard fails closed" "deny" "$(printf '%s' "$OUT" | jq -r 
 echo "5. Stop and PreInvocation events"
 STOP_OFF="$(jq -nc --arg cwd "$WT" '{cwd:$cwd, conversationId:"c-1", hookEventName:"Stop", continuationActive:false}')"
 STOP_ON="$(jq -nc --arg cwd "$WT" '{cwd:$cwd, conversationId:"c-1", hookEventName:"Stop", continuationActive:true}')"
+# The CLI emits snake_case on the wire (continuation_active); the camelCase
+# fixtures above cannot fail on a bridge that reads only one spelling.
+STOP_ON_SNAKE="$(jq -nc --arg cwd "$WT" '{cwd:$cwd, conversation_id:"c-1", hook_event_name:"Stop", continuation_active:true}')"
 
 run_bridge "$STOP_OFF" AGY_TEST_STOP_BLOCK=1
 assert_eq "Stop blocked exits 0" "0" "$RC"
@@ -296,6 +299,9 @@ assert_contains "Stop preserves reason" "uncommitted work" "$(printf '%s' "$OUT"
 
 run_bridge "$STOP_ON" AGY_TEST_STOP_BLOCK=1
 assert_eq "Stop with continuationActive=true emits {}" "{}" "$(printf '%s' "$OUT" | jq -Sc '.')"
+
+run_bridge "$STOP_ON_SNAKE" AGY_TEST_STOP_BLOCK=1
+assert_eq "Stop with continuation_active=true (snake_case) emits {}" "{}" "$(printf '%s' "$OUT" | jq -Sc '.')"
 
 run_bridge "$STOP_OFF" AGY_TEST_STOP_BLOCK=0
 assert_eq "Stop clean emits {}" "{}" "$(printf '%s' "$OUT" | jq -Sc '.')"
