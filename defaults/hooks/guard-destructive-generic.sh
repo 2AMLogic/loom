@@ -3397,7 +3397,7 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
-function match_assignword(seg,   n, i, c, mode, depth) {
+function match_assignword(seg, redir,   n, i, c, mode, depth) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*[+]?=/)) return 0
     n = length(seg)
     i = RSTART + RLENGTH
@@ -3412,9 +3412,13 @@ function match_assignword(seg,   n, i, c, mode, depth) {
             if (c == "(") depth++
             else if (c == ")" && depth > 0) depth--
             if (c == " " || c == "\t") break
-            # #16990: an UNQUOTED redirection operator ends the word exactly
-            # like whitespace does (HOME=/d</dev/null), outside a $(...).
-            if (depth == 0 && (c == "<" || c == ">") && substr(seg, i + 1, 1) != "(") break
+            # #16990: with redir set, an UNQUOTED redirection operator ends
+            # the word exactly like whitespace does (HOME=/d</dev/null),
+            # outside a $(...). Only the VALUE-measuring call passes redir;
+            # a loop that CONSUMES words must pass 0 so a glued redirect
+            # (X=a>f tee t) is swallowed whole, as before, and the command
+            # word behind it is still found by the scans.
+            if (redir && depth == 0 && (c == "<" || c == ">") && substr(seg, i + 1, 1) != "(") break
             i++
             continue
         }
@@ -6334,11 +6338,11 @@ parse_force_ops() {
     # then the #9312 realpath carve-out, then the #9312 open-ended cd
     # carve-out; fall back to the shared match_assignword() for every other
     # assignment, completely unchanged from before any of these issues.
-    function next_assignword_len(seg,   l) {
+    function next_assignword_len(seg, redir,   l) {
         l = match_cat_assignword(seg)
         if (l == 0) l = match_realpath_assignword(seg)
         if (l == 0) l = match_cdpwd_open_assignword(seg)
-        if (l == 0) l = match_assignword(seg)
+        if (l == 0) l = match_assignword(seg, redir)
         return l
     }
     BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd() }
@@ -6430,8 +6434,12 @@ parse_force_ops() {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = next_assignword_len(seg)) > 0) {
-                assignword = substr(seg, 1, _alen)
+            while ((_alen = next_assignword_len(seg, 0)) > 0) {
+                # #16990: record the value up to an unquoted redirection, but
+                # consume the whole glued word (see match_assignword()).
+                _rlen = next_assignword_len(seg, 1)
+                if (_rlen > _alen || _rlen == 0) _rlen = _alen
+                assignword = substr(seg, 1, _rlen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
                 # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
@@ -6703,7 +6711,7 @@ resolve_stash_cwd() {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", _saseg)) break
                 }
             }
-            while ((_salen = match_assignword(_saseg)) > 0) {
+            while ((_salen = match_assignword(_saseg, 1)) > 0) {
                 _saword = substr(_saseg, 1, _salen)
                 _saseg = substr(_saseg, _salen + 1)
                 sub(/[ \t]+$/, "", _saword)
@@ -12633,8 +12641,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = match_assignword(seg)) > 0) {
-                assignword = substr(seg, 1, _alen)
+            while ((_alen = match_assignword(seg, 0)) > 0) {
+                _rlen = match_assignword(seg, 1)
+                if (_rlen > _alen || _rlen == 0) _rlen = _alen
+                assignword = substr(seg, 1, _rlen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
                 record_assign(assignword)
