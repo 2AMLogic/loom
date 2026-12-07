@@ -300,6 +300,24 @@ assert_ask "#17135: A live systemctl restart fed to bash through a quoted-delimi
 systemctl restart nginx
 EOF'
 
+# --- Positive evidence of a real redirection (#17146 review): the heredoc opener
+#     typed INSIDE a quoted string is notation, not a redirection (KNOWN
+#     LIMITATIONS #2), so it must not mask the live command on the next line --
+assert_ask "#17135: Quoted heredoc NOTATION in a double-quoted string does not hide a later live service restart" \
+    'echo "usage: cat <<'"'"'EOF'"'"'"
+systemctl restart nginx
+EOF'
+
+assert_ask "#17135: Quoted heredoc notation (unquoted delimiter) before a later live service stop still asks" \
+    'echo "see <<EOF example" >/dev/null
+systemctl stop nginx
+EOF'
+
+assert_allow "#17135: A real heredoc opener AFTER an earlier quoted string (no heredoc notation) still masks inert body prose" \
+    'echo "hello" > /dev/null; cat > /tmp/report-17135-e.md <<'"'"'EOF'"'"'
+systemctl restart nginx
+EOF'
+
 # An UNQUOTED cat-heredoc redirected to a file sits outside the #6056 capture
 # allowlist, so its body stays visible by design (mirrors the #6056 pin above).
 assert_ask "#17135: An unquoted cat-heredoc redirected to a file still asks (no text-data-flag capture)" \

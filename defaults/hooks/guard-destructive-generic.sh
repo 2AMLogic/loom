@@ -14590,10 +14590,95 @@ systemctl_ask_reason() {
         }
     }'
 }
-_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_ASK_SCAN") || _mask_failed systemctl_ask_reason "$?"
+# POSITIVE-EVIDENCE GATE (#17146 review): COMMAND_ASK_SCAN's heredoc pass cannot
+# tell a real `<<'EOF'` redirection from `<<'EOF'` typed inside a quoted string
+# (KNOWN LIMITATIONS #2): `echo "usage: cat <<'EOF'"` + a later live
+# `systemctl restart` + a line `EOF` would mask the live command. This site may
+# therefore read the heredoc-masked copy ONLY when every `<<` opener in the
+# command is provably in command position (not inside any '...'/"..." span; a
+# `"$( cat <<EOF` opener counts because `$(` re-enters command position). Any
+# opener that is ambiguous, or any quoting this tracker does not model ($'...'),
+# keeps the original COMMAND_NO_COMMENT, so the ask is preserved.
+COMMAND_SYSTEMCTL_SCAN="$COMMAND_NO_COMMENT"  # scan-contract: COMMAND_SYSTEMCTL_SCAN=ask-only from=COMMAND_ASK_SCAN
+if [[ "$COMMAND_NO_COMMENT" == *"<<"* && "$COMMAND_ASK_SCAN" != "$COMMAND_NO_COMMENT" ]]; then
+    _SYSTEMCTL_HD_AMBIG=$(printf '%s' "$COMMAND_NO_COMMENT" | _run_awk_prog -- '
+    function pop_ctx() { if (sp > 1) sp-- }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BT = sprintf("%c", 96)
+        n = length(buf); sp = 1; st[1] = "C"; amb = 0; npend = 0
+        for (i = 1; i <= n && !amb; i++) {
+            c = substr(buf, i, 1); nx = substr(buf, i + 1, 1); t = st[sp]
+            # A `<<` inside a quoted span is exactly the shape the masker mistakes for an opener.
+            if ((t == "S" || t == "D") && c == "<" && nx == "<") { amb = 1; continue }
+            if (t == "S") { if (c == SQ) pop_ctx(); continue }
+            if (t == "D") {
+                if (c == "\\") i++
+                else if (c == DQ) pop_ctx()
+                else if (c == "$" && nx == "(") { st[++sp] = "P"; i++ }
+                else if (c == BT) st[++sp] = "B"
+                continue
+            }
+            # command-position contexts: C (top level), P ($( or ( ), B (backtick)
+            if (c == "\\") { i++; continue }
+            if (c == "$" && nx == SQ) { amb = 1; continue }
+            if (c == SQ) { st[++sp] = "S"; continue }
+            if (c == DQ) { st[++sp] = "D"; continue }
+            if (c == BT) { if (t == "B") pop_ctx(); else st[++sp] = "B"; continue }
+            if (c == "(") { st[++sp] = "P"; continue }
+            if (c == ")") { if (t == "P") pop_ctx(); continue }
+            if (c == "\n" && npend > 0) {
+                pos = i + 1
+                for (k = 1; k <= npend; k++) {
+                    found = 0
+                    while (pos <= n) {
+                        rest = substr(buf, pos)
+                        e = index(rest, "\n")
+                        line = e ? substr(rest, 1, e - 1) : rest
+                        pos += e ? e : length(rest) + 1
+                        if (pdash[k]) sub(/^\t+/, "", line)
+                        if (line == pdelim[k]) { found = 1; break }
+                    }
+                    if (!found) { amb = 1; break }
+                }
+                npend = 0
+                i = pos - 1
+                continue
+            }
+            if (c == "<" && nx == "<") {
+                if (substr(buf, i + 2, 1) == "<") { i += 2; continue }
+                p = i + 2; dash = 0
+                if (substr(buf, p, 1) == "-") { dash = 1; p++ }
+                while (substr(buf, p, 1) == " " || substr(buf, p, 1) == "\t") p++
+                q = substr(buf, p, 1); d = ""
+                if (q == SQ || q == DQ) {
+                    p++
+                    while (p <= n && substr(buf, p, 1) != q) { d = d substr(buf, p, 1); p++ }
+                    if (p > n) { amb = 1; break }
+                    p++
+                } else {
+                    while (p <= n) {
+                        ch = substr(buf, p, 1)
+                        if (ch ~ /[ \t\n;&|()<>]/ || ch == BT || ch == SQ || ch == DQ) break
+                        if (ch != "\\") d = d ch
+                        p++
+                    }
+                }
+                if (d == "") { amb = 1; break }
+                npend++; pdelim[npend] = d; pdash[npend] = dash
+                i = p - 1
+                continue
+            }
+        }
+        if (sp > 1 || npend > 0) amb = 1
+        printf "%s", amb
+    }') || { _mask_failed systemctl_heredoc_opener "$?"; _SYSTEMCTL_HD_AMBIG=1; }
+    [[ "$_SYSTEMCTL_HD_AMBIG" == "0" ]] && COMMAND_SYSTEMCTL_SCAN="$COMMAND_ASK_SCAN"
+fi
+_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_SYSTEMCTL_SCAN") || _mask_failed systemctl_ask_reason "$?"
 _SYSTEMCTL_ASK="${_SYSTEMCTL_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_SYSTEMCTL_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_ASK_SCAN
+    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_SYSTEMCTL_SCAN
 fi
 
 # =============================================================================
