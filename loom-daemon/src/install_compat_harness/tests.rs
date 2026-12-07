@@ -1181,3 +1181,148 @@ fn an_unreadable_prompt_fails_the_scan_naming_it() {
     let err = prompt_calls::scan(&[file], &tree(&["affected-files check"])).unwrap_err();
     assert!(format!("{err:#}").contains("bad.md"), "{err:#}");
 }
+
+// ---- #16935: direction B runs the installed files' custom-role migration ----
+
+/// The move the real `resync-installed.sh` makes (#16396), on its own: the
+/// real script is what `role_migration`'s own tests run.
+const MOVING_RESYNC: &str =
+    "#!/bin/sh\nmkdir -p .loom-project/roles && mv .loom/roles/compat-fixture-role.md \
+     .loom/roles/compat-fixture-role.json .loom-project/roles/\n";
+
+/// Which role directories a stand-in floor daemon reads.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RoleReads {
+    /// Neither: it never finds the role.
+    Nothing,
+    /// `.loom/roles/` only, as a daemon of 0.20.92 and earlier does.
+    LegacyOnly,
+    /// `.loom-project/roles/` first, then `.loom/roles/` (0.20.93 on).
+    Both,
+}
+
+/// The two lookups the probe makes, `agent-spawn`'s `PATH` precondition
+/// (it requires the stand-ins to be what `command -v` answers), and exit
+/// 0 for any `--help` probe the rest of the harness makes.
+const ROLE_LOOKUPS: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo "loom-daemon __VERSION__"; exit 0 ;;
+  resolve-role-model)
+role="$2"
+if __LEGACY_JSON__ __PROJECT_JSON__; then
+  printf '{"role":"%s","model":"opus","source":"suggestedModel","task_model":"opus"}\n' "$role"
+else
+  printf '{"role":"%s","model":null,"source":"inherit","task_model":null}\n' "$role"
+fi
+exit 0 ;;
+  agent-spawn)
+for tool in tmux claude; do
+  case "$(command -v "$tool" 2>/dev/null)" in
+    */stand-ins/"$tool") ;;
+    *) echo "[ERROR] $tool is not the stand-in this probe puts first" >&2; exit 1 ;;
+  esac
+done
+role="" worktree=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --role) role="$2"; shift 2 ;;
+    --worktree) worktree="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if __WORKTREE_FIRST__ && [ ! -d "$worktree" ]; then
+  echo "[ERROR] Worktree path does not exist: $worktree" >&2
+elif __LEGACY_MD__ __PROJECT_MD__; then
+  echo "[ERROR] Worktree path does not exist: $worktree" >&2
+else
+  echo "[ERROR] Role not found: $role" >&2
+fi
+exit 1 ;;
+  *) exit 0 ;;
+esac
+"#;
+
+/// A stand-in for direction B's floor daemon that reports `version` and
+/// makes the two role lookups of #16935's probe (the rest of its answer is
+/// exit 0, for the `--help` probes).
+/// `worktree_first` validates the worktree before the role, an order in
+/// which an absent worktree would hide a missing role.
+pub(super) fn role_lookup_daemon(
+    dir: &Path,
+    version: &str,
+    reads: RoleReads,
+    worktree_first: bool,
+) -> PathBuf {
+    let legacy = |ext: &str| match reads {
+        RoleReads::Nothing => "false".to_string(),
+        RoleReads::LegacyOnly | RoleReads::Both => format!("[ -f \".loom/roles/$role.{ext}\" ]"),
+    };
+    let project = |ext: &str| match reads {
+        RoleReads::Nothing | RoleReads::LegacyOnly => "|| false".to_string(),
+        RoleReads::Both => format!("|| [ -f \".loom-project/roles/$role.{ext}\" ]"),
+    };
+    let body = ROLE_LOOKUPS
+        .replace("__VERSION__", version)
+        .replace("__LEGACY_JSON__", &legacy("json"))
+        .replace("__PROJECT_JSON__", &project("json"))
+        .replace("__LEGACY_MD__", &legacy("md"))
+        .replace("__PROJECT_MD__", &project("md"))
+        .replace("__WORKTREE_FIRST__", if worktree_first { "true" } else { "false" });
+    let bin = dir.join(format!("floor-daemon-{version}"));
+    crate::exec_test_support::write_executable(&bin, body);
+    bin
+}
+
+const ROLE_LABEL: &str =
+    "B (new installed files vs daemon 0.19.895, the oldest published release at or above 0.19.893)";
+
+/// A checkout whose only installed shell is `resync`: what direction B runs
+/// in place of the real resync.
+fn resync_checkout(resync: &str) -> tempfile::TempDir {
+    let dir = checkout("0.19.897", &["v0.19.895"]);
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("defaults/scripts")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("defaults/scripts/resync-installed.sh"), resync).unwrap();
+    std::fs::write(root.join("scripts/check-daemon-subcommand-versions.sh"), DETECTOR).unwrap();
+    dir
+}
+
+fn role_migration_report(reads: RoleReads, resync: &str) -> Report {
+    let repo = resync_checkout(resync);
+    let scratch = tempfile::tempdir().unwrap();
+    let daemon = role_lookup_daemon(scratch.path(), "0.19.895", reads, false);
+    run(&opts(repo.path(), "0.19.893", OldDaemon::Given(daemon))).unwrap()
+}
+
+#[test]
+fn a_floor_daemon_that_loses_the_migrated_role_fails_direction_b() {
+    let report = role_migration_report(RoleReads::LegacyOnly, MOVING_RESYNC);
+    assert_eq!(report.violations.len(), 2, "{:?}", report.violations);
+    for v in &report.violations {
+        assert!(v.starts_with(&format!("{ROLE_LABEL}: after the migration")), "{v}");
+    }
+    assert!(report.notes.iter().all(|n| !n.contains("custom role")), "{:?}", report.notes);
+}
+
+#[test]
+fn a_floor_daemon_that_keeps_the_migrated_role_passes_direction_b() {
+    let report = role_migration_report(RoleReads::Both, MOVING_RESYNC);
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.starts_with(&format!("{ROLE_LABEL}: the custom role"))),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn a_tree_that_ships_no_resync_probes_no_role_migration() {
+    let repo = checkout("0.19.893", &["v0.19.890", "v0.19.891"]);
+    let report = run(&opts(repo.path(), "0.19.893", OldDaemon::Absent)).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+    assert!(report.notes.iter().all(|n| !n.contains("custom role")), "{:?}", report.notes);
+}
