@@ -1129,6 +1129,144 @@ fn a_swept_step_attempt_mirrors_the_observed_step_end_and_runtime() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// #17194: a step-dispatched Champion worker carries the merge it records
+// ---------------------------------------------------------------------------
+
+/// A workspace with tracing enabled, as the other step-dispatch tests use.
+fn step_traced_root() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+    std::fs::write(
+        dir.path().join(".loom/config.json"),
+        r#"{"observability":{"enabled":true,"exporter":"otlp","endpoint":"http://127.0.0.1:4318"}}"#,
+    )
+    .unwrap();
+    dir
+}
+
+/// Point this process's ambient trace at `span`'s journal, as the step
+/// engine's launch environment does for the worker it spawns, until dropped.
+struct InheritedTrace {
+    traceparent: Option<std::ffi::OsString>,
+    context_file: Option<std::ffi::OsString>,
+}
+
+impl InheritedTrace {
+    fn of(span: &Span) -> Self {
+        let previous = Self {
+            traceparent: std::env::var_os(TRACEPARENT_ENV),
+            context_file: std::env::var_os(CONTEXT_FILE_ENV),
+        };
+        std::env::set_var(TRACEPARENT_ENV, span.context().traceparent());
+        std::env::set_var(CONTEXT_FILE_ENV, span.journal.path().with_extension("json"));
+        previous
+    }
+}
+
+impl Drop for InheritedTrace {
+    fn drop(&mut self) {
+        for (key, value) in [
+            (TRACEPARENT_ENV, &self.traceparent),
+            (CONTEXT_FILE_ENV, &self.context_file),
+        ] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// Open a step's root span, then ask for the launch attempt of a worker the
+/// step dispatched under `role`. The root outlives the borrowed trace.
+fn step_worker_attempt(execution: &str, role: &str) -> (tempfile::TempDir, Span, Option<Span>) {
+    let dir = step_traced_root();
+    let span = begin(
+        dir.path(),
+        execution,
+        SpanName::Sweep,
+        attributes(&[("loom.pr_number", "17194"), ("loom.sweep_id", execution)]),
+    )
+    .unwrap();
+    let attempt = {
+        let _inherited = InheritedTrace::of(&span);
+        worker_attempt(dir.path(), role)
+    };
+    (dir, span, attempt)
+}
+
+/// Only the roles a step dispatches under open a worker attempt. The merge
+/// step launches as `champion` (`StepRole::ChampionMerge.role_name()`); the
+/// `"merge"` a hand-kept literal once listed is a name no launcher sets.
+#[test]
+fn only_step_launch_roles_open_a_worker_attempt() {
+    for role in ["curator", "champion", "builder", "judge", "doctor"] {
+        assert!(step_launch_role(role), "{role}");
+    }
+    for role in ["merge", "guide", "hermit", "sweep-lifecycle", ""] {
+        assert!(!step_launch_role(role), "{role}");
+    }
+}
+
+/// The step engine dispatches its merge step as role `champion`. Its worker
+/// gets the `loom.phase` + `loom.role_attempt` pair every other step role
+/// gets, and the merge that worker verifies — `merge-exec`'s
+/// `record_forge_output` from a forge call under the worker's
+/// `loom.runtime.run` — closes on that attempt as `loom.output.merges`.
+/// Without the pair there is no `RoleAttempt` ancestor to fold into, so the
+/// merge was dropped: every `champion_merge` step merged unattributed.
+#[test]
+#[serial_test::serial] // `inherited_context` reads the process-global trace env
+fn a_champion_merge_step_attempt_carries_the_merge_its_worker_recorded() {
+    use crate::telemetry::trace::journal::forge_output::{ForgeOutput, MERGES};
+
+    let execution = "step-champion_merge-17194-1796637576";
+    let (dir, span, attempt) = step_worker_attempt(execution, "champion");
+    let attempt = attempt.expect("a champion_merge step's worker gets an attempt");
+    assert_eq!(span.journal.active().unwrap().len(), 3, "root, phase and attempt are all open");
+    let opened = &attempt.active.record.attributes;
+    assert_eq!(opened["loom.role"], "champion");
+    assert_eq!(opened["loom.phase"], "champion");
+    assert_eq!(opened["loom.pr_number"], "17194");
+    assert_eq!(opened["loom.sweep_id"], execution);
+
+    // What `merge-pr merge-exec` sees: a forge call under the worker's run span.
+    let run = attempt
+        .child(SpanName::RuntimeRun, TraceAttributes::new())
+        .unwrap();
+    assert!(span
+        .journal
+        .record_forge_output(run.context(), &ForgeOutput::Merged(17194))
+        .unwrap());
+
+    // The step's end was observed, so the swept attempt mirrors it (#14407).
+    finish_execution_observing(
+        dir.path(),
+        execution,
+        "success",
+        TraceAttributes::new(),
+        Some(&StepEndObserved {
+            result: "success".into(),
+            runtime: None,
+        }),
+    )
+    .unwrap();
+    let spans = drained_spans(&span.journal);
+    let closed = spans
+        .iter()
+        .find(|s| s.name == SpanName::RoleAttempt)
+        .unwrap();
+    assert_eq!(closed.attributes[MERGES], "17194");
+    assert_eq!(closed.attributes["loom.role"], "champion");
+    assert_eq!(closed.attributes["loom.result"], "success");
+
+    // A role no step dispatches still opens nothing under a step root.
+    let (_dir, span, attempt) = step_worker_attempt("step-guide-17194-1", "guide");
+    assert!(attempt.is_none(), "guide");
+    assert_eq!(span.journal.active().unwrap().len(), 1, "only the root");
+}
+
 /// Parallel builders share one orchestrator journal: each issue's checkpoint
 /// completes its own begun attempt. A re-dispatch supersedes the earlier begin
 /// with `worked` absent, and a done with no begin stays synthetic.
