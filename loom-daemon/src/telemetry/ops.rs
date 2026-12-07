@@ -398,6 +398,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.review_lane_park.ci",
     "loom.review_lane_park.holds",
     "loom.review_lane_park.action",
+    // `review_thrash.park` / `review_thrash.head` spans (#17167): a held PR's
+    // streak at the multi-reviewer thrash bound — its length, the reviewers
+    // blocking (the streak's blocked `(head, reviewer)` pairs on a park span,
+    // the reviewers blocking one head on a head span) and each reviewer's
+    // count (blocked heads over the streak; blocking verdicts at a head).
+    // A head's SHA rides the generic `loom.head_sha`.
+    "loom.review_thrash.heads",
+    "loom.review_thrash.index",
+    "loom.review_thrash.blocking",
+    "loom.review_thrash.judge",
+    "loom.review_thrash.ee_key",
+    "loom.review_thrash.market_key",
+    "loom.review_thrash.unattributed",
     // `loom.fleet_dispatch.call` spans (#12449 captain, #12450 worker): one
     // per call on each side — the side, host, endpoint, latency, HTTP status,
     // result, reason, server epoch and assignment id
