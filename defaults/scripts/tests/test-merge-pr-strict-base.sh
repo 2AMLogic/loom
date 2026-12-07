@@ -8,9 +8,9 @@
 # expected." -- even when every required check is green on that head. That
 # wording matched merge-pr.sh's required-check hold (exit 5), so Champion
 # re-queued, the next pass was refused the same way, and no role ever updated
-# the branch: every BEHIND PR on the 56 strict 2AMLogic chip repos stalled on
-# 2026-11-15 until an operator rolled strict back (2AMLogic/2am#7309,
-# 2AMLogic/sky130-gcedram#341).
+# the branch: every BEHIND PR on the 56 strict chip repositories of one fleet
+# stalled on 2026-11-15 until an operator rolled strict back (the incident
+# #17231 records).
 #
 # This suite exercises three layers, the same "extract from source" strategy
 # test-merge-pr-head-mismatch.sh uses, so it stays in lockstep with the script:
@@ -54,9 +54,9 @@ source "$SCRIPT_DIR/lib/assert.sh"
 source "$SCRIPT_DIR/lib/require-daemon-bin.sh"
 loom_test_require_daemon_bin "$HELPERS_DIR" "merge-pr"
 
-# The strict-base refusal as the 2AMLogic fleet incident recorded it
-# (sky130-gcedram#341, 2026-11-16): `gh api`'s status line, then the body's
-# message. The same fixture as loom-daemon/src/merge_pr/response/tests.rs.
+# The strict-base refusal as that incident recorded it (2026-11-16): `gh api`'s
+# status line, then the body's message. The same fixture as
+# loom-daemon/src/merge_pr/response/tests.rs.
 STRICT_REFUSAL=$'405 Repository rule violations found\n\n4 of 4 required status checks are expected.'
 PENDING_REFUSAL='Required status check "ci/unit" is expected.'
 GATED_SHA="aaaa1111bbbb2222cccc3333dddd4444eeee5555"
