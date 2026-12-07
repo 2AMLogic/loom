@@ -363,11 +363,17 @@ async fn start_proxy(upstream: &str) -> (std::net::SocketAddr, Registry, Placeho
 }
 
 fn post(placeholder: Option<&str>, host: &str) -> String {
+    post_for_model(placeholder, host, "x")
+}
+
+fn post_for_model(placeholder: Option<&str>, host: &str, model: &str) -> String {
+    let body = serde_json::json!({"model": model}).to_string();
     let auth = placeholder
         .map(|p| format!("authorization: Bearer {p}\r\n"))
         .unwrap_or_default();
     format!(
-        "POST /v1/messages HTTP/1.1\r\nhost: {host}\r\n{auth}content-type: application/json\r\ncontent-length: 13\r\n\r\n{{\"model\":\"x\"}}"
+        "POST /v1/messages HTTP/1.1\r\nhost: {host}\r\n{auth}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
     )
 }
 
@@ -912,10 +918,9 @@ fn active_mark(tmp: &std::path::Path, account: &str) -> Option<crate::api_keys_p
 }
 
 /// AC2: a 429 on a pool-selected launch bad-marks the account at the proxy
-/// immediately — no waiting for the child to exit — and a second 429 on the
-/// SAME launch does not mark it a second time.
+/// immediately, while the launch is still running.
 #[tokio::test]
-async fn a_429_bad_marks_the_pool_account_at_the_proxy_exactly_once() {
+async fn a_429_bad_marks_the_pool_account_at_the_proxy() {
     let tmp = tempfile::tempdir().unwrap();
     let (upstream_addr, _seen) = fake_upstream_with(
         429,
@@ -947,13 +952,6 @@ async fn a_429_bad_marks_the_pool_account_at_the_proxy_exactly_once() {
     }
     let mark = mark.expect("a 429 must bad-mark the pool account");
     assert!(mark.reason.contains("egress proxy"), "{}", mark.reason);
-
-    // A second 429 on the very same launch must not mark it again.
-    let response = raw_request(addr, &post(Some(placeholder.as_str()), &addr.to_string())).await;
-    assert!(response.starts_with("HTTP/1.1 429"), "{response}");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let mark_again = active_mark(tmp.path(), "acct-1").expect("still marked");
-    assert_eq!(mark, mark_again, "a second 429 on the same launch must not re-mark");
 }
 
 /// Drive one upstream refusal `body` through the proxy for a pool launch that
@@ -981,7 +979,11 @@ async fn proxy_mark_scopes_for(body: &'static str) -> (crate::api_keys_pool::Bad
     let listener = bound.into_tokio().unwrap();
     tokio::spawn(server::serve(listener, registry.clone()));
 
-    let response = raw_request(addr, &post(Some(placeholder.as_str()), &addr.to_string())).await;
+    let response = raw_request(
+        addr,
+        &post_for_model(Some(placeholder.as_str()), &addr.to_string(), "glm-5.3-flash"),
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 429"), "{response}");
 
     let root = tmp.path().join(".loom/api-keys");
@@ -1048,35 +1050,28 @@ async fn a_429_on_a_non_pool_launch_never_bad_marks_anything() {
     let response = raw_request(addr, &post(Some(placeholder.as_str()), &addr.to_string())).await;
     assert!(response.starts_with("HTTP/1.1 429"), "{response}");
     // `Record::pool_account()` is `None` for `registry_with`'s plain record,
-    // so `bad_mark_at_proxy` returns before claiming the launch's mark level:
+    // so `bad_mark_at_proxy` never records the refusal:
     // the launch's own usage line must still say it was never marked.
     let markers = registry.usage_markers();
     assert_eq!(markers.len(), 1, "{markers:?}");
     assert!(markers[0].contains("bad_marked=false"), "{}", markers[0]);
 }
 
-/// #8699 Judge follow-up: the per-launch guard only lets a strictly stronger
-/// signal through — a racing repeat at the same level marks once, a weaker
-/// one never re-marks, and a bare-429 `rate-limited` (60s) still escalates to
-/// a later `exhausted` (6h) instead of being swallowed by first-error-wins.
 #[test]
-fn the_per_launch_bad_mark_guard_only_escalates() {
-    let record = Record::new(
-        "launch-escalate",
-        "anthropic",
-        Upstream::parse("https://api.anthropic.com").unwrap(),
-        HeaderStyle::AuthorizationBearer,
-        "sk-fake-real-credential",
-    );
-    let rate_limited = crate::api_keys_pool::Classification::RateLimited.default_cooldown_secs();
-    let exhausted = crate::api_keys_pool::Classification::Exhausted.default_cooldown_secs();
-    assert!(rate_limited < exhausted, "{rate_limited:?} vs {exhausted:?}");
-    assert!(record.begin_bad_mark(rate_limited));
-    assert!(!record.begin_bad_mark(rate_limited), "same level marks once");
-    assert!(record.begin_bad_mark(exhausted), "a stronger signal escalates");
-    assert!(!record.begin_bad_mark(rate_limited), "a weaker signal never re-marks");
-    assert!(!record.begin_bad_mark(exhausted));
-    assert!(record.usage_marker().contains("bad_marked=true"));
+fn usage_marker_keeps_the_latest_refusal_for_the_launchs_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = pool_attributed_record(tmp.path(), "https://api.anthropic.com", "acct-log")
+        .with_pool_account(site(tmp.path()), "acct-log", Some("model-a".to_string()));
+    record.note_bad_mark(Some("model-a"), 100);
+    record.note_bad_mark(Some("model-b"), 150);
+    record.note_bad_mark(Some("model-a"), 90);
+    assert!(record
+        .usage_marker()
+        .contains("bad_marked=true bad_marked_at=100"));
+    record.note_bad_mark(None, 120);
+    assert!(record
+        .usage_marker()
+        .contains("bad_marked=true bad_marked_at=120"));
 }
 
 /// #8699 AC3, extending the #8674 redaction test: the new usage counters and

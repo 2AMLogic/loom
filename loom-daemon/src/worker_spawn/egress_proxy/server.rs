@@ -46,14 +46,9 @@
 //! [`crate::api_keys_pool::ingest`] uses post-hoc on a whole launch log — plus
 //! a plain HTTP 429 check ([`classify_response`]). A hit bad-marks the
 //! account immediately, here, rather than waiting for the child to exit and a
-//! log to be read: [`Record::begin_bad_mark`] guards a launch from being
-//! marked twice at the same strength by a racing pair of 429s, and both
-//! writers go through the never-shorten half of
-//! [`crate::api_keys_pool::bad_marks`] (`escalate_bad_for_class` and
-//! `escalate_bad_until_for_class`), which
-//! skips a mark an active one already covers and never shortens a horizon —
-//! so the exit-code-driven path neither duplicates the proxy's mark nor
-//! downgrades a stronger one.
+//! log to be read. Both writers use the mark store's locked comparison of
+//! evidence for the same account and scope, so duplicate evidence does not
+//! rewrite a mark and a weaker signal cannot shorten a stronger hold.
 //!
 //! # Recovery, and the fleet (#16597)
 //!
@@ -71,6 +66,7 @@
 use super::observe;
 use super::registry::{Record, Refusal, Registry, CREDENTIAL_HEADERS};
 use super::rotation::{self, ControlRefusal, RotateRequest};
+use crate::api_keys_pool::bad_marks::normalize_model_class;
 use crate::api_keys_pool::classify::{self, Classification};
 use crate::api_keys_pool::fleet::{self, Delivery};
 use crate::http1_frame::{self, FrameError, Head, MissingLength};
@@ -374,6 +370,13 @@ async fn forward(
         Ok(method) => method,
         Err(_) => return write_status(stream, 405, "method not allowed").await,
     };
+    let model = record
+        .pool_account()
+        .and_then(|_| reqwest::Url::parse(&url).ok())
+        .and_then(|url| {
+            let path = url.path().strip_prefix(record.upstream.base_path())?;
+            generation_model(&head.method, path, &body)
+        });
     let mut request = client.request(method, &url);
     for (name, value) in &head.headers {
         if HOP_BY_HOP.contains(&name.as_str()) || CREDENTIAL_HEADERS.contains(&name.as_str()) {
@@ -479,10 +482,17 @@ async fn forward(
         if let Some((context, observation)) = &error_observation {
             observe::publish(context, &record.provider, &record.launch_id, observation);
         }
-        if let Some(classification) = classification {
-            bad_mark_at_proxy(record.clone(), classification, reset_text, answered_at).await;
+        if let (Some(classification), Some(model)) = (classification, model) {
+            bad_mark_at_proxy(record.clone(), classification, reset_text, answered_at, &model)
+                .await;
         }
         return replied;
+    }
+
+    // Weigh each admission before relaying it: a harness can exit as soon
+    // as it receives this response, and a second success may never arrive.
+    if let Some(model) = model {
+        recover_at_proxy(record.clone(), model, answered_at).await;
     }
 
     // Passive tee (#11300): fed the same chunks the relay writes, never
@@ -537,26 +547,33 @@ async fn forward(
         let observation = tap.finish(status.as_u16(), None);
         observe::publish(context, &record.provider, &record.launch_id, &observation);
     }
-    // Reply first, release second (#16597): the client already has its whole
-    // response, and a launch on a pool account weighs this success against
-    // the pool's automatic marks only now.
-    if record.pool_account().is_some() && admits_work(head) && record.recovery_due() {
-        recover_at_proxy(record.clone(), answered_at).await;
-    }
     streamed
 }
 
-/// Whether a 2xx to `head` is the provider **admitting work** against the
-/// account's allowance (#16597): a generation request, as opposed to a
-/// metadata read (`GET /v1/models`) or a free token count, which succeed on an
-/// account whose quota is spent and so prove nothing about it.
-fn admits_work(head: &Head) -> bool {
-    if !head.method.eq_ignore_ascii_case("POST") {
-        return false;
+/// The actual model of a generation request. Metadata, token counts and
+/// other operations can use different allowances even for the same model.
+fn generation_model(method: &str, path: &str, body: &[u8]) -> Option<String> {
+    if !method.eq_ignore_ascii_case("POST") {
+        return None;
     }
-    let path = path_and_query(head);
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    !path.trim_end_matches('/').ends_with("/count_tokens")
+    let path = path.trim_end_matches('/');
+    if let Some((_, resource)) = path.rsplit_once("/models/") {
+        let (model, action) = resource.rsplit_once(':')?;
+        if !model.contains('/') && matches!(action, "generateContent" | "streamGenerateContent") {
+            return normalize_model_class(model);
+        }
+        return None;
+    }
+    let endpoint = path.strip_prefix("/v1").unwrap_or(path);
+    if !matches!(endpoint, "/messages" | "/chat/completions" | "/completions" | "/responses") {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct GenerationRequest {
+        model: String,
+    }
+    let request: GenerationRequest = serde_json::from_slice(body).ok()?;
+    normalize_model_class(&request.model)
 }
 
 /// Buffer up to `cap` bytes of `response`'s body. Only ever called on an
@@ -665,10 +682,8 @@ fn reset_evidence(
 
 /// Bad-mark this launch's pool account at the proxy (#8699 AC2), the moment a
 /// 429/quota-exhausted response is seen — never waiting for the child to
-/// exit. A no-op when the launch's credential was not pool-selected
-/// ([`Record::pool_account`] is `None`), and — via
-/// [`Record::begin_bad_mark`] — for every request on the same launch that is
-/// not strictly stronger than one already marked.
+/// exit. Only a pool-selected credential produces a mark. The store checks
+/// every observation against the current mark and any releases for its scope.
 ///
 /// `observed_at` is when the provider gave this answer. It is what the mark
 /// is ordered by: against a release of its scope, should this host have let
@@ -692,6 +707,7 @@ async fn bad_mark_at_proxy(
     classification: Classification,
     reset_text: String,
     observed_at: u64,
+    model: &str,
 ) {
     use crate::api_keys_pool::{reset, MarkWrite};
     let (Some(site), Some(account)) =
@@ -704,10 +720,10 @@ async fn bad_mark_at_proxy(
     }
     let provider = record.provider.clone();
     let launch_id = record.launch_id.clone();
-    // #15572: a weekly/monthly exhaustion is the account's, not this launch's
-    // class — mark it account-wide (`None`). Same decision as the log ingest.
-    let model_class = classify::mark_scope_class(classification, &reset_text, record.model_class())
-        .map(str::to_string);
+    // #15572: a weekly/monthly exhaustion is account-wide. A class refusal
+    // stays with the model the request actually used.
+    let model_class =
+        classify::mark_scope_class(classification, &reset_text, Some(model)).map(str::to_string);
     let (marked_provider, marked_account) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
         // The window is read from the host's limits file merged with the
@@ -722,10 +738,7 @@ async fn bad_mark_at_proxy(
         else {
             return Ok::<Option<MarkWrite>, String>(None);
         };
-        if !record.begin_bad_mark(Some(cooldown)) {
-            return Ok(None);
-        }
-        record.note_bad_mark(observed_at);
+        record.note_bad_mark(model_class.as_deref(), observed_at);
         // The deadline is measured from the answer, as the log ingest's is.
         let written = crate::api_keys_pool::bad_marks::escalate_bad_until_for_class(
             &site.root,
@@ -786,13 +799,8 @@ async fn bad_mark_at_proxy(
 /// good — stamped [`forward`]'s `answered_at`, before the body streamed. What
 /// it releases is [`crate::api_keys_pool::fleet::recovered`]'s: the automatic
 /// marks of this account, on this class or account-wide, that were seen
-/// strictly before it. An operator's hold is never touched, and neither is a
-/// mark seen at or after it: a request the provider took before it refused a
-/// later one proves nothing about that refusal, and stays armed for the next
-/// success. A launch whose proxy marked nothing is looked at no more than once
-/// per [`super::registry::RECOVERY_CHECK_GAP`] ([`Record::recovery_due`]).
-async fn recover_at_proxy(record: Record, observed_at: u64) {
-    use crate::api_keys_pool::ReleaseOutcome;
+/// strictly before it. An operator's hold and any newer refusal still stand.
+async fn recover_at_proxy(record: Record, model: String, observed_at: u64) {
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_string))
     else {
@@ -800,23 +808,13 @@ async fn recover_at_proxy(record: Record, observed_at: u64) {
     };
     let provider = record.provider.clone();
     let launch_id = record.launch_id.clone();
-    let model_class = record.model_class().map(str::to_string);
     let (marked, key) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        fleet::recovered(&site, &marked, &key, model_class.as_deref(), observed_at)
+        fleet::recovered(&site, &marked, &key, Some(&model), observed_at)
     })
     .await;
     match outcome {
-        // Nothing left to release on this account, or another writer got
-        // there first: the next success needs no early look.
-        // The marks this launch wrote are gone, so its next refusal — even of
-        // the same strength — is a new fact and must mark and publish again.
-        Ok(Ok(ReleaseOutcome::Cleared(_) | ReleaseOutcome::Unmarked)) => {
-            record.rearm_bad_mark(observed_at);
-        }
-        // The mark is newer than this success. It stays armed, so the next
-        // one is weighed at once rather than after the gap.
-        Ok(Ok(ReleaseOutcome::Outlived)) => record.await_recovery(),
+        Ok(Ok(_)) => {}
         Ok(Err(error)) => {
             log::warn!(
                 "egress-proxy: could not release {provider}/{account} launch={launch_id}: \
@@ -891,24 +889,28 @@ mod reset_evidence_tests {
 }
 
 #[cfg(test)]
-mod admits_work_tests {
+mod generation_model_tests {
     use super::*;
 
-    fn head(method: &str, target: &str) -> Head {
-        Head {
-            method: method.to_string(),
-            target: target.to_string(),
-            headers: Vec::new(),
-        }
-    }
-
-    /// #16597: only a generation request is the provider admitting work.
     #[test]
-    fn only_a_generation_request_proves_the_allowance_back() {
-        assert!(admits_work(&head("POST", "/v1/messages")));
-        assert!(admits_work(&head("post", "/v1/chat/completions?x=1")));
-        assert!(!admits_work(&head("GET", "/v1/models")));
-        assert!(!admits_work(&head("POST", "/v1/messages/count_tokens")));
-        assert!(!admits_work(&head("POST", "/v1/messages/count_tokens?beta=1")));
+    fn generation_evidence_requires_a_supported_operation_and_uses_its_model() {
+        let body = br#"{"model":"GLM-5.3-Flash#high","messages":[]}"#;
+        for endpoint in ["/v1/messages", "/chat/completions", "/v1/responses"] {
+            assert_eq!(generation_model("POST", endpoint, body).as_deref(), Some("glm-5.3-flash"));
+        }
+        for action in ["generateContent", "streamGenerateContent"] {
+            let path = format!("/v1beta/models/gemini-3.5-flash:{action}");
+            assert_eq!(generation_model("POST", &path, body).as_deref(), Some("gemini-3.5-flash"));
+        }
+        for (method, path) in [
+            ("GET", "/v1/models"),
+            ("POST", "/v1/messages/count_tokens"),
+            ("POST", "/v1beta/models/gemini-3.5-flash:countTokens"),
+            ("POST", "/v1/embeddings"),
+            ("POST", "/v1/batches/responses"),
+        ] {
+            assert_eq!(generation_model(method, path, body), None, "{method} {path}");
+        }
+        assert_eq!(generation_model("POST", "/v1/messages", b"{}"), None);
     }
 }

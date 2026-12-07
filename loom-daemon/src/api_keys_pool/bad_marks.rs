@@ -487,12 +487,11 @@ impl Writer {
 /// [`mark_bad_for_class`] for **automatic** signals (the egress proxy and the
 /// launch-log ingest, #8699): it never shortens a horizon.
 ///
-/// Skips the write only when an active mark on the same account already
-/// covers the requested scope (account-wide, or the same class) and either
-/// resets at or after `now + cooldown_secs` (or has no reset at all), or is a
-/// **duplicate** of the requested signal: written with a cooldown at least as
-/// long as `cooldown_secs`, and still holding at least three quarters of it
-/// (#9847, see `duplicate_covers`). A weaker existing mark — e.g. the
+/// Compares the deadline and the latest observation against the active mark
+/// for the same account and scope. For a replay of the same observation or
+/// an operator hold, a prior cooldown of at least this strength with at least
+/// three quarters of the requested cooldown left also covers it (#9847).
+/// A weaker existing mark — e.g. the
 /// proxy's 60s `rate-limited` from a bare 429 — is replaced by a stronger one
 /// (a 6h `exhausted`), and a weaker mark arriving after a stronger one never
 /// downgrades it. The check runs under the same lock as
@@ -644,7 +643,7 @@ fn write_mark(
     // here, under the write's own lock, so the release and this write cannot
     // pass each other. An operator's mark is not evidence and is never
     // weighed: it is their call, whatever the host has since seen.
-    let observed_at = match writer {
+    let mut observed_at = match writer {
         Writer::Operator => None,
         Writer::Automatic { observed_at } => {
             // A releases file that cannot be read lets nothing go, like every
@@ -663,57 +662,33 @@ fn write_mark(
             Some(observed_at)
         }
     };
-    if writer.never_shortens() {
-        let covering = marks
-            .iter()
-            .filter(|m| {
-                m.name == name
-                    && m.is_active_at(now)
-                    // Account-wide covers every class; otherwise only the
-                    // same class covers (a class mark never covers an
-                    // account-wide request).
-                    && (m.model_class.is_none() || m.model_class == model_class)
-                    && match (m.resets_at, wanted.map(|w| w - now)) {
-                        (None, _) => true,
-                        (Some(_), None) => false,
-                        (Some(have), Some(want)) => {
-                            have >= now.saturating_add(want) || duplicate_covers(m, have, want, now)
-                        }
-                    }
-            })
-            .max_by_key(|m| m.resets_at.unwrap_or(u64::MAX));
-        if let Some(existing) = covering {
-            let (covering_name, covering_class, covering_resets) =
-                (existing.name.clone(), existing.model_class.clone(), existing.resets_at);
-            // #16597: a refusal an active mark already covers still happened,
-            // and a recovery is weighed against the latest one. Without the
-            // newest instant on the mark, a success seen between the two
-            // refusals would clear a key the later refusal had held.
-            if let Some(seen) = observed_at {
-                if let Some(mark) = marks.iter_mut().find(|m| {
-                    m.name == covering_name
-                        && m.model_class == covering_class
-                        && m.resets_at == covering_resets
-                        && m.observed_at.is_some_and(|have| have < seen)
-                }) {
-                    mark.observed_at = Some(seen);
-                    let refreshed = mark.clone();
+    if let Some(seen) = observed_at {
+        if let Some(existing) = marks.iter_mut().find(|mark| {
+            mark.name == name && mark.model_class == model_class && mark.is_active_at(now)
+        }) {
+            // A broader hold may hide this class for selection, but it has
+            // its own deadline and can recover independently.
+            let covers_deadline = match (existing.resets_at, wanted) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(have), Some(want)) => {
+                    have >= want
+                        || (existing.observed_at.is_none_or(|previous| seen == previous)
+                            && duplicate_covers(existing, have, want - now, now))
+                }
+            };
+            if covers_deadline {
+                if existing.observed_at.is_some_and(|previous| previous < seen) {
+                    existing.observed_at = Some(seen);
+                    let refreshed = existing.clone();
                     write_marks(root, provider, &marks)?;
-                    // Written: the newer instant is news the fleet orders by.
                     return Ok(MarkWrite::Written(refreshed));
                 }
+                return Ok(MarkWrite::AlreadyCovered(existing.clone()));
             }
-            return Ok(MarkWrite::AlreadyCovered(
-                marks
-                    .iter()
-                    .find(|m| {
-                        m.name == covering_name
-                            && m.model_class == covering_class
-                            && m.resets_at == covering_resets
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| unreachable!("the covering mark is in the list")),
-            ));
+            // Delayed evidence can extend the deadline without moving the
+            // observation back past a success that preceded a newer refusal.
+            observed_at = Some(existing.observed_at.unwrap_or(seen).max(seen));
         }
     }
     // An automatic mark that replaces an active operator hold keeps it, so the

@@ -513,16 +513,14 @@ pub fn recovered(
             );
             announce_recovery(site, provider, account, class.as_deref(), observed_at);
         }
-        // Nothing here to release: the failure may be only another host's,
-        // which no one else can prove over. That host reads this recovery back
-        // ([`reconcile`]) — but only if it is published, so look at what the
-        // fleet holds before deciding it is not news.
-        ReleaseOutcome::Unmarked => {
+        // A peer can hold older evidence, including when a newer local
+        // refusal survives this success. The captain orders each recovery
+        // against the existing failure for that scope.
+        ReleaseOutcome::Unmarked | ReleaseOutcome::Outlived => {
             if peer_failure_proven_over(site, provider, account, class.as_deref(), observed_at) {
                 announce_recovery(site, provider, account, class.as_deref(), observed_at);
             }
         }
-        ReleaseOutcome::Outlived => {}
     }
     Ok(outcome)
 }

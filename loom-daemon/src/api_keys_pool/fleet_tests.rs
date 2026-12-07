@@ -655,6 +655,42 @@ fn a_delayed_recovery_cannot_clear_a_newer_failure() {
     assert_eq!(a.active("alpha", Some(CLASS)), Some(newer));
 }
 
+#[test]
+fn a_newer_local_class_refusal_does_not_hide_an_older_peer_account_hold() {
+    let captain = TestCaptain::start();
+    let a = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let b = Host::fleet(&captain, B, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+
+    let account_mark = bad_marks::escalate_bad_until_for_class(
+        &a.site.root,
+        PROVIDER,
+        "alpha",
+        "exhausted",
+        T0 + 3600,
+        None,
+        T0,
+    )
+    .unwrap();
+    let bad_marks::MarkWrite::Written(account_mark) = account_mark else {
+        panic!("expected an account-wide failure");
+    };
+    publish_mark(&a.site, PROVIDER, &account_mark, Classification::Exhausted, Delivery::Awaited);
+
+    clock.set(T0 + 20);
+    captain.set(T0 + 20);
+    ingested(&b, "alpha", T0 + 20);
+    captain.reported(2);
+    assert_eq!(
+        recovered(&b.site, PROVIDER, "alpha", Some(CLASS), T0 + 10),
+        Ok(ReleaseOutcome::Outlived),
+    );
+    captain.reported(3);
+    assert_eq!(a.chosen(Some(OTHER_CLASS)), "alpha");
+    assert_eq!(a.chosen(Some(CLASS)), "beta");
+    assert_eq!(b.chosen(Some(CLASS)), "beta");
+}
+
 // ---------------------------------------------------------------------------
 // #16597 acceptance criterion 3: failure modes, and what stays the host's own.
 // ---------------------------------------------------------------------------

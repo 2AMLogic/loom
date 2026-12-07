@@ -28,7 +28,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use crate::api_keys_pool::fleet::Site;
 
@@ -154,6 +153,11 @@ impl Upstream {
             format!("/{target}")
         };
         format!("{}://{}{}{target}", self.scheme, self.authority(), self.base_path)
+    }
+
+    /// Path prefix fixed by the profile for each proxied request.
+    pub(super) fn base_path(&self) -> &str {
+        &self.base_path
     }
 
     /// Is `requested` (an authority a request named for itself, via an
@@ -285,33 +289,14 @@ pub struct Record {
     /// link (#16597): what a mark, a release or a publication about this
     /// launch's key speaks for, resolved by the selection itself.
     site: Option<Site>,
-    /// Model class a mark is scoped to (#8424 item 3), normalized the same
-    /// way `ingest::ingest_launch_log` does — so a proxy-side mark and a later
-    /// exit-code-driven mark land on the very same `(account, class)` pair and
-    /// the latter's no-downgrade check (see `api_keys_pool::ingest`) finds
-    /// it instead of writing a second one.
+    /// The launch's configured model class, used only to match class-scoped
+    /// refusals to the launch-log evidence that can replay them.
     model_class: Option<String>,
-    /// The longest cooldown (seconds; `0` = never marked) this launch has
-    /// bad-marked at the proxy. Shared across every clone of this record (one
-    /// per request), so a repeat 429 on the same launch — however many
-    /// requests race it — bad-marks at most once per *strength*, and only
-    /// ever escalates (60s rate-limited → 6h exhausted), never re-marks at
-    /// the same or a weaker level (#8699 AC2).
-    bad_marked: Arc<AtomicU64>,
-    /// When this launch's proxy last raised that level (#16597): the instant
-    /// the provider refused a request, `0` until it does. It rides the usage
-    /// marker into the launch log, so the exit-time ingest can order its own
-    /// evidence by when the refusal really happened.
+    /// Whether the proxy tried to mark any refusal on this launch.
+    bad_marked: Arc<AtomicBool>,
+    /// The latest mark attempt relevant to exit-time ingest, or zero. The
+    /// launch usage marker carries the provider's answer time into that pass.
     bad_marked_at: Arc<AtomicU64>,
-    /// Set when this launch bad-marked, and cleared once a later successful
-    /// request has been weighed against it (#16597). A 2xx that arrives with
-    /// it set is checked for recovery at once; the launch's other successes
-    /// are checked no more often than [`RECOVERY_CHECK_GAP`].
-    marked_since_success: Arc<AtomicBool>,
-    /// When this launch last looked for a recovery. The selection that chose
-    /// the account stands in for the first look — it just proved the account
-    /// unheld — so the first is no earlier than a gap after the launch began.
-    recovery_checked: Arc<Mutex<Instant>>,
     /// Shared with every clone of this record so a per-request tally lands in
     /// the one instance the launch owns.
     usage: Arc<Mutex<Usage>>,
@@ -353,7 +338,7 @@ impl std::fmt::Debug for Record {
             .field("open", &self.open)
             .field("pool_account", &self.pool_account)
             .field("model_class", &self.model_class)
-            .field("bad_marked", &(self.bad_marked.load(Ordering::Relaxed) > 0))
+            .field("bad_marked", &self.bad_marked.load(Ordering::Relaxed))
             .field("usage", &usage)
             .field("account", &self.account)
             .field("generation", &self.generation)
@@ -381,10 +366,8 @@ impl Record {
             pool_account: None,
             site: None,
             model_class: None,
-            bad_marked: Arc::new(AtomicU64::new(0)),
+            bad_marked: Arc::new(AtomicBool::new(false)),
             bad_marked_at: Arc::new(AtomicU64::new(0)),
-            marked_since_success: Arc::new(AtomicBool::new(false)),
-            recovery_checked: Arc::new(Mutex::new(Instant::now())),
             usage: Arc::new(Mutex::new(Usage::default())),
             account: None,
             generation: 0,
@@ -446,76 +429,13 @@ impl Record {
         self.site.as_ref()
     }
 
-    /// The model class a mark should be scoped to, when the launch named one.
-    #[must_use]
-    pub fn model_class(&self) -> Option<&str> {
-        self.model_class.as_deref()
-    }
-
-    /// Atomically raises this launch's bad-mark level to `cooldown_secs`
-    /// (`None` = unbounded), returning `true` only when that is strictly
-    /// stronger than anything this launch has already marked. A repeat 429
-    /// at the same or a weaker level — concurrent or sequential — sees
-    /// `false` and does nothing, so a racing pair marks once (#8699 AC2);
-    /// a later, stronger signal (a quota exhaustion after a bare 429) still
-    /// escalates rather than being dropped.
-    pub fn begin_bad_mark(&self, cooldown_secs: Option<u64>) -> bool {
-        let level = cooldown_secs.unwrap_or(u64::MAX).max(1);
-        self.bad_marked.fetch_max(level, Ordering::SeqCst) < level
-    }
-
-    /// Note that this launch bad-marked at `observed_at` — the instant the
-    /// provider refused a request (#16597). Called once per successful
-    /// [`Self::begin_bad_mark`], so the instant kept is the latest
-    /// escalation's.
-    pub(super) fn note_bad_mark(&self, observed_at: u64) {
-        self.bad_marked_at.store(observed_at, Ordering::SeqCst);
-        self.marked_since_success.store(true, Ordering::SeqCst);
-    }
-
-    /// Forget the strength this launch has marked, once a success seen at
-    /// `released_at` has let its marks go (#16597): a refusal of the same
-    /// strength afterwards is new evidence, not a repeat. A refusal seen at
-    /// or after the success is left standing.
-    pub(super) fn rearm_bad_mark(&self, released_at: u64) {
-        if self.bad_marked_at.load(Ordering::SeqCst) < released_at {
-            self.bad_marked.store(0, Ordering::SeqCst);
+    /// Keep the refusal's instant even if marking completed out of order.
+    /// Exit-time ingest uses this when it processes the same launch's log.
+    pub(super) fn note_bad_mark(&self, model_class: Option<&str>, observed_at: u64) {
+        self.bad_marked.store(true, Ordering::SeqCst);
+        if model_class.is_none() || model_class == self.model_class.as_deref() {
+            self.bad_marked_at.fetch_max(observed_at, Ordering::SeqCst);
         }
-    }
-
-    /// When this launch's proxy last bad-marked (#16597); `0` if it never did.
-    #[must_use]
-    pub fn bad_marked_at(&self) -> u64 {
-        self.bad_marked_at.load(Ordering::SeqCst)
-    }
-
-    /// Whether this launch's next successful request should be weighed
-    /// against the pool's automatic marks (#16597).
-    ///
-    /// True when the launch bad-marked since its last such weighing — the
-    /// harness's retry of the very refusal it marked is the commonest
-    /// recovery — and otherwise no more than once per [`RECOVERY_CHECK_GAP`],
-    /// when another launch on this host may have marked or released the same
-    /// key in the meantime.
-    pub(super) fn recovery_due(&self) -> bool {
-        if self.marked_since_success.swap(false, Ordering::SeqCst) {
-            return true;
-        }
-        let mut checked = self
-            .recovery_checked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if checked.elapsed() < RECOVERY_CHECK_GAP {
-            return false;
-        }
-        *checked = Instant::now();
-        true
-    }
-
-    /// Arm [`Self::recovery_due`] again: a weighing found the launch's mark
-    /// still newer than the success, so the next success must be weighed too.
-    pub(super) fn await_recovery(&self) {
-        self.marked_since_success.store(true, Ordering::SeqCst);
     }
 
     /// Add one request/response pair's byte counts to this launch's running
@@ -554,6 +474,7 @@ impl Record {
     #[must_use]
     pub fn usage_marker(&self) -> String {
         let usage = self.usage();
+        let bad_marked_at = self.bad_marked_at.load(Ordering::SeqCst);
         let mut line = format!(
             "{USAGE_MARKER_PREFIX}launch={} provider={} account={} request_bytes={} \
              response_bytes={} bad_marked={} bad_marked_at={}",
@@ -564,8 +485,8 @@ impl Record {
                 .map_or_else(|| "none".to_string(), marker_value),
             usage.request_bytes,
             usage.response_bytes,
-            self.bad_marked.load(Ordering::SeqCst) > 0,
-            self.bad_marked_at()
+            self.bad_marked.load(Ordering::SeqCst),
+            bad_marked_at,
         );
         for (name, value) in &usage.headers {
             line.push_str(&format!(" {}={}", marker_value(name), marker_value(value)));
@@ -573,13 +494,6 @@ impl Record {
         line
     }
 }
-
-/// How long a launch that bad-marked nothing waits between two looks for a
-/// recovery of its account (#16597). A look is one small read; the gap only
-/// bounds how long a launch may go without noticing that another launch on
-/// this host marked, or released, the key it is running on. The launch's own
-/// refusal is always weighed at once ([`Record::recovery_due`]).
-pub(super) const RECOVERY_CHECK_GAP: Duration = Duration::from_secs(60);
 
 /// Prefix of the per-launch usage line [`Record::usage_marker`] renders.
 /// `api_keys_pool::classify` drops lines carrying it before classifying a
@@ -748,30 +662,5 @@ impl Registry {
 
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Record>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-#[cfg(test)]
-mod rearm_tests {
-    use super::*;
-
-    /// #16597: after a recovery the launch's next refusal of the same strength
-    /// marks again; one seen at or after the success stays counted.
-    #[test]
-    fn a_recovery_rearms_the_launchs_bad_mark_level_unless_the_refusal_is_newer() {
-        let record = Record::new(
-            "launch-16597",
-            "claude",
-            Upstream::parse("https://api.anthropic.com").unwrap(),
-            HeaderStyle::AuthorizationBearer,
-            "key",
-        );
-        assert!(record.begin_bad_mark(Some(60)));
-        record.note_bad_mark(100);
-        assert!(!record.begin_bad_mark(Some(60)));
-        record.rearm_bad_mark(100);
-        assert!(!record.begin_bad_mark(Some(60)), "a refusal at the success's instant stands");
-        record.rearm_bad_mark(101);
-        assert!(record.begin_bad_mark(Some(60)));
     }
 }

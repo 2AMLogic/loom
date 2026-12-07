@@ -519,14 +519,17 @@ host, and an account of the same name in one is a different key.
 
 Three rules, each the local pool's own. A fleet failure holds as a mark would
 — an account-wide one for every class, a class-scoped one for its class —
-until its reset. A **recovery** releases: when a host's egress proxy sees the
-provider admit a request on a marked key, the automatic marks that admission
-proves over are dropped on that host and one recovery per scope it speaks for
-is published, and every host that reads it drops its own matching marks, the
-one that wrote them included. The evidence is the admission itself, so a
-request the provider took *before* refusing a later one proves nothing, and
-older evidence always loses: a stale launch log re-read after a release
-cannot bring its mark back, and a replayed report keeps its original place.
+until its reset. The egress proxy uses the model in the generation request
+to scope the provider's answer. Metadata and token-count responses leave
+generation marks alone. When the provider admits a generation request on a
+marked key, the proxy clears the matching older automatic marks on its host.
+It also publishes one recovery per applicable scope when the hold came from
+another host. Every host that reads it drops its own matching older marks.
+The proxy weighs the admission before forwarding the response, so it can
+report a recovery even on the launch's final request. A later refusal on the
+same launch can hold the key again. A stale launch log re-read after a release
+cannot bring its mark back, and delayed evidence cannot move the timestamp of
+a newer refusal backward.
 Manual holds (`mark-bad`), disabled accounts and the per-host concurrency cap
 are the host's own — the fleet neither releases nor outranks them. `unblock`
 on the host that marked lets that host launch again ahead of its own older

@@ -721,3 +721,58 @@ fn a_covered_refusal_keeps_the_latest_instant_it_was_seen() {
     );
     assert_eq!(read_marks(root, "zai").unwrap().len(), 1);
 }
+
+#[test]
+fn a_class_refusal_under_an_account_hold_has_independent_evidence() {
+    let clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    let account = automatic(root, "alpha", None, T0);
+
+    clock.set(T0 + 20);
+    let class = escalate_bad_until_for_class(
+        root,
+        "zai",
+        "alpha",
+        "rate-limited",
+        T0 + 80,
+        Some("model-a"),
+        T0 + 20,
+    )
+    .unwrap();
+    let MarkWrite::Written(class) = class else {
+        panic!("expected a distinct class mark, got {class:?}");
+    };
+    assert_eq!(class.model_class.as_deref(), Some("model-a"));
+    assert_eq!(class.resets_at, Some(T0 + 80));
+    assert_eq!(class.observed_at, Some(T0 + 20));
+    assert_eq!(
+        release_for_class(root, "zai", "alpha", Some("model-b"), T0 + 10),
+        Ok(ReleaseOutcome::Cleared(vec![account])),
+    );
+    assert_eq!(active_for(root, "zai", "alpha", Some("model-a"), T0 + 20), Some(class));
+    assert!(active_for(root, "zai", "alpha", Some("model-b"), T0 + 20).is_none());
+}
+
+#[test]
+fn a_delayed_longer_refusal_preserves_the_newer_observation() {
+    let _clock = test_clock::pin(T0 + 20);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    let class = Some("model-a");
+    escalate_bad_until_for_class(root, "zai", "alpha", "rate-limited", T0 + 80, class, T0 + 20)
+        .unwrap();
+    let MarkWrite::Written(merged) =
+        escalate_bad_until_for_class(root, "zai", "alpha", "exhausted", T0 + 3600, class, T0)
+            .unwrap()
+    else {
+        panic!("expected the longer deadline to extend the hold");
+    };
+    assert_eq!(merged.resets_at, Some(T0 + 3600));
+    assert_eq!(merged.observed_at, Some(T0 + 20));
+    assert_eq!(
+        release_for_class(root, "zai", "alpha", class, T0 + 10),
+        Ok(ReleaseOutcome::Outlived)
+    );
+    assert_eq!(active_for(root, "zai", "alpha", class, T0 + 20), Some(merged));
+}

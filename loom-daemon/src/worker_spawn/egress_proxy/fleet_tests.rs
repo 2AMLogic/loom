@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const PROVIDER: &str = "zai";
 const ENV: &str = "ZAI_API_KEY";
@@ -157,11 +157,22 @@ async fn start_proxy(
 }
 
 async fn send(addr: std::net::SocketAddr, placeholder: &str) -> String {
+    send_request(addr, placeholder, "/v1/messages", CLASS).await
+}
+
+async fn send_request(
+    addr: std::net::SocketAddr,
+    placeholder: &str,
+    path: &str,
+    model: &str,
+) -> String {
+    let body = json!({"model": model}).to_string();
     super::tests::raw_request(
         addr,
         &format!(
-            "POST /v1/messages HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {placeholder}\r\n\
-             content-type: application/json\r\ncontent-length: 13\r\n\r\n{{\"model\":\"x\"}}"
+            "POST {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {placeholder}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
         ),
     )
     .await
@@ -174,22 +185,20 @@ async fn past(second: u64) {
     }
 }
 
-/// Read one request off `stream`, up to its 13-byte body.
+/// Read a client's complete request so the fake upstream can reply.
 async fn read_request(stream: &mut tokio::net::TcpStream) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let Ok(read) = stream.read(&mut chunk).await else {
-            return;
-        };
-        if read == 0 {
-            return;
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        if String::from_utf8_lossy(&buf).contains("{\"model\":\"x\"}") {
-            return;
-        }
-    }
+    use crate::http1_frame::{self, Head, MissingLength};
+
+    let (head, leftover) = http1_frame::read_head(stream, 4096).await.unwrap();
+    http1_frame::read_body(
+        stream,
+        &Head::parse(&head).unwrap(),
+        leftover,
+        4096,
+        MissingLength::Empty,
+    )
+    .await
+    .unwrap();
 }
 
 /// A fake provider on loopback that answers each request with the next
@@ -464,4 +473,95 @@ async fn a_request_admitted_before_the_refusal_releases_nothing() {
     assert_eq!(reports[1]["observations"][0]["kind"], "recovered");
     assert!(active(&a, "alpha", Some(CLASS)).is_none());
     assert_eq!(chosen(&b, Some(CLASS)), "alpha");
+}
+
+#[tokio::test]
+async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again() {
+    let captain = TestCaptain::start();
+    let (_a, a) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (_b, b) = host(&captain, "host-b", &["alpha", "beta"]);
+    let failing = scripted_upstream(vec![(429, RATE_LIMITED)]).await;
+    let succeeding = scripted_upstream(vec![(200, OK)]).await;
+    let (a_addr, a_token) = start_proxy(&a, &failing, "alpha", Some(CLASS)).await;
+    let (b_addr, b_token) = start_proxy(&b, &succeeding, "alpha", Some(CLASS)).await;
+
+    assert!(send(a_addr, a_token.as_str())
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let first = captain.reported(1)[0]["observations"][0]["observed_at"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(chosen(&b, Some(CLASS)), "beta");
+
+    past(first).await;
+    assert!(send(b_addr, b_token.as_str())
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let recovered = &captain.reported(2)[1]["observations"][0];
+    assert_eq!(recovered["kind"], "recovered");
+    assert_eq!(chosen(&a, Some(CLASS)), "alpha");
+
+    past(recovered["observed_at"].as_u64().unwrap()).await;
+    assert!(send(a_addr, a_token.as_str())
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let reports = captain.reported(3);
+    assert_eq!(reports[2]["observations"][0]["kind"], "rate_limited");
+    assert_eq!(chosen(&b, Some(CLASS)), "beta");
+
+    let third = reports[2]["observations"][0]["observed_at"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(reports[2]["observations"][0]["resets_at"], third + 60);
+    past(third).await;
+    bad_marks::unmark(&a.root, PROVIDER, "alpha").unwrap();
+    past(now()).await;
+    assert!(send(a_addr, a_token.as_str())
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let reports = captain.reported(4);
+    assert_eq!(reports[3]["observations"][0]["kind"], "rate_limited");
+    assert_eq!(chosen(&b, Some(CLASS)), "beta");
+}
+
+#[tokio::test]
+async fn a_generation_response_only_marks_or_releases_its_own_model() {
+    let captain = TestCaptain::start();
+    let (_a, a) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (_b, b) = host(&captain, "host-b", &["alpha", "beta"]);
+    let upstream =
+        scripted_upstream(vec![(429, RATE_LIMITED), (429, RATE_LIMITED), (200, OK)]).await;
+    let (addr, token) = start_proxy(&a, &upstream, "alpha", Some("configured-model")).await;
+    let generate = "/v1beta/models/gemini-3.5-flash:streamGenerateContent";
+
+    let count = "/v1beta/models/gemini-3.5-flash:countTokens";
+    assert!(send_request(addr, token.as_str(), count, "ignored-model")
+        .await
+        .starts_with("HTTP/1.1 429"));
+
+    assert!(send_request(addr, token.as_str(), generate, "ignored-model")
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let first = &captain.reported(1)[0]["observations"][0];
+    assert_eq!(first["model_class"], "gemini-3.5-flash");
+    past(first["observed_at"].as_u64().unwrap()).await;
+    assert_eq!(chosen(&b, Some("gemini-3.5-flash")), "beta");
+    assert_eq!(chosen(&b, Some("configured-model")), "alpha");
+
+    for (path, model) in [
+        (count, "gemini-3.5-flash"),
+        ("/v1/chat/completions", "another-model"),
+    ] {
+        assert!(send_request(addr, token.as_str(), path, model)
+            .await
+            .starts_with("HTTP/1.1 200"));
+        assert_eq!(chosen(&a, Some("gemini-3.5-flash")), "beta");
+        assert_eq!(captain.reports().len(), 1);
+    }
+
+    assert!(send_request(addr, token.as_str(), generate, "ignored-model")
+        .await
+        .starts_with("HTTP/1.1 200"));
+    captain.reported(2);
+    assert_eq!(chosen(&b, Some("gemini-3.5-flash")), "alpha");
 }

@@ -234,14 +234,14 @@ fn a_rate_limited_log_never_downgrades_a_stronger_exhausted_mark() {
     assert_eq!(active(tmp.path(), "alpha", Some("glm-5.3-flash")).unwrap(), strong);
 }
 
-/// An account-wide mark covers a class-scoped request, but a class-scoped
-/// mark never covers an account-wide one (it does not block other classes).
+/// Account-wide and class-scoped evidence have independent deadlines and
+/// recoveries even when a broader hold already blocks the account.
 #[test]
 fn escalate_respects_mark_scope() {
     let tmp = workspace(&["alpha"]);
     let root = pool_root(tmp.path());
-    let wide = bad_marks::mark_bad(&root, PROVIDER, "alpha", "wide", Some(6 * 3600)).unwrap();
-    let covered = bad_marks::escalate_bad_for_class(
+    bad_marks::mark_bad(&root, PROVIDER, "alpha", "wide", Some(6 * 3600)).unwrap();
+    let written = bad_marks::escalate_bad_for_class(
         &root,
         PROVIDER,
         "alpha",
@@ -251,7 +251,7 @@ fn escalate_respects_mark_scope() {
         bad_marks::epoch_now(),
     )
     .unwrap();
-    assert_eq!(covered, bad_marks::MarkWrite::AlreadyCovered(wide));
+    assert!(matches!(written, bad_marks::MarkWrite::Written(_)), "{written:?}");
 
     let tmp = workspace(&["alpha"]);
     let root = pool_root(tmp.path());
