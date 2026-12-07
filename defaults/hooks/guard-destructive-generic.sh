@@ -12069,10 +12069,10 @@ function rw_target(j, rw,   op) {
 # gtamp_word_end(T, n, from) -- the index in T[] of the LAST byte of the shell
 # word that starts at T[from] (T[] is one token split into bytes, n its
 # length): the byte before the first unquoted, unescaped `(`, `)`, `<`, `>`
-# or backtick. A backslash outside single quotes escapes the next byte; an
+# or `&`, and the closing backtick of an enclosing substitution. A backslash outside single quotes escapes the next byte; an
 # unterminated quote runs to the end of the token. from > n answers n, which
 # makes the word empty.
-function gtamp_word_end(T, n, from,   q, c, in_s, in_d, esc, SQ, DQ) {
+function gtamp_word_end(T, n, from,   q, k, c, in_s, in_d, esc, SQ, DQ) {
     SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
     in_s = 0; in_d = 0; esc = 0
     for (q = from; q <= n; q++) {
@@ -12083,7 +12083,20 @@ function gtamp_word_end(T, n, from,   q, c, in_s, in_d, esc, SQ, DQ) {
         if (in_d) { if (c == DQ) in_d = 0; continue }
         if (c == SQ) { in_s = 1; continue }
         if (c == DQ) { in_d = 1; continue }
-        if (c == "(" || c == ")" || c == "<" || c == ">" || c == "`") return q - 1
+        if (c == "`") {
+            # An opening backtick starts a command substitution that is PART of
+            # the word (`sample`x`` is one word); only a backtick with no
+            # partner later in the token closes an enclosing substitution.
+            for (k = q + 1; k <= n; k++) {
+                if (T[k] == "\\") { k++; continue }
+                if (T[k] == "`") break
+            }
+            if (k > n) return q - 1
+            q = k
+            continue
+        }
+        # `&` is a shell metacharacter: it ends the word (`2>&1&>/dev/null`).
+        if (c == "(" || c == ")" || c == "<" || c == ">" || c == "&") return q - 1
     }
     return n
 }
@@ -12102,6 +12115,7 @@ function gtamp_unq(word,   n, i, c, d, out, in_s, in_d, SQ, DQ) {
             d = substr(word, i + 1, 1)
             if (!in_d || d == "$" || d == "`" || d == DQ || d == "\\") { out = out d; i++; continue }
         }
+        if (c == "$" && !in_d && i < n && (substr(word, i + 1, 1) == SQ || substr(word, i + 1, 1) == DQ)) continue
         if (c == SQ && !in_d) { in_s = 1; continue }
         if (c == DQ) { in_d = !in_d; continue }
         out = out c
@@ -12117,10 +12131,13 @@ function gtamp_unq(word,   n, i, c, d, out, in_s, in_d, SQ, DQ) {
 # (zsh 5.9 creates files named `1`, `2` and `-`), so it is a target like any
 # other. An empty word writes nothing either (bash: "ambiguous redirect").
 function gtamp_judge(cwd, word, kind,   r, w) {
+    # Quote removal happens ONCE, on the original word: resolve_var_q() has
+    # already peeled an outer pair of double quotes, so unquoting its result
+    # would read literal punctuation inside that pair as shell syntax.
     r = resolve_var_q(word)
-    w = gtamp_unq(r)
+    w = gtamp_unq(word)
     if (w == "") return
-    if (kind != 2 && (w == "-" || w ~ /^[0-9]+$/)) return
+    if (kind != 2 && (w == "-" || w ~ /^[0-9]+$/ || r == "-" || r ~ /^[0-9]+$/)) return
     if (!GT_MARK) print cwd SEP r
 }
 # gtamp_nextok(j) -- the token after j when it can be the operand of an

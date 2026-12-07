@@ -2688,6 +2688,23 @@ assert_allow "write-confinement (#16846 control): CWD=main checkout, 'ls >&\\2' 
     'ls >&\2' "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16846 control): CWD=main checkout, 'ls >&\\-' (backslash-quoted close) allows" \
     'ls >&\-' "$WT_REPO_LINKED"
+# Review round: quote removal happens once, with the original quote context.
+# Inside double quotes `'1'` and `\1` are literal filenames (bash writes them).
+assert_deny "write-confinement (#16846): CWD=main checkout, 'git status 2>&\"'1'\"' (literal quotes inside double quotes) denies" \
+    'git status 2>&"'"'1'"'"' "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'git status 2>&\"\\1\"' (literal backslash inside double quotes) denies" \
+    'git status 2>&"\1"' "$WT_REPO_LINKED"
+# An ANSI-C-quoted digit is a descriptor (bash and zsh exit 0, no file).
+assert_allow "write-confinement (#16846): CWD=main checkout, 'git status --short 2>&\$'1'' (ANSI-C digit) allows" \
+    'git status --short 2>&$'"'1'" "$WT_REPO_LINKED"
+# An opening backtick is part of the operand: `sample`echo x`` is the word samplex.
+assert_deny "write-confinement (#16846): CWD=main checkout, 'git status >&sample\`echo x\`' (dynamic operand) denies" \
+    'git status >&sample`echo x`' "$WT_REPO_LINKED"
+# Adjacent combined redirect after a dup: `&` ends the descriptor word.
+assert_allow "write-confinement (#16846): CWD=main checkout, 'git status --short 2>&1&>/dev/null' allows" \
+    'git status --short 2>&1&>/dev/null' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846): CWD=main checkout, 'git status --short 2>&1&>>/dev/null' allows" \
+    'git status --short 2>&1&>>/dev/null' "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'exec 3>&1; ls 2>&3' allows" \
     "exec 3>&1; ls 2>&3" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'exec 3>&1 1>&2 2>&3; ls' (the fd-swap idiom) allows" \
