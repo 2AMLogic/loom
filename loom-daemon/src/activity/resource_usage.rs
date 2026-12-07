@@ -233,13 +233,15 @@ impl ModelPricing {
     /// tokens. An API LIST-price estimate, not billed cost; long-context and
     /// Batch/Flex/Fast tiers are not modelled.
     ///
-    /// The `gpt-6.2-astra` row was verified on **2026-11-20** (Issue #14741).
-    /// Its published 30-minute write price supplies the default estimate in
-    /// both legacy write fields. The 12-hour write tier is not modelled.
+    /// The `gpt-6.2-astra` row was verified on **2026-11-20** (Issue #14741),
+    /// and `gpt-6.2-sol` on **2026-12-06**. Their published 30-minute write
+    /// prices supply the default estimate in both legacy write fields. The
+    /// 12-hour write tier is not modelled.
     ///
     /// | Row | Input | Output | Cache read | Cache write |
     /// |---|---|---|---|---|
     /// | `gpt-6.2-astra` | 0.008 | 0.04 | 0.0004 | 0.01 |
+    /// | `gpt-6.2-sol` | 0.002 | 0.01 | 0.0001 | 0.0025 |
     /// | `gpt-6.1-sol` | 0.002 | 0.01 | 0.0001 | 0.0025 |
     /// | `gpt-6-astra` | 0.01 | 0.05 | 0.001 | 0.0125 |
     /// | `gpt-6-sol` | 0.002 | 0.01 | 0.0002 | 0.0025 |
@@ -268,7 +270,7 @@ impl ModelPricing {
     /// | `glm-5.3-flash` | 0.00015 | 0.0005 | 0.00003 | *(= input)* |
     /// | `gemini-3.5-flash` / `gemini-3.6-flash` | 0.00075 | 0.00375 | 0.000075 | *(= input)* |
     /// | `gemini-4-carbon` | 0.004 | 0.02 | 0.0002 | *(= input)* |
-    /// | `gemini-4-neon` | 0.003 | 0.015 | 0.00015 | *(= input)* |
+    /// | `gemini-4-neon` and its thinking levels (#16165) | 0.003 | 0.015 | 0.00015 | *(= input)* |
     ///
     /// # Matching
     ///
@@ -424,6 +426,9 @@ impl ModelPricing {
         if m.contains("gpt-6.2-astra") {
             return Some(Self::openai(0.008, 0.04, 0.000_4, 0.01));
         }
+        if m.contains("gpt-6.2-sol") {
+            return Some(Self::openai(0.002, 0.01, 0.000_1, 0.002_5));
+        }
         if m.contains("gpt-6.1-sol") {
             return Some(Self::openai(0.002, 0.01, 0.000_1, 0.002_5));
         }
@@ -443,8 +448,9 @@ impl ModelPricing {
         // `gemini-3.5-flash` of `gemini-3.5-flash-lite`, so a substring row
         // hands a near-miss the nearest listed rate (#14842's curator
         // reproduced exactly that with the deployed v0.20.8 parser). Only the
-        // bare id and the shipped provider-qualified spellings match; any
-        // other variant stays unpriced — deliberately NO family catch-all,
+        // bare id, the shipped provider-qualified spellings and — for
+        // `gemini-4-neon` — its thinking-level spellings match; any other
+        // variant stays unpriced — deliberately NO family catch-all,
         // for the same reason the gpt-6 block has none. The shipped asset
         // expresses the same exactness through alias-selected `#` rows (see
         // defaults/pricing.json notes) because the deployed parser cannot
@@ -484,7 +490,23 @@ impl ModelPricing {
         if ["gemini-4-carbon", "google/gemini-4-carbon"].contains(&m) {
             return Some(Self::glm_gemini(0.004, 0.02, 0.000_2));
         }
-        if ["gemini-4-neon", "google/gemini-4-neon"].contains(&m) {
+        // `gemini-4-neon-low/-medium/-high/-xhigh` are the thinking LEVELS of
+        // that one SKU (#16165): the `agy` CLI records the level it resolved
+        // (#15474), and Google publishes one Standard price for all of them.
+        if [
+            "gemini-4-neon",
+            "google/gemini-4-neon",
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
+        ]
+        .contains(&m)
+        {
             return Some(Self::glm_gemini(0.003, 0.015, 0.000_15));
         }
 
@@ -863,6 +885,9 @@ mod tests {
         "gpt-6.2-astra",
         "openai/gpt-6.2-astra",
         "codex/gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "openai/gpt-6.2-sol",
+        "codex/gpt-6.2-sol",
         "gpt-6.1-sol",
         "gpt-6-astra",
         "gpt-6-sol",
@@ -872,9 +897,12 @@ mod tests {
 
     /// Z.AI GLM and Google Gemini ids (Issue #14842): the bundled profile
     /// models, their provider-qualified OpenCode/Pi spellings, and the
-    /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route. These rows
-    /// match EXACTLY (see the lookup block), so every spelling has to be
-    /// listed; a near-miss staying unpriced is covered by
+    /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route — plus, since
+    /// #16165, the `agy` effort spellings of `gemini-4-neon` (`-low`,
+    /// `-medium`, `-high`, `-xhigh`: thinking levels of that one SKU, so they
+    /// share its row and rate). These rows match EXACTLY (see the lookup
+    /// block), so every spelling has to be listed; a near-miss staying
+    /// unpriced is covered by
     /// `glm_and_gemini_rows_carry_their_published_rates_on_both_cards`.
     const GLM_GEMINI_MODEL_IDS: &[&str] = &[
         "glm-5.3",
@@ -891,6 +919,14 @@ mod tests {
         "google/gemini-4-carbon",
         "gemini-4-neon",
         "google/gemini-4-neon",
+        "gemini-4-neon-low",
+        "google/gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "google/gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "google/gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "google/gemini-4-neon-xhigh",
     ];
 
     #[test]
@@ -906,6 +942,18 @@ mod tests {
         assert!((sol6.cache_read_cost_per_1k - 0.000_2).abs() < f64::EPSILON);
         // An unrecognized gpt-6 variant is deliberately unpriced.
         assert!(ModelPricing::lookup("gpt-6-nova").is_none());
+    }
+
+    #[test]
+    fn gpt_6_2_sol_pricing_uses_its_own_short_context_rates() {
+        for id in ["gpt-6.2-sol", "openai/gpt-6.2-sol", "codex/gpt-6.2-sol"] {
+            let pricing = ModelPricing::lookup(id).unwrap();
+            assert!((pricing.input_cost_per_1k - 0.002).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.output_cost_per_1k - 0.01).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_read_cost_per_1k - 0.000_1).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_write_cost_per_1k - 0.002_5).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_write_1h_cost_per_1k - 0.002_5).abs() < f64::EPSILON, "{id}");
+        }
     }
 
     #[test]
@@ -982,6 +1030,8 @@ mod tests {
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
+            "google/gemini-4-neon-foo",
         ] {
             assert!(ModelPricing::lookup(id).is_none(), "{id} must stay unpriced (compiled)");
             assert!(card.lookup(id).is_none(), "{id} must stay unpriced (asset)");
@@ -1569,6 +1619,7 @@ mod tests {
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
             "gemini-3.5-flash-lite",
+            "gemini-4-neon-medium-lite",
         ]) {
             let from_asset = ModelPricing::for_model_with(Some(&card), id);
             let from_compiled = ModelPricing::for_model_with(None, id);
