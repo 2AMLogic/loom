@@ -255,6 +255,69 @@ cp /tmp/a $GLUE_WT_FILE
 EOF" "$GLUE_DIR"
 
 # -------------------------------------------------------------------------
+# (4b) LITERAL angle brackets in a command word are not operators. Only an
+#      unquoted, unescaped `<`/`>` ends the word, so these basenames survive
+#      and a non-shell executable stays inert data (judge finding 1, #17145).
+assert_allow "write-confinement (#17121): '\"reports>archive\"/reader <<EOF' (quoted '>' in a directory) keeps basename 'reader' -> allow" \
+    "\"reports>archive\"/reader <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): ''reports<archive'/reader <<EOF' (single-quoted '<' in a directory) keeps basename 'reader' -> allow" \
+    "'reports<archive'/reader <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): 'reports\\>archive/reader <<EOF' (escaped '>' in a directory) keeps basename 'reader' -> allow" \
+    "reports\\>archive/reader <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): '\"bash>report\" <<EOF' (a quoted '>' makes it an ordinary executable name, not bash) -> allow" \
+    "\"bash>report\" <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+deny_confined "write-confinement (#17121): '\"bash\">x <<EOF' (a real operator after the closing quote) still denies" \
+    "\"bash\">x <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+# -------------------------------------------------------------------------
+# (4c) A standalone redirect consumes its operand: spacing preserves the
+#      verdict (judge finding 2, #17145). `> bash cat` runs cat, writing a
+#      file named bash, exactly as `>bash cat` does.
+assert_allow "write-confinement (#17121): '> bash cat <<EOF' (spaced operand is a file name, command is cat) -> allow" \
+    "> bash cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): '>bash cat <<EOF' (glued twin of the spaced form) -> allow" \
+    ">bash cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): 'cat &> bash <<EOF' (spaced operand after the command) -> allow" \
+    "cat &> bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): 'sudo > x cat <<EOF' (spaced redirect after a wrapper) -> allow" \
+    "sudo > bash cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+deny_confined "write-confinement (#17121): '> x bash <<EOF' (operand consumed, the next word is the shell) denies" \
+    "> x bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+deny_confined "write-confinement (#17121): 'sudo > x bash <<EOF' (spaced redirect after a wrapper, then the shell) denies" \
+    "sudo > x bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+# -------------------------------------------------------------------------
 # (5) A STRUCTURED interpreter's word is cut the same way. `python3>/dev/null`
 #     read as `null` before -- an ordinary inert sink -- so its body skipped
 #     the write-marker check (#16442) altogether. It is `python3` now, and a

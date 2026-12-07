@@ -4109,7 +4109,7 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 # exists to fix (that bug was found when an agent could not file the report
 # about it). So the default for a resolvable-but-unknown command word stays
 # "mask", and only unresolvable words fail closed.
-function _interp_basename(tok,   base, SQ, DQ) {
+function _interp_basename(tok,   base, SQ, DQ, inq, n, k, c) {
     # Reduce a (possibly quoted, backslash-escaped, path-qualified) command
     # word to its basename: quotes and backslashes removed, then the text
     # after the last `/`. `/bin/bash` -> `bash`, `./bash` -> `bash`,
@@ -4139,14 +4139,38 @@ function _interp_basename(tok,   base, SQ, DQ) {
     # one (`"" <<EOF`).
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
-    base = tok
-    sub(/[<>].*$/, "", base)
-    gsub(SQ, "", base)
-    gsub(DQ, "", base)
-    gsub(/\\/, "", base)
+    # Walk the word once, tracking quote and escape state: quotes and
+    # backslashes are dropped, a `<`/`>` that is quoted or backslash-escaped
+    # is a LITERAL character of the word (`"reports>archive"/reader` is the
+    # command `reader`), and only an unquoted, unescaped one ends it.
+    base = ""
+    inq = ""
+    n = length(tok)
+    for (k = 1; k <= n; k++) {
+        c = substr(tok, k, 1)
+        if (inq == SQ) {
+            if (c == SQ) inq = ""; else base = base c
+        } else if (c == "\\") {
+            k++
+            if (k <= n) base = base substr(tok, k, 1)
+        } else if (inq == DQ) {
+            if (c == DQ) inq = ""; else base = base c
+        } else if (c == SQ || c == DQ) {
+            inq = c
+        } else if (c == "<" || c == ">") {
+            break
+        } else {
+            base = base c
+        }
+    }
     sub(/^.*\//, "", base)
     return base
 }
+# A redirection token: optional IO number, then an operator (#17121).
+function _is_redir(tok) { return tok ~ /^[0-9]*[<>]/ }
+# A BARE operator (`>`, `2>>`, `<<`, `&>`-less forms): its operand is the NEXT
+# token, which is a file/delimiter, never a command word.
+function _redir_bare(tok) { return tok ~ /^[0-9]*(>>?|>&|<&|<>|>\||<<<|<<-?|<)$/ }
 function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
@@ -4173,7 +4197,11 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # A redirection written AHEAD of the word is stepped over here and
         # in (2) below (#17121): it cuts to no word (_interp_basename()), and
         # the command word is the one after it -- `>x bash <<EOF` is bash.
-        while (j <= m && (toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[<>]/)) j++
+        while (j <= m) {
+            if (_is_redir(toks[j])) { j += _redir_bare(toks[j]) ? 2 : 1; continue }
+            if (toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+            break
+        }
         # (2) Strip leading wrapper commands that do not change what runs,
         # each followed by its own -flags, `VAR=value` assignments and
         # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
@@ -4183,7 +4211,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # A redirection between a wrapper and its command (`sudo >x bash`)
         # is stepped over here as in (1).
         while (j <= m) {
-            if (toks[j] ~ /^[<>]/) { j++; continue }
+            if (_is_redir(toks[j])) { j += _redir_bare(toks[j]) ? 2 : 1; continue }
             base = _interp_basename(toks[j])
             if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
                 j++
