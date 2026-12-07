@@ -919,6 +919,81 @@ assert_deny "#6394 case 5: '#'-looking line still inside an open quote from a pr
 assert_deny "#6394 case 6: '#'-prefixed line inside a heredoc body still denies (heredoc-conservative)" \
     "$(printf "cat <<'EOF'\n# aws s3 rb mentioned inside a heredoc body\nEOF")"
 
+# 7-13. #17076: an apostrophe in a TRAILING comment used to flip this pass's
+#    quote state. bash starts a comment at any `#` that begins a word --
+#    after a blank, or directly after `;` `&` `|` `(` `<` `>` -- and reads no
+#    quote in it. This pass scanned that text for quotes anyway, so the `'`
+#    of `# it's fine` on line 1 opened a phantom span, line 2's real `'`
+#    closed it, and the `#x'; <phrase>` line -- LIVE for bash, checked by
+#    running the same text with `echo` in place of the phrase -- was dropped
+#    as a "whole-line comment" together with its command. ALLOW on main
+#    before the fix; every deny row below flipped with it. Fixture is a
+#    linked `.loom-managed` worktree (the issue's own), the canonical
+#    builder cwd.
+WT17076_REPO=$(make_wt_repo_linked)
+WT17076_DIR="$WT17076_REPO/.loom/worktrees/issue-1"
+
+# 7. The issue's reproduction: a catastrophic-tier deny, naming the pattern.
+assert_deny_reason_matches "#17076 case 7: apostrophe in a trailing comment; live '#x'; <docker prune> line after a real quote denies (catastrophic tier)" \
+    "$(printf 'echo hi # it'"'"'s fine\necho '"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" \
+    "dangerous pattern: $_DPRUNE" "$WT17076_DIR"
+
+# 8. The issue's three controls keep denying: no apostrophe, no trailing
+#    comment, and a balanced pair of double quotes in the trailing comment.
+assert_deny "#17076 case 8a: control -- 'it is fine' (no apostrophe) still denies" \
+    "$(printf 'echo hi # it is fine\necho '"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 8b: control -- no trailing comment at all still denies" \
+    "$(printf 'echo '"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 8c: control -- balanced double quotes in the trailing comment still deny" \
+    "$(printf 'echo hi # say "hi"\necho "\n#x"; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+
+# 9. The mirror image: a REAL whole-line comment after a trailing comment
+#    that carries an apostrophe allows -- bash runs nothing there. This
+#    denied on main before the fix.
+assert_allow "#17076 case 9: real whole-line comment after an apostrophe trailing comment allows" \
+    "$(printf 'echo hi # it'"'"'s fine\n# %s mentioned here only' "$_DPRUNE")" "$WT17076_DIR"
+
+# 10. The same trigger at every other position bash starts a comment.
+assert_deny "#17076 case 10a: apostrophe in a comment directly after ';' denies" \
+    "$(printf 'echo hi;# it'"'"'s fine\necho '"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 10b: apostrophe in a comment directly after '&' denies" \
+    "$(printf 'echo hi &# it'"'"'s fine\necho '"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 10c: apostrophe in a comment directly after '|' denies" \
+    "$(printf 'echo hi |# it'"'"'s fine\necho '"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 10d: apostrophe in a comment directly after '(' denies" \
+    "$(printf '( # it'"'"'s fine\necho '"'"'\n#x'"'"'; %s -f )' "$_DPRUNE")" "$WT17076_DIR"
+
+# 11. A `#` that is NOT a comment start stays word text, so its quotes are
+#    still read: a mid-word apostrophe opens a real span for bash and the
+#    `#x` line stays live.
+assert_deny "#17076 case 11: mid-word '#' is not a comment; the apostrophe after it is a real quote, the '#x' line still denies" \
+    "$(printf 'echo b#'"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+
+# 12. A separator that is itself backslash-escaped does not end a word for
+#    bash (`\ #` is one word), so the `#` after it stays word text here too.
+assert_deny "#17076 case 12: backslash-escaped blank before '#' keeps it word text; the '#x' line still denies" \
+    "$(printf 'echo hi \\ #'"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+#    With an EVEN number of backslashes the blank is a real separator, the
+#    `#` a real comment, and bash runs nothing on the `#x` line: allowed.
+assert_allow "#17076 case 12b: even backslashes then a blank: a real comment, the '#x' line runs nothing and allows" \
+    "$(printf 'echo hi \\\\ #'"'"'\n#x'"'"'; %s -f' "$_DPRUNE")" "$WT17076_DIR"
+
+# 13. Shapes this pass does not model fail CLOSED for the whole buffer
+#     (contract #4): `)#`, `${`, and an extglob `(`. Nothing is masked, so
+#     the live `#x` line stays visible and denies. The accepted cost is the
+#     last row: a documented whole-line comment in such a buffer is not
+#     masked either.
+assert_deny "#17076 case 13a: '#' after the ')' closing '\$(...)' is word text for bash; buffer untouched, '#x' line denies" \
+    "$(printf "echo \$(true)#'\n#x'; %s -f" "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 13b: '#' after a plain ')' is a comment for bash; buffer untouched, '#x' line denies" \
+    "$(printf "(:)#it's fine\necho '\n#x'; %s -f" "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 13c: '#' inside a '\${...}' expansion; buffer untouched, '#x' line denies" \
+    "$(printf "echo \${x:-a #'\n#x'; %s -f}" "$_DPRUNE")" "$WT17076_DIR"
+assert_deny "#17076 case 13d (accepted over-deny): a whole-line comment quoting a phrase in a buffer that also carries '\${' is not masked and denies" \
+    "$(printf "echo \${VAR}\n# %s mentioned here only" "$_DPRUNE")" "$WT17076_DIR"
+
+rm -rf "$WT17076_REPO"
+
 echo ""
 
 # =========================================================================

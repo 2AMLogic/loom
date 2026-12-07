@@ -8465,10 +8465,12 @@ mask_catastrophic_forloop_wordlist() {
 #      first non-whitespace character on that physical line. A TRAILING
 #      comment on a line that also carries real command text (e.g.
 #      `aws s3 rb bucket  # decommission`) is deliberately left untouched —
-#      unlike mask_comment(), which strips those too — because there is no
-#      way to redact the trailing span without touching the command text
-#      immediately before it on the same line; scoping to whole-line-only
-#      keeps the safety argument for this tier simple and obviously correct.
+#      its TEXT, that is; contract #4 covers a trailing comment's quote
+#      characters — unlike mask_comment(), which strips those too — because
+#      there is no way to redact the trailing span without touching the
+#      command text immediately before it on the same line; scoping to
+#      whole-line-only keeps the safety argument for this tier simple and
+#      obviously correct.
 #      KNOWN ACCEPTED GAP, same posture as every other approximation in this
 #      file: a whole-line comment that additionally quotes a catastrophic
 #      phrase as a TRAILING comment on a real command's own line is not
@@ -8490,11 +8492,63 @@ mask_catastrophic_forloop_wordlist() {
 #      further below: a `#`-looking line inside an interpreter-fed heredoc
 #      body (`bash <<EOF ... EOF`) stays fully visible and still denies,
 #      exactly like a plain (non-interpreter) heredoc body line does today.
+#   4. COMMENT-START-ACCURATE (#17076): an unquoted `#` that does NOT begin
+#      its line is not automatically ordinary word text. bash starts a
+#      comment at a `#` that begins a WORD: at line start, or directly after
+#      an unquoted separator -- a blank, a newline, or an operator character
+#      (`;`, `&`, `|`, `(`, `<`, `>`). To bash the text after that `#` runs
+#      to the newline and contains no quote at all. This pass used to scan it
+#      for quotes anyway, so the apostrophe of an ordinary trailing comment
+#      (`echo hi # it's fine`) opened a phantom single-quoted span; the next
+#      line's real `'` closed it; and at the `#`-led line after THAT this pass
+#      was unquoted while bash was still inside a quote, so that line --
+#      `#x'; docker system prune -f` -- was dropped as a whole-line comment
+#      together with the live command after its real closing quote. A `#`
+#      that begins a word after a separator now starts a comment here too:
+#      the rest of the line is copied through unchanged (contract #1 -- a
+#      catastrophic phrase in a trailing comment still denies) but is no
+#      longer scanned for quotes, so the quote state carried into the next
+#      line is bash's. A separator that is itself backslash-escaped (an odd
+#      run of backslashes right before it: `\ #`, `\;#`) does not end a word
+#      for bash, so the `#` after it stays ordinary word text here as well.
+#      Three shapes are NOT modelled: there bash's answer depends on context
+#      this pass does not track, and guessing "comment" would hide a real
+#      quote. Each fails closed for the WHOLE buffer exactly like `<<`
+#      (contract #3), which can only ever deny more:
+#        * `${`       -- inside a `${...}` expansion a `#` after a blank is
+#                        word text at word level (`${x:-a #'` opens a real
+#                        quote) but a comment inside a nested `$(...)`;
+#        * `)#`       -- after a plain `)` (`( : )#`) it begins a comment;
+#                        after the `)` that closes `$(...)` / `$((...))` /
+#                        `<(...)` it is word text;
+#        * `(?#` etc. -- with extglob on, a `(` directly after `? * + @ !`
+#                        opens a pattern, not a subshell, so the `#` after
+#                        it is word text.
+#      Every position above was measured, not assumed, on bash 5.2.21: each
+#      two-line shape was run and the question was whether the text after
+#      the `#`-led line executes.
 mask_catastrophic_comment_lines() {
     printf '%s' "$1" | awk '
+    # True when the character at POS has an odd number of backslashes right
+    # before it, i.e. bash takes that character ESCAPED -- so a separator
+    # there does not end a word and the "#" after it is word text (#17076).
+    function escaped_at(pos,   k, cnt) {
+        k = pos - 1
+        cnt = 0
+        while (k >= 1 && substr(s, k, 1) == "\\") { cnt++; k-- }
+        return (cnt % 2)
+    }
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
+        # An unquoted "#" directly after one of these begins a comment for
+        # bash (#17076, contract #4). ")" is deliberately NOT listed: after a
+        # plain ")" it begins a comment, after the ")" closing "$(...)" it is
+        # word text -- that shape fails closed below instead.
+        SEP = " \t;&|(<>"
+        # extglob operators: a "(" directly after one of these opens a
+        # PATTERN, not a subshell, so a "#" after that "(" is word text.
+        EXT = "?*+@!"
         buf = ""
     }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
@@ -8511,6 +8565,7 @@ mask_catastrophic_comment_lines() {
             i = 1
             mode = 0      # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
             atline = 1    # true at buffer start and right after an unquoted \n
+            failclosed = 0
             while (i <= n) {
                 c = substr(s, i, 1)
                 if (mode == 0) {
@@ -8518,12 +8573,31 @@ mask_catastrophic_comment_lines() {
                     if (c == DQ) { mode = 2; out = out c; atline = 0; i++; continue }
                     if (c == "\n") { out = out c; atline = 1; i++; continue }
                     if ((c == " " || c == "\t") && atline) { out = out c; i++; continue }
-                    if (c == "#" && atline) {
-                        # Whole-line comment: drop through to (but not
-                        # including) the terminating newline, mirroring the
-                        # deletion style mask_comment() uses above.
-                        while (i <= n && substr(s, i, 1) != "\n") i++
-                        continue
+                    # "${...}": whether a "#" inside it is a comment or word
+                    # text depends on nesting this pass does not model -- fail
+                    # closed for the whole buffer (contract #4).
+                    if (c == "$" && substr(s, i + 1, 1) == "{") { failclosed = 1; break }
+                    if (c == "#") {
+                        if (atline) {
+                            # Whole-line comment: drop through to (but not
+                            # including) the terminating newline, mirroring the
+                            # deletion style mask_comment() uses above.
+                            while (i <= n && substr(s, i, 1) != "\n") i++
+                            continue
+                        }
+                        p = substr(s, i - 1, 1)
+                        # ")" then "#", or an extglob "(" then "#": comment or
+                        # word text depending on context -- fail closed.
+                        if (p == ")" || (p == "(" && i >= 3 && index(EXT, substr(s, i - 2, 1)) != 0)) {
+                            failclosed = 1; break
+                        }
+                        if (index(SEP, p) != 0 && !escaped_at(i - 1)) {
+                            # TRAILING comment: keep its text (still scanned as
+                            # text, contract #1) but read no quotes in it --
+                            # bash reads none either (contract #4).
+                            while (i <= n && substr(s, i, 1) != "\n") { out = out substr(s, i, 1); i++ }
+                            continue
+                        }
                     }
                     out = out c
                     atline = 0
@@ -8541,7 +8615,9 @@ mask_catastrophic_comment_lines() {
                 out = out c
                 i++
             }
-            printf "%s", out
+            # Fail closed: the buffer goes out untouched, so no line is masked.
+            if (failclosed) printf "%s", s
+            else printf "%s", out
         }
     }'
 }
