@@ -163,7 +163,6 @@ pub mod capacity;
 /// The `loom:cargo-target-dir` guard: deny a cargo build into an unowned target dir (#11582).
 pub mod cargo_target_guard;
 pub mod champion_hold;
-pub mod ci_telemetry;
 /// Claim liveness from the label registry's `stale_after_minutes` (#11898).
 pub mod claim_liveness;
 pub mod claim_reconciliation;

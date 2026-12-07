@@ -33,7 +33,9 @@
 //!   (this is exactly how #11301's casualties hid — their only surviving
 //!   non-test references were the mapping match arms), and
 //! * the registry declaration files themselves (`telemetry/kinds.rs`,
-//!   `telemetry/mod.rs`, `telemetry/envelope.rs`).
+//!   `telemetry/mod.rs`, `telemetry/envelope.rs`), and the registry's own
+//!   export-coverage guard (`telemetry/kinds/kind_export.rs`), whose only
+//!   `TelemetryRecord::` text is a string literal inside its tests.
 //!
 //! A kind with no surviving construction site outside those must be on
 //! [`PRODUCER_LESS_KINDS`]. The scan reads only files under
@@ -55,10 +57,28 @@
 /// Keep this list short and every entry justified: it is the explicit record of
 /// a kind the daemon no longer emits. Removing the last producer of a kind is a
 /// reviewed act *because* it must land as a row here.
-pub const PRODUCER_LESS_KINDS: &[(&str, &str)] = &[(
-    "completion.narrated",
-    "Safehouse stopped emitting completion envelopes when it switched to merged-PR reports (#13946).",
-)];
+pub const PRODUCER_LESS_KINDS: &[(&str, &str)] = &[
+    (
+        "completion.narrated",
+        "Safehouse stopped emitting completion envelopes when it switched to merged-PR reports (#13946).",
+    ),
+    (
+        "ci.run",
+        "The CI telemetry poller, the only producer, was retired for the github-events path (#17199).",
+    ),
+    (
+        "ci.job",
+        "The CI telemetry poller, the only producer, was retired for the github-events path (#17199).",
+    ),
+    (
+        "ci.duration",
+        "The CI telemetry poller, the only producer, was retired for the github-events path (#17199).",
+    ),
+    (
+        "ci.job.log",
+        "The CI telemetry poller, the only producer, was retired for the github-events path (#17199).",
+    ),
+];
 
 /// Whether `kind` is on the [`PRODUCER_LESS_KINDS`] allowlist.
 #[must_use]
@@ -75,7 +95,10 @@ mod tests {
 
     /// `true` for a path the producer scan skips: a test file, the OTLP mapping
     /// layer (a by-design consumer of every exportable kind), or a registry
-    /// declaration file.
+    /// declaration file. `kind_export.rs` is skipped for the same reason: its
+    /// whole-identifier check quotes the `ci.job` variant's record pattern as
+    /// a string literal, which this scan would otherwise read as a
+    /// construction.
     fn is_excluded(path: &Path) -> bool {
         let s = path.to_string_lossy().replace('\\', "/");
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -90,6 +113,7 @@ mod tests {
             return true;
         }
         s.ends_with("telemetry/kinds.rs")
+            || s.ends_with("telemetry/kinds/kind_export.rs")
             || s.ends_with("telemetry/mod.rs")
             || s.ends_with("telemetry/envelope.rs")
     }

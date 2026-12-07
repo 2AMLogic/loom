@@ -289,7 +289,7 @@ processors:
           # ci.run / ci.job (#8824) and ci.job.log (#8825) add exactly the
           # loom.ci.* keys below — CI_LOG_ATTRIBUTE_KEYS in
           # loom-daemon/src/telemetry/ci.rs, asserted byte-for-byte by the
-          # ci_telemetry contract test. Since #9089, loom.ci.queued_ms is also
+          # collector_fanout contract test. Since #9089, loom.ci.queued_ms is also
           # set on ci.job (started_at - created_at, the per-job analogue of
           # ci.run's queue segment), ci.job adds loom.ci.shard.{index,
           # total,kind} for a matrix leg, and ci.job adds

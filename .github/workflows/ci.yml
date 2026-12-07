@@ -788,25 +788,14 @@ jobs:
       - name: Upload per-test timings (#9456)
         # The JUnit XML `.config/nextest.toml`'s `[profile.ci.junit]` writes is
         # the only surface that carries per-test durations out of a finished
-        # runner. `loom-daemon ci-telemetry` turns its slow tail into
-        # `loom.ci.test` spans under THIS leg's job span, which is what makes
-        # "which tests spent this partition's test-step time" answerable in
-        # SigNoz instead of by hand — the data rebalancing
-        # `--partition count:k/N` needs, and the per-test outcome #7789's flake
-        # tracking wants.
-        #
-        # The NAME is a contract, and more load-bearing than the suite one:
-        # JUnit XML carries no run id, no shard and no job name, so the name is
-        # the ONLY pairing key. The poller reads artifacts whose name starts
-        # with `ci-test-timings` and pairs on
-        # `-<family>-<k>-<N>`, where `<family>` is this job's display name with
-        # its `(k/N)` suffix stripped and slugified
-        # (`ci_telemetry::nextest::job_family_slug`; the family keeps the
-        # pairing key unambiguous against any other job sharding 1..3).
-        # Renaming this artifact — or renaming the job
-        # without renaming the artifact — silently stops test spans, which
-        # `ci_telemetry::tests::test_spans` asserts against this file. See
-        # defaults/docs/ci-observability.md §"Per-test spans (#9456)".
+        # runner — the data rebalancing `--partition count:k/N` needs, and the
+        # per-test outcome #7789's flake tracking wants — so it is kept as an
+        # artifact. The daemon poller that turned its slow tail into
+        # `loom.ci.test` spans was retired (#17199); no in-repo consumer reads
+        # it now. The NAME stays `ci-test-timings-<family>-<k>-<N>`, where
+        # `<family>` is this job's display name with its `(k/N)` suffix
+        # stripped: JUnit XML carries no run id, no shard and no job name, so
+        # the name is the only pairing key a later consumer has.
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -2697,14 +2686,12 @@ jobs:
           retention-days: 14
       - name: Upload CI suite timings (#9089)
         # The per-suite durations run-ci-suites.sh prints are only ever read by
-        # eye, in one job's log. This artifact is the same data machine-readable
-        # so `loom-daemon ci-telemetry` can turn each entry into a
-        # `loom.ci.suite` span under THIS leg's job span — which is what makes
-        # "why was this shard slow" and "are the legs balanced" answerable in
-        # SigNoz instead of by hand. The NAME is a contract: the poller only
-        # looks at artifacts whose name starts with `ci-suite-timings` (see
-        # defaults/docs/ci-observability.md §"Suite spans (#9089)"), so renaming
-        # this silently stops suite spans.
+        # eye, in one job's log. This artifact is the same data machine-readable,
+        # kept so "why was this shard slow" and "are the legs balanced" stay
+        # answerable from the run. The daemon poller that turned each entry into
+        # a `loom.ci.suite` span was retired (#17199); no in-repo consumer reads
+        # it now. The NAME keeps the `ci-suite-timings` prefix a later consumer
+        # can select on.
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
