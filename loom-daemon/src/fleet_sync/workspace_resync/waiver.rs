@@ -488,12 +488,12 @@ fn defaults_hook(name: &str) -> String {
 /// `ensure_project_hook_wiring`, and `hook_wiring::wire` is its daemon-side
 /// copy (a drift test keeps them equal), so the proof recomputes the head
 /// from the base with it and compares the two as JSON. Only scripts present
-/// at the head and byte-identical to the tag's `defaults/hooks/` are wired
-/// into that expectation, so a resync that wires anything else, or carries
-/// any other difference — a repo-owned hook, a changed command, a permission
-/// entry, a hand-edited timeout — does not match. No command is matched by
-/// shape. An unreadable input or a parse failure is `Err` too: the caller
-/// holds the PR.
+/// at the head and byte-identical to the tag's `defaults/hooks/`, or pinned in
+/// `.loom/resync-ignore` (#17157), are wired into that expectation, so a
+/// resync that wires anything else, or carries any other difference — an
+/// unpinned repo-owned hook, a changed command, a permission entry, a
+/// hand-edited timeout — does not match. No command is matched by shape. An
+/// unreadable input or a parse failure is `Err` too: the caller holds the PR.
 fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
     use crate::init::hook_wiring::{wire, Wired};
     if base.is_empty() {
@@ -522,7 +522,10 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
             Err(e) => return Err(format!("{LAUNCHER} unreadable at {tag}: {e}")),
         }
     }
-    let verified = verified_scripts(src, head, tag)?;
+    let pins = src
+        .resync_ignore(head)
+        .map_err(|e| format!("{} unreadable at head: {e}", crate::resync_pin::IGNORE_FILE))?;
+    let verified = verified_scripts(src, head, tag, &pins)?;
     let expected = match wire(&base_text, |name| verified.contains(name)) {
         Wired::Unchanged => base_text,
         Wired::Changed(text) => text,
@@ -538,14 +541,19 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     }
 }
 
-/// The hook scripts present at the head whose blob is the tag's
-/// `defaults/hooks/<name>`: the only ones the carve-out vouches for. An
-/// unreadable blob is `Err`; an absent one is simply not verified, as the
-/// installer never wires an absent script.
+/// The hook scripts present at the head that the carve-out wires into its
+/// replay: those whose blob is the tag's `defaults/hooks/<name>`, and those
+/// the repo pins in `.loom/resync-ignore` as a regular file (#17157). A pin
+/// is by construction not the tag's bytes, yet `wire` renders an entry from
+/// the hook's event and name alone, so the pin cannot change what the
+/// installer writes for it. An unreadable blob or mode is `Err`; an absent
+/// script is simply not verified, as the installer never wires an absent
+/// script.
 fn verified_scripts(
     src: &dyn Source,
     head: &str,
     tag: &str,
+    pins: &[String],
 ) -> Result<BTreeSet<&'static str>, String> {
     use crate::init::hook_wiring::HOOKS;
     let mut verified = BTreeSet::new();
@@ -564,6 +572,13 @@ fn verified_scripts(
             Ok(Some(up)) if !up.is_empty() && up == sha => {
                 verified.insert(name);
             }
+            Ok(_) if pinned(pins, &path) => match src.repo_mode(&path, head) {
+                Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {
+                    verified.insert(name);
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("{path} unreadable at head: {e}")),
+            },
             Ok(_) => {}
             Err(e) => return Err(format!("{} unreadable at {tag}: {e}", defaults_hook(name))),
         }
@@ -1148,8 +1163,9 @@ pub fn record_comment(
             SETTINGS,
             format!(
                 "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
-                 installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
-                 and comparing the head with it as JSON, not by blob compare."
+                 installer's hook wiring from the base with the head's `.loom/hooks/` scripts that \
+                 are the tag's `defaults/hooks/` or are pinned in `.loom/resync-ignore`, and \
+                 comparing the head with it as JSON, not by blob compare."
             ),
         ),
         (
