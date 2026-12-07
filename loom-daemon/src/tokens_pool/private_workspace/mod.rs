@@ -86,6 +86,12 @@ fn workspace_volume_name(account: &str) -> String {
 pub const PROTOCOL: &str = "loom-private-workspace-v1";
 const PROFILE: &str = "/home/loom/.codex-profile";
 const GH_CONFIG: &str = "/run/loom-gh";
+/// Container destination for the host's published gateway read-profile
+/// directory (`<root>/.loom/gh-config-gateway`, #17271). Keeps the
+/// `.loom/gh-config-gateway` suffix required by
+/// [`crate::forge_gateway::publish::safe_base`] and
+/// [`crate::forge_gateway::owner_of_profile_dir`].
+const GH_GATEWAY: &str = "/run/loom/.loom/gh-config-gateway";
 // Keep preparation and supervised jobs on the same external auth context.
 const FORGE_ENV: [&str; 6] = [
     "GH_TOKEN",
@@ -116,6 +122,14 @@ pub struct Config {
     pub volume: String,
     pub profile: PathBuf,
     pub gh_config: Option<PathBuf>,
+    /// The host's published gateway read-profile directory
+    /// (`<root>/.loom/gh-config-gateway`) the container was last created with
+    /// (#17271), bound read-only at [`GH_GATEWAY`] and exported as
+    /// `LOOM_GH_GATEWAY_DIR`. Absent in state written before #17271 (and when
+    /// the gateway was off at create time), so existing live containers pass
+    /// `validate_settings` until recreated or rolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh_gateway: Option<PathBuf>,
     /// The configured `accounts.session.image` the container was last created
     /// from by an operator `start` (#14451). `None` for the stock image or an
     /// explicit `--image`. Recorded so an unattended [`recover`] recreates a

@@ -41,9 +41,16 @@ fn named(items: &[(&str, &str)]) -> Named {
         .collect()
 }
 
+fn bypassed(red: &[(&str, &str)], missing: &[(&str, &str)]) -> Bypassed {
+    Bypassed {
+        red: named(red),
+        missing: named(missing),
+    }
+}
+
 #[test]
 fn nothing_required_is_clean() {
-    assert_eq!(assess(&[], &[done("Lint", "failure")], &[], &[]), Verdict::Clean);
+    assert_eq!(assess(&[], &[done("Lint", "failure")], &[], &[], &[]), Verdict::Clean);
 }
 
 #[test]
@@ -53,7 +60,7 @@ fn all_required_green_is_clean_and_informational_red_is_ignored() {
         done("Lint", "failure"),
         done("Docs", "skipped"),
     ];
-    assert_eq!(assess(&v(&["CI Result", "Docs"]), &runs, &[], &[]), Verdict::Clean);
+    assert_eq!(assess(&v(&["CI Result", "Docs"]), &runs, &[], &[], &[]), Verdict::Clean);
 }
 
 #[test]
@@ -63,12 +70,12 @@ fn red_required_check_outside_ci_refuses_naming_it() {
         done("CI Result", "success"),
         done("GitHub Bypass Check", "failure"),
     ];
-    let verdict = assess(&v(&["CI Result", "GitHub Bypass Check"]), &runs, &[], &[]);
+    let verdict = assess(&v(&["CI Result", "GitHub Bypass Check"]), &runs, &[], &[], &[]);
     assert_eq!(
         verdict,
         Verdict::Refuse {
             red: named(&[("GitHub Bypass Check", "failure")]),
-            bypassed: vec![]
+            bypassed: Bypassed::default(),
         }
     );
 }
@@ -84,19 +91,20 @@ fn every_bad_conclusion_is_red() {
         "stale",
         "weird",
     ] {
-        let v1 = assess(&v(&["X"]), &[done("X", c)], &[], &[]);
+        let v1 = assess(&v(&["X"]), &[done("X", c)], &[], &[], &[]);
         assert!(matches!(v1, Verdict::Refuse { .. }), "{c} must refuse, got {v1:?}");
     }
 }
 
 #[test]
 fn missing_required_context_holds() {
-    let verdict = assess(&v(&["CI Result", "Bypass"]), &[done("CI Result", "success")], &[], &[]);
+    let verdict =
+        assess(&v(&["CI Result", "Bypass"]), &[done("CI Result", "success")], &[], &[], &[]);
     assert_eq!(
         verdict,
         Verdict::Hold {
             waiting: named(&[("Bypass", "not reported")]),
-            bypassed: vec![]
+            bypassed: Bypassed::default(),
         }
     );
 }
@@ -110,10 +118,10 @@ fn pending_required_context_holds() {
         Some("2026-10-11T10:00:00Z"),
     )];
     assert_eq!(
-        assess(&v(&["Bypass"]), &runs, &[], &[]),
+        assess(&v(&["Bypass"]), &runs, &[], &[], &[]),
         Verdict::Hold {
             waiting: named(&[("Bypass", "in_progress")]),
-            bypassed: vec![]
+            bypassed: Bypassed::default(),
         }
     );
 }
@@ -121,13 +129,13 @@ fn pending_required_context_holds() {
 #[test]
 fn red_outranks_pending_elsewhere() {
     let runs = [done("A", "failure"), run("B", "queued", None, None)];
-    assert!(matches!(assess(&v(&["A", "B"]), &runs, &[], &[]), Verdict::Refuse { .. }));
+    assert!(matches!(assess(&v(&["A", "B"]), &runs, &[], &[], &[]), Verdict::Refuse { .. }));
 }
 
 #[test]
 fn rerun_in_flight_supersedes_the_old_red_run() {
     let runs = [done("A", "failure"), run("A", "queued", None, None)];
-    assert!(matches!(assess(&v(&["A"]), &runs, &[], &[]), Verdict::Hold { .. }));
+    assert!(matches!(assess(&v(&["A"]), &runs, &[], &[], &[]), Verdict::Hold { .. }));
 }
 
 #[test]
@@ -135,13 +143,13 @@ fn latest_completed_run_decides() {
     let old_red = run("A", "completed", Some("failure"), Some("2026-10-11T09:00:00Z"));
     let new_green = run("A", "completed", Some("success"), Some("2026-10-11T10:00:00Z"));
     assert_eq!(
-        assess(&v(&["A"]), &[new_green.clone(), old_red.clone()], &[], &[]),
+        assess(&v(&["A"]), &[new_green.clone(), old_red.clone()], &[], &[], &[]),
         Verdict::Clean
     );
     let old_green = run("A", "completed", Some("success"), Some("2026-10-11T09:00:00Z"));
     let new_red = run("A", "completed", Some("failure"), Some("2026-10-11T10:00:00Z"));
     assert!(matches!(
-        assess(&v(&["A"]), &[old_green, new_red], &[], &[]),
+        assess(&v(&["A"]), &[old_green, new_red], &[], &[], &[]),
         Verdict::Refuse { .. }
     ));
 }
@@ -149,22 +157,22 @@ fn latest_completed_run_decides() {
 #[test]
 fn commit_statuses_count_as_required_evidence() {
     assert_eq!(
-        assess(&v(&["ext/ci"]), &[], &[status("ext/ci", "success")], &[]),
+        assess(&v(&["ext/ci"]), &[], &[status("ext/ci", "success")], &[], &[]),
         Verdict::Clean
     );
     assert!(matches!(
-        assess(&v(&["ext/ci"]), &[], &[status("ext/ci", "error")], &[]),
+        assess(&v(&["ext/ci"]), &[], &[status("ext/ci", "error")], &[], &[]),
         Verdict::Refuse { .. }
     ));
     assert!(matches!(
-        assess(&v(&["ext/ci"]), &[], &[status("ext/ci", "pending")], &[]),
+        assess(&v(&["ext/ci"]), &[], &[status("ext/ci", "pending")], &[], &[]),
         Verdict::Hold { .. }
     ));
 }
 
 #[test]
 fn worst_source_wins() {
-    let verdict = assess(&v(&["A"]), &[done("A", "success")], &[status("A", "failure")], &[]);
+    let verdict = assess(&v(&["A"]), &[done("A", "success")], &[status("A", "failure")], &[], &[]);
     assert!(matches!(verdict, Verdict::Refuse { .. }));
 }
 
@@ -172,8 +180,8 @@ fn worst_source_wins() {
 fn allow_red_required_overrides_exactly_the_named_context() {
     let runs = [done("A", "failure"), done("B", "success")];
     assert_eq!(
-        assess(&v(&["A", "B"]), &runs, &[], &v(&["A"])),
-        Verdict::Bypassed(named(&[("A", "failure")]))
+        assess(&v(&["A", "B"]), &runs, &[], &v(&["A"]), &[]),
+        Verdict::Bypassed(bypassed(&[("A", "failure")], &[]))
     );
 }
 
@@ -181,10 +189,10 @@ fn allow_red_required_overrides_exactly_the_named_context() {
 fn allowing_one_context_does_not_admit_another_red_one() {
     let runs = [done("A", "failure"), done("B", "cancelled")];
     assert_eq!(
-        assess(&v(&["A", "B"]), &runs, &[], &v(&["A"])),
+        assess(&v(&["A", "B"]), &runs, &[], &v(&["A"]), &[]),
         Verdict::Refuse {
             red: named(&[("B", "cancelled")]),
-            bypassed: named(&[("A", "failure")])
+            bypassed: bypassed(&[("A", "failure")], &[]),
         }
     );
 }
@@ -193,9 +201,110 @@ fn allowing_one_context_does_not_admit_another_red_one() {
 fn allow_red_required_never_passes_a_missing_or_pending_context() {
     let runs = [run("A", "in_progress", None, None)];
     assert!(matches!(
-        assess(&v(&["A", "B"]), &runs, &[], &v(&["A", "B"])),
+        assess(&v(&["A", "B"]), &runs, &[], &v(&["A", "B"]), &[]),
         Verdict::Hold { .. }
     ));
+}
+
+#[test]
+fn allow_missing_required_overrides_exactly_the_named_missing_and_pending_contexts() {
+    let runs = [
+        done("Green", "success"),
+        run("Pending", "in_progress", None, None),
+    ];
+    let statuses = [status("ExtPending", "pending")];
+    assert_eq!(
+        assess(
+            &v(&["Green", "Missing", "Pending", "ExtPending"]),
+            &runs,
+            &statuses,
+            &[],
+            &v(&["Missing", "Pending", "ExtPending"]),
+        ),
+        Verdict::Bypassed(bypassed(
+            &[],
+            &[
+                ("ExtPending", "pending"),
+                ("Missing", "not reported"),
+                ("Pending", "in_progress"),
+            ],
+        ))
+    );
+}
+
+#[test]
+fn allow_missing_required_does_not_admit_another_missing_or_pending_context() {
+    let runs = [run("A", "queued", None, None)];
+    assert_eq!(
+        assess(&v(&["A", "B"]), &runs, &[], &[], &v(&["A"])),
+        Verdict::Hold {
+            waiting: named(&[("B", "not reported")]),
+            bypassed: bypassed(&[], &[("A", "queued")]),
+        }
+    );
+}
+
+#[test]
+fn allow_missing_required_never_overrides_a_red_context() {
+    let runs = [done("A", "failure")];
+    assert_eq!(
+        assess(&v(&["A"]), &runs, &[], &[], &v(&["A"])),
+        Verdict::Refuse {
+            red: named(&[("A", "failure")]),
+            bypassed: Bypassed::default(),
+        }
+    );
+}
+
+#[test]
+fn allow_red_and_allow_missing_compose_cleanly() {
+    let runs = [
+        done("Red", "failure"),
+        run("Pending", "in_progress", None, None),
+        done("Green", "success"),
+    ];
+    // Overriding both lets the merge through and keeps each class distinct.
+    assert_eq!(
+        assess(
+            &v(&["Red", "Pending", "Missing", "Green"]),
+            &runs,
+            &[],
+            &v(&["Red"]),
+            &v(&["Pending", "Missing"]),
+        ),
+        Verdict::Bypassed(bypassed(
+            &[("Red", "failure")],
+            &[("Missing", "not reported"), ("Pending", "in_progress")],
+        ))
+    );
+    // An unnamed red context still refuses even when missing contexts are allowed.
+    let runs2 = [done("Red", "failure"), done("OtherRed", "cancelled")];
+    assert_eq!(
+        assess(&v(&["Red", "OtherRed", "Missing"]), &runs2, &[], &v(&["Red"]), &v(&["Missing"]),),
+        Verdict::Refuse {
+            red: named(&[("OtherRed", "cancelled")]),
+            bypassed: bypassed(&[("Red", "failure")], &[("Missing", "not reported")]),
+        }
+    );
+    // An unnamed missing context still holds even when red contexts are allowed.
+    assert_eq!(
+        assess(
+            &v(&["Red", "Missing", "OtherMissing"]),
+            &runs2,
+            &[],
+            &v(&["Red"]),
+            &v(&["Missing"]),
+        ),
+        Verdict::Hold {
+            waiting: named(&[("OtherMissing", "not reported")]),
+            bypassed: bypassed(&[("Red", "failure")], &[("Missing", "not reported")]),
+        }
+    );
+    // Unused overrides on green contexts stay Clean (no spurious audit comment).
+    assert_eq!(
+        assess(&v(&["Green"]), &runs, &[], &v(&["Green"]), &v(&["Green"])),
+        Verdict::Clean
+    );
 }
 
 #[test]
@@ -205,12 +314,41 @@ fn messages_name_the_contexts() {
     assert!(msg.starts_with("Merge blocked: PR #7"));
     assert!(msg.contains("`GitHub Bypass Check` (failure)"));
     assert!(msg.contains("--allow-red-required"));
-    assert!(
-        hold_reason("deadbeef", &named(&[("B", "not reported")])).contains("`B` (not reported)")
-    );
-    let body = bypass_comment("7", "deadbeef", &red);
+    let hold = hold_reason("deadbeef", &named(&[("B", "not reported")]));
+    assert!(hold.contains("`B` (not reported)"));
+    assert!(hold.contains("--allow-missing-required"));
+
+    let red_only = bypassed(&[("GitHub Bypass Check", "failure")], &[]);
+    let body = bypass_comment("7", "deadbeef", &red_only);
     assert!(body.contains("--allow-red-required"));
+    assert!(!body.contains("--allow-missing-required"));
     assert!(body.contains("`GitHub Bypass Check` (failure)"));
+    let sum = bypass_summary("7", &red_only);
+    assert!(sum.contains("--allow-red-required"));
+    assert!(sum.contains("`GitHub Bypass Check` (failure)"));
+
+    let missing_only = bypassed(&[], &[("CI Result", "not reported"), ("Lint", "queued")]);
+    let body = bypass_comment("7", "deadbeef", &missing_only);
+    assert!(body.contains("--allow-missing-required"));
+    assert!(!body.contains("--allow-red-required"));
+    assert!(body.contains("head `deadbeef`"));
+    assert!(body.contains("`CI Result` (not reported)"));
+    assert!(body.contains("`Lint` (queued)"));
+    let sum = bypass_summary("7", &missing_only);
+    assert!(sum.contains("--allow-missing-required"));
+    assert!(sum.contains("`CI Result` (not reported)"));
+
+    let both = bypassed(&[("Red", "failure")], &[("Missing", "not reported")]);
+    let body = bypass_comment("7", "deadbeef", &both);
+    assert!(body.contains("--allow-red-required"));
+    assert!(body.contains("--allow-missing-required"));
+    assert!(body.contains("`Red` (failure)"));
+    assert!(body.contains("`Missing` (not reported)"));
+    let sum = bypass_summary("7", &both);
+    assert!(sum.contains("--allow-red-required"));
+    assert!(sum.contains("--allow-missing-required"));
+    assert!(sum.contains("`Red` (failure)"));
+    assert!(sum.contains("`Missing` (not reported)"));
 }
 
 #[test]
@@ -244,7 +382,7 @@ fn settled_in_progress_green_is_clean_and_red_refuses() {
         "completed_at": "2026-11-24T17:28:53Z"
     }]);
     let green = parse_check_runs(&green_rows).unwrap();
-    assert_eq!(assess(&v(&["lint"]), &green, &[], &[]), Verdict::Clean);
+    assert_eq!(assess(&v(&["lint"]), &green, &[], &[], &[]), Verdict::Clean);
 
     let red_rows = json!([{
         "name": "lint",
@@ -255,15 +393,15 @@ fn settled_in_progress_green_is_clean_and_red_refuses() {
     }]);
     let red = parse_check_runs(&red_rows).unwrap();
     assert_eq!(
-        assess(&v(&["lint"]), &red, &[], &[]),
+        assess(&v(&["lint"]), &red, &[], &[], &[]),
         Verdict::Refuse {
             red: named(&[("lint", "failure")]),
-            bypassed: vec![]
+            bypassed: Bypassed::default(),
         }
     );
     assert_eq!(
-        assess(&v(&["lint"]), &red, &[], &v(&["lint"])),
-        Verdict::Bypassed(named(&[("lint", "failure")]))
+        assess(&v(&["lint"]), &red, &[], &v(&["lint"]), &[]),
+        Verdict::Bypassed(bypassed(&[("lint", "failure")], &[]))
     );
 
     let ordered_rows = json!([
@@ -283,7 +421,7 @@ fn settled_in_progress_green_is_clean_and_red_refuses() {
         }
     ]);
     let ordered = parse_check_runs(&ordered_rows).unwrap();
-    assert_eq!(assess(&v(&["lint"]), &ordered, &[], &[]), Verdict::Clean);
+    assert_eq!(assess(&v(&["lint"]), &ordered, &[], &[], &[]), Verdict::Clean);
 }
 
 #[test]
@@ -312,10 +450,10 @@ fn partial_in_progress_rows_still_hold() {
     ] {
         let runs = parse_check_runs(&json!([row])).unwrap();
         assert_eq!(
-            assess(&v(&["lint"]), &runs, &[], &[]),
+            assess(&v(&["lint"]), &runs, &[], &[], &[]),
             Verdict::Hold {
                 waiting: named(&[("lint", "in_progress")]),
-                bypassed: vec![]
+                bypassed: Bypassed::default(),
             },
             "partial row must stay on hold: {row}"
         );
@@ -344,10 +482,10 @@ fn newer_running_attempt_holds_even_after_settled_success() {
     ] {
         let runs = parse_check_runs(&pair).unwrap();
         assert_eq!(
-            assess(&v(&["lint"]), &runs, &[], &[]),
+            assess(&v(&["lint"]), &runs, &[], &[], &[]),
             Verdict::Hold {
                 waiting: named(&[("lint", "in_progress")]),
-                bypassed: vec![]
+                bypassed: Bypassed::default(),
             }
         );
     }
