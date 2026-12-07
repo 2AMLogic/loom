@@ -1282,15 +1282,20 @@ fn finish_owned_runtime(
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
-            if opencode && status == SpanStatus::Error {
+            if status == SpanStatus::Error {
                 let class = match result {
                     "timeout" => "timeout-ceiling",
                     "signal" => "killed-by-signal",
-                    _ => log
+                    _ if opencode => log
                         .and_then(|path| opencode::terminal_class(&span.record.context, path))
                         .unwrap_or(UNCLASSIFIED),
+                    _ => UNCLASSIFIED,
                 };
                 finish.insert(FAILURE_CLASS.into(), class.into());
+                finish.insert(
+                    crate::telemetry::trace::STATUS_MESSAGE.into(),
+                    format!("runtime run ended with {result} ({class})"),
+                );
             }
             finish.extend(host.clone());
             if let Some(bound) = bound.as_ref().filter(|b| b.target == span.record.context) {

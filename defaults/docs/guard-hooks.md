@@ -3124,6 +3124,17 @@ LOOM_GUARD_DECISION_LOG=1 claude -p "/loom:builder" --dangerously-skip-permissio
 LOOM_GUARD_DECISION_LOG=0 <command>
 ```
 
+### Verdict telemetry (`guard.verdict`, epic #17177)
+
+Separate from the opt-in decision log above, **every** deny and ask from `guard-destructive-generic.sh` becomes one `guard.verdict` instant span whenever the session runs inside a traced execution (`LOOM_TRACE_CONTEXT_FILE` and `LOOM_TRACEPARENT` set, as for every dispatched step). The hook pipes the command on stdin to `loom-daemon guards verdict --verdict <ask|deny> --rule <tag>`, which appends the span to the execution's trace journal; the daemon drains it to its OTLP exporters, the same route as `guard.cargo_target_dir.denied`. It carries:
+
+- `loom.guard.verdict` (`ask`, `deny`) and `loom.guard.category`, the rule family from the tag prefix (`catastrophic`, `write-confinement`, `primary-checkout-mutation`, `rm-scope`, `force-op`, `stash-scope`, `ask`, `cloud`, `reversible-gh`, `sql`, `lifecycle`, `gh-body-literal`, `cargo-clean`, `git-read-tree`, `masker-failed`, `untagged`, `other`);
+- `loom.guard.rule`, the stable rule tag: kept verbatim when it is a plain token (`stash-scope:main-checkout`), else its leading word plus `h` and a 12-hex sha256 of the suffix (`ask:printenv:h…`, `catastrophic:h…` for a regex pattern), so no command-derived text survives;
+- `loom.guard.command_sha`, the first 12 hex digits of the command's sha256, to group repeats;
+- `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` from the environment when set.
+
+It never carries the command, a path from it, or the reason text. Outside a traced execution the hook spawns nothing. Every failure (no binary, unwritable journal) is silent, and the verdict is decided before the call, so telemetry can never change it. Allows are not recorded.
+
 ### Autonomous Guard Defaults + Standing Per-Trigger Review Policy (#3898)
 
 A headless sweep runs under `--dangerously-skip-permissions`, where the guard `PreToolUse` hooks **fire** but an **ASK decision has no human to answer it — so it blocks**, functionally a silent deny. Every guard ASK therefore stalls autonomous work. To converge the guard toward *dangerous-only* without ever weakening a genuine safety rule, autonomous mode combines two guard defaults with a standing feedback loop.
