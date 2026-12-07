@@ -4550,6 +4550,8 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 delete _HBEF_LIVE
                 _HBEF_DEPTH = 0
                 _HBEF_BTOPEN = 0
+                _HBEF_CASE = 0
+                _HBEF_NESTD = ""
                 _heredoc_mark_live_lines(lines, i + 1, closeat)
                 for (j = i + 1; j < closeat; j++) {
                     if (_HBEF_LIVE[j]) continue
@@ -4702,11 +4704,28 @@ function _heredoc_body_expansion_free(lines, from, to,   j, line, k, n, c, BTC) 
 # tracking is already the `bash <<EOF ... EOF` / interpreter-fed shape that
 # is_interpreter_opener() routes around this function entirely (stays fully
 # visible, unmasked, unconditionally).
-function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
+function _hd_word_at(line, k, w,   ln) {
+    ln = length(line)
+    if (substr(line, k, length(w)) != w) return 0
+    if (k > 1 && substr(line, k - 1, 1) ~ /^[A-Za-z0-9_]/) return 0
+    if (k + length(w) <= ln && substr(line, k + length(w), 1) ~ /^[A-Za-z0-9_]/) return 0
+    return 1
+}
+function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC, rest, nd) {
     BTC = sprintf("%c", 96)   # backtick
     for (j = from; j < to; j++) {
         line = lines[j]
         if (_HBEF_DEPTH > 0 || _HBEF_BTOPEN) _HBEF_LIVE[j] = 1
+        if (_HBEF_NESTD != "") {
+            # (#16833) inside the body of a heredoc opened within the live
+            # span: every byte of it is data until its delimiter line, so no
+            # paren or backtick in it may move the depth. Fail closed -- the
+            # line stays live either way.
+            rest = line
+            sub(/^\t+/, "", rest)
+            if (rest == _HBEF_NESTD) _HBEF_NESTD = ""
+            continue
+        }
         n = length(line)
         for (k = 1; k <= n; k++) {
             c = substr(line, k, 1)
@@ -4732,8 +4751,22 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
                 continue
             }
             if (c == ")" && _HBEF_DEPTH > 0) {
+                # (#16833) a `case` clause opened inside the span owns every
+                # `)` up to its `esac`: taking a pattern'"'"'s paren for the
+                # substitution'"'"'s closing paren would mask every LATER line
+                # of the still-open span as inert body prose.
+                if (_HBEF_CASE) { _HBEF_LIVE[j] = 1; continue }
                 _HBEF_DEPTH--
                 _HBEF_LIVE[j] = 1
+                continue
+            }
+            if (_HBEF_DEPTH > 0) {
+                if (c == "c" && _hd_word_at(line, k, "case")) _HBEF_CASE = 1
+                else if (c == "e" && _hd_word_at(line, k, "esac")) _HBEF_CASE = 0
+                else if (c == "<" && substr(line, k, 2) == "<<") {
+                    nd = heredoc_delim_at(line, k)
+                    if (nd != "") _HBEF_NESTD = nd
+                }
             }
         }
     }
@@ -4938,6 +4971,55 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 # "UNQUOTED-DELIMITER HEREDOC BODY -> LIVE SUBSTITUTION SPANS" above.
 # =============================================================================
 _HDSUBST_AWK='
+# (#16833) Index in s of the `)` that closes the `$(` whose `(` sits at
+# start-1, or 0 when no confident close exists. The plain paren count below
+# takes the first `)` that balances -- but two constructs inside a span own
+# parens of their own: a `case` clause (its pattern'"'"'s `)` is data until
+# `esac`) and a heredoc opened inside the span (its body is data until the
+# delimiter line). Either one ends the count early and masks every LATER line
+# of the still-open span as inert body prose. Parens stay counted blind, as
+# before; only the two construct detectors are quote-gated, so a quoted
+# `case`/`<<` in the span'"'"'s text cannot send the walk off course.
+function _hd_close_at(s, start,   n, j, c, dep, cs, nestd, nestp, k, t, q, SQ, DQ, w) {
+    SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+    n = length(s); dep = 1; cs = 0; nestd = ""; nestp = ""; q = ""
+    j = start
+    while (j <= n) {
+        if (nestd != "") {
+            # a nested heredoc body: data up to (and including) its delimiter line
+            k = index(substr(s, j), "\n")
+            if (k == 0) return 0
+            t = substr(s, j, k - 1)
+            sub(/^\t+/, "", t)
+            j += k
+            if (t == nestd) nestd = ""
+            continue
+        }
+        c = substr(s, j, 1)
+        if (c == "\\") { j += 2; continue }
+        if (c == "\n") {
+            if (nestp != "") { nestd = nestp; nestp = "" }
+            j++
+            continue
+        }
+        if (q != "") { if (c == q) q = ""; j++; continue }
+        if (c == SQ || c == DQ) { q = c; j++; continue }
+        if (c == "(") dep++
+        else if (c == ")") {
+            if (!cs) { dep--; if (dep == 0) return j }
+        }
+        else if (c == "c" && _hd_word_at(s, j, "case")) cs = 1
+        else if (c == "e" && _hd_word_at(s, j, "esac")) cs = 0
+        else if (c == "<" && substr(s, j, 2) == "<<") {
+            k = index(substr(s, j), "\n")
+            t = substr(s, j, k == 0 ? n - j + 1 : k - 1)
+            w = heredoc_delim_at(t, 1)
+            if (w != "") nestp = w
+        }
+        j++
+    }
+    return 0
+}
 function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, SQ, DQ, BTC) {
     if (depth > 5) return
     SQ = sprintf("%c", 39)
@@ -4977,6 +5059,14 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
                 j++
             }
             if (dep != 0) { i++; continue }   # unbalanced: not covered (above)
+            # (#16833) re-locate the close, aware of `case` clauses and nested
+            # heredocs; no confident close means the span runs on -- fail
+            # closed and hand the rest of the body to the scanners as live.
+            j = _hd_close_at(s, i + 2)
+            if (j == 0) {
+                _HDSPANS = _HDSPANS "\n" substr(s, i)
+                return
+            }
             inner = substr(s, i + 2, j - i - 2)
             _HDSPANS = _HDSPANS "\n" inner
             _hd_collect_subst_spans(inner, depth + 1, 1)
