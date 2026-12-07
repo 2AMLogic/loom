@@ -620,35 +620,32 @@ impl OwnershipBoundary {
         self.pinned.contains(key)
     }
 
-    /// Whether the reinstall discarded a pinned edit at `rel_path`
-    /// (issue #16917).
-    ///
-    /// A pin on a path the current `defaults/` tree ships does not reach
-    /// [`Ownership::DeclaredRepoOwned`]: [`Self::classify`] answers signal 1
-    /// first, the sweep removes the file and the copy step writes the shipped
-    /// bytes back over it. The pin still holds against `resync-installed.sh`
-    /// between installs, so the loss is easy to miss — this reports it.
-    /// `installed` is the copy the sweep is about to remove and `shipped` its
-    /// `defaults/` source; true only when the installed copy is a regular
-    /// file whose bytes differ from the shipped ones, so a refresh that
-    /// rewrites identical content says nothing.
+    /// Whether replacing a pinned file with its shipped copy discards edited
+    /// bytes (issue #16917). Used before removing or overwriting the file.
     pub fn discarded_pin_edit(&self, rel_path: &str, installed: &Path, shipped: &Path) -> bool {
-        self.is_declared_repo_owned(rel_path) && files_differ(installed, shipped)
+        self.read_pinned_file(rel_path, installed)
+            .is_some_and(|installed| {
+                shipped.is_file() && fs::read(shipped).is_ok_and(|shipped| installed != shipped)
+            })
     }
-}
 
-/// Whether the installed copy `installed` is a regular file holding different
-/// bytes than `shipped`. Anything else — a missing file, a directory, a FIFO
-/// or an unreadable one — does not differ: a discarded-edit warning names only
-/// what it can show. `shipped` is read through a symlink, since that is the
-/// bytes the refresh writes.
-fn files_differ(installed: &Path, shipped: &Path) -> bool {
-    if !installed.is_file() {
-        return false;
+    /// Compare with the rendered guide that init will write to disk.
+    pub(super) fn discarded_rendered_pin_edit(
+        &self,
+        rel_path: &str,
+        installed: &Path,
+        rendered: &str,
+    ) -> bool {
+        self.read_pinned_file(rel_path, installed)
+            .is_some_and(|installed| installed != rendered.as_bytes())
     }
-    match (fs::read(installed), fs::read(shipped)) {
-        (Ok(installed), Ok(shipped)) => installed != shipped,
-        _ => false,
+
+    fn read_pinned_file(&self, rel_path: &str, installed: &Path) -> Option<Vec<u8>> {
+        if self.is_declared_repo_owned(rel_path) && installed.is_file() {
+            fs::read(installed).ok()
+        } else {
+            None
+        }
     }
 }
 
@@ -824,9 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_on_a_path_defaults_does_not_ship_is_never_reported_as_discarded() {
-        // Not shipped: classify answers DeclaredRepoOwned, the sweep leaves the
-        // file alone, and there is no discarded edit to report.
+    fn a_pinned_copy_without_a_shipped_file_is_not_reported_as_discarded() {
         let tmp = workspace_with(Some("roles/local.md\n"), None);
         let ws = tmp.path();
         let installed = ws.join(".loom/roles/local.md");

@@ -2,9 +2,9 @@
 //! `defaults/` tree ships (issue #16917).
 //!
 //! A pin in `.loom/resync-ignore` holds against `resync-installed.sh` but not
-//! against a reinstall: `loom-daemon init`'s clean sweep treats a shipped path
-//! as Loom's and the copy step writes the shipped bytes back over the pinned
-//! edit. `run_init` reports with `println!`, which a unit test cannot capture,
+//! against a reinstall: `loom-daemon init` refreshes shipped payload files in
+//! managed directories and directly under `.loom/`. `run_init` reports with
+//! `println!`, which a unit test cannot capture,
 //! so this runs the real `loom-daemon init` against a temp workspace and
 //! asserts on what it printed. The workspace is a bare git repo with no
 //! remote, so init makes no network call.
@@ -18,14 +18,19 @@ use std::process::{Command, Stdio};
 /// The words every discarded-edit warning carries; the count follows them.
 const HEADING: &str = "local edit discarded";
 
-/// A defaults tree shipping two role prompts and one script.
+/// A defaults tree with managed directories, standalone files, and rendered guides.
 fn defaults(root: &Path) -> PathBuf {
     let defaults = root.join("defaults");
     for (rel, body) in [
         ("config.json", "{}"),
         ("roles/README.md", "shipped\n"),
-        ("roles/builder.md", "shipped\n"),
         ("scripts/worktree.sh", "shipped\n"),
+        (".loom-README.md", "shipped\n"),
+        ("pricing.json", "{}\n"),
+        (".loom/biome.jsonc", "{}\n"),
+        (".loom/credentials.md.example", "shipped\n"),
+        (".loom/CLAUDE.md", "Claude guide for {{REPO_NAME}}\n"),
+        (".loom/AGENTS.md", "Agents guide for {{REPO_NAME}}\n"),
     ] {
         let path = defaults.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -69,28 +74,45 @@ fn read(path: &Path) -> String {
 }
 
 #[test]
-fn reinstall_names_each_pinned_shiped_path_whose_edit_it_discarded() {
+fn reinstall_names_each_pinned_shipped_path_whose_edit_it_discarded() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let defaults = defaults(&root);
-    let ws = consumer(
-        &root,
-        &[
-            ("resync-ignore", "roles/README.md\nroles/builder.md\n"),
-            ("roles/README.md", "local edit of README\n"),
-            ("roles/builder.md", "local edit of builder\n"),
-        ],
-    );
+    let refreshed = [
+        ("roles/README.md", "shipped\n"),
+        ("README.md", "shipped\n"),
+        ("pricing.json", "{}\n"),
+        ("biome.jsonc", "{}\n"),
+        ("credentials.md.example", "shipped\n"),
+        ("CLAUDE.md", "Claude guide for REPO\n"),
+        ("AGENTS.md", "Agents guide for REPO\n"),
+    ];
+    let pins = refreshed
+        .iter()
+        .map(|(path, _)| *path)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut installed = vec![("resync-ignore", pins.as_str())];
+    installed.extend(refreshed.iter().map(|(path, _)| (*path, "local edit\n")));
+    let ws = consumer(&root, &installed);
 
     let stdout = init(&ws, &defaults);
 
-    assert_eq!(read(&ws.join(".loom/roles/README.md")), "shipped\n");
-    assert_eq!(read(&ws.join(".loom/roles/builder.md")), "shipped\n");
     assert_eq!(stdout.matches(HEADING).count(), 1, "exactly one warning, in:\n{stdout}");
     let (_, warning) = stdout.split_once(HEADING).expect("the warning heading");
-    assert!(warning.starts_with(" (2):"), "it should count both paths, in:\n{stdout}");
-    for path in [".loom/roles/README.md", ".loom/roles/builder.md"] {
-        assert!(warning.contains(path), "the warning must name {path}, in:\n{stdout}");
+    assert!(
+        warning.starts_with(&format!(" ({}):", refreshed.len())),
+        "it should count every refreshed path, in:\n{stdout}"
+    );
+    for (path, expected) in refreshed {
+        let path = format!(".loom/{path}");
+        assert_eq!(read(&ws.join(&path)), expected, "{path} must be refreshed");
+        let entry = format!("  ! {path}");
+        assert_eq!(
+            warning.lines().filter(|line| *line == entry).count(),
+            1,
+            "the warning must name {path} once, in:\n{stdout}"
+        );
     }
 }
 
@@ -104,8 +126,11 @@ fn reinstall_stays_quiet_when_the_pinned_copy_already_matches() {
     let ws = consumer(
         &root,
         &[
-            ("resync-ignore", "roles/README.md\n"),
+            ("resync-ignore", "roles/README.md\nREADME.md\nCLAUDE.md\nAGENTS.md\n"),
             ("roles/README.md", "shipped\n"),
+            ("README.md", "shipped\n"),
+            ("CLAUDE.md", "Claude guide for REPO\n"),
+            ("AGENTS.md", "Agents guide for REPO\n"),
         ],
     );
 

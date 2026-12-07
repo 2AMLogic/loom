@@ -226,10 +226,8 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                         println!("  - {file}");
                     }
                 }
-                // Issue #16917: a pin on a path the current defaults/ ships
-                // cannot hold against the clean-then-copy refresh. The file
-                // is listed as removed and added like any other, so the edit
-                // that went missing with it is named here.
+                // Issue #16917: the file lists describe the refresh. This
+                // warning identifies the pinned edits that it discarded.
                 if !report.discarded_pin_edits.is_empty() {
                     println!(
                         "\nWarning: pinned but shipped: refreshed on reinstall, local edit discarded ({}):",

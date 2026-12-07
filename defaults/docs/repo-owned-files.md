@@ -96,12 +96,11 @@ order and the first match decides:
 | The path is listed in `.loom/install-metadata.json`'s `installed_files` | **Removed** — Loom installed it, so Loom may retire it |
 | None of the above | **Preserved** and reported as unmanaged |
 
-A pin therefore does not protect a customized copy of a file Loom ships: the
-reinstall refreshes it and the local edit is gone. The installer names each
-such path whose content differed from the shipped copy — `loom-daemon init`
-under *Warning: pinned but shipped*, `uninstall-loom.sh` as *not removing … a
-reinstall refreshes it* — and says nothing when the refresh rewrote identical
-bytes.
+Reinstall refreshes shipped payload files even when they are pinned. This
+includes payload files directly under `.loom/`. Under *Warning: pinned but
+shipped*, `loom-daemon init` lists each pinned path whose installed bytes
+differed from the replacement. `uninstall-loom.sh` leaves pinned files in place
+and reports which shipped payload files a subsequent reinstall will refresh.
 
 The last row is the important one: **no evidence means no deletion.** A stale
 Loom file that survives is cosmetic drift, and the manifest-driven sweeps in
