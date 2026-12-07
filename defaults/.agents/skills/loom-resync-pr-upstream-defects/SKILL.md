@@ -74,9 +74,23 @@ _resync_list() {
   awk '{ sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); sub(/^\.\//, ""); if ($0 != "") print }' "$1"
 }
 
+# _resync_pins <file> -- _resync_list of a .loom/resync-ignore, each entry
+# followed by the spelling the installer's is_ignored() honours it under as
+# well (#6515): one leading "./" (already gone) and then one leading ".loom/"
+# off, when what remains still holds a "/". Every pin the classifier reads
+# goes through this, so a pin the installer honours holds the classifier back
+# too (#17293): asked for "agents-skills/<name>/SKILL.md" it missed
+# ".loom/agents-skills/<name>/SKILL.md" and read PAYLOAD for a removal the
+# installer refuses to make. The retired list is matched verbatim instead.
+_resync_pins() {
+  [[ -f "$1" ]] || return 0
+  _resync_list "$1" | awk '{ print; n = $0; sub(/^\.loom\//, "", n); if (n != $0 && n ~ /\//) print n }'
+}
+
 # _resync_hit <entries> <path> -- succeed when an entry names <path>. Entries
 # may be spelled ".loom/"-relative or repo-relative (#6515), and ".claude/"
-# and ".agents/" paths either way too. A generated skill has one name more,
+# and ".agents/" paths either way too. Entries are compared as listed: a pin
+# file reaches this through _resync_pins. A generated skill has one name more,
 # the installer's own: resync_agent_skills() hands sync_one() the rel
 # "agents-skills/<name>/SKILL.md", so an entry in that spelling names a
 # ".agents/skills/<name>/SKILL.md" path (#17295). No other path gains one.
@@ -146,8 +160,9 @@ _resync_settings_wiring() {
 # `defaults/.agents/skills/<name>/` and holds at least one marker-carrying
 # skill (it removes nothing otherwise); the copy at <diff-base-commit> carries
 # the `<!-- loom-managed-skill -->` marker; and no .loom/resync-ignore pin
-# holds it, in the spelling the installer checks. Nothing from the checkout
-# is executed and nothing is written; one git grep reads the base commit.
+# holds it, in any spelling the installer honours (_resync_pins). Nothing
+# from the checkout is executed and nothing is written; one git grep reads
+# the base commit.
 # Any read failure fails: the caller reads that as not retired.
 _resync_retired_skill() {
   local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name s valid=0
@@ -161,7 +176,7 @@ _resync_retired_skill() {
     [[ -f "$s" && -r "$s" ]] && grep -qF -e "$marker" "$s" 2>/dev/null && { valid=1; break; }
   done
   [[ "$valid" -eq 1 ]] || return 1
-  _resync_hit "$(_resync_list "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
+  _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
   git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
 }
 
@@ -198,7 +213,7 @@ resync_pr_scope() {
   # read -a splits the tables on whitespace and never glob-expands them.
   local -a managed_a owned_a map_a
   read -r -a managed_a <<<"$managed"; read -r -a owned_a <<<"$owned"; read -r -a map_a <<<"$map"
-  pins="$(_resync_list "$root/.loom/resync-ignore")"
+  pins="$(_resync_pins "$root/.loom/resync-ignore")"
   retired="$(_resync_list "$rel/defaults/.loom-retired.list")"
   while IFS=$'\t' read -r st p; do
     [[ -n "$p" ]] || continue
@@ -328,10 +343,13 @@ derived, installed minus shipped, because ownership is proven by the
 `<!-- loom-managed-skill -->` marker in the file itself. The classifier mirrors
 that predicate (`_resync_retired_skill`) and reads `PAYLOAD` when the release
 ships no `defaults/.agents/skills/loom-<name>/`, the copy at `DIFF_BASE` carried
-the marker, and no pin holds it. A release that still ships the skill, a base
-copy without the marker (a consumer-authored or detached skill), or a missing
-`DIFF_BASE` leaves it `OFF_SURFACE`, and a pin on it keeps it the repo's
-(`REPO_OWNED`); either way it blocks, as before — the bytes proof alone cannot
+the marker, and no pin holds it — in any spelling the installer's
+`is_ignored()` honours, which are the spellings `_resync_pins` reads (#17293).
+A release that still ships the skill, a base copy without the marker (a
+consumer-authored or detached skill), or a missing `DIFF_BASE` leaves it
+`OFF_SURFACE`, and a pin on it keeps it the repo's — `REPO_OWNED` in the
+repo-relative spelling and in every spelling the installer honours alike
+(#17295); either way it blocks, as before — the bytes proof alone cannot
 tell that removal from a deletion of the repo's own.
 
 **A pin on a generated skill holds in the installer's own spelling too**
