@@ -164,12 +164,12 @@ impl TwoOwners {
 
     /// Register `root` in the machine workspace registry while the "daemon"
     /// runs (#13306), the way a surface that persists the registry does:
-    /// `ipc` is `handle_register_workspace`'s load-add-save; otherwise the
+    /// `cli` is the `workspace add` CLI's load-add-save; otherwise the
     /// roster pass's [`crate::fleet_sync::apply_change`]. Neither binds the
     /// root to a writer: the production lookup has to.
-    fn register_at_runtime(&self, root: &Path, via_ipc: bool) {
+    fn register_at_runtime(&self, root: &Path, via_cli: bool) {
         use crate::workspace_registry::WorkspaceRegistry;
-        if via_ipc {
+        if via_cli {
             let mut registry = WorkspaceRegistry::load(&self.registry).unwrap();
             registry.add(root, None).unwrap();
             registry.save(&self.registry).unwrap();
@@ -562,8 +562,8 @@ fn unique() -> String {
 /// from its `origin` at first use: the probe runs under B's writer, admits
 /// the repository, and the write it admits is bound to the same one. A's
 /// writer is never asked. Through both surfaces that persist the registry
-/// behind the daemon's back: the roster pass's add and the
-/// `RegisterWorkspace` handler's write.
+/// behind the daemon's back: the roster pass's add and the `workspace add`
+/// CLI's write.
 #[test]
 #[serial_test::serial(write_scope_cache)]
 fn a_workspace_registered_at_runtime_is_gated_under_its_owners_writer_at_first_use() {
@@ -572,13 +572,13 @@ fn a_workspace_registered_at_runtime_is_gated_under_its_owners_writer_at_first_u
 
 #[serial_test::serial]
 fn a_workspace_registered_at_runtime_is_gated_under_its_owners_writer_at_first_use_body() {
-    for via_ipc in [false, true] {
+    for via_cli in [false, true] {
         let late_repo = format!("{OWNER_B}/late-{}", unique());
         // The startup state: B's writer established, B's one checkout bound.
         let h = TwoOwners::build(true, true, vec![late_repo.clone()]);
         // A second B workspace arrives while the daemon runs. Nothing binds it.
         let late = h.checkout("late", &late_repo, true);
-        h.register_at_runtime(&late, via_ipc);
+        h.register_at_runtime(&late, via_cli);
 
         h.assert_dispatch_uses_b_writer(&late);
     }
