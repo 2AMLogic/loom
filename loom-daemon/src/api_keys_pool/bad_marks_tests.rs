@@ -664,3 +664,60 @@ fn an_absent_releases_file_is_simply_no_releases() {
         Ok(ReleaseOutcome::Unmarked)
     );
 }
+
+/// #16597: an automatic refusal that replaces an operator's timed hold does
+/// not take the hold's deadline with it when a success proves the automatic
+/// mark over.
+#[test]
+fn a_recovery_gives_back_the_operators_hold_an_automatic_mark_replaced() {
+    let clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    let hold = mark_bad_for_class(root, "zai", "alpha", "operator hold", Some(40), None).unwrap();
+    clock.set(T0 + 1);
+    let auto =
+        match escalate_bad_for_class(root, "zai", "alpha", "rate-limited", Some(60), None, T0 + 1)
+            .unwrap()
+        {
+            MarkWrite::Written(mark) => mark,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(auto.operator.as_deref(), Some(&hold));
+    clock.set(T0 + 10);
+    assert!(matches!(
+        release_for_class(root, "zai", "alpha", None, T0 + 10),
+        Ok(ReleaseOutcome::Cleared(_))
+    ));
+    assert_eq!(read_marks(root, "zai").unwrap(), vec![hold.clone()]);
+    assert!(active_mark(root, "zai", "alpha", T0 + 39)
+        .unwrap()
+        .is_some());
+    assert!(active_mark(root, "zai", "alpha", T0 + 41)
+        .unwrap()
+        .is_none());
+}
+
+/// #16597: a refusal an active mark already covers still moves the mark's
+/// instant forward, so a success seen between the two refusals cannot clear it.
+#[test]
+fn a_covered_refusal_keeps_the_latest_instant_it_was_seen() {
+    let clock = test_clock::pin(T0);
+    let tmp = pool(&["alpha"]);
+    let root = tmp.path();
+    automatic(root, "alpha", None, T0);
+    clock.set(T0 + 5);
+    let refreshed =
+        match escalate_bad_for_class(root, "zai", "alpha", "exhausted", Some(3600), None, T0 + 5)
+            .unwrap()
+        {
+            MarkWrite::Written(mark) => mark,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(refreshed.observed_at, Some(T0 + 5));
+    // A delayed success seen at T0+2 proves nothing about the refusal at T0+5.
+    assert_eq!(
+        release_for_class(root, "zai", "alpha", None, T0 + 2),
+        Ok(ReleaseOutcome::Outlived)
+    );
+    assert_eq!(read_marks(root, "zai").unwrap().len(), 1);
+}

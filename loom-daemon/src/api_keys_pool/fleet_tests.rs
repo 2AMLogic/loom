@@ -576,6 +576,41 @@ fn a_recovery_another_host_reported_releases_the_originating_hosts_mark_too() {
     assert_eq!(captain.reports().len(), 3, "the replay was not published either");
 }
 
+/// A failure only another host holds is still proved over by this host's
+/// success: B never failed, so it releases nothing locally, but it publishes
+/// the recovery and A lets the key go when it next selects.
+#[test]
+fn a_recovery_on_a_host_that_never_failed_releases_the_peers_mark() {
+    let captain = TestCaptain::start();
+    let a = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let b = Host::fleet(&captain, B, &["alpha"]);
+    let clock = pin(&captain, T0);
+    ingested(&a, "alpha", T0);
+    captain.reported(1);
+    assert!(a.active("alpha", Some(CLASS)).is_some());
+
+    clock.set(T0 + 30);
+    captain.set(T0 + 30);
+    assert_eq!(
+        recovered(&b.site, PROVIDER, "alpha", Some(CLASS), T0 + 30),
+        Ok(ReleaseOutcome::Unmarked)
+    );
+    assert_eq!(captain.reported(2).len(), 2, "B published the recovery it witnessed");
+
+    clock.set(T0 + 40);
+    captain.set(T0 + 40);
+    assert_eq!(a.chosen(Some(CLASS)), "alpha");
+    assert!(a.active("alpha", Some(CLASS)).is_none());
+
+    // A success on a key nobody holds is still not news.
+    let before = captain.reports().len();
+    assert_eq!(
+        recovered(&b.site, PROVIDER, "alpha", Some(CLASS), T0 + 41),
+        Ok(ReleaseOutcome::Unmarked)
+    );
+    assert_eq!(captain.reports().len(), before);
+}
+
 /// Delayed success delivery: a recovery delivered again after a newer
 /// failure keeps its original place. The newer failure stays, with its
 /// original deadline, on the fleet and on the host.

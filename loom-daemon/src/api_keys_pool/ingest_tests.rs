@@ -1058,3 +1058,34 @@ fn the_exit_pass_orders_a_proxied_launchs_evidence_by_the_proxy_observation() {
         .expect("evidence with no earlier instant is timed at the pass");
     assert_eq!(mark.observed_at, Some(T0 + 40));
 }
+
+/// #16597: a launch's failure is attributed to the pool its record names,
+/// never to whichever pool holds that account name now.
+#[test]
+fn a_launch_record_names_the_pool_its_failure_is_attributed_to() {
+    let ws = workspace(&["alpha"]);
+    let mut value = serde_json::from_str::<serde_json::Value>(
+        launch_line("pool", Some("alpha"), "glm-5.3-flash")
+            .strip_prefix(LAUNCH_RECORD_PREFIX)
+            .unwrap(),
+    )
+    .unwrap();
+    value["credentialPool"] = "shared".into();
+    let text = format!("{LAUNCH_RECORD_PREFIX}{value}");
+    let record = parse_launch_record(&text).unwrap();
+    assert_eq!(record.pool_origin.as_deref(), Some("shared"));
+    // The shared pool is not enabled here: the failure is not re-pointed at
+    // the per-repo account of the same name.
+    assert!(record.site(ws.path()).is_err());
+
+    let local = LaunchRecord {
+        pool_origin: Some("workspace".into()),
+        ..record.clone()
+    };
+    assert_eq!(local.site(ws.path()).unwrap().root, pool_root(ws.path()));
+    let bogus = LaunchRecord {
+        pool_origin: Some("elsewhere".into()),
+        ..record
+    };
+    assert!(bogus.site(ws.path()).is_err());
+}

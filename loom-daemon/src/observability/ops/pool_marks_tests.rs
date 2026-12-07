@@ -111,6 +111,7 @@ fn feedback(classification: Classification, marked: bool) -> LaunchFeedback {
             resets_at: Some(61),
             model_class: None,
             observed_at: None,
+            operator: None,
         }),
         detail: "api-keys pool: bad-marked zai/alice-SECRET-ACCOUNT".into(),
     }

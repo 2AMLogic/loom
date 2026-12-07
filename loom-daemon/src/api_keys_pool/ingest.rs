@@ -114,6 +114,23 @@ pub struct LaunchRecord {
     pub account: Option<String>,
     /// The resolved model, used to scope a mark to one model class.
     pub model: Option<String>,
+    /// `credentialPool` — which pool the account was selected from
+    /// ([`super::fleet::ORIGIN_SHARED`] / [`super::fleet::ORIGIN_WORKSPACE`]).
+    /// `None` on a record written before the field existed (#16597).
+    pub pool_origin: Option<String>,
+}
+
+impl LaunchRecord {
+    /// The pool this launch's account came from (#16597): the one its record
+    /// names, never whichever pool holds the name today.
+    fn site(&self, workspace: &Path) -> Result<super::fleet::Site, String> {
+        super::fleet::Site::for_origin(
+            workspace,
+            self.provider.as_deref().unwrap_or_default(),
+            self.account.as_deref().unwrap_or_default(),
+            self.pool_origin.as_deref(),
+        )
+    }
 }
 
 impl LaunchRecord {
@@ -234,6 +251,7 @@ fn credential_fields(body: &str) -> Option<LaunchRecord> {
         provider: string("credentialProvider"),
         account: string("credentialAccount"),
         model: string("model"),
+        pool_origin: string("credentialPool"),
     })
 }
 
@@ -333,7 +351,7 @@ pub fn ingest_launch_log_since(
     if let Some(feedback) = credential_fault(&record, classification, &provider_text) {
         return Some(feedback);
     }
-    match super::fleet::Site::resolve(workspace, &provider) {
+    match record.site(workspace) {
         Ok(site) => {
             ingest_classified(&site, record, classification, &provider_text, output, evidence_at)
         }
@@ -522,7 +540,7 @@ pub fn apply_mark_at(
     if let Some(feedback) = credential_fault(&record, classification, provider_text) {
         return Some(feedback);
     }
-    match super::fleet::Site::resolve(workspace, &provider) {
+    match record.site(workspace) {
         Ok(site) => {
             apply_mark_in(&site, record, classification, provider_text, origin, evidence_at)
         }

@@ -153,6 +153,77 @@ impl Site {
     }
 }
 
+/// The `credentialPool` value for a per-repo pool in the launch record.
+pub const ORIGIN_WORKSPACE: &str = "workspace";
+/// The `credentialPool` value for the shared machine-level pool.
+pub const ORIGIN_SHARED: &str = "shared";
+
+impl Site {
+    /// Which pool this site is, as the launch record names it
+    /// (`credentialPool`): [`ORIGIN_SHARED`] or [`ORIGIN_WORKSPACE`].
+    #[must_use]
+    pub fn origin(&self) -> &'static str {
+        match self.link {
+            Link::Local => ORIGIN_WORKSPACE,
+            Link::Shared(_) => ORIGIN_SHARED,
+        }
+    }
+
+    /// The pool a launch's account was selected from, as its record named it
+    /// (#16597). Unlike [`Self::resolve`] this never re-derives the pool from
+    /// what is registered *now*: a local account removed since the launch
+    /// must not turn its retained failure into a mark on a shared key of the
+    /// same name.
+    ///
+    /// `origin` is the record's `credentialPool`. A record without one
+    /// predates the field and cannot say which pool it chose, so it resolves
+    /// as before — unless `account` is registered in more than one pool, in
+    /// which case it is refused as ambiguous rather than guessed.
+    ///
+    /// # Errors
+    /// A message naming why no single pool can be named.
+    pub fn for_origin(
+        workspace: &Path,
+        provider: &str,
+        account: &str,
+        origin: Option<&str>,
+    ) -> Result<Self, String> {
+        let root = match origin {
+            Some(ORIGIN_WORKSPACE) => super::paths::per_repo_api_keys_dir(workspace),
+            Some(ORIGIN_SHARED) => super::paths::shared_api_keys_dir()
+                .ok_or_else(|| "the shared API-key pool is no longer enabled".to_string())?,
+            Some(other) => return Err(format!("unknown credential pool {other:?}")),
+            None => {
+                let holding = super::paths::pool_roots(workspace)
+                    .into_iter()
+                    .filter(|root| {
+                        super::paths::list_account_files(&super::paths::provider_dir(
+                            root, provider,
+                        ))
+                        .is_ok_and(|files| {
+                            files.iter().any(|file| {
+                                file.file_stem().and_then(|stem| stem.to_str()) == Some(account)
+                            })
+                        })
+                    })
+                    .count();
+                if holding > 1 {
+                    return Err(format!(
+                        "the launch record names no pool and {provider}/{account} is registered \
+                         in more than one"
+                    ));
+                }
+                return Self::resolve(workspace, provider).map_err(|e| e.to_string());
+            }
+        };
+        Ok(Self {
+            workspace: workspace.to_path_buf(),
+            link: Link::for_root(workspace, &root),
+            root,
+        })
+    }
+}
+
 /// The captain's live observations, as one host read them (#16596): one record
 /// per scope, the fleet's latest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -415,8 +486,10 @@ pub fn publish_mark(
 /// fleet then hears one recovery per scope the success speaks for, so a peer's
 /// class-scoped failure and an account-wide one both clear.
 ///
-/// Only a release that dropped something is published, and only when the pool
-/// is fleet-shared: an unrelated success, on a key nobody holds, is not news.
+/// A recovery is published when the release dropped something, or when the
+/// fleet holds a failure of the key — another host's — that this success proves
+/// over. Only when the pool is fleet-shared: an unrelated success, on a key
+/// nobody holds, is not news.
 ///
 /// # Errors
 /// As [`bad_marks::release_for_class`]: then nothing was released or
@@ -430,33 +503,84 @@ pub fn recovered(
 ) -> Result<ReleaseOutcome, String> {
     let outcome =
         bad_marks::release_for_class(&site.root, provider, account, model_class, observed_at)?;
-    if let ReleaseOutcome::Cleared(marks) = &outcome {
-        log::info!(
-            "api-keys pool: released {provider}/{account}: {} automatic mark(s), a request \
-             having been admitted at {observed_at}",
-            marks.len()
-        );
-        let class = model_class.and_then(bad_marks::normalize_model_class);
-        let scopes = std::iter::once(None).chain(class.map(Some));
-        let observations: Vec<KeyObservation> = scopes
-            .map(|model_class| KeyObservation {
-                provider: provider.to_string(),
-                account: account.to_string(),
-                model_class,
-                kind: KeyMarkKind::Recovered,
-                resets_at: None,
-                observed_at,
-            })
-            .collect();
-        report(
-            site,
-            "recovery",
-            format!("{provider}/{account}"),
-            observations,
-            Delivery::Awaited,
-        );
+    let class = model_class.and_then(bad_marks::normalize_model_class);
+    match &outcome {
+        ReleaseOutcome::Cleared(marks) => {
+            log::info!(
+                "api-keys pool: released {provider}/{account}: {} automatic mark(s), a request \
+                 having been admitted at {observed_at}",
+                marks.len()
+            );
+            announce_recovery(site, provider, account, class.as_deref(), observed_at);
+        }
+        // Nothing here to release: the failure may be only another host's,
+        // which no one else can prove over. That host reads this recovery back
+        // ([`reconcile`]) — but only if it is published, so look at what the
+        // fleet holds before deciding it is not news.
+        ReleaseOutcome::Unmarked => {
+            if peer_failure_proven_over(site, provider, account, class.as_deref(), observed_at) {
+                announce_recovery(site, provider, account, class.as_deref(), observed_at);
+            }
+        }
+        ReleaseOutcome::Outlived => {}
     }
     Ok(outcome)
+}
+
+/// Publish one recovery per scope a success on `class` speaks for.
+fn announce_recovery(
+    site: &Site,
+    provider: &str,
+    account: &str,
+    class: Option<&str>,
+    observed_at: u64,
+) {
+    let scopes = std::iter::once(None).chain(class.map(|c| Some(c.to_string())));
+    let observations: Vec<KeyObservation> = scopes
+        .map(|model_class| KeyObservation {
+            provider: provider.to_string(),
+            account: account.to_string(),
+            model_class,
+            kind: KeyMarkKind::Recovered,
+            resets_at: None,
+            observed_at,
+        })
+        .collect();
+    report(
+        site,
+        "recovery",
+        format!("{provider}/{account}"),
+        observations,
+        Delivery::Awaited,
+    );
+}
+
+/// Whether the fleet holds a live failure of `provider/account` that a success
+/// on `class` seen at `observed_at` proves over, and no recovery after it has
+/// already. Reads the captain, so only when the pool has one.
+fn peer_failure_proven_over(
+    site: &Site,
+    provider: &str,
+    account: &str,
+    class: Option<&str>,
+    observed_at: u64,
+) -> bool {
+    if site.link.captain().is_none() {
+        return false;
+    }
+    let snapshot = Snapshot::fetch(&site.link);
+    let releases = bad_marks::read_releases(&site.root, provider).unwrap_or_default();
+    let now = bad_marks::epoch_now();
+    snapshot.observations.iter().any(|failure| {
+        failure.kind != KeyMarkKind::Recovered
+            && failure.provider == provider
+            && failure.account == account
+            && failure.resets_at.is_some_and(|resets_at| resets_at > now)
+            && failure.observed_at < observed_at
+            && bad_marks::recovery_covers(class, failure.model_class.as_deref())
+            && snapshot.recovered_at(provider, account, failure.model_class.as_deref(), &releases)
+                <= failure.observed_at
+    })
 }
 
 /// Bring `provider`'s automatic marks in this pool in line with `snapshot`

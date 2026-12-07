@@ -113,6 +113,12 @@ pub struct BadMark {
     /// either is delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<u64>,
+    /// The operator's hold this automatic mark replaced (#16597), kept so a
+    /// recovery gives the operator's deadline back instead of dropping it
+    /// with the automatic mark. Only ever an operator's mark
+    /// ([`BadMark::observed_at`] `None`), and only while it was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<Box<BadMark>>,
 }
 
 impl BadMark {
@@ -677,9 +683,55 @@ fn write_mark(
             })
             .max_by_key(|m| m.resets_at.unwrap_or(u64::MAX));
         if let Some(existing) = covering {
-            return Ok(MarkWrite::AlreadyCovered(existing.clone()));
+            let (covering_name, covering_class, covering_resets) =
+                (existing.name.clone(), existing.model_class.clone(), existing.resets_at);
+            // #16597: a refusal an active mark already covers still happened,
+            // and a recovery is weighed against the latest one. Without the
+            // newest instant on the mark, a success seen between the two
+            // refusals would clear a key the later refusal had held.
+            if let Some(seen) = observed_at {
+                if let Some(mark) = marks.iter_mut().find(|m| {
+                    m.name == covering_name
+                        && m.model_class == covering_class
+                        && m.resets_at == covering_resets
+                        && m.observed_at.is_some_and(|have| have < seen)
+                }) {
+                    mark.observed_at = Some(seen);
+                    let refreshed = mark.clone();
+                    write_marks(root, provider, &marks)?;
+                    // Written: the newer instant is news the fleet orders by.
+                    return Ok(MarkWrite::Written(refreshed));
+                }
+            }
+            return Ok(MarkWrite::AlreadyCovered(
+                marks
+                    .iter()
+                    .find(|m| {
+                        m.name == covering_name
+                            && m.model_class == covering_class
+                            && m.resets_at == covering_resets
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| unreachable!("the covering mark is in the list")),
+            ));
         }
     }
+    // An automatic mark that replaces an active operator hold keeps it, so the
+    // hold survives the mark's escalation and its recovery (#16597).
+    let operator = if writer.never_shortens() {
+        marks
+            .iter()
+            .find(|m| m.name == name && m.model_class == model_class)
+            .and_then(|m| {
+                if m.observed_at.is_none() && m.is_active_at(now) {
+                    Some(Box::new(m.clone()))
+                } else {
+                    m.operator.clone().filter(|held| held.is_active_at(now))
+                }
+            })
+    } else {
+        None
+    };
     // Replace only the same (account, class) pair: a class-scoped mark must
     // not clear the account-wide one, nor another class's.
     marks.retain(|m| !(m.name == name && m.model_class == model_class));
@@ -690,6 +742,7 @@ fn write_mark(
         resets_at: wanted,
         model_class,
         observed_at,
+        operator,
     };
     marks.push(mark.clone());
     marks.sort_by(|a, b| {
@@ -921,7 +974,20 @@ pub fn release_for_class(
     let ReleaseOutcome::Cleared(released) = outcome else {
         return Ok(outcome);
     };
+    // An operator's hold the automatic mark replaced comes back as itself.
+    let mut restored: Vec<BadMark> = Vec::new();
+    for mark in &released {
+        if let Some(held) = mark.operator.as_ref().filter(|held| held.is_active_at(now)) {
+            restored.push((**held).clone());
+        }
+    }
     marks.retain(|m| !released.contains(m));
+    marks.extend(restored);
+    marks.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.model_class.cmp(&b.model_class))
+    });
     let mut releases = read_releases(root, provider)?;
     record_release(
         &mut releases,

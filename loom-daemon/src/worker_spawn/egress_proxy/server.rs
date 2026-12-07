@@ -540,10 +540,23 @@ async fn forward(
     // Reply first, release second (#16597): the client already has its whole
     // response, and a launch on a pool account weighs this success against
     // the pool's automatic marks only now.
-    if record.pool_account().is_some() && record.recovery_due() {
+    if record.pool_account().is_some() && admits_work(head) && record.recovery_due() {
         recover_at_proxy(record.clone(), answered_at).await;
     }
     streamed
+}
+
+/// Whether a 2xx to `head` is the provider **admitting work** against the
+/// account's allowance (#16597): a generation request, as opposed to a
+/// metadata read (`GET /v1/models`) or a free token count, which succeed on an
+/// account whose quota is spent and so prove nothing about it.
+fn admits_work(head: &Head) -> bool {
+    if !head.method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let path = path_and_query(head);
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    !path.trim_end_matches('/').ends_with("/count_tokens")
 }
 
 /// Buffer up to `cap` bytes of `response`'s body. Only ever called on an
@@ -796,7 +809,11 @@ async fn recover_at_proxy(record: Record, observed_at: u64) {
     match outcome {
         // Nothing left to release on this account, or another writer got
         // there first: the next success needs no early look.
-        Ok(Ok(ReleaseOutcome::Cleared(_) | ReleaseOutcome::Unmarked)) => {}
+        // The marks this launch wrote are gone, so its next refusal — even of
+        // the same strength — is a new fact and must mark and publish again.
+        Ok(Ok(ReleaseOutcome::Cleared(_) | ReleaseOutcome::Unmarked)) => {
+            record.rearm_bad_mark(observed_at);
+        }
         // The mark is newer than this success. It stays armed, so the next
         // one is weighed at once rather than after the gap.
         Ok(Ok(ReleaseOutcome::Outlived)) => record.await_recovery(),
@@ -870,5 +887,28 @@ mod reset_evidence_tests {
             resolve_cooldown(classification, &text, seen, None),
             Some((171, CooldownSource::ProviderReset))
         );
+    }
+}
+
+#[cfg(test)]
+mod admits_work_tests {
+    use super::*;
+
+    fn head(method: &str, target: &str) -> Head {
+        Head {
+            method: method.to_string(),
+            target: target.to_string(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// #16597: only a generation request is the provider admitting work.
+    #[test]
+    fn only_a_generation_request_proves_the_allowance_back() {
+        assert!(admits_work(&head("POST", "/v1/messages")));
+        assert!(admits_work(&head("post", "/v1/chat/completions?x=1")));
+        assert!(!admits_work(&head("GET", "/v1/models")));
+        assert!(!admits_work(&head("POST", "/v1/messages/count_tokens")));
+        assert!(!admits_work(&head("POST", "/v1/messages/count_tokens?beta=1")));
     }
 }

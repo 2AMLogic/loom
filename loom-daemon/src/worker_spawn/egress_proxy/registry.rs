@@ -473,6 +473,16 @@ impl Record {
         self.marked_since_success.store(true, Ordering::SeqCst);
     }
 
+    /// Forget the strength this launch has marked, once a success seen at
+    /// `released_at` has let its marks go (#16597): a refusal of the same
+    /// strength afterwards is new evidence, not a repeat. A refusal seen at
+    /// or after the success is left standing.
+    pub(super) fn rearm_bad_mark(&self, released_at: u64) {
+        if self.bad_marked_at.load(Ordering::SeqCst) < released_at {
+            self.bad_marked.store(0, Ordering::SeqCst);
+        }
+    }
+
     /// When this launch's proxy last bad-marked (#16597); `0` if it never did.
     #[must_use]
     pub fn bad_marked_at(&self) -> u64 {
@@ -738,5 +748,30 @@ impl Registry {
 
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Record>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod rearm_tests {
+    use super::*;
+
+    /// #16597: after a recovery the launch's next refusal of the same strength
+    /// marks again; one seen at or after the success stays counted.
+    #[test]
+    fn a_recovery_rearms_the_launchs_bad_mark_level_unless_the_refusal_is_newer() {
+        let record = Record::new(
+            "launch-16597",
+            "claude",
+            Upstream::parse("https://api.anthropic.com").unwrap(),
+            HeaderStyle::AuthorizationBearer,
+            "key",
+        );
+        assert!(record.begin_bad_mark(Some(60)));
+        record.note_bad_mark(100);
+        assert!(!record.begin_bad_mark(Some(60)));
+        record.rearm_bad_mark(100);
+        assert!(!record.begin_bad_mark(Some(60)), "a refusal at the success's instant stands");
+        record.rearm_bad_mark(101);
+        assert!(record.begin_bad_mark(Some(60)));
     }
 }
