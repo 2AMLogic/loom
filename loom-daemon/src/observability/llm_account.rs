@@ -105,6 +105,14 @@ pub fn agreed<'a>(launches: impl IntoIterator<Item = &'a TraceAttributes>) -> Op
 /// `loom.runtime.usage`. Absent when affinity was disabled or pinned.
 pub const CACHE_AFFINITY_HIT_KEY: &str = "loom.tokens.cache_affinity_hit";
 
+/// Stamp [`CACHE_AFFINITY_HIT_KEY`] on a launch's attributes (`"true"` /
+/// `"false"`). No-op when prompt-cache affinity was inactive or bypassed.
+pub fn stamp_cache_affinity_hit(attributes: &mut TraceAttributes, hit: Option<bool>) {
+    if let Some(hit) = hit {
+        attributes.insert(CACHE_AFFINITY_HIT_KEY.into(), if hit { "true" } else { "false" }.into());
+    }
+}
+
 /// Stamp the seats `launches` agree on onto a usage span's attributes, each
 /// key on its own terms.
 pub fn stamp_agreed<'a>(
@@ -143,9 +151,7 @@ pub fn record_drawn_seat_with_affinity(
     };
     let mut attributes = TraceAttributes::new();
     stamp(&mut attributes, runtime, Some(account));
-    if let Some(hit) = cache_affinity_hit {
-        attributes.insert(CACHE_AFFINITY_HIT_KEY.into(), if hit { "true" } else { "false" }.into());
-    }
+    stamp_cache_affinity_hit(&mut attributes, cache_affinity_hit);
     if attributes.is_empty() {
         return;
     }
