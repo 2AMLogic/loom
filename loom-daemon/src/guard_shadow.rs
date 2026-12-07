@@ -19,7 +19,8 @@
 //!   it has decided, passing its own verdict and rule tag.
 //!
 //! Both stop at a hard deadline (`--deadline-ms`, default
-//! [`DEFAULT_DEADLINE_MS`]) enforced by the process itself, so the hook needs
+//! [`DEFAULT_DEADLINE_MS`], at most [`MAX_DEADLINE_MS`]) enforced by the
+//! process itself, so the hook needs
 //! no `timeout(1)` (absent on stock macOS). Past it the process exits 0
 //! silently: allow when enforcing, no record in shadow.
 //!
@@ -100,6 +101,16 @@ pub const ATTR_EVAL_US: &str = "loom.guard.eval_us";
 
 /// Default hard deadline for one `guard bash` process, from `main`.
 pub const DEFAULT_DEADLINE_MS: u64 = 50;
+/// Longest deadline honoured, whatever the flag or an inherited
+/// `LOOM_GUARD_SHADOW_DEADLINE_MS` asks for: the deadline is the hook's hang
+/// protection, and no value may take it away.
+pub const MAX_DEADLINE_MS: u64 = 500;
+
+/// The deadline actually armed for a requested one.
+#[must_use]
+pub fn effective_deadline(requested_ms: u64) -> Duration {
+    Duration::from_millis(requested_ms.min(MAX_DEADLINE_MS))
+}
 /// Extra time the deadline grants a journal append already under way, so a
 /// record is not cut mid-line.
 const WRITE_GRACE: Duration = Duration::from_millis(100);
@@ -147,8 +158,9 @@ struct BashArgs {
     )]
     bash_rule: String,
 
-    /// Hard deadline for the whole process, in milliseconds. The env var is a
-    /// seam for tests on loaded machines, where a debug build can need more.
+    /// Hard deadline for the whole process, in milliseconds, clamped to
+    /// [`MAX_DEADLINE_MS`]. The env var is a seam for tests on loaded
+    /// machines, where a debug build can need more.
     #[arg(long, env = "LOOM_GUARD_SHADOW_DEADLINE_MS", default_value_t = DEFAULT_DEADLINE_MS)]
     deadline_ms: u64,
 }
@@ -239,7 +251,7 @@ fn arm_deadline(deadline: Duration) {
 }
 
 fn run_bash(args: &BashArgs) {
-    arm_deadline(Duration::from_millis(args.deadline_ms));
+    arm_deadline(effective_deadline(args.deadline_ms));
     let env = |k: &str| std::env::var(k).ok();
     if args.shadow {
         // Outside a traced execution: read nothing, write nothing.

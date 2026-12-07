@@ -64,7 +64,7 @@ impl Fixture {
             .env("LOOM_ROLE", "builder")
             // A debug build on a loaded machine can pass the 50 ms default
             // before it records; the deadline test sets its own.
-            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", "10000")
+            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", "500")
             .env("LOOM_RUNTIME", "claude")
             .env("LOOM_SWEEP_ID", "step-builder-17177-1")
             .env_remove("LOOM_TRACEPARENT")
@@ -287,6 +287,30 @@ fn the_process_stops_itself_at_its_deadline() {
     };
     assert_eq!(status.code(), Some(0));
     assert!(f.records().is_empty());
+}
+
+#[test]
+fn an_inherited_huge_deadline_is_clamped() {
+    let f = Fixture::new();
+    // An hour asked for by env: the process must still stop near the 500 ms
+    // cap, or an inherited value would remove the hook's hang protection.
+    let mut cmd = f.base(BIN, true);
+    cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "3600000")
+        .args(["guard", "bash", "--shadow"]);
+    let mut child = cmd.spawn().unwrap();
+    let _stdin = child.stdin.take();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            panic!("deadline not clamped: still running after 5 s");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(0));
 }
 
 #[test]

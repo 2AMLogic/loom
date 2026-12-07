@@ -54,7 +54,7 @@ rs_run() {
     shift 2
     local -a envs=(LOOM_TRACE_CONTEXT_FILE="$RS_CTX" LOOM_TRACEPARENT="$RS_TP"
         RS_ARGV_LOG="$RS_ARGV" RS_STDIN_LOG="$RS_STDIN" LOOM_DAEMON_SELF_BIN="$bin"
-        LOOM_GUARD_SHADOW_DEADLINE_MS=10000 "$@")
+        LOOM_GUARD_SHADOW_DEADLINE_MS=500 "$@")
     local out rc=0
     out=$(make_input "$cmd" "$TEST_REPO" | env "${envs[@]}" "$GUARD" 2>/dev/null) || rc=$?
     printf '%s\nexit=%s\n' "$out" "$rc"

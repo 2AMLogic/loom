@@ -248,6 +248,7 @@ guard_verdict_telemetry() {
 # costs no jq here. The original stdin ($INPUT) goes on stdin, never argv.
 _GUARD_BASH_VERDICT=allow
 _GUARD_BASH_RULE=""
+# requires-daemon: guard optional   #17177 — shadow only; an older daemon's "unrecognized subcommand" exit is discarded, so the bash verdict stands and no guard.shadow span is written.
 # shellcheck disable=SC2329  # invoked from the EXIT trap installed below
 rust_guard_shadow() {
     local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"

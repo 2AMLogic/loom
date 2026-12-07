@@ -272,3 +272,11 @@ fn evaluate_reads_the_command_through_the_crate() {
     assert_eq!(v.decision, Decision::Deny, "{v:?}");
     assert_eq!(v.rule, Some("catastrophic:rm-root"));
 }
+
+#[test]
+fn deadline_is_clamped_so_no_value_removes_the_hang_protection() {
+    assert_eq!(effective_deadline(DEFAULT_DEADLINE_MS), Duration::from_millis(50));
+    assert_eq!(effective_deadline(0), Duration::ZERO);
+    assert_eq!(effective_deadline(MAX_DEADLINE_MS), Duration::from_millis(MAX_DEADLINE_MS));
+    assert_eq!(effective_deadline(u64::MAX), Duration::from_millis(MAX_DEADLINE_MS));
+}
