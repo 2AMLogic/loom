@@ -2590,6 +2590,7 @@ Guard denies (Issue #11582) and generic-guard verdicts (epic #17177):
 |---|---|---|---|
 | `guard.cargo_target_dir.denied` span | instant; a child of the agent's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`), so only a session inside a traced execution exports one | `loom.guard.root` (`/tmp`, `$TMPDIR`, `~/.cache`, `~`, `.loom/target-*`), `loom.guard.source` (`inherited`, `inline`, `env`, `export`, `target-dir-flag`, `make-arg`), `loom.role` | one `loom:cargo-target-dir` deny: a cargo build whose target dir was under a root nothing owns ([`guard-hooks.md`](guard-hooks.md#cargo-target-dir-guard-guardscargotargetdir--loom_guard_cargo_target_dir)). Never the path or the command |
 | `guard.verdict` span | instant; one per ask or deny from `guard-destructive-generic.sh`, a child of the agent's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`) by `loom-daemon guards verdict`, so only a session inside a traced execution exports one (epic #17177) | `loom.guard.verdict` (`ask`, `deny`), `loom.guard.category` (the rule family, a closed set), `loom.guard.rule` (the stable rule tag, a command-derived or pattern suffix replaced by a 12-hex sha256), `loom.guard.command_sha` (12-hex sha256 prefix of the command), `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` | which generic-guard rule refused or questioned a command ([`guard-hooks.md`](guard-hooks.md#verdict-telemetry-guardverdict-epic-17177)). Never the command, a path or the reason text |
+| `guard.shadow` span | instant; one per Bash call the Rust guard (run in shadow beside the bash guard by `loom-daemon guard bash --shadow`) would act on, could not fully read, or disagrees with bash about — Rust decision not allow, or `would` set, or parse not `understood`, or Rust decision ≠ bash verdict; a child of the agent's execution span through its trace journal, so only a traced execution exports one (epic #17177) | `loom.guard.verdict` (Rust: `allow`, `ask`, `deny`), `loom.guard.rule` and `loom.guard.category` when a rule fired, `loom.guard.would` (`ask`, `deny`), `loom.guard.parse` (`understood`, `unresolved`, `failed`), `loom.guard.unresolved` (construct classes, comma-separated), `loom.guard.command_sha` (joins the bash `guard.verdict` span), `loom.guard.bash_verdict`, `loom.guard.bash_rule`, `loom.guard.agree` (`true` when bash's verdict equals the Rust decision, or its `would` when the decision is allow), `loom.guard.eval_us`, `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` | how often the Rust guard would act, where it disagrees with bash, and which constructs it cannot read — the evidence for promoting a rule out of `log` mode ([`guard-hooks.md`](guard-hooks.md#rust-guard-shadow-guardshadow-guardsrustshadow-epic-17177)). Never the command, a path or a reason text |
 | `build_gate.run` span | one per host-side run of `buildGate.command`; pre-flight's is a child of the sweep's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`; an attended session with no `LOOM_TRACEPARENT` emits none), the main-health gate's is its own root through the ops sink | `loom.build_gate.stage` (`preflight` / `main_health`), `loom.build_gate.tier` (`fast` / `full`), `loom.build_gate.outcome` (`pass` / `pass_flaky` / `fail` / `unresolved` / `timeout` / `unevaluated`), `loom.build_gate.duration_ms`, `loom.build_gate.attempt` (1-based within the pre-flight episode; `1` for main-health) | what host-side gating costs and how often it fails, per stage and tier (#11690: CI is the test gate, pre-flight is the fast tier). Status `error` unless `pass` / `pass_flaky`. Never the command, a path or the output |
 | `reaper.pass` span | one per worktree-reaper pass over one repo and worktree class, through the ops sink: an instant span, its own root (#12461) | `loom.repo` (workspace directory name, never a path), `loom.reaper.class` (`issue` / `pr` / `seat` — the last the private-workspace seat pass, whose `loom.repo` is the seat's account name, #14678), `loom.reaper.phase` (`reap` removes worktrees; `reclaim` removes build-artifact directories from kept ones), `loom.reaper.scanned` / `removed` / `failed` / `preserved` (worktrees for `reap`; artifact directories removed and worktrees left whole for `reclaim`), `loom.reaper.bytes` (bytes freed; `reap` measures only while an ops sink is registered), `loom.reaper.preserved.<reason>` with `<reason>` one of `in_use` / `unmanaged` / `editable_install` / `issue_open` / `pr_open` / `pr_unknown` / `not_merged` / `grace` / `uncommitted` / `private_workspace` / `backup_failed` / `other` (the gate's fixed category, never its wording; absent when 0), `loom.reaper.backed_up` (open-item worktrees whose whole state was pushed to a remote backup ref before removal, #12458; always `0` for `reclaim`), `loom.reaper.backup_refs` (those refs, space-separated — `refs/loom/backup/<issue-N or pr-N>/<branch or detached>/<UTC stamp>` on `origin`, the restore handle; absent when none) | what the reaper scanned, removed, kept and freed per pass, where #12453 had only host logs and `du`. Status `error` when a removal failed. Carries the daemon version and full SHA like every span |
 | `loom.seat_reclaim` span | instant, its own root, through the ops sink; one per **seat** a private-workspace seat-reclaim walk reached or skipped — ran and skipped alike (Issue #17217) | `loom.seat_reclaim.seat` (the seat's account name, never a host path), `loom.seat_reclaim.host` (this host's id, the same value as the resource's `host.name`), `loom.seat_reclaim.outcome` (`reclaimed` — the in-container verb ran to a usable report, whether or not it freed anything, so "ran and found nothing" stays distinct from "never ran"; `skip(image)` — the session image predates the verb, answers in another protocol, or the exec failed; `skip(busy)` / `skip(stopped)` / `skip(not-idle)` — the pass working as designed, nothing for an operator to fix; `error` — any other failure on the way to the verb), `loom.seat_reclaim.image` (the session image reference the container runs, `Config.Image` — the in-container verb's version proxy, since a stock release image is tagged with the `loom-daemon` version it ships; compare it with the host daemon's `loom.daemon.version` to spot a stale seat. Absent when the attempt returned before the container was inspected, a busy seat for instance), `loom.seat_reclaim.bytes` (bytes freed; `0` for a skipped seat), `loom.seat_reclaim.scratch_removed` / `.worktrees_removed` / `.trees_removed` / `.clones_removed` (step-scratch entries, linked worktrees, idle clone working trees and idle clones removed; `0` each for a skipped seat, never absent), `loom.seat_reclaim.duration_ms` (the attempt's wall time, a skip's or a run's) | is reclaim running on a host, and what does it free per seat — the store's copy of the walk's completion line, which before #17217 existed only in the host log, so days of `skip(image)` walks went unseen while seat volumes filled to `ENOSPC` (the incident behind #17217). Status `error` on every seat span of a walk that reached **no** seat and had at least one skip an operator must act on (the same predicate as the eager-reclaim alert, `SeatReclaimReport::unusable_cause`), with a fixed status message naming the counts — the shape an alert rule matches; `ok` when any seat ran or every skip was benign. Never the skip's free-text reason, a host path, or the walk's origin. Carries the daemon version and full SHA like every span |
@@ -3820,15 +3821,85 @@ than a `0`; the next successful read is exported as it is, lower or higher.
 Additive optional field: no `schema_version` bump, and a record written
 without it decodes with the field absent.
 
+**CPU package energy (Issue #17238).** On Linux each record also carries the
+optional `cpu_package_energy_joules`: the energy the host's CPU packages have
+drawn, cumulative, in joules. It comes from the kernel's powercap interface:
+every top-level `intel-rapl:<n>` zone under `/sys/class/powercap`, read through
+its `energy_uj` (microjoules) and `max_energy_range_uj`, each package once. The
+`core`, `uncore` and `dram` zones (`intel-rapl:<n>:<m>`) are parts of a package
+and are not read, so a package is never counted twice. It is exported raw as
+one gauge-typed series per host, `loom.host.cpu_package_energy_joules_total`
+(unit `J`), the way `host.health` exports its own cumulative counters
+(`loom.host.swap_in_bytes_total`): no `_ewma_` twin and not a `SIGNALS` entry.
+Additive optional field: no `schema_version` bump, and a record written without
+it decodes with the field absent.
+
+**Counter semantics.** The value never decreases while one daemon runs.
+
+- *First read*: the counters as read, summed over the packages. A reading, not a
+  zero baseline.
+- *Every later tick* adds what each package consumed since the previous tick. A
+  package's counter wraps within its own `max_energy_range_uj` (65,532,610,987
+  µJ, about 65.5 kJ, on the host this was built on: every few minutes at server
+  power); the wrap is undone with the reported range, so the total passes the
+  range without a jump.
+- *Reset*: the counter restarts from a lower value, falling by more than a wrap
+  explains. That interval adds nothing: the total holds, and the new reading is
+  the baseline. The test is a ceiling: a decrease counts as a wrap only when the
+  energy it implies is at most 1 kW sustained over the interval between the two
+  reads (`MAX_PACKAGE_WATTS`), well above any shipping server socket's rating. A
+  reset that begins with the counter in the last few kilojoules of its range is
+  indistinguishable from a wrap and is counted as one; the ceiling bounds that
+  mistake to one interval of at most 1 kW per package.
+- *Gap*: a tick that could not read every package has no point, never `0`. When
+  the counters return they are a fresh baseline: what they gained in between is
+  not added, because nothing proves they ran on. A package that appears or
+  disappears mid-run likewise adds or subtracts nothing by itself.
+- *Daemon restart*: the total starts again from the kernel's counters, which
+  are lower by every wrap the last daemon undid, so the series steps down there
+  and a consumer treats it as a reset.
+
+**Absent when unreadable.** The reading is all of the host's packages or none:
+a host with one unreadable package zone exports no point rather than a sum that
+quietly leaves a package out. That is the usual state for a daemon running as
+an ordinary user: on the host this was built on the package zones' `energy_uj`
+is mode `0400` (root only), so the daemon has no reading until an operator
+grants its user read access to those files. No powercap class, no `intel-rapl`
+driver (most VMs, every non-Linux host), or a zone file that is missing or
+malformed is absent the same way.
+
+**From energy to watts.** Watts are a difference of the cumulative value over
+an interval; the absolute value matters only within one daemon run. For points
+`(t_i, E_i)` in seconds and joules over a stated window:
+
+- average watts: `(E_last - E_first) / (t_last - t_first)`
+- peak interval-average watts: the largest `(E_i - E_j) / (t_i - t_j)` over
+  each pair of consecutive points `j`, `i`
+
+Example: one socket sampled every 5 s over a 60 s window, 13 points. The
+counter's gain per interval, in joules, is 750 eight times, then 1200, 600, 900
+and 300; it wrapped once between the 6th and 7th point, which the total does not
+show. The series runs from `41000.0` to `50000.0`. Average watts over the window
+are `(50000 - 41000) / (60 - 0) = 150`; the peak interval-average is
+`1200 / 5 = 240` W, between the 9th and 10th point. An interval that spans a
+reset or a gap reads as low power, never as a spike. (These numbers are the unit
+test `the_documented_window_example_yields_its_mean_and_peak_watts`.)
+
+**Scope.** This is CPU package energy: what the processor packages report
+drawing, not the machine's wall draw. Fans, drives, add-in cards, the power
+supply's own losses and anything on another rail are outside it, and RAPL itself
+is an estimate. Whole-machine power needs an external meter.
+
 **Absent is never zero.** A reading that failed, a counter that went backwards
 (reboot or reset) and the first tick of any rate have no data point, and the
-filter keeps its state instead of taking a fake zero. A volume that is not
-filling has no fill rate above zero and no time-to-full. A filter that has gone
-unread for more than five time constants re-seeds. Linux reads every signal;
-macOS reads load, memory pressure, swap and volume space, and leaves CPU
-utilisation, disk I/O and network absent (no cheap non-blocking source). The
-`volume` label is a closed value, never a path, and is on the collector's
-datapoint allowlist.
+filter keeps its state instead of taking a fake zero. The cumulative package
+energy is the one counter that stays through a reset: it holds its value, as
+above. A volume that is not filling has no fill rate above zero and no
+time-to-full. A filter that has gone unread for more than five time constants
+re-seeds. Linux reads every signal; macOS reads load, memory pressure, swap and
+volume space, and leaves CPU utilisation, disk I/O and network absent (no cheap
+non-blocking source). The `volume` label is a closed value, never a path, and is
+on the collector's datapoint allowlist.
 
 ### `host.export`
 

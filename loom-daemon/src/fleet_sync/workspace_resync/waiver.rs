@@ -201,13 +201,26 @@ const SINGLE_FILES: &[(&str, &str)] = &[
     (".loom/pricing.json", "defaults/pricing.json"),
 ];
 
+/// The `.loom` guides. Since #16398 they are installed byte for byte from
+/// `defaults/.loom/<name>` (no install date, no link rewrite), so the proof is
+/// an exact-copy blob compare. They are not in [`SINGLE_FILES`]: the resync
+/// script does not `sync_one` them, and that table is held to its copy lines.
+const GUIDES: &[(&str, &str)] = &[
+    (".loom/CLAUDE.md", "defaults/.loom/CLAUDE.md"),
+    (".loom/AGENTS.md", "defaults/.loom/AGENTS.md"),
+];
+
 /// [`upstream_path`] plus the surfaces the install surface map leaves out:
 /// roles and the generated skill copies (#13665), and the single files
 /// ([`SINGLE_FILES`], #16131). All are committed under `defaults/` in the tag,
 /// so a blob compare is equivalent to regenerating. The Loom proof uses it for
 /// the daemon's strict landing and Champion's non-strict waiver alike (#13982).
 fn strict_upstream_path(installed: &str) -> Option<String> {
-    if let Some((_, to)) = SINGLE_FILES.iter().find(|(from, _)| *from == installed) {
+    if let Some((_, to)) = SINGLE_FILES
+        .iter()
+        .chain(GUIDES)
+        .find(|(from, _)| *from == installed)
+    {
         return Some((*to).to_string());
     }
     upstream_path(installed).or_else(|| {

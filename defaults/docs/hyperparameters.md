@@ -354,9 +354,10 @@ organization-owned repository, push permission, an active `merge_queue` rule,
 required checks, and a workflow audit proving that every required suite
 validates the combined merge-group tree. The switch also needs operator
 authorization, because a ruleset change is a protected-settings change. To
-roll back, set the mode back to direct and have the operator remove the
-`merge_queue` rule. The `merge_group` workflow trigger can stay, because it is
-inert without a queue. Full checklist, evidence and rollback steps:
+roll back, pause new admissions and drain or dequeue existing entries in
+queue mode. Have the operator remove the `merge_queue` rule and the
+`loom/merge-authorization` requirement and verify the pre-cutover CI checks.
+Then switch to direct mode and resume merges. The full checklist is in
 [merge-queue-ci](merge-queue-ci.md).
 
 ### The setting: `champion.mergeMode` (#10255)
@@ -401,8 +402,11 @@ Exit codes are 0 for ok, 1 for failed or not capable, 2 for an invalid config,
 **Opt-in.** Queue execution is compiled on (`QUEUE_EXECUTION_ENABLED = true`,
 #12323). Under `direct` (the default), `enqueue` and `dequeue` refuse with
 `NOT_QUEUE_MODE` before any forge call. Under `queue`, they reach the forge;
-the repo also needs the `merge_group` check workflow
-(`defaults/optional/github-workflows/merge-group-check.yml`).
+the repo also needs the daemon running (its group pass publishes
+`loom/merge-authorization` as the writer App, #16590) and a ruleset entry for
+that context bound to the writer's App ID. No workflow publishes it:
+`defaults/optional/github-workflows/merge-group-check.yml` is retired as a
+publisher.
 
 ## Tranche roadmap
 

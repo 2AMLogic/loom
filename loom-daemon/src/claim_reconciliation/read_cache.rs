@@ -106,6 +106,13 @@ pub(crate) type QuarantineScan = (bool, Option<DateTime<Utc>>, Option<DateTime<U
 /// [`CLAIM_MAX_AGE`]: a comments read lagging our own flag delays the
 /// return to review by at most about one tick (never a wrong write).
 pub(super) static CONFLICT_FLAG_OURS: ReadCache<bool> = ReadCache::new(CLAIM_MAX_AGE);
+/// A mergeable review-queue PR's orphan-stack recovery signal
+/// (`review_conflict::orphan_flag_at_head`), beside a stale
+/// `loom:merge-conflict` (#17035). Both answers are stored, keyed by the
+/// PR's `updatedAt` — a flag posted later is a new comment and moves it.
+/// [`CLAIM_MAX_AGE`] only bounds how long a cached "no signal" can outlive a
+/// flag whose comment landed in the same second as the version stamp.
+pub(super) static CONFLICT_ORPHAN_SIGNAL: ReadCache<bool> = ReadCache::new(CLAIM_MAX_AGE);
 /// A sequence holder's newest trusted marker (`None` = a manual hold).
 /// [`CLAIM_MAX_AGE`]: a marker missed by a lagging comments read keeps the
 /// hold in place (fail closed) for at most about one tick.
