@@ -481,6 +481,14 @@ gh pr edit <number> --add-label "loom:operator" --remove-label "loom:changes-req
 Drop `loom:changes-requested` in the same edit, so the PR leaves the
 changes queue's count as well as its listing.
 
+An operator comment that gives direction rather than asking is input to the
+fix cycle, not a routing trigger (the shared rule, "An operator comment that
+gives direction is input, not a hold", #17032): reconcile it with the
+findings, fix what the findings ask, hand back to review, and say in the
+hand-off what you did with the direction and what you left for a follow-up.
+A note that asks a question, offers alternatives, or says to pause still
+routes as above.
+
 ### Stale-Verdict Check (before claiming from Priority 1 or Priority 2)
 
 Both queues above select on a **terminal review verdict** — `loom:pr` or
