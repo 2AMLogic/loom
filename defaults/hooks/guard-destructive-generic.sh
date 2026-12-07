@@ -5591,14 +5591,24 @@ _MASKCOMMENT_AWK='
 # Only `<<-` strips leading tabs, exactly as bash does: an early reset (a
 # tab-indented delimiter line inside the body of a `<<` heredoc) would hand
 # the walker the rest of the real body as command text.
-function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdn,   k, j, trimmed, start, closeat) {
+function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdq, hdn,   k, j, jj, trimmed, start, closeat) {
     start = from
     for (k = 1; k <= hdn; k++) {
         closeat = 0
         for (j = start; j <= nl; j++) {
             trimmed = lines[j]
+            jj = j
+            # An UNQUOTED delimiter reads the body with backslash-newline
+            # pairs joined (`joined\` + `END` is the one line `joinedEND`), so
+            # compare the joined logical line; a quoted delimiter reads it raw.
+            while (!hdq[k] && jj < nl && bs_odd(trimmed "x", length(trimmed) + 1)) {
+                sub(/\\$/, "", trimmed)
+                trimmed = trimmed lines[jj + 1]
+                jj++
+            }
             if (hddash[k]) sub(/^\t+/, "", trimmed)
-            if (trimmed == hdd[k]) { closeat = j; break }
+            if (trimmed == hdd[k]) { closeat = jj; break }
+            j = jj
         }
         if (closeat == 0) return 0
         start = closeat + 1
@@ -5630,6 +5640,15 @@ function heredoc_opener_ok(line, p, hd,   start, c, q, e, SQ, DQ) {
     if (c != "" && c !~ /[ \t;&|<>()]/) return 0
     return 1
 }
+# True when the delimiter word of the `<<` at line[p] is quoted (`'"'"'E'"'"'`,
+# `"E"`, `\E`): bash then reads the body raw, with no backslash-newline joining.
+function heredoc_quoted(line, p,   start, c) {
+    start = p + 2
+    if (substr(line, start, 1) == "-") start++
+    while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
+    c = substr(line, start, 1)
+    return (c == sprintf("%c", 39) || c == sprintf("%c", 34) || c == "\\")
+}
 # True when the byte at s[i] is preceded by an ODD run of backslashes, i.e.
 # bash treats it as escaped (`\<<EOF` is a literal `<` and a redirection from a
 # file named EOF; a backslash-newline is a continuation, `\\` + newline is not).
@@ -5639,7 +5658,7 @@ function bs_odd(s, i,   k) {
     return k % 2
 }
 function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
-                      lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, inbody, bend,
+                      lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, hdq, inbody, bend,
                       adepth, bdepth, poison) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
@@ -5696,6 +5715,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
                         hdn++
                         hdd[hdn] = hd
                         hddash[hdn] = (substr(lines[ln], i - lstart[ln] + 3, 1) == "-")
+                        hdq[hdn] = heredoc_quoted(lines[ln], i - lstart[ln] + 1)
                     } else {
                         poison = 1
                     }
@@ -5724,7 +5744,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
                 # opened take the next line as their body. Once all of them
                 # are known to close, whatever their quotes do to the quote
                 # state is undone at the last delimiter line.
-                bend = heredoc_bodies_end(lines, nl, ln + 1, hdd, hddash, hdn)
+                bend = heredoc_bodies_end(lines, nl, ln + 1, hdd, hddash, hdq, hdn)
                 if (bend > 0) inbody = 1
                 hdn = 0
             }

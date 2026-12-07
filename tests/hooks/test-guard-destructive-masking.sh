@@ -1032,6 +1032,34 @@ A
 a "b
 B
 echo "x # y" ; git push --force origin feature/x'
+# A backslash-newline inside an UNQUOTED-delimiter body is joined, so
+# `joined\` + `END` is the one body line `joinedEND` and does NOT close the
+# heredoc (Judge round 4). The real comment after the true closer must not ask.
+c16910_allow "ask-tier (#16910): <<END body with a backslash-continued line making 'joinedEND'; the force op is only in the later comment -> allow" \
+    'cat <<END
+"
+joined\
+END
+"
+END
+echo finished # ; git push --force origin feature/x'
+c16910_allow "ask-tier (#16910): <<-END, same continued-line body -> allow" \
+    'cat <<-END
+"
+joined\
+END
+"
+END
+echo finished # ; git push --force origin feature/x'
+# Control: a QUOTED delimiter reads the body raw, so the `END` line really
+# closes it, the `"` after it opens a quote in the outer shell and the live
+# force op that follows is still seen (asks).
+c16910_ask "ask-tier (#16910 control): <<'END' reads backslashes literally; the first END closes, the force op after it asks" \
+    'cat <<'"'"'END'"'"'
+joined\
+END
+echo "x # y" ; git push --force origin feature/x
+END'
 
 # --- (f) Pins: shapes the fix must leave exactly as they were ---------------
 # An interpreter-fed body is still walked as code, so a comment line in it is
