@@ -4164,26 +4164,35 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function _strip_group_closer(tok,   t, k, bs) {
-    # Drop the group-closing `)` characters that end the LAST word of a segment
-    # (#17067): the shell lexes `)` as an operator even when glued to the
-    # word, so the `bash)` that closes `(cat <<EOF | bash)` is `bash`, and a
-    # lone `)` (`(cat <<EOF; )`) is no command word at all. A `)` that is
-    # quoted (the word then ends in a quote) or backslash-escaped (an odd
-    # run of backslashes before it) is a literal filename character and
-    # stays. Only the last word of a segment is passed in: `bash) cat <<EOF`
-    # is a `case` arm whose command word is `cat`, not `bash`.
+function _strip_group_closer(tok, depth,   t, k, bs, dropped) {
+    # Drop up to `depth` group-closing `)` characters that end the LAST word
+    # of a segment (#17067): the shell lexes `)` as an operator even when
+    # glued to the word, so the `bash)` that closes `(cat <<EOF | bash)` is
+    # `bash`, and a lone `)` (`(cat <<EOF; )`) is no command word at all.
+    # `depth` is the number of group openers (`(` at command position) seen
+    # earlier on the line and still open: a `)` that closes anything else -- a
+    # `$(...)` substitution, a `V=(...)` array, an `@(a|b)` extglob, a `case`
+    # pattern -- has no opener counted, so nothing is stripped and the word in
+    # front of it never becomes a command word. A `)` that is quoted (the word
+    # then ends in a quote) or backslash-escaped (an odd run of backslashes
+    # before it) is a literal filename character and stays. Only the last word
+    # of a segment is passed in: `bash) cat <<EOF` is a `case` arm whose
+    # command word is `cat`, not `bash`.
     t = tok
-    while (t ~ /\)$/) {
+    dropped = 0
+    while (dropped < depth && t ~ /\)$/) {
         k = length(t) - 1
         bs = 0
         while (k > 0 && substr(t, k, 1) == "\\") { bs++; k-- }
         if (bs % 2 == 1) break
         t = substr(t, 1, length(t) - 1)
+        dropped++
     }
+    STRIPPED_CLOSERS = dropped
     return t
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured, depth) {
+    depth = 0   # group `(` openers seen so far on the line, not yet closed (#17067)
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4205,11 +4214,6 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         sub(/[ \t]+$/, "", seg)
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
-        # A group closer ends the last word of a segment, never one mid-segment
-        # (#17067); a segment that was only closers has no command word.
-        toks[m] = _strip_group_closer(toks[m])
-        if (toks[m] == "") m--
-        if (m == 0) continue
         j = 1
         # (0) GROUPING PUNCTUATION BEFORE THE COMMAND WORD (#17067). The shell
         # lexes `(` as an operator even when glued to a word, and `{` opens a
@@ -4222,10 +4226,18 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # a masked body into a scanned one, never the reverse. `((` is
         # arithmetic, never a subshell opener.
         while (j <= m) {
-            if (toks[j] == "(" || toks[j] == "{") { j++; continue }
-            if (toks[j] ~ /^\(/ && toks[j] !~ /^\(\(/) { sub(/^\(/, "", toks[j]); continue }
+            if (toks[j] == "(") { j++; depth++; continue }
+            if (toks[j] == "{") { j++; continue }
+            if (toks[j] ~ /^\(/ && toks[j] !~ /^\(\(/) { sub(/^\(/, "", toks[j]); depth++; continue }
             break
         }
+        # A group closer ends the last word of a segment, never one mid-segment,
+        # and only closes a group opened above (#17067); a segment that was only
+        # closers has no command word.
+        toks[m] = _strip_group_closer(toks[m], depth)
+        depth -= STRIPPED_CLOSERS
+        if (toks[m] == "") m--
+        if (m == 0) continue
         # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
         # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
         # most common prefix in practice; before #5226 it fell straight

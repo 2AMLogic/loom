@@ -535,12 +535,25 @@ allow17067 "write-confinement (#17067 review): a standalone closer '(cat <<EOF; 
     "(cat <<'TEXT'; )" "$WT17067_BODY" "TEXT"
 allow17067 "write-confinement (#17067 review): a closer after a background separator '(cat <<EOF & )' -> allow" \
     "(cat <<'TEXT' & )" "$WT17067_BODY" "TEXT"
-allow17067 "write-confinement (#17067 review): nested closers '((cat <<EOF; ))' -> allow" \
+allow17067 "write-confinement (#17067 review): spaced nested closers '( (cat <<EOF; ) )' -> allow" \
     "( (cat <<'TEXT'; ) )" "$WT17067_BODY" "TEXT"
 allow17067 "write-confinement (#17067 review): a QUOTED final paren -- \"./bash)\" is a filename -- -> allow" \
     "\"./bash)\" <<'TEXT'" "$WT17067_BODY" "TEXT"
 allow17067 "write-confinement (#17067 review): a BACKSLASH-escaped final paren -- ./bash\\) is a filename -- -> allow" \
     "./bash\\) <<'TEXT'" "$WT17067_BODY" "TEXT"
+# A trailing `)` that closes something other than a group is not stripped, so the
+# word in front of it never becomes a command word (Judge rows 1-5): command
+# substitution, array assignment, extglob and a `case` pattern's optional `(`.
+allow17067 "write-confinement (#17067 review): 'S=\$(which sh); cat <<EOF' -- the paren closes a command substitution -> allow" \
+    'S=$(which sh); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): 'D=\$(dirname /usr/bin/sh); cat <<EOF' -> allow" \
+    'D=$(dirname /usr/bin/sh); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): 'V=(x bash); cat <<EOF' -- the paren closes an array -> allow" \
+    'V=(x bash); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): 'ls @(a|bash); cat <<EOF' -- the paren closes an extglob -> allow" \
+    'ls @(a|bash); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): 'case bash in (bash|sh) cat <<EOF' -- a case pattern's own paren -> allow" \
+    'case bash in (bash|sh) cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
 # Controls: a real closer glued to the interpreter, and a quoted word closed by
 # a real paren, still resolve to the shell and deny.
 deny17067 "write-confinement (#17067 review control): '(cat <<EOF | bash)' still denies" \
