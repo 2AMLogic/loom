@@ -150,6 +150,30 @@ assert_deny_reason_matches "opener whitespace (#17068, #5226 tail): '\$(which ba
 $GH17068
 EOF" "$GH17068_PATTERN"
 
+# --- Executable openers behind an assignment-only segment keep their body
+# visible (Judge P1): a grouped shell and a shell inside an assignment's
+# command substitution are shell-fed, so the trimmed prefix must not hide them.
+for GRP17068 in '{ bash' '( bash'; do
+    assert_deny_in_worktree "opener whitespace (#17068, P1): 'T=x && $GRP17068 <<EOF' with a main-checkout write in the body denies" \
+        "T=/tmp/loom-17068-nt && $GRP17068 <<'EOF'
+echo x > $WT17068_REPO/defaults/hooks/f.sh
+EOF" "$WT17068_DIR"
+    assert_deny_reason_matches "opener whitespace (#17068, P1): 'T=x && $GRP17068 <<EOF' carrying the phrase denies" \
+        "T=/tmp/loom-17068-nt && $GRP17068 <<'EOF'
+$GH17068
+EOF" "$GH17068_PATTERN"
+done
+assert_deny_in_worktree "opener whitespace (#17068, P1): 'T=x && V=\$(bash <<EOF' with a main-checkout write in the body denies" \
+    "T=/tmp/loom-17068-nt && V=\$(bash <<'EOF'
+echo x > $WT17068_REPO/defaults/hooks/f.sh
+EOF
+)" "$WT17068_DIR"
+assert_deny_reason_matches "opener whitespace (#17068, P1): 'T=x && V=\$(bash <<EOF' carrying the phrase denies" \
+    "T=/tmp/loom-17068-nt && V=\$(bash <<'EOF'
+$GH17068
+EOF
+)" "$GH17068_PATTERN"
+
 rm -rf "$WT17068_REPO"
 
 echo ""

@@ -4125,7 +4125,15 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
+# Command word opening an unclosed `$(`/backtick assignment value: true when it
+# may run a shell (shell family, a wrapper, or a word that resolves to no name).
+# A plain data command (`cat`, `echo`) stays maskable, as before (#5181, #8156).
+function _subst_word_hides_shell(tok,   base) {
+    base = _interp_basename(tok)
+    if (base == "" || base ~ /[$`]/) return 1
+    return (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.|env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/)
+}
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured, tmp_open, tmp_close, tmp_word) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4149,6 +4157,11 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # word at all: the walks run off its end and it is skipped, exactly as
         # in `T=/tmp/x&& cat <<'"'"'EOF'"'"'`.
         sub(/[ \t]+$/, "", seg)
+        # Leading grouping tokens (`{`, `(`, `!`) do not change which command
+        # runs: `{ bash <<EOF` and `( bash <<EOF` are shell-fed exactly like a
+        # bare `bash <<EOF`. Left in place the walks below stop on the group
+        # token, classify the segment as "" and the shell body gets masked.
+        while (seg ~ /^[{(!][ \t]*/) sub(/^[{(!][ \t]*/, "", seg)
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
         j = 1
@@ -4157,7 +4170,32 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # most common prefix in practice; before #5226 it fell straight
         # through, because assignments were only skipped AFTER an
         # env/command/exec/builtin token had already been seen.
-        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+            # An assignment whose value opens a command substitution it does
+            # not close (`V=$(bash --version`, `` V=`bash ``) hides its command
+            # word inside the token split; the substitution may run a shell
+            # that owns the heredoc. This guard cannot resolve it: fail closed.
+            if (toks[j] ~ /=.*[$][(]/) {
+                tmp_open = toks[j]; tmp_close = toks[j]
+                gsub(/[^(]/, "", tmp_open); gsub(/[^)]/, "", tmp_close)
+                if (length(tmp_open) > length(tmp_close)) {
+                    tmp_word = toks[j]
+                    sub(/^[^=]*=.*[$][(]/, "", tmp_word)
+                    if (tmp_word == "" && j < m) tmp_word = toks[j + 1]
+                    if (_subst_word_hides_shell(tmp_word)) return "unresolvable"
+                }
+            } else if (toks[j] ~ /=.*`/) {
+                tmp_open = toks[j]
+                gsub(/[^`]/, "", tmp_open)
+                if (length(tmp_open) % 2 == 1) {
+                    tmp_word = toks[j]
+                    sub(/^[^=]*=[^`]*`/, "", tmp_word)
+                    if (tmp_word == "" && j < m) tmp_word = toks[j + 1]
+                    if (_subst_word_hides_shell(tmp_word)) return "unresolvable"
+                }
+            }
+            j++
+        }
         # (2) Strip leading wrapper commands that do not change what runs,
         # each followed by its own -flags, `VAR=value` assignments and
         # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
