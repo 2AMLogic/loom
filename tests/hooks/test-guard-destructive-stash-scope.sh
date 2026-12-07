@@ -615,6 +615,12 @@ assert_ask "stash-scope (#17080): 'cd <worktree> y; git stash clear' asks" \
 # the false ask is removed.
 assert_allow "stash-scope (#17080): from the worktree, 'cd MAIN y; git stash pop' runs in the worktree and allows" \
     "cd $CD_ST_REPO y; git stash pop" "$CD_ST_WT_DIR"
+# #17104: an unquoted expansion with inner whitespace may vanish, so the cd may
+# succeed in MAIN -- the stash command must not be modelled in the worktree.
+assert_ask "stash-scope (#17104): from the worktree, 'cd MAIN \$(true 1); git stash pop' -- the expansion may vanish -- asks" \
+    "cd $CD_ST_REPO \$(true 1); git stash pop" "$CD_ST_WT_DIR"
+assert_ask "stash-scope (#17104): from the worktree, 'cd MAIN \$(true 1); git stash drop' -- asks" \
+    "cd $CD_ST_REPO \$(true 1); git stash drop" "$CD_ST_WT_DIR"
 # Controls: a redirection on the cd is not an operand, so the cd is real.
 assert_allow "stash-scope (#17080 control): 'cd <worktree> 2>/dev/null && git stash pop' -- a redirect is not an operand -- allows" \
     "cd $CD_ST_WT_DIR 2>/dev/null && git stash pop" "$CD_ST_REPO"

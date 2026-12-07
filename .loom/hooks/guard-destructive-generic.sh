@@ -2743,8 +2743,8 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
 # Callers leave the cwd alone on 1 and fail closed on 2. Control-flow
 # insensitive like the rest of the trackers: after `cd /tmp/x y && cmd` bash
 # runs no cmd, and the cwd kept for it is the one it would have had.
-function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, region, certain, maybe, rdt, glued) {
-    noopt = 0; unproven = 0; region = 0; certain = 0; maybe = 0; rdt = 0; glued = 0
+function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, region, certain, maybe, rdt, glued, sawunk) {
+    sawunk = 0; noopt = 0; unproven = 0; region = 0; certain = 0; maybe = 0; rdt = 0; glued = 0
     # An output/input operator, optionally behind an fd number or a `{var}`
     # fd word, in its BARE form ("$" appended) or with its operand glued on.
     op = "^([{][A-Za-z_][A-Za-z0-9_]*[}])?[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)"
@@ -2763,6 +2763,7 @@ function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, r
         if (w ~ (op "[^ \t(]")) continue
         s = cmdword_static(w)
         if (CMDW_UNKNOWN) {
+            sawunk = 1
             if (w == "\\" && k == last) { region = 2; certain++; continue }
             if (region == 0) { region = 1; unproven = 1; continue }
             maybe++
@@ -2772,7 +2773,12 @@ function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, r
             if (s == "--" && region == 0) { noopt = 1; continue }
             if (s ~ /^-./) { if (region == 1) maybe++; continue }
         }
-        region = 2; certain++
+        region = 2
+        # An unresolved word before this one may be a FRAGMENT of one shell
+        # word the whitespace split cut apart (`$(true 1)` -> `$(true`, `1)`),
+        # and may vanish at runtime: a later word is then only a maybe, never
+        # proof of a second operand (#17104).
+        if (sawunk) maybe++; else certain++
     }
     if (certain >= 2) return 1
     if (maybe > 0 || (unproven && certain == 1)) return 2

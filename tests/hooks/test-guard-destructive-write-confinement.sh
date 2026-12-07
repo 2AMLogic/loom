@@ -3173,6 +3173,20 @@ assert_deny "write-confinement (#17080): CWD=main checkout, 'cd \$OPTS /tmp/x y;
     "cd \$OPTS $_C17080_TMP y; echo pwned > README.md" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17080): CWD=linked worktree, 'cd MAIN \$EXTRA; echo ok > src/f.txt' -- may run in MAIN -- fails closed" \
     "cd $WT_REPO_LINKED \$EXTRA; echo ok > src/f.txt" "$WT_LINKED_DIR"
+# #17104: an UNQUOTED expansion with inner whitespace is split into several
+# tokens by the whitespace split; a fragment after an unresolved word must not
+# count as a proven second operand (the expansion may vanish, and cd then
+# succeeds in MAIN).
+assert_deny "write-confinement (#17104): CWD=linked worktree, 'cd MAIN \$(true 1); echo ok > out.txt' -- the expansion may vanish, the cd then succeeds in MAIN -- fails closed" \
+    "cd $WT_REPO_LINKED \$(true 1); echo ok > out.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17104): CWD=linked worktree, 'cd MAIN \$(true 1); echo ok >> out.txt' -- append form -- fails closed" \
+    "cd $WT_REPO_LINKED \$(true 1); echo ok >> out.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17104): CWD=linked worktree, 'cd MAIN \${XQ/a b/c}; echo ok > out.txt' -- brace expansion with a space -- fails closed" \
+    "cd $WT_REPO_LINKED \${XQ/a b/c}; echo ok > out.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17104): CWD=linked worktree, 'pushd MAIN \$(true 1) >/dev/null; echo ok > out.txt' -- pushd arm -- fails closed" \
+    "pushd $WT_REPO_LINKED \$(true 1) >/dev/null; echo ok > out.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17104 control): CWD=linked worktree, 'cd MAIN \"\$(true 1)\"; echo ok > out.txt' -- quoted stays one word -- fails closed" \
+    "cd $WT_REPO_LINKED \"\$(true 1)\"; echo ok > out.txt" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#17080 control): CWD=main checkout, 'cd \"\$DIR\" 2>/dev/null; echo pwned > README.md' -- one variable operand, nothing after it -- keeps its verdict (unresolved variable fails closed, #4921)" \
     "cd \"\$DIR\" 2>/dev/null; echo pwned > README.md" "unexpanded shell variable" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x \$EXTRA; echo pwned > /tmp/loom-test-out.txt' -- an absolute write is judged on its own path -- allows" \
