@@ -3195,6 +3195,24 @@ assert_allow "write-confinement (#17013): pushd build\\ artifacts (escaped space
     "pushd build\\ artifacts && echo ok > escaped.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#17013): pushd build\" artifacts\" (partial quote) then a relative write allows" \
     "pushd build\" artifacts\" && echo ok > partial.txt" "$WT_LINKED_DIR"
+# Redirection operands are one bash word, escaped spaces included (Judge, #17040).
+assert_allow "write-confinement (#17013): pushd src >build\\ log (attached escaped-space operand) then a relative write allows" \
+    "pushd src >build\\ log && echo ok > result.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): pushd src > build\\ log (separate escaped-space operand) then a relative write allows" \
+    "pushd src > build\\ log && echo ok > result.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): pushd >build\\ log src (operand before the directory) then a relative write allows" \
+    "pushd >build\\ log src && echo ok > result.txt" "$WT_LINKED_DIR"
+# Escaped punctuation is one literal directory name (Judge, #17040).
+assert_allow "write-confinement (#17013): pushd src\\[1\\] (escaped brackets) then a relative write allows" \
+    "pushd src\\[1\\] && echo ok > result.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): pushd src\\(1\\) (escaped parentheses) then a relative write allows" \
+    "pushd src\\(1\\) && echo ok > result.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): pushd it\\'s (escaped apostrophe) then a relative write allows" \
+    "pushd it\\'s && echo ok > result.txt" "$WT_LINKED_DIR"
+# An escaped option or rotation is still an option or rotation: stays unknown.
+assert_deny_reason_matches "write-confinement (#17013): pushd \\+1 (escaped rotation) still denies as unknown-cwd" \
+    "pushd \\+1 && echo ok > rot.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
 # Ambiguous expansion stays unknown: an unquoted reference splits on the space.
 assert_deny_reason_matches "write-confinement (#17013): builddir=\"build artifacts\"; pushd \$builddir (unquoted, splits) still denies as unknown-cwd" \
     "builddir=\"build artifacts\"; pushd \$builddir && echo ok > split.txt" \

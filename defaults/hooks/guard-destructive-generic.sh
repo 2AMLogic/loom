@@ -12063,13 +12063,21 @@ function pushd_parse(T, MT, cnt, k, st,   w, mw, pw) {
     while (k <= cnt) {
         w = T[k]; mw = MT[k]
         if (w == "") { k++; continue }
-        if (st == 1) { st = 0; k++; continue }
+        if (st == 1) {
+            # The operand is one bash word: an escaped space (`build\ log`) arrives as
+            # `build\` + `log`, so consume every piece of it.
+            while (k < cnt && w ~ /[^\\]\\$/ && T[k + 1] != "") { k++; w = w " " T[k] }
+            st = 0; k++; continue
+        }
         if (w == ")" || w == "}") return 0
         if (mw ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)$/) {
             if (k == cnt) return 2
             st = 1; k++; continue
         }
-        if (mw ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)[^ \t(]/) { k++; continue }
+        if (mw ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)[^ \t(]/) {
+            while (k < cnt && w ~ /[^\\]\\$/ && T[k + 1] != "") { k++; w = w " " T[k] }
+            k++; continue
+        }
         # A word is classified as bash reads it (pushd_word_class: quotes
         # off, a same-command literal assignment resolved), so `"-n"`,
         # `--` given through a variable, and a quoted `"+1"` classify like
@@ -12128,10 +12136,27 @@ function pushd_literal_word(tok, pdw,   i, n, c, st, sq, dq, body) {
         }
         if (c == sq) st = 1
         else if (c == dq) st = 2
-        else if (c == "\\") { if (substr(tok, i + 1, 1) == " ") i++; else return 0 }
+        else if (c == "\\") { if (i < n && substr(tok, i + 1, 1) != "\n") i++; else return 0 }
         else if (c ~ /[][[:space:][:cntrl:]$`*?{}()<>|;&!]/) return 0
     }
     return (st == 0)
+}
+# pushd_unescape(tok) -- the value bash reads from a word that
+# pushd_literal_word() proved literal: quote removal plus backslash removal
+# outside quotes (a backslash is literal inside single quotes).
+function pushd_unescape(tok,   i, n, c, st, out, sq, dq) {
+    sq = sprintf("%c", 39); dq = sprintf("%c", 34)
+    n = length(tok); st = 0; out = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(tok, i, 1)
+        if (st == 1) { if (c == sq) st = 0; else out = out c; continue }
+        if (st == 2) { if (c == dq) st = 0; else out = out c; continue }
+        if (c == sq) st = 1
+        else if (c == dq) st = 2
+        else if (c == "\\") { i++; out = out substr(tok, i, 1) }
+        else out = out c
+    }
+    return out
 }
 # pushd_apply() -- fold the list pushd_parse() gathered into the cwd / stack
 # model. Returns 1 when bash changes directory to PD_WORD (the ordinary
@@ -12180,11 +12205,15 @@ function pushd_apply(   pdw, pdplain) {
     pdplain = (pdw != "" && pdw != "-" && \
                (index(pdw, "/") > 0 || pdw !~ /^#|[][[:space:][:cntrl:]$\047"`\\*?{}()<>|;&!]/ || \
                 pushd_literal_word(PD_WORD, pdw)))
-    # An escaped space is one literal argument (`build\ artifacts`); hand the cd
-    # block the same word spelled in single quotes, which it can classify.
+    # An escaped character is one literal argument (`build\ artifacts`,
+    # `src\[1\]`); hand the cd block the value of the same word, quoted so it can
+    # classify it. A value bash could read as an option, a rotation or a tilde
+    # expansion stays unproven.
     if (pdplain && index(PD_WORD, "\\") > 0 && pushd_literal_word(PD_WORD, pdw)) {
-        pdw = PD_WORD; gsub(/\\ /, " ", pdw); pdw = strip_cd_quoting(pdw)
-        if (index(pdw, sprintf("%c", 39)) == 0) PD_WORD = sprintf("%c", 39) pdw sprintf("%c", 39)
+        pdw = pushd_unescape(PD_WORD)
+        if (pdw ~ /^(-|\+[0-9]|~)/) pdplain = 0
+        else if (index(pdw, sprintf("%c", 39)) == 0) PD_WORD = sprintf("%c", 39) pdw sprintf("%c", 39)
+        else if (pdw !~ /[$\\]/ && index(pdw, sprintf("%c", 34)) == 0 && index(pdw, sprintf("%c", 96)) == 0) PD_WORD = sprintf("%c", 34) pdw sprintf("%c", 34)
         else pdplain = 0
     }
     # `-n` never changes directory, whatever the word is.
