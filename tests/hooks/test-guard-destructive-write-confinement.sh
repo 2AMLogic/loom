@@ -3042,6 +3042,169 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# -------------------------------------------------------------------------
+# `mv` removes each SOURCE (#17058).
+#
+# The cp/mv scan judged only the LAST operand, the destination. That is the
+# whole write for `cp`, which only reads its sources -- but `mv` REMOVES every
+# source, and a source in the main checkout was never looked at: from a
+# linked `.loom-managed` worktree, `mv <main>/defaults/hooks/g /tmp/f` ALLOWED
+# and the file was gone (GNU coreutils 9.4: source REMOVED), while `mv -t
+# /tmp/f <main>/g` denied only because the old scan mistook the SOURCE for the
+# destination. Same class as #4178: the guard denied writing the file but let
+# a worker move it away.
+#
+# The scan now emits the destination first and then, for `mv` only, every
+# source, each through the same curcwd/resolve_var_q() path as a destination
+# -- so every rule that judges a destination judges a removed source too: the
+# main-checkout deny, the #694 peer-worktree deny (peer-worktree suite),
+# same-command $VAR resolution, and the #4921 fail-closed rule for an
+# unresolvable one. `cp` is unchanged: its sources stay reads.
+#
+# Fixture = the issue's: cwd is the builder's linked `.loom-managed`
+# worktree, the main checkout named by absolute path. Verdicts probed on
+# origin/main @ db649a2cf: the 16 deny rows of groups 1-4 and 6 ALLOWED there
+# (no decision at all); the three deny rows of group 5, the two order pins of
+# group 5b and the three controls already denied, through the destination;
+# every allow row already allowed.
+
+_17058_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_17058_MAIN_RE=$(printf '%s' "$_17058_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_17058_OUT="/tmp/loom-test-$$-17058-out"
+mkdir -p "$_17058_OUT"
+
+# 1. The issue's repro: the plain two-operand form, destination out of tree.
+assert_deny_reason_matches "write-confinement (#17058): CWD=linked worktree, mv of a main-checkout file to an out-of-tree destination denies naming the removed source" \
+    "mv $_17058_MAIN/g $_17058_OUT/f" \
+    "write to '$_17058_MAIN_RE/g' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a main-checkout file into an out-of-tree DIRECTORY denies" \
+    "mv $_17058_MAIN/g $_17058_OUT/" "$WT_LINKED_DIR"
+
+# 2. The everyday spellings of the same removal.
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a main-checkout file onto '.' (into the worktree) denies" \
+    "mv $_17058_MAIN/g ." "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a main-checkout file to a relative in-worktree name denies" \
+    "mv $_17058_MAIN/g ./g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a double-quoted main-checkout source denies" \
+    "mv \"$_17058_MAIN/g\" \"$_17058_OUT/f\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a single-quoted main-checkout source denies" \
+    "mv '$_17058_MAIN/g' $_17058_OUT/f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a RELATIVE main-checkout source reached through '..' denies" \
+    "mv ../../../defaults/hooks/g $_17058_OUT/f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, cd <main root> && mv of a relative main-checkout source denies" \
+    "cd $WT_REPO_LINKED && mv defaults/hooks/g $_17058_OUT/f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a main-checkout source with a trailing '2>/dev/null' denies" \
+    "mv $_17058_MAIN/g $_17058_OUT/f 2>/dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv of a main-checkout source with a trailing '> /dev/null' denies" \
+    "mv $_17058_MAIN/g $_17058_OUT/f > /dev/null" "$WT_LINKED_DIR"
+
+# 3. Among several sources, wherever the main-checkout one sits.
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv with the main-checkout source FIRST of several denies" \
+    "mv $_17058_MAIN/g a $_17058_OUT/" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv with the main-checkout source LAST before the destination denies" \
+    "mv a $_17058_MAIN/g $_17058_OUT/" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv with two main-checkout sources denies" \
+    "mv $_17058_MAIN/g $_17058_MAIN/h $_17058_OUT/" "$WT_LINKED_DIR"
+
+# 4. A source is resolved exactly like a destination (#4881 / #4921).
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv source resolved through a same-command \$VAR into the main checkout denies" \
+    "S=$_17058_MAIN/g; mv \"\$S\" $_17058_OUT/f" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17058): CWD=linked worktree, mv source that is an unresolvable \$VAR fails closed like a destination (#4921)" \
+    "mv \$SRC $_17058_OUT/f" 'unexpanded shell variable' "$WT_LINKED_DIR"
+
+# 5. A destination in the main checkout keeps denying -- it is still judged,
+#    and first -- and so does a main-checkout source beside it.
+assert_deny_reason_matches "write-confinement (#17058): CWD=linked worktree, mv a b <main>/dir denies naming the destination" \
+    "mv a b $_17058_MAIN/" \
+    "write to '$_17058_MAIN_RE' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv with a main-checkout source and a main-checkout destination denies" \
+    "mv $_17058_MAIN/g a $_17058_MAIN/" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv between two main-checkout paths denies" \
+    "mv $_17058_MAIN/g $_17058_MAIN/h" "$WT_LINKED_DIR"
+
+# 5b. The destination is still judged FIRST, so neither an unresolvable source
+#     nor a long source list can displace it. The shell layer cut the target
+#     list to 20 entries when these rows were written (#16878): with the
+#     sources printed first, the second row's destination fell past that cut
+#     and the command was allowed (measured on a variant of the fix with the
+#     loop order swapped).
+assert_deny_reason_matches "write-confinement (#17058): CWD=linked worktree, mv with an unresolvable \$X source and a main-checkout destination denies naming the DESTINATION" \
+    "mv \$X $_17058_MAIN/" \
+    "write to '$_17058_MAIN_RE' resolves to the main repository checkout" "$WT_LINKED_DIR"
+_17058_MANY=""
+for _17058_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+    _17058_MANY="$_17058_MANY s$_17058_i"
+done
+assert_deny_reason_matches "write-confinement (#17058): CWD=linked worktree, mv of 25 in-worktree sources into the main checkout denies naming the destination (judged ahead of every source)" \
+    "mv$_17058_MANY $_17058_MAIN/" \
+    "write to '$_17058_MAIN_RE' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 5c. A write that is already protected stays protected as the target list
+#     grows: 25 mv sources before a later segment's main-checkout copy
+#     destination must not push that destination out of the check.
+assert_deny "write-confinement (#17058): CWD=linked worktree, a main-checkout cp destination AFTER a 25-source mv still denies" \
+    "mv$_17058_MANY s_dir/ ; cp /tmp/a $_17058_MAIN/f.sh" "$WT_LINKED_DIR"
+
+# 5d. The separate argument of `-S` / `--suffix` is option data, not a source.
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv --backup -S \$BACKUP_SUFFIX draft final allows (suffix is option data)" \
+    "BACKUP_SUFFIX=.old mv --backup -S \"\$BACKUP_SUFFIX\" draft final" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv --backup --suffix \$BACKUP_SUFFIX draft final allows (suffix is option data)" \
+    "mv --backup --suffix \"\$BACKUP_SUFFIX\" draft final" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv -S .old with a main-checkout source still denies (real operands stay judged)" \
+    "mv -S .old $_17058_MAIN/g /tmp/x" "$WT_LINKED_DIR"
+
+# 6. The same removal with the session pinned to its worktree.
+assert_deny_in_worktree "write-confinement (#17058): CWD and LOOM_WORKTREE_PATH = linked worktree, mv of a main-checkout file out of tree denies" \
+    "mv $_17058_MAIN/g $_17058_OUT/f" "$WT_LINKED_DIR"
+
+# 7. `cp` only reads its source: a main-checkout path is intact afterwards.
+assert_allow "write-confinement (#17058): CWD=linked worktree, cp of a main-checkout file to an out-of-tree destination allows" \
+    "cp $_17058_MAIN/g $_17058_OUT/f" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, cp of a main-checkout file into an out-of-tree DIRECTORY allows" \
+    "cp $_17058_MAIN/g $_17058_OUT/" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, cp of several sources, one of them in the main checkout, allows" \
+    "cp a $_17058_MAIN/g $_17058_OUT/" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, cp of a main-checkout file into the worktree allows" \
+    "cp $_17058_MAIN/g ." "$WT_LINKED_DIR"
+
+# 8. `mv` with every operand inside the worktree.
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv a b <relative in-worktree dir> allows" \
+    "mv a b 17058-dir" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv a b <absolute in-worktree dir>/ allows" \
+    "mv a b $WT_LINKED_DIR/17058-dir/" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv between two absolute in-worktree paths allows" \
+    "mv $WT_LINKED_DIR/a $WT_LINKED_DIR/b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv of a relative glob into an in-worktree dir allows (it expands under the worktree cwd)" \
+    "mv *.md 17058-dir/" "$WT_LINKED_DIR"
+
+# 9. `mv` whose source and destination are both outside the main checkout.
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv between two /tmp paths allows" \
+    "mv $_17058_OUT/x $_17058_OUT/y" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv of a /tmp file into the worktree allows" \
+    "mv $_17058_OUT/x b" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv a b into a /tmp directory allows" \
+    "mv a b $_17058_OUT/" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv between /tmp paths with a trailing '2>/dev/null' allows" \
+    "mv $_17058_OUT/x $_17058_OUT/y 2>/dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv between /tmp paths with a trailing '> /dev/null' allows" \
+    "mv $_17058_OUT/x $_17058_OUT/y > /dev/null" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv source resolved through a same-command \$VAR outside the repo allows" \
+    "S=$_17058_OUT/x; mv \"\$S\" b" "$WT_LINKED_DIR"
+
+# 10. Controls: verdicts that already held on main and must keep holding.
+assert_deny "write-confinement (#17058 control): CWD=linked worktree, mv -t <out-of-tree dir> <main>/g still denies" \
+    "mv -t $_17058_OUT $_17058_MAIN/g" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058 control): CWD=linked worktree, mv INTO the main checkout still denies" \
+    "mv /tmp/a $_17058_MAIN/f.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058 control): CWD=linked worktree, cp INTO the main checkout still denies" \
+    "cp /tmp/a $_17058_MAIN/f.sh" "$WT_LINKED_DIR"
+
+# 11. The category toggle still switches the whole check off.
+assert_allow_env "write-confinement (#17058): LOOM_GUARD_WORKTREE_ISOLATION=0 -> mv of a main-checkout file out of tree allows" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "mv $_17058_MAIN/g $_17058_OUT/f" "$WT_LINKED_DIR"
+
+rm -rf "$_17058_OUT"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

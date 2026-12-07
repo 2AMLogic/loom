@@ -12538,6 +12538,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    # `-S SUFFIX` / `--suffix SUFFIX` (separate-argument form,
+                    # also `-bS SUFFIX`) takes the NEXT token as the backup
+                    # suffix: option data, never a file operand (#17058). The
+                    # attached forms (`-S.old`, `--suffix=.old`) carry it in-token.
+                    if (toks[j] == "--suffix" || toks[j] ~ /^-[a-zA-Z]*S$/) {
+                        if (j + 1 <= m) j++
+                        continue
+                    }
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
@@ -12608,6 +12616,34 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                # `mv` REMOVES EACH SOURCE (#17058). The destination above is
+                # the whole write for `cp`, which only reads its sources; a
+                # move also takes every source away, so each one is a write
+                # target in its own right. A main-checkout SOURCE was never
+                # looked at: from a managed worktree, `mv <main>/f /tmp/g`
+                # ALLOWED and the file was gone, while `mv -t /tmp <main>/f`
+                # denied only because this scan mistook the source for the
+                # destination. Same class as #4178: the guard denied writing
+                # the file but let a worker move it away.
+                #
+                # The destination is printed FIRST on purpose. A source is
+                # only ever an ADDITIONAL target: the shell layer cut the
+                # target list to 20 entries while #16878 was open, and a long
+                # source list must never push the destination -- the one write
+                # every `mv` has -- past such a cut.
+                #
+                # Each source takes the same curcwd-join + resolve_var_q()
+                # path as the destination, so every rule that judges one
+                # judges the other: the main-checkout and peer-worktree
+                # denies, same-command $VAR resolution (#4881), and the #4921
+                # fail-closed deny for an unresolvable one (a moved `$X` may
+                # name a main-checkout file exactly as a written `$X` may).
+                # A source that is only READ must stay unjudged, which is why
+                # this loop is `mv` alone and `cp` keeps the single destination.
+                #
+                if (toks[1] == "mv") {
+                    for (j = 1; j < nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
+                }
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
@@ -13784,7 +13820,9 @@ if worktree_isolation_guard_enabled && \
 
     # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
+    # No cut here (#17058): every extracted target is judged. A 20-entry cut
+    # let a long `mv` source list displace a later segment's target out of the
+    # confinement check, turning a write that was denied into an allow.
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
