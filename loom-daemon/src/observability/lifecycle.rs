@@ -1019,6 +1019,15 @@ pub fn finish_execution(
     finish_execution_observing(root, execution, result, metadata, None)
 }
 
+/// How a closing execution supplies runtime session evidence (#16652).
+#[derive(Debug, Default)]
+enum SessionClose<'a> {
+    #[default]
+    None,
+    Resolved(role_session::BoundSession),
+    Evidence(&'a role_session::LaunchSessionEvidence<'a>),
+}
+
 /// [`finish_execution`] for a close that observed the step's end (#14407):
 /// `step_end` is what the swept phase/attempt spans mirror. `None` is a close
 /// that observed nothing (a kill, orphan recovery, host loss), which keeps
@@ -1029,6 +1038,36 @@ pub fn finish_execution_observing(
     result: &str,
     metadata: TraceAttributes,
     step_end: Option<&StepEndObserved>,
+) -> Option<TraceContext> {
+    finish_execution_inner(root, execution, result, metadata, step_end, SessionClose::None)
+}
+
+/// [`finish_execution_observing`] carrying launch-scoped session evidence so
+/// any still-active `loom.runtime.run` (or a `loom.role_attempt` with no run
+/// child) records `loom.runtime.session_id` and `loom.runtime.session_store`
+/// (#16652).
+pub fn finish_execution_observing_with_evidence(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    metadata: TraceAttributes,
+    step_end: Option<&StepEndObserved>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) -> Option<TraceContext> {
+    let source = match evidence {
+        Some(ev) => SessionClose::Evidence(ev),
+        None => SessionClose::None,
+    };
+    finish_execution_inner(root, execution, result, metadata, step_end, source)
+}
+
+fn finish_execution_inner(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    metadata: TraceAttributes,
+    step_end: Option<&StepEndObserved>,
+    session_source: SessionClose<'_>,
 ) -> Option<TraceContext> {
     // #10964: the execution is over, so its relay token stops working —
     // before the tracing gate, which the relay does not depend on.
@@ -1046,7 +1085,21 @@ pub fn finish_execution_observing(
     // at the timeout ceiling from a normal completion without having to align
     // the separate ~30 s `host.health` sample against the span's end time.
     let host = host_attributes();
-    for active in journal.active().ok()? {
+    let mut active_spans = journal.active().ok()?;
+    let bound = match session_source {
+        SessionClose::Evidence(ev) => role_session::bind(ev, &active_spans, None),
+        SessionClose::Resolved(bound) => Some(bound),
+        SessionClose::None => None,
+    };
+    // #16652: close still-active `loom.runtime.run` spans before
+    // `loom.role_attempt` so `Journal::finish` copies the run's session
+    // metadata onto its parent attempt via `role_session::by_parent`.
+    active_spans.sort_by_key(|s| match s.record.name {
+        SpanName::RuntimeRun => 0_u8,
+        SpanName::RoleAttempt => 1,
+        _ => 2,
+    });
+    for active in active_spans {
         let root_span = active.record.context == saved.context;
         let mut attrs = if root_span {
             metadata.clone()
@@ -1095,6 +1148,9 @@ pub fn finish_execution_observing(
                     attrs.insert(key, value);
                 }
             }
+        }
+        if let Some(bound) = bound.as_ref().filter(|b| b.target == active.record.context) {
+            bound.session.stamp(&mut attrs);
         }
         attrs
             .insert("loom.result".into(), if observed { result } else { "exit_unobserved" }.into());
@@ -1158,14 +1214,15 @@ pub fn execution_adopted(root: &Path, execution: &str) {
 }
 
 pub fn child_exited(root: &Path, execution: &str, result: &str) {
-    child_exited_with_log(root, execution, result, None);
+    child_exited_with_evidence(root, execution, result, None, None);
 }
 
-pub(crate) fn child_exited_with_log(
+pub fn child_exited_with_evidence(
     root: &Path,
     execution: &str,
     result: &str,
     log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
 ) {
     super::agent_relay::end_execution(execution);
     let store = TraceStore::new(root);
@@ -1175,6 +1232,7 @@ pub(crate) fn child_exited_with_log(
             &saved.context,
             result,
             log,
+            evidence,
             false,
         );
     }
@@ -1185,11 +1243,11 @@ fn finish_owned_runtime(
     root: &TraceContext,
     result: &str,
     log: Option<&Path>,
-    opencode_only: bool,
-) {
-    let Ok(active) = journal.active() else {
-        return;
-    };
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+    role_tick: bool,
+) -> Option<role_session::BoundSession> {
+    let active = journal.active().ok()?;
+    let bound = evidence.and_then(|ev| role_session::bind(ev, &active, role_tick.then_some(root)));
     let owner = active
         .iter()
         .find(|s| s.record.context == *root)
@@ -1202,13 +1260,16 @@ fn finish_owned_runtime(
     for span in active {
         if span.record.name == SpanName::RuntimeRun
             && owner.is_some_and(|pid| pid > 0 && pid == span.owner_pid)
+            && bound
+                .as_ref()
+                .is_none_or(|b| b.target == *root || b.target == span.record.context)
         {
             let opencode = span
                 .record
                 .attributes
                 .get("loom.runtime")
                 .is_some_and(|r| r == "opencode");
-            if opencode_only && !opencode {
+            if role_tick && result == "timeout" && !opencode {
                 continue;
             }
             let status = if result == "success" {
@@ -1221,30 +1282,65 @@ fn finish_owned_runtime(
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
-            if opencode && status == SpanStatus::Error {
+            if status == SpanStatus::Error {
                 let class = match result {
                     "timeout" => "timeout-ceiling",
                     "signal" => "killed-by-signal",
-                    _ => log
+                    _ if opencode => log
                         .and_then(|path| opencode::terminal_class(&span.record.context, path))
                         .unwrap_or(UNCLASSIFIED),
+                    _ => UNCLASSIFIED,
                 };
                 finish.insert(FAILURE_CLASS.into(), class.into());
+                finish.insert(
+                    crate::telemetry::trace::STATUS_MESSAGE.into(),
+                    format!("runtime run ended with {result} ({class})"),
+                );
             }
             finish.extend(host.clone());
+            if let Some(bound) = bound.as_ref().filter(|b| b.target == span.record.context) {
+                bound.session.stamp(&mut finish);
+            }
             let _ = journal.finish(&span, exited_at, status, finish);
         }
     }
+    bound
 }
 
 pub fn role_child_exited(result: &str) {
-    role_child_exited_with_log(result, None);
+    role_child_exited_with_evidence(result, None, None);
 }
 
-pub(crate) fn role_child_exited_with_log(result: &str, log: Option<&Path>) {
+pub fn role_child_exited_with_evidence(
+    result: &str,
+    log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) {
     ROLE_CONTEXT.with(|slot| {
         if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
-            finish_owned_runtime(&span.journal, span.context(), result, log, result == "timeout");
+            role_session::note(finish_owned_runtime(
+                &span.journal,
+                span.context(),
+                result,
+                log,
+                evidence,
+                true,
+            ));
+        }
+    });
+}
+
+/// A timeout whose child exit could not be observed still has launch evidence
+/// for the terminal sweep of its spans.
+pub fn role_note_session_evidence(evidence: &role_session::LaunchSessionEvidence<'_>) {
+    ROLE_CONTEXT.with(|slot| {
+        if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
+            let bound = span
+                .journal
+                .active()
+                .ok()
+                .and_then(|active| role_session::bind(evidence, &active, Some(span.context())));
+            role_session::note(bound);
         }
     });
 }
@@ -1515,6 +1611,7 @@ pub fn role_invocation_classified(
     role_failure::clear();
     role_draw::clear();
     role_runtime::clear();
+    role_session::clear();
     role_target::clear();
     ROLE_CONTEXT.with(|slot| {
         *slot.borrow_mut() = Some(RoleSlot::Pending {
@@ -1527,6 +1624,7 @@ pub fn role_invocation_classified(
     let outcome = invoke();
     let noted = role_failure::take();
     let drawn = role_draw::take();
+    let session = role_session::take();
     let resumed_from = roll_interruption::take_resumed_from();
     let pr = role_target::take().or_else(|| role_target::take_handoff(root, &execution));
     let issue = role_target::take_issue();
@@ -1594,7 +1692,17 @@ pub fn role_invocation_classified(
         roll.apply(&mut close);
         roll_interruption::RESULT.to_owned()
     });
-    finish_execution(root, &execution, &result, close);
+    finish_execution_inner(
+        root,
+        &execution,
+        &result,
+        close,
+        None,
+        match session {
+            Some(s) => SessionClose::Resolved(s),
+            None => SessionClose::None,
+        },
+    );
     (outcome, trace, rolled)
 }
 
@@ -1604,6 +1712,7 @@ pub(crate) mod opencode;
 pub mod role_draw;
 mod role_failure;
 pub mod role_runtime;
+pub mod role_session;
 pub mod role_target;
 pub mod roll_interruption;
 pub use role_failure::{

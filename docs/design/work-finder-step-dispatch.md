@@ -119,7 +119,7 @@ The classifier (`work_finder/step_item.rs`, `classify`) checks these rows in ord
 | the issue's open PR is another item's (`shared_pr`) | none |
 | PR `loom:sequenced` | none |
 | linked PR `loom:pr` + `loom:blocked` + Champion hold marker | Champion hold re-evaluation |
-| linked PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped | Doctor |
+| linked PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
 | linked PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
 | any other blocked PR | none |
 | linked PR `loom:changes-requested` | Doctor |
@@ -318,7 +318,7 @@ Each owner doc carries a short pointer to this section. Since #11909 every depar
 |---|---|
 | `defaults/docs/priority-model.md` | The within-workspace pick (`main_red_fix → level → created_at → number`) is the seeded weighted item draw (§4.2) |
 | `defaults/docs/promotion-throughput.md` | Promotion is a per-item, terminal Champion step. `prSlice`, `promotionSlice` and `tier2Cap` don't drive it. |
-| `defaults/docs/dispatch-plan.md` | Every plan row carries its `step`; the fleet merge folds by `repo#issue` + `step`, pinned by the shared fixture |
+| `defaults/docs/dispatch-plan.md` | Every plan row carries its `step`; the fleet merge rule folds by `repo#issue` + `step` |
 | `defaults/docs/telemetry-kind-pick-decision.md` | Work-finder records carry `item_draw` (step, weight terms, `age_source`). The per-role cadence volume table does not hold for item roles. |
 | `defaults/docs/daemon-reference.md` (role runner) | The item roles do not run on intervals and `demandWidth` doesn't apply to them; Champion runs `--non-item`. The two concurrency budgets merge in #11911. |
 | `defaults/docs/label-state-machine.md` | The `queued` item state. `stale_after_minutes` is live (curating, evaluating and reviewing 45 min). Per-role restore. |

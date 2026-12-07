@@ -38,11 +38,12 @@ mod worker_setup;
 
 pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;
-pub(crate) use lifecycle::ConfiguredSeatMissing;
 pub use lifecycle::{
-    check_binding, configured, converge, rebind, recover, registered_repositories, registrations,
-    roll, run_job, session_recover, start, status, stop, Converged, ImageUnavailable, Rolled,
+    check_binding, configured, converge, converge_batch, rebind, recover, registered_repositories,
+    registrations, roll, run_job, session_recover, start, status, stop, Converged,
+    ImageUnavailable, Rolled,
 };
+pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing};
 /// The read-authority proof contract for host mirror admission (#14716):
 /// the stable grant a store pins, the verified credential a proof carries,
 /// and the separate attach/publication decisions over them.
@@ -72,6 +73,10 @@ pub const WORK_ROOT: &str = "/workspace/work";
 /// alternate. Lives on the container's read-only rootfs, so a worker cannot
 /// create or alter a mount point there.
 pub const MIRRORS: &str = "/mirrors";
+/// Root of the seat volume's cache tree, `/workspace/cache`: where every
+/// long-lived cache is pinned at container create (#14929), and where a step's
+/// own scratch directory lives (#17174) so the in-volume pass can reach it.
+pub const CACHE: &str = "/workspace/cache";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
 
@@ -505,7 +510,7 @@ pub struct RebindReport {
 }
 
 /// A Codex account not found in the inventories used for convergence.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum AccountAbsent {
     ActingRoots,
     SelectedRoot,
@@ -530,7 +535,16 @@ pub(crate) enum BindingReadiness {
     Unverified,
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONFIG_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Account resolutions on this thread (test-only read-count assertions).
+    static ACCOUNT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn account(workspace: &Path, name: &str) -> Result<super::account_registry::AccountDescriptor> {
+    #[cfg(test)]
+    ACCOUNT_LOOKUPS.with(|n| n.set(n.get() + 1));
     use super::account_registry::{account_inventory, account_matches_reference, AccountProvider};
     account_inventory(workspace, AccountProvider::Codex)?
         .into_iter()
@@ -553,6 +567,8 @@ fn state_dir(profile: &Path) -> Result<PathBuf> {
 }
 
 fn load(dir: &Path) -> Result<Config> {
+    #[cfg(test)]
+    CONFIG_LOADS.with(|n| n.set(n.get() + 1));
     serde_json::from_slice(&std::fs::read(dir.join("workspace.json"))?)
         .context("invalid private workspace identity; preserve state for operator recovery")
 }
