@@ -377,7 +377,10 @@ fn a_new_head_is_read_again() {
     let pushed = "c".repeat(40);
     forge.open(1, &pushed, request(), vec![]);
     let pass = bench.pass(&forge, &mut r, mins(10));
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    // The comment history once for selection, once right before the
+    // dispatch and once more right before each of the two markers is
+    // posted (#16859).
+    assert_eq!(forge.take_reads(), (vec![1], vec![1, 1, 1, 1]));
     assert_eq!(pass.results.len(), 1, "the new head is selected");
     assert_eq!(bench.kept(), 1, "the old head's verdict is dropped");
 
@@ -411,7 +414,11 @@ fn a_retargeted_base_is_read_again_at_the_same_head() {
         ]),
     );
     let pass = bench.pass(&forge, &mut r, mins(10));
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]), "the same head, another base");
+    assert_eq!(
+        forge.take_reads(),
+        (vec![1], vec![1, 1, 1, 1]),
+        "the same head, another base; the comments again before the dispatch and each post"
+    );
     assert_eq!(pass.results.len(), 1, "selected on the base it now targets");
     assert_eq!(bench.kept(), 1, "the `main` verdict is dropped once it is no longer listed");
 
@@ -487,7 +494,7 @@ fn a_changed_hold_config_is_read_again() {
     // The repo adds `chips/**` to the detector: the kept `Clear` answered
     // another question, so the PR is read again and is now selected.
     let pass = bench.pass_as(&widened, None, &forge, &mut r, mins(10));
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1, 1]));
     assert_eq!(pass.results.len(), 1);
 
     // And back: the verdict kept under the widened config does not answer
@@ -538,15 +545,16 @@ fn a_hold_with_a_missing_key_is_read_every_tick() {
     let mut r = Runner::silent();
 
     let first = bench.pass(&forge, &mut r, mins(0));
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1, 1]));
     assert_eq!(first.results.len(), 1);
 
     for tick in 1..=4 {
         let pass = bench.pass(&forge, &mut r, mins(5 * tick));
         assert_eq!(
             forge.take_reads(),
-            (vec![], vec![1]),
-            "tick {tick}: the comment history is read, the file list is not"
+            (vec![], vec![1, 1]),
+            "tick {tick}: the comment history is read at selection and again \
+             before the dispatch, the file list is not"
         );
         assert_eq!((pass.read, pass.settled), (1, 0), "never settled");
         assert_eq!(
@@ -568,7 +576,9 @@ fn posted_keys_settle_only_once_they_are_read_back() {
     let pass = bench.pass(&forge, &mut r, mins(0));
     assert_eq!(pass.results.len(), 1);
     assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
-    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    // Selection's read, one right before the dispatch, then one right
+    // before each marker is posted (#16859).
+    assert_eq!(forge.take_reads(), (vec![1], vec![1, 1, 1, 1]));
 
     // The pass that posted the markers kept nothing about them: the next
     // one reads the history and finds both keys.
@@ -600,7 +610,7 @@ fn a_complete_pr_is_checked_again_after_an_hour() {
         .borrow_mut()
         .insert(1, Ok(vec![marker("ee", HEAD)]));
     let pass = bench.pass(&forge, &mut r, mins(COMPLETE_MINUTES));
-    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!(forge.take_reads(), (vec![], vec![1, 1]));
     assert_eq!(pass.results.len(), 1, "the missing key is dispatched");
     assert_eq!(r.calls, ["ratification-market"]);
 }

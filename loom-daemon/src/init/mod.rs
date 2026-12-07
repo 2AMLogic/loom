@@ -23,10 +23,13 @@
 //! - [`repo_owned`]: Ownership boundary for the reinstall clean sweep (#5971)
 //! - [`payload`]: The install payload embedded in this binary, and the resync
 //!   that diffs and applies it (#10717)
+//! - [`linked`]: Linked install mode (#16399): the host version tree with its
+//!   channels, and the consumer that commits symlinks into one
 
 mod file_ops;
 pub(crate) mod git;
 pub(crate) mod hook_wiring;
+pub(crate) mod linked;
 pub mod payload;
 mod post_init;
 mod repo_owned;
@@ -245,6 +248,22 @@ pub fn initialize_workspace_with_mode(
         return Ok(report);
     }
 
+    // A linked consumer holds no payload to copy: its Loom files are the host
+    // install's, behind the symlinks its marker records (linked install mode,
+    // #16399). Copying in beside those links would leave a consumer half
+    // linked and half copied, and stamping copy-mode metadata over its marker
+    // would hide the links from every later pass. A plain init therefore
+    // leaves it alone; `--force` is the switch back to a copy install — the
+    // links go, and only the links — and the copy flow below does the rest.
+    if let Some(linked) = linked::consumer::linked_consumer(workspace) {
+        if !force {
+            return Err(linked::consumer::refuse_copy(workspace, &linked));
+        }
+        report
+            .removed
+            .extend(linked::consumer::unlink(workspace, &linked)?);
+    }
+
     // Resolve defaults path (development mode or bundled resource)
     let defaults = resolve_defaults_path(defaults_path)?;
     let is_reinstall = loom_path.exists();
@@ -404,7 +423,10 @@ fn migrate_repo_owned_files(
 /// learn what this binary would install, so the two can never drift apart.
 /// Consumer configuration (`config.json`, and the `config/` directory that
 /// [`install_config_dir_files`] installs) and the template-substituted
-/// scaffolding are deliberately not part of it.
+/// and `install_config_dir_files`) and the template-substituted
+/// scaffolding are deliberately not part of it. In linked install mode the
+/// consumer-owned half runs the same helpers after the payload directories
+/// have become symlinks (`linked::consumer`, #16399).
 fn install_payload_files(
     workspace: &Path,
     defaults: &Path,
