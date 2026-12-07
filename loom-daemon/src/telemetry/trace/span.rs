@@ -118,6 +118,12 @@ pub enum SpanName {
     /// from — never the command or the path.
     #[serde(rename = "guard.cargo_target_dir.denied")]
     GuardCargoTargetDirDenied,
+    /// One ask or deny from the generic destructive-command guard (epic
+    /// #17177): an instant span naming the verdict, the rule category, a
+    /// stable rule id and a short hash of the command — never the command,
+    /// its paths or the guard's reason text.
+    #[serde(rename = "guard.verdict")]
+    GuardVerdict,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -209,6 +215,7 @@ impl SpanName {
             Self::SafehouseForgeLookupFailed => "safehouse.forge_lookup.failed",
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
+            Self::GuardVerdict => "guard.verdict",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
