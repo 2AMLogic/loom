@@ -3264,7 +3264,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `class` | `verdict`, `noop`, `refused` or `failed` |
 | `reason_set` | `champion_merge_v3`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
-| `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715) |
+| `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
 | `ledger_class` / `ledger_reason` | the outcome ledger's own classification. It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the ledger says `failed unclassified` where the projection says `refused ci_failing`. `probe_failed` when the mirror was not fresh |
 | `criterion` (+ `reason_key` in the body) | the raw `champion:reject:<criterion>:<reason_key>` tokens |
 | `first_refused_at` | when this refusal identity was first seen on this head |
@@ -3283,7 +3283,9 @@ step, the gate it names with `reason=` (#12715): `facts_unread`, `janitor_rc3` (
 or `unspecified` when it named none or an unknown one. `ci_pending` is never
 inferred from the word `requeued`. A `skipped` / `requeued` step is never
 ledgered `failed`, even with no readable journal. `failed` carries
-`failed` or `unclassified`. A rejection whose duplicate comment the guard
+`failed` or `unclassified`; an `unclassified` step's `reason_detail` says
+which case it is: `no_step_line`, `missing_outcome` or `unknown_outcome:<word>`
+(#17195). A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
 
 **`broker_unavailable` (v3, #16588).** The session that ran the step could not
