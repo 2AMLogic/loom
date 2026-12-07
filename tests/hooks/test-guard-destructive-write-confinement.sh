@@ -3222,6 +3222,9 @@ for _pushd_redirect in '>' '>>' '>|' '>&' '>first.log>'; do
         "pushd src${_pushd_redirect}../build.log && printf ok > result.txt" \
         "write to '$_C17013_MAIN_RE/\.loom/worktrees/build\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
 done
+assert_deny_reason_matches "write-confinement (#17013): pushd >& treats a quoted digit with a trailing space as a filename" \
+    "pushd \"$WT_LINKED_DIR/src\">&\"1 \" && printf ok > result.txt" \
+    "write to '$_C17013_MAIN_RE/1 ' resolves to the main repository checkout" "$WT_REPO_LINKED"
 # Escaped punctuation is one literal directory name (Judge, #17040).
 assert_allow "write-confinement (#17013): pushd src\\[1\\] (escaped brackets) then a relative write allows" \
     "pushd src\\[1\\] && echo ok > result.txt" "$WT_LINKED_DIR"

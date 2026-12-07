@@ -12747,7 +12747,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 # opens a file, as does unnumbered >& with a non-fd word.
                 if ((pd_from == "|" && PD_CUT_OP ~ /^[0-9]*>$/) ||
                     (pd_from == "&" && PD_CUT_OP == ">" &&
-                     strip_cd_quoting(toks[1]) !~ /^([0-9]+-?|-)[ \t]*$/)) {
+                     (!pushd_literal_word(toks[1], "") ||
+                      pushd_unescape(toks[1]) !~ /^([0-9]+-?|-)$/))) {
                     print curcwd SEP resolve_var_q(toks[1])
                 }
                 emit_redirs(curcwd)   # redirections open in the incoming cwd (repo#600 review)
