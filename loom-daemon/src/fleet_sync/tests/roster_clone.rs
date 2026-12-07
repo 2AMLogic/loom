@@ -488,10 +488,16 @@ fn github_remotes_parse_and_everything_else_does_not() {
         "https://github.com/acme/wi ki",
         "http://github.com/acme/wiki.git",
         "file:///srv/acme/wiki.git",
+        // An empty authority: the URL parser skips the slash run and reads the
+        // host from the next component, leaving one real path component.
+        "https:///github.com/team/project",
+        "https:////github.com/team/project",
+        "ssh:///github.com/team/project",
     ] {
         assert_eq!(github_slug(bad), None, "{bad}");
     }
     assert_eq!(github_slug("https://github.com/team/project").as_deref(), Some("team/project"));
+    assert_eq!(github_slug("HTTPS://github.com/team/project").as_deref(), Some("team/project"));
     assert_eq!(https_url("acme/wiki"), "https://github.com/acme/wiki.git");
 }
 

@@ -594,7 +594,7 @@ pub(super) fn stamp_hosts_yml(dir: &Path, at: SystemTime) {
 /// (a Gitea under a sub-path, a different host) or a non-HTTPS remote: the
 /// shared parser, behind this module's HTTPS-only contract.
 pub(super) fn github_slug(repository: &str, gh_host: &str) -> Option<String> {
-    if !repository.trim().starts_with("https://") {
+    if !crate::forge_slug::is_https_url(repository) {
         return None;
     }
     crate::forge_slug::github_slug_from_url(repository, gh_host)
@@ -1494,6 +1494,11 @@ mod tests {
         assert_eq!(
             github_slug("https://GitHub.com:443/o/r.git", "github.com").as_deref(),
             Some("o/r")
+        );
+        // The scheme is case-insensitive, as it was before the shared parser.
+        assert_eq!(
+            github_slug("HTTPS://github.com/team/project", "github.com").as_deref(),
+            Some("team/project")
         );
         assert_eq!(github_slug("https://github.com/a/b/c", "github.com"), None);
         assert_eq!(github_slug("https://forge.example/o/r", "github.com"), None);

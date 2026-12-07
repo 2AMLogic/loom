@@ -55,9 +55,7 @@ pub fn github_slug_from_url(url: &str, gh_host: &str) -> Option<String> {
     let (host, path) = if let Some(rest) = url.strip_prefix("git@") {
         rest.split_once(':')?
     } else {
-        let after_scheme = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("ssh://"))?;
+        let after_scheme = strip_scheme_ci(url, "https").or_else(|| strip_scheme_ci(url, "ssh"))?;
         parsed = reqwest::Url::parse(url).ok()?;
         // HTTPS parsing already folds its default port; SSH retains explicit :22.
         if !matches!((parsed.scheme(), parsed.port()), ("https", None) | ("ssh", None | Some(22)))
@@ -66,23 +64,49 @@ pub fn github_slug_from_url(url: &str, gh_host: &str) -> Option<String> {
         {
             return None;
         }
-        (parsed.host_str()?, written_path(after_scheme))
+        let written = written_path(after_scheme)?;
+        // The parser and the written text must agree on the path: a leading
+        // slash run or a folded segment would otherwise read two components
+        // where the parser sees one.
+        if parsed.path().strip_prefix('/') != Some(written) {
+            return None;
+        }
+        (parsed.host_str()?, written)
     };
     let path = path.strip_suffix('/').unwrap_or(path);
     let slug = path.strip_suffix(".git").unwrap_or(path);
     (host.eq_ignore_ascii_case(gh_host) && valid_slug(slug)).then(|| slug.to_owned())
 }
 
+/// `url` with its leading `<scheme>://` removed, the scheme compared without
+/// regard to case (RFC 3986: schemes are case-insensitive).
+fn strip_scheme_ci<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let n = scheme.len();
+    let head = url.get(..n)?;
+    (head.eq_ignore_ascii_case(scheme) && url[n..].starts_with("://")).then(|| &url[n + 3..])
+}
+
+/// Whether `url` is an `https://` URL (scheme compared without regard to case).
+#[must_use]
+pub fn is_https_url(url: &str) -> bool {
+    strip_scheme_ci(url.trim(), "https").is_some()
+}
+
 /// The path of a URL as written: what follows the `/` that ends its authority,
-/// ahead of any normalization. Empty when the authority is ended by `\`, `?`,
-/// `#`, or end of string (WHATWG special schemes also terminate the authority
-/// at `\`, so leaving `\` out would let `https://github.com\@evil.example/o/r`
-/// read past the authority into the path).
-fn written_path(after_scheme: &str) -> &str {
+/// ahead of any normalization. `None` when the authority is empty (a URL
+/// parser skips a leading slash run before reading the host, so the host and
+/// the path would come from two different readings). Empty when the authority
+/// is ended by `\`, `?`, `#`, or end of string (WHATWG special schemes also
+/// terminate the authority at `\`, so leaving `\` out would let
+/// `https://github.com\@evil.example/o/r` read past the authority).
+fn written_path(after_scheme: &str) -> Option<&str> {
     let end = after_scheme
         .find(['/', '\\', '?', '#'])
         .unwrap_or(after_scheme.len());
-    after_scheme[end..].strip_prefix('/').unwrap_or("")
+    if end == 0 {
+        return None;
+    }
+    Some(after_scheme[end..].strip_prefix('/').unwrap_or(""))
 }
 
 #[cfg(test)]
@@ -171,6 +195,9 @@ mod tests {
             ("https://GitHub.com:443/team/.github.git", "team/.github"),
             ("ssh://git@GitHub.com:22/team/.github", "team/.github"),
             ("git@GitHub.com:team/.github.git", "team/.github"),
+            // The scheme is case-insensitive.
+            ("HTTPS://github.com/team/project", "team/project"),
+            ("Ssh://git@github.com/team/project", "team/project"),
         ] {
             assert_eq!(github_slug_from_url(url, "github.com").as_deref(), Some(slug), "{url}");
         }
@@ -202,6 +229,9 @@ mod tests {
             "https://github.com/acme/wi ki",
             "https://github.com//acme/widgets",
             "git@github.com:/acme/widgets.git",
+            "https:///github.com/acme/widgets",
+            "https:////github.com/acme/widgets",
+            "ssh:///github.com/acme/widgets",
         ] {
             assert_eq!(github_slug_from_url(url, "github.com"), None, "{url}");
         }
