@@ -15,30 +15,36 @@ impl std::fmt::Display for RollAttempted {
     }
 }
 
-pub(super) fn replace(config: &Config, original: &Value, image: &str) -> Result<()> {
+pub(super) fn replace(
+    original_config: &Config,
+    target_config: &Config,
+    original: &Value,
+    image: &str,
+) -> Result<()> {
     let id = original["Id"]
         .as_str()
         .context("original container ID unavailable")?;
     let image_id = original["Image"]
         .as_str()
         .context("original image ID unavailable")?;
-    let backup = format!("{}-previous-{id}", config.container);
+    let backup = format!("{}-previous-{id}", original_config.container);
 
     let result = (|| {
         docker::command(&["stop", "--time", "15", id])?;
         let stopped = docker::inspect_id(id)?.context("original container disappeared")?;
         ensure!(stopped["State"]["Running"] == false, "container stop not confirmed");
         docker::command(&["rename", id, &backup])?;
-        docker::provision_controls(config, image)?;
-        docker::create_replacing(config, image, Some(id))?;
-        let candidate = docker::inspect(&config.container)?.context("replacement disappeared")?;
+        docker::provision_controls(target_config, image)?;
+        docker::create_replacing(target_config, image, Some(id))?;
+        let candidate =
+            docker::inspect(&target_config.container)?.context("replacement disappeared")?;
         ensure!(
             candidate["Config"]["Labels"][docker::REPLACES_LABEL] == id
                 && candidate["Config"]["Image"].as_str().map(image_reference) == Some(image),
             "unexpected replacement identity or image"
         );
-        verify_running(config, &candidate, Some(id))?;
-        mark_session_managed(&config.profile, &config.container)?;
+        verify_running(target_config, &candidate, Some(id))?;
+        mark_session_managed(&target_config.profile, &target_config.container)?;
         // Commit point. An ambiguous rm result can still mean it committed.
         if let Err(error) = docker::command(&["rm", id]) {
             if docker::inspect_id(id)?.is_some() {
@@ -48,7 +54,7 @@ pub(super) fn replace(config: &Config, original: &Value, image: &str) -> Result<
         Ok(())
     })();
     if let Err(error) = result {
-        if let Err(rollback) = restore(config, id, image_id) {
+        if let Err(rollback) = restore(original_config, id, image_id) {
             return Err(error
                 .context(format!("rollback failed for original container {id}: {rollback:#}"))
                 .context(RollAttempted));

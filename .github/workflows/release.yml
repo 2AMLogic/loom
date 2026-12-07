@@ -1322,15 +1322,18 @@ jobs:
     # top of loom-worker adding the Codex CLI + a persistent tmux-server
     # entrypoint (see docker/session/README.md for the full FROM contract).
     # Depends on build-worker-image succeeding (its own smoke test already
-    # validated the exact base image this layer builds FROM) even though
-    # this job re-builds that base image locally itself, below — job
-    # isolation means the image build-worker-image loaded into ITS runner's
-    # local docker store does not carry over to this job's fresh runner, so
-    # rebuilding locally (identical steps, same inputs) is simpler and more
-    # robust than transferring a `docker save` tarball between jobs. On a
-    # workflow_dispatch dry run, where nothing was pushed to GHCR for a
-    # registry-pull FROM to resolve against, the native build consumes that
-    # local base via the docker-driver builder (#11012, see that step).
+    # validated the exact base image this layer builds FROM). Where that base
+    # comes from (#16790): on a canonical publish build-worker-image's own
+    # multi-arch push has already put `ghcr.io/<owner>/loom-worker:<version>`
+    # in the registry, and both of this job's builds pull it from there, so
+    # the base preparation steps below (release download, per-arch staging,
+    # local rebuild) are skipped. Every other run — a workflow_dispatch dry
+    # run, a fork's own release — has no registry tag to pull and still
+    # rebuilds the base locally (identical steps, same inputs; job isolation
+    # means the image build-worker-image loaded into ITS runner's store does
+    # not carry over to this job's fresh runner). A dry run's native build
+    # consumes that local base via the docker-driver builder (#11012, see
+    # that step).
     # Multi-arch (#7388): the `needs:` dependency additionally guarantees
     # build-worker-image's own multi-arch PUSH step has already completed
     # before this job's own multi-arch push step runs, so the REGISTRY
@@ -1358,8 +1361,12 @@ jobs:
       # binaries — mirrors build-worker-image's own download/staging steps
       # exactly (this job's local base-image rebuild below needs the same
       # per-arch staging the base Dockerfile's LOOM_DAEMON_BIN ARG expects).
+      # Base preparation (#16790): this download, the per-arch staging and the
+      # local base build below run only when the prerequisite publishes no
+      # base to pull — never on a canonical publish, whose builds pull
+      # `ghcr.io/<owner>/loom-worker:<version>` from the registry instead.
       - name: Download loom-daemon release assets (release event)
-        if: needs.resolve.outputs.publish == 'true'
+        if: needs.resolve.outputs.publish == 'true' && github.repository != '2AMLogic/loom'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1389,6 +1396,7 @@ jobs:
           path: dist
 
       - name: Verify binaries are present, executable, and staged per-arch
+        if: needs.resolve.outputs.publish != 'true' || github.repository != '2AMLogic/loom'
         run: |
           set -euo pipefail
           test -f dist/loom-daemon-x86_64-unknown-linux-gnu
@@ -1423,8 +1431,11 @@ jobs:
       # present in THIS job's local docker store — identical to
       # build-worker-image's own native smoke-test build step. Single-platform
       # deliberately, same reason as that job: `buildx build --load` cannot
-      # produce a multi-platform result.
+      # produce a multi-platform result. Skipped on a canonical publish
+      # (#16790): both builds below pull the base build-worker-image just
+      # pushed instead.
       - name: Build loom-worker base image (local, for FROM)
+        if: needs.resolve.outputs.publish != 'true' || github.repository != '2AMLogic/loom'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -1463,15 +1474,16 @@ jobs:
         run: ./docker/session/test-image.sh "ghcr.io/${{ steps.ghcr.outputs.owner }}/loom-worker-session:${{ steps.version.outputs.version }}"
 
       # Build AND PUSH the real multi-arch manifest (amd64 + arm64), gated
-      # exactly like build-worker-image's own multi-arch push step. Unlike
-      # the native build above (FROM the just-built LOCAL base image),
-      # `BASE_IMAGE` here names the REGISTRY tag: `needs: build-worker-image`
-      # guarantees that job's own multi-arch push step already completed by
-      # the time this step runs, so `ghcr.io/<owner>/loom-worker:<version>`
-      # already resolves to a real multi-arch manifest — buildx pulls the
-      # matching per-arch base layer for each platform leg automatically,
-      # rather than resolving from this job's amd64-only local store (which
-      # has no arm64 base image to offer the arm64 leg at all).
+      # exactly like build-worker-image's own multi-arch push step. This step
+      # only ever runs on a canonical publish, where the local base build
+      # above was skipped: `BASE_IMAGE` names the REGISTRY tag, and
+      # `needs: build-worker-image` guarantees that job's own multi-arch push
+      # step already completed by the time this step runs, so
+      # `ghcr.io/<owner>/loom-worker:<version>` already resolves to a real
+      # multi-arch manifest — buildx pulls the matching per-arch base layer
+      # for each platform leg automatically, rather than resolving from an
+      # amd64-only local store (which has no arm64 base image to offer the
+      # arm64 leg at all).
       - name: Build and push multi-arch loom-worker-session image
         if: needs.resolve.outputs.publish == 'true' && github.repository == '2AMLogic/loom'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -1500,10 +1512,11 @@ jobs:
     # the same reasons documented there — the `needs:` dependency (base-image
     # smoke test already passed, AND its multi-arch push has completed before
     # this job's own push step names the registry tag as BASE_IMAGE), the
-    # local single-platform base rebuild (job isolation means that job's
-    # loaded image is not in this runner's store, and `buildx --load` cannot
-    # produce a multi-platform result), and the canonical-repo/release push
-    # gate. Kept as a sibling job rather than a matrix over the two overlay
+    # local single-platform base rebuild on runs whose prerequisite publishes
+    # no base to pull (#16790; job isolation means that job's loaded image is
+    # not in this runner's store, and `buildx --load` cannot produce a
+    # multi-platform result), and the canonical-repo/release push gate. Kept
+    # as a sibling job rather than a matrix over the two overlay
     # images on purpose: a matrix would couple two independent deliverables'
     # failure modes, and CI here is deliberately dumb and reliable.
     needs: [resolve, build-worker-image]
@@ -1524,8 +1537,12 @@ jobs:
           set -euo pipefail
           echo "version=$(./scripts/version.sh)" >> "$GITHUB_OUTPUT"
 
+      # Base preparation (#16790), as in build-session-image: this download,
+      # the per-arch staging and the local base build below run only when the
+      # prerequisite publishes no base to pull — never on a canonical publish,
+      # whose builds pull `ghcr.io/<owner>/loom-worker:<version>` instead.
       - name: Download loom-daemon release assets (release event)
-        if: needs.resolve.outputs.publish == 'true'
+        if: needs.resolve.outputs.publish == 'true' && github.repository != '2AMLogic/loom'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1555,6 +1572,7 @@ jobs:
           path: dist
 
       - name: Verify binaries are present, executable, and staged per-arch
+        if: needs.resolve.outputs.publish != 'true' || github.repository != '2AMLogic/loom'
         run: |
           set -euo pipefail
           test -f dist/loom-daemon-x86_64-unknown-linux-gnu
@@ -1584,6 +1602,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build loom-worker base image (local, for FROM)
+        if: needs.resolve.outputs.publish != 'true' || github.repository != '2AMLogic/loom'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
