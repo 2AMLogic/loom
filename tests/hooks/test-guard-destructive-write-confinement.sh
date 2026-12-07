@@ -3075,6 +3075,18 @@ assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, a d
     "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#17139 control): CWD=linked worktree, plain '>' twin 'cp src MAIN/evil.sh 2>/dev/null' denies" \
     "cp /etc/hosts $WT_REPO_LINKED/evil.sh 2>/dev/null" "$WT_LINKED_DIR"
+# A redirection TOUCHING a descriptor duplication sits in the same
+# whitespace-delimited token; the scanner must emit the same target with and
+# without the intervening space (judge finding on #17158).
+for _pair in '2>&1|>' '>&2|>' '2>&1|>>' '<&0|>' '>&2|>>'; do
+    _dup=${_pair%%|*}; _red=${_pair##*|}
+    assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'echo hi ${_dup}${_red}MAIN/evil.sh' (touching) denies naming the target" \
+        "echo hi ${_dup}${_red}$WT_REPO_LINKED/evil.sh" \
+        "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'echo hi ${_dup} ${_red}MAIN/evil.sh' (spaced) denies naming the same target" \
+        "echo hi ${_dup} ${_red}$WT_REPO_LINKED/evil.sh" \
+        "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
 
 # 4. A dup on a `cd` is a redirection, so the cd is real and the tracker
 #    follows it -- every spelling, the fd word attached or spaced, and `&&`

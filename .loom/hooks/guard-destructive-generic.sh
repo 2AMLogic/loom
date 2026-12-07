@@ -12049,13 +12049,13 @@ function rw_redir(mt) {
 # substitution (`<> <(cmd)` opens the substitution /dev/fd path), never a
 # filename -- unquoted they cannot start a word, and a quoted one reaches
 # mtoks[] behind its quote byte.
-function rw_target(j, rw,   op) {
+function rw_target(j, rw, tk,   op) {
     if (rw == 1) {
         if (j + 1 > m || mtoks[j+1] ~ /^[&<>]/) return ""
         return toks[j+1]
     }
     if (rw != 2) return ""
-    op = toks[j]
+    op = tk
     sub(/^[0-9]*<>/, "", op)
     return op
 }
@@ -12071,15 +12071,24 @@ function rw_target(j, rw,   op) {
 # file), so each test takes the same alternative. It can only ADD a target --
 # those tokens matched nothing before -- so no pre-existing verdict flips
 # from deny to allow.
-function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
+function emit_redirs(cwd,   j, k, mt, tk, op, closed, rw) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
+        tk = toks[j]
+        # A descriptor duplication (`>&2`, `2>&1`, `<&0`, `>&-`) names no file,
+        # but a redirection TOUCHING it (`>&2>f`, `2>&1>>f`, `<&0>f`) is one
+        # whitespace-delimited token: bash opens that file, so skip the dup
+        # operand and keep scanning the remainder of the token.
+        while (match(mt, /^[0-9]*[<>]&([0-9]+|-)/) && RLENGTH < length(mt)) {
+            tk = substr(tk, RLENGTH + 1)
+            mt = substr(mt, RLENGTH + 1)
+        }
         # `<>` (#16821) is a write target in every spelling, except an
         # operand rw_target() refuses.
         rw = rw_redir(mt)
         if (rw) {
-            op = rw_target(j, rw)
+            op = rw_target(j, rw, tk)
             if (op != "") print cwd SEP resolve_var_q(op)
             continue
         }
@@ -12108,7 +12117,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         if (mt ~ /^([0-9]*|&)>>?[^ \t&(>]/) {
             # Attached form (`>file`, `2>file`, `>>file`, `&>file`). `>(` is
             # process substitution, not an attached target (#13814).
-            op = toks[j]
+            op = tk
             sub(/^([0-9]*|&)>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
