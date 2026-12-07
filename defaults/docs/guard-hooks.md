@@ -499,6 +499,38 @@ the new data, not on this table. Read a moved count against the two caveats
 above first: check whether a precision fix has already landed for it, and
 whether the new hits are live commands or the guard firing on quoted text.
 
+**The ask-tier scans read an unquoted heredoc body's live spans (issue
+#17089).** `cat <<U` ⏎ `cat <<'V'` ⏎ `$( git checkout . )` ⏎ `V`, with `U`
+never terminated, runs `git checkout .`: bash reads every later line as the
+body of `U` and expands it, so to bash the `cat <<'V'` line is body text, not a
+command. The ask tier's heredoc masking dropped the unterminated `<<U` (#5087),
+placed `V` on the next line and blanked the `$( … )` line as `V`'s inert body,
+so `ASK_PATTERNS`, the force-op scan and the stash-scope scan all **allowed**
+it while the bare `git checkout .` asked. (The catastrophic scan kept denying
+its own phrases in that shape: `git push --force origin main` and `aws s3 rb`
+both still deny.) The three scans now also match the inner text of
+every live `$( … )`/backtick span of an unquoted heredoc body — the text the
+write-confinement and rm-scope second passes already read (#8035, #8217) — as
+a text of its own: a separate buffer, never appended to `COMMAND_ASK_SCAN`, so
+the cwd and variable trackers never see it and the span command gets the same
+verdict and the same reason as the bare one. **Why not unmask that line
+instead:** after an arithmetic-shift false opener (`x=$(( a << b ))`), a quoted
+heredoc whose body says `cd /tmp` followed by `cp /tmp/src.txt
+../../../pwned.txt` denies from a managed worktree with the target named, and
+real bash writes into the main checkout. Show the tracker that body and it
+follows the inert `cd`, judges the target from `/tmp`, and allows the write.
+Stated limits: an unterminated *quoted* opener stays inert (the same shape
+with `cat <<'U'` allows); a heredoc-body line that begins with `#` is
+comment-stripped before the collector sees it (#17107); the force-op pass
+judges a span from the hook cwd, or as an unknown cwd once the outer command
+carries a `cd`/`pushd`/`popd` word, so `protected` mode asks instead of
+trusting a stale directory; a top-level `echo $( git reset --hard )` is
+outside `parse_force_ops()` exactly as before (#16941), and so is a command
+inside a substitution for the segment-parsed sites (#17106); and the two
+other ask-tier pattern loops, `CLOUD_ASK_PATTERNS` and
+`REVERSIBLE_GH_ASK_PATTERNS`, do not read the span text (#17105). Regression
+coverage: `tests/hooks/test-guard-destructive-heredoc-ask-span.sh`.
+
 ## Credential content scan on commit and push (#9133)
 
 Every other credential defence is path-based: the managed `.gitignore` block,

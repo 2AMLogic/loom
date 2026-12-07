@@ -4985,7 +4985,20 @@ function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim
                 sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
             }
-            if (closeat == 0) continue
+            if (closeat == 0) {
+                # END-OF-INPUT BODY (#17062). An unterminated UNQUOTED opener
+                # is delimited by the last line of the command, exactly as it
+                # is for bash, and its body is live like the body of any
+                # closed block. Placement follows mask_heredoc_bodies_
+                # selective(): the unquoted one ends the opener list of its
+                # line, a quoted one does not.
+                if (delim_quoted) continue
+                body = ""
+                for (j = i + 1; j <= nl; j++)
+                    body = body (body == "" ? "" : "\n") lines[j]
+                if (body != "") _hd_collect_subst_spans(body, 0, 0)
+                break
+            }
             if (!delim_quoted) {
                 body = ""
                 for (j = i + 1; j < closeat; j++)
@@ -9551,6 +9564,98 @@ if [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; then
     BEGIN { origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"] }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END { printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd) }') || _mask_failed ask_scan_heredoc_mask "$?"
+fi
+
+# =============================================================================
+# ASK-TIER HEREDOC SPAN TEXT (#17089) -- the inner text of every live
+# `$( … )`/backtick substitution in an UNQUOTED-delimiter heredoc body, as a
+# text of its own for the pattern scans that read COMMAND_ASK_SCAN.
+#
+# THE GAP THIS CLOSES. The heredoc masking just above is right about every
+# heredoc bash really opens, and the cwd/variable trackers may read nothing
+# else (see WHY NOT UNMASK below). It is wrong about one body: that of an
+# unterminated UNQUOTED heredoc, which bash delimits by end of input (#17062,
+# #17071). No later line is a command there, so a quoted heredoc "opened" on
+# one is body text, never an opener:
+#     cat <<U
+#     cat <<'V'
+#     $( git checkout . )
+#     V
+# runs `git checkout .` (measured in a throwaway repo: bash warns "here-
+# document at line 1 delimited by end-of-file", `cat` prints the three body
+# lines with the substitution's output where `$( … )` stood, and a marker
+# written by that substitution lands). The unterminated `<<U` is dropped
+# (#5087), `cat <<'V'` is placed on the next line as an ordinary opener, and
+# the quoted-delimiter branch blanks the span line as V's inert body. In
+# COMMAND_ASK_SCAN that line is placeholder bytes, so ASK_PATTERNS, the
+# force-op scan and the stash-scope scan all ALLOWED it, while the bare
+# `git checkout .` asked.
+#
+# WHAT THIS DOES. heredoc_subst_span_text() -- the collector the write-
+# confinement and rm-scope second passes already run (#8035/#8217) -- over
+# COMMAND_NO_COMMENT, which IS the ask-scan copy as it was before heredoc
+# masking: COMMAND_ASK_SCAN is cut from it a few steps above, and nothing
+# narrows it in between. Its END-OF-INPUT branch (#17062) is what makes the
+# body of the reported shape a block at all. Each of the three scans then
+# matches that text IN ADDITION to COMMAND_ASK_SCAN, as a separate text --
+# never appended to it, never through it -- so a span command gets the verdict
+# of the bare command: the same ask, with the same reason.
+#
+# WHY NOT UNMASK THE LINE IN COMMAND_ASK_SCAN. The trackers read that buffer.
+# After an unquoted FALSE opener (`x=$(( a << b ))`, an arithmetic shift that
+# heredoc_delim_at() reads as delimiter `b`) a quoted heredoc whose body says
+# `cd /tmp`, followed by `cp /tmp/src.txt ../../../pwned.txt`, DENIES from a
+# managed worktree with the target named, and real bash writes <main>/pwned.txt
+# -- the `cd /tmp` is inert body text. Show the tracker that body and it
+# follows the inert cd, judges `../../../pwned.txt` from /tmp, and ALLOWS the
+# write into the main checkout. So the masker is left alone; only the span
+# text, the part bash executes, reaches the pattern scans.
+#
+# DIRECTION / LIMITS, stated rather than claimed away:
+#   * Purely ADDITIVE. COMMAND_ASK_SCAN is untouched, so every verdict changes
+#     only for a command whose span text matches a scan, and it changes toward
+#     a decision: an ask, or the stash-scope create deny. Before this a span
+#     force op was invisible even in a body the masker leaves visible:
+#     parse_force_ops() keys on the command word of a segment and `$(` is not
+#     one.
+#   * The collector's limits are inherited unchanged: an UNBALANCED `$(`, an
+#     unterminated backtick and recursion past depth 5 yield no span
+#     (not-covered, the pre-#8035 behaviour).
+#   * heredoc_delim_at() is quote-blind, so after an unquoted FALSE opener a
+#     `$( … )` in a real quoted heredoc opened later on is scanned as code and
+#     can ask where bash runs nothing -- an ask, never a missed one.
+#   * The source is the comment-stripped copy, the same text the masker reads
+#     (so the two cannot disagree about which lines are a heredoc body); a
+#     `$( … )` on a body line that begins with `#` is therefore stripped
+#     before the collector sees it (#17107).
+#   * Only heredoc bodies. A force op at the TOP level of a command
+#     substitution keeps its verdict (#16941), and so does a command the
+#     segment-parsed sites look for (lifecycle, systemctl, printenv,
+#     ssh-cat: #17106). CLOUD_ASK_PATTERNS and REVERSIBLE_GH_ASK_PATTERNS do
+#     not read this text either (#17105).
+#   * A span runs wherever the OUTER command had got to, and the trackers are
+#     not threaded into the span text. The force-op pass starts it from the
+#     hook cwd, or UNRESOLVED once the outer command carries a cd/pushd/popd
+#     word (the #15169 rule the rm span pass uses); the stash-scope scan does
+#     the same. A disguised cd spelling is outside that probe.
+# =============================================================================
+COMMAND_ASK_SPAN_SCAN=""  # scan-contract: COMMAND_ASK_SPAN_SCAN=deny-safe from=COMMAND_NO_COMMENT
+# Only an UNQUOTED-delimiter opener can own a live body -- heredoc_delim_at()
+# takes a bare delimiter that starts with a letter or an underscore -- so a
+# command without one pays no fork: the quoted `--body "$(cat <<'EOF' … EOF)"`
+# idiom included. heredoc_subst_span_text() adds its own `<<` + `$(`/backtick
+# gate on top.
+_HD_UNQUOTED_OPENER_RE='<<-?[[:space:]]*[A-Za-z_]'
+if [[ "$COMMAND_NO_COMMENT" =~ $_HD_UNQUOTED_OPENER_RE ]]; then
+    heredoc_subst_span_text "$COMMAND_NO_COMMENT" || _mask_failed ask_span_text "$?"
+    COMMAND_ASK_SPAN_SCAN="$_HD_SPAN_TEXT"
+fi
+# The stash detectors get their own branch of it (#7363): a quoted search
+# pattern of grep/awk/rg inside a span is inert search text there, exactly as
+# it is in COMMAND_STASH_SCAN. Same gate as that copy's.
+COMMAND_STASH_SPAN_SCAN="$COMMAND_ASK_SPAN_SCAN"  # scan-contract: COMMAND_STASH_SPAN_SCAN=deny-safe from=COMMAND_ASK_SPAN_SCAN
+if [[ -n "$COMMAND_STASH_SPAN_SCAN" && ( "$COMMAND" == *"grep"* || "$COMMAND" == *"awk"* || "$COMMAND" == *"rg "* ) ]]; then
+    COMMAND_STASH_SPAN_SCAN=$(mask_stash_scan_positional_args "$COMMAND_STASH_SPAN_SCAN") || _mask_failed stash_span_positional_args "$?"
 fi
 
 # Stash cwd tracking needs the original directory arguments, with inert
@@ -14239,16 +14344,55 @@ fi
 # and asked — and an unanswered ask blocks a headless sweep just like a deny.
 # Reading the literal-redacted copy keeps that prose inert while every real force
 # op — bare, chained after `&&`, or inside `bash -c '…'` — is untouched.
+#
+# THE SPAN TEXT IS SCANNED TOO (#17089). A force op inside a `$( … )` of an
+# unquoted heredoc body is live, and parse_force_ops() never saw it: it keys
+# on the command word of a segment, and in COMMAND_ASK_SCAN the command word of
+# such a line is `$(` -- or the line is blanked outright, as in the #17089
+# shape (see ASK-TIER HEREDOC SPAN TEXT above). COMMAND_ASK_SPAN_SCAN holds
+# that span's inner text as a command of its own, so it gets its own
+# parse_force_ops() run and its lines join the list the mode check below
+# reads. A SEPARATE run, never an append: the tracker must keep threading its
+# cwd through the outer command alone. The span pass starts from the hook cwd
+# (the #8035 limit), except when the outer command carries a cd/pushd/popd
+# word: then the span ran wherever that command had got to, which the pass
+# cannot see, so it starts UNRESOLVED and asks instead of judging a stale cwd
+# (the #15169 rule the rm span pass uses). The pre-check below reads both.
 # =============================================================================
-if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
-   echo "$COMMAND_ASK_SCAN" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard)'; then
+_FORCE_FLAG_RE='(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard)'
+_FORCE_SEEN=false
+if [[ "$COMMAND_ASK_SCAN" == *git* ]] && echo "$COMMAND_ASK_SCAN" | grep -qE "$_FORCE_FLAG_RE"; then
+    _FORCE_SEEN=true
+fi
+if [[ "$_FORCE_SEEN" == false && -n "$COMMAND_ASK_SPAN_SCAN" && "$COMMAND_ASK_SPAN_SCAN" == *git* ]] && \
+   echo "$COMMAND_ASK_SPAN_SCAN" | grep -qE "$_FORCE_FLAG_RE"; then
+    _FORCE_SEEN=true
+fi
+# May the OUTER command have moved its working directory before a heredoc-body
+# span runs? Read off COMMAND_ASK_SCAN, where an inert `cd` inside a quoted
+# heredoc body is already blanked. Only ever makes a span-derived verdict
+# UNRESOLVED; the force-op pass here and the stash-scope scan both read it.
+_ASK_SPAN_OUTER_CD=false
+if [[ -n "$COMMAND_ASK_SPAN_SCAN" ]] && \
+   printf '%s\n' "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|({[:space:]])(cd|pushd|popd)([[:space:]]|$)'; then
+    _ASK_SPAN_OUTER_CD=true
+fi
+if [[ "$_FORCE_SEEN" == true ]]; then
     _FORCE_MODE=$(force_scope_mode)
     if [[ "$_FORCE_MODE" != "off" ]]; then
         _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed parse_force_ops "$?"
+        if [[ -n "$COMMAND_ASK_SPAN_SCAN" ]]; then
+            _FORCE_SPAN_START="$CWD"
+            [[ "$_ASK_SPAN_OUTER_CD" == true ]] && _FORCE_SPAN_START="$_LOOM_UNKNOWN_CWD"
+            _FORCE_SPAN_OPS=$(parse_force_ops "$COMMAND_ASK_SPAN_SCAN" "$_FORCE_SPAN_START") || _mask_failed parse_force_ops "$?"
+            if [[ -n "$_FORCE_SPAN_OPS" ]]; then
+                _FORCE_OPS="${_FORCE_OPS:+${_FORCE_OPS}$'\n'}${_FORCE_SPAN_OPS}"
+            fi
+        fi
         if [[ -n "$_FORCE_OPS" ]]; then
             if [[ "$_FORCE_MODE" == "all" ]]; then
                 # Preserve pre-#3674 behaviour byte-for-byte: any force op asks.
-                ask "Command requires confirmation: $COMMAND" "force-op:all"  # scan-reads: COMMAND_ASK_SCAN
+                ask "Command requires confirmation: $COMMAND" "force-op:all"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_ASK_SPAN_SCAN
             fi
             # "protected" mode: ask only for protected-branch or ambiguous
             # targets; allow own working branches. resolve_default_branch() plus
@@ -14263,7 +14407,7 @@ if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
                 # identity nor the out-of-tree exemption can be judged -- ask,
                 # never silently allow.
                 if [[ "$_fcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
-                    ask "Command requires confirmation: $COMMAND (force operation after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the branch it acts on is unknown)" "force-op:unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN
+                    ask "Command requires confirmation: $COMMAND (force operation after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the branch it acts on is unknown)" "force-op:unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_ASK_SPAN_SCAN
                 fi
                 # Shell-accurate quote removal for cwd RESOLUTION (#5372,
                 # mirrors write-confinement's _wcwdclassify split at
@@ -14338,7 +14482,7 @@ if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
                             _in_any_managed_worktree "$_fcwdabs" || _fdetached_safe=false
                         fi
                         if [[ "$_fdetached_safe" != true ]]; then
-                            ask "Command requires confirmation: $COMMAND (force operation on a detached or unresolved branch)" "force-op:detached"  # scan-reads: COMMAND_ASK_SCAN
+                            ask "Command requires confirmation: $COMMAND (force operation on a detached or unresolved branch)" "force-op:detached"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_ASK_SPAN_SCAN
                         fi
                     fi
                     _ftarget="$_fbranch"
@@ -14346,7 +14490,7 @@ if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
                 _fdefault=$(resolve_default_branch "$_fcwd")
                 if [[ "$_ftarget" == "main" || "$_ftarget" == "master" ]] || \
                    { [[ -n "$_fdefault" && "$_ftarget" == "$_fdefault" ]]; }; then
-                    ask "Command requires confirmation: $COMMAND (force operation targets protected branch '$_ftarget')" "force-op:protected"  # scan-reads: COMMAND_ASK_SCAN
+                    ask "Command requires confirmation: $COMMAND (force operation targets protected branch '$_ftarget')" "force-op:protected"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_ASK_SPAN_SCAN
                 fi
             done <<< "$_FORCE_OPS"
             # No protected/ambiguous target matched — fall through to allow.
@@ -14483,9 +14627,14 @@ ASK_PATTERNS=(
     '(^|[;&|[:space:]])cat.*/\.aws/credentials'
 )
 
+# COMMAND_ASK_SPAN_SCAN (#17089, see ASK-TIER HEREDOC SPAN TEXT above) is
+# matched IN ADDITION to COMMAND_ASK_SCAN, as a text of its own: the live
+# `$( … )` of an unquoted heredoc body gets the verdict of the bare command,
+# while the cwd/variable trackers keep reading the masked buffer.
 for pattern in "${ASK_PATTERNS[@]}"; do
-    if echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern"; then
-        ask "Command requires confirmation: $COMMAND" "ask:$pattern"  # scan-reads: COMMAND_ASK_SCAN
+    if echo "$COMMAND_ASK_SCAN" | grep -qE "$pattern" || \
+       { [[ -n "$COMMAND_ASK_SPAN_SCAN" ]] && echo "$COMMAND_ASK_SPAN_SCAN" | grep -qE "$pattern"; }; then
+        ask "Command requires confirmation: $COMMAND" "ask:$pattern"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_ASK_SPAN_SCAN
     fi
 done
 
@@ -16152,32 +16301,48 @@ fi
 # itself) narrows stash-scope's own false-positive surface without touching
 # SQL_DDL_PATTERN or any other COMMAND_ASK_SCAN consumer.
 # =============================================================================
-_stash_is_recover=false
-_stash_is_pop=false
-_stash_is_create=false
-if echo "$COMMAND_STASH_SCAN" | grep -qE '(^|[;&|(`]|[[:space:]])git[[:space:]]+stash([[:space:]]|[;&|)`]|$)'; then
-    if echo "$COMMAND_STASH_SCAN" | grep -qE '(^|[;&|(`]|[[:space:]])git[[:space:]]+stash[[:space:]]+(pop|drop|clear)([[:space:]]|[;&|)`]|$)'; then
-        _stash_is_recover=true
+# stash_scan_kinds <scan-text> -> sets _STASH_KINDS to the stash operation
+# classes the text carries, as words on one line: `recover` (pop/drop/clear),
+# `pop`, `create`; empty when it carries none. The three detectors below used
+# to sit inline at this spot over COMMAND_STASH_SCAN alone; they are a function
+# now because the scan has a second text to read (#17089, below) and the
+# regexes must not exist twice. A global rather than stdout: this runs for
+# every command that reaches the stash scan, and a `$(…)` capture would add a
+# fork to that path.
+stash_scan_kinds() {
+    local scan="$1"
+    _STASH_KINDS=""
+    echo "$scan" | grep -qE '(^|[;&|(`]|[[:space:]])git[[:space:]]+stash([[:space:]]|[;&|)`]|$)' || return 0
+    if echo "$scan" | grep -qE '(^|[;&|(`]|[[:space:]])git[[:space:]]+stash[[:space:]]+(pop|drop|clear)([[:space:]]|[;&|)`]|$)'; then
+        _STASH_KINDS=" recover"
     fi
     # `pop` alone has a scriptable safe equivalent (safe-stash-pop.sh, #6501);
     # `drop`/`clear` do not — they destroy an entry outright with nothing to
     # verify afterwards. Track it separately so the main-checkout ask only
     # names the wrapper when the wrapper actually applies.
-    if echo "$COMMAND_STASH_SCAN" | grep -qE '(^|[;&|(`]|[[:space:]])git[[:space:]]+stash[[:space:]]+pop([[:space:]]|[;&|)`]|$)'; then
-        _stash_is_pop=true
+    if echo "$scan" | grep -qE '(^|[;&|(`]|[[:space:]])git[[:space:]]+stash[[:space:]]+pop([[:space:]]|[;&|)`]|$)'; then
+        _STASH_KINDS="$_STASH_KINDS pop"
     fi
-    if stash_create_invoked "$COMMAND_STASH_SCAN"; then
-        _stash_is_create=true
+    if stash_create_invoked "$scan"; then
+        _STASH_KINDS="$_STASH_KINDS create"
     fi
-fi
+    _STASH_KINDS="${_STASH_KINDS# }"
+    return 0
+}
 
-if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
-   && stash_scope_guard_enabled; then
-    _stash_effective_cwd="$CWD"
-    if [[ -n "$CWD" ]]; then
-        _stash_effective_cwd=$(resolve_stash_cwd "$COMMAND_STASH_CWD" "$CWD") || _mask_failed resolve_stash_cwd "$?"
-        [[ -z "$_stash_effective_cwd" ]] && _stash_effective_cwd="$CWD"
-    fi
+# _stash_scope_judge <kinds> <effective cwd> -- the scope verdict for the
+# stash operations of ONE scan text, running in <effective cwd>: asks, denies,
+# or returns 0 when nothing is gated. The body is the former inline block,
+# unchanged but for reading the operation classes from <kinds>. A function
+# because the scan has two texts to judge (#17089): the command's own stash
+# operations, where the cwd tracker says they run, and the ones inside a
+# heredoc-body span, which run wherever the outer command had got to. They
+# are judged one after the other, never merged into one cwd: a tracker result
+# of "unknown" caused by the `$( … )` line of a span says nothing about the
+# command's own operations, and the hook cwd says nothing about an operation
+# behind a cd. The first verdict wins, and ask()/deny() exit.
+_stash_scope_judge() {
+    local _kinds=" $1 " _stash_effective_cwd="$2"
     # repo#600: resolve_stash_cwd() reports the _LOOM_UNKNOWN_CWD sentinel
     # once a command word it cannot resolve statically -- a disguised/expanded
     # spelling of cd, a cd inside a conditional -- may have moved the cwd.
@@ -16185,8 +16350,8 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
     # exactly like a create anywhere the redirect cannot name a lossless
     # per-issue replacement.
     if [[ "$_stash_effective_cwd" == "$_LOOM_UNKNOWN_CWD"* ]]; then
-        if [[ "$_stash_is_recover" == true ]]; then
-            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the checkout whose stash stack it touches is unknown)" "stash-scope:unknown-cwd"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN
+        if [[ "$_kinds" == *" recover "* ]]; then
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear after a command word that may change the working directory in a way this guard cannot resolve statically — e.g. a quoted/escaped/expanded spelling of cd — so the checkout whose stash stack it touches is unknown)" "stash-scope:unknown-cwd"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN,COMMAND_STASH_SPAN_SCAN
         fi
         _stash_effective_cwd=""
     fi
@@ -16233,7 +16398,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
         # refs/stash from an earlier session still has to answer this ask (or
         # set the documented toggle); the pair is what stops that state from
         # being created in the primary clone in the first place.
-        if [[ "$_stash_is_recover" == true ]]; then
+        if [[ "$_kinds" == *" recover "* ]]; then
             # RECOMMENDED-PATH HINT (#6501). A raw main-checkout `git stash pop`
             # is not just a stack-ownership hazard — it is also the mechanism
             # behind #6499/#6502, where a conflicting pop left live
@@ -16247,10 +16412,10 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
             # has no sanctioned reader other than a pop, so denying would
             # strand work rather than protect it.
             _stash_pop_hint=""
-            if [[ "$_stash_is_pop" == true && -f "$_stash_common_parent/.loom/scripts/safe-stash-pop.sh" ]]; then
+            if [[ "$_kinds" == *" pop "* && -f "$_stash_common_parent/.loom/scripts/safe-stash-pop.sh" ]]; then
                 _stash_pop_hint=" If you do need this entry back, use the verified wrapper instead of a raw pop: './.loom/scripts/safe-stash-pop.sh' — it snapshots the pre-pop tree, pops, verifies no conflict markers or unmerged index entries were left behind, and rolls the tree back (keeping the stash entry) when the pop conflicts, so it can never leave a tracked file carrying unresolved conflict markers for someone to commit (#6501; add --no-restore to keep a conflicted tree for manual resolution)."
             fi
-            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state — the main checkout's stash stack is operator-owned, not scratch space for an integration check. Run test-merges in an isolated worktree instead. For a clean-baseline-vs-diff comparison in the primary clone use './.loom/scripts/worktree.sh stash-push main' ... './.loom/scripts/worktree.sh stash-pop main', which anchors to refs/loom/stash-baseline/main and never touches refs/stash, so it needs no confirmation. To reconcile a quarantined 'loom-quarantine:' entry, replay it into the owning issue worktree ('git stash show -p <ref> | git -C .loom/worktrees/issue-<N> apply -') rather than popping it back into main. Set guards.stashScope:false in .loom/config.json, or export LOOM_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)${_stash_pop_hint}" "stash-scope:main-checkout"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN
+            ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear in the MAIN checkout can destroy operator-preserved state — the main checkout's stash stack is operator-owned, not scratch space for an integration check. Run test-merges in an isolated worktree instead. For a clean-baseline-vs-diff comparison in the primary clone use './.loom/scripts/worktree.sh stash-push main' ... './.loom/scripts/worktree.sh stash-pop main', which anchors to refs/loom/stash-baseline/main and never touches refs/stash, so it needs no confirmation. To reconcile a quarantined 'loom-quarantine:' entry, replay it into the owning issue worktree ('git stash show -p <ref> | git -C .loom/worktrees/issue-<N> apply -') rather than popping it back into main. Set guards.stashScope:false in .loom/config.json, or export LOOM_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)${_stash_pop_hint}" "stash-scope:main-checkout"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN,COMMAND_STASH_SPAN_SCAN
         fi
     elif [[ -n "$_stash_toplevel" && -n "$_stash_common_parent" ]]; then
         # cwd is a linked worktree, not the main checkout. Count OTHER
@@ -16274,25 +16439,64 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
             # missing there is no safe equivalent to point at, so behaviour is
             # unchanged (allow) — this never blocks a caller who has no
             # alternative.
-            if [[ "$_stash_is_create" == true && -f "$_stash_toplevel/.loom-managed" \
+            if [[ "$_kinds" == *" create "* && -f "$_stash_toplevel/.loom-managed" \
                   && -f "$_stash_common_parent/.loom/scripts/worktree.sh" ]]; then
                 _stash_wt_base="${_stash_toplevel##*/}"
                 if [[ "$_stash_wt_base" =~ ^issue-([0-9]+)$ ]]; then
                     _stash_issue_num="${BASH_REMATCH[1]}"
-                    deny "Blocked: $COMMAND (raw 'git stash' puts WIP on refs/stash — a SINGLE stack SHARED across every linked worktree of this repo, not per-worktree — where any of the $_stash_worktree_count currently-active managed worktrees can pop or drop it, and where the recovery step ('git stash pop') is itself gated. Nothing has been run: your working tree is untouched, so just rerun with the per-issue equivalent, which never touches refs/stash. Shelve WIP as a patch: './.loom/scripts/worktree.sh snapshot $_stash_issue_num'. Clean baseline vs. diff: './.loom/scripts/worktree.sh stash-push $_stash_issue_num' ... './.loom/scripts/worktree.sh stash-pop $_stash_issue_num'. To opt out repo-wide set guards.stashScope:false in .loom/config.json, or export LOOM_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_STASH_SCOPE=0 git stash' prefix does not reach this hook, which runs as a separate process)" "stash-scope:create-redirect"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN
+                    deny "Blocked: $COMMAND (raw 'git stash' puts WIP on refs/stash — a SINGLE stack SHARED across every linked worktree of this repo, not per-worktree — where any of the $_stash_worktree_count currently-active managed worktrees can pop or drop it, and where the recovery step ('git stash pop') is itself gated. Nothing has been run: your working tree is untouched, so just rerun with the per-issue equivalent, which never touches refs/stash. Shelve WIP as a patch: './.loom/scripts/worktree.sh snapshot $_stash_issue_num'. Clean baseline vs. diff: './.loom/scripts/worktree.sh stash-push $_stash_issue_num' ... './.loom/scripts/worktree.sh stash-pop $_stash_issue_num'. To opt out repo-wide set guards.stashScope:false in .loom/config.json, or export LOOM_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_STASH_SCOPE=0 git stash' prefix does not reach this hook, which runs as a separate process)" "stash-scope:create-redirect"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN,COMMAND_STASH_SPAN_SCAN
                 fi
             fi
 
-            if [[ "$_stash_is_recover" == true ]]; then
-                ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER builder's WIP — refs/stash is a single stack SHARED across every linked worktree of this repo, not per-worktree, and $_stash_worktree_count managed worktrees are currently active. Use './.loom/scripts/worktree.sh snapshot <issue-number>' instead of git stash for ad-hoc WIP, or './.loom/scripts/worktree.sh stash-push <issue-number>' + 'stash-pop <issue-number>' for a clean-baseline-vs-diff comparison — neither touches the shared refs/stash stack, so neither needs this ask; set guards.stashScope:false in .loom/config.json, or export LOOM_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)" "stash-scope:worktree-collision"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN
+            if [[ "$_kinds" == *" recover "* ]]; then
+                ask "Command requires confirmation: $COMMAND (git stash pop/drop/clear from a linked worktree can destroy ANOTHER builder's WIP — refs/stash is a single stack SHARED across every linked worktree of this repo, not per-worktree, and $_stash_worktree_count managed worktrees are currently active. Use './.loom/scripts/worktree.sh snapshot <issue-number>' instead of git stash for ad-hoc WIP, or './.loom/scripts/worktree.sh stash-push <issue-number>' + 'stash-pop <issue-number>' for a clean-baseline-vs-diff comparison — neither touches the shared refs/stash stack, so neither needs this ask; set guards.stashScope:false in .loom/config.json, or export LOOM_GUARD_STASH_SCOPE=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_STASH_SCOPE=0 git stash pop' prefix does not reach this hook, which runs as a separate process)" "stash-scope:worktree-collision"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN,COMMAND_STASH_SPAN_SCAN
             fi
         fi
-    elif [[ "$_stash_is_recover" == true && "$_stash_effective_cwd" != "$CWD" ]]; then
+    elif [[ "$_kinds" == *" recover "* && "$_stash_effective_cwd" != "$CWD" ]]; then
         # A `cd <dir>` prefix resolved to a target that does not exist or is
         # not inside any git checkout — ambiguous. Never silently widen an
         # ask into an allow (mirrors parse_force_ops' detached-HEAD fail-safe
         # from #5156/#5161): fail toward asking rather than guessing.
-        ask "Command requires confirmation: $COMMAND (the cd target for this stash operation could not be resolved to a git checkout, so scope cannot be determined — refusing to silently allow an ambiguous stash pop/drop/clear; set guards.stashScope:false / LOOM_GUARD_STASH_SCOPE=0 to disable this ask)" "stash-scope:cd-unresolved"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN
+        ask "Command requires confirmation: $COMMAND (the cd target for this stash operation could not be resolved to a git checkout, so scope cannot be determined — refusing to silently allow an ambiguous stash pop/drop/clear; set guards.stashScope:false / LOOM_GUARD_STASH_SCOPE=0 to disable this ask)" "stash-scope:cd-unresolved"  # scan-reads: COMMAND_STASH_CWD,COMMAND_STASH_SCAN,COMMAND_STASH_SPAN_SCAN
+    fi
+
+    return 0
+}
+
+stash_scan_kinds "$COMMAND_STASH_SCAN"
+_stash_kinds="$_STASH_KINDS"
+# A stash operation inside the live `$( … )` of an unquoted heredoc body is a
+# stash operation (#17089, see ASK-TIER HEREDOC SPAN TEXT above). The same
+# detectors, over the span text's own branch of COMMAND_STASH_SPAN_SCAN.
+_stash_span_kinds=""
+if [[ -n "$COMMAND_STASH_SPAN_SCAN" ]]; then
+    stash_scan_kinds "$COMMAND_STASH_SPAN_SCAN"
+    _stash_span_kinds="$_STASH_KINDS"
+fi
+
+if [[ -n "$_stash_kinds$_stash_span_kinds" ]] && stash_scope_guard_enabled; then
+    # The command's own stash operations, judged where the cwd tracker says
+    # they run -- exactly as before #17089.
+    if [[ -n "$_stash_kinds" ]]; then
+        _stash_effective_cwd="$CWD"
+        if [[ -n "$CWD" ]]; then
+            _stash_effective_cwd=$(resolve_stash_cwd "$COMMAND_STASH_CWD" "$CWD") || _mask_failed resolve_stash_cwd "$?"
+            [[ -z "$_stash_effective_cwd" ]] && _stash_effective_cwd="$CWD"
+        fi
+        _stash_scope_judge "$_stash_kinds" "$_stash_effective_cwd"
+    fi
+    # A span-derived operation runs wherever the OUTER command had got to, and
+    # the tracker is not threaded into the span text. With no cd/pushd/popd
+    # word in the outer command that is the hook cwd; with one it is unknown,
+    # and the judge asks rather than trusting a stale directory (a create
+    # stays allowed there, as for any unknown cwd -- _ASK_SPAN_OUTER_CD is
+    # computed in the force-op block above).
+    if [[ -n "$_stash_span_kinds" ]]; then
+        _stash_span_cwd="$CWD"
+        if [[ "$_ASK_SPAN_OUTER_CD" == true ]]; then
+            _stash_span_cwd="$_LOOM_UNKNOWN_CWD"
+        fi
+        _stash_scope_judge "$_stash_span_kinds" "$_stash_span_cwd"
     fi
 fi
 

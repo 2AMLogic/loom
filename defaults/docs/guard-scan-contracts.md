@@ -87,6 +87,8 @@ COMMAND  (raw, masks nothing — implicitly catastrophic-safe)
  ├─ COMMAND_HEREDOC_MASKED       deny-safe
  │   └─ COMMAND_GH_API_RAWFIELD_SCAN   deny-safe
  └─ COMMAND_NO_COMMENT           deny-safe
+     ├─ COMMAND_ASK_SPAN_SCAN    deny-safe
+     │   └─ COMMAND_STASH_SPAN_SCAN     deny-safe
      └─ COMMAND_ASK_SCAN         deny-safe
          ├─ COMMAND_CLOUD_ASK_SCAN      ask-only
          └─ COMMAND_STASH_SCAN          deny-safe
@@ -103,6 +105,8 @@ COMMAND  (raw, masks nothing — implicitly catastrophic-safe)
 | `COMMAND_GH_API_RAWFIELD_SCAN` | `deny-safe` | the above, plus `check-duplicate.sh` positional args and flag-keyed literal text | `gh api … -f body=@path` deny only |
 | `COMMAND_NO_COMMENT` | `deny-safe` | `#…EOL` shell comments, **quote-aware** since #6252 — a `#` inside a quoted span is never a comment start | quote-awareness is exactly what promoted this copy from ask-tier to deny-tier; under-strips rather than over-strips on an unterminated quote |
 | `COMMAND_ASK_SCAN` | `deny-safe` | the above, plus heredoc bodies (selective + unquoted-`cat` with no live `$(`/backtick), `check-duplicate.sh` positional args, flag-keyed literal text | every pass masks only provably-non-executing text; a real invocation chained after a heredoc, or smuggled through `bash -c`, still reaches the deny sites |
+| `COMMAND_ASK_SPAN_SCAN` | `deny-safe` | nothing is masked: an **extraction** — the inner text of each live `$(`…`)`/backtick substitution in an UNQUOTED-delimiter heredoc body (closed, or unterminated and so delimited by end of input), one span per line, collected off `COMMAND_NO_COMMENT` before any heredoc-body masking (#17089) | everything in it is text bash executes, so a match is a real invocation, and reading it can only ADD a match to a site that also reads `COMMAND_ASK_SCAN`. Its limits are the collector's (an unbalanced `$(`, an unterminated backtick, recursion past depth 5 yield no span — not-covered) plus the masker's quote-blind opener detection: after an unquoted *false* opener, a span inside a real quoted heredoc is scanned as code |
+| `COMMAND_STASH_SPAN_SCAN` | `deny-safe` | the above, plus grep/egrep/fgrep/rg/awk quoted positional **search patterns** carrying no live (unescaped) `$(`/backtick | the same rule behind the same gate as `COMMAND_STASH_SCAN`, applied to the span text; feeds the `stash-scope:create-redirect` deny as well as the stash asks |
 | `COMMAND_CLOUD_ASK_SCAN` | **`ask-only`** | the above, plus for-loop word lists, grep/rg/jq positional args, `NAME='…'` dead assignments | justified *because* `CLOUD_ASK_PATTERNS` is a toggleable (`guards.cloudCli`) **ask** tier, not the denial floor — the masking is more aggressive than any deny consumer may accept |
 | `COMMAND_STASH_SCAN` | `deny-safe` | the `COMMAND_ASK_SCAN` set, plus grep/egrep/fgrep/rg/awk quoted positional **search patterns** carrying no live (unescaped) `$(`/backtick | search-pattern text is inert by construction; feeds the `stash-scope:create-redirect` deny as well as the stash asks |
 
@@ -135,7 +139,7 @@ list.
 | `rm-scope-outside-repo` | `COMMAND_ASK_SCAN`, `COMMAND_RM_MKTEMP_SCAN` |
 | `worktree-write-confinement-unresolved-var` (×3) | `COMMAND_ASK_SCAN`, `COMMAND_WT_MKTEMP_SCAN` |
 | `worktree-write-confinement` | `COMMAND_ASK_SCAN`, `COMMAND_WT_MKTEMP_SCAN` |
-| `stash-scope:create-redirect` | `COMMAND_STASH_SCAN` |
+| `stash-scope:create-redirect` | `COMMAND_STASH_SCAN`, `COMMAND_STASH_SPAN_SCAN` |
 | `masker-failed` (#16331) | *none* — the recorded `_MASKER_FAILED` flag, never a masked copy. The fail-closed catch-all fired at the final ALLOW when any awk pass that produces the copies above exited non-zero; it exists precisely because such a pass leaves its copy empty, so a site reading the empty copy would silently allow. |
 
 **`ask` tier**
@@ -143,17 +147,17 @@ list.
 | Reason code | Reads |
 |---|---|
 | `cloud-delete-ask` | `COMMAND_ASK_SCAN` |
-| `force-op:all`, `force-op:detached`, `force-op:protected` | `COMMAND_ASK_SCAN` |
-| `ask:<pattern>` (ASK_PATTERNS loop) | `COMMAND_ASK_SCAN` |
+| `force-op:all`, `force-op:detached`, `force-op:protected` | `COMMAND_ASK_SCAN`, `COMMAND_ASK_SPAN_SCAN` |
+| `ask:<pattern>` (ASK_PATTERNS loop) | `COMMAND_ASK_SCAN`, `COMMAND_ASK_SPAN_SCAN` |
 | `ask:<systemctl reason>` | `COMMAND_NO_COMMENT` |
 | `ask:<ssh-cat reason>` | `COMMAND_ASK_SCAN` |
 | `ask:<printenv reason>` | `COMMAND_ASK_SCAN` |
 | `cargo-clean-scope-outside-repo` (a **deny** since #7795) | `COMMAND_ASK_SCAN` |
 | `reversible-gh:<pattern>` | `COMMAND_ASK_SCAN` |
 | `git-read-tree` (a **deny** since #7795) | `COMMAND_NO_COMMENT` (through `index_mutation_unisolated()` since #7923 — see the note below) |
-| `stash-scope:main-checkout` | `COMMAND_STASH_SCAN` |
-| `stash-scope:worktree-collision` | `COMMAND_STASH_SCAN` |
-| `stash-scope:cd-unresolved` | `COMMAND_NO_COMMENT`, `COMMAND_STASH_SCAN` |
+| `stash-scope:main-checkout` | `COMMAND_STASH_SCAN`, `COMMAND_STASH_SPAN_SCAN` |
+| `stash-scope:worktree-collision` | `COMMAND_STASH_SCAN`, `COMMAND_STASH_SPAN_SCAN` |
+| `stash-scope:cd-unresolved` | `COMMAND_NO_COMMENT`, `COMMAND_STASH_SCAN`, `COMMAND_STASH_SPAN_SCAN` |
 | `cloud-cli:<pattern>` | `COMMAND_CLOUD_ASK_SCAN` |
 
 ### Waivers
