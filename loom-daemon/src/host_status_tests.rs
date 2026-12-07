@@ -85,6 +85,7 @@ fn readings() -> Readings {
         volume_free_bytes: Some(1_000_000),
         gpu: None,
         daemon_rss_bytes: None,
+        cpu_package_energy: None,
     }
 }
 
@@ -314,6 +315,516 @@ fn a_pre_change_record_decodes_with_rss_absent_and_an_unread_rss_is_omitted() {
     assert_eq!(value["daemon_rss_bytes"], serde_json::json!(1_048_576));
     let back: HostStatusRecord = serde_json::from_value(value).unwrap();
     assert_eq!(back.daemon_rss_bytes, Some(1_048_576));
+}
+
+// ---- #17238: CPU package energy ----
+
+/// One host's `max_energy_range_uj`: a 32-bit counter of ~15 µJ units, about
+/// 65.5 kJ, so it wraps every few minutes at server power.
+const RANGE: u64 = 65_532_610_987;
+
+fn zone(energy_uj: u64, max_energy_range_uj: u64) -> PackageEnergy {
+    PackageEnergy {
+        energy_uj,
+        max_energy_range_uj,
+    }
+}
+
+/// One tick's package readings: `(zone, energy_uj, max_energy_range_uj)`.
+fn package_zones(zones: &[(&str, u64, u64)]) -> Option<BTreeMap<String, PackageEnergy>> {
+    Some(
+        zones
+            .iter()
+            .map(|(name, energy_uj, max_range)| ((*name).to_string(), zone(*energy_uj, *max_range)))
+            .collect(),
+    )
+}
+
+/// The cumulative joules each tick exported, one per tick at 5 s steps;
+/// `None` is a tick that read nothing.
+fn energy_series(ticks: &[Option<BTreeMap<String, PackageEnergy>>]) -> Vec<Option<f64>> {
+    let mut energy = CpuEnergy::default();
+    ticks
+        .iter()
+        .enumerate()
+        .map(|(i, zones)| energy.step(zones.as_ref(), i as f64 * 5.0))
+        .collect()
+}
+
+#[test]
+fn first_read_exports_each_package_counter_once_and_an_unreadable_tick_is_no_point() {
+    let series = energy_series(&[
+        package_zones(&[
+            ("intel-rapl:0", 1_000_000, RANGE),
+            ("intel-rapl:1", 2_500_000, RANGE),
+        ]),
+        None,
+    ]);
+    // The counters as read, 1 J and 2.5 J: neither a zero baseline nor deferred.
+    assert_eq!(series, vec![Some(3.5), None]);
+    // Nothing readable is not a reading of zero, whatever shape it arrives in.
+    let mut energy = CpuEnergy::default();
+    assert_eq!(energy.step(None, 0.0), None);
+    assert_eq!(energy.step(Some(&BTreeMap::new()), 0.0), None);
+}
+
+#[test]
+fn each_tick_adds_what_every_package_consumed_and_the_total_only_grows() {
+    let series = energy_series(&[
+        package_zones(&[
+            ("intel-rapl:0", 1_000_000, RANGE),
+            ("intel-rapl:1", 2_000_000, RANGE),
+        ]),
+        package_zones(&[
+            ("intel-rapl:0", 1_500_000, RANGE),
+            ("intel-rapl:1", 3_000_000, RANGE),
+        ]),
+        package_zones(&[
+            ("intel-rapl:0", 1_500_000, RANGE),
+            ("intel-rapl:1", 3_000_000, RANGE),
+        ]),
+        package_zones(&[
+            ("intel-rapl:0", 1_750_000, RANGE),
+            ("intel-rapl:1", 3_250_000, RANGE),
+        ]),
+    ]);
+    // +0.5 J and +1 J, a tick in which neither counter moved, then +0.25 J each.
+    assert_eq!(series, vec![Some(3.0), Some(4.5), Some(4.5), Some(5.0)]);
+}
+
+#[test]
+fn a_counter_wrap_is_unwrapped_and_the_total_stays_monotonic() {
+    // Package 0 is 0.4 J short of its range and wraps to 0.1 J; package 1 does not wrap.
+    let series = energy_series(&[
+        package_zones(&[
+            ("intel-rapl:0", RANGE - 400_000, RANGE),
+            ("intel-rapl:1", 5_000_000, RANGE),
+        ]),
+        package_zones(&[
+            ("intel-rapl:0", 100_000, RANGE),
+            ("intel-rapl:1", 5_250_000, RANGE),
+        ]),
+    ]);
+    // 0.4 J to the top and 0.1 J past it, plus package 1's 0.25 J: not a drop to 0.1 J.
+    assert!(approx(series[1].unwrap() - series[0].unwrap(), 0.75), "{series:?}");
+    assert!(series[1] > series[0], "{series:?}");
+}
+
+#[test]
+fn the_wrap_range_is_the_one_the_zone_reports() {
+    // The same two readings unwrap differently under a 20 J range and a 40 J
+    // range; over 60 s both are within what a package can have drawn.
+    for (range, expected) in [(20_000_000_u64, 0.4), (40_000_000, 20.4)] {
+        let mut energy = CpuEnergy::default();
+        let first = energy
+            .step(package_zones(&[("intel-rapl:0", 19_700_000, range)]).as_ref(), 0.0)
+            .unwrap();
+        let second = energy
+            .step(package_zones(&[("intel-rapl:0", 100_000, range)]).as_ref(), 60.0)
+            .unwrap();
+        assert!(approx(second - first, expected), "range {range}: {second} after {first}");
+    }
+}
+
+#[test]
+fn a_reset_adds_nothing_and_neither_drops_nor_spikes_the_total() {
+    // 2 J into a 65.5 kJ range the counter restarts near zero. Read as a wrap
+    // that would be 65.5 kJ in 5 s, 13.1 kW: the interval is skipped instead.
+    let series = energy_series(&[
+        package_zones(&[("intel-rapl:0", 2_000_000, RANGE)]),
+        package_zones(&[("intel-rapl:0", 50_000, RANGE)]),
+        package_zones(&[("intel-rapl:0", 60_000, RANGE)]),
+    ]);
+    assert_eq!(series, vec![Some(2.0), Some(2.0), Some(2.01)]);
+}
+
+#[test]
+fn a_decrease_is_a_wrap_only_within_what_a_package_can_draw_in_the_interval() {
+    let top = RANGE - 5_000_000_000; // 5 kJ short of the top: exactly 1 kW over 5 s
+    let run = |from: u64, to: u64, dt: f64| {
+        let mut energy = CpuEnergy::default();
+        let first = energy.step(package_zones(&[("intel-rapl:0", from, RANGE)]).as_ref(), 0.0);
+        let second = energy.step(package_zones(&[("intel-rapl:0", to, RANGE)]).as_ref(), dt);
+        (second, first)
+    };
+    // At the ceiling it is a wrap...
+    let (second, first) = run(top, 0, 5.0);
+    assert!(approx(second.unwrap() - first.unwrap(), 5_000.0));
+    // ...one microjoule past it, or the same wrap over a shorter interval, is a reset.
+    for (to, dt) in [(1, 5.0), (0, 4.0)] {
+        let (second, first) = run(top, to, dt);
+        assert_eq!(second, first, "to {to} over {dt} s");
+    }
+    // The bound follows the interval: 20 kJ is 4 kW over 5 s and 333 W over 60 s.
+    let far = RANGE - 20_000_000_000;
+    let (second, first) = run(far, 0, 5.0);
+    assert_eq!(second, first);
+    let (second, first) = run(far, 0, 60.0);
+    assert!(approx(second.unwrap() - first.unwrap(), 20_000.0));
+}
+
+#[test]
+fn a_gap_is_no_point_and_a_counter_returning_after_one_adds_nothing_for_it() {
+    // Before the gap the counter is at 2 J; when it returns it is at 5 J. The
+    // 3 J it gained in between are not added: nothing proves it ran on.
+    let series = energy_series(&[
+        package_zones(&[("intel-rapl:0", 2_000_000, RANGE)]),
+        None,
+        package_zones(&[("intel-rapl:0", 5_000_000, RANGE)]),
+        package_zones(&[("intel-rapl:0", 5_500_000, RANGE)]),
+    ]);
+    assert_eq!(series, vec![Some(2.0), None, Some(2.0), Some(2.5)]);
+}
+
+#[test]
+fn a_zone_that_changes_its_range_is_a_new_counter_and_adds_nothing() {
+    let series = energy_series(&[
+        package_zones(&[("intel-rapl:0", 1_000_000, RANGE)]),
+        package_zones(&[("intel-rapl:0", 2_000_000, 2 * RANGE)]),
+        package_zones(&[("intel-rapl:0", 2_500_000, 2 * RANGE)]),
+    ]);
+    assert_eq!(series, vec![Some(1.0), Some(1.0), Some(1.5)]);
+}
+
+#[test]
+fn a_package_appearing_or_disappearing_never_moves_the_total_by_itself() {
+    let series = energy_series(&[
+        package_zones(&[("intel-rapl:0", 1_000_000, RANGE)]),
+        // A second package appears with 7 J already on it: none of that is added,
+        package_zones(&[
+            ("intel-rapl:0", 1_250_000, RANGE),
+            ("intel-rapl:1", 7_000_000, RANGE),
+        ]),
+        // only what it draws from then on, and its absence freezes it, never subtracts.
+        package_zones(&[
+            ("intel-rapl:0", 1_500_000, RANGE),
+            ("intel-rapl:1", 7_250_000, RANGE),
+        ]),
+        package_zones(&[("intel-rapl:0", 1_750_000, RANGE)]),
+        package_zones(&[
+            ("intel-rapl:0", 2_000_000, RANGE),
+            ("intel-rapl:1", 9_000_000, RANGE),
+        ]),
+        package_zones(&[
+            ("intel-rapl:0", 2_250_000, RANGE),
+            ("intel-rapl:1", 9_250_000, RANGE),
+        ]),
+    ]);
+    assert_eq!(
+        series,
+        vec![
+            Some(1.0),
+            Some(1.25),
+            Some(1.75),
+            Some(2.0),
+            Some(2.25),
+            Some(2.75)
+        ]
+    );
+}
+
+#[test]
+fn the_documented_window_example_yields_its_mean_and_peak_watts() {
+    // One socket sampled 13 times at 5 s: 750 J per interval, then 1200, 600,
+    // 900 and 300. Its 45 kJ counter wraps between the 6th and 7th reading.
+    let raw = [
+        41_000_000_000_u64,
+        41_750_000_000,
+        42_500_000_000,
+        43_250_000_000,
+        44_000_000_000,
+        44_750_000_000,
+        500_000_000,
+        1_250_000_000,
+        2_000_000_000,
+        3_200_000_000,
+        3_800_000_000,
+        4_700_000_000,
+        5_000_000_000,
+    ];
+    let ticks: Vec<_> = raw
+        .iter()
+        .map(|energy_uj| package_zones(&[("intel-rapl:0", *energy_uj, 45_000_000_000)]))
+        .collect();
+    let joules: Vec<f64> = energy_series(&ticks)
+        .into_iter()
+        .map(|j| j.expect("every tick reads the zone"))
+        .collect();
+    assert!(joules.windows(2).all(|w| w[1] >= w[0]), "monotonic across the wrap: {joules:?}");
+    assert!(approx(joules[0], 41_000.0) && approx(joules[12], 50_000.0), "{joules:?}");
+    // Over the stated 60 s window: 9 kJ, and at most 1.2 kJ in one 5 s interval.
+    let mean_watts = (joules[12] - joules[0]) / 60.0;
+    let peak_interval_watts = joules
+        .windows(2)
+        .map(|w| (w[1] - w[0]) / 5.0)
+        .fold(0.0, f64::max);
+    assert!(approx(mean_watts, 150.0), "{mean_watts}");
+    assert!(approx(peak_interval_watts, 240.0), "{peak_interval_watts}");
+}
+
+#[test]
+fn cpu_package_energy_rides_the_record_and_an_unreadable_tick_omits_the_field() {
+    let mut s = HostStatusSampler::new(HostStatusConfig::default());
+    let mut with = readings();
+    with.cpu_package_energy = package_zones(&[("intel-rapl:0", 1_000_000, RANGE)]);
+    let r = s.step(&with, 0.0);
+    assert_eq!(r.cpu_package_energy_joules, Some(1.0));
+
+    // Unreadable: the field is off the record, never 0, while every other
+    // host signal is sampled as usual.
+    let r = s.step(&readings(), 5.0);
+    assert_eq!(r.cpu_package_energy_joules, None);
+    assert!(approx(r.raw["mem_used_bytes"], 4_000.0));
+    assert!(r.filtered.contains_key("cpu_load_per_core"));
+    assert_eq!(r.volumes.len(), 1);
+
+    // It resumes on the held total, not from the counter's own value again.
+    let r = s.step(&with, 10.0);
+    assert_eq!(r.cpu_package_energy_joules, Some(1.0));
+    // Not a table signal: no raw or filtered map entry.
+    let key = "cpu_package_energy_joules";
+    assert!(!r.raw.contains_key(key) && !r.filtered.contains_key(key));
+}
+
+#[test]
+fn a_pre_change_record_decodes_with_the_energy_absent_and_an_unread_tick_omits_it() {
+    let pre_change = r#"{
+        "captured_at": "2026-12-03T01:00:00Z",
+        "interval_secs": 5,
+        "raw": {"mem_used_bytes": 4000.0},
+        "filtered": {"mem_used_bytes": 4000.0},
+        "volumes": []
+    }"#;
+    let r: HostStatusRecord = serde_json::from_str(pre_change).unwrap();
+    assert_eq!(r.cpu_package_energy_joules, None);
+
+    let mut s = HostStatusSampler::new(HostStatusConfig::default());
+    let unread = serde_json::to_value(s.step(&readings(), 0.0)).unwrap();
+    assert!(unread.get("cpu_package_energy_joules").is_none(), "{unread}");
+    let mut read = readings();
+    read.cpu_package_energy = package_zones(&[("intel-rapl:0", 1_000_000, RANGE)]);
+    let value = serde_json::to_value(s.step(&read, 5.0)).unwrap();
+    assert_eq!(value["cpu_package_energy_joules"], serde_json::json!(1.0));
+    let back: HostStatusRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(back.cpu_package_energy_joules, Some(1.0));
+}
+
+// ---- #17238: reading the Linux powercap zones ----
+
+/// A powercap class directory with one zone per
+/// `(name, energy_uj, max_energy_range_uj)`; `"missing"` leaves that file out.
+fn powercap_dir(zones: &[(&str, &str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, energy_uj, max_range) in zones {
+        let zone = dir.path().join(name);
+        std::fs::create_dir_all(&zone).unwrap();
+        for (file, body) in [("energy_uj", energy_uj), ("max_energy_range_uj", max_range)] {
+            if *body != "missing" {
+                std::fs::write(zone.join(file), body).unwrap();
+            }
+        }
+    }
+    dir
+}
+
+#[test]
+fn only_a_top_level_rapl_zone_is_a_package_zone() {
+    for name in ["intel-rapl:0", "intel-rapl:1", "intel-rapl:12"] {
+        assert!(is_package_zone(name), "{name}");
+    }
+    for name in [
+        "intel-rapl",
+        "intel-rapl:",
+        "intel-rapl:0:0",
+        "intel-rapl:1:2:3",
+        "intel-rapl-mmio:0",
+        "intel-rapl:a",
+        "intel-rapl:0a",
+        "psys",
+        "",
+    ] {
+        assert!(!is_package_zone(name), "{name}");
+    }
+}
+
+#[test]
+fn read_package_energy_takes_each_package_once_and_skips_child_domains() {
+    // As `/sys/class/powercap` lists them: the controller entry with no
+    // attributes, one zone per package, and each package's core, uncore and
+    // dram domains, which are parts of a package rather than more packages.
+    let dir = powercap_dir(&[
+        ("intel-rapl:0", "1111\n", "65532610987\n"),
+        ("intel-rapl:0:0", "400\n", "65532610987\n"),
+        ("intel-rapl:0:1", "200\n", "65532610987\n"),
+        ("intel-rapl:1", "2222\n", "65532610987\n"),
+        ("intel-rapl:1:0", "300\n", "65532610987\n"),
+        ("intel-rapl-mmio:0", "9999\n", "65532610987\n"),
+    ]);
+    std::fs::create_dir(dir.path().join("intel-rapl")).unwrap();
+    let zones = read_package_energy(dir.path()).unwrap();
+    assert_eq!(
+        zones.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["intel-rapl:0", "intel-rapl:1"]
+    );
+    assert_eq!(zones["intel-rapl:0"], zone(1111, 65532610987));
+    assert_eq!(zones["intel-rapl:1"], zone(2222, 65532610987));
+}
+
+#[test]
+fn read_package_energy_is_absent_without_a_readable_package_zone() {
+    // An unsupported host: no class directory, an empty one, only the
+    // controller entry, or only child domains and another driver's zones.
+    assert_eq!(read_package_energy(Path::new("/nonexistent/loom-powercap")), None);
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(read_package_energy(empty.path()), None);
+    let dir = powercap_dir(&[]);
+    std::fs::create_dir(dir.path().join("intel-rapl")).unwrap();
+    assert_eq!(read_package_energy(dir.path()), None);
+    let dir = powercap_dir(&[
+        ("intel-rapl:0:0", "400\n", "65532610987\n"),
+        ("intel-rapl-mmio:0", "9999\n", "65532610987\n"),
+    ]);
+    assert_eq!(read_package_energy(dir.path()), None);
+}
+
+#[test]
+fn an_unreadable_package_zone_leaves_the_whole_reading_absent() {
+    // A directory where the counter file should be: unreadable to root and
+    // user alike, as a mode 0400 file is to the daemon's own user.
+    let dir = powercap_dir(&[
+        ("intel-rapl:0", "1000\n", "65532610987\n"),
+        ("intel-rapl:1", "2\n", "65532610987\n"),
+    ]);
+    let one = dir.path().join("intel-rapl:1");
+    std::fs::remove_file(one.join("energy_uj")).unwrap();
+    std::fs::create_dir(one.join("energy_uj")).unwrap();
+    // The host's package energy is both packages or no reading: package 0 alone
+    // would under-report it.
+    assert_eq!(read_package_energy(dir.path()), None);
+}
+
+#[test]
+fn a_zone_with_a_missing_malformed_or_zero_counter_file_is_unreadable() {
+    let good = ("intel-rapl:0", "1000\n", "65532610987\n");
+    for (energy_uj, max_range) in [
+        ("missing", "65532610987\n"),
+        ("1000\n", "missing"),
+        ("", "65532610987\n"),
+        ("abc\n", "65532610987\n"),
+        ("-1\n", "65532610987\n"),
+        ("1.5\n", "65532610987\n"),
+        ("1000 1000\n", "65532610987\n"),
+        ("18446744073709551616\n", "65532610987\n"),
+        ("1000\n", "0\n"),
+        ("1000\n", "abc\n"),
+    ] {
+        let dir = powercap_dir(&[good, ("intel-rapl:1", energy_uj, max_range)]);
+        assert_eq!(read_package_energy(dir.path()), None, "{energy_uj:?} / {max_range:?}");
+    }
+    // Surrounding whitespace and a missing trailing newline are fine, and the
+    // largest `u64` is still a counter.
+    let dir = powercap_dir(&[
+        ("intel-rapl:0", " 1000 \n", "65532610987\n"),
+        ("intel-rapl:1", "18446744073709551615", "18446744073709551615\n"),
+    ]);
+    assert_eq!(
+        read_package_energy(dir.path()),
+        Some(BTreeMap::from([
+            ("intel-rapl:0".to_string(), zone(1000, 65532610987)),
+            ("intel-rapl:1".to_string(), zone(u64::MAX, u64::MAX)),
+        ]))
+    );
+}
+
+#[test]
+fn read_os_carries_this_host_s_packages_exactly_when_every_one_is_readable() {
+    #[cfg(target_os = "linux")]
+    {
+        // The oracle reads the same files: a top-level zone counts as readable
+        // when both of its counters parse. The counter itself moves between
+        // the two reads, so only which zones are read and their ranges compare.
+        let class = Path::new("/sys/class/powercap");
+        let listed: Vec<String> = std::fs::read_dir(class)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|name| is_package_zone(name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ranges = BTreeMap::new();
+        for name in &listed {
+            let read = |file: &str| std::fs::read_to_string(class.join(name).join(file)).ok();
+            let readable = matches!(
+                (read("energy_uj"), read("max_energy_range_uj")),
+                (Some(e), Some(r)) if e.trim().parse::<u64>().is_ok() && r.trim().parse::<u64>().is_ok_and(|r| r > 0)
+            );
+            ranges.insert(name.clone(), readable);
+        }
+        let readable = !ranges.is_empty() && ranges.values().all(|r| *r);
+        let got = read_os(Path::new("/nonexistent/loom")).cpu_package_energy;
+        assert_eq!(got.is_some(), readable, "listed {listed:?}, got {got:?}");
+        if let Some(zones) = got {
+            assert_eq!(zones.keys().map(String::as_str).collect::<Vec<_>>(), listed);
+            for (name, zone) in &zones {
+                let range = std::fs::read_to_string(class.join(name).join("max_energy_range_uj"))
+                    .expect("listed as readable a moment ago");
+                assert_eq!(Some(zone.max_energy_range_uj), range.trim().parse::<u64>().ok());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(read_os(Path::new("/nonexistent/loom")).cpu_package_energy, None);
+    }
+}
+
+/// Live, on a host whose package zones this process may read (root, or a
+/// daemon user granted them): two ticks just over a second apart accumulate
+/// what the real counters gained, through the sampler and onto the record.
+/// Where they are not readable it only confirms the record carries nothing.
+#[test]
+fn live_package_counters_accumulate_onto_the_record_when_readable() {
+    let root = Path::new("/nonexistent/loom");
+    let first = read_os(root);
+    let Some(before) = first.cpu_package_energy.clone() else {
+        return;
+    };
+    let mut sampler = HostStatusSampler::new(HostStatusConfig::default());
+    let first_joules = sampler
+        .step(&first, 0.0)
+        .cpu_package_energy_joules
+        .expect("a read zone is a reading");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = read_os(root);
+    // The zone set changing under the test (hotplug, a driver reload) is not
+    // this test's to judge: only two readings of the same packages compare.
+    // In a second a real counter either advances or, from the top of its
+    // range, wraps.
+    let gained: Option<u128> = second.cpu_package_energy.as_ref().and_then(|zones| {
+        zones.keys().eq(before.keys()).then(|| {
+            zones
+                .iter()
+                .map(|(name, zone)| {
+                    let was = before[name].energy_uj;
+                    u128::from(if zone.energy_uj >= was {
+                        zone.energy_uj - was
+                    } else {
+                        zone.max_energy_range_uj - was + zone.energy_uj
+                    })
+                })
+                .sum()
+        })
+    });
+    let second_joules = sampler.step(&second, 1.1).cpu_package_energy_joules;
+    let Some(gained) = gained else {
+        return;
+    };
+    assert!(
+        approx(second_joules.unwrap(), first_joules + (gained as f64) / 1e6),
+        "{first_joules} J then {second_joules:?} J after gaining {gained} µJ"
+    );
 }
 
 #[test]
