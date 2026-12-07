@@ -76,6 +76,19 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// #16999).
 /// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
 /// floor (0.20.92) the same constant already covers.
+/// A changed output contract counts like a new verb: 0.20.93 is the first
+/// release whose `champion-hold ratification` answers `action=doctor` and
+/// prints the `ee=` / `market=` / `gate=` columns that
+/// `champion-ratification-hold.md` reads (#16715). An older daemon answers
+/// `stands` for a head the ee key rejected. v0.20.93 through v0.20.98
+/// shipped that prompt with `requires_daemon` 0.20.92, so a 0.20.92 host was
+/// compatible with a 0.20.95 workspace and held a spec PR for six hours
+/// (#17032). The value covers it; `requires_daemon_covers_the_ratification_handoff`
+/// keeps it there.
+/// The Champion merge-digest prompt calls `merge-pr aged-holds` (#17035).
+/// Its provisional floor is 0.20.106 (`VERSION` + 1, #14985). Releases
+/// 0.20.101 through 0.20.105 were all cut before #17086 merged and lack the
+/// verb.
 ///
 /// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
 /// (#16396). Daemon 0.20.93 is the first that reads the prompt and its
@@ -86,7 +99,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.99";
+pub const REQUIRES_DAEMON: &str = "0.20.106";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

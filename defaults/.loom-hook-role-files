@@ -49,5 +49,4 @@ roles/judge.md
 roles/loom.json
 roles/loom.md
 roles/orphan-stack-replacement.md
-roles/probe-protocol.md
 roles/resync-pr-upstream-defects.md

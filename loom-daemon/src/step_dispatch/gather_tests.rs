@@ -1131,6 +1131,178 @@ mod held_at_head {
         }
     }
 
+    /// #17032: the handoff through the normal dispatch path, for an ee
+    /// rejection that is on the PR when Champion first reads the head and
+    /// for one that lands after the hold notice. Each scenario runs the
+    /// shipped tick (the suite's fixture) and reads its forge writes back the
+    /// way the next tick does. The third leg is the worker's version: a
+    /// daemon older than the handoff answered `stands` here and re-parked
+    /// gf180-rf-char#5 on four ticks, so the same states are run through a
+    /// verb line without the key columns.
+    #[cfg(unix)]
+    #[test]
+    fn an_ee_rejection_reaches_doctor_through_dispatch_before_or_after_the_hold() {
+        use crate::champion_hold::ratification as rat;
+        use crate::champion_hold::ratification::{
+            author_set, decide, routing_gate, trusted_key_status, Action, Comment, DOCTOR_LINE,
+            HOLD_MARKER, KEYS_LINE, RELEASED_MARKER,
+        };
+        use crate::step_dispatch::outcome_ledger::{
+            effect_of, parse_champion_line, Effect, LedgerConfig,
+        };
+        use crate::step_role::StepRole;
+        let suite = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../defaults/scripts/tests/test-champion-ratification-hold.sh"
+        );
+        #[derive(serde::Deserialize)]
+        struct State {
+            labels: Vec<String>,
+            #[serde(default)]
+            stale: bool,
+            comments: Vec<String>,
+        }
+        let fixture = |scenario: &str| -> State {
+            let out = std::process::Command::new("bash")
+                .args([suite, "--dispatch-fixture", scenario, &stamp(&[]), ""])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{scenario}: {}", String::from_utf8_lossy(&out.stderr));
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let ee_url = "https://github.com/example-org/tool-repo/pull/5#issuecomment-31";
+        let verdict = rat::Verdict::Hold(vec!["spec/spec.md".into()]);
+        let eligible = rat::Keys {
+            pass: false,
+            request_changes: true,
+        };
+
+        // The verb's eligibility result on a host with the handoff (#16715):
+        // the ee key's effective marker rejects this head and no release
+        // gate withholds it.
+        let records = review_records(&[&format!(
+            "<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=someone date=2026-12-04 -->"
+        )]);
+        let status =
+            trusted_key_status("example-org/tool-repo", 5, HEAD, records.records()).unwrap();
+        assert_eq!(
+            status
+                .ee
+                .effective
+                .as_ref()
+                .and_then(|m| m.verdict.as_deref()),
+            Some("request-changes")
+        );
+        assert_eq!(routing_gate(&status, &author_set("pr-author", "", &[], &[])), None);
+
+        for (scenario, held) in [("ee-before-hold", false), ("ee-after-hold", true)] {
+            let state = fixture(scenario);
+            assert!(!state.stale, "{scenario}");
+            // One handoff: one routing notice at this head, linking the ee review.
+            let routings: Vec<&String> = state
+                .comments
+                .iter()
+                .filter(|c| {
+                    c.lines()
+                        .any(|l| l == format!("{DOCTOR_LINE} head={HEAD} -->"))
+                })
+                .collect();
+            assert_eq!(routings.len(), 1, "{scenario}");
+            assert!(routings[0].starts_with(RELEASED_MARKER), "{scenario}");
+            assert!(routings[0].contains(ee_url), "{scenario}");
+            assert_eq!(
+                state
+                    .comments
+                    .iter()
+                    .filter(|c| c.contains(KEYS_LINE))
+                    .count(),
+                0,
+                "{scenario}: a routing is not a keys release"
+            );
+            // `loom:pr` swapped for `loom:changes-requested`, the block cleared
+            // (the ratification hold is the only one), and no hold notice
+            // beyond the one a late rejection found standing.
+            assert_eq!(state.labels, ["loom:changes-requested"], "{scenario}");
+            assert_eq!(
+                state
+                    .comments
+                    .iter()
+                    .filter(|c| c.starts_with(HOLD_MARKER))
+                    .count(),
+                usize::from(held),
+                "{scenario}"
+            );
+            // The dispatch reads it back: Doctor's now.
+            let labels: Vec<&str> = state.labels.iter().map(String::as_str).collect();
+            let comments: Vec<&str> = state.comments.iter().map(String::as_str).collect();
+            assert_eq!(
+                draw_ratification(&labels, &comments),
+                Verdict::Step(Step::Doctor),
+                "{scenario}"
+            );
+            // A repeat tick at this head is quiet, and a push that still
+            // declares ratification re-arms: the keys named the old head, so
+            // the new one waits for fresh reviews.
+            let as_comments: Vec<Comment> = state
+                .comments
+                .iter()
+                .map(|c| Comment::new("champion", c))
+                .collect();
+            assert_eq!(decide(&verdict, &as_comments, HEAD, eligible), Action::Routed);
+            let moved = "fedcba9876543210fedcba9876543210fedcba98";
+            assert_eq!(decide(&verdict, &as_comments, moved, rat::Keys::NONE), Action::Hold);
+            assert_eq!(
+                trusted_key_status("example-org/tool-repo", 5, moved, records.records())
+                    .unwrap()
+                    .ee
+                    .effective,
+                None
+            );
+        }
+
+        // The worker's version is the other leg: a daemon older than the
+        // handoff prints no key columns, so its line cannot say the ee key
+        // rejected this head. The tick writes nothing and names the stop.
+        for (scenario, labels) in [
+            ("ee-before-hold-stale", vec!["loom:pr"]),
+            ("ee-after-hold-stale", vec!["loom:blocked", "loom:pr"]),
+        ] {
+            let state = fixture(scenario);
+            assert!(state.stale, "{scenario}");
+            assert!(state.comments.iter().all(|c| !c.contains(DOCTOR_LINE)), "{scenario}");
+            assert_eq!(state.labels, labels, "{scenario}: nothing moved");
+            if scenario.contains("after") {
+                // Dispatch still calls for Champion at this head: the next
+                // capable host redraws it.
+                let comments: Vec<&str> = state.comments.iter().map(String::as_str).collect();
+                let labels: Vec<&str> = state.labels.iter().map(String::as_str).collect();
+                assert_eq!(
+                    draw_ratification(&labels, &comments),
+                    Verdict::Step(Step::ChampionHoldReevaluate),
+                    "{scenario}"
+                );
+            }
+        }
+        // What that step ends as is the difference: `skipped` is a cooldown
+        // on its own host, `held` a rung on the forge ladder every host waits out.
+        let outcome = |line: &str| {
+            parse_champion_line(line, StepRole::ChampionMerge, 5)
+                .unwrap()
+                .0
+        };
+        let ledger = LedgerConfig::default();
+        let skipped = outcome("CHAMPION-STEP mode=pr item=5 outcome=skipped reason=facts_unread");
+        assert_ne!(
+            effect_of(StepRole::ChampionMerge, &skipped, std::time::Duration::ZERO, &ledger),
+            Effect::ForgeLadder
+        );
+        let held = outcome(&format!("CHAMPION-STEP mode=pr item=5 outcome=held head={HEAD}"));
+        assert_eq!(
+            effect_of(StepRole::ChampionMerge, &held, std::time::Duration::ZERO, &ledger),
+            Effect::ForgeLadder
+        );
+    }
+
     #[test]
     fn an_unchanged_digest_keeps_the_hold() {
         assert_eq!(run_auth(Some("aa11"), Some("aa11")), 1);
