@@ -724,30 +724,29 @@ assert_allow "cp-mv-continuation (cw) sed -i twin of (cs) -> allow" \
     "sed -i s/a/b/ src/$_16861_RD" "$WT16861_DIR"
 
 # --- (cx)-(dn) GNU `-t` / `--target-directory`: the option names the
-# destination directory, so a `$( … )` source list (`$(_)` in the outer view)
-# is never judged as `nfargs[nf]` (second review of #16895), while a main-
-# checkout directory named by `-t` / `--target-directory` denies.
+# destination directory. A copy reads its source list. A move removes its
+# sources, so the guard must be able to resolve where they are.
 _16861_SRC='$(cat files.local 2>/dev/null || cat files.default)'
 assert_allow "cp-mv-continuation (cx) cp -t src/ with \$( … ) source list -> allow" \
     "cp -t src/ $_16861_SRC" "$WT16861_DIR"
-assert_allow "cp-mv-continuation (cy) mv -t src/ with \$( … ) source list -> allow" \
-    "mv -t src/ $_16861_SRC" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (cy) mv -t src/ with \$( … ) source list -> deny unresolved move source" \
+    "mv -t src/ $_16861_SRC" 'write target .*unexpanded shell variable' "$WT16861_DIR"
 assert_allow "cp-mv-continuation (cz) cp --target-directory src/ with \$( … ) source list -> allow" \
     "cp --target-directory src/ $_16861_SRC" "$WT16861_DIR"
-assert_allow "cp-mv-continuation (da) mv --target-directory src/ with \$( … ) source list -> allow" \
-    "mv --target-directory src/ $_16861_SRC" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (da) mv --target-directory src/ with \$( … ) source list -> deny unresolved move source" \
+    "mv --target-directory src/ $_16861_SRC" 'write target .*unexpanded shell variable' "$WT16861_DIR"
 assert_allow "cp-mv-continuation (db) cp -tsrc/ with literal source + \$( … ) source -> allow" \
     "cp -tsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
-assert_allow "cp-mv-continuation (dc) mv -tsrc/ with literal source + \$( … ) source -> allow" \
-    "mv -tsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dc) mv -tsrc/ with literal source + \$( … ) source -> deny unresolved move source" \
+    "mv -tsrc/ report.txt $_16861_SRC" 'write target .*unexpanded shell variable' "$WT16861_DIR"
 assert_allow "cp-mv-continuation (dd) cp --target-directory=src/ with literal source + \$( … ) source -> allow" \
     "cp --target-directory=src/ report.txt $_16861_SRC" "$WT16861_DIR"
-assert_allow "cp-mv-continuation (de) mv --target-directory=src/ with literal source + \$( … ) source -> allow" \
-    "mv --target-directory=src/ report.txt $_16861_SRC" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (de) mv --target-directory=src/ with literal source + \$( … ) source -> deny unresolved move source" \
+    "mv --target-directory=src/ report.txt $_16861_SRC" 'write target .*unexpanded shell variable' "$WT16861_DIR"
 assert_allow "cp-mv-continuation (df) cp -rt src/ and -rtsrc/ clustered short flags -> allow" \
     "cp -rt src/ $_16861_SRC && cp -rtsrc/ report.txt $_16861_SRC" "$WT16861_DIR"
-assert_allow "cp-mv-continuation (dg) mv -t src/ -- with \$( … ) source list -> allow" \
-    "mv -t src/ -- $_16861_SRC" "$WT16861_DIR"
+assert_deny_reason_matches "cp-mv-continuation (dg) mv -t src/ -- with \$( … ) source list -> deny unresolved move source" \
+    "mv -t src/ -- $_16861_SRC" 'write target .*unexpanded shell variable' "$WT16861_DIR"
 assert_deny_reason_matches "cp-mv-continuation (dh) SAFETY: cp -t MAIN/oos/ with \$( … ) source denies, naming MAIN/oos" \
     "cp -t $WT16861_MAIN/oos/ $_16861_SRC" "$_16861_NAMED" "$WT16861_DIR"
 assert_deny_reason_matches "cp-mv-continuation (di) SAFETY: mv -t MAIN/oos/ with \$( … ) source denies, naming MAIN/oos" \
@@ -797,6 +796,37 @@ for option in '--sparse auto' '--sp auto' '--no-preserve mode' '--no-p mode'; do
     assert_deny_reason_matches "cp keeps the fixture destination before trailing $option" \
         "cp /dev/null/fixture $WT16861_MAIN/oos/ $option" "$_16861_NAMED" "$WT16861_DIR"
 done
+
+# The guard receives these as text. Paths in the temporary main checkout
+# represent protected fixtures, and the harness never executes a file move.
+protected_source="$WT16861_MAIN/reference.txt"
+source_reason="reference.txt' resolves to the main repository checkout"
+assert_allow "mv checks each local source with a leading directory option" \
+    'mv -t output first "second file" third' "$WT16861_DIR"
+assert_allow "mv checks a local basename without treating the substitution read as a source" \
+    'mv -t output "src/$(cat '"$protected_source"')"' "$WT16861_DIR"
+assert_allow "cp reads a protected source with a leading directory option" \
+    "cp --target-directory=output first '$protected_source' third" "$WT16861_DIR"
+assert_deny_reason_matches "mv checks a middle source with an explicit destination" \
+    "mv --target-directory=output first '$protected_source' third" "$source_reason" "$WT16861_DIR"
+assert_deny_reason_matches "mv checks the source of a two-operand rename" \
+    "mv '$protected_source' output" "$source_reason" "$WT16861_DIR"
+for tool in cp mv; do
+    for option in '-t output' '-toutput' '--target-directory=output'; do
+        assert_deny_reason_matches "$tool checks the POSIX destination after $option" \
+            "POSIXLY_CORRECT=1 $tool first $option '$WT16861_MAIN/oos/'" "$_16861_NAMED" "$WT16861_DIR"
+    done
+    assert_deny_reason_matches "$tool checks the GNU directory after the first operand" \
+        "$tool first -t '$WT16861_MAIN/oos/' last" "$_16861_NAMED" "$WT16861_DIR"
+    assert_allow "$tool accepts both locally confined interpretations" \
+        "$tool first -t output last" "$WT16861_DIR"
+done
+assert_deny_reason_matches "mv checks an option value that is a source in POSIX order" \
+    "mv first -S '$protected_source' last" "$source_reason" "$WT16861_DIR"
+many_sources=""
+for ((i = 1; i <= 24; i++)); do many_sources+=" local-$i"; done
+assert_deny_reason_matches "mv checks sources beyond the first twenty" \
+    "mv -t output $many_sources '$protected_source'" "$source_reason" "$WT16861_DIR"
 
 # A leading parenthesis opens a case arm. Parentheses inside an extended
 # pattern still balance, and a nested case can start in the arm body.

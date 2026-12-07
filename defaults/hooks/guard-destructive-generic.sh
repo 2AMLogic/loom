@@ -11702,11 +11702,11 @@ rm_scope_literal_same_command_resolve() {
 #     are file targets. Exactly one non-flag argument is genuinely ambiguous
 #     (could be an -f scriptfile with no positional file yet) and is SKIPPED
 #     rather than guessed — allow on uncertainty, never deny on uncertainty.
-#   - `cp` / `mv ... <dest>`     — the LAST non-flag argument (the common
-#     `cp/mv src... dest` shape).
+#   - `cp` / `mv` — each possible destination under GNU and POSIX option
+#     ordering. Moving also removes each source, so those paths are checked.
 #   - `mkdir <dir>...`            — EVERY non-flag argument is a target
 #     (ported from sky130-modexp fdced41, #7945), mirroring `tee`: unlike
-#     `cp`/`mv`, `mkdir -p dir1 dir2` genuinely creates all of them, so each
+#     `cp`, `mkdir -p dir1 dir2` genuinely creates all of them, so each
 #     one is scanned rather than just the last. `-m MODE` / `--mode MODE` in
 #     the separate-argument spelling consumes its mode value, not a directory
 #     target (mirrors the `sed -i` BSD-separate-argument handling, #5674);
@@ -11881,7 +11881,19 @@ rm_scope_literal_same_command_resolve() {
 # dollarparen_outer_view_text(); see each wrapper's own header. A command with
 # none of them pays nothing at all.
 # =============================================================================
-extract_write_targets() {
+extract_write_targets() (
+    set -o pipefail
+    # A multi-source move can touch arbitrarily many distinct paths. Check
+    # each once, preferring the complete command over a qsplit fragment
+    # (marked by an extra leading separator) when reporting the reason.
+    _extract_write_target_passes "$@" | awk -v sep=$'\037' '
+        index($0, sep) == 1 { pending[++n] = substr($0, 2); next }
+        !seen[$0]++ { print }
+        END { for (i = 1; i <= n; i++) if (!seen[pending[i]]++) print pending[i] }
+    '
+)
+
+_extract_write_target_passes() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
     # extract_rm_targets() just above; a `return 0` here used to hand the
     # caller an empty list with a clean status (silent allow for every
@@ -11999,7 +12011,7 @@ extract_write_targets() {
 #     is still unjudged here.
 #   * A backtick at the OUTER level opens no level: #16842 owns that spelling.
 # =============================================================================
-_SUBSTOUTER_AWK="$_HASLIVESUBST_AWK"'
+_SUBSTOUTER_AWK='
 # dp_kw(C, i, n, kw) -- is kw the WHOLE word at C[i]? A word ends at
 # whitespace, a separator, a paren or the end of the text, and it must start
 # after whitespace, a separator, a paren or `{`. Anything else is a longer
@@ -12041,7 +12053,7 @@ function dp_cpos_kw(C, i, n, c,   l) {
 # next word would be the command word. cdep / cpat / cwait / cpp: the case
 # constructs open in the body, whether a pattern list is being read, whether
 # the `in` of a `case` is awaited, and the parens open inside a pattern.
-function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cdep, cpat, cwait, cpp, esc, masked, k, SQ, DQ, BQ, run) {
+function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind, cpos, cdep, cpat, cwait, cpp, esc, masked, k, SQ, DQ, BQ, run) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -12171,7 +12183,11 @@ function dollarparen_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, cpos, cd
         if (lvl > 0 && kind[lvl] == "P" && q[lvl] == "" && c != " " && c != "\t" && c != "\n") cpos[lvl] = 0
         i++
     }
-    if (!masked) return ""
+    # An mv operand can contain a read even without a statement separator.
+    # A segment cut inside the body is provisional until the complete outer
+    # command has been scanned.
+    dp_incomplete = (lvl > 0)
+    if (!masked && !operands) return ""
     ob_run(s, C, run, n + 1)
     return ob_done()
 }
@@ -12200,13 +12216,13 @@ dollarparen_outer_view_text() {
 '*) ;;
         *) return 0 ;;
     esac
-    _DP_OUTER_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_SUBSTOUTER_AWK"'
+    _DP_OUTER_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_HASLIVESUBST_AWK$_SUBSTOUTER_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { printf "%s", dollarparen_outer_view(buf) }')
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK$_SUBSTOUTER_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12607,6 +12623,20 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 continue
             }
 
+            # Keep arguments read by a substitution out of the move source
+            # list. Check redirects on the original text before retokenizing.
+            mv_view = (toks[1] == "mv" && index(seg, "$("))
+            cp_mv_cwd = curcwd
+            if (mv_view) {
+                emit_redirs(curcwd)
+                wseg = mask_ws(dollarparen_outer_view(seg, 1))
+                m = split(wseg, toks, /[ \t]+/)
+                for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+                split(mask_gt(wseg), mtoks, /[ \t]+/)
+                # Defer this fragment behind targets from the complete outer view.
+                if (dp_incomplete) cp_mv_cwd = SEP curcwd
+            }
+
             # STDIN-REDIRECTION EXCLUSION (#5369) -- `<` is a redirection
             # operator, never a write-target operand, so neither it nor the
             # file it reads FROM may be scanned as a write target by the
@@ -12854,8 +12884,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 end_opts = 0
                 has_tdir = 0
                 pending_arg = ""
-                trailing_value = ""
-                delete nfargs
+                posix_n = 0
+                posix_tdir = 0
+                delete posix_args
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
@@ -12924,22 +12955,13 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
-                    # GNU `-t DIR` / `--target-directory=DIR` (#16895 review):
-                    # when `-t` or `--target-directory` names the destination
-                    # directory, every positional operand is a SOURCE (read),
-                    # never the destination -- otherwise `cp -t src/ $(...)`
-                    # judges the `$(_)` source placeholder from the outer view
-                    # as `nfargs[nf]` and falsely denies, while `cp -t MAIN/oos/
-                    # wt-file` judged `wt-file` instead of `MAIN/oos/`. `--`
-                    # ends option parsing so a later `-t` is a file operand.
-                    trailing_value = ""
+                    # POSIX stops parsing options at its first operand. From
+                    # that point every argv word (even -- or a GNU option
+                    # value) is a path. GNU can still select a directory or
+                    # consume an option value later in the command.
+                    if (posix_n) posix_args[++posix_n] = toks[j]
                     if (pending_arg != "") {
-                        if (pending_arg == "directory") print curcwd SEP resolve_var_q(toks[j])
-                        # POSIX option parsing stops at the first operand. In
-                        # that order a trailing option value can be the actual
-                        # destination. Keep both interpretations until another
-                        # argv word rules out this one.
-                        else if (nf > 0 && !has_tdir) trailing_value = toks[j]
+                        if (pending_arg == "directory") print cp_mv_cwd SEP resolve_var_q(toks[j])
                         pending_arg = ""
                         continue
                     }
@@ -12957,8 +12979,8 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                             pending_arg = "value"
                             continue
                         }
-                        if (toks[j] == "--") { end_opts = 1; continue }
-                        if (toks[j] == "--target-directory" || toks[j] ~ /^-[^-St]*t$/) {
+                        if (opt == "--") { end_opts = 1; continue }
+                        if (opt == "--target-directory" || opt ~ /^-[^-St]*t$/) {
                             has_tdir = 1
                             pending_arg = "directory"
                             continue
@@ -12967,23 +12989,32 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                             has_tdir = 1
                             tdir = toks[j]
                             sub(/^--target-directory=/, "", tdir)
-                            if (tdir != "") print curcwd SEP resolve_var_q(tdir)
+                            if (tdir != "") print cp_mv_cwd SEP resolve_var_q(tdir)
                             continue
                         }
                         if (toks[j] ~ /^-[^-St]*t./) {
                             has_tdir = 1
                             tdir = toks[j]
                             sub(/^-[^-St]*t/, "", tdir)
-                            if (tdir != "") print curcwd SEP resolve_var_q(tdir)
+                            if (tdir != "") print cp_mv_cwd SEP resolve_var_q(tdir)
                             continue
                         }
-                        if (toks[j] ~ /^-/) continue
+                        if ((toks[j] ~ /^-/ || opt ~ /^-/) && opt != "-") continue
+                    }
+                    if (!posix_n) {
+                        posix_tdir = has_tdir
+                        posix_args[++posix_n] = toks[j]
                     }
                     nf++
-                    nfargs[nf] = toks[j]
+                    last_operand = toks[j]
                 }
-                if (!has_tdir && nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
-                if (trailing_value != "") print curcwd SEP resolve_var_q(trailing_value)
+                if (!has_tdir && nf >= 2) print cp_mv_cwd SEP resolve_var_q(last_operand)
+                if (!posix_tdir && posix_n >= 2) print cp_mv_cwd SEP resolve_var_q(posix_args[posix_n])
+                # All GNU positional sources are also in the POSIX operand
+                # list. With a leading -t even a single source is a mutation.
+                if (toks[1] == "mv" && (posix_tdir || posix_n >= 2)) {
+                    for (j = 1; j <= posix_n; j++) print cp_mv_cwd SEP resolve_var_q(posix_args[j])
+                }
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
@@ -13042,7 +13073,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # can never match as an operator; the actual target text is still
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
             # confirmed.
-            emit_redirs(curcwd)
+            if (!mv_view) emit_redirs(curcwd)
         }
     }'
 }
@@ -14158,9 +14189,7 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
-    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
