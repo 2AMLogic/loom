@@ -62,6 +62,26 @@ check_cwd 'cd -Pe /fixture/other' "$unknown"
 check_cwd 'cd -@ /fixture/other' "$unknown"
 check_cwd 'cd -- -Q' "$start/-Q"
 check_cwd 'cd "$options" -Q' "$unknown"
+# An unquoted redirection operator ends the word without whitespace (#16990).
+check_cwd 'cd </dev/null' "$fixture_home"
+check_cwd 'cd</dev/null' "$fixture_home"
+check_cwd 'cd>/dev/null' "$fixture_home"
+check_cwd 'cd>>/dev/null' "$fixture_home"
+check_cwd 'cd -P</dev/null' "$fixture_home"
+check_cwd 'cd -P>/dev/null' "$fixture_home"
+check_cwd 'cd 2>/dev/null' "$fixture_home"
+check_cwd 'cd -</dev/null' "$unknown"
+check_cwd 'cd -- -</dev/null' "$unknown"
+check_cwd 'cd /fixture/other</dev/null' /fixture/other
+check_cwd 'cd /fixture/other>/dev/null' /fixture/other
+check_cwd 'cd /fixture/other 2>&1' /fixture/other
+check_cwd 'cd</dev/null /fixture/other' /fixture/other
+# A quoted or escaped operator is data, not a redirection.
+# The tracker keeps an operand's quotes and escapes as written, so the expected
+# cwd is the relative operand text appended verbatim to the start directory.
+check_cwd 'cd "a>b"' "$start/\"a>b\""
+check_cwd "cd 'a<b'" "$start/'a<b'"
+check_cwd 'cd a\>b' "$start/a\\>b"
 
 printf 'Passed: %d  Failed: %d\n' "$passed" "$failed"
 (( failed == 0 ))

@@ -3047,6 +3047,43 @@ function cd_home_arg(home,   h) {
     if (h == "" || h == AMBIG || substr(h, 1, 1) == "$") return ""
     return h
 }
+# cd_split_redirs(s) -- s with one space put before every UNQUOTED redirection
+# operator that bash reads as the start of a new word although no whitespace
+# precedes it (#16990): cd</dev/null, cd>/dev/null, cd -P</dev/null. A
+# whitespace split would otherwise glue the operator onto the command word or
+# an option, so the segment would not classify as a cd at all. Left alone: a
+# quoted or backslash-escaped operator (data, not syntax), an operator that
+# continues a previous one (>>, 2>&1, <<<), a file-descriptor prefix (the
+# digits or {name} already at the start of the word) and a process
+# substitution (<( and >( are words).
+function cd_split_redirs(s,   n, i, c, nx, p, q, out, ws, SQ, DQ, C) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = split(s, C, "")
+    q = ""
+    out = ""
+    ws = 1
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        nx = (i < n) ? C[i + 1] : ""
+        if (q == SQ) { if (c == SQ) q = ""; out = out c; continue }
+        if (c == "\\") { out = out c nx; i++; ws = 0; continue }
+        if (q == DQ) { if (c == DQ) q = ""; out = out c; continue }
+        if (c == SQ || c == DQ) { q = c; out = out c; ws = 0; continue }
+        if (c == " " || c == "\t") { out = out c; ws = 1; continue }
+        if ((c == "<" || c == ">") && nx != "(") {
+            p = substr(out, length(out), 1)
+            if (!ws && p !~ /[<>&|]/ && !match(out, /(^|[ \t])([0-9]+|[{][A-Za-z_][A-Za-z0-9_]*[}])$/))
+                out = out " "
+            out = out c
+            ws = 0
+            continue
+        }
+        out = out c
+        ws = 0
+    }
+    return out
+}
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
 # caller has it, raw otherwise). Same result as cd_word_class(); the words
@@ -3062,7 +3099,7 @@ function cd_seg_class(mseg,   off, cm, j, cls) {
     CDW_ARGIDX = 0
     off = skip_assign_words(mseg)
     if (off > length(mseg)) return ""
-    cm = split(substr(mseg, off), CT, /[ \t]+/)
+    cm = split(cd_split_redirs(substr(mseg, off)), CT, /[ \t]+/)
     if (cm < 1) return ""
     for (j = 1; j <= cm; j++) CT[j] = cmdw_unmask(CT[j])
     cls = cd_word_class(CT, cm, 1)
