@@ -4115,9 +4115,9 @@ function _interp_basename(tok,   base, SQ, DQ) {
     # `"/bin/bash"` -> `bash`; a bare `bash` or `.` is unchanged. Stripping
     # quotes/backslashes ANYWHERE in the word (not just at its edges) also
     # collapses the `b"a"sh` / `b\ash` splitting idioms, which the shell
-    # resolves to that same command. A trailing `)` is dropped too (#17067):
-    # the shell lexes it as an operator even when glued to the word, so the
-    # `bash)` that closes `(cat <<EOF | bash)` is `bash`.
+    # resolves to that same command. A group-closing `)` is NOT handled here:
+    # only the caller knows the word ends its segment (see
+    # _strip_group_closer()), and `bash)` mid-segment is a `case` pattern.
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     base = tok
@@ -4125,8 +4125,26 @@ function _interp_basename(tok,   base, SQ, DQ) {
     gsub(DQ, "", base)
     gsub(/\\/, "", base)
     sub(/^.*\//, "", base)
-    sub(/\)+$/, "", base)
     return base
+}
+function _strip_group_closer(tok,   t, k, bs) {
+    # Drop the group-closing `)` characters that end the LAST word of a segment
+    # (#17067): the shell lexes `)` as an operator even when glued to the
+    # word, so the `bash)` that closes `(cat <<EOF | bash)` is `bash`, and a
+    # lone `)` (`(cat <<EOF; )`) is no command word at all. A `)` that is
+    # quoted (the word then ends in a quote) or backslash-escaped (an odd
+    # run of backslashes before it) is a literal filename character and
+    # stays. Only the last word of a segment is passed in: `bash) cat <<EOF`
+    # is a `case` arm whose command word is `cat`, not `bash`.
+    t = tok
+    while (t ~ /\)$/) {
+        k = length(t) - 1
+        bs = 0
+        while (k > 0 && substr(t, k, 1) == "\\") { bs++; k-- }
+        if (bs % 2 == 1) break
+        t = substr(t, 1, length(t) - 1)
+    }
+    return t
 }
 function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
@@ -4149,6 +4167,11 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # `( T=/tmp/x && cat <<EOF` down the same walks, so it is dropped here.
         sub(/[ \t]+$/, "", seg)
         m = split(seg, toks, /[ \t]+/)
+        if (m == 0) continue
+        # A group closer ends the last word of a segment, never one mid-segment
+        # (#17067); a segment that was only closers has no command word.
+        toks[m] = _strip_group_closer(toks[m])
+        if (toks[m] == "") m--
         if (m == 0) continue
         j = 1
         # (0) GROUPING PUNCTUATION BEFORE THE COMMAND WORD (#17067). The shell

@@ -521,6 +521,33 @@ gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
 EOF
 )" "$WT17067_DIR"
 
+# --- Literal and non-closing parens stay inert (#17067 review) ----------------
+# The closer handling is for a `)` that ends a segment's last word. A `case`
+# pattern `bash)` mid-segment, a lone closer after a separator and a quoted or
+# escaped `)` are none of those: each feeds an inert `cat`, so each must allow.
+WT17067_BODY="Example > $WT17067_REPO/notes"
+allow17067 "write-confinement (#17067 review): a 'case' arm 'bash) cat <<EOF' labels the arm; cat gets the document -> allow" \
+    "case bash in
+  bash) cat <<'TEXT'" "$WT17067_BODY" "TEXT
+  ;;
+esac"
+allow17067 "write-confinement (#17067 review): a standalone closer '(cat <<EOF; )' is no command word -> allow" \
+    "(cat <<'TEXT'; )" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): a closer after a background separator '(cat <<EOF & )' -> allow" \
+    "(cat <<'TEXT' & )" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): nested closers '((cat <<EOF; ))' -> allow" \
+    "( (cat <<'TEXT'; ) )" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): a QUOTED final paren -- \"./bash)\" is a filename -- -> allow" \
+    "\"./bash)\" <<'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): a BACKSLASH-escaped final paren -- ./bash\\) is a filename -- -> allow" \
+    "./bash\\) <<'TEXT'" "$WT17067_BODY" "TEXT"
+# Controls: a real closer glued to the interpreter, and a quoted word closed by
+# a real paren, still resolve to the shell and deny.
+deny17067 "write-confinement (#17067 review control): '(cat <<EOF | bash)' still denies" \
+    "(cat <<'TEXT' | bash)" "TEXT"
+deny17067 "write-confinement (#17067 review control): '(cat <<EOF | \"bash\")' still denies" \
+    "(cat <<'TEXT' | \"bash\")" "TEXT"
+
 rm -rf "$WT17067_REPO"
 
 echo ""
