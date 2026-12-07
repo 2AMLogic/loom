@@ -554,6 +554,24 @@ allow17067 "write-confinement (#17067 review): 'ls @(a|bash); cat <<EOF' -- the 
     'ls @(a|bash); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
 allow17067 "write-confinement (#17067 review): 'case bash in (bash|sh) cat <<EOF' -- a case pattern's own paren -> allow" \
     'case bash in (bash|sh) cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+# The same shapes behind one group `(`: the `)` still closes the inner construct
+# (innermost open paren is not a group), so nothing is stripped (Judge A1-A5, E1, E2, E4).
+allow17067 "write-confinement (#17067 review): '( S=\$(which bash); cat << EOF' inside a group -- the paren closes a command substitution -> allow" \
+    '( S=$(which bash); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): '( S=\$(which sh); cat << EOF' inside a group -- the paren closes a command substitution -> allow" \
+    '( S=$(which sh); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): '( D=\$(dirname /usr/bin/sh); cat << EOF' inside a group -- the paren closes a command substitution -> allow" \
+    '( D=$(dirname /usr/bin/sh); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): '( V=(x bash); cat << EOF' inside a group -- the paren closes an array -> allow" \
+    '( V=(x bash); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): '( ls @(a|bash); cat << EOF' inside a group -- the paren closes an extglob -> allow" \
+    '( ls @(a|bash); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): '( X=\$(dirname .); cat << EOF' inside a group -- the paren closes a command substitution -> allow" \
+    '( X=$(dirname .); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): '( X=\$(basename /usr/bin/sh); cat << EOF' inside a group -- the paren closes a command substitution -> allow" \
+    '( X=$(basename /usr/bin/sh); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
+allow17067 "write-confinement (#17067 review): '(set -e; S=\$(which bash); cat << EOF' inside a group -- the paren closes a command substitution -> allow" \
+    '(set -e; S=$(which bash); cat <<'"'TEXT'" "$WT17067_BODY" "TEXT"
 # Controls: a real closer glued to the interpreter, and a quoted word closed by
 # a real paren, still resolve to the shell and deny.
 deny17067 "write-confinement (#17067 review control): '(cat <<EOF | bash)' still denies" \

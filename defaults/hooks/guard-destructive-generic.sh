@@ -4189,7 +4189,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     # collapses the `b"a"sh` / `b\ash` splitting idioms, which the shell
     # resolves to that same command. A group-closing `)` is NOT handled here:
     # only the caller knows the word ends its segment (see
-    # _strip_group_closer()), and `bash)` mid-segment is a `case` pattern.
+    # _scan_parens()), and `bash)` mid-segment is a `case` pattern.
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     base = tok
@@ -4199,35 +4199,46 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function _strip_group_closer(tok, depth,   t, k, bs, dropped) {
-    # Drop up to `depth` group-closing `)` characters that end the LAST word
-    # of a segment (#17067): the shell lexes `)` as an operator even when
-    # glued to the word, so the `bash)` that closes `(cat <<EOF | bash)` is
-    # `bash`, and a lone `)` (`(cat <<EOF; )`) is no command word at all.
-    # `depth` is the number of group openers (`(` at command position) seen
-    # earlier on the line and still open: a `)` that closes anything else -- a
-    # `$(...)` substitution, a `V=(...)` array, an `@(a|b)` extglob, a `case`
-    # pattern -- has no opener counted, so nothing is stripped and the word in
-    # front of it never becomes a command word. A `)` that is quoted (the word
-    # then ends in a quote) or backslash-escaped (an odd run of backslashes
-    # before it) is a literal filename character and stays. Only the last word
-    # of a segment is passed in: `bash) cat <<EOF` is a `case` arm whose
-    # command word is `cat`, not `bash`.
-    t = tok
-    dropped = 0
-    while (dropped < depth && t ~ /\)$/) {
-        k = length(t) - 1
-        bs = 0
-        while (k > 0 && substr(t, k, 1) == "\\") { bs++; k-- }
-        if (bs % 2 == 1) break
-        t = substr(t, 1, length(t) - 1)
-        dropped++
+function _scan_parens(tok, last,   n, i, c, run, top, SQ, DQ) {
+    # Walk one word of a segment, keeping the ordered paren stack in
+    # PSTACK (#17067): `G` for a group `(` at command position, `O` for every
+    # other `(` ( `$(`, `V=(`, `@(`, the `(` of a `case` pattern, `((` ). A `)`
+    # pops the innermost open paren, so WHICH kind it closes is known, not
+    # merely that some group is open. Quoted and backslash-escaped parens are
+    # literal and never touch the stack. A `)` outside the tail of the last
+    # word of a segment only pops an `O`: a group closer ends its segment,
+    # and a mid-segment `bash)` is a `case` arm. For the last word PRUN is the
+    # kinds popped by its trailing run of `)` ("-" = nothing to pop).
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = length(tok)
+    run = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(tok, i, 1)
+        if (PQUOTE != "") {
+            if (c == PQUOTE) PQUOTE = ""
+            else if (PQUOTE == DQ && c == "\\") i++
+            run = ""
+            continue
+        }
+        if (c == "\\") { i++; run = ""; continue }
+        if (c == SQ || c == DQ) { PQUOTE = c; run = ""; continue }
+        if (c == "(") { PSTACK = PSTACK "O"; run = ""; continue }
+        if (c == ")") {
+            top = substr(PSTACK, length(PSTACK), 1)
+            if (last) {
+                if (top != "") { PSTACK = substr(PSTACK, 1, length(PSTACK) - 1); run = run top }
+                else run = run "-"
+            } else if (top == "O") PSTACK = substr(PSTACK, 1, length(PSTACK) - 1)
+            continue
+        }
+        run = ""
     }
-    STRIPPED_CLOSERS = dropped
-    return t
+    PRUN = run
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured, depth) {
-    depth = 0   # group `(` openers seen so far on the line, not yet closed (#17067)
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured, q) {
+    PSTACK = ""   # ordered kinds (G group / O other) of the `(` still open on the line (#17067)
+    PQUOTE = ""
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4261,16 +4272,18 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # a masked body into a scanned one, never the reverse. `((` is
         # arithmetic, never a subshell opener.
         while (j <= m) {
-            if (toks[j] == "(") { j++; depth++; continue }
+            if (toks[j] == "(") { j++; PSTACK = PSTACK "G"; continue }
             if (toks[j] == "{") { j++; continue }
-            if (toks[j] ~ /^\(/ && toks[j] !~ /^\(\(/) { sub(/^\(/, "", toks[j]); depth++; continue }
+            if (toks[j] ~ /^\(/ && toks[j] !~ /^\(\(/) { sub(/^\(/, "", toks[j]); PSTACK = PSTACK "G"; continue }
             break
         }
         # A group closer ends the last word of a segment, never one mid-segment,
-        # and only closes a group opened above (#17067); a segment that was only
-        # closers has no command word.
-        toks[m] = _strip_group_closer(toks[m], depth)
-        depth -= STRIPPED_CLOSERS
+        # and only a `)` that pops a group `(` opened above (#17067): one that
+        # closes a `$(...)`, `V=(...)`, extglob or `case` pattern is no closer.
+        # A segment that was only closers has no command word.
+        PQUOTE = ""
+        for (q = j; q <= m; q++) _scan_parens(toks[q], q == m)
+        if (j <= m && PRUN ~ /^G+$/) toks[m] = substr(toks[m], 1, length(toks[m]) - length(PRUN))
         if (toks[m] == "") m--
         if (m == 0) continue
         # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
