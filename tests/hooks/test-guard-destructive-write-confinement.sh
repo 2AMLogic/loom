@@ -2632,6 +2632,25 @@ assert_deny "write-confinement (#16846): CWD=linked worktree, 'cat src >>&MAIN/e
     "cat src >>&$_16846_TARGET" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16846): CWD=linked worktree, 'cat src >>& MAIN/evil.sh' (append form, spaced) denies" \
     "cat src >>& $_16846_TARGET" "$WT_LINKED_DIR"
+# zsh 5.9 treats the operand of the combined APPEND `>>&` as a filename even
+# when it is a number or a lone `-` (files named `1`, `2` and `-` appear in the
+# cwd); only `>&` makes those a dup / close. From the main checkout that file
+# lands in the main checkout, so every spelling denies where the `>&` twin
+# allows (the dup controls in (c)).
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src >>&1' (zsh append to a file named 1) denies" \
+    "cat src >>&1" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src >>& 2' (spaced, file named 2) denies" \
+    "cat src >>& 2" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src >>&-' (file named -) denies" \
+    "cat src >>&-" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src 2>>&1' (fd prefix, file named 1) denies" \
+    "cat src 2>>&1" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src>>&1' (glued operator, file named 1) denies" \
+    "cat src>>&1" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src>>& 1' (glued operator, spaced operand) denies" \
+    "cat src>>& 1" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16846): CWD=main checkout, 'cat src >>&-' chained after another redirect denies" \
+    "cat src >/dev/null>>&1" "$WT_REPO_LINKED"
 
 # --- (c) must keep allowing -------------------------------------------------
 # Dup-to-fd and close: the operand is a file descriptor, not a file.
@@ -2661,6 +2680,14 @@ assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'ls >&\"2
     "ls >&\"2\"" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16846 control): CWD=linked worktree, \"ls 2>&'1'\" (quoted digit) allows" \
     "ls 2>&'1'" "$WT_LINKED_DIR"
+# A backslash-quoted descriptor is still a descriptor: shell quote removal
+# makes `2>&\1` the dup `2>&1` (bash 5.2 and zsh 5.9 create no file).
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'ls 2>&\\1' (backslash-quoted digit) allows" \
+    'ls 2>&\1' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'ls >&\\2' (backslash-quoted digit) allows" \
+    'ls >&\2' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16846 control): CWD=main checkout, 'ls >&\\-' (backslash-quoted close) allows" \
+    'ls >&\-' "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'exec 3>&1; ls 2>&3' allows" \
     "exec 3>&1; ls 2>&3" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16846 control): CWD=linked worktree, 'exec 3>&1 1>&2 2>&3; ls' (the fd-swap idiom) allows" \

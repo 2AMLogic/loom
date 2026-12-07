@@ -12024,14 +12024,40 @@ function gtamp_word_end(T, n, from,   q, c, in_s, in_d, esc, SQ, DQ) {
     }
     return n
 }
-# gtamp_judge(cwd, word) -- print the operand of `>&` / `>>&` as a write
-# target unless it names a file descriptor: all digits after resolve_var_q()
-# and quote removal, or exactly `-`, is a dup or a close. An empty word
-# writes nothing either (bash: "ambiguous redirect").
-function gtamp_judge(cwd, word,   r, w) {
+# gtamp_unq(word) -- shell quote removal of one word, to decide whether it
+# names a descriptor: quotes drop; a backslash outside quotes drops and keeps
+# the byte after it (`\1` is `1`); inside double quotes a backslash escapes
+# only `$` `` ` `` `"` `\`; single quotes keep everything. Unbalanced quote:
+# the word unchanged, like strip_cd_quoting().
+function gtamp_unq(word,   n, i, c, d, out, in_s, in_d, SQ, DQ) {
+    SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+    n = length(word); out = ""; in_s = 0; in_d = 0
+    for (i = 1; i <= n; i++) {
+        c = substr(word, i, 1)
+        if (in_s) { if (c == SQ) in_s = 0; else out = out c; continue }
+        if (c == "\\" && i < n) {
+            d = substr(word, i + 1, 1)
+            if (!in_d || d == "$" || d == "`" || d == DQ || d == "\\") { out = out d; i++; continue }
+        }
+        if (c == SQ && !in_d) { in_s = 1; continue }
+        if (c == DQ) { in_d = !in_d; continue }
+        out = out c
+    }
+    if (in_s || in_d) return word
+    return out
+}
+# gtamp_judge(cwd, word, kind) -- print the operand of `>&` / `>>&` as a write
+# target unless it names a file descriptor. kind 1 is `>&`: all digits after
+# resolve_var_q() and shell quote removal (gtamp_unq(): `2>&\1` is the dup
+# `2>&1`), or exactly `-`, is a dup or a close. kind 2 is `>>&`, which is
+# the zsh combined APPEND: there a numeric word or a lone `-` is a FILENAME
+# (zsh 5.9 creates files named `1`, `2` and `-`), so it is a target like any
+# other. An empty word writes nothing either (bash: "ambiguous redirect").
+function gtamp_judge(cwd, word, kind,   r, w) {
     r = resolve_var_q(word)
-    w = strip_cd_quoting(r)
-    if (w == "" || w == "-" || w ~ /^[0-9]+$/) return
+    w = gtamp_unq(r)
+    if (w == "") return
+    if (kind != 2 && (w == "-" || w ~ /^[0-9]+$/)) return
     if (!GT_MARK) print cwd SEP r
 }
 # gtamp_nextok(j) -- the token after j when it can be the operand of an
@@ -12060,7 +12086,9 @@ function emit_tee_operands(cwd, j,   k, op, closed) {
 # gtamp_from(cwd, j, q, gtamp, T, M, n) -- judge the operand of a redirection
 # that starts at byte q of token j (T[] its bytes, M[] the quote-masked
 # parallel, n its length), then the rest of that token (gtamp_rest()).
-#   gtamp = 1  the operator was `>&` / `>>&`: gtamp_judge() decides.
+#   gtamp = 1  the operator was `>&`: gtamp_judge() decides.
+#   gtamp = 2  the operator was `>>&` (zsh append): gtamp_judge() decides, and
+#              a numeric word or `-` is a file there.
 #   gtamp = 0  the operator was `>` / `>>`: the operand is a file.
 #   q > n      the operator ended its token: the operand is the NEXT token.
 # Per-character access is by ARRAY, never substr() (#16267/#16488).
@@ -12086,7 +12114,7 @@ function gtamp_from(cwd, j, q, gtamp, T, M, n,   e, k, s, word) {
         if (T[s] == "(" && s > 1 && T[s - 1] == ">") s--
         if (s + 4 == n && substr(toks[j], s, 5) == ">(tee" && !GT_MARK) emit_tee_operands(cwd, j)
     } else if (gtamp) {
-        gtamp_judge(cwd, word)
+        gtamp_judge(cwd, word, gtamp)
     } else if (!GT_MARK) {
         print cwd SEP resolve_var_q(word)
     }
@@ -12119,7 +12147,7 @@ function gtamp_rest(cwd, j, p, T, M, n,   k, r) {
         } else if (M[p] == ">") {
             r = 1
             while (p + r <= n && M[p + r] == ">") r++
-            if (p + r <= n && M[p + r] == "&") { gtamp_from(cwd, j, p + r + 1, 1, T, M, n); return }
+            if (p + r <= n && M[p + r] == "&") { gtamp_from(cwd, j, p + r + 1, (r == 2 ? 2 : 1), T, M, n); return }
             if (r > 2) { p += r; continue }
             gtamp_from(cwd, j, p + r, 0, T, M, n)
             return
@@ -12138,13 +12166,13 @@ function gtamp_token(cwd, j, q, gtamp,   T, M, n) {
 # operand (gtamp_from() with q past the end does the same from inside a walk).
 # T and M are two distinct arrays here, never one passed twice: the walk that
 # finds a glued operator holds only the MASKED bytes.
-function gtamp_next(cwd, j,   T, M, n, k) {
+function gtamp_next(cwd, j, kind,   T, M, n, k) {
     k = gtamp_nextok(j)
     if (!k) return
     if (GT_MARK) { GT_HOP = k; return }
     n = split(toks[k], T, "")
     split(mtoks[k], M, "")
-    gtamp_from(cwd, k, 1, 1, T, M, n)
+    gtamp_from(cwd, k, 1, kind, T, M, n)
 }
 # judge_gtamp(cwd, j) -- token j STARTS with `>&` / `>>&` (#16846): judge it
 # and return 1. Any other token: return 0, nothing judged.
@@ -12152,15 +12180,15 @@ function gtamp_next(cwd, j,   T, M, n, k) {
 #   starting with `&` is the spaced dup spelling, excluded as ever; a
 #   separate `>(tee` word is left for the `>(tee` arm of emit_redirs().
 #   ATTACHED (`>&file`, `2>&1)`, `{o}>&file`): judged inside the token.
-function judge_gtamp(cwd, j,   mt) {
+function judge_gtamp(cwd, j,   mt, kind) {
     mt = mtoks[j]
     if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&$/) {
-        gtamp_next(cwd, j)
+        gtamp_next(cwd, j, (mt ~ />>&$/ ? 2 : 1))
         return 1
     }
     if (mt ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&[^ \t&(]/) {
         match(mt, /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?>>?&/)
-        gtamp_token(cwd, j, RLENGTH + 1, 1)
+        gtamp_token(cwd, j, RLENGTH + 1, (substr(mt, 1, RLENGTH) ~ />>&$/ ? 2 : 1))
         return 1
     }
     return 0
@@ -12201,8 +12229,8 @@ function emit_glued_gtamp(cwd, j,   mt, n, C, q, r, e, esc) {
         while (q + r <= n && C[q + r] == ">") r++
         if (r > 2 || C[q + r] != "&") { q += r - 1; continue }
         q += r + 1               # q = first byte of the operand
-        if (q > n) { gtamp_next(cwd, j); return }
-        gtamp_token(cwd, j, q, 1)
+        if (q > n) { gtamp_next(cwd, j, (r == 2 ? 2 : 1)); return }
+        gtamp_token(cwd, j, q, (r == 2 ? 2 : 1))
         return
     }
 }
