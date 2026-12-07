@@ -576,10 +576,11 @@ jobs:
     if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
     # Split from `backend-integration-tests` below to eliminate compiling all
     # ~184 separate `loom-daemon/tests/*.rs` integration binaries on every
-    # unit-test leg: `--lib --bins` holds ~90.5% of all tests (22.4k tests in
-    # one lib binary) and compiles in ~2m instead of ~7-8.5m, cutting unit-test
-    # wall time from ~16-17.5m to ~6m across four legs without using a fragile
-    # nextest archive (rejected on 2026-12-01, scratch run 46704173222).
+    # unit-test leg: `--lib --bins` holds ~90.5% of all tests (22.5k tests in
+    # the lib/bin targets) and compiles in ~5.2-5.7m instead of ~7-8.5m,
+    # cutting unit-test wall time from ~16-17.5m to ~9.3-10.9m across four legs
+    # without using a fragile nextest archive (rejected on 2026-12-01, scratch
+    # run 46704173222).
     # `--partition count:k/N` is deterministic -- within each binary, the
     # tests sorted by name go round-robin to the N legs -- so every unit test
     # runs in exactly one leg.
@@ -847,19 +848,25 @@ jobs:
           tool: nextest
       - name: Compile integration tests (no run, partition ${{ matrix.partition }}/${{ strategy.job-total }})
         run: |
-          mapfile -t test_args < <(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")
+          raw_args="$(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")"
+          [[ -n "$raw_args" ]]
+          mapfile -t test_args <<<"$raw_args"
           cargo nextest run --workspace --features loom-daemon/otlp --profile ci "${test_args[@]}" --no-run
       - name: Discover integration tests (nextest list, partition ${{ matrix.partition }}/${{ strategy.job-total }})
         id: discover
         timeout-minutes: 3
         run: |
-          mapfile -t test_args < <(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")
+          raw_args="$(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")"
+          [[ -n "$raw_args" ]]
+          mapfile -t test_args <<<"$raw_args"
           cargo nextest list --workspace --features loom-daemon/otlp --profile ci "${test_args[@]}"
       - name: Run integration tests (process-per-test, partition ${{ matrix.partition }}/${{ strategy.job-total }})
         id: run-tests
         timeout-minutes: 10
         run: |
-          mapfile -t test_args < <(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")
+          raw_args="$(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")"
+          [[ -n "$raw_args" ]]
+          mapfile -t test_args <<<"$raw_args"
           cargo nextest run --workspace --features loom-daemon/otlp --profile ci "${test_args[@]}"
       # The `--ignored` OTLP collector test in dev profile (#16315). Runs on
       # partition 1 where `libloom_daemon` and `loom-daemon` are already built

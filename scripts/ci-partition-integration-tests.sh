@@ -6,8 +6,12 @@
 # on every shard.
 #
 # Usage: scripts/ci-partition-integration-tests.sh <partition> <total>
-# Outputs `--test` and `<target-name>` on alternating lines on stdout
-# (suitable for `mapfile -t test_args < <(...)`).
+# Outputs `--test` and `<target-name>` on alternating lines on stdout.
+# Callers should capture into a variable first so `set -e` observes non-zero
+# exits (unlike process substitution `< <(...)`, which discards exit status):
+#   raw_args="$(scripts/ci-partition-integration-tests.sh "$k" "$n")"
+#   [[ -n "$raw_args" ]]
+#   mapfile -t test_args <<<"$raw_args"
 #
 # Contract:
 #   - Enumerates every workspace target with `"test"` in `kind` and
@@ -26,7 +30,7 @@ fi
 
 partition="$1"
 total="$2"
-if ! [[ "$partition" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || (( total < 1 || partition < 1 || partition > total )); then
+if ! [[ "$partition" =~ ^[1-9][0-9]*$ && "$total" =~ ^[1-9][0-9]*$ ]] || (( partition > total )); then
   echo "ci-partition-integration-tests: invalid partition ${partition}/${total}" >&2
   exit 2
 fi
