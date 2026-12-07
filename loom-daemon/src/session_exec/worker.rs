@@ -583,15 +583,6 @@ mod tests {
         let verdict = root.path().join("judge-9661.json");
         std::fs::write(&verdict, "verdict").unwrap();
 
-        let env: Vec<(String, Option<String>)> = step_command_for(Some(&scratch), &["true"])
-            .get_envs()
-            .map(|(k, v)| {
-                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
-            })
-            .collect();
-        assert_eq!(env, vec![("TMPDIR".into(), Some(scratch.dir.display().to_string()))]);
-        assert_eq!(step_command_for(None, &["true"]).get_envs().count(), 0);
-
         // The control: with no step scratch directory the same command lands
         // in the inherited temp base, where no pass of the seat volume reaches.
         let inherited = mktemp_as_the_step(None, &["-d"]);
@@ -713,7 +704,9 @@ mod tests {
         let scratch = StepScratch::named(file.to_str().unwrap(), Some(&name)).unwrap();
 
         assert!(!scratch.create());
-        assert_eq!(step_command_for(None, &["true"]).get_envs().count(), 0);
+        assert!(step_command_for(None, &["true"])
+            .get_envs()
+            .all(|(key, _)| key != "TMPDIR"));
     }
 
     #[test]

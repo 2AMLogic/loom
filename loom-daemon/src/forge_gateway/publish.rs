@@ -67,29 +67,7 @@ impl Deps for RealDeps {
     fn gh(&self, base: &Path) -> Option<(PathBuf, GhVersion)> {
         let program = crate::gh_invocation::resolver::resolve().program;
         let path = canonical_program(&program)?;
-        // Through the facade, under the (credential-less) base directory as
-        // GH_CONFIG_DIR: a `gh` wrapper that mints a token when the caller
-        // chose none (the workers' App shim) passes straight through.
-        let out = crate::gh_invocation::GhInvocation::new(
-            crate::gh_invocation::Operation::new("gh.version"),
-            crate::gh_invocation::AccessIntent::Read,
-            crate::gh_invocation::GhTarget::None,
-            GH_VERSION_TIMEOUT,
-        )
-        .program(&program)
-        .arg("--version")
-        .gh_config_dir(Some(base))
-        .without_token_env()
-        .gateway_exempt()
-        .execute()
-        .ok()?;
-        let crate::gh_invocation::GhCompletion::Captured(crate::proc_exec::Completion::Exited(out)) =
-            out
-        else {
-            return None;
-        };
-        let v = parse_gh_version(&String::from_utf8_lossy(&out.stdout))?;
-        Some((path, v))
+        Some((path, probe_gh_version(Path::new(&program), base)?))
     }
 
     fn read_key(&self, r: &KeyRef, aws: &super::AwsAccess<'_>) -> Result<String, String> {
@@ -113,23 +91,24 @@ pub(super) fn canonical_program(program: &str) -> Option<PathBuf> {
 /// the host's recorded `gh` path does not exist inside the Linux container)
 /// to prove `gh >= MIN_GH_VERSION` before routing through the gateway.
 #[must_use]
-pub(crate) fn probe_gh_version(gh: &Path, config_dir: Option<&Path>) -> Option<GhVersion> {
-    let mut cmd = std::process::Command::new(gh);
-    cmd.arg("--version")
-        .env(super::NO_UPDATE_NOTIFIER_ENV, "1")
-        .stdin(std::process::Stdio::null());
-    if let Some(dir) = config_dir {
-        cmd.env("GH_CONFIG_DIR", dir);
-    }
-    for key in crate::gh_invocation::TOKEN_ENV_VARS {
-        cmd.env_remove(key);
-    }
-    match crate::proc_exec::run_bounded(cmd, GH_VERSION_TIMEOUT) {
-        Ok(crate::proc_exec::Completion::Exited(out)) if out.status.success() => {
-            parse_gh_version(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => None,
-    }
+pub(crate) fn probe_gh_version(gh: &Path, base: &Path) -> Option<GhVersion> {
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+
+    // The base itself holds no profile. Naming it also keeps the workers'
+    // App wrapper from minting a token for this local probe.
+    let out = GhInvocation::new(
+        Operation::new("gh.version"),
+        AccessIntent::Read,
+        GhTarget::None,
+        GH_VERSION_TIMEOUT,
+    )
+    .program(gh.to_str()?)
+    .arg("--version")
+    .gh_config_dir(Some(base))
+    .without_token_env()
+    .gateway_exempt()
+    .run();
+    parse_gh_version(&String::from_utf8_lossy(&out.ok_output()?.stdout))
 }
 
 /// Whether `base`'s marker names `gh` (canonicalized), or — when the host's
@@ -154,7 +133,7 @@ pub fn gh_marker_matches(base: &Path, gh: &Path) -> bool {
         return true;
     }
     !Path::new(recorded).exists()
-        && probe_gh_version(&canon, Some(base)).is_some_and(|v| v >= MIN_GH_VERSION)
+        && probe_gh_version(&canon, base).is_some_and(|v| v >= MIN_GH_VERSION)
 }
 
 /// Whether `path` is a real (non-symlink) directory owned by a trusted uid

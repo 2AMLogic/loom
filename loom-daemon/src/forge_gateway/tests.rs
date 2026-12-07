@@ -589,21 +589,34 @@ fn a_front_routes_only_when_its_gh_is_the_checked_one() {
 fn gh_marker_cross_os_fallback_verifies_version_only_when_recorded_path_is_absent() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
-    let fake_gh = |name: &str, version: &str| {
+    let fake_gh = |name: &str, version: &str, status: u8| {
         let p = tmp.path().join(name);
-        std::fs::write(&p, format!("#!/bin/sh\necho 'gh version {version} (2026-10-01)'\n"))
-            .unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+test "$#" = 1
+test "$1" = --version
+test "$GH_CONFIG_DIR" -ef "${{0%/*}}"
+test "$GH_NO_UPDATE_NOTIFIER" = 1
+test -z "${{GH_TOKEN+x}}${{GITHUB_TOKEN+x}}${{GH_ENTERPRISE_TOKEN+x}}${{GITHUB_ENTERPRISE_TOKEN+x}}"
+echo 'gh version {version} (2026-10-01)'
+exit {status}
+"#
+        );
+        std::fs::write(&p, script).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
-    let good_gh = fake_gh("gh-good", "2.102.0");
-    let old_gh = fake_gh("gh-old", "2.99.0");
+    let good_gh = fake_gh("gh-good", "2.102.0", 0);
+    let old_gh = fake_gh("gh-old", "2.99.0", 0);
+    let failed_gh = fake_gh("gh-failed", "2.102.0", 1);
     // Host path does not exist in this container: version probe decides.
     std::fs::write(tmp.path().join("gh-ok"), "/nonexistent-host/opt/homebrew/bin/gh").unwrap();
     assert!(publish::gh_marker_matches(tmp.path(), &good_gh));
     assert!(!publish::gh_marker_matches(tmp.path(), &old_gh));
+    assert!(!publish::gh_marker_matches(tmp.path(), &failed_gh));
     // Host path DOES exist: a different binary is still refused even if >= 2.100.0.
-    let existing = fake_gh("gh-recorded", "2.102.0");
+    let existing = fake_gh("gh-recorded", "2.102.0", 0);
     std::fs::write(
         tmp.path().join("gh-ok"),
         std::fs::canonicalize(&existing)

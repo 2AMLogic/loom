@@ -29,7 +29,7 @@ pub(super) fn apply(command: &mut Command) {
     let shim_path = crate::agent_gh::session_path(current_path.as_deref());
     let next_version = || {
         let next = crate::agent_gh::next_gh::resolve()?;
-        let base = gateway_dir.as_deref().map(Path::new);
+        let base = Path::new(gateway_dir.as_deref()?);
         forge_gateway::publish_probe_gh_version(&next, base)
     };
     if let Some(warning) = apply_with(command, shim_path, gateway_dir.as_deref(), next_version) {
