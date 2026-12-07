@@ -39,7 +39,7 @@ If `<number>` is provided (e.g., `/judge 123`), skip "Finding Work" and gate bef
 
 ## Label Workflow
 
-**Skip `loom:frozen` and `loom:operator`** (#11861). Discover work with `loom-daemon pr-queue --role judge` (`$GH_READ` for cached listings, live `gh` for verdict/claim gates).
+**Skip `loom:frozen` and `loom:operator`** (#11861; route human holds per `.loom/docs/label-state-machine.md` → "Routing to a human"). Discover work with `loom-daemon pr-queue --role judge` (`$GH_READ` for cached listings, live `gh` for verdict/claim gates).
 
 **`post-verdict.sh` is the SOLE merge-gating verdict writer — never approve with a bare `gh pr edit --add-label "loom:pr"` or a hand-typed marker (#12136).** Run Verdict-Time CAS Recheck first to capture `$VERDICT_SHA` and pass `--review-started "$REVIEW_STARTED"` + `"${ISSUE_BODY_ARGS[@]}"`:
 

@@ -49,6 +49,13 @@
 #      and dry-run -- while a daemon-titled PR that fails either proof still
 #      gets none.
 #
+#   8. (#17282) runs a removed generated skill through the classifier, paired
+#      faithful/refused fixtures: retire_agent_skills() derives the retirement
+#      (installed minus shipped, proven by the marker in the file), and
+#      .loom-retired.list carries no entry for it (#16670), so the classifier
+#      mirrors that predicate. A PR whose removal the release's own dry-run
+#      names is then waived end to end; a hand-deleted consumer skill is not.
+#
 # Usage: ./.loom/scripts/tests/test-resync-pr-upstream-defects.sh
 
 set -uo pipefail
@@ -431,6 +438,118 @@ done
 resync_pr_title; assert_eq 1 "$?" "no title at all -> not a resync PR (fail closed)"
 
 # =====================================================================
+# 1d. A removed generated skill: derived, not listed (#17282)
+# =====================================================================
+# retire_agent_skills() (#12507) deletes an installed
+# .agents/skills/loom-<name>/SKILL.md that carries the marker once the release
+# stops shipping the skill, and defaults/.loom-retired.list carries no entry
+# for it (#16670): ownership is proven by the marker in the file, so the set is
+# derived, installed minus shipped. The `removed)` arm knew only the list, so
+# a faithful resync PR crossing a role retirement read RESYNC_PR_SCOPE=dirty.
+# The classifier mirrors the installer's predicate, and reads the marker where
+# the installer did: in the copy at the diff base.
+echo "removed generated skill (#17282)"
+MARKER="$(sed -n 's/^AGENT_SKILL_MARKER="\(.*\)"$/\1/p' "$RESYNC")"
+[[ -n "$MARKER" ]] || { echo "FATAL: could not read AGENT_SKILL_MARKER from $RESYNC" >&2; exit 1; }
+assert_contains "$SHARED_FN" "$MARKER" "the classifier keys on the installer's own ownership marker"
+
+# The release: a marker-carrying generated skill, no list entry for a retired
+# one, and one skill it ships as a directory without a SKILL.md.
+REL7="$WORKDIR/release7"
+cp -a "$REL" "$REL7"
+printf -- '---\nname: loom-judge\n---\n%s\njudge skill\n' "$MARKER" > "$REL7/defaults/.agents/skills/loom-judge/SKILL.md"
+mkdir -p "$REL7/defaults/.agents/skills/loom-dir"
+printf 'readme\n' > "$REL7/defaults/.agents/skills/loom-dir/README.md"
+assert_eq "" "$(grep -n 'skills' "$REL7/defaults/.loom-retired.list")" "fixture: the retired list names no skill (#16670)"
+
+# The consumer, one release behind: a skill the release retires (loom-old),
+# one it still ships (loom-judge), one it ships as a bare directory (loom-dir),
+# a consumer-authored and a detached one (no marker: the installer never
+# removes those), and a symlinked skill directory (#16390). The PR head is
+# the installer's own retirement: the file gone, and the emptied directory.
+CS="$WORKDIR/c-skill"; HS="$WORKDIR/p-skill"
+mkdir -p "$CS/.agents/skills/loom-old" "$CS/.agents/skills/loom-judge" "$CS/.agents/skills/loom-dir" \
+         "$CS/.agents/skills/loom-mine" "$CS/.agents/skills/loom-detached" "$CS/.agents/skills/elsewhere"
+for n in loom-old loom-judge loom-dir; do
+    printf -- '---\nname: %s\n---\n%s\nskill\n' "$n" "$MARKER" > "$CS/.agents/skills/$n/SKILL.md"
+done
+printf -- '---\nname: elsewhere\n---\n%s\nskill\n' "$MARKER" > "$CS/.agents/skills/elsewhere/SKILL.md"
+printf 'mine\n' > "$CS/.agents/skills/loom-mine/SKILL.md"
+printf 'detached\n' > "$CS/.agents/skills/loom-detached/SKILL.md"
+ln -s elsewhere "$CS/.agents/skills/loom-linked"
+git -C "$CS" init -q -b main
+git -C "$CS" add -A >/dev/null 2>&1
+git -C "$CS" commit -qm "chore: install Loom v0.0.0" >/dev/null 2>&1
+git -C "$CS" worktree add -q --detach "$HS" main
+git -C "$HS" rm -rq .agents/skills/loom-old
+git -C "$HS" commit -qm "$T_VERSIONLESS" >/dev/null 2>&1
+SBASE="$(git -C "$HS" rev-parse main)"
+# sk <tsv> [<base> [<release>]] -- the shipped classifier over <tsv>, read from
+# the PR head; the base defaults to the fixture's, and an explicit empty one is
+# passed through.
+sk() { printf '%s\n' "$1" | resync_pr_scope "${3:-$REL7}" "$HS" "${2-$SBASE}"; }
+# sk_cls <tsv> <path> [<base> [<release>]] -- the class the classifier gave <path>.
+sk_cls() { cls_of "$(sk "$1" "${3-$SBASE}" "${4:-$REL7}")" "$2"; }
+OLD='.agents/skills/loom-old/SKILL.md'; RM_OLD=$'removed\t'"$OLD"
+OUT="$(sk "$CLEAN"$'\nremoved\t'"$OLD")"
+assert_eq PAYLOAD "$(cls_of "$OUT" "$OLD")" "a removed generated skill the release no longer ships, marker at the diff base -> PAYLOAD (derived, not listed)"
+assert_eq clean "$(last "$OUT")" "and a faithful diff with that removal is clean"
+
+# One removal the installer does not make, each against the fixture: the
+# exception is the installer's whole predicate or none of it.
+NOT_RETIRE=(
+    $'removed\t.agents/skills/loom-judge/SKILL.md'       # the release still ships it
+    $'removed\t.agents/skills/loom-dir/SKILL.md'          # the release ships the directory, without a SKILL.md
+    $'removed\t.agents/skills/loom-mine/SKILL.md'         # consumer-authored: no marker at the base
+    $'removed\t.agents/skills/loom-detached/SKILL.md'     # a generated one detached from generation: no marker
+    $'removed\t.agents/skills/loom-linked/SKILL.md'       # a symlinked skill directory (#16390): the installer steps over it
+    $'removed\t.agents/skills/repo/SKILL.md'              # not loom-*
+    $'removed\t.agents/skills/elsewhere/SKILL.md'         # not loom-*, though it carries the marker at the base
+    $'removed\t.agents/skills/loom-old/OTHER.md'          # not SKILL.md
+    $'removed\t.agents/skills/loom-old/sub/SKILL.md'      # not directly under the skill directory
+    $'modified\t.agents/skills/loom-old/SKILL.md'         # the exception is for a removal only
+)
+for tsv in "${NOT_RETIRE[@]}"; do
+    p="${tsv#*$'\t'}"
+    OUT="$(sk "$tsv")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$p")" "$(printf '%s' "$tsv" | tr '\t' ' ') -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "and it makes the diff dirty"
+done
+
+# Fail closed on a diff base it cannot read.
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "")" "no diff base given -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "${SBASE:0:12}")" "an abbreviated diff base -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "$(printf '0%.0s' {1..40})")" "a diff base the checkout does not have -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "--help")" "an option-shaped diff base -> OFF_SURFACE"
+
+# Fail closed on a release that removes nothing: retire_agent_skills() does
+# nothing unless the source set holds a marker-carrying skill (#12507), and is
+# never reached without the surface.
+REL7_NOMARKER="$WORKDIR/release7-nomarker"; cp -a "$REL7" "$REL7_NOMARKER"
+printf 'judge skill\n' > "$REL7_NOMARKER/defaults/.agents/skills/loom-judge/SKILL.md"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "$SBASE" "$REL7_NOMARKER")" "a release with no marker-carrying skill -> OFF_SURFACE"
+REL7_NOSKILLS="$WORKDIR/release7-noskills"; cp -a "$REL7" "$REL7_NOSKILLS"
+rm -rf "$REL7_NOSKILLS/defaults/.agents/skills"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "$SBASE" "$REL7_NOSKILLS")" "a release without defaults/.agents/skills -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "$SBASE" "$WORKDIR/no-such-release")" "an unreadable release tree -> OFF_SURFACE"
+
+# A pin is the repo's declaration, in either spelling the installer reads:
+# retire_agent_skills() asks is_ignored("agents-skills/<name>/SKILL.md").
+mkdir -p "$HS/.loom"
+for pin in 'agents-skills/loom-old/SKILL.md' './agents-skills/loom-old/SKILL.md'; do
+    printf '%s\n' "$pin" > "$HS/.loom/resync-ignore"
+    OUT="$(sk "$RM_OLD")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$OLD")" "a pin ($pin) on the retired skill -> not PAYLOAD"
+    assert_eq dirty "$(last "$OUT")" "and the diff is dirty"
+done
+printf '.agents/skills/loom-old/SKILL.md\n' > "$HS/.loom/resync-ignore"
+assert_eq REPO_OWNED "$(sk_cls "$RM_OLD" "$OLD")" "a repo-relative pin on the retired skill -> REPO_OWNED"
+printf 'docs/d.md\n' > "$HS/.loom/resync-ignore"
+assert_eq PAYLOAD "$(sk_cls "$RM_OLD" "$OLD")" "a pin on a file the diff does not touch leaves the removal PAYLOAD"
+rm -f "$HS/.loom/resync-ignore"
+assert_eq "" "$(git -C "$HS" status --short)" "the proof leaves the PR head checkout untouched"
+
+# =====================================================================
 # 2. The two role copies, and the two skill twins, are the same code
 # =====================================================================
 echo "mirrors"
@@ -545,6 +664,7 @@ for needle in 'RESYNC_PR_SCOPE=clean' 'repo-owned-files.md' '2AMLogic/loom' \
               'no linked issue: intentional' '--reviews-reconciled' '--overrules-prior' \
               'doctor-handback' 'disputed' 'Do not route it to the operator' 'never pin the file' \
               'would prune manifest entry' 'ensure_project_hook_wiring' 'DIFF_BASE' \
+              'retire_agent_skills' 'loom-managed-skill' \
               'An added, removed or renamed settings file never qualifies'; do
     assert_contains "$SEC" "$needle" "resync-pr-upstream-defects.md: $needle"
     assert_contains "$SSEC" "$needle" "shared skill twin: $needle"
@@ -772,15 +892,15 @@ pr_fixture() {
     git -C "$p" add -A >/dev/null 2>&1
     git -C "$p" commit -qm "$2" >/dev/null 2>&1
 }
-# decide <label> <title> <pr-worktree> -- waived, or blocking: <condition>.
+# decide <label> <title> <pr-worktree> [<release>] -- waived, or blocking: <condition>.
 decide() {
     local out rc=0
     resync_pr_title "$2" || { echo "blocking: title"; return; }
     out="$(git -C "$3" diff --name-status main..HEAD \
             | awk -F'\t' '{ s = "changed"; if ($1 == "A") s = "added"; if ($1 == "M") s = "modified"; if ($1 == "D") s = "removed"; print s "\t" $2 }' \
-            | resync_pr_scope "$REL5" "$3" "$(git -C "$3" rev-parse main)")"
+            | resync_pr_scope "${4:-$REL5}" "$3" "$(git -C "$3" rev-parse main)")"
     [[ "$(last "$out")" == clean ]] || { echo "blocking: scope"; return; }
-    ( cd "$3" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg6-$1" --source "$REL5" ) >/dev/null 2>&1 || rc=$?
+    ( cd "$3" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg6-$1" --source "${4:-$REL5}" ) >/dev/null 2>&1 || rc=$?
     [[ "$rc" -eq 0 ]] && echo waived || echo "blocking: bytes"
 }
 pr_fixture versionless "$T_VERSIONLESS"
@@ -809,6 +929,69 @@ assert_contains "$OUT_BYTES" "would update scripts/tool.sh" "and it is the byte 
 # not loaded, however faithful the diff.
 pr_fixture other 'feat: resync installed Loom to v9.9.9'
 assert_eq "blocking: title" "$(decide other 'feat: resync installed Loom to v9.9.9' "$WORKDIR/p-other")" "a faithful resync diff under a non-resync title does not load the rule"
+
+# =====================================================================
+# 8. A faithful PR that retires a generated skill is waived (#17282)
+# =====================================================================
+# The case the issue reports: a consumer one release behind holds a skill the
+# release retires, and its resync PR removes that skill -- a removal the
+# retired list does not name -- beside the copied files. Until the classifier
+# mirrored retire_agent_skills() that one line read OFF_SURFACE and the PR was
+# blocked, with nothing for a consumer to fix. The fixture is proven to be the
+# installer's work before it is decided: the release's own dry-run, run at the
+# base, names the removal with its own verb. Then the table's first row
+# decides as in part 6, against the release the PR resyncs to.
+echo "retired skill PR (#17282)"
+REL8="$WORKDIR/release8"
+mkdir -p "$REL8/defaults/.agents/skills/loom-judge"
+cp -a "$REL5/defaults/hooks" "$REL5/defaults/scripts" "$REL8/defaults/"
+printf -- '---\nname: loom-judge\n---\n%s\njudge skill\n' "$MARKER" > "$REL8/defaults/.agents/skills/loom-judge/SKILL.md"
+# skill_fixture <name> -- the consumer c-<name>, one release behind $REL8 and
+# holding the skill it retires (loom-old, marker-carrying) and a stale copy of
+# the one it ships; with <name> `mine`, a consumer-authored skill as well. The
+# PR head p-<name> brings the copied files up to the release and removes
+# loom-old -- and, with `mine`, the consumer's skill by hand.
+skill_fixture() {
+    local c="$WORKDIR/c-$1" p="$WORKDIR/p-$1"
+    mkdir -p "$c/.loom/hooks" "$c/.loom/scripts" "$c/.agents/skills/loom-old" "$c/.agents/skills/loom-judge"
+    git -C "$c" init -q -b main
+    printf 'old\n' > "$c/.loom/hooks/guard.sh"
+    printf 'old\n' > "$c/.loom/scripts/tool.sh"
+    printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "installed_files": []\n}\n' \
+        > "$c/.loom/install-metadata.json"
+    printf -- '---\nname: loom-old\n---\n%s\nold skill\n' "$MARKER" > "$c/.agents/skills/loom-old/SKILL.md"
+    printf -- '---\nname: loom-judge\n---\n%s\nold judge skill\n' "$MARKER" > "$c/.agents/skills/loom-judge/SKILL.md"
+    if [[ "$1" == mine ]]; then
+        mkdir -p "$c/.agents/skills/loom-mine"
+        printf 'mine\n' > "$c/.agents/skills/loom-mine/SKILL.md"
+    fi
+    git -C "$c" add -A >/dev/null 2>&1
+    git -C "$c" commit -qm "chore: install Loom v0.0.0" >/dev/null 2>&1
+    git -C "$c" worktree add -q --detach "$p" main
+    cp "$REL8/defaults/hooks/guard.sh" "$p/.loom/hooks/guard.sh"
+    cp "$REL8/defaults/scripts/tool.sh" "$p/.loom/scripts/tool.sh"
+    cp "$REL8/defaults/.agents/skills/loom-judge/SKILL.md" "$p/.agents/skills/loom-judge/SKILL.md"
+    git -C "$p" rm -rq .agents/skills/loom-old
+    [[ "$1" == mine ]] && git -C "$p" rm -rq .agents/skills/loom-mine
+    git -C "$p" add -A >/dev/null 2>&1
+    git -C "$p" commit -qm "$T_DAEMON" >/dev/null 2>&1
+}
+
+skill_fixture faithful
+OUT_BASE="$(cd "$WORKDIR/c-faithful" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg8-base" --source "$REL8" 2>&1)"
+assert_contains "$OUT_BASE" "would remove agents-skills/loom-old/SKILL.md" "fixture: the release's own dry-run at the base retires the skill"
+assert_eq waived "$(decide faithful "$T_DAEMON" "$WORKDIR/p-faithful" "$REL8")" "a faithful PR that retires a generated skill -> waived (the daemon's title, the issue's case)"
+
+# The bytes proof alone cannot tell that removal from a deletion of the repo's
+# own: a hand-deleted consumer skill leaves nothing for the dry-run to report.
+# The scope proof can: the installer never removes a skill without the marker.
+skill_fixture mine
+OUT_BASE="$(cd "$WORKDIR/c-mine" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg8-mine" --source "$REL8" 2>&1)"
+assert_contains "$OUT_BASE" "would remove agents-skills/loom-old/SKILL.md" "fixture: the release retires the marker-carrying skill here too"
+assert_not_contains "$OUT_BASE" "would remove agents-skills/loom-mine" "and never the consumer-authored one"
+( cd "$WORKDIR/p-mine" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg8-minehead" --source "$REL8" ) >/dev/null 2>&1; RC_MINE=$?
+assert_eq 0 "$RC_MINE" "at that head the dry-run exits 0: the bytes proof alone would wave a hand-deleted consumer skill through"
+assert_eq "blocking: scope" "$(decide mine "$T_DAEMON" "$WORKDIR/p-mine" "$REL8")" "so the scope proof is what blocks it (RESYNC_PR_SCOPE=dirty)"
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"

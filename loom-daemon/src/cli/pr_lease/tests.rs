@@ -1842,8 +1842,12 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
                // completion write's own fence is the sixth (#16621).
         ),
         (
-            "judge.md",
-            include_str!("../../../../defaults/.claude/commands/loom/judge.md"),
+            "judge.md + judge-rebase.md",
+            concat!(
+                include_str!("../../../../defaults/.claude/commands/loom/judge.md"),
+                "\n",
+                include_str!("../../../../defaults/.claude/commands/loom/judge-rebase.md"),
+            ),
             7, // the BEHIND push and its fence are gone (#12063 D6)
         ),
         (
@@ -1853,8 +1857,14 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
                // completion write's own fence is the sixth (#16621).
         ),
         (
-            "loom-judge/SKILL.md",
-            include_str!("../../../../defaults/.agents/skills/loom-judge/SKILL.md"),
+            "loom-judge/SKILL.md + references/judge-rebase.md",
+            concat!(
+                include_str!("../../../../defaults/.agents/skills/loom-judge/SKILL.md"),
+                "\n",
+                include_str!(
+                    "../../../../defaults/.agents/skills/loom-judge/references/judge-rebase.md"
+                ),
+            ),
             7, // the BEHIND push and its fence are gone (#12063 D6)
         ),
     ];

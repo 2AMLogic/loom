@@ -55,7 +55,7 @@ fn guarded_paths(rel: &str, text: &str) -> usize {
 fn all_paths_call_the_guard_before_the_force_push() {
     for (rel, expected) in [
         // 2: the BEHIND path no longer updates the branch at all (#12063 D6).
-        ("defaults/.claude/commands/loom/judge.md", 2),
+        ("defaults/.claude/commands/loom/judge-rebase.md", 2),
         // 2, not 3: the unlabeled-queue block no longer pushes itself; it defers to
         // "PR Has Merge Conflicts" (#10771), so it has no gate-then-push path of its own.
         ("defaults/.claude/commands/loom/doctor.md", 2),
@@ -69,9 +69,14 @@ fn all_paths_call_the_guard_before_the_force_push() {
 
 #[test]
 fn judge_no_longer_carries_its_own_empty_diff_predicate() {
-    let judge = shipped("defaults/.claude/commands/loom/judge.md");
-    assert!(!judge.contains("PRE_REBASE_AHEAD"));
-    assert!(!judge.contains("git diff --quiet origin/main HEAD"));
+    for rel in [
+        "defaults/.claude/commands/loom/judge.md",
+        "defaults/.claude/commands/loom/judge-rebase.md",
+    ] {
+        let judge = shipped(rel);
+        assert!(!judge.contains("PRE_REBASE_AHEAD"));
+        assert!(!judge.contains("git diff --quiet origin/main HEAD"));
+    }
 }
 
 /// An unanswered guard must be loud at every prompt call site: a daemon that
@@ -79,7 +84,7 @@ fn judge_no_longer_carries_its_own_empty_diff_predicate() {
 #[test]
 fn every_prompt_call_site_warns_when_the_guard_gives_no_answer() {
     for (rel, base, expected) in [
-        ("defaults/.claude/commands/loom/judge.md", "origin/main", 2),
+        ("defaults/.claude/commands/loom/judge-rebase.md", "origin/main", 2),
         // A fork checkout has no `@{push}` or `origin/<branch>`: the Doctor names
         // the head its push replaces, or the guard cannot answer there.
         (

@@ -45,7 +45,7 @@ No number: use "Finding Work" below.
 
 - `loom:triage` → `loom:curated` (only via `loom-daemon curation-complete`, never a direct `loom:curated` label write).
 - **Who promotes `loom:curated` → `loom:issue`**: human maintainers or **Champion** (`.claude/commands/loom/champion-issue-promo.md`). Curator never adds `loom:issue`.
-- **Skip `loom:frozen` and `loom:operator`** (except `loom:decision-malformed` bounces; see [`curator-dependencies.md`](curator-dependencies.md)).
+- **Skip `loom:frozen` and `loom:operator`** (except `loom:decision-malformed` bounces; see [`curator-dependencies.md`](curator-dependencies.md) and `.loom/docs/label-state-machine.md` → "Routing to a human").
 - **Landed-routed issues** (`loom:triage` + `loom:building` / closed PR): verify on `origin/main` and close or rescope; never mark "already curated" ([`curator-finding-work.md`](curator-finding-work.md)).
 
 ## Finding & Claiming Work

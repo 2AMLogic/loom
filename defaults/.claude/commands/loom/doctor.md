@@ -36,8 +36,8 @@ If `<number>` is provided (e.g., `/loom:doctor 123`), fix that PR directly and s
    ```
 3. **Verify worktree** via `./.loom/scripts/pr-worktree.sh <number>` after checking occupied-worktree yield ([`doctor-worktree.md`](doctor-worktree.md)).
 4. **Assess CI & feedback** (`loom-daemon forge wait-checks <number> --timeout 20` + review comments/inline threads).
-5. **Fix ALL issues systematically**, verify locally, run `.loom/docs/commit-signoff.md` DCO handoff (`DCO_GATE=operator` → operator handoff; `DCO_GATE=proceed` → continue, including Gitea; command error → retry or report the error).
-6. **Pre-push recheck & push** (Steps 9–10): run `Pin the lease` below before pushing.
+5. **Fix ALL issues systematically**, verify locally, run `.loom/docs/commit-signoff.md` DCO handoff (`DCO_GATE=operator` → operator handoff per `.loom/docs/label-state-machine.md` → "Routing to a human"; `DCO_GATE=proceed` → continue, including Gitea; command error → retry or report the error).
+9. **Commit and push**: Never write a skip-CI marker in a commit or PR title or body (#11389). Run "Pin the lease" below to update from the PR's verified base (#7668) and push (#9487); on a conflict resolve in place (`git add`, then `git commit --no-edit` or `git rebase --continue`) instead of jumping to "PR Has Merge Conflicts" mid-rebase.
 10. **Verify CI remotely**: after push, `loom-daemon forge wait-checks <number> --timeout 20` (GREEN means checks passed, NONE means no checks ran). Not green and not RED (pending, head moved, unknown required contexts): do not wait; hand back to Judge in step 11 and report CI as pending (see "CRITICAL: Never End Your Turn on a Background CI Monitor", path 1). RED: CI Assessment. Only an invocation that explicitly requires the settled result uses the bounded foreground wait (path 2).
 11. **Signal completion and unclaim**: run the completion block in "Verdict-Time CAS Recheck" below.
 
@@ -63,20 +63,31 @@ gh pr edit $N --remove-label "loom:treating" &&
 gh pr edit $N --add-label "loom:treating"
 ```
 
+### Verify the pin — after setup, BEFORE any edit or rewrite (#9487)
+
+Verify once before any amend or rebase drops the pin from `HEAD`'s history; the push block reuses `PUSH_LEASE_OK`:
+
+```bash
+PUSH_LEASE_SHA="${PUSH_LEASE_SHA:-$CLAIM_HEAD_SHA}"
+git merge-base --is-ancestor "$PUSH_LEASE_SHA" HEAD || { echo "Pin not in HEAD: STOP." >&2; exit 1; }
+PUSH_LEASE_OK=$PUSH_LEASE_SHA
+```
+
 ### Pin the lease — a bare `--force-with-lease` is unsafe here (#9487)
 
-Verify the pin first ([`doctor-reference.md`](doctor-reference.md#pre-push-head-sha-recheck-step-9)). Default is merge mode (#10771) unless `branch-update strategy` answers `rebase` (`defaults/docs/push-lease-pinning.md`). Run [`doctor-resync-gate.md`](doctor-resync-gate.md) before `version-check-gate.sh` on resync PRs; never hand-bump `VERSION` (#7743, #7341 `bef3e07a`).
+Recheck head SHA first ([`doctor-reference.md`](doctor-reference.md#pre-push-head-sha-recheck-step-9)). Default is merge mode (#10771) unless `branch-update strategy` answers `rebase` (`defaults/docs/push-lease-pinning.md`). Run [`doctor-resync-gate.md`](doctor-resync-gate.md) before `version-check-gate.sh` on resync PRs; never hand-bump `VERSION` (#7743, #7341 `bef3e07a`).
 
 ```bash
 BRANCH=$(git branch --show-current)
 BRANCH_UPDATE=$(loom-daemon branch-update strategy) || BRANCH_UPDATE=merge  # #10771; unknown = merge
-PUSH_LEASE_SHA="${PUSH_LEASE_SHA:-${CLAIM_HEAD_SHA:?}}"
-[ "${PUSH_LEASE_OK:-}" = "$PUSH_LEASE_SHA" ] || { git merge-base --is-ancestor "$PUSH_LEASE_SHA" HEAD && PUSH_LEASE_OK=$PUSH_LEASE_SHA; } || { echo "Pin not in HEAD: STOP." >&2; exit 1; }
+PUSH_LEASE_SHA="${PUSH_LEASE_SHA:-$CLAIM_HEAD_SHA}"
+[ -n "$PUSH_LEASE_SHA" ] || { echo "No pin: STOP. Do not push or re-read the head." >&2; exit 1; }
+[ "${PUSH_LEASE_OK:-}" = "$PUSH_LEASE_SHA" ] || { echo "Pin unverified: STOP." >&2; exit 1; }
 PR_FIELDS=number,state,headRefName,headRefOid,baseRefName,baseRefOid,url,headRepository
 PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOid, ((.url | split("/")[2]) + "/" + (.headRepository.nameWithOwner // ""))] | @tsv'
 PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA PR_HEAD_REPO <<< "$PR_SNAPSHOT" || exit 1
-[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base changed. Stop and recheck." >&2; exit 1; }
+[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
 if [ "$(printf '%s' "$PR_HEAD_REPO" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${PR_REPO:?}" | tr '[:upper:]' '[:lower:]')" ]; then
   PUSH_URL=$(git remote get-url --push origin) || exit 1
 else
@@ -177,6 +188,7 @@ If the required-context lookup fails, `wait-checks` leaves the result *unknown*,
 Repair against the PR's base (predecessor branch if stacked, preserving `loom:sequenced`). Run [`doctor-resync-gate.md`](doctor-resync-gate.md) before `version-check-gate.sh` on resync PRs, then hand back via Step 11 (`forge doctor-handback`; label rules in [`doctor-reference.md`](doctor-reference.md#which-labels-to-touch-after-a-conflict-only-fix)):
 
 ```bash
+# Mid-rebase, check passed pre-rebase (step 9)? Skip to `git rebase --continue`.
 BRANCH=$(git branch --show-current)
 BRANCH_UPDATE=$(loom-daemon branch-update strategy) || BRANCH_UPDATE=merge  # #10771; unknown = merge
 PUSH_LEASE_SHA="${PUSH_LEASE_SHA:-${CLAIM_HEAD_SHA:?}}"
@@ -185,7 +197,7 @@ PR_FIELDS=number,state,headRefName,headRefOid,baseRefName,baseRefOid,url,headRep
 PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOid, ((.url | split("/")[2]) + "/" + (.headRepository.nameWithOwner // ""))] | @tsv'
 PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA PR_HEAD_REPO <<< "$PR_SNAPSHOT" || exit 1
-[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base changed. Stop and recheck." >&2; exit 1; }
+[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
 if [ "$(printf '%s' "$PR_HEAD_REPO" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${PR_REPO:?}" | tr '[:upper:]' '[:lower:]')" ]; then
   PUSH_URL=$(git remote get-url --push origin) || exit 1
 else
