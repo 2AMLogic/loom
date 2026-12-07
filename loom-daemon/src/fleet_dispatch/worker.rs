@@ -67,13 +67,12 @@
 //! ([`crate::tokens_pool::fleet_probe`]) — absent on an old captain or an
 //! unreachable one, where the worker keeps its own evidence untouched.
 //!
-//! A repo whose live set has not been refreshed for [`live_stale_after`]
-//! (its workspace was deregistered and its reaper aborted, so neither its
-//! next tick nor its steps' ends will come) leaves the table on the next
-//! tick of any other repo, and its grants are released `failed`. Without
-//! that, every later heartbeat would renew its steps and the captain would
-//! keep their items `held` fleet-wide until this daemon restarts: the
-//! captain's TTL backstop (spec §5.4, §6) only fires on rows nobody renews.
+//! If a repo's reaper stops refreshing its live set for longer than
+//! [`live_stale_after`], the next tick of any other repo drops it from the
+//! heartbeat and releases its grants as `failed`. Otherwise each heartbeat
+//! would renew those steps and keep their items `held` until the daemon
+//! restarts. The captain's TTL backstop (spec §5.4, §6) only fires on rows
+//! nobody renews.
 //!
 //! The heartbeat also carries this host's live Codex account holds upward,
 //! and merges the fleet's back into `account-health.json` under a
@@ -262,7 +261,7 @@ struct Assigned {
     root: PathBuf,
     grant: Grant,
     /// When the step was noted spawned: ages out a grant whose repo never
-    /// recorded a live set (deregistered before its first reaper tick).
+    /// recorded a live set (for example, if its reaper never ticked).
     since: Instant,
 }
 
@@ -923,7 +922,7 @@ fn prune_stale(state: &mut State, now: Instant) -> Vec<Grant> {
     for root in &dropped {
         state.live_by_root.remove(root);
         log::warn!(
-            "fleet_dispatch: {} has not refreshed its live steps for over {}s (its workspace was deregistered?); dropping them from the heartbeat and releasing their grants",
+            "fleet_dispatch: {} has not refreshed its live steps for over {}s. Dropping them from the heartbeat and releasing their grants",
             root.display(),
             stale_after.as_secs()
         );

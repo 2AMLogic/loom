@@ -94,6 +94,9 @@ pub struct InitReport {
     /// sweep left alone because the repo declared them repo-owned by pinning
     /// them in `.loom/resync-ignore` (issue #5971).
     pub preserved_repo_owned: Vec<String>,
+    /// Pinned payload files whose installed bytes differed from the shipped
+    /// content written on reinstall (issue #16917).
+    pub discarded_pin_edits: Vec<String>,
     /// Files inside a managed `.loom/` directory that the reinstall clean
     /// sweep left alone because nothing attributes them to Loom: the current
     /// `defaults/` tree does not ship them and the previous install's
@@ -434,7 +437,17 @@ fn install_payload_files(
     is_reinstall: bool,
     report: &mut InitReport,
 ) -> Result<(), String> {
-    copy_single_file(defaults, loom_path, ".loom-README.md", ".loom/README.md", report)?;
+    // Read ownership evidence before writing any payload. The metadata stub
+    // written later has an empty `installed_files` list.
+    let ownership = OwnershipBoundary::load(workspace);
+    copy_single_file(
+        defaults,
+        loom_path,
+        ".loom-README.md",
+        ".loom/README.md",
+        &ownership,
+        report,
+    )?;
 
     // `.loom/pricing.json` (#8177): the model rate card
     // `activity::pricing_card` loads at runtime, so a vendor price change can
@@ -450,13 +463,14 @@ fn install_payload_files(
     // A repo that somehow ends up without it is not broken: loom-daemon falls
     // back to the rate card compiled into the binary and logs the fallback at
     // warn level.
-    copy_single_file(defaults, loom_path, "pricing.json", ".loom/pricing.json", report)?;
-
-    // Ownership evidence for the reinstall clean sweep (issue #5971). Read
-    // BEFORE any sync, because `write_install_metadata` below overwrites
-    // `.loom/install-metadata.json` with a stub whose `installed_files` is
-    // empty — reading it later would discard the previous install's record.
-    let ownership = OwnershipBoundary::load(workspace);
+    copy_single_file(
+        defaults,
+        loom_path,
+        "pricing.json",
+        ".loom/pricing.json",
+        &ownership,
+        report,
+    )?;
 
     // Sync managed directories (clean stale Loom-owned files on reinstall,
     // then copy fresh; repo-owned content is preserved and reported)
@@ -531,6 +545,7 @@ fn copy_single_file(
     loom_path: &Path,
     src_name: &str,
     report_name: &str,
+    ownership: &OwnershipBoundary,
     report: &mut InitReport,
 ) -> Result<(), String> {
     let src = defaults.join(src_name);
@@ -539,7 +554,11 @@ fn copy_single_file(
     let dst = loom_path.join(dst_name);
     if src.exists() {
         let existed = dst.exists();
+        let discarded_pin_edit = ownership.discarded_pin_edit(report_name, &dst, &src);
         fs::copy(&src, &dst).map_err(|e| format!("Failed to copy {src_name}: {e}"))?;
+        if discarded_pin_edit {
+            report.discarded_pin_edits.push(report_name.to_string());
+        }
         if existed {
             report.updated.push(report_name.to_string());
         } else {
@@ -1181,7 +1200,7 @@ fn sync_loom_payload_tree_with(
             sync_managed_dir(&src_root, loom_path, &name, is_reinstall, ownership, report)?;
         } else if !scaffolded.contains(&name.as_str()) {
             let rel = format!(".loom/{name}");
-            copy_single_file(defaults, loom_path, &rel, &rel, report)?;
+            copy_single_file(defaults, loom_path, &rel, &rel, ownership, report)?;
         }
     }
 

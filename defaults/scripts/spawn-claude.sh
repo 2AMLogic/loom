@@ -84,6 +84,20 @@
 #                          `default` emit nothing; any other value is ignored
 #                          with one warning. Empty = unset. An existing
 #                          `--settings` is merged (inline JSON + jq) or wins.
+#   CLAUDE_CODE_PROMPT_CACHE_TTL  Prompt-cache TTL for headless `-p`/`--print`
+#                          sessions (defaults to `5m` instead of subscription
+#                          1h, cutting ephemeral intra-session cache-write cost
+#                          by 37.5%; issue #17085). An explicit caller value
+#                          (e.g. `1h`) is preserved. Interactive launches are
+#                          untouched.
+#   CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL  Subagent prompt-cache TTL for
+#                          headless `-p`/`--print` sessions (defaults to `5m`;
+#                          explicit caller value preserved).
+#   LOOM_CLAUDE_EXCLUDE_DYNAMIC_SYSTEM_PROMPT  Set `0`/`false`/`no`/`off` to
+#                          suppress `--exclude-dynamic-system-prompt-sections`
+#                          on headless `-p`/`--print` launches (default `1`:
+#                          appended only when `claude --help` advertises the
+#                          flag and no `--system-prompt*` flag is passed).
 #   LOOM_SWEEP_NICENESS    Scheduling niceness applied to this process (and
 #                          everything it execs/forks — claude, claude-wrapper,
 #                          cargo, rustc, test binaries) via a `nice -n N exec`
@@ -230,13 +244,25 @@ log_info() { echo -e "${BLUE}[$(date -u '+%Y-%m-%dT%H:%M:%SZ')]${NC} $*" >&2; }
 log_warn() { echo -e "${YELLOW}[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] WARN${NC} $*" >&2; }
 log_error() { echo -e "${RED}[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR${NC} $*" >&2; }
 
+_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The project-root resolver (lib/repo-root.sh, #16397), for _resolve_workspace's
+# fallback below. Best-effort: with the lib absent that fallback is the cwd.
+if [[ -f "${_script_dir}/lib/repo-root.sh" ]]; then
+    # shellcheck source=lib/repo-root.sh
+    source "${_script_dir}/lib/repo-root.sh" 2>/dev/null || true
+fi
+
 # --- Repo root resolution (handles worktrees) ---
 # If LOOM_WORKSPACE is set, trust it. Otherwise:
 #   1. Try `git rev-parse --git-common-dir` to find the canonical .git dir
 #      (works inside main checkouts and worktrees alike).
 #   2. The parent of `.git` (or of the common dir if it's not literally .git)
 #      is the canonical repo root.
-#   3. Fallback: walk up from the script's directory.
+#   3. Fallback (not a git checkout): the project root from lib/repo-root.sh —
+#      $LOOM_PROJECT_ROOT, else the cwd's git root — and failing that the cwd.
+#      Never this script's own location: in a linked install .loom/scripts is
+#      a symlink into the Loom payload, which would then be dispatched as the
+#      workspace (#16420).
 _resolve_workspace() {
     if [[ -n "${LOOM_WORKSPACE:-}" ]]; then
         printf '%s\n' "$LOOM_WORKSPACE"
@@ -257,13 +283,10 @@ _resolve_workspace() {
         return
     fi
 
-    # Fallback: relative to this script
-    cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd
+    _find_repo_root 2>/dev/null || echo "$PWD"
 }
 
 WORKSPACE="$(_resolve_workspace)"
-
-_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- Sweep/role-runner spawn scheduling priority (issue #4233) ---
 #
@@ -837,6 +860,14 @@ _prepare_ephemeral() {
     if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && -n "${HOME:-}" && -d "${HOME}/.config/gh" ]]; then
         _containment_mounts+=(-v "${HOME}/.config/gh:${HOME}/.config/gh:ro")
     fi
+    # Gateway read profiles (#17271): bind read-only when present on the host
+    # (and a real directory shaped `…/.loom/gh-config-gateway`) so in-container
+    # `gh` and `loom-daemon forge` reads route through `github-read` even when
+    # the daemon root sits outside $WORKSPACE.
+    if [[ -n "${LOOM_GH_GATEWAY_DIR:-}" && -d "${LOOM_GH_GATEWAY_DIR}" && ! -L "${LOOM_GH_GATEWAY_DIR}" \
+        && "${LOOM_GH_GATEWAY_DIR}" == */.loom/gh-config-gateway ]]; then
+        _containment_mounts+=(-v "${LOOM_GH_GATEWAY_DIR}:${LOOM_GH_GATEWAY_DIR}:ro")
+    fi
     # The agent `gh` front's ledger sink (#10607), read-write, so a contained
     # worker's forge-call rows reach the daemon. Best-effort: no daemon, or one
     # without the verb, mounts nothing.
@@ -994,6 +1025,20 @@ fi
 # `loom-daemon` on PATH -> build-output-relative candidates under $WORKSPACE.
 # shellcheck source=lib/locate-daemon-bin.sh
 source "${_script_dir}/lib/locate-daemon-bin.sh"
+
+# Prepend the agent `gh` front shim inside containerized Claude runs (#17271)
+# when not already on PATH (seats already get it from `session-exec worker`,
+# ephemeral containment runs re-enter here without passing through worker_spawn).
+# requires-daemon: gh-shim optional   `gh-shim path`; an older binary prints usage and PATH is left untouched.
+if [[ "${LOOM_SPAWN_CONTAINERIZED:-}" == "1" && "${LOOM_GH_SHIM:-1}" != "0" ]]; then
+    _gh_shim_bin="$(loom_locate_daemon_bin "$WORKSPACE" 2>/dev/null || true)"
+    if [[ -n "$_gh_shim_bin" ]]; then
+        _gh_shim_dir="$("$_gh_shim_bin" gh-shim path 2>/dev/null || true)"
+        if [[ -n "$_gh_shim_dir" && -d "$_gh_shim_dir" && ":${PATH}:" != *":${_gh_shim_dir}:"* ]]; then
+            export PATH="${_gh_shim_dir}:${PATH}"
+        fi
+    fi
+fi
 
 # --- Daemon self-claim marker visibility (Issue #3823, observability #3967) ---
 # `loom-daemon`'s `SweepRegistry::spawn_child` exports
@@ -1420,6 +1465,47 @@ for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
 done
 if [[ "$_loom_print_mode" == "true" ]]; then
     export LOOM_HEADLESS_SESSION=1
+
+    # --- Headless prompt-cache TTL & static system prompt (issue #17085) ---
+    # Claude subscription seats default to 1h prompt-cache writes (2.0x input
+    # price vs 1.25x for 5m). In headless Loom steps, 88-99% of cache-write
+    # tokens are ephemeral intra-session tool outputs (turns 2..N, 5-30s apart)
+    # that no future session can read, while busy same-account ticks still hit
+    # within 5m under tokens.cacheAffinity. Defaulting headless `-p` launches to
+    # `5m` cuts every cache-write token by 37.5% while preserving any explicit
+    # caller override (e.g. `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`).
+    : "${CLAUDE_CODE_PROMPT_CACHE_TTL:=5m}"
+    : "${CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL:=5m}"
+    export CLAUDE_CODE_PROMPT_CACHE_TTL CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL
+
+    # Move dynamic cwd/git-branch sections out of the system prompt into the
+    # first user message so cross-repo/cross-worktree launches on the same
+    # account share the ~24-29k static system-prompt + tool-schema prefix.
+    # Probed against `claude --help` so older Claude Code binaries never fail
+    # on an unrecognized flag, and skipped whenever `--system-prompt*` or the
+    # flag itself is already in PASSTHROUGH_ARGS.
+    _loom_excl_dyn="$(printf '%s' "${LOOM_CLAUDE_EXCLUDE_DYNAMIC_SYSTEM_PROMPT:-1}" | tr '[:upper:]' '[:lower:]')"
+    case "$_loom_excl_dyn" in
+        0 | false | no | off) ;;
+        *)
+            _loom_skip_excl_dyn=false
+            for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+                case "$_arg" in
+                    --exclude-dynamic-system-prompt-sections | --system-prompt | --system-prompt=* | --system-prompt-file | --system-prompt-file=*)
+                        _loom_skip_excl_dyn=true
+                        break
+                        ;;
+                esac
+            done
+            if [[ "$_loom_skip_excl_dyn" == "false" ]] \
+                && command -v claude >/dev/null 2>&1 \
+                && claude --help 2>&1 | grep -q -- '--exclude-dynamic-system-prompt-sections'; then
+                PASSTHROUGH_ARGS+=(--exclude-dynamic-system-prompt-sections)
+            fi
+            unset _loom_skip_excl_dyn
+            ;;
+    esac
+    unset _loom_excl_dyn
 fi
 unset _loom_print_mode
 

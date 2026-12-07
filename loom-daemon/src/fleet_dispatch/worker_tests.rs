@@ -281,7 +281,7 @@ fn ago(by: Duration) -> Instant {
         .expect("uptime exceeds the test's backdating")
 }
 
-/// A deregistered workspace's reaper stops ticking: once its live set is
+/// If a workspace's reaper stops ticking and its live set becomes
 /// older than `LIVE_STALE_AFTER`, the next tick of another repo drops it
 /// from the heartbeat and releases its grant `failed`, so the captain stops
 /// renewing a row nobody runs.
@@ -311,7 +311,7 @@ fn a_repo_whose_reaper_stopped_ages_out_and_its_grants_are_released() {
     assert_eq!(beats[1]["live"].as_array().unwrap().len(), 2);
     assert!(server.requests_to(proto::RELEASE_PATH).is_empty());
 
-    // a is deregistered: no tick refreshes it, and it ages out.
+    // a's reaper has stopped refreshing its live set, and it ages out.
     state().live_by_root.get_mut(a.path()).unwrap().refreshed =
         ago(LIVE_STALE_AFTER + Duration::from_secs(1));
     state().last_heartbeat = None;

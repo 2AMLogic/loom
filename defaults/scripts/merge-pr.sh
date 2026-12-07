@@ -58,11 +58,28 @@
 #                          could bypass branch protection. Warns and, on a
 #                          real merge, posts a PR audit comment, like
 #                          --allow-unapproved. See #10688.
+#   --allow-missing-required <context>
+#                          Repeatable. Merge over a missing (`not reported`)
+#                          or pending REQUIRED status-check context, for
+#                          exactly the named context(s) — e.g. during a GitHub
+#                          Actions outage when required workflows never start.
+#                          Does NOT override red/failing contexts (use
+#                          --allow-red-required for those); any other missing
+#                          or pending context still holds (exit 5). Warns and,
+#                          on a real merge, posts a PR audit comment. Attended
+#                          operator escape hatch only (never used by
+#                          unattended Champion). See #17273.
 #   --release-hold         Release Champion's human-merge hold (loom:pr +
 #                          loom:blocked) and merge, as the operator it waits
-#                          for (#13517). Refuses unless the head still equals
-#                          both Champion's hold-state head and the Judge-approved
-#                          head; posts an audit comment naming the operator;
+#                          for (#13517). Refuses unless the head is both
+#                          Champion's hold-state head and the Judge-approved
+#                          head, or was reached from them only by merging the
+#                          base branch — what `gh pr update-branch` does
+#                          (#16907). That is proven from git objects and the
+#                          forge, never a marker: any other commit, a rebase,
+#                          a hand-resolved merge, or an ancestry that cannot
+#                          be read refuses. Posts an audit comment naming the
+#                          operator;
 #                          --dry-run reports without writing. The release is
 #                          written only after the required-context gate passes:
 #                          exit 5 there leaves the hold in place (#14101).
@@ -414,10 +431,11 @@ CLEANUP_PRIMARY_CHECKOUT=true; DRY_RUN=false; WORKTREE_PATH_OVERRIDE=""; REMOVE_
 # (_check_loom_pr_label below). Off by default — a missing loom:pr label
 # hard-blocks the merge unless the operator explicitly opts in here.
 # ALLOW_RED_TREE (#10026): bypasses _check_tree_checks. ALLOW_RED_REQUIRED (#10688): contexts
-# _check_required_checks may merge over red. MERGE_METHOD_REQUESTED (#8845): explicit
+# _check_required_checks may merge over red. ALLOW_MISSING_REQUIRED (#17273): contexts
+# _check_required_checks may merge over missing/pending (never red). MERGE_METHOD_REQUESTED (#8845): explicit
 # --merge-method override, resolved against REPO_MERGE_METHOD once parsing is done.
 # ALLOW_STALE_CHECKS (#16144): --release-hold only; skips its stale-check guard.
-RELEASE_HOLD=false; ALLOW_STALE_CHECKS=false; ALLOW_UNAPPROVED=false; ALLOW_RED_TREE=false; ALLOW_RED_REQUIRED=(); MERGE_METHOD_REQUESTED=""; EXPECTED_HEAD_SHA=""
+RELEASE_HOLD=false; ALLOW_STALE_CHECKS=false; ALLOW_UNAPPROVED=false; ALLOW_RED_TREE=false; ALLOW_RED_REQUIRED=(); ALLOW_MISSING_REQUIRED=(); MERGE_METHOD_REQUESTED=""; EXPECTED_HEAD_SHA=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -437,6 +455,7 @@ while [[ $# -gt 0 ]]; do
     --allow-stale-checks) ALLOW_STALE_CHECKS=true; shift ;;
     --allow-red-tree) ALLOW_RED_TREE=true; shift ;;
     --allow-red-required) [[ $# -lt 2 || -z "$2" ]] && error "--allow-red-required requires a context name"; ALLOW_RED_REQUIRED+=("$2"); shift 2 ;;
+    --allow-missing-required) [[ $# -lt 2 || -z "$2" ]] && error "--allow-missing-required requires a context name"; ALLOW_MISSING_REQUIRED+=("$2"); shift 2 ;;
     # #8845's --merge-method arm; the `*)` positional arm below is flattened
     # onto one line, as --worktree-path is above. Validation here is vocabulary-only (mirrors PR_NUMBER's own
     # ^[0-9]+$ check below); which methods the REPO actually allows is decided
@@ -447,7 +466,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -z "$PR_NUMBER" ]] && error "Usage: merge-pr.sh <pr-number> [--no-cleanup-worktree] [--no-cleanup-primary] [--worktree-path <dir>] [--remove-ignored] [--dry-run] [--auto] [--allow-stacked-children] [--allow-unapproved] [--allow-red-tree] [--allow-red-required <context>]... [--release-hold] [--allow-stale-checks] [--merge-method squash|merge|rebase] [--expected-head <sha>]"
+[[ -z "$PR_NUMBER" ]] && error "Usage: merge-pr.sh <pr-number> [--no-cleanup-worktree] [--no-cleanup-primary] [--worktree-path <dir>] [--remove-ignored] [--dry-run] [--auto] [--allow-stacked-children] [--allow-unapproved] [--allow-red-tree] [--allow-red-required <context>]... [--allow-missing-required <context>]... [--release-hold] [--allow-stale-checks] [--merge-method squash|merge|rebase] [--expected-head <sha>]"
 [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || error "PR number must be numeric: $PR_NUMBER"
 # #16144: the stale-check override exists only for --release-hold. On its own it is an error, not a silent no-op: the normal merge flow has no such guard to override (#12063), and a flag accepted-and-ignored would tell an operator a guard ran.
 [[ "$ALLOW_STALE_CHECKS" != "true" || "$RELEASE_HOLD" == "true" ]] || error "--allow-stale-checks is valid only together with --release-hold (#16144): the normal merge flow has no stale-check guard to override (#12063). Nothing was done."
@@ -909,6 +928,7 @@ _check_loom_pr_label
 # daemon-verb-hint: merge-pr-refs loom-issue-trailer-warnings >= 0.19.512   d8fafb19a (merge of #9501, #9465), first released in v0.19.512
 _check_verdict_label_contradiction() { local msg rc=0; msg="$(printf '%s\n' "$PR_LABELS" | LOOM_SEQUENCED_HOLD_REPO="${REPO_NWO:-}" "${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr verdict-contradiction --pr "$PR_NUMBER" --head-sha "$PR_HEAD_SHA" 2>/dev/null)" || rc=$?; [[ $rc -eq 0 && "$msg" == "LOOM-VERDICT-CLEAN" ]] && return 0; if [[ $rc -eq 7 && "$msg" == "LOOM-SEQUENCED-HOLD "* ]]; then [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would HOLD merge of PR #$PR_NUMBER (exit 7): $msg"; return 0; }; echo "${msg%%$'\n'*}"; warning "${msg#*$'\n'}" >&2; warning "Exiting 7: held by a sequencing order (#11330); nothing was written. Re-queue — never a failure comment." >&2; exit 7; fi; [[ $rc -eq 1 && "$msg" == "Merge blocked:"* ]] || msg="Merge blocked: PR #$PR_NUMBER's verdict-label contradiction guard (#8112) could not run — '${LOOM_DAEMON_BIN:-loom-daemon} merge-pr verdict-contradiction' exited $rc without the LOOM-VERDICT-CLEAN signal. A guard that cannot run refuses the merge rather than passing it: a caller cannot tell 'found nothing' from 'never ran', so only a positive clean signal is accepted. $(_mp_daemon_roll_hint merge-pr "$(command -v "${LOOM_DAEMON_BIN:-loom-daemon}" 2>/dev/null || true)")"; if [[ "$DRY_RUN" == "true" ]]; then warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; fi; error "$msg"; }
 # #13517: --release-hold. `loom-daemon merge-pr release-hold` decides (labels, trusted hold-state + verdict markers, head); this only does the forge IO. Fails closed: any non-OK answer refuses and writes nothing.
+# #16907: a head that differs from a marker's is not refused outright. The verb proves, from the git objects in the clone it runs in (this script's cwd) and from the forge, that only the base branch was merged in between — the shape `gh pr update-branch` leaves — and carries the record across. Anything else, or an ancestry it cannot read, refuses as before.
 # #14101: the forge WRITES (audit comment, loom:blocked removal) are deferred to _apply_champion_hold_release, called right after _check_required_checks passes: that gate can exit 5 (required context not yet reported, e.g. loom/merge-authorization in a merge-queue repo), and a hold stripped before it leaves the PR half-done (hold gone, nothing merged). The in-memory $PR_LABELS strip stays here so the guards in between see the released shape.
 _HOLD_RELEASE_PENDING=false; _HOLD_RELEASE_OP=""; _HOLD_RELEASE_COMMENT=""
 # #16144: the verb also runs the stale-check guard over --repo/--base-ref (its own forge reads); --allow-stale-checks is passed through and the verb records the override in the audit body. Read ${ALLOW_STALE_CHECKS:-false}: a harness that sources this function alone (test-merge-pr-required-checks.sh) never sources the init line.
@@ -931,9 +951,12 @@ _check_tree_checks
 # where branch protection is the only other guard and a bypass-capable (admin) token walks through it.
 # Logic: `loom-daemon merge-pr required-checks` (merge_pr/checks_failure/required.rs); GitHub-only like
 # the forge read. Red -> exit 1 unless every red context is named by --allow-red-required (the daemon
-# posts the audit comment); missing/pending -> HOLD exit 5; unreadable forge -> exit 1. FAIL-OPEN on a
-# daemon predating the verb (warns; branch protection stays the guard), so no requires-daemon floor raise.
-_check_required_checks() { [[ "$FORGE_TYPE" == "github" ]] || return 0; local msg rc=0 a f=() base_ref; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"; for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done; [[ "$DRY_RUN" != "true" ]] || f+=(--dry-run); msg="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr required-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" ${f[@]+"${f[@]}"})" || rc=$?; case "$rc:$msg" in "0:LOOM-REQUIRED-CHECKS-CLEAN") return 0 ;; "0:LOOM-REQUIRED-CHECKS-BYPASSED "*) warning "${msg#LOOM-REQUIRED-CHECKS-BYPASSED }"; return 0 ;; "3:LOOM-REQUIRED-CHECKS-HOLD "*) msg="Merge held: PR #$PR_NUMBER — ${msg#LOOM-REQUIRED-CHECKS-HOLD }"; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would HOLD merge of PR #$PR_NUMBER (exit 5): $msg"; return 0; }; warning "$msg" >&2; warning "Exiting 5: not merged this pass (#10688). Re-attempt on a later pass." >&2; [[ "${RELEASE_HOLD:-}" != "true" ]] || warning "--release-hold: the Champion hold on PR #$PR_NUMBER was NOT released (loom:blocked left in place, no audit comment). The hold stands, so nothing merges on its own: clear it with a 'clear the hold — <why>' comment or apply loom:auto-merge-ok, then re-run --release-hold once the required context reports." >&2; exit 5 ;; "1:Merge blocked:"*) ;; "2:LOOM-REQUIRED-CHECKS-UNREADABLE "*) msg="Merge blocked: PR #$PR_NUMBER's required-context conclusion gate (#10688) could not read the forge: ${msg#LOOM-REQUIRED-CHECKS-UNREADABLE }. An unreadable gate is not permission to merge; re-run once the forge API is healthy." ;; *) warning "Required-context conclusion gate (#10688) did not run ('merge-pr required-checks' exited $rc${msg:+: $msg}); proceeding with branch protection as the only check. Roll loom-daemon to a build carrying 'merge-pr required-checks' to restore it."; return 0 ;; esac; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; }; error "$msg"; }
+# posts the audit comment); missing/pending -> HOLD exit 5 unless every missing/pending context is named
+# by --allow-missing-required (#17273, also audited, never overrides red); unreadable forge -> exit 1.
+# FAIL-OPEN on a daemon predating the verb when --allow-missing-required is unused (warns; branch
+# protection stays the guard, no requires-daemon floor raise), and FAIL-CLOSED when --allow-missing-required
+# IS passed to an older daemon that rejects the flag (never skip the gate + audit comment).
+_check_required_checks() { [[ "$FORGE_TYPE" == "github" ]] || return 0; local msg rc=0 a f=() has_am=0 base_ref; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"; for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done; for a in ${ALLOW_MISSING_REQUIRED[@]+"${ALLOW_MISSING_REQUIRED[@]}"}; do f+=(--allow-missing-required "$a"); has_am=1; done; [[ "$DRY_RUN" != "true" ]] || f+=(--dry-run); msg="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr required-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" ${f[@]+"${f[@]}"})" || rc=$?; case "$rc:$msg" in "0:LOOM-REQUIRED-CHECKS-CLEAN") return 0 ;; "0:LOOM-REQUIRED-CHECKS-BYPASSED "*) warning "${msg#LOOM-REQUIRED-CHECKS-BYPASSED }"; return 0 ;; "3:LOOM-REQUIRED-CHECKS-HOLD "*) msg="Merge held: PR #$PR_NUMBER — ${msg#LOOM-REQUIRED-CHECKS-HOLD }"; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would HOLD merge of PR #$PR_NUMBER (exit 5): $msg"; return 0; }; warning "$msg" >&2; warning "Exiting 5: not merged this pass (#10688). Re-attempt on a later pass." >&2; [[ "${RELEASE_HOLD:-}" != "true" ]] || warning "--release-hold: the Champion hold on PR #$PR_NUMBER was NOT released (loom:blocked left in place, no audit comment). The hold stands, so nothing merges on its own: clear it with a 'clear the hold — <why>' comment or apply loom:auto-merge-ok, then re-run --release-hold once the required context reports." >&2; exit 5 ;; "1:Merge blocked:"*) ;; "2:LOOM-REQUIRED-CHECKS-UNREADABLE "*) msg="Merge blocked: PR #$PR_NUMBER's required-context conclusion gate (#10688) could not read the forge: ${msg#LOOM-REQUIRED-CHECKS-UNREADABLE }. An unreadable gate is not permission to merge; re-run once the forge API is healthy." ;; *) if [[ $has_am -eq 1 ]]; then msg="Merge blocked: PR #$PR_NUMBER passed --allow-missing-required, but '${LOOM_DAEMON_BIN:-loom-daemon} merge-pr required-checks' did not recognize it (exit $rc${msg:+: $msg}). Refusing rather than skipping the gate and audit comment (#17273); roll loom-daemon to a build carrying --allow-missing-required."; else warning "Required-context conclusion gate (#10688) did not run ('merge-pr required-checks' exited $rc${msg:+: $msg}); proceeding with branch protection as the only check. Roll loom-daemon to a build carrying 'merge-pr required-checks' to restore it."; return 0; fi ;; esac; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; }; error "$msg"; }
 
 # ---------------------------------------------------------------------------
 # Partial-increment closing-keyword conflict detection (#4569, extended by

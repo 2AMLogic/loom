@@ -10,7 +10,7 @@ use super::capture::{
     step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
     StepOutcomeClass, StepOutcomeLine,
 };
-use super::ended::ProviderRefusal;
+use super::ended::{PrRecovery, ProviderRefusal};
 use super::lease::{claim_args, claim_verdict, ClaimRun};
 use super::timeout::timed_out;
 use super::*;
@@ -1970,7 +1970,8 @@ fn a_step_found_dead_at_startup_runs_its_end() {
     let file = crate::pr_lease_reap::path_for(dir.path(), id);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, format!("31 judge host-a {id}\n")).unwrap();
-    reg.restore_dead_step_at_startup(31, StepRole::Judge, id, Utc::now());
+    let owner = crate::sweep_registry::LockOwner::new(31, 1, id);
+    reg.restore_dead_step_at_startup(31, StepRole::Judge, &owner);
     assert!(
         crate::sweep_registry::test_support::wait_for_condition(30_000, || !file.exists()),
         "the dead step's lease file is reaped and removed"
@@ -2036,7 +2037,8 @@ fn a_sandbox_unavailable_judge_step_reaps_its_lease_as_sandbox_unavailable() {
         std::fs::set_permissions(&fake_daemon, perms).unwrap();
         let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
 
-        let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        let line =
+            reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
         let own = recorded_by == id;
         assert_eq!(
             line.is_some(),
@@ -2082,7 +2084,7 @@ fn a_pool_refusal_clears_the_previous_model_limit_step_down() {
 
     let id = "step-builder-16599-model-redraw";
     super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
-    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(step_down(&root, item, "builder", "fable", "fable").is_none());
     let _ = super::ended::take(&root);
 }
@@ -2173,7 +2175,7 @@ fn a_judge_step_ending_on_a_rate_limit_reaps_and_queues_as_rate_limited() {
 
     // The reaper's death pass: the exit-time provider feedback, then the end.
     reg.apply_provider_health_feedback(&id.to_string(), Some(1));
-    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)));
+    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(line.is_none(), "the provider ended the session before it wrote a line");
 
     // The ledger's input: the refusal, under its own token, and no claim
@@ -2546,6 +2548,7 @@ fn a_failed_rollback_still_returns_the_original_refusal() {
 // ---- #14482: a terminal Builder yields only its own issue lease -----------
 
 mod builder_terminal_cleanup {
+    use super::super::ended;
     use super::*;
     use crate::forge_check_claim::{self as guard, BranchLeg, ClaimEvidence};
     use crate::worktree_ops::gh::MergedBranchPrProbe;
@@ -3009,6 +3012,159 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
             assert_ne!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM, "{veto}");
         }
     }
+
+    /// The issue worktree on `feature/issue-N`, its one commit pushed.
+    fn pushed_worktree(ws: &Path) -> (PathBuf, String) {
+        use crate::test_git_helpers as git;
+
+        let branch = format!("feature/issue-{BUILDER_ITEM}");
+        let worktree = ws
+            .join(".loom")
+            .join("worktrees")
+            .join(format!("issue-{BUILDER_ITEM}"));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let run = |args: &[&str]| git::run(&worktree, args);
+        run(&["init", "-q", "-b", "main"]);
+        git::configure(&worktree);
+        git::commit_file(&worktree, "README.md", "base\n", "chore: base");
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        run(&["checkout", "-q", "-b", &branch]);
+        git::commit_file(&worktree, "lib.rs", "work\n", "refactor(x): build the selectors");
+        run(&[
+            "update-ref",
+            &format!("refs/remotes/origin/{branch}"),
+            "HEAD",
+        ]);
+        (worktree, branch)
+    }
+
+    /// The repo's `create-pr.sh`, replaced by a stand-in that runs `body`.
+    fn fake_create_pr(ws: &Path, body: &str) {
+        let script = ws.join(".loom").join("scripts").join("create-pr.sh");
+        std::fs::write(&script, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
+
+    /// A registry over a workspace whose issue worktree holds the pushed,
+    /// PR-less branch and whose issue still carries the Builder's claim.
+    fn claimed_pushed(ws: &Path) -> SweepRegistry {
+        let (reg, _) = fixture(ws);
+        std::fs::write(ws.join("labels.json"), r#"["loom:building"]"#).unwrap();
+        pushed_worktree(ws);
+        reg
+    }
+
+    /// A Builder step's clean exit, through the terminal path; what its end
+    /// queued for the ledger.
+    fn clean_exit(reg: &mut SweepRegistry, ws: &Path) -> ended::EndedStep {
+        reg.release_dead_step(
+            MINE,
+            BUILDER_ITEM,
+            StepRole::Builder,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+        );
+        let queued = ended::take(ws);
+        let [step] = queued.as_slice() else {
+            panic!("the step's end is queued for the ledger: {queued:?}")
+        };
+        step.clone()
+    }
+
+    fn labels(ws: &Path) -> String {
+        std::fs::read_to_string(ws.join("labels.json")).unwrap()
+    }
+
+    /// #17036: a Builder that pushed its branch and exited 0 with no PR. The
+    /// daemon opens the PR from that branch before the claim is released, so
+    /// the release holds `loom:building` for it as for a PR the session
+    /// opened itself, and the step's end carries the recovery to the ledger.
+    #[test]
+    #[serial]
+    fn a_pushed_branch_with_no_pr_is_adopted_before_the_claim_is_released() {
+        let dir = tempdir().unwrap();
+        let mut reg = claimed_pushed(dir.path());
+        let branch = format!("feature/issue-{BUILDER_ITEM}");
+        // The adopt path answers with PR 999, and the closes graph says so
+        // from here on.
+        let argv = dir.path().join("create-pr-argv.txt");
+        fake_create_pr(
+            dir.path(),
+            &format!(
+                "printf 'arg=%s\\n' \"$@\" > '{}'\ntouch '{}'\n\
+                 echo https://github.com/rjwalters/loom/pull/999",
+                argv.display(),
+                dir.path().join("open-pr").display()
+            ),
+        );
+
+        let step = clean_exit(&mut reg, dir.path());
+
+        assert_eq!(
+            step.attempt.pr_recovery,
+            Some(PrRecovery::Opened(999)),
+            "a PR for the pushed branch exists afterwards"
+        );
+        let recorded = std::fs::read_to_string(&argv).unwrap();
+        assert!(recorded.contains(&format!("arg=--head\narg={branch}\n")), "{recorded}");
+        assert!(
+            recorded.contains("arg=refactor(x): build the selectors\n"),
+            "the branch's own commit is the title: {recorded}"
+        );
+        // The release read the item as "PR open": the claim stays held.
+        assert_eq!(labels(dir.path()), r#"["loom:building"]"#);
+        assert!(
+            gh_edit_calls(dir.path()).is_empty(),
+            "no label was written: {}",
+            gh_edit_calls(dir.path())
+        );
+    }
+
+    /// #17036: the adopt path's exit 0 is its word that a PR exists for the
+    /// branch. When its stdout names none, the forge is asked which.
+    #[test]
+    #[serial]
+    fn an_adopt_path_that_names_no_pr_is_believed_through_the_forge() {
+        let dir = tempdir().unwrap();
+        let mut reg = claimed_pushed(dir.path());
+        fake_create_pr(
+            dir.path(),
+            &format!("touch '{}'\nexit 0", dir.path().join("open-pr").display()),
+        );
+
+        let step = clean_exit(&mut reg, dir.path());
+
+        assert_eq!(
+            step.attempt.pr_recovery,
+            Some(PrRecovery::Opened(999)),
+            "the forge holds the PR the adopt path opened"
+        );
+        assert_eq!(labels(dir.path()), r#"["loom:building"]"#);
+    }
+
+    /// #17036: when the adopt path refuses, the branch stays out of review
+    /// and the step ends as it would have — the claim goes back to the
+    /// queue — with the refusal carried to the ledger.
+    #[test]
+    #[serial]
+    fn a_refused_recovery_releases_the_claim_and_carries_the_refusal() {
+        let dir = tempdir().unwrap();
+        let mut reg = claimed_pushed(dir.path());
+        fake_create_pr(dir.path(), "echo 'HEAD has no passing pre-PR gate receipt' >&2\nexit 7");
+
+        let step = clean_exit(&mut reg, dir.path());
+
+        assert_eq!(step.attempt.pr_recovery, Some(PrRecovery::Refused));
+        let labels = labels(dir.path());
+        assert!(labels.contains("loom:issue") && !labels.contains("loom:building"), "{labels}");
+    }
 }
 
 // ---- #12450: the captain's claim ------------------------------------------
@@ -3154,6 +3310,7 @@ mod captain {
             StepRole::Judge,
             Utc::now(),
             StepEnd::Exited(Some(0)),
+            None,
         );
         let released = server.wait_for(RELEASE_PATH, 1);
         assert_eq!(released.len(), 1);
@@ -3197,7 +3354,14 @@ mod captain {
         )
         .unwrap();
         let line = reg
-            .end_step(&sweep_id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)))
+            .end_step(
+                &sweep_id,
+                ITEM,
+                StepRole::Builder,
+                Utc::now(),
+                StepEnd::Exited(Some(0)),
+                None,
+            )
             .expect("the synthetic outcome line");
         assert_eq!(line.class, StepOutcomeClass::Failed);
         assert_eq!(line.reason, SANDBOX_UNAVAILABLE);
@@ -3404,6 +3568,24 @@ fn builders_completion_section_requires_a_parseable_outcome_line() {
     assert_eq!(parsed.target, 13176);
 }
 
+#[test]
+fn a_step_prompt_states_its_invocation_in_its_first_and_last_line() {
+    let repo = tempdir().unwrap();
+    let roles = repo.path().join("defaults/roles");
+    std::fs::create_dir_all(&roles).unwrap();
+    for role in StepRole::ALL {
+        std::fs::write(roles.join(format!("{}.md", role.role_name())), "ROLE $ARGUMENTS").unwrap();
+        let invocation = role.prompt(13_521);
+        let expanded = crate::worker_spawn::prompt::expand(repo.path(), &invocation).unwrap();
+        let first = expanded.lines().next().unwrap();
+        let last = expanded.lines().next_back().unwrap();
+        assert!(first.contains(&format!("`{invocation}`")), "{role}: {first}");
+        assert_eq!(first, last, "{role}");
+        let arguments = invocation.split_once(' ').map_or("", |(_, rest)| rest);
+        assert!(expanded.contains(&format!("\nROLE {arguments}\n")), "{role}: {arguments}");
+    }
+}
+
 /// #13521: the capture-side class splits the same way, and only for it.
 #[test]
 fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
@@ -3413,6 +3595,82 @@ fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
     assert_eq!(split.exit_code(), Some(0));
     let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
     assert_eq!(super::capture::no_outcome_line_with_pr(other).class(), "step-exit-nonzero");
+}
+
+/// #17036: a PR the daemon opened from the session's pushed branch is its
+/// own step class, and a recovery the adopt path refused names the branch —
+/// only where the end had said no more than "no PR": a cause on record that
+/// says more stays. Without a pushed branch the no-PR classes are what they
+/// were.
+#[test]
+fn a_recovered_pr_and_a_refused_recovery_have_their_own_step_classes() {
+    let no_line = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, None).unwrap();
+    assert_eq!(no_line.class(), "step-no-outcome-line");
+    let noop = parse_outcome_line(
+        "LOOM_STEP_OUTCOME role=builder target=1 class=noop reason=already_fixed",
+    );
+    let no_pr =
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), noop.as_ref(), None).unwrap();
+    assert_eq!(no_pr.class(), "step-no-pr");
+
+    for failure in [no_line, no_pr] {
+        let opened = super::capture::recovered_pr_failure(
+            super::capture::no_outcome_line_with_pr(failure.clone()),
+            PrRecovery::Opened(9),
+        );
+        assert_eq!(
+            (opened.class(), opened.exit_code()),
+            ("step-pr-recovered", Some(0)),
+            "{failure:?}"
+        );
+        let refused = super::capture::recovered_pr_failure(failure, PrRecovery::Refused);
+        assert_eq!((refused.class(), refused.exit_code()), ("step-no-pr-pushed-branch", Some(0)));
+    }
+
+    // A provider refusal is the more specific story for a branch left as it is.
+    let exhausted = step_failure(
+        StepRole::Builder,
+        StepEnd::Exited(Some(0)),
+        None,
+        Some(ProviderRefusal::Exhausted),
+    )
+    .unwrap();
+    assert_eq!(exhausted.class(), "step-provider-exhausted");
+    assert_eq!(
+        super::capture::recovered_pr_failure(exhausted.clone(), PrRecovery::Refused).class(),
+        "step-provider-exhausted"
+    );
+    assert_eq!(
+        super::capture::recovered_pr_failure(exhausted, PrRecovery::Opened(9)).class(),
+        "step-pr-recovered",
+        "an opened PR is the step's result whatever else is on record"
+    );
+    let crashed = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
+    assert_eq!(
+        super::capture::recovered_pr_failure(crashed, PrRecovery::Refused).class(),
+        "step-exit-nonzero"
+    );
+}
+
+/// #17036: the captain reads a daemon-opened PR as the session's own
+/// verdict — progress, never a no-progress release for an item that moved —
+/// and a recovery that was refused reports nothing new.
+#[test]
+fn a_recovered_pr_releases_as_a_verdict_to_the_captain() {
+    let (class, reason) = PrRecovery::Opened(9).release_outcome().unwrap();
+    assert_eq!((class, reason), ("verdict", "pr_recovered"));
+    assert_eq!(class, StepOutcomeClass::Verdict.as_str());
+    assert!(
+        crate::fleet_dispatch::table::PROGRESS_OUTCOMES.contains(&class),
+        "the captain counts it as progress"
+    );
+    let fast = std::time::Duration::from_secs(40);
+    assert_eq!(
+        super::capture::fast_fail_release_class(StepRole::Builder, class, Some(reason), fast, 60),
+        "verdict",
+        "a recovered PR is never a fast failure"
+    );
+    assert_eq!(PrRecovery::Refused.release_outcome(), None);
 }
 
 // ---- selection-time model fallback (#13873) -------------------------------
@@ -3801,7 +4059,14 @@ mod glm_escalation {
         assert_eq!(outcome.sweep_id, sweep_id);
         assert_eq!(reg.step_escalations.get(&sweep_id), Some(&escalation));
         // An ordinary step stores nothing.
-        reg.end_step(&sweep_id, 9_168, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(
+            &sweep_id,
+            9_168,
+            StepRole::Builder,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+            None,
+        );
         assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
     }
 }
