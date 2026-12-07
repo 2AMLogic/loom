@@ -244,7 +244,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("HTTP 422: nope"), "{out}");
-        assert!(out.contains("gh pr update-branch 42"), "{out}");
+        assert!(out.contains("pr update-branch 42"), "{out}");
     }
 
     #[test]

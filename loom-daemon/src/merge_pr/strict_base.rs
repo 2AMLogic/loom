@@ -142,7 +142,8 @@ pub fn update_failed_message(pr: &str, response: &[u8], diagnostic: &[u8]) -> Ve
     out.extend_from_slice(
         format!(
             " Nothing was merged and the head did not move. Update the branch by hand \
-             (`gh pr update-branch {pr}`), or make the base's required-checks rule non-strict, \
+             (`gh \
+             pr update-branch {pr}`), or make the base's required-checks rule non-strict, \
              then re-run: a BEHIND head cannot merge on this base until it is up to date."
         )
         .as_bytes(),
