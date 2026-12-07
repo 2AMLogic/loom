@@ -217,6 +217,33 @@ assert_allow "write-confinement (#17098 inert): the same write line inside a 'ca
 cp /tmp/a $CPROC_MAIN_FILE
 EOF" "$CPROC_DIR"
 
+# Nested operand: an operand that itself holds a process substitution must not
+# clobber the walker's end offset (_PAREN_END is global; the recursive
+# interpreter_opener_kind() call rewrites it). Hang guard first: the guard has
+# to RETURN, so it runs under a timeout and a hang counts as a failure.
+TOTAL=$((TOTAL + 1))
+NEST_RC=0
+make_input "cat <<EOF > >(tee >(cat))
+hello
+EOF" "$CPROC_DIR" | timeout 20 "$GUARD" >/dev/null 2>&1 || NEST_RC=$?
+if [[ $NEST_RC -ne 124 ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: nested operand 'cat <<EOF > >(tee >(cat))' returns (no hang)"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: nested operand 'cat <<EOF > >(tee >(cat))' hung (timeout rc=124)"
+fi
+
+assert_allow "write-confinement (#17098 inert): nested operand 'cat <<EOF > >(tee >(cat))' body stays data -> allow" \
+    "cat <<'EOF' > >(tee >(cat))
+cp /tmp/a $CPROC_MAIN_FILE
+EOF" "$CPROC_DIR"
+
+deny_confined "write-confinement (#17098): 'cat <<EOF > >(tee >(cat)) > >(bash)' denies (a nested operand does not hide the later shell)" \
+    "cat <<'EOF' > >(tee >(cat)) > >(bash)
+cp /tmp/a $CPROC_MAIN_FILE
+EOF"
+
 assert_allow "write-confinement (#17098 inert): 'cat <<EOF | tee >(cat)' body stays data -> allow" \
     "cat <<'EOF' | tee >(cat)
 cp /tmp/a $CPROC_MAIN_FILE

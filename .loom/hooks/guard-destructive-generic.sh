@@ -4271,7 +4271,7 @@ function _paren_inner(s, n, C, p,   depth, bd, k, c, q, ansi, pd, SQ, DQ, BT) {
 # backslash escape), plus the three constructs of an opener line that carry
 # quotes of their own: the backtick substitution, the ANSI-C quoted word
 # and, inside double quotes, the `$(...)`.
-function _procsub_opener_kind(line,   n, C, k, c, pc, q, ansi, pd, inner, kind, seen, SQ, DQ, BT) {
+function _procsub_opener_kind(line,   n, C, k, c, pc, q, ansi, pd, inner, pend, kind, seen, SQ, DQ, BT) {
     if (line !~ /[<>][(]/) return ""
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
@@ -4307,10 +4307,11 @@ function _procsub_opener_kind(line,   n, C, k, c, pc, q, ansi, pd, inner, kind, 
         if (c == "$") { pd = 1; k++; continue }
         if ((c == ">" || c == "<") && C[k + 1] == "(" && pc !~ /[<>&]/) {
             inner = _paren_inner(line, n, C, k + 2)
+            pend = _PAREN_END    # keep: the recursion below re-enters _paren_inner() and overwrites the global
             kind = interpreter_opener_kind(inner)
             if (kind == "shell" || kind == "unresolvable") return kind
             if (kind == "structured") seen = 1
-            k = _PAREN_END + 1
+            k = pend + 1
             pd = 0
             continue
         }
