@@ -206,6 +206,7 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
     let expected = 2
         + bundle::PROFILE_CONTROLS.len()
         + usize::from(config.gh_config.is_some())
+        + usize::from(config.gh_gateway.is_some())
         + config.extra_mounts.len()
         // One read-only bind per origin object mirror the container was
         // created with (#14680): each is verified below against its exact
@@ -233,6 +234,11 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
                     && mount["RW"] == true
             }
             GH_CONFIG => config.gh_config.as_ref().is_some_and(|path| {
+                mount["Type"] == "bind"
+                    && bind_source_matches(config, mount, path)
+                    && mount["RW"] == false
+            }),
+            GH_GATEWAY => config.gh_gateway.as_ref().is_some_and(|path| {
                 mount["Type"] == "bind"
                     && bind_source_matches(config, mount, path)
                     && mount["RW"] == false
@@ -894,6 +900,14 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
             format!("type=bind,src={},dst={GH_CONFIG},readonly", path.display()),
             "--env".into(),
             format!("GH_CONFIG_DIR={GH_CONFIG}"),
+        ]);
+    }
+    if let Some(path) = &config.gh_gateway {
+        args.extend([
+            "--mount".into(),
+            format!("type=bind,src={},dst={GH_GATEWAY},readonly", path.display()),
+            "--env".into(),
+            format!("{}={GH_GATEWAY}", crate::forge_gateway::DIR_ENV),
         ]);
     }
     if let Some(id) = retained {

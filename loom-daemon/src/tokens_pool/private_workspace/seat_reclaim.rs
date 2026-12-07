@@ -3081,6 +3081,7 @@ mod tests {
             volume: "loom-codex-workspace-alice".into(),
             profile: PathBuf::from("/external/alice"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
