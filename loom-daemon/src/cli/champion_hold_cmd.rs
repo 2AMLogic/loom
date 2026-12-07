@@ -73,7 +73,15 @@ pub enum ChampionHoldCommand {
     /// (`-` not posted, `legacy` a marker without one, `unreadable` a
     /// trusted record without identity), and `gate` why an ee
     /// `request-changes` is not routed to Doctor (#16715). Exit 3 with no
-    /// stdout when a read failed.
+    /// stdout when a read failed. The line's shape is a contract the shipped
+    /// tick reads (`champion-ratification-hold.md`): a daemon older than
+    /// #16715 prints no key column and answers `stands` for a head the ee key
+    /// rejected, so the tick stops on a line without `ee=`, and
+    /// [`crate::install_compat::REQUIRES_DAEMON`] dates the verb. The other
+    /// way round, a tick older than #16715 has no branch for `doctor`: when
+    /// the workspace's installed tick does not declare
+    /// [`TICK_HANDOFF_CAPABILITY`], `doctor` is answered as that daemon
+    /// without the handoff would have (#17032).
     Ratification(TargetArgs),
 
     /// Read-only calibration of merge-risk self-releases (#12952): lists PRs
@@ -349,6 +357,26 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     {
         action = Action::Hold;
     }
+    // #17032: a tick older than the handoff has no branch for `doctor`. Given
+    // that line it matches nothing, leaves `SKIP_REMAINING` unset and the pass
+    // runs on toward the merge. A workspace whose installed tick does not
+    // declare the capability gets the answer such a tick can act on — what a
+    // daemon without #16715 said — until its resync lands.
+    if action == Action::Doctor {
+        let tick = installed_tick(root);
+        let without = action_for(Keys {
+            pass: cols.keys.pass,
+            request_changes: false,
+        });
+        action = for_installed_tick(tick.as_deref(), action, without);
+        if action != Action::Doctor {
+            eprintln!(
+                "champion-hold ratification: the installed \
+                 .claude/commands/loom/champion-ratification-hold.md cannot act on doctor \
+                 (it predates #16715); answering {action:?} until the workspace is resynced"
+            );
+        }
+    }
     let (name, hit) = match &verdict {
         Verdict::Clear => ("clear", Vec::new()),
         Verdict::Hold(h) => ("hold", h.clone()),
@@ -375,6 +403,41 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         cols.gate,
         cols.reviews,
     )
+}
+
+/// The line the installed `champion-ratification-hold.md` carries when its
+/// tick can act on the handoff (#17032). A tick older than #16715 has no
+/// branch for `doctor`: it matches nothing and the pass runs on toward the
+/// merge. The verb reads it, never the daemon's own version: a host with the
+/// handoff can be dispatched into a workspace installed before it.
+pub const TICK_HANDOFF_CAPABILITY: &str = "<!-- loom:capability ratification-doctor-handoff -->";
+
+/// The installed tick of the workspace at `root`, the file a Champion session
+/// there runs. `None` when it cannot be read (none is installed).
+fn installed_tick(root: &Path) -> Option<String> {
+    std::fs::read_to_string(root.join(".claude/commands/loom/champion-ratification-hold.md")).ok()
+}
+
+/// #17032: `action`, unless it is the one answer an older tick cannot act on.
+/// `doctor` to a tick that does not carry [`TICK_HANDOFF_CAPABILITY`] becomes
+/// `without_handoff`, the answer a daemon without #16715 gave. A workspace
+/// with no readable tick has nobody to misread the answer, so it stands.
+fn for_installed_tick(
+    tick: Option<&str>,
+    action: crate::champion_hold::ratification::Action,
+    without_handoff: crate::champion_hold::ratification::Action,
+) -> crate::champion_hold::ratification::Action {
+    match tick {
+        Some(tick)
+            if action == crate::champion_hold::ratification::Action::Doctor
+                && !tick
+                    .lines()
+                    .any(|line| line.trim() == TICK_HANDOFF_CAPABILITY) =>
+        {
+            without_handoff
+        }
+        _ => action,
+    }
 }
 
 /// What the verb's line says about the reviewer keys at `head` of one PR
@@ -966,5 +1029,52 @@ mod key_cols_tests {
             (c.ee.as_str(), c.market.as_str(), c.ee_url.as_str()),
             ("unreadable", "unreadable", "-")
         );
+    }
+}
+
+#[cfg(test)]
+mod installed_tick_tests {
+    use super::{for_installed_tick, TICK_HANDOFF_CAPABILITY};
+    use crate::champion_hold::ratification::Action;
+
+    /// #17032: the mirror of the stale daemon. A host with the handoff
+    /// dispatched into a workspace installed before it (#17032: v0.20.92's
+    /// tick) answered `doctor`; that tick has no such branch and
+    /// ran on toward the merge. The verb now answers only what the installed
+    /// tick can act on.
+    #[test]
+    fn a_tick_without_the_handoff_is_never_answered_doctor() {
+        let current = format!(
+            "---\ndisable-model-invocation: true\n---\n{TICK_HANDOFF_CAPABILITY}\n# Champion: Ratification Hold\n"
+        );
+        let old = "---\ndisable-model-invocation: true\n---\n# Champion: Ratification Hold\n";
+        assert_eq!(
+            for_installed_tick(Some(&current), Action::Doctor, Action::Stands),
+            Action::Doctor
+        );
+        // Held at this head: the quiet answer a daemon without the handoff gave.
+        assert_eq!(for_installed_tick(Some(old), Action::Doctor, Action::Stands), Action::Stands);
+        // Never held: its hold notice.
+        assert_eq!(for_installed_tick(Some(old), Action::Doctor, Action::Hold), Action::Hold);
+        // The marker must be the line itself, not prose that quotes it.
+        let quoted = format!("see {TICK_HANDOFF_CAPABILITY} below\n");
+        assert_eq!(
+            for_installed_tick(Some(&quoted), Action::Doctor, Action::Stands),
+            Action::Stands
+        );
+        // No readable tick: nobody to misread the answer.
+        assert_eq!(for_installed_tick(None, Action::Doctor, Action::Stands), Action::Doctor);
+        // Only the handoff's answer is at stake.
+        for action in [
+            Action::None,
+            Action::Hold,
+            Action::Stands,
+            Action::Release,
+            Action::Keys,
+            Action::Routed,
+            Action::Clear,
+        ] {
+            assert_eq!(for_installed_tick(Some(old), action, Action::Stands), action);
+        }
     }
 }
