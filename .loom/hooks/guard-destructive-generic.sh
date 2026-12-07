@@ -4117,7 +4117,7 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, hasclose, SQ, DQ) {
         if (HD_MODE == 2) {
             if (c == DQ) { HD_MODE = 0; pc = c; continue }
             if (c == "$" && nc == "(") {
-                if (substr(text, i + 2, 1) == "(") { _hd_push("A", 2, 2); i += 3 } else { _hd_push("C", 1, 2); i++ }
+                if (substr(text, i + 2, 1) == "(") { _hd_push("A", 2, 2); i += 2 } else { _hd_push("C", 1, 2); i++ }
                 pc = "("
                 continue
             }
@@ -4129,7 +4129,7 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, hasclose, SQ, DQ) {
         if (c == SQ) { HD_MODE = 1; pc = c; continue }
         if (c == DQ) { HD_MODE = 2; pc = c; continue }
         if (c == "$" && nc == "(") {
-            if (substr(text, i + 2, 1) == "(") { _hd_push("A", 2, 0); i += 3 } else { _hd_push("C", 1, 0); i++ }
+            if (substr(text, i + 2, 1) == "(") { _hd_push("A", 2, 0); i += 2 } else { _hd_push("C", 1, 0); i++ }
             pc = "("
             continue
         }

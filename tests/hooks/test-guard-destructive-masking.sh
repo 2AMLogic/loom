@@ -1193,6 +1193,21 @@ echo \$(( \$(( 1 << width )) + 1 ))
 printf '%s\n' \"first line
 width
 last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): tight \$((\$(cat <<EOF -- a real heredoc whose body has an apostrophe is masked, the write after it denied" \
+    "v=\$((\$(cat <<EOF
+don't do this
+EOF
+) )) ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): tight \$((\$(cat <<EOF -- a plain body, write after it still denied" \
+    "v=\$((\$(cat <<EOF
+body line
+EOF
+) )) ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_allow "write-confinement (#17170): tight \$((\$(cat <<EOF -- a 'cp' word inside the masked body is not a write" \
+    "v=\$((\$(cat <<EOF
+cp /tmp/a $WT17170_REPO/b
+EOF
+) )) ; echo ok" "$WT17170_DIR"
 assert_deny "write-confinement (#17170): a function body's arithmetic command is a shift" \
     "f() (( 1 << width ))
 printf '%s\n' \"first line
