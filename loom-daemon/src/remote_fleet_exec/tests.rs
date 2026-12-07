@@ -41,18 +41,15 @@ impl Fx {
     }
 
     fn ask(&self, command: &str) -> Option<String> {
+        self.ask_with(command, RecordStore::Configured("Org/fleet-gitops".into()))
+    }
+
+    fn ask_with(&self, command: &str, store: RecordStore) -> Option<String> {
         let ctx = Context {
             cwd: self.dir.path(),
             home: Some(self.dir.path().to_path_buf()),
         };
-        check(
-            command,
-            &ctx,
-            &FakeRoster,
-            || true,
-            || Some("Org/fleet-gitops".into()),
-            "2026-10-12",
-        )
+        check(command, &ctx, &FakeRoster, || true, || store, "2026-10-12")
     }
 }
 
@@ -67,6 +64,122 @@ fn acceptance_stdin_script_with_reset_hard_asks() {
     assert!(r.contains("break-glass/2026-10-12-100-101-102-103.md"), "{r}");
     assert!(r.contains("Org/fleet-gitops"), "{r}");
     assert!(r.contains("\"continue\""), "{r}");
+}
+
+/// #17045: the record is a pull request on the store, never a file written
+/// "in" it. A store run the Loom way refuses a push to its default branch, so
+/// an instruction to write one cannot be followed, and the audit trail of an
+/// approved change is lost with it.
+#[test]
+fn acceptance_ask_opens_a_pr_on_the_store() {
+    let f = Fx::new();
+    let r = f
+        .ask("ssh ubuntu@100.101.102.103 'bash -s' < s.sh")
+        .expect("asks");
+    assert!(
+        r.contains(
+            "open a PR on `Org/fleet-gitops` that adds `break-glass/2026-10-12-100-101-102-103.md`"
+        ),
+        "{r}"
+    );
+    assert!(!r.contains("write `break-glass"), "{r}");
+    assert!(
+        !r.contains("FLEET.md"),
+        "one deployment's document is not this guard's to cite: {r}"
+    );
+    assert!(r.contains("\"continue\""), "the approval rule stays: {r}");
+}
+
+/// #17045: the store the record goes to is the one this host is configured to
+/// read. A snapshot left by a sync pass is evidence of what the host last
+/// read, never of what it reads now.
+#[test]
+fn record_store_prefers_the_configured_store_to_any_snapshot() {
+    let no_env = |_: &str| -> Option<String> { None };
+    let old = || Some("Org/old-store".to_string());
+    let config = serde_json::json!({"fleet": {"repo": "Org/new-store"}});
+    let configured = RecordStore::Configured("Org/new-store".into());
+    assert_eq!(resolve_record_store(&config, &no_env, None), configured);
+    assert_eq!(resolve_record_store(&config, &no_env, old()), configured);
+
+    let env =
+        |k: &str| (k == crate::fleet_store::FLEET_REPO_ENV).then(|| "Org/env-store".to_string());
+    assert_eq!(
+        resolve_record_store(&config, &env, old()),
+        RecordStore::Configured("Org/env-store".into()),
+        "the env override wins, as it does for the sync pass"
+    );
+}
+
+#[test]
+fn record_store_with_nothing_configured_cites_a_snapshot_as_last_synced_only() {
+    let no_env = |_: &str| -> Option<String> { None };
+    assert_eq!(
+        resolve_record_store(&serde_json::json!({}), &no_env, Some("Org/old-store".into())),
+        RecordStore::LastSynced("Org/old-store".into())
+    );
+    assert_eq!(
+        resolve_record_store(&serde_json::json!({}), &no_env, None),
+        RecordStore::Unknown
+    );
+    let blank = serde_json::json!({"fleet": {"repo": "  "}});
+    assert_eq!(
+        resolve_record_store(&blank, &no_env, Some("Org/old-store".into())),
+        RecordStore::LastSynced("Org/old-store".into()),
+        "a blank value is not a configured store"
+    );
+}
+
+#[test]
+fn record_store_that_cannot_be_used_is_never_a_destination() {
+    let no_env = |_: &str| -> Option<String> { None };
+    let old = || Some("Org/old-store".to_string());
+    for config in [
+        serde_json::json!({"fleet": {"repo": "no-owner"}}),
+        serde_json::json!({"fleet": {"repo": "Org/store", "ref": "../elsewhere"}}),
+    ] {
+        match resolve_record_store(&config, &no_env, old()) {
+            RecordStore::Unusable(why) => assert!(!why.is_empty()),
+            other => panic!("expected an unusable store, got {other:?}"),
+        }
+    }
+}
+
+/// #17045: whatever the store resolution found, the ask never presents a
+/// snapshot as the store this host reads, and never asks for a file written
+/// "in" a store.
+#[test]
+fn acceptance_ask_without_a_configured_store_names_none() {
+    let f = Fx::new();
+    let cmd = "ssh ubuntu@100.101.102.103 'bash -s' < s.sh";
+    let record = "that adds `break-glass/2026-10-12-100-101-102-103.md` saying what ran, on \
+                  which hosts, why, and who approved it";
+    let synced = f
+        .ask_with(cmd, RecordStore::LastSynced("Org/old-store".into()))
+        .expect("asks");
+    assert!(synced.contains("last synced from `Org/old-store`"), "{synced}");
+    assert!(synced.contains("No fleet store is configured for this host"), "{synced}");
+
+    let unknown = f.ask_with(cmd, RecordStore::Unknown).expect("asks");
+    assert!(unknown.contains("No fleet store is configured for this host"), "{unknown}");
+    assert!(!unknown.contains("last synced"), "{unknown}");
+
+    let unusable = f
+        .ask_with(cmd, RecordStore::Unusable("fleet store `x` is not OWNER/REPO".into()))
+        .expect("asks");
+    assert!(
+        unusable
+            .contains("configured fleet store cannot be used (fleet store `x` is not OWNER/REPO)"),
+        "{unusable}"
+    );
+
+    for r in [&synced, &unknown, &unusable] {
+        assert!(r.contains(record), "{r}");
+        assert!(r.contains("\"continue\""), "{r}");
+        assert!(!r.contains("open a PR on"), "no store to name: {r}");
+        assert!(!r.contains("FLEET.md"), "{r}");
+        assert!(!r.contains("write `break-glass"), "{r}");
+    }
 }
 
 #[test]
@@ -201,7 +314,7 @@ fn toggle_off_allows() {
             &ctx,
             &FakeRoster,
             || false,
-            || None,
+            || RecordStore::Unknown,
             "d"
         ),
         None
@@ -548,7 +661,7 @@ impl CfgFx {
             home: Some(self.dir.path().to_path_buf()),
         };
         let roster = super::roster::ProcessRoster::new(self.dir.path());
-        check(command, &ctx, &roster, || true, || None, "2026-11-06")
+        check(command, &ctx, &roster, || true, || RecordStore::Unknown, "2026-11-06")
     }
 }
 

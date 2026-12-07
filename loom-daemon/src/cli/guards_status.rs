@@ -2,6 +2,9 @@
 //! with its source, hook wiring, decision-log summary, and misconfiguration
 //! warnings. Argument parsing and rendering only; the logic is
 //! [`crate::guards_status`]. Always exits 0 (it is a diagnostic).
+//!
+//! `guards verdict` (epic #17177) journals one `guard.verdict` span for the
+//! generic guard's ask/deny; the logic is [`crate::guard_verdict`].
 
 use std::path::PathBuf;
 
@@ -21,6 +24,28 @@ pub enum GuardsCommand {
     /// unresolvable) remote payload on, or pushes files onto, a fleet host;
     /// exit 0 otherwise, or when `guards.remoteFleetExec=false`.
     RemoteExec(RemoteExecArgs),
+    /// Record one ask or deny from the generic destructive-command guard as a
+    /// `guard.verdict` span (epic #17177). Reads the command on stdin (hashed,
+    /// never stored) and appends the span to the execution's trace journal
+    /// (`LOOM_TRACE_CONTEXT_FILE` + `LOOM_TRACEPARENT`). Silent, and always
+    /// exits 0: with no traced execution it records nothing.
+    Verdict(VerdictArgs),
+}
+
+#[derive(clap::Args)]
+pub struct VerdictArgs {
+    /// The guard's decision.
+    #[arg(long, value_enum)]
+    verdict: crate::guard_verdict::Verdict,
+
+    /// The guard's rule tag (the second argument of its deny/ask helper).
+    #[arg(
+        long,
+        value_name = "TAG",
+        default_value = "",
+        allow_hyphen_values = true
+    )]
+    rule: String,
 }
 
 #[derive(clap::Args)]
@@ -37,7 +62,8 @@ pub struct RemoteExecArgs {
 
 #[derive(clap::Args)]
 pub struct StatusArgs {
-    /// Repository root. Defaults to the current directory.
+    /// Repository root. Defaults to the Git root of the current directory,
+    /// or the current directory outside a worktree.
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
 
@@ -54,6 +80,10 @@ impl GuardsCommand {
     pub fn run(self) -> Result<()> {
         match self {
             GuardsCommand::Status(args) => args.run(),
+            GuardsCommand::Verdict(args) => {
+                crate::guard_verdict::record_process(args.verdict, &args.rule);
+                Ok(())
+            }
             GuardsCommand::RemoteExec(args) => {
                 let cwd = args
                     .cwd
@@ -74,15 +104,18 @@ impl GuardsCommand {
 
 impl StatusArgs {
     fn run(self) -> Result<()> {
+        let directory = self
+            .repo
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let inputs = Inputs {
-            repo_root: self
-                .repo
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from(".")),
+            git_root: crate::session_scratch::repo_root_for(&directory),
+            directory,
             home: std::env::var_os("HOME").map(PathBuf::from),
             now: chrono::Utc::now(),
             ask_threshold: self.ask_threshold,
             log_path: std::env::var_os("LOOM_GUARD_DECISION_LOG_FILE").map(PathBuf::from),
+            inherited_scratch_root: std::env::var_os(crate::session_scratch::ROOT_ENV),
+            scratch_free_gb: None,
         };
         let report = guards_status::collect(&inputs);
         if self.json {

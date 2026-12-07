@@ -561,14 +561,14 @@ const ROLE_HEADER_PREFIX: &str = "==== loom-daemon role_runner: ";
 
 /// Read exactly one tick from the append-only role log, even if the next
 /// tick already wrote its header before this tick's feedback was consumed.
-pub(super) fn role_log_section<'a>(contents: &'a str, timestamp: &str) -> Option<&'a str> {
+pub(crate) fn role_log_section<'a>(contents: &'a str, timestamp: &str) -> Option<&'a str> {
     role_log_invocation(contents, timestamp)?
         .split_once('\n')
         .map(|(_, body)| body)
 }
 
 /// Include the matched header for consumers that parse launch metadata.
-pub(super) fn role_log_invocation<'a>(contents: &'a str, timestamp: &str) -> Option<&'a str> {
+pub(crate) fn role_log_invocation<'a>(contents: &'a str, timestamp: &str) -> Option<&'a str> {
     let header = format!("{ROLE_HEADER_PREFIX}{timestamp} role=");
     let (at, _) = contents
         .match_indices(&header)

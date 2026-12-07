@@ -45,7 +45,7 @@ fn an_invalid_or_empty_account_omits_both_keys() {
 
 #[test]
 fn the_keys_are_in_the_export_allowlist() {
-    for key in [KEY, CODEX_KEY] {
+    for key in [KEY, CODEX_KEY, CACHE_AFFINITY_HIT_KEY] {
         assert!(crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS.contains(&key), "{key}");
     }
     // And both survive the span journal's content filter.
@@ -114,6 +114,38 @@ fn usage_reads_each_key_on_its_own_terms() {
     stamp_agreed(&mut usage, [&legacy, &current]);
     assert_eq!(usage[CODEX_KEY], "agent-2");
     assert!(!usage.contains_key(KEY), "only one launch names it");
+}
+
+#[test]
+fn usage_inherits_cache_affinity_hit_only_when_launches_agree() {
+    let mut hit = stamped("claude", Some("agent-2"));
+    stamp_cache_affinity_hit(&mut hit, Some(true));
+    let mut miss = stamped("claude", Some("agent-2"));
+    stamp_cache_affinity_hit(&mut miss, Some(false));
+    let absent = stamped("claude", Some("agent-2"));
+
+    let mut agreed_hit = TraceAttributes::new();
+    stamp_agreed(&mut agreed_hit, [&hit, &hit]);
+    assert_eq!(agreed_hit.get(CACHE_AFFINITY_HIT_KEY).map(String::as_str), Some("true"));
+
+    let mut agreed_miss = TraceAttributes::new();
+    stamp_agreed(&mut agreed_miss, [&miss, &miss]);
+    assert_eq!(agreed_miss.get(CACHE_AFFINITY_HIT_KEY).map(String::as_str), Some("false"));
+
+    for disagreeing in [
+        vec![&hit, &miss],
+        vec![&miss, &hit],
+        vec![&hit, &absent],
+        vec![&absent, &miss],
+    ] {
+        let mut usage = TraceAttributes::new();
+        stamp_agreed(&mut usage, disagreeing);
+        assert_eq!(usage.get(KEY).map(String::as_str), Some("agent-2"));
+        assert!(
+            !usage.contains_key(CACHE_AFFINITY_HIT_KEY),
+            "disagreeing or partial launches must omit {CACHE_AFFINITY_HIT_KEY}: {usage:?}"
+        );
+    }
 }
 
 /// The process environment `record_drawn_seat` re-enters a launch through:

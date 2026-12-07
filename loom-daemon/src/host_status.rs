@@ -26,6 +26,13 @@
 //! size ([`current_rss_bytes`], #16592) and carries it on the record
 //! unfiltered: one process, one instantaneous value, so there is no EWMA to
 //! keep across a failed read.
+//!
+//! Each tick also accumulates the CPU packages' energy (Issue #17238). On
+//! Linux, [`read_package_energy`] reads the counter of every top-level
+//! `intel-rapl:<n>` zone under `/sys/class/powercap`, once per package (the
+//! `core`, `uncore` and `dram` subzones are parts of a package, not more
+//! packages), and [`CpuEnergy`] turns successive readings into one cumulative
+//! total in joules that never decreases while the daemon runs.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -111,6 +118,16 @@ pub struct GpuReadings {
     pub mem_total_bytes: u64,
 }
 
+/// One CPU package's energy counter, as a Linux powercap zone exposes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageEnergy {
+    /// `energy_uj`: the package's cumulative energy in microjoules since the
+    /// counter's epoch, wrapping within [`PackageEnergy::max_energy_range_uj`].
+    pub energy_uj: u64,
+    /// `max_energy_range_uj`: the counter's wrap range in microjoules.
+    pub max_energy_range_uj: u64,
+}
+
 /// One tick's raw OS readings. `None` is "could not read", never zero.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Readings {
@@ -136,6 +153,92 @@ pub struct Readings {
     pub gpu: Option<GpuReadings>,
     /// Resident set size of this daemon process ([`current_rss_bytes`]).
     pub daemon_rss_bytes: Option<u64>,
+    /// Every CPU package zone (`intel-rapl:<n>`, Linux powercap), keyed by
+    /// zone name. `None` when the platform exposes none or any of them is
+    /// unreadable: a sum over some of the packages would under-report the
+    /// host, so the tick has no reading rather than a partial one.
+    pub cpu_package_energy: Option<BTreeMap<String, PackageEnergy>>,
+}
+
+/// No CPU package draws more than this many watts. It bounds what one tick
+/// may read as a counter wrap: anything larger is a reset, whose interval
+/// adds nothing. Well above any shipping server socket's rating, and low
+/// enough that a reset is only mistaken for a wrap while the counter sits in
+/// the last few kilojoules of its range.
+const MAX_PACKAGE_WATTS: f64 = 1000.0;
+
+/// The CPU-package energy accumulator: successive per-zone counter readings
+/// become one cumulative total that never decreases while the daemon runs.
+#[derive(Debug, Default)]
+struct CpuEnergy {
+    /// The cumulative total in microjoules; `None` until the first read.
+    total_uj: Option<u128>,
+    /// The previous tick's counter and range per zone. A zone missing here was
+    /// not read on the immediately preceding tick and has no baseline.
+    prev: BTreeMap<String, (u64, u64)>,
+    /// The previous tick's time on the sampler's clock.
+    prev_t: Option<f64>,
+}
+
+impl CpuEnergy {
+    /// Folds one tick's zone readings, taken at `t` seconds on the sampler's
+    /// clock, into the cumulative total in joules. `None` when no package was
+    /// readable: no point, never a zero.
+    fn step(&mut self, zones: Option<&BTreeMap<String, PackageEnergy>>, t: f64) -> Option<f64> {
+        let Some(zones) = zones.filter(|zones| !zones.is_empty()) else {
+            // Nothing readable: no point, and no baseline for the next tick,
+            // whose counter cannot be proven to have run on through the gap.
+            self.prev.clear();
+            self.prev_t = None;
+            return None;
+        };
+        let dt = self.prev_t.map(|prev_t| t - prev_t).filter(|dt| *dt > 0.0);
+        let mut total = self.total_uj.unwrap_or_else(|| {
+            // First read: the counters themselves, once per package.
+            zones.values().map(|z| u128::from(z.energy_uj)).sum()
+        });
+        for (name, zone) in zones {
+            if let Some((prev_uj, prev_range)) = self.prev.get(name) {
+                if let Some(d) = dt.and_then(|dt| counter_delta(*zone, *prev_uj, *prev_range, dt)) {
+                    total += u128::from(d);
+                }
+            }
+        }
+        self.total_uj = Some(total);
+        self.prev = zones
+            .iter()
+            .map(|(name, z)| (name.clone(), (z.energy_uj, z.max_energy_range_uj)))
+            .collect();
+        self.prev_t = Some(t);
+        Some(uj_to_joules(total))
+    }
+}
+
+/// Microjoules to joules.
+fn uj_to_joules(uj: u128) -> f64 {
+    uj as f64 / 1e6
+}
+
+/// The energy one package consumed between two consecutive reads of its
+/// counter, `prev_uj` (then of range `prev_range_uj`) and `now`, in
+/// microjoules. `None` when the counter's continuity was lost and the
+/// interval must add nothing rather than a guess: the zone now reports
+/// another range (a different counter under the same name), or it decreased
+/// by more than a wrap can explain. A decrease is a wrap at the range only
+/// when the energy it implies is at most [`MAX_PACKAGE_WATTS`] sustained over
+/// `dt` seconds; a reset is otherwise indistinguishable from a wrap, and this
+/// bound is what keeps one from becoming a power spike.
+fn counter_delta(now: PackageEnergy, prev_uj: u64, prev_range_uj: u64, dt: f64) -> Option<u64> {
+    if now.max_energy_range_uj != prev_range_uj {
+        return None;
+    }
+    if now.energy_uj >= prev_uj {
+        return Some(now.energy_uj - prev_uj);
+    }
+    let wrapped = prev_range_uj
+        .checked_sub(prev_uj)?
+        .checked_add(now.energy_uj)?;
+    (uj_to_joules(u128::from(wrapped)) <= MAX_PACKAGE_WATTS * dt).then_some(wrapped)
 }
 
 /// One EWMA filter. A signal that goes unread for longer than
@@ -186,6 +289,7 @@ pub struct HostStatusSampler {
     host_filters: HashMap<&'static str, Ewma>,
     volume_filters: HashMap<&'static str, Ewma>,
     prev: Option<Prev>,
+    cpu_energy: CpuEnergy,
 }
 
 /// The most recent record the collector tick produced (#12113).
@@ -403,6 +507,9 @@ impl HostStatusSampler {
             filtered,
             volumes,
             daemon_rss_bytes: readings.daemon_rss_bytes,
+            cpu_package_energy_joules: self
+                .cpu_energy
+                .step(readings.cpu_package_energy.as_ref(), t),
         }
     }
 }
@@ -418,7 +525,8 @@ fn time_to_full_owned(m: &BTreeMap<String, f64>) -> Option<f64> {
 }
 
 /// Read every signal the platform can give. Blocking: a handful of small
-/// `/proc` reads and one `statvfs` on Linux; run it under `spawn_blocking`.
+/// `/proc` reads, the powercap zone files and one `statvfs` on Linux; run it
+/// under `spawn_blocking`.
 #[must_use]
 pub fn read_os(workspace_root: &Path) -> Readings {
     let pressure = crate::host_pressure::sample();
@@ -440,7 +548,58 @@ pub fn read_os(workspace_root: &Path) -> Readings {
         volume_free_bytes: volume_free_bytes(&workspace_root.join(".loom").join("worktrees")),
         gpu: read_gpu(),
         daemon_rss_bytes: current_rss_bytes(),
+        cpu_package_energy: read_cpu_package_energy(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_cpu_package_energy() -> Option<BTreeMap<String, PackageEnergy>> {
+    read_package_energy(Path::new("/sys/class/powercap"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_cpu_package_energy() -> Option<BTreeMap<String, PackageEnergy>> {
+    None
+}
+
+/// Whether `name` is a top-level RAPL package zone, `intel-rapl:<n>`. The
+/// controller entry `intel-rapl`, the child domains `intel-rapl:<n>:<m>`
+/// (`core`, `uncore`, `dram`) and other drivers' zones are not.
+fn is_package_zone(name: &str) -> bool {
+    name.strip_prefix("intel-rapl:")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The CPU package zones under a Linux powercap class directory (as
+/// `/sys/class/powercap`): every top-level `intel-rapl:<n>` zone whose
+/// `energy_uj` and `max_energy_range_uj` both read, keyed by zone name.
+/// `None` when there is none, or any of them is unreadable: the host's
+/// package energy is all of its packages or no reading.
+#[must_use]
+pub fn read_package_energy(class_dir: &Path) -> Option<BTreeMap<String, PackageEnergy>> {
+    let zones: BTreeMap<String, PackageEnergy> = std::fs::read_dir(class_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_package_zone(name))
+        .map(|name| read_zone(&class_dir.join(&name)).map(|zone| (name, zone)))
+        .collect::<Option<_>>()?;
+    (!zones.is_empty()).then_some(zones)
+}
+
+fn read_zone(zone_dir: &Path) -> Option<PackageEnergy> {
+    let energy_uj = read_uj(&zone_dir.join("energy_uj"))?;
+    let max_energy_range_uj = read_uj(&zone_dir.join("max_energy_range_uj")).filter(|r| *r > 0)?;
+    Some(PackageEnergy {
+        energy_uj,
+        max_energy_range_uj,
+    })
+}
+
+/// One sysfs counter file, a decimal `u64` with the kernel's trailing
+/// newline. `None` when it is missing, unreadable or malformed.
+fn read_uj(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// Free bytes (`f_bavail * f_frsize`) of the volume holding `path`, walking up
