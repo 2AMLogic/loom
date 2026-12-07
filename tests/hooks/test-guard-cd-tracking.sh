@@ -153,6 +153,17 @@ check_cwd 'if true; then unset HOME; fi; cd' "$unknown"
 check_cwd 'f() { unset HOME; }; f; cd' "$unknown"
 # A $HOME READ is not a rebinding: the cd still lands in the fixture home.
 check_cwd 'echo $HOME; cd' "$fixture_home"
+# Declaration options may be +-prefixed and the declared name may be quoted:
+# neither is a spelling the variable map tracks, so HOME is UNPROVEN.
+check_cwd 'declare +x HOME=/root; cd' "$unknown"
+check_cwd 'typeset +x HOME=/root; cd' "$unknown"
+check_cwd 'declare +i HOME=/root; cd' "$unknown"
+check_cwd 'export "HOME"=/root; cd' "$unknown"
+# Controls: a +-option declaration the map resolves, and declarations that do
+# not rebind HOME, still resolve to a concrete directory.
+check_cwd 'declare +x HOME=@FX@/local; cd' "@FX@/local"
+check_cwd 'export HOME; cd' "$fixture_home"
+check_cwd 'readonly HOME; cd' "$fixture_home"
 # A HOME assignment behind a leading redirection is performed by bash too.
 check_cwd '>/dev/null HOME=@FX@/saved; cd' "$unknown"
 check_cwd '2>/dev/null HOME=/tmp; cd' "$unknown"

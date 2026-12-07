@@ -3086,7 +3086,7 @@ function cd_argidx(toks, m, cdw,   j, k, w, noopt, non, last, r) {
 # shell word expansion and later commands still use the persistent binding.
 # Standalone assignments (including redirections) and declarations such as
 # export continue through the normal variable map.
-function scope_command_home(seg,   off, words, n, j, r, s, m, w, skipped, rest, wl) {
+function scope_command_home(seg,   off, words, n, j, r, s, m, w, skipped, rest, wl, dk, dl) {
     HOME_LOCAL = 0
     HOME_VALUE = ""
     # Redirections are legal anywhere in a simple command, glued or not
@@ -3143,10 +3143,21 @@ function scope_command_home(seg,   off, words, n, j, r, s, m, w, skipped, rest, 
         # the only way to rebind HOME is to NAME it (builtin/command/time/eval
         # unset, $C unset, printf -v, a compound or function body). A bare
         # HOME word that is not a $HOME / ${HOME} read leaves it UNPROVEN.
-        # Declarations (export/declare/typeset/readonly/local HOME=...) are
-        # tracked by the ordinary variable map, so they are not claimed here.
-        if (seg !~ /^(export|declare|typeset|readonly|local)[ \t]/ &&
-            match(seg, /(^|[^A-Za-z0-9_${])HOME([^A-Za-z0-9_]|$)/)) varmap["HOME"] = "$"
+        # A declaration (export/declare/typeset/readonly/local) is claimed
+        # only when the ordinary variable map will NOT record its HOME
+        # assignment: strip the keyword and its -/+ options, step over the
+        # assignment words the map does track, and fail closed if what is
+        # left still spells a HOME assignment (quoted or escaped name, ...).
+        # A bare `export HOME`, `export -p HOME` or `readonly HOME` rebinds
+        # nothing, so it stays provable.
+        if (seg ~ /^(export|declare|typeset|readonly|local)[ \t]/) {
+            dk = seg
+            sub(/^(export|declare|typeset|readonly|local)[ \t]+/, "", dk)
+            while (dk ~ /^[-+]/) { if (!sub(/^[-+][^ \t]*[ \t]*/, "", dk)) break }
+            while ((dl = match_assignword(dk, 0)) > 0) dk = substr(dk, dl + 1)
+            gsub(/["'"'"'\\]/, "", dk)
+            if (match(dk, /(^|[ \t])HOME[+]?=/)) varmap["HOME"] = "$"
+        } else if (match(seg, /(^|[^A-Za-z0-9_${])HOME([^A-Za-z0-9_]|$)/)) varmap["HOME"] = "$"
         return
     }
     off = skip_assign_words(seg)
@@ -6526,8 +6537,8 @@ parse_force_ops() {
             # existing dispatch below.
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
-                while (seg ~ /^-/) {
-                    if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
+                while (seg ~ /^[-+]/) {
+                    if (!sub(/^[-+][^ \t]*[ \t]*/, "", seg)) break
                 }
             }
             while ((_alen = next_assignword_len(seg, 0)) > 0) {
@@ -6807,8 +6818,8 @@ resolve_stash_cwd() {
             _saseg = wseg
             if (_saseg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", _saseg)
-                while (_saseg ~ /^-/) {
-                    if (!sub(/^-[^ \t]*[ \t]*/, "", _saseg)) break
+                while (_saseg ~ /^[-+]/) {
+                    if (!sub(/^[-+][^ \t]*[ \t]*/, "", _saseg)) break
                 }
             }
             while ((_salen = match_assignword(_saseg, 1)) > 0) {
@@ -11418,8 +11429,8 @@ function _mktemp_strip_decl_kw(seg,   out) {
     out = seg
     if (out ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
         sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", out)
-        while (out ~ /^-/) {
-            if (!sub(/^-[^ \t]*[ \t]*/, "", out)) break
+        while (out ~ /^[-+]/) {
+            if (!sub(/^[-+][^ \t]*[ \t]*/, "", out)) break
         }
     }
     return out
@@ -12790,8 +12801,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # command in the same segment to be skipped.
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
-                while (seg ~ /^-/) {
-                    if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
+                while (seg ~ /^[-+]/) {
+                    if (!sub(/^[-+][^ \t]*[ \t]*/, "", seg)) break
                 }
             }
             while ((_alen = match_assignword(seg, 0)) > 0) {
