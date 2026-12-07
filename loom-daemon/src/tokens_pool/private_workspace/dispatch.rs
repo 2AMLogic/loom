@@ -252,6 +252,7 @@ impl Selection {
             volume: "v".into(),
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -1015,6 +1016,7 @@ mod tests {
             volume: workspace_volume_name(name),
             profile: profile.canonicalize().unwrap(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -1393,6 +1395,73 @@ mod tests {
         }
         assert_eq!(refusal(), contained_refusal(Some(missing), 4));
     }
+
+    /// The Docker fixture's bare-host shape (#15356): the registry names
+    /// accounts, but none is provisioned under the acting profile root, so the
+    /// inventory is empty. A `LOOM_CODEX_PROFILE` pin keeps binding and never
+    /// walks, so it is refused for the pin itself; only an unpinned draw
+    /// reaches the walk that names the pool's missing registration.
+    #[test]
+    #[serial_test::serial]
+    fn a_contained_draw_on_an_unprovisioned_root_refuses_for_the_pin_or_the_pool() {
+        use super::super::super::paths::SHARED_ACCOUNTS_ROOT_ENV;
+        let _fork = super::super::tests::fork_guard();
+        let here = "https://github.com/2AMLogic/gf180-parasynth";
+        let ws = workspace_with_origin(&format!("{here}.git"));
+        let shared_root = tempfile::tempdir().unwrap();
+        let accounts = ["unprovisioned-a", "unprovisioned-b"]
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"provider":"codex","name":"{name}","credential_kind":"codex_home","credential_reference":"{name}","enabled":true}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::create_dir_all(ws.path().join(".loom")).unwrap();
+        std::fs::write(
+            ws.path().join(".loom/accounts.json"),
+            format!(r#"{{"version":1,"accounts":[{accounts}]}}"#),
+        )
+        .unwrap();
+        let manifests = ws.path().join(".loom/runtimes");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(manifests.join("codex.json"), r#"{"accountProvider":"codex"}"#).unwrap();
+        let _shared =
+            crate::env_test_support::EnvGuard::set(SHARED_ACCOUNTS_ROOT_ENV, shared_root.path());
+        let _pins = crate::env_test_support::EnvGuard::clear(&[
+            "CODEX_HOME",
+            "LOOM_CODEX_HOME",
+            "LOOM_CODEX_PROFILE",
+            "LOOM_CODEX_NO_EXEC",
+            "LOOM_PRIVATE_LEASE_FD",
+            "LOOM_SPAWN_NO_EXPORT",
+        ]);
+        let empty = tempfile::tempdir().unwrap();
+        let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(empty.path());
+        let refusal = || {
+            Selection::prepare_contained(
+                ws.path(),
+                None,
+                JobKind::Role,
+                None,
+                "fixture",
+                "builder",
+                ForgeNeed::of_role("builder"),
+            )
+            .err()
+            .expect("containment requires a provisioned private clone")
+            .to_string()
+        };
+        // The pinned account is not provisioned under this root: the pin is
+        // refused for itself, exactly as on a pool that does own clones.
+        let _pin = crate::env_test_support::EnvGuard::set("LOOM_CODEX_PROFILE", "unprovisioned-a");
+        assert_eq!(refusal(), "Codex account not found");
+        drop(_pin);
+        // Unpinned: the walk diagnoses the pool. Nothing registers the
+        // repository, and no host-mode seat was offered to count either.
+        assert_eq!(refusal(), contained_refusal(logical_repository(ws.path()).as_deref(), 0));
+    }
     fn fixture_config() -> Config {
         Config {
             schema_version: 1,
@@ -1406,6 +1475,7 @@ mod tests {
             volume: "v".into(),
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
