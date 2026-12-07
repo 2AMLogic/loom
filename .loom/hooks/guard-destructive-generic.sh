@@ -3988,15 +3988,18 @@ _MASKHEREDOC_AWK='
 # unquoted one (command substitution expanded by the OUTER shell while
 # building the body, see mask_heredoc_bodies_selective()) read this right
 # after calling heredoc_delim_at(); it is only meaningful when the return
-# value is non-empty.
+# value is non-empty. The same holds for HEREDOC_DELIM_DASH (#16982): 1 when
+# the operator was `<<-`, the only form under which bash strips leading tabs
+# from the closing delimiter line.
 function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     HEREDOC_DELIM_QUOTED = 0
+    HEREDOC_DELIM_DASH = 0
     start = p + 2
     # `<<<` is a herestring, never a heredoc opener.
     if (substr(line, start, 1) == "<") return ""
-    if (substr(line, start, 1) == "-") start++
+    if (substr(line, start, 1) == "-") { start++; HEREDOC_DELIM_DASH = 1 }
     while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
     qc = ""
     c = substr(line, start, 1)
@@ -4421,13 +4424,138 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
+# =============================================================================
+# HEREDOC BODY BOUNDARY (#16982). bash starts a heredoc body on the line after
+# the LOGICAL line holding the `<<`; it reads the bodies of several heredocs
+# opened on one line one after another, each ending at the first line equal to
+# its delimiter; and it strips leading tabs from a delimiter line under `<<-`
+# only. mask_heredoc_bodies_selective() used to decide all of that from
+# physical line shape alone: the body was every line after the opener line up
+# to the first tab-stripped line equal to the delimiter, and only the first
+# `<<` on a line was ever resolved. Where the real boundary is later, the
+# lines it blanked are COMMAND text, and deleting a quote from such a line
+# leaves the downstream lexer (qsplit()/mask_ws()/mask_gt()) reading the rest
+# of the command in the wrong quote state, so a later write is quoted data.
+# Measured fail-OPEN from a .loom-managed worktree (real bash writes the main
+# checkout, the guard allows; each no-quote control denies):
+#
+#   cat <<EOF "abc         the opener line ends inside a quote; it closes on
+#   a "b                     line 2, so the body is the `EOF` line alone
+#   EOF
+#   echo "x # y" ; cp /tmp/a "<main>/b"
+#
+#   cat <<EOF                a tab-indented delimiter under a plain `<<` is
+#   a "b                     body text; the body runs to the second `EOF`
+#   	EOF
+#   c"
+#   EOF
+#   echo "x # y" ; cp /tmp/a "<main>/b"
+#
+#   cat <<A <<B              the body of the SECOND heredoc was never searched
+#   x
+#   A
+#   a "b
+#   B
+#   echo "x # y" ; cp /tmp/a "<main>/b"
+#
+# Three rules replace the guess:
+#   1. the body starts after the opener LOGICAL line -- heredoc_opener_cmdend()
+#      below;
+#   2. a candidate delimiter line has leading tabs stripped only for `<<-`
+#      (HEREDOC_DELIM_DASH, set by heredoc_delim_at());
+#   3. EVERY `<<` on the opener line is resolved left to right, each body
+#      searched from the line after the previous one closed.
+#
+# DIRECTION, stated: rules 1 and 2 only move the boundary later or leave it,
+# so they blank less than before and can only turn an allow into a deny. Rule
+# 3 blanks lines it did not before -- the body of the second (third, ...) top
+# level heredoc on the line, which bash reads as body text of the same sink --
+# so it can turn a deny into an allow; that direction is measured, not
+# assumed (the LOOM_GUARD_OVERRIDE differential sweep in
+# tests/hooks/lib/guard-destructive-harness.sh).
+#
+# NOT MODELED, and unchanged from before #16982 (the boundary there stays the
+# pre-#16982 one: the line after the opener):
+#   * an opener line ending inside an open `$(` or backtick (`cat <<EOF $(cmd`
+#     + newline): bash continues the command line there and the body starts
+#     later;
+#   * a `<<` sitting inside a quoted string (`cat "a <<EOF`): never an opener
+#     for bash, still resolved as the first one on a line. A LATER `<<` on the
+#     line is resolved only where it is unquoted (rule 3), so this one never
+#     acquires a body of its own;
+#   * quote state carried INTO a line from an earlier physical line: a line
+#     that begins inside a string opened on a previous line is walked from
+#     unquoted.
+# =============================================================================
+# The index of the last physical line of the logical line that begins at line
+# i, given the `<<` at byte offset p of line i. As a side effect sets
+# HEREDOC_P_MODE to the quote mode at that `<<`: 0 unquoted, otherwise the
+# open quote character, or "#" inside a comment.
+#
+# The walk is this file'"'"'s usual quote tracker (single-quoted, double-quoted,
+# backslash pairs as escapes, an unquoted `#` at a word start commenting to
+# the line end -- the rule mask_comment() uses). A physical line end ends the
+# logical line unless a quote is open or the line ends in a backslash, exactly
+# as in bash. The one deliberate exception: a quote still open at the end of
+# line i that was opened to the LEFT of the `<<` does NOT extend the line.
+# That is the `--body "$(cat <<'"'"'EOF'"'"'` idiom -- the `<<` belongs to the
+# command inside the substitution, which ends at that newline and whose body
+# really does start on the next line; treating it as an open quote would
+# leave every such body visible (#5000/#5181). Everything to the RIGHT of the
+# `<<` is the opener'"'"'s own command line (shape 1 above) and does extend it.
+# An opener that never terminates yields nl: nothing follows it, so nothing
+# is blanked.
+function heredoc_opener_cmdend(lines, nl, i, p,   ln, n, k, c, mode, qcol, prev, cont, SQ, DQ, BS) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    BS = sprintf("%c", 92)    # backslash
+    HEREDOC_P_MODE = 0
+    mode = 0                  # 0 unquoted, SQ single-quoted, DQ double-quoted
+    qcol = 0                  # column where the open quote was opened
+    prev = ""                 # previous byte, for the comment-start test
+    cont = 0                  # the physical line ends in a line continuation
+    for (ln = i; ln <= nl; ln++) {
+        n = length(lines[ln])
+        cont = 0                # whether THIS line ends in a continuation
+        for (k = 1; k <= n; k++) {
+            c = substr(lines[ln], k, 1)
+            if (mode == SQ) {
+                if (c == SQ) mode = 0
+            } else if (c == BS) {
+                # An escape is a line continuation only while UNQUOTED; inside
+                # a double quote the span is open across the newline anyway.
+                if (mode == 0 && k == n) cont = 1
+                k++
+            } else if (mode == DQ) {
+                if (c == DQ) mode = 0
+            } else if (c == SQ || c == DQ) {
+                mode = c
+                qcol = k
+            } else if (c == "#" && (k == 1 || prev == " " || prev == "\t")) {
+                if (ln == i && k < p) HEREDOC_P_MODE = "#"
+                return ln          # an unquoted comment runs to the line end
+            }
+            if (ln == i && k == p) HEREDOC_P_MODE = mode
+            prev = c
+        }
+        if (mode != 0) {
+            if (ln == i && qcol < p) return ln   # the idiom, see above
+            continue               # opened to the right: bash keeps reading
+        }
+        if (!cont) return ln
+        prev = ""
+    }
+    return nl
+}
+# =============================================================================
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, delim_dash, cmdend, bodystart, closeat, lastclose, p, off, MASKC, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
+        lastclose = 0         # delimiter line of the last heredoc closed on i
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
@@ -4435,11 +4563,19 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             off = p + 2
             delim = heredoc_delim_at(line, p)
             delim_quoted = HEREDOC_DELIM_QUOTED
+            delim_dash = HEREDOC_DELIM_DASH
             if (delim == "") continue
+            # BODY BOUNDARY (#16982, header above): the body starts after the
+            # opener'"'"'s logical line and after the previous heredoc opened on
+            # the same line has closed. Once one has closed, a later `<<` is
+            # an opener only where it is unquoted.
+            cmdend = heredoc_opener_cmdend(lines, nl, i, p)
+            if (lastclose > 0 && HEREDOC_P_MODE != 0) continue
+            bodystart = (lastclose > 0 ? lastclose + 1 : cmdend + 1)
             closeat = 0
-            for (j = i + 1; j <= nl; j++) {
+            for (j = bodystart; j <= nl; j++) {
                 trimmed = lines[j]
-                sub(/^\t+/, "", trimmed)
+                if (delim_dash) sub(/^\t+/, "", trimmed)
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
@@ -4463,13 +4599,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
             hasmarker = 0
             if (shell_only && interpreter_opener_kind(line) == "structured") {
                 bodytext = ""
-                for (j = i + 1; j < closeat; j++)
+                for (j = bodystart; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
                 hasmarker = structured_body_has_write_marker(bodytext)
             }
             if (hasmarker) {
                 first = 1
-                for (j = i + 1; j < closeat; j++) {
+                for (j = bodystart; j < closeat; j++) {
                     if (first) {
                         lines[j] = "> __loom_opaque_heredoc_write__"
                         first = 0
@@ -4488,7 +4624,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 # a re-parsing consumer in the true original command, in which
                 # case the body is masked NOT AT ALL (fail closed) -- see
                 # _heredoc_quoted_capture_reparsed() below.
-                for (j = i + 1; j < closeat; j++) {
+                for (j = bodystart; j < closeat; j++) {
                     body = lines[j]
                     gsub(/./, MASKC, body)
                     lines[j] = body
@@ -4513,17 +4649,17 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 delete _HBEF_LIVE
                 _HBEF_DEPTH = 0
                 _HBEF_BTOPEN = 0
-                _heredoc_mark_live_lines(lines, i + 1, closeat)
-                for (j = i + 1; j < closeat; j++) {
+                _heredoc_mark_live_lines(lines, bodystart, closeat)
+                for (j = bodystart; j < closeat; j++) {
                     if (_HBEF_LIVE[j]) continue
                     body = lines[j]
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
             }
-            i = closeat            # resume scanning after the delimiter line
-            break
+            lastclose = closeat    # a later `<<` on line i searches after this
         }
+        if (lastclose > 0) i = lastclose   # resume after the last delimiter line
     }
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]

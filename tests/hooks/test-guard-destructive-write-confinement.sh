@@ -3042,6 +3042,134 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16982: the write scan's heredoc body boundary
+# (mask_heredoc_bodies_selective()).
+#
+# bash starts a heredoc body on the line after the opener's LOGICAL line,
+# reads the bodies of several heredocs opened on one line one after another,
+# and strips leading tabs from the delimiter line under `<<-` only. The scan
+# decided the boundary from physical line shape alone, so whenever the real
+# boundary was later it blanked COMMAND text -- and a quote on the blanked
+# line was deleted with it, which left qsplit()/mask_ws() reading the rest of
+# the command in the wrong quote state. A `cp` after such a line was quoted
+# data: from a builder's worktree it wrote the main checkout and ALLOWED.
+#
+# Fixture = the issue's: the cwd is the linked `.loom-managed` worktree and
+# the target is the main checkout. Verdicts probed on origin/main @
+# e047d9432 (a pre-fix copy through LOOM_GUARD_OVERRIDE): every deny row
+# marked "was: allow" ALLOWED there; every other row keeps its verdict.
+_C16982_MAIN_RE="$_C16826_MAIN_RE"
+_C16982_NAMES="write to '$_C16982_MAIN_RE/b' resolves to the main repository checkout"
+_C16982_SRC="/tmp/loom-test-$$-16982-src"
+: > "$_C16982_SRC"
+
+# 1. The opener line ends inside a quote (the issue's first repro). bash
+#    closes the quote on line 2, so the body is the `EOF` line alone and the
+#    last line runs. The scan took line 2 for body text, blanked its closing
+#    quote on it, and read `; cp ...` as quoted data.
+assert_deny_reason_matches "write-confinement (#16982 shape 1): opener line ending inside a quote -- cp after the heredoc denies and names the target (was: allow)" \
+    $'cat <<EOF "abc\na "b\nEOF\necho "x # y" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$_C16982_NAMES" "$WT_LINKED_DIR"
+# The quote may close any number of lines later.
+assert_deny_reason_matches "write-confinement (#16982 shape 1): the quote closing two lines after the opener still denies and names the target (was: allow)" \
+    $'cat <<EOF "abc\na b\nc"\nEOF\necho "x # y" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$_C16982_NAMES" "$WT_LINKED_DIR"
+# The single-quoted spelling.
+assert_deny "write-confinement (#16982 shape 1): a single-quoted continuation of the opener line denies" \
+    $'cat <<EOF '"'"'abc\na '"'"'b\nEOF\necho "x # y" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$WT_LINKED_DIR"
+# A `<<` sitting inside that open quote is not an opener for bash: it must
+# not acquire a body of its own once the real heredoc has closed, or the cp
+# on that supposed body's lines is blanked.
+assert_deny_reason_matches "write-confinement (#16982 shape 1): a <<B inside the opener's quote gets no body of its own -- cp after the real heredoc denies and names the target (was: allow)" \
+    $'cat <<A "x <<B\ny\nz"\nA\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"$'/b\nB' \
+    "$_C16982_NAMES" "$WT_LINKED_DIR"
+# Control: no quote anywhere, the same cp keeps denying.
+assert_deny "write-confinement (#16982 shape 1 control): no quote on the opener line keeps denying" \
+    $'cat <<EOF abc\na b\nEOF\necho "x # y" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$WT_LINKED_DIR"
+
+# 2. A tab-indented delimiter under a plain `<<` is body text (the issue's
+#    second repro): the body runs to the second `EOF` and the last line runs.
+#    The scan closed the body at the tab-indented line and blanked only line
+#    2, so the quote opening on line 4 survived into the scan.
+assert_deny_reason_matches "write-confinement (#16982 shape 2): a tab-indented EOF under a plain << is body text -- cp after the real delimiter denies and names the target (was: allow)" \
+    $'cat <<EOF\na "b\n\tEOF\nc"\nEOF\necho "x # y" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$_C16982_NAMES" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16982 shape 2 control): the same shape without the quotes keeps denying" \
+    $'cat <<EOF\na b\n\tEOF\nc\nEOF\necho "x # y" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$WT_LINKED_DIR"
+# `<<-` still strips the tabs: a tab-indented body line holding `>` is prose,
+# and a write after the closed body still counts.
+assert_allow "write-confinement (#16982 shape 2): <<- still masks a tab-indented body line holding '>'" \
+    $'cat <<-EOF\n\tprose > here\n\tEOF\necho hi' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16982 shape 2): cp after a closed <<- heredoc denies" \
+    $'cat <<-EOF\n\tprose > here\n\tEOF\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$WT_LINKED_DIR"
+
+# 3. A second heredoc opened on the same line (the issue's third repro). Only
+#    the first `<<` was ever resolved, so the second body -- with its quote --
+#    stayed in the scan as command text. The issue's literal repro reads
+#    `echo "x # y"` before the cp. On a tree without #16910 (PR #16991)
+#    mask_comment() strips that cp from COMMAND_NO_COMMENT before this scan
+#    sees it, so the rows here are the `#`-free twins of the same shape; with
+#    #16991's change applied on top of this fix the literal repro denies too.
+assert_deny_reason_matches "write-confinement (#16982 shape 3): a second heredoc on the opener line -- cp after it denies and names the target (was: allow)" \
+    $'cat <<A <<B\nx\nA\na "b\nB\necho "xy" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$_C16982_NAMES" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16982 shape 3): a third heredoc on the opener line denies the same way" \
+    $'cat <<A <<B <<C\nx\nA\ny\nB\na "b\nC\necho "xy" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16982 shape 3): a bare cp right after the second body denies" \
+    $'cat <<A <<B\nx\nA\na "b\nB\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16982 shape 3 control): two heredocs without the quote keep denying" \
+    $'cat <<A <<B\nx\nA\na b\nB\necho "xy" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$WT_LINKED_DIR"
+
+# 4. The same boundary rule through a line continuation: an opener line that
+#    ends in a backslash does not end there either, so the joined line is
+#    command text.
+assert_deny_reason_matches "write-confinement (#16982): opener line ending in a backslash continuation -- cp on the joined line denies and names the target (was: allow)" \
+    $'cat <<EOF \\\nx ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"$'/b\nEOF\necho hi' \
+    "$_C16982_NAMES" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16982): a double-quoted argument continued by a backslash extends the opener line -- cp after the heredoc denies and names the target (was: allow)" \
+    $'cat <<EOF "a\\\nb"\nEOF\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
+    "$_C16982_NAMES" "$WT_LINKED_DIR"
+
+# 5. Must keep allowing. The opener's own continuation lines are command
+#    text now, so the quote characters on them stay in the scan, and the body
+#    after them is still masked. A `#` after the operator is a comment and
+#    ends the opener line right there -- whatever quotes it carries.
+assert_allow "write-confinement (#16982): a multi-line quoted argument after the operator, then a body line holding '>' allows" \
+    $'cat <<EOF "a # b\nc"\nbody > prose\nEOF\necho hi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16982): a comment with an apostrophe after the operator does not extend the opener line (body '>' still masked)" \
+    $'cat <<EOF # don'"'"'t\nbody > prose\nEOF\necho hi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16982): a comment with quotes after the operator does not extend the opener line" \
+    $'cat <<EOF # note "quoted" '"'"'x'"'"'\nbody > prose\nEOF\necho hi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16982): a backslash-escaped quote on the opener line opens nothing" \
+    $'cat <<EOF \\"x\nbody > prose\nEOF\necho hi' "$WT_LINKED_DIR"
+# The heredoc-wrapped --body idiom: its `<<` sits inside a string opened
+# earlier on the line, and its body really does start on the next line.
+assert_allow "write-confinement (#16982): heredoc-wrapped --body after a multi-line argument still masks its body" \
+    'gh pr comment 1 --body "a
+b" "$(cat <<'"'"'EOF'"'"'
+prose > here
+EOF
+)"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16982): heredoc-wrapped --body whose body carries a quote still masks its body" \
+    'gh issue comment 1 --body "$(cat <<'"'"'EOF'"'"'
+prose > "here
+EOF
+)"' "$WT_LINKED_DIR"
+# An interpreter-fed body stays visible, and an ordinary closed heredoc is
+# unchanged.
+assert_deny "write-confinement (#16982): an interpreter-fed heredoc body is still scanned -- cp inside bash <<EOF denies" \
+    $'bash <<EOF\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"$'/b\nEOF' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16982): cp after a properly closed plain heredoc denies" \
+    $'cat <<EOF\nbody\nEOF\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' "$WT_LINKED_DIR"
+
+rm -f "$_C16982_SRC"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
