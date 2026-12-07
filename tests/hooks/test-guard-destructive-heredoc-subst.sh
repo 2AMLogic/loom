@@ -627,6 +627,27 @@ else
 fi
 rm -rf "$BADAWK9870"
 
+# --- Review round 2: false denies the first fix introduced (all harmless) ---
+verdict17107 allow "allow (#17107): a delimiter spelled inside a quoted argument opens no heredoc" \
+    "$(printf '%s\n' "echo 'cat <<EOF'" '# Example: $(halt)')"
+verdict17107 allow "allow (#17107): an arithmetic shift '\$((1 << n))' opens no heredoc" \
+    "$(printf '%s\n' 'echo $((1 << n))' '# Example: $(halt)')"
+verdict17107 allow "allow (#17107): '# cat <<EOF' in a shell comment opens no heredoc" \
+    "$(printf '%s\n' '# cat <<EOF' '# Example: $(halt)')"
+verdict17107 allow "allow (#17107): a partly quoted delimiter E\"OF\" is a quoted delimiter (inert body)" \
+    "$(hd17107 EOF 'cat <<E"OF"' '# Example: $(halt)')"
+verdict17107 allow "allow (#17107): a partly escaped delimiter E\\OF is a quoted delimiter (inert body)" \
+    "$(hd17107 EOF 'cat <<E\OF' '# Example: $(halt)')"
+verdict17107 allow "allow (#17107): a shell comment inside a live \$( ) span is not scanned" \
+    "$(hd17107 EOF 'cat <<EOF' '# $(' '# Documentation: $(halt)' 'printf ok' ')')"
+verdict17107 allow "allow (#17107): a shell comment inside a live \$( ) span with a backtick is not scanned" \
+    "$(hd17107 EOF 'cat <<EOF' '# $(' '# Documentation: `halt`' 'printf ok' ')')"
+# Controls: the real shapes still deny / ask.
+verdict17107 deny "deny (#17107): a live '# \$( halt )' on an unquoted body still denies" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( halt )')"
+verdict17107 deny "deny (#17107): a live substitution after a comment-looking word in a span still denies" \
+    "$(hd17107 EOF 'cat <<EOF' '# $(' 'echo "a #b" ; halt' ')')"
+
 echo ""
 
 # =========================================================================

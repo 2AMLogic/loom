@@ -5637,11 +5637,22 @@ function mask_comment(s, hd,   out, n, i, c, prev, mode, SQ, DQ, lineno, kept) {
 # an escaped backtick open nothing, and `\\` is consumed as a pair, leaving a
 # following `$(` live (backslash parity, #7498). Inside an open span every
 # `(`/`)` is counted, nested or not (#7425).
-function _cm_live_bytes(t,   n, i, c, out, BTC) {
+function _cm_live_bytes(t,   n, i, c, out, BTC, SQ, DQ) {
     BTC = sprintf("%c", 96)   # backtick
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
     n = length(t); i = 1; out = ""
     while (i <= n) {
         c = substr(t, i, 1)
+        # Inside an open substitution a `#` at a word start, outside quotes,
+        # is a shell comment: its text is not executed, so none of it is kept
+        # (a `$(` or backtick in it opens nothing). A wrong quote reading can
+        # only keep MORE text, never drop live text.
+        if (_CM_DEPTH > 0 || _CM_BT) {
+            if (c == SQ && !_CM_DQ) _CM_SQ = !_CM_SQ
+            else if (c == DQ && !_CM_SQ) _CM_DQ = !_CM_DQ
+            else if (c == "#" && !_CM_SQ && !_CM_DQ && (i == 1 || substr(t, i - 1, 1) ~ /[ \t]/)) break
+        }
         if (c == "\\") {
             if (_CM_DEPTH > 0 || _CM_BT) out = out substr(t, i, 2)
             i += 2
@@ -5673,7 +5684,7 @@ function _cm_live_bytes(t,   n, i, c, out, BTC) {
 # body text like any other, so only span bytes are kept there as well.
 function _cm_hd_comment_span(s, i, n, lineno,   out, nl, ce, nextline) {
     out = ""
-    _CM_DEPTH = 0; _CM_BT = 0
+    _CM_DEPTH = 0; _CM_BT = 0; _CM_SQ = 0; _CM_DQ = 0
     nl = index(substr(s, i), "\n")
     while (1) {
         # ce = index of the newline that ends this line, or n + 1.
@@ -5706,10 +5717,11 @@ function _cm_hd_comment_span(s, i, n, lineno,   out, nl, ce, nextline) {
 #
 # _cm_heredoc_bodies(s) marks _CM_UNQ[j] = 1 for every line j of s that is
 # the body of an UNQUOTED-delimiter heredoc -- closed or not. Block detection
-# is the one mask_heredoc_bodies_selective() and heredoc_unquoted_subst_spans()
-# use (same heredoc_delim_at(), same terminator search with the `<<-` tab
-# strip, same resume after the delimiter line), so the comment stripper and
-# the masker cannot disagree about which text is a heredoc body. A QUOTED
+# is the masker'"'"'s (same terminator search with the `<<-` tab strip, same
+# resume after the delimiter line), except that an opener is recognised IN
+# CONTEXT: `<<` inside quotes, inside `$(( … ))`/`(( … ))` arithmetic or in an
+# unquoted `#` comment is not a redirection, and the delimiter is the whole
+# word, so a partly quoted `E"OF"` / `E\OF` is a quoted delimiter. A QUOTED
 # block is jumped, not marked: its body is inert, and an opener that merely
 # sits inside it is body text to bash, not an opener.
 #
@@ -5721,36 +5733,90 @@ function _cm_hd_comment_span(s, i, n, lineno,   out, nl, ce, nextline) {
 # is skipped like the masker skips it.
 # =============================================================================
 _MASKCOMMENT_HD_AWK='
-function _cm_heredoc_bodies(s,   lines, nl, i, j, line, trimmed, delim, closeat, p, off) {
+# _cm_hd_word(line, p) -- the COMPLETE delimiter word of the `<<` at p, quotes
+# and backslashes removed as bash removes them, so `E"OF"`, `E\OF` and `EOF`
+# all give EOF. Sets _CM_WQ = 1 when any part of the word was quoted (the body
+# is then not expanded). Returns "" for a herestring, an empty word, an
+# unterminated quote, or a bare word that starts with a digit.
+function _cm_hd_word(line, p,   k, c, w, e, ln, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    _CM_WQ = 0
+    k = p + 2
+    if (substr(line, k, 1) == "<") return ""
+    if (substr(line, k, 1) == "-") k++
+    while (substr(line, k, 1) == " " || substr(line, k, 1) == "\t") k++
+    ln = length(line); w = ""
+    while (k <= ln) {
+        c = substr(line, k, 1)
+        if (c == "\\") {
+            _CM_WQ = 1; k++
+            if (k <= ln) { w = w substr(line, k, 1); k++ }
+            continue
+        }
+        if (c == SQ || c == DQ) {
+            _CM_WQ = 1
+            e = index(substr(line, k + 1), c)
+            if (e == 0) return ""
+            w = w substr(line, k + 1, e - 1)
+            k += e + 1
+            continue
+        }
+        if (index(" \t;&|<>()", c) > 0) break
+        w = w c; k++
+    }
+    if (w == "") return ""
+    if (!_CM_WQ && w ~ /^[0-9]/) return ""
+    return w
+}
+function _cm_heredoc_bodies(s,   lines, nl, i, j, line, ln, k, c, nx, q, ar, trimmed, delim, closeat, SQ, DQ) {
     delete _CM_UNQ
     if (index(s, "<<") == 0) return 0
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
     nl = split(s, lines, "\n")
     if (nl == 0) return 0
+    q = ""; ar = 0
     for (i = 1; i <= nl; i++) {
-        line = lines[i]
-        off = 1
-        while (1) {
-            p = index(substr(line, off), "<<")
-            if (p == 0) break
-            p = off + p - 1
-            off = p + 2
-            delim = heredoc_delim_at(line, p)
-            if (delim == "") continue
-            closeat = 0
-            for (j = i + 1; j <= nl; j++) {
-                trimmed = lines[j]
-                sub(/^\t+/, "", trimmed)
-                if (trimmed == delim) { closeat = j; break }
+        line = lines[i]; ln = length(line); k = 1
+        while (k <= ln) {
+            c = substr(line, k, 1)
+            if (q != "") {
+                if (c == "\\" && q == DQ) { k += 2; continue }
+                if (c == q) q = ""
+                k++; continue
             }
-            if (closeat == 0) {
-                if (HEREDOC_DELIM_QUOTED) continue
-                for (j = i + 1; j <= nl; j++) _CM_UNQ[j] = 1
-                return 1
+            if (c == "\\") { k += 2; continue }
+            if (c == SQ || c == DQ) { q = c; k++; continue }
+            # An unquoted `#` at a word start comments out the rest of the line.
+            if (c == "#" && (k == 1 || substr(line, k - 1, 1) ~ /[ \t]/)) break
+            nx = substr(line, k + 1, 1)
+            if (ar > 0) {
+                if (c == "(") ar++
+                else if (c == ")") ar--
+                k++; continue
             }
-            if (!HEREDOC_DELIM_QUOTED)
-                for (j = i + 1; j < closeat; j++) _CM_UNQ[j] = 1
-            i = closeat
-            break
+            if (c == "(" && nx == "(") { ar = 2; k += 2; continue }
+            if (c == "<" && nx == "<") {
+                delim = _cm_hd_word(line, k)
+                if (delim == "") { k += 2; continue }
+                closeat = 0
+                for (j = i + 1; j <= nl; j++) {
+                    trimmed = lines[j]
+                    sub(/^\t+/, "", trimmed)
+                    if (trimmed == delim) { closeat = j; break }
+                }
+                if (closeat == 0) {
+                    if (_CM_WQ) { k += 2; continue }
+                    for (j = i + 1; j <= nl; j++) _CM_UNQ[j] = 1
+                    return 1
+                }
+                if (!_CM_WQ)
+                    for (j = i + 1; j < closeat; j++) _CM_UNQ[j] = 1
+                i = closeat
+                break
+            }
+            k++
         }
     }
     return 1
