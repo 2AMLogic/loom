@@ -525,8 +525,10 @@ generation marks alone. When the provider admits a generation request on a
 marked key, the proxy clears the matching older automatic marks on its host.
 It also publishes one recovery per applicable scope when the hold came from
 another host. Every host that reads it drops its own matching older marks.
-The proxy weighs the admission before forwarding the response, so it can
-report a recovery even on the launch's final request. A later refusal on the
+The proxy weighs the admission after forwarding the response, so a slow
+captain never delays the harness's first byte, and it weighs it whether or not
+the client is still connected — so a recovery is still reported on the
+launch's final request. A later refusal on the
 same launch can hold the key again. A stale launch log re-read after a release
 cannot bring its mark back, and delayed evidence cannot move the timestamp of
 a newer refusal backward.
