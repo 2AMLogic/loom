@@ -494,19 +494,36 @@ pub fn gh_failure_detail(out: &crate::cmd_out::CmdOutcome) -> String {
     }
 }
 
+/// Why a `gh api --include` that exited 0 is still no body: its output did not
+/// open with a `2xx` status block, so there is nothing to hand a caller.
+const NO_2XX_STATUS_BLOCK: &str = "exit 0 with no 2xx HTTP status block";
+
 /// A forge read through the reader credential path (#12555), as the PR list
-/// and file reads in the lane already are: `Ok(stdout)` or the failure detail.
+/// and file reads in the lane already are: `Ok(body)` or the failure detail.
 /// Routed as [`ReadClass::Hygiene`] (#15928): every caller is the background
 /// lane, so a read whose readers are at their headroom reserve is shed — no
 /// request — and comes back `Err`, which each caller already fails closed on.
-fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+///
+/// Sent as `gh api --include` (#15893): the facade reads a call's HTTP status
+/// and rate-limit headers only from the status block that flag prints, and
+/// `telemetry-query github-spend` books an `ok` row with no status as
+/// `unmeasured`. The block is stripped here, so callers get the body alone; a
+/// non-2xx answer, or an exit 0 with no `2xx` status block to split, is an
+/// `Err`.
+fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, String> {
     let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     let out = crate::claim_reconciliation::gh_call::read(op, &gh, root)
         .read_class(ReadClass::Hygiene)
+        .args(["api", "--include"])
         .args(args.iter().copied())
         .run();
     match &out {
-        crate::cmd_out::CmdOutcome::Ran(o) if o.status.success() => Ok(o.stdout.clone()),
+        crate::cmd_out::CmdOutcome::Ran(o) if o.status.success() => {
+            crate::forge_listing::parse_http_response(&String::from_utf8_lossy(&o.stdout))
+                .filter(|response| (200..=299).contains(&response.status))
+                .map(|response| response.body)
+                .ok_or_else(|| NO_2XX_STATUS_BLOCK.to_string())
+        }
         _ => Err(gh_failure_detail(&out)),
     }
 }
@@ -516,9 +533,8 @@ pub(super) fn read_raw(root: &Path, endpoint: &str) -> Result<String, String> {
     read_gh(
         "ratification.raw",
         root,
-        &["api", "-H", "Accept: application/vnd.github.raw", endpoint],
+        &["-H", "Accept: application/vnd.github.raw", endpoint],
     )
-    .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 impl InstructionSource for GhInstructionSource<'_> {
@@ -530,14 +546,13 @@ impl InstructionSource for GhInstructionSource<'_> {
             "ratification.pin_commit",
             self.root,
             &[
-                "api",
                 &format!("repos/{repo}/commits/{}", pin.commit),
                 "--jq",
                 ".sha",
             ],
         )
         .map_err(|e| format!("could not resolve {repo}@{}: {e}", pin.commit))?;
-        let resolved = String::from_utf8_lossy(&commit).trim().to_ascii_lowercase();
+        let resolved = commit.trim().to_ascii_lowercase();
         if resolved != pin.commit.to_ascii_lowercase() {
             return Err(format!("{repo}@{} resolved to {resolved}", pin.commit));
         }
@@ -549,10 +564,10 @@ impl InstructionSource for GhInstructionSource<'_> {
         let out = read_gh(
             "ratification.repo_private",
             self.root,
-            &["api", &format!("repos/{repo}"), "--jq", ".private"],
+            &[&format!("repos/{repo}"), "--jq", ".private"],
         )
         .ok()?;
-        match String::from_utf8_lossy(&out).trim() {
+        match out.trim() {
             "true" => Some(true),
             "false" => Some(false),
             _ => None,

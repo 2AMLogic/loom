@@ -501,3 +501,177 @@ fn roll_interrupted_key_is_flagged_rolled() {
         Some(&crate::role_runner::ratification_dispatch::AttemptFailure::Launched(None))
     );
 }
+
+// ---- #15893: the plain reads carry their HTTP evidence -----------------------
+
+/// The status block a core read answers with under `--include`, as `printf`
+/// prints it: a `200` with the free rate-limit headers.
+const INCLUDED_200: &str = r"HTTP/2.0 200 OK\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Limit: 15000\r\nX-Ratelimit-Remaining: 4446\r\nX-Ratelimit-Used: 10554\r\nX-Ratelimit-Reset: 1899999999\r\n\r\n";
+const RESET: i64 = 1_899_999_999;
+
+/// A `gh` that answers like the real one for the lane's plain reads: the
+/// status block only when `--include` was asked for, then the body each read
+/// expects. Returns the program and the log every argv it saw was appended to.
+fn write_plain_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    std::fs::write(dir.join("instructions.md"), "Review the key.").unwrap();
+    let log = dir.join("gh.log");
+    let script = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+case "$*" in *--include*) printf '{block}' ;; esac
+case "$*" in
+  *'Accept: application/vnd.github.raw'*) cat '{instructions}' ;;
+  *'/commits/'*) printf '%s\n' '{sha}' ;;
+  *'--jq .private') printf 'false\n' ;;
+  *) echo "unexpected: $*" 1>&2; exit 64 ;;
+esac"#,
+        log = log.display(),
+        block = INCLUDED_200,
+        instructions = dir.join("instructions.md").display(),
+        sha = EE_SHA,
+    );
+    (crate::gh_invocation::test_support::stub(dir, "gh-plain", &script), log)
+}
+
+/// Run `body` against `program` under a healthy reader, with this thread's
+/// sink at a fresh dir: the raw sink lines it booked.
+fn sink_lines_under(
+    program: std::path::PathBuf,
+    reader: &std::path::Path,
+    body: impl FnOnce(),
+) -> Vec<serde_json::Value> {
+    use crate::forge_identity::{Placement, RouteDecision};
+    use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+    use crate::gh_invocation::test_routing::{install_with_program, TestRouting};
+    let _routing = install_with_program(
+        TestRouting {
+            decision: RouteDecision::Reader {
+                dir: reader.to_path_buf(),
+                app_id: "fixture-reader".into(),
+                placement: Placement::Home,
+            },
+            env: DeriveEnv::default(),
+            checkout: CwdAnswer::Unresolved,
+        },
+        program,
+    );
+    let sink = tempfile::tempdir().unwrap();
+    crate::forge_call_stats::set_test_sink_dir(Some(sink.path().to_path_buf()));
+    body();
+    crate::forge_call_stats::set_test_sink_dir(None);
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(sink.path()).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("calls-") {
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            lines.extend(text.lines().map(|l| serde_json::from_str(l).unwrap()));
+        }
+    }
+    lines
+}
+
+/// The lane's plain reads under the stub `gh`: the rows they booked, and
+/// every argv `gh` saw.
+fn plain_reads(body: impl FnOnce(&std::path::Path)) -> (Vec<serde_json::Value>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, log) = write_plain_gh(dir.path());
+    let reader = dir.path().join("reader");
+    std::fs::create_dir(&reader).unwrap();
+    let lines = sink_lines_under(program, &reader, || body(dir.path()));
+    (lines, std::fs::read_to_string(&log).unwrap_or_default())
+}
+
+/// The one row booked under `caller`.
+fn booked<'a>(lines: &'a [serde_json::Value], caller: &str) -> &'a serde_json::Value {
+    lines
+        .iter()
+        .find(|l| l["c"] == caller)
+        .unwrap_or_else(|| panic!("no {caller} row in {lines:?}"))
+}
+
+/// The row is `ok` under `operation` with the response's rate-limit headers:
+/// its status was read, so `github-spend` books it charged, never `unmeasured`.
+fn assert_measured(row: &serde_json::Value, operation: &str) {
+    assert_eq!((row["o"].as_str(), row["op"].as_str()), (Some("ok"), Some(operation)), "{row}");
+    assert_eq!(
+        (row["rem"].as_u64(), row["usd"].as_u64(), row["rst"].as_i64()),
+        (Some(4446), Some(10554), Some(RESET)),
+        "no rate-limit headers on the row: {row}"
+    );
+}
+
+/// #15893: the head-content read goes out as `gh api --include`, so the
+/// facade books it with its status and rate-limit headers — never the bare
+/// `ok` that `github-spend` reports as `unmeasured` — and the caller still
+/// gets the body alone.
+#[cfg(unix)]
+#[test]
+fn the_head_content_read_is_booked_with_its_http_evidence() {
+    use crate::role_runner::ratification_dispatch::read_raw;
+    let endpoint = "repos/keys/instructions/contents/ee.md?ref=x";
+    let (lines, argv) = plain_reads(|root| {
+        assert_eq!(read_raw(root, endpoint).unwrap(), "Review the key.");
+    });
+    assert_measured(booked(&lines, "ratification.raw"), "git.read-objects");
+    assert_eq!(
+        argv,
+        format!("api --include -H Accept: application/vnd.github.raw {endpoint}\n")
+    );
+}
+
+/// #15893: a pin's commit resolution is sent with `--include` and booked with
+/// its HTTP evidence; the pin still resolves to itself and reads its file.
+#[cfg(unix)]
+#[test]
+fn a_pins_commit_resolution_is_booked_with_its_http_evidence() {
+    use crate::role_runner::ratification_dispatch::GhInstructionSource;
+    let (lines, argv) = plain_reads(|root| {
+        let src = GhInstructionSource { root };
+        assert_eq!(src.fetch(&pin("ee.md", EE_SHA)).unwrap(), "Review the key.");
+    });
+    assert_measured(booked(&lines, "ratification.pin_commit"), "git.read-objects");
+    assert_measured(booked(&lines, "ratification.raw"), "git.read-objects");
+    assert_eq!(
+        argv,
+        format!(
+            "api --include repos/keys/instructions/commits/{EE_SHA} --jq .sha\n\
+             api --include -H Accept: application/vnd.github.raw \
+             repos/keys/instructions/contents/ee.md?ref={EE_SHA}\n"
+        )
+    );
+}
+
+/// #15893: the visibility read is sent with `--include` and booked with its
+/// HTTP evidence; a public repo still reads `Some(false)`.
+#[cfg(unix)]
+#[test]
+fn the_visibility_read_is_booked_with_its_http_evidence() {
+    use crate::role_runner::ratification_dispatch::GhInstructionSource;
+    let (lines, argv) = plain_reads(|root| {
+        let src = GhInstructionSource { root };
+        assert_eq!(src.repo_is_private("owner/repo"), Some(false));
+    });
+    assert_measured(booked(&lines, "ratification.repo_private"), "repo.view");
+    assert_eq!(argv, "api --include repos/owner/repo --jq .private\n");
+}
+
+/// A zero exit is a body only when its output opens with a `2xx` status
+/// block: without one there is nothing to split, and a non-2xx block is not a
+/// read that succeeded. Both fail closed rather than hand a caller raw output.
+#[cfg(unix)]
+#[test]
+fn a_zero_exit_without_a_2xx_status_block_fails_closed() {
+    use crate::role_runner::ratification_dispatch::read_raw;
+    let endpoint = "repos/keys/instructions/contents/ee.md?ref=x";
+    for (name, script) in [
+        ("gh-bare", "printf 'Review the key.'"),
+        ("gh-304", r"printf 'HTTP/2.0 304 Not Modified\r\n\r\n'"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let program = crate::gh_invocation::test_support::stub(dir.path(), name, script);
+        let reader = dir.path().join("reader");
+        std::fs::create_dir(&reader).unwrap();
+        sink_lines_under(program, &reader, || {
+            let err = read_raw(dir.path(), endpoint).unwrap_err();
+            assert!(err.contains("2xx HTTP status block"), "{name}: {err}");
+        });
+    }
+}
