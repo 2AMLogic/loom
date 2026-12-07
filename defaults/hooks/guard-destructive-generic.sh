@@ -3017,6 +3017,10 @@ function cmd_word_toks(toks, m, want,    j, k, b, prevflag, skipopts) {
         b = toks[j]
         if (b ~ want) {
             for (k = j; k <= m; k++) toks[k - j + 1] = toks[k]
+            # Clear the slots past the new count: a caller reading toks[2]
+            # of a one-word result must see "", never the word that sat
+            # there before the shift (`timeout 6 init` read runlevel 6).
+            for (k = m - j + 2; k <= m; k++) delete toks[k]
             return m - j + 1
         }
         if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
@@ -14860,10 +14864,10 @@ systemctl_ask_reason() {
         }
     }'
 }
-_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_NO_COMMENT") || _mask_failed systemctl_ask_reason "$?"
+_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_ASK_SCAN") || _mask_failed systemctl_ask_reason "$?"
 _SYSTEMCTL_ASK="${_SYSTEMCTL_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_SYSTEMCTL_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_NO_COMMENT
+    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_ASK_SCAN
 fi
 
 # =============================================================================

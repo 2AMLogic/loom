@@ -268,6 +268,29 @@ pw_case allow "sudo -n systemctl start nginx allows" \
 pw_case allow "X=1 systemctl allows (no verb)" \
     "X=1 systemctl"
 
+# Quoted data keeps its verdict: a runbook excerpt whose own line reads like a
+# service command is literal text, not a command (#17130 review).
+pw_case allow "quoted multiline --body with a sudo -n systemctl line allows" \
+    'gh pr comment 1 --body "Example:
+sudo -n systemctl stop example.service
+End of example."'
+pw_case allow "quoted heredoc fed to cat with a sudo -n systemctl line allows" \
+    "cat <<'EOF'
+Example:
+sudo -n systemctl stop example.service
+End of example.
+EOF"
+pw_case allow "one-line quoted --body with a sudo -n systemctl text allows" \
+    'gh pr comment 1 --body "sudo -n systemctl stop example.service"'
+
+# A launcher's own numeric operand is not an `init` runlevel (stale token slot).
+pw_case allow "timeout 6 init (a duration, no runlevel argument) allows" \
+    "timeout 6 init"
+pw_case allow "timeout 6 env -i git init allows" \
+    "timeout 6 env -i git init"
+pw_case deny "CONTROL: timeout 6 init 6 still denies" \
+    "timeout 6 init 6" "system lifecycle command: init 6"
+
 echo ""
 echo -e "${YELLOW}--- .ssh private-key read ask (ssh_cat_ask_reason) ---${NC}"
 # =========================================================================
