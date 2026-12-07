@@ -3125,6 +3125,12 @@ assert_deny "write-confinement (#16982 shape 3): a bare cp right after the secon
 assert_deny "write-confinement (#16982 shape 3 control): two heredocs without the quote keep denying" \
     $'cat <<A <<B\nx\nA\na b\nB\necho "xy" ; cp '"$_C16982_SRC"' '"$WT_REPO_LINKED"'/b' \
     "$WT_LINKED_DIR"
+# A backslash-escaped `<<` is a literal word plus a redirection, not a second
+# opener: the line after the first body is command text (review of #17127).
+assert_deny "write-confinement (#16982 rule 3): cat <<A \\<<B -- escaped second operator is no heredoc, cp denies" \
+    $'cat <<A \\<<B\nx\nA\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"$'/b\nB' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16982 rule 3): cat <<A x\\<<B -- escape glued to a word, cp denies" \
+    $'cat <<A x\\<<B\nx\nA\ncp '"$_C16982_SRC"' '"$WT_REPO_LINKED"$'/b\nB' "$WT_LINKED_DIR"
 
 # 4. The same boundary rule through a line continuation: an opener line that
 #    ends in a backslash does not end there either, so the joined line is

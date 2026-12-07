@@ -4505,7 +4505,7 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # `<<` is the opener'"'"'s own command line (shape 1 above) and does extend it.
 # An opener that never terminates yields nl: nothing follows it, so nothing
 # is blanked.
-function heredoc_opener_cmdend(lines, nl, i, p,   ln, n, k, c, mode, qcol, prev, cont, SQ, DQ, BS) {
+function heredoc_opener_cmdend(lines, nl, i, p,   ln, n, k, c, mode, qcol, prev, cont, esc, SQ, DQ, BS) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     BS = sprintf("%c", 92)    # backslash
@@ -4519,12 +4519,17 @@ function heredoc_opener_cmdend(lines, nl, i, p,   ln, n, k, c, mode, qcol, prev,
         cont = 0                # whether THIS line ends in a continuation
         for (k = 1; k <= n; k++) {
             c = substr(lines[ln], k, 1)
+            esc = 0
             if (mode == SQ) {
                 if (c == SQ) mode = 0
             } else if (c == BS) {
                 # An escape is a line continuation only while UNQUOTED; inside
                 # a double quote the span is open across the newline anyway.
                 if (mode == 0 && k == n) cont = 1
+                # A backslash-escaped `<` at p is a literal word, not an
+                # opener: record it so the rule-3 gate in the caller refuses
+                # to resolve it (allow -> deny is the safe direction).
+                if (ln == i && k + 1 == p) esc = 1
                 k++
             } else if (mode == DQ) {
                 if (c == DQ) mode = 0
@@ -4535,7 +4540,7 @@ function heredoc_opener_cmdend(lines, nl, i, p,   ln, n, k, c, mode, qcol, prev,
                 if (ln == i && k < p) HEREDOC_P_MODE = "#"
                 return ln          # an unquoted comment runs to the line end
             }
-            if (ln == i && k == p) HEREDOC_P_MODE = mode
+            if (ln == i && k == p) HEREDOC_P_MODE = (esc ? BS : mode)
             prev = c
         }
         if (mode != 0) {
