@@ -150,9 +150,12 @@ A stale answer can only delay a key review. It cannot let a merge through:
 Champion's ratification hold ([`ratification-hold.md`](ratification-hold.md))
 reads the PR itself and does not use this memory.
 
-Every read is booked under its inventoried forge operation (#15877), so
-`telemetry-query github-spend` reports each as charged, `304` or failed, not
-`unmeasured`:
+Every read is booked under its inventoried forge operation (#15877). The
+facade reads a request's HTTP status and `x-ratelimit-*` headers only from
+the status block that `gh api --include` prints: sent that way, a read is
+reported by `telemetry-query github-spend` as charged, `304` or failed,
+never `unmeasured`; a bare `gh api` has no block and is booked `unmeasured`
+however the call is named. The lane's reads:
 
 | Read | Accounting name | Operation |
 |---|---|---|
@@ -172,14 +175,25 @@ each page is one ETag'd request, an unchanged page answers `304`, and what a
 author-trust filter runs on a replayed page exactly as on a fresh one. The
 changed-file cache keeps only those three fields per record, never the patch.
 A page that fails to read is an error whether or not an ETag was presented:
-an unread page is never a shorter list. The head-content read is a plain
-request, charged every time; so are the PR record read, a pin's commit
-resolution and the visibility check (#15912), each under its own operation
-and never `unknown`. An idle tick therefore costs one conditional
-request per page of a hundred open PRs (a listing of several pages
-revalidates its earlier pages once more) and nothing per PR. A listing that
-cannot be read, or that has more than ten pages, selects nothing and forgets
-nothing.
+an unread page is never a shorter list.
+
+The remaining reads — a candidate file's head content, a pin's commit
+resolution and the visibility check (#15912) — are plain requests, charged
+every time, each under its own operation and never `unknown`.
+
+The PR record is one `gh api --include` request. The review history is read
+a page at a time, each page its own `gh api --include` request (#17244): a
+page is followed while its `Link` header names the next page or the page is
+full, and a walk that fills thirty pages, or outlives the two minutes a
+`gh` read gets, is an error — an incomplete history must never read as a
+complete one. Both split the body from the status block with the shared
+parser, so an answer that is not a `2xx` block, or whose body is not the
+JSON the read expects, is an error, never an empty one.
+
+An idle tick therefore costs one conditional request per page of a hundred
+open PRs (a listing of several pages revalidates its earlier pages once
+more) and nothing per PR. A listing that cannot be read, or that has more
+than ten pages, selects nothing and forgets nothing.
 
 Every read a tick makes is a **Hygiene** read of the reader router
 ([`daemon-reference.md`](daemon-reference.md) → "Read classes", #15928): the

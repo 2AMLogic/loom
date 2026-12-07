@@ -5202,6 +5202,30 @@ fn seed_mirror(root: &Path, slug: &str) -> PathBuf {
     objects
 }
 
+/// A mirror store a proof once created for `repository` (#17218): marker,
+/// pinned grant and a real objects directory — what a seat finds when the
+/// next prove or refresh fails.
+fn seed_proved_mirror(root: &Path, repository: &str) -> RepoId {
+    let id = identify(repository).unwrap();
+    let grant = read_authority::ReadGrant {
+        identity: read_authority::RepositoryIdentity {
+            provider: read_authority::Provider::Gitea,
+            base: read_authority::ForgeBase::of_repository_url(repository).unwrap(),
+            repository_id: "42".into(),
+        },
+        scope: read_authority::ReadScope::GiteaCodeRead,
+        principal: read_authority::Principal::GiteaUser {
+            user_id: "7".into(),
+        },
+    };
+    mirror::MirrorStore::open(root, &id)
+        .unwrap()
+        .seed_proved(&grant)
+        .unwrap();
+    seed_mirror(root, &id.slug);
+    id
+}
+
 /// A start with `accounts.session.objectMirrors` on binds exactly the
 /// repository's own mirror read-only, records the bind, and hands the
 /// in-container preparation exactly that objects path.
@@ -5240,8 +5264,9 @@ fn a_start_with_mirrors_binds_them_read_only_and_hands_them_down() {
     }));
 }
 
-/// A mirror that cannot be populated is skipped, not fatal: the seat starts
-/// with a fully private clone (no bind, no alternate handed down).
+/// A mirror that cannot be populated and was never proved is skipped, not
+/// fatal: the seat starts with a fully private clone (no bind, no alternate
+/// handed down).
 #[test]
 #[serial]
 fn an_unusable_mirror_keeps_the_seat_fully_private() {
@@ -5263,6 +5288,58 @@ fn an_unusable_mirror_keeps_the_seat_fully_private() {
         .calls
         .iter()
         .any(|c| c.contains(&"--mirror-objects".to_owned())));
+}
+
+/// #17218: a seat recreated while its repository's mirror cannot be
+/// re-established is still created with the read-only bind of the store that
+/// repository was proved for once, and preparation is handed that store — so
+/// a clone on the surviving volume that already borrows keeps preparing.
+#[test]
+#[serial]
+fn a_start_that_cannot_re_establish_a_proved_mirror_still_binds_it() {
+    let env = setup();
+    env.seed_volume();
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let id = seed_proved_mirror(mirrors.path(), &env.config.repository);
+    let _fake = mirror::fake::install(Box::new(|_| bail!("origin unreachable")));
+    configure_session(&env, None, &[], true);
+    let status = operator_start(&env, None).unwrap();
+    assert!(status.running);
+    let runs = created_runs(&env);
+    let bind = runs[0]
+        .mounts
+        .iter()
+        .find(|m| m["Destination"] == mirror::in_container_objects(&id.slug))
+        .expect("the retained store is still bound");
+    assert_eq!(bind["RW"], json!(false));
+    assert_eq!(bind["Source"], json!(mirror::objects_dir(mirrors.path(), &id.slug)));
+    assert_eq!(recorded(&env).mirror_binds, vec![id.slug.clone()]);
+    assert!(
+        prepare_execs(&env).iter().any(|c| {
+            c.contains(&"--mirror-objects".to_owned())
+                && c.contains(&mirror::in_container_objects(&id.slug))
+        }),
+        "the in-container prepare verb is told exactly this objects path"
+    );
+}
+
+/// #17218: the firewall roster outranks a retained store. A repository it
+/// marks `firewall: true` is never bound, proved store or not, and its
+/// prove+refresh leg never runs.
+#[test]
+#[serial]
+fn a_firewalled_repository_is_not_bound_to_its_retained_store() {
+    let env = setup();
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    seed_proved_mirror(mirrors.path(), &env.config.repository);
+    let (seen, _fake) = record_mirrors();
+    let _roster = seed_firewall_roster(&env.config.repository);
+    let (binds, counts) = mirror::plan_binds(env.workspace.path(), &env.config, None);
+    assert!(binds.is_empty(), "{binds:?}");
+    assert_eq!(counts, mirror::RefreshCounts::default());
+    assert!(seen.borrow().is_empty(), "a firewalled repository never reaches the prove leg");
 }
 
 /// The recorded binds are checked against Docker's own mount inventory: a

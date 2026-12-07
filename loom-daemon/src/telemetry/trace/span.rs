@@ -124,6 +124,12 @@ pub enum SpanName {
     /// its paths or the guard's reason text.
     #[serde(rename = "guard.verdict")]
     GuardVerdict,
+    /// The Rust guard's verdict on one Bash call, evaluated in shadow beside
+    /// the enforcing bash guard (epic #17177): recorded only when the Rust
+    /// guard would act, could not fully read the command, or disagrees with
+    /// bash. Never the command, its paths or a reason text.
+    #[serde(rename = "guard.shadow")]
+    GuardShadow,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -151,6 +157,13 @@ pub enum SpanName {
     /// scratch entry's byte count.
     #[serde(rename = "reaper.removal")]
     ReaperRemoval,
+    /// One seat's attempt in a private-workspace seat-reclaim walk (Issue
+    /// #17217): an instant span, its own root, naming the seat, the host,
+    /// the session image, the outcome, what it freed and how long it took —
+    /// for a seat that ran and for one that was skipped alike. Never a host
+    /// path or a skip's free-text reason.
+    #[serde(rename = "loom.seat_reclaim")]
+    SeatReclaim,
     /// One EC2 spot interruption or rebalance notice (#12876): an instant
     /// span, its own root, naming the kind, the host and the sweeps it ended.
     #[serde(rename = "loom.host.interruption_notice")]
@@ -216,11 +229,13 @@ impl SpanName {
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
             Self::GuardVerdict => "guard.verdict",
+            Self::GuardShadow => "guard.shadow",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
             Self::ReaperPass => "reaper.pass",
             Self::ReaperRemoval => "reaper.removal",
+            Self::SeatReclaim => "loom.seat_reclaim",
             Self::HostInterruptionNotice => "loom.host.interruption_notice",
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
