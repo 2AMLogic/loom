@@ -1039,6 +1039,41 @@ c17060_deny_names "write-confinement (#17060 review): if (( )) then cp -> deny, 
 c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed (( )) still stripped, cp on next line -> deny" \
     "$(c17060_two "(( 1 )) ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 
+# --- (c) ${ ... } and [[ =~ ]] (#17060 review): ; | & are word data there, so the
+#     # after one is not a comment and bash runs the write that follows.
+c17060_deny_names "write-confinement (#17060 review): \${x:-a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'echo ${x:-a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${x:-a&#b} ; cp -> deny, not truncated" \
+    "$(c17060 'echo ${x:-a&#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${x:-a;#b} ; cp -> deny, not truncated" \
+    "$(c17060 'echo ${x:-a;#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${x:+a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'echo ${x:+a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${v/a|#b/z} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v/a|#b/z} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${v#a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v#a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${v%a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v%a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${x:-a|#b} ; tee -> deny, not truncated" \
+    "$(c17060 'echo ${x:-a|#b} ; tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060 review): \${x:-a|#b} ; echo > -> deny, not truncated" \
+    "$(c17060 'echo ${x:-a|#b} ; echo z > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): \${x:-a|#b} ; mkdir -> deny, not truncated" \
+    "$(c17060 'echo ${x:-a|#b} ; mkdir @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[ =~ b|#c ]] || cp -> deny, not truncated" \
+    "$(c17060 '[[ a =~ b|#c ]] || cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[ =~ b|#c ]] ; cp -> deny, not truncated" \
+    "$(c17060 '[[ a =~ b|#c ]] ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[ =~ b|#c ]] || tee -> deny, not truncated" \
+    "$(c17060 '[[ a =~ b|#c ]] || tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060 review): [[ =~ b|#c ]] || echo > -> deny, not truncated" \
+    "$(c17060 '[[ a =~ b|#c ]] || echo z > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed \${ } still stripped, cp on next line -> deny" \
+    "$(c17060_two "echo ${x:-a} ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed [[ ]] still stripped, cp on next line -> deny" \
+    "$(c17060_two "[[ a == b ]] ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+
 rm -rf "$C17060_MAIN"
 
 echo ""

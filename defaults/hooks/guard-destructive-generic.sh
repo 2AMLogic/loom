@@ -5579,6 +5579,16 @@ dq_subst_span_text() {
 # nothing after them runs. Only the arithmetic `((` is tracked; a blanket
 # "any open paren" rule would keep real comments (`( echo x ;# don't`), and
 # a kept comment is exactly the #17060 mechanism, so it is not free.
+#
+# `${ ... }` AND `[[ ... ]]`. In a parameter expansion (`${x:-a|#b}`,
+# `${v#a|#b}`) and in the `=~` operand of a conditional (`[[ a =~ b|#c ]]`)
+# the three bytes are word data and bash raises no comment, so the write
+# after it really runs. The walker tracks the brace depth of an unquoted
+# `${` and the span of an unquoted word-start `[[ ... ]]` and keeps the `#`
+# there. `$(` stays untracked: that is command-level shell, where the
+# comments are genuine. Shapes bash aborts on (`let`, `declare -i`, `$[ ]`,
+# subscripts, `case` patterns, the other `[[` operators) never reach the
+# write, so their stripping costs nothing.
 # =============================================================================
 _MASKCOMMENT_AWK='
 # comment_starts(s, i, prev) -- is the unquoted "#" at s[i] at the start of a
@@ -5600,6 +5610,10 @@ function comment_starts(s, i, prev,   k, run) {
     # arithmetic operators, and bash reports the bad expression then keeps
     # going, so the write after the "))" really runs (#17060 review).
     if (AR > 0) return 0
+    # Inside a ${ ... } parameter expansion or the body of a [[ ... ]]
+    # conditional (its =~ regex operand) the same bytes are word data, so the
+    # "#" after one is not a comment (#17060 review).
+    if (BR > 0 || CB > 0) return 0
     run = 0
     for (k = i - 2; k >= 1 && substr(s, k, 1) == "\\"; k--) run++
     return run % 2 == 0
@@ -5614,6 +5628,8 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     prev = ""    # previous character, for the start-of-line/whitespace test
     XG = 0       # open extglob-pattern depth (#17060 review)
     AR = 0       # open arithmetic (( paren depth (#17060 review)
+    BR = 0       # open ${ ... } brace depth (#17060 review)
+    CB = 0       # inside a [[ ... ]] conditional (#17060 review)
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -5632,6 +5648,15 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
             if (c == "(" && AR > 0) AR++
             else if (c == "(" && prev == "(" && XG == 0) AR = 2
             else if (c == ")" && AR > 0) AR--
+            # Track an unquoted ${ ... } (a "{" right after "$"; nested "{"
+            # and the closing "}" balance it).
+            if (c == "{" && (BR > 0 || prev == "$")) BR++
+            else if (c == "}" && BR > 0) BR--
+            # Track an unquoted [[ ... ]]: "[[" at a word start opens it, a
+            # "]]" at a word end (whitespace before it, so the "]]" of a
+            # [[:class:]] never closes) ends it.
+            if (c == "[" && prev == "[" && CB == 0 && index(" \t\n;|&(", substr(s, i - 2, 1)) + (i < 3) > 0) CB = 1
+            else if (c == "]" && prev == "]" && CB > 0 && index(" \t\n", substr(s, i - 2, 1)) > 0) CB = 0
             out = out c
             prev = c
             i++
