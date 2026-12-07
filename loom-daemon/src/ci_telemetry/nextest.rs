@@ -114,9 +114,10 @@ pub const MAX_JUNIT_BYTES: u64 = 8 * 1024 * 1024;
 /// otherwise force.
 pub const MAX_TESTCASES_PARSED: usize = 50_000;
 
-/// Upper bound on test artifacts downloaded for one run — `ci.yml` has three
-/// nextest legs (one family x three partitions since #10823), with headroom.
-pub const MAX_ARTIFACTS_PER_RUN: usize = 8;
+/// Upper bound on test artifacts downloaded for one run — `ci.yml` has two
+/// nextest families (`Rust Unit Tests` 4 legs + `Rust Integration Tests` 3
+/// legs = 7 artifacts), with headroom.
+pub const MAX_ARTIFACTS_PER_RUN: usize = 12;
 
 /// Upper bound on `loom.ci.test` spans emitted for one job — a **backstop**,
 /// not the mechanism that keeps the steady state cheap. That is
