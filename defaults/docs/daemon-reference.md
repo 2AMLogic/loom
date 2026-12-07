@@ -2360,7 +2360,9 @@ listed below (`.loom/roles/<f>` maps to `defaults/roles/<f>`,
 `resync-installed.sh` copies one `sync_one` each included (#16131): each has an
 exact-match entry, and the two whose source is named differently map as
 `.loom/README.md` to `defaults/.loom-README.md` and `.loom/pricing.json` to
-`defaults/pricing.json`. A `defaults/` entry that is a symlink at the tag is
+`defaults/pricing.json`. The two `.loom` guides (`.loom/CLAUDE.md`,
+`.loom/AGENTS.md`) are installed byte for byte from `defaults/.loom/<name>`
+(#16398), so they too are exact-match entries (#16368). A `defaults/` entry that is a symlink at the tag is
 read through the link, to its target's blob (#16338): `resync-installed.sh`
 copies it dereferenced, while the forge reports the link as a file carrying
 the link's own blob, which never equals the copy's. A target outside
