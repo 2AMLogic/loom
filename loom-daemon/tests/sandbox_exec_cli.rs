@@ -84,10 +84,9 @@ impl Fixture {
             eprintln!("skipping: the kernel does not list landlock in /sys/kernel/security/lsm");
             return None;
         }
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"),
-            PathBuf::from,
-        );
+        // Cargo sets `CARGO_TARGET_TMPDIR` for integration tests and creates it
+        // under the real target dir (the workspace's, not `<crate>/target`).
+        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         let keep =
             tempfile::tempdir_in(&target_dir).expect("a fixture dir under the cargo target dir");
         let root = keep.path().canonicalize().unwrap();
