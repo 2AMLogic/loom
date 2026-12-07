@@ -247,6 +247,107 @@ fn missing_usage_is_journalled_once_under_the_tick_root_with_its_reason() {
     assert_eq!(span.attributes["loom.usage.missing_reason"], "session_not_found");
     assert_eq!(span.attributes["loom.role"], "builder");
     assert_eq!(span.attributes["loom.runtime"], "opencode");
+    assert_eq!(span.attributes["loom.lane"], "role_tick");
+}
+
+#[test]
+fn journal_execution_propagates_tick_context_and_lane() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::{SpanName, SpanStatus, TraceAttributes};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exec = "role-ratification-ee-99";
+    let store = TraceStore::new(root);
+    let saved = store.load_or_create(root, exec).unwrap();
+    let journal = Journal::for_context(&store.path(root, exec));
+    let t0 = chrono::Utc::now() - chrono::Duration::seconds(30);
+
+    let root_span = journal
+        .start(
+            saved.context.clone(),
+            None,
+            SpanName::RoleAttempt,
+            t0,
+            TraceAttributes::from([
+                ("loom.repo".into(), "2amlogic/2am".into()),
+                ("loom.pr_number".into(), "512".into()),
+                ("loom.issue".into(), "900".into()),
+                ("loom.story_points".into(), "8".into()),
+                ("loom.role".into(), "judge".into()),
+            ]),
+        )
+        .unwrap();
+    let run_span = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RuntimeRun,
+            t0,
+            TraceAttributes::from([
+                ("loom.runtime".into(), "claude".into()),
+                ("loom.model".into(), "opus".into()),
+                ("loom.effort".into(), "high".into()),
+            ]),
+        )
+        .unwrap();
+    journal
+        .finish(
+            &run_span,
+            t0 + chrono::Duration::seconds(20),
+            SpanStatus::Ok,
+            TraceAttributes::new(),
+        )
+        .unwrap();
+    journal
+        .finish(
+            &root_span,
+            t0 + chrono::Duration::seconds(25),
+            SpanStatus::Ok,
+            TraceAttributes::new(),
+        )
+        .unwrap();
+
+    let role_trace = RoleTrace {
+        execution: exec.into(),
+        context: saved.context.clone(),
+        started_at: t0,
+        failure: None,
+        judge: None,
+    };
+    let rows = vec![ModelUsageTotals {
+        model: "claude-opus-5".into(),
+        speed: "standard".into(),
+        service_tier: "standard".into(),
+        input: 100,
+        output: 50,
+        cache_read: 400,
+        cache_write_5m: 20,
+        cache_write_1h: 0,
+    }];
+    journal_execution(
+        root,
+        &role_trace,
+        "judge",
+        t0 + chrono::Duration::seconds(25),
+        Some("claude"),
+        None,
+        &rows,
+    );
+
+    let completed = journal.completed().unwrap();
+    let usage = completed
+        .iter()
+        .find(|s| s.name == SpanName::RuntimeUsage)
+        .expect("usage span journalled");
+    assert_eq!(usage.attributes["loom.lane"], "ratification");
+    assert_eq!(usage.attributes["loom.repo"], "2amlogic/2am");
+    assert_eq!(usage.attributes["loom.pr_number"], "512");
+    assert_eq!(usage.attributes["loom.issue"], "900");
+    assert_eq!(usage.attributes["loom.story_points"], "8");
+    assert_eq!(usage.attributes["loom.effort"], "high");
+    assert_eq!(usage.attributes["loom.configured_model"], "opus");
+    assert_eq!(usage.attributes["loom.model"], "claude-opus-5");
 }
 
 /// #16148: a role invocation's output is read once — the Codex banner
