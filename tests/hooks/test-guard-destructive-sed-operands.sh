@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Test suite for defaults/hooks/guard-destructive-generic.sh — `sed -i` script
-# options vs. file operands under worktree-write-confinement (#11074).
+# options vs. file operands under worktree-write-confinement (#11074), and
+# the in-place flag in its other spellings: `--in-place`, `-si` (#17261).
 #
 # Sibling of test-guard-destructive-write-confinement.sh, which owns the rest
 # of the #4178 Bash-tool write-confinement surface.
@@ -108,6 +109,103 @@ assert_allow "sed-operands (#11074): sed -i -- positional script with external /
     "sed -i -- s/a/b/ $EXT" "$WT_REPO"
 
 rm -rf "$WT_REPO"
+
+echo ""
+
+# =========================================================================
+# #17261 — the in-place flag in its OTHER spellings. `has_i` was set only for
+# the bare `-i` and for a token STARTING with `-i`, so GNU sed's long form
+# `--in-place[=SUFFIX]` (and every getopt_long abbreviation of it) and a
+# short cluster whose `i` is not in first position (`-si`, `-Ei`, `-ni.bak`)
+# emitted no file target: a main-checkout file was ALLOWED for a real
+# in-place edit.
+#
+# Both directions are pinned:
+#   * each in-place spelling DENIES on a main-checkout target, naming the file
+#   * an `i` that is NOT the in-place flag — after `-e`/`-f` (it is their
+#     script argument) or `-l` (its line-length argument) — emits no write
+#     target, so a main-checkout READ still allows
+#   * the controls the issue names keep allowing
+#
+# Fixture: a real linked managed worktree (make_wt_repo_linked), the issue's:
+# IP_WT is the acting cwd, IP_MAIN its main checkout.
+#
+# A leading redirection before the command word (`2>/dev/null sed …`), the
+# issue's fifth row, is #17168's concern, not this one.
+# =========================================================================
+
+IP_MAIN=$(make_wt_repo_linked)
+IP_WT="$IP_MAIN/.loom/worktrees/issue-1"
+printf 'a\n' > "$IP_MAIN/f.sh"
+: > "$IP_WT/src/ok.sh"
+
+# ip_deny_names <description> <option-token> — `sed <option-token> s/a/b/
+# <main>/f.sh` from the linked worktree cwd is DENIED, and the deny names the
+# file: the reason matches  write to '<main>/f.sh' resolves to the main
+# repository checkout.  ip_allow — the same command shape, expected to allow.
+ip_deny_names() {
+    assert_deny_reason_matches "$1" "sed $2 s/a/b/ $IP_MAIN/f.sh" \
+        "write to '$IP_MAIN/f\\.sh' resolves to the main repository checkout" "$IP_WT"
+}
+ip_allow() {
+    assert_allow "$1" "sed $2 s/a/b/ $IP_MAIN/f.sh" "$IP_WT"
+}
+
+# --- The issue's rows: in-place spellings the scanner did not know ---------
+ip_deny_names "sed-operands (#17261 control): -i on a main-checkout target denies, file named" \
+    '-i'
+ip_deny_names "sed-operands (#17261): --in-place on a main-checkout target denies, file named" \
+    '--in-place'
+ip_deny_names "sed-operands (#17261): --in-place=.bak on a main-checkout target denies, file named" \
+    '--in-place=.bak'
+ip_deny_names "sed-operands (#17261): short cluster -si on a main-checkout target denies, file named" \
+    '-si'
+
+# --- The same flag: other cluster orders and suffixes ----------------------
+ip_deny_names "sed-operands (#17261): cluster -Ei (uppercase flag before i) on a main-checkout target denies" \
+    '-Ei'
+ip_deny_names "sed-operands (#17261): cluster -ni.bak (attached suffix after a flag) on a main-checkout target denies" \
+    '-ni.bak'
+ip_deny_names "sed-operands (#17261): cluster -nEi on a main-checkout target denies" \
+    '-nEi'
+
+# --- getopt_long abbreviations of --in-place: `--i` is unambiguous (no
+# other long option starts with i), so each prefix is the same flag ---------
+ip_deny_names "sed-operands (#17261): abbreviated --i (= --in-place) on a main-checkout target denies" \
+    '--i'
+ip_deny_names "sed-operands (#17261): abbreviated --in-plac=.bak on a main-checkout target denies" \
+    '--in-plac=.bak'
+
+# --- Combined with the #11074 script options and `--`: the file operands are
+# still found on both sides of the new spellings ----------------------------
+assert_deny_reason_matches "sed-operands (#17261): --in-place with a separate -e script denies, file named" \
+    "sed --in-place -e 's/a/b/' $IP_MAIN/f.sh" \
+    "write to '$IP_MAIN/f\\.sh' resolves to the main repository checkout" "$IP_WT"
+assert_deny_reason_matches "sed-operands (#17261): -si with an attached --expression= script denies, file named" \
+    "sed -si --expression=s/a/b/ $IP_MAIN/f.sh" \
+    "write to '$IP_MAIN/f\\.sh' resolves to the main repository checkout" "$IP_WT"
+assert_deny_reason_matches "sed-operands (#17261): --in-place then -- (positional script, file operand) denies, file named" \
+    "sed --in-place -- s/a/b/ $IP_MAIN/f.sh" \
+    "write to '$IP_MAIN/f\\.sh' resolves to the main repository checkout" "$IP_WT"
+
+# --- An `i` that is NOT the in-place flag: no write target is emitted, so a
+# main-checkout file is only read ------------------------------------------------
+ip_allow "sed-operands (#17261): -ei (i is the -e script argument) is not in-place: main-checkout read allows" \
+    '-ei'
+ip_allow "sed-operands (#17261): -nei (i follows -e in the cluster) is not in-place: main-checkout read allows" \
+    '-nei'
+ip_allow "sed-operands (#17261): -l50i (i is inside the -l line-length argument) is not in-place: main-checkout read allows" \
+    '-l50i'
+
+# --- Controls the issue names keep allowing ---------------------------------
+assert_allow "sed-operands (#17261): sed -n 1p on a main-checkout file (a read) allows" \
+    "sed -n 1p $IP_MAIN/f.sh" "$IP_WT"
+assert_allow "sed-operands (#17261): sed --in-place on a worktree file allows" \
+    "sed --in-place s/a/b/ src/ok.sh" "$IP_WT"
+assert_allow "sed-operands (#17261): sed -si on an external /tmp target allows" \
+    "sed -si s/a/b/ $EXT" "$IP_WT"
+
+rm -rf "$IP_MAIN"
 
 echo ""
 

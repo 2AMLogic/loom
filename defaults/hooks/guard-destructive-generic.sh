@@ -12746,6 +12746,33 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     }
                     if (toks[j] == "-i") { has_i = 1; bare_i_pending = 1; continue }
                     if (toks[j] ~ /^-i/) has_i = 1
+                    # THE REST OF THE sed IN-PLACE SPELLINGS (#17261). The two
+                    # setters above know only a bare `-i` and a token STARTING
+                    # with `-i`, so the long form `--in-place[=SUFFIX]` and a
+                    # short cluster whose `i` is not in first position (`-si`,
+                    # `-Ei`, `-ni.bak`) never set has_i: this branch emitted no
+                    # file target and, from a managed worktree, `sed --in-place
+                    # s/a/b/ <main>/f.sh` was ALLOWED for a real in-place edit
+                    # of a main-checkout file. Both only set has_i -- the bare
+                    # `-i` / BSD `bare_i_pending` path above is untouched, and
+                    # the token still leaves through the plain `^-` skip below.
+                    #
+                    # Long form: `--in-place`, `--in-place=SUF`, and every
+                    # getopt_long abbreviation of it (`--i`, `--in`, ...,
+                    # `--in-plac`, each optionally `=SUF`) -- the only long
+                    # option that starts with `i`, so every prefix is
+                    # unambiguous.
+                    if (toks[j] ~ /^--(i|in|in-|in-p|in-pl|in-pla|in-plac|in-place)(=.*)?$/) has_i = 1
+                    # Short cluster: one dash, then `i` reached before any
+                    # letter that takes the REST OF THE TOKEN as its own
+                    # argument -- `e`/`f` (the script: in `-ei` the `i` is
+                    # script text) and `l` (the line length: `-l50i`). Any
+                    # other letter before `i` is a no-argument flag (`-s`,
+                    # `-n`, `-E`, `-r`, `-u`, `-z`) or an unknown one; either
+                    # way everything after `i` is the backup suffix, as for
+                    # `-i.bak` above. `e`/`f` AFTER `i` (`-ie`) stay a suffix
+                    # too: the script-option patterns below cannot cross an `i`.
+                    if (toks[j] ~ /^-[^-eifl]*i/) has_i = 1
                     # Script options (#11074): `-e`/`-f`/`--expression`/`--file`
                     # (or a short cluster ending in e/f with no `i` before it --
                     # after `i` the rest is the backup suffix) take the NEXT
