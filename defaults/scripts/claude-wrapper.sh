@@ -436,7 +436,7 @@ mcp_candidate_workspaces() {
     local common_dir repo_root
     if common_dir=$(git -C "${WORKSPACE}" rev-parse --git-common-dir 2>/dev/null); then
         # common_dir is the .git dir; parent is the repo root
-        repo_root=$(cd "${common_dir}/.." 2>/dev/null && pwd)
+        repo_root=$(CDPATH='' cd -- "${common_dir}/.." 2>/dev/null && pwd)
         if [[ -n "${repo_root}" ]] && [[ -f "${repo_root}/.mcp.json" ]]; then
             local already_listed="" c
             for c in ${candidates[@]+"${candidates[@]}"}; do
@@ -1953,7 +1953,7 @@ _resolve_token_workspace() {
     fi
     local gcd
     if gcd="$(git rev-parse --git-common-dir 2>/dev/null)"; then
-        [[ "${gcd}" = /* ]] || gcd="$(cd "${gcd}" && pwd 2>/dev/null || echo "${gcd}")"
+        [[ "${gcd}" = /* ]] || gcd="$(CDPATH='' cd -- "${gcd}" && pwd 2>/dev/null || echo "${gcd}")"
         printf '%s\n' "$(dirname "${gcd}")"
         return
     fi
