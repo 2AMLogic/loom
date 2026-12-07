@@ -9713,8 +9713,9 @@ fi
 # never removed. A failed pass denies masker-failed (#16331), since without it
 # the parsers would see neither a command's spans nor proof that it has none.
 #
-# LIMITS, stated rather than claimed away (all are the pre-#17106 verdict, none
-# is a new false positive):
+# LIMITS, stated rather than claimed away (most are the pre-#17106 verdict; the
+# first and the `$'...'` bullet below can also ADD a deny or ask, a new false
+# positive in the fail-safe direction):
 #   * The closing `)` is found by counting parentheses without regard to quotes
 #     inside the span, the collector's existing rule. A `)` inside an inner
 #     double-quoted word of a DOUBLE-quoted substitution (`echo "$( printf
@@ -9726,6 +9727,11 @@ fi
 #     too: a span with no paren inside its inner quotes is emitted WHOLE
 #     (`echo "$( echo "it's"; halt )"`), so a `;` in it is a boundary again and
 #     the command after it denies, where the primary parse alone allowed.
+#     An early-cut span also leaves the walker's quote state wrong (it resumes
+#     mid-quote), so a LATER `$( ... )` that really sits inside single quotes
+#     can be read as live and emitted: `echo "$( printf ")" )" ; echo '$( halt
+#     )'` denies although bash never runs that `halt`. A false positive, not a
+#     miss; pinned in tests/hooks/test-guard-destructive-subst-lifecycle.sh.
 #   * An unquoted heredoc body that stays visible in this buffer is walked as
 #     ordinary code: `$( halt )` on a body line is collected, but an apostrophe
 #     earlier in the body (`it's $( halt )`) opens a quote for the walker and
@@ -9734,7 +9740,9 @@ fi
 #     `$( (halt) )` (a subshell group) and `$( "halt" )` read as the words
 #     `(halt)` and `"halt"`, as their bare forms always did.
 #   * A `$'it\'s'` word closes its quote early for the walker; what follows can
-#     be read as quoted. Not covered, never newly allowed.
+#     be read as quoted or unquoted wrongly. Either a miss, or -- as above --
+#     a later single-quoted `$( ... )` read as live (`echo $'it\'s' '$( halt
+#     )'` denies), a new false positive in the fail-safe direction.
 #   * A process substitution (`<( halt )`) is not a command substitution and is
 #     not collected.
 #   * A quoted-delimiter heredoc fed to a shell from inside a substitution

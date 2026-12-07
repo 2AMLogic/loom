@@ -1418,12 +1418,17 @@ as `halt the deploy if this fails` keeps its allow; a body that **is** live
 stays visible, so `cat <<EOF` + `$( halt )` + `EOF` denies too. The pass is
 purely additive: the original text is still parsed first and exactly as
 before, a command with no live substitution never reaches it, and a failed pass
-denies `masker-failed`. Limits — each the pre-#17106 verdict, none a new false
-positive: the closing `)` is found by counting parentheses without regard to
+denies `masker-failed`. Limits — most are the pre-#17106 verdict, but the first
+and the `$'…'` limit can add a deny or ask (a new false positive, in the
+fail-safe direction): the closing `)` is found by counting parentheses without regard to
 quotes inside the span, so a `)` inside an inner double-quoted word
 (`echo "$( printf "a)b"; halt )"`) or a `case` pattern's `)` ends a span early
 and the rest is missed (a span with no such `)` is emitted whole, so a `;`
-inside it is a boundary again); an apostrophe earlier in an unquoted heredoc
+inside it is a boundary again; an early-cut span also leaves the walker's quote
+state wrong, so a later **single-quoted** `$( … )` can be read as live —
+`echo "$( printf ")" )" ; echo '$( halt )'` denies although bash never runs that
+`halt`); a `$'it\'s'` word closes its quote early for the walker with the same
+effect (`echo $'it\'s' '$( halt )'`); an apostrophe earlier in an unquoted heredoc
 body hides a later `$( … )` of that body from this walk; a command word the
 parsers do not resolve (`$( (halt) )`, `$( "halt" )`) is not resolved here;
 and the `ASK_PATTERNS` substring loop, `sql_ddl_exec_match()`, the write-scan

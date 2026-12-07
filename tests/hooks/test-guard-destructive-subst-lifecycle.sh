@@ -202,6 +202,15 @@ sl_deny 'subst-lifecycle (b17): echo "$( echo "it'"'"'s"; halt )" (an inner doub
 sl_deny 'subst-lifecycle (b18): echo "$( sed "s/a/b/" f ; halt )" (an inner double-quoted script) -> deny' \
     'echo "$( sed "s/a/b/" f ; halt )"' '^BLOCKED: system lifecycle command: halt'
 
+# --- (b-fp) KNOWN false positives: an early-cut span leaves the walker's quote
+# state wrong, so a LATER single-quoted `$( ... )` is read as live. Bash never
+# runs these words; the verdict is the fail-safe direction and is pinned here
+# so it is a known limit, not a surprise (see the LIMITS block in the guard).
+sl_deny 'subst-lifecycle (b-fp1): echo "$( printf ")" )" ; echo '"'"'$( halt )'"'"' (known FP: early-cut span) -> deny' \
+    'echo "$( printf ")" )" ; echo '"'"'$( halt )'"'"'' '^BLOCKED: system lifecycle command: halt'
+sl_deny 'subst-lifecycle (b-fp2): echo $'"'"'it\'"'"'s'"'"' '"'"'$( halt )'"'"' (known FP: $'"'"'..'"'"' word) -> deny' \
+    'echo $'"'"'it\'"'"'s'"'"' '"'"'$( halt )'"'"'' '^BLOCKED: system lifecycle command: halt'
+
 # --- (b-control) shapes the primary parse already judged: unchanged ---------
 sl_deny 'subst-lifecycle (b-control): echo $( printf "a)b"; halt ) already denied (top-level quote state)' \
     'echo $( printf "a)b"; halt )' '^BLOCKED: system lifecycle command: halt'
