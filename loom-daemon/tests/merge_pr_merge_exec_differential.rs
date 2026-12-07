@@ -28,6 +28,8 @@ use loom_daemon::merge_pr::merge_exec::{execute, Host, Inputs, MergeCallResult, 
 
 #[path = "support/traced_attempt.rs"]
 mod traced_attempt;
+#[path = "support/traced_step_attempt.rs"]
+mod traced_step_attempt;
 
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -822,6 +824,52 @@ fn live_wrapper_recovers_a_strict_base_refusal_with_one_update_then_exit_5() {
         "exactly one merge call and one update, pinned to the gated head"
     );
     assert_eq!(attrs.get("loom.output.merges"), None, "nothing merged");
+}
+
+/// #17194: the fleet dispatches its merges as `champion_merge` steps, whose
+/// worker runs as role `champion`, and a recorded merge folds only into an
+/// active `loom.role_attempt` ancestor. Through the same live `merge-pr.sh`
+/// wrapper, a verified merge lands on that step's attempt as
+/// `loom.output.merges`, and a step that merged nothing (the hold below)
+/// leaves the key absent.
+#[test]
+#[serial_test::serial] // the step's inherited trace is this process's environment
+fn live_wrapper_in_a_champion_merge_step_records_the_merge_on_its_attempt() {
+    let real = env!("CARGO_BIN_EXE_loom-daemon");
+    let run = |mode: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let helpers = write_stub_forge_helpers(tmp.path());
+        let (out, attempt) = traced_step_attempt::run_in_step_attempt(
+            "champion",
+            Command::new("bash")
+                .env("LC_ALL", "C")
+                .env_remove("LOOM_GH_BOOKED")
+                .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+                .arg(merge_pr_path())
+                .arg(&helpers)
+                .arg(tmp.path())
+                .args([mode, real, "-"]),
+        );
+        assert_eq!(fs::read_to_string(tmp.path().join("merge-booked")).unwrap(), "1\n", "{mode}");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        (
+            out.status.code(),
+            stdout,
+            stderr,
+            attempt.expect("a champion_merge step's worker has a role attempt"),
+        )
+    };
+
+    let (code, stdout, stderr, merged) = run("ok");
+    assert_eq!(code, Some(0), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("SUCCESS: PR #42 merged successfully"), "{stdout}");
+    assert_eq!(merged.get("loom.output.merges").map(String::as_str), Some("42"));
+    assert_eq!(merged.get("loom.role").map(String::as_str), Some("champion"));
+
+    let (code, stdout, _, held) = run("req_check");
+    assert_eq!(code, Some(5), "{stdout}");
+    assert!(!held.contains_key("loom.output.merges"), "{held:?}");
 }
 
 #[test]
