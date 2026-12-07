@@ -505,7 +505,7 @@ fn a_grant_that_is_not_a_directory_is_refused_and_nothing_runs() {
     refused("--worktree", &f.root.join("nope"));
     refused("--worktree", &f.worktree.join("seed"));
     // A primary checkout would leave `.git/hooks` and `.git/config` writable.
-    refused("--worktree", &f.git.parent().unwrap().to_path_buf());
+    refused("--worktree", f.git.parent().unwrap());
     refused("--scratch", &f.worktree.join("seed"));
     refused("--cargo-target", &f.root.join("nope"));
 
