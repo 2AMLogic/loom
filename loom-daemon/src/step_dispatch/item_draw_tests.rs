@@ -819,15 +819,19 @@ fn a_chunked_record_with_a_closed_repo_replays() {
                 .unwrap()
         })
         .collect();
-    // The header is on every chunk, so it is read from one.
-    assert!(parsed
-        .iter()
-        .all(|c| c.repos.len() == 3 && c.closures.len() == 1));
+    // Scalar header fields ride on every chunk; list fields (`repos`,
+    // `closures`, `excluded`, `pools`, `draws`) are chunked once in order so
+    // a 200-repo fleet cannot push the header above CHUNK_BYTES.
     let mut joined = parsed.remove(0);
     for chunk in parsed {
+        joined.repos.extend(chunk.repos);
+        joined.closures.extend(chunk.closures);
+        joined.excluded.extend(chunk.excluded);
         joined.pools.extend(chunk.pools);
         joined.draws.extend(chunk.draws);
     }
+    assert_eq!(joined.repos.len(), 3);
+    assert_eq!(joined.closures.len(), 1);
     let replayed = replay_record(&joined).unwrap();
     let expected: Vec<Option<u32>> = draws.iter().map(|d| d.picked.item.issue).collect();
     assert_eq!(replayed.iter().map(|p| p.issue).collect::<Vec<_>>(), expected);

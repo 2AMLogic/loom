@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::script_helpers;
+use crate::tools_mode::Entry;
 
 use super::CurationCompleteArgs;
 #[path = "record_rework.rs"]
@@ -180,7 +181,7 @@ impl TelemetryCommand {
     /// it exits with the process code `check-usage.sh` branches on.
     pub(crate) async fn run(self) -> Result<()> {
         match self {
-            TelemetryCommand::CurationComplete(args) => args.run(),
+            TelemetryCommand::CurationComplete(args) => args.run_gated(Entry::Daemon),
             TelemetryCommand::TelemetryLiveCanary(args) => args.run(),
             TelemetryCommand::TelemetryFixture(args) => args.run(),
             TelemetryCommand::TelemetryOverhead(args) => args.run(),
