@@ -3688,6 +3688,37 @@ echo child
 EOF
 echo hi > \"$WT_LINKED_DIR/${ACKNAME}/../evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16890 review round 3 ---------------------------------------------------
+# (1) The escape of literal ACK bytes must be decoded whenever it was applied:
+#     with no tag emitted (no heredoc, or an EMPTY child heredoc) the target
+#     named in the deny reason carries the exact filename bytes.
+ACKB=$'\006'
+assert_deny_reason_matches "write-confinement (#16890): literal ACK byte is kept exactly with no heredoc (reason names the exact bytes)" \
+    "echo hi > \"$WT_REPO_LINKED/a${ACKB}b.sh\"" "a${ACKB}b\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): literal ACK byte is kept exactly after an EMPTY child heredoc" \
+    "bash <<'EOF'
+EOF
+echo hi > \"$WT_REPO_LINKED/a${ACKB}b.sh\"" "a${ACKB}b\\.sh'" "$WT_LINKED_DIR"
+# (2) A descriptor duplication that restores the heredoc stream, and a producer
+#     whose stdout is redirected, must not be classified as proven child/current.
+#     Outer X is inside the worktree; the body (which bash DOES run in the
+#     current shell) rebinds it to the main checkout -- the write must deny.
+assert_deny "write-confinement (#16890): 'source /dev/stdin <<EOF 3<&0 0<&3' keeps the body's rebinding of \$X (dup restores stdin)" \
+    "X=$WT_LINKED_DIR/src
+source /dev/stdin <<EOF 3<&0 0<&3
+X=$WT_REPO_LINKED
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+# Outer X is the main checkout; the capture's stdout is discarded so eval runs
+# nothing and X is unchanged -- the write must deny, not resolve to the body's value.
+assert_deny "write-confinement (#16890): 'eval \"\$(cat <<EOF >/dev/null ...)\"' discards the body, so \$X keeps the outer value" \
+    "X=$WT_REPO_LINKED
+eval \"\$(cat <<EOF >/dev/null
+X=$WT_LINKED_DIR/src
+EOF
+)\"
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

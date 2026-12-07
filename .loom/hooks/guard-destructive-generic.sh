@@ -4700,6 +4700,10 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
             if (tfd[t] == "?") { redir_ambig = 1; continue }
             if (tfd[t] == my_fd) {
                 if (top[t] == "<&" && tr[t] == my_fd) continue
+                # A descriptor duplication (`0<&3`) can restore the original
+                # heredoc stream, so the body may still reach the reader:
+                # ownership is not proven either way.
+                if (top[t] ~ /^[<>]&$/) return "uncertain"
                 return "child"
             }
         }
@@ -4763,8 +4767,12 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
             if (itfd[t] == "?") { ir_ambig = 1; continue }
             if (itfd[t] == "0") {
                 if (itop[t] == "<&" && itr[t] == "0") continue
+                if (itop[t] ~ /^[<>]&$/) return "uncertain"
                 return "child"
             }
+            # The stdout of the producer must reach the capture: any redirection of
+            # fd 1 (file, /dev/null, dup) means the eval text is not the body.
+            if (itfd[t] == "1" || itop[t] == "&>" || itop[t] == "&>>") return "uncertain"
         }
         if (ir_ambig) return "uncertain"
         _hd_parse_cmd(int2, itk, itr, iarg)
@@ -5069,7 +5077,7 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # _hd_strip_child_marks() can drive a nested varmap scope stack without
 # altering the masker walk itself. Every caller that leaves it unset gets
 # byte-for-byte the previous output.
-function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, tagv) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     _HD_CHILD_MARKS = 0
     _HD_SPAN_N = 0
@@ -5188,18 +5196,10 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, l
             break
         }
     }
-    if (mark_child) {
-        # Literal ACK bytes in the command (a legitimate filename may contain
-        # them) must stay distinguishable from the scope tags added below:
-        # escape each one as ACK "e" ACK. _hd_strip_child_marks() removes only
-        # a LEADING ACK<digits>ACK tag and then undoes this escape.
-        for (j = 1; j <= nl; j++)
-            if (index(lines[j], hd_child_mark()) > 0)
-                gsub(hd_child_mark(), hd_child_mark() "e" hd_child_mark(), lines[j])
-    }
     if (mark_child && _HD_SPAN_N > 0) {
         split("", _HD_STACK)
         split("", stk_map)
+        split("", tagv)
         for (j = 1; j <= nl; j++) {
             stk = ""
             for (s_idx = 1; s_idx <= _HD_SPAN_N; s_idx++) {
@@ -5212,8 +5212,20 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, l
                 stk_map[stk] = _HD_STACK_N
                 _HD_STACK[_HD_STACK_N] = stk
             }
-            lines[j] = hd_child_mark() stk_map[stk] hd_child_mark() lines[j]
+            tagv[j] = hd_child_mark() stk_map[stk] hd_child_mark()
             _HD_CHILD_MARKS++
+        }
+        # Literal ACK bytes in the command (a legitimate filename may contain
+        # them) must stay distinguishable from the scope tags: escape each
+        # one as ACK "e" ACK, but ONLY when at least one tag is emitted -- the
+        # same condition under which _hd_strip_child_marks() runs and undoes
+        # the escape. Otherwise the bytes pass through untouched.
+        if (_HD_CHILD_MARKS > 0) {
+            for (j = 1; j <= nl; j++) {
+                if (index(lines[j], hd_child_mark()) > 0)
+                    gsub(hd_child_mark(), hd_child_mark() "e" hd_child_mark(), lines[j])
+                if (j in tagv) lines[j] = tagv[j] lines[j]
+            }
         }
     }
     out = lines[1]
