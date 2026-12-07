@@ -4105,15 +4105,15 @@ function _hd_store(   k) {
     for (k = 1; k <= HD_N; k++) { HC_K[k] = HD_K[k]; HC_D[k] = HD_D[k]; HC_R[k] = HD_R[k] }
     HC_MODE = HD_MODE
 }
-function _hd_walk(text, whole,   n, i, c, nc, pc, hasclose, SQ, DQ) {
+function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     n = length(text)
     HD_BD = 0
-    # A `[` only counts as a subscript opener when its line (`whole`, of which
-    # the caller may walk just a part) also holds a `]`: an unclosed glob
-    # bracket such as `cp x[ /dst <<EOF` stays a plain word.
-    hasclose = (index(whole, "]") > 0)
+    # An unquoted `[` only counts as a subscript opener when a `]` follows it on
+    # its line (`whole`, of which the caller may walk just a part): an unclosed
+    # glob bracket such as `cp x[ /dst <<EOF`, or the trailing `[` of
+    # `a[0].b[ <<EOF`, stays a plain word.
     pc = ""
     for (i = 1; i <= n; i++) {
         c = substr(text, i, 1)
@@ -4139,7 +4139,7 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, hasclose, SQ, DQ) {
                 pc = "("
                 continue
             }
-            if (c == "[") { if (hasclose && pc ~ /^[A-Za-z0-9_]$/) HD_BD++; pc = c; continue }
+            if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && index(substr(whole, i + 1), "]") > 0) HD_BD++; pc = c; continue }
             if (c == "]") { if (HD_BD > 0) HD_BD--; pc = c; continue }
             pc = c
             continue
@@ -4156,7 +4156,7 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, hasclose, SQ, DQ) {
             pc = c
             continue
         }
-        if (c == "[") { if (hasclose && pc ~ /^[A-Za-z0-9_]$/) HD_BD++; pc = c; continue }
+        if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && index(substr(whole, i + 1), "]") > 0) HD_BD++; pc = c; continue }
         if (c == "]") { if (HD_BD > 0) HD_BD--; pc = c; continue }
         if (c == "(") {
             # `((` is the arithmetic command, except behind `<` or `>` (a

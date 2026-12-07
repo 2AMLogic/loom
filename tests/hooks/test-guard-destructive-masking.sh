@@ -1308,6 +1308,14 @@ assert_allow "write-confinement (#17170 no false deny): a balanced glob bracket 
     "cp src[0-9].c /tmp/loom-test-$$-17170-dst <<'EOF'
 a > $WT17170_REPO/prose.txt
 EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): a quoted search string ending in '[' is not a subscript opener" \
+    "grep -F \"items[0].tags[\" <<'DATA'
+items[0].tags[0] > $WT17170_REPO/example.txt
+DATA" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): an unquoted trailing '[' after a closed subscript-looking word stays a plain word" \
+    "grep items[0].tags[ <<'DATA'
+a > $WT17170_REPO/example.txt
+DATA" "$WT17170_DIR"
 assert_allow "write-confinement (#17170 no false deny): an unclosed glob bracket ('cp x[ /dst') stays a plain word" \
     "cp x[ /tmp/loom-test-$$-17170-dst <<'EOF'
 a > $WT17170_REPO/prose.txt
