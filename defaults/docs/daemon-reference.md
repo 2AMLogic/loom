@@ -4571,6 +4571,7 @@ merges of `main`, two rebases — all six with byte-identical patches.
 | Comparison unavailable | `Indeterminate` / no `EQUIVALENCE_KIND=` line ⇒ **invalidate as before**. A `gh` failure, an unparsable/truncated/`files`-less compare, an unresolvable base ref, a missing git object, a shallow clone, a git predating `merge-tree --write-tree`, a `merge-tree` conflict, a cwd that is not a git repository, an argument that is not a bare hex SHA, a non-GitHub forge, an absent `loom-daemon`, or one predating the verb all land here. Fail closed, in both paths and for every kind. |
 | One implementation | `loom-daemon/src/verdict_equivalence/` (which calls `forge_tree_unchanged.rs` for kind 1 rather than copying it). The daemon pass calls `detect` in-process; the shell guard reaches it through `loom-daemon forge verdict-equivalent <pr> <reviewed> <head>` (prints `VERDICT_EQUIVALENT=1` + `EQUIVALENCE_KIND=<kind>`, or `VERDICT_EQUIVALENT=0`, exit 0 for both; exit 1 = no answer). There is deliberately no copy of any comparison in shell — #9576 was caused by the shell guard having *no* tree comparison while the daemon had one, so PRs #9541/#9483 lost verdicts the daemon pass would have kept. |
 | Champion's critical-file hold | The same verb makes the `#9016` operator release durable across an equivalent head move, instead of re-arming the hold on a diff the operator already signed off (`champion-critical-file-hold.md`; rationale in `critical-file-hold.md`). |
+| Operator hold release (#16907) | `merge-pr.sh --release-hold` carries Champion's hold-state head and the Judge-approved head across a head move on the `clean-merge` kind alone, calling `clean_merge::assess` directly: a rebase, a new commit or a tree-identical-only move still refuses there (`merge-pr-exit-code-exceptions.md`). Both kill switches are honoured the same way — switched off answers "unreadable", and the release refuses. |
 
 `forge tree-unchanged <base> <head>` remains, unchanged, as the narrow
 tree-identical verb (`TREE_UNCHANGED=1|0`, exit 0; exit 1 = no answer);
@@ -4785,8 +4786,11 @@ a terminal state and its issue carries `loom:blocked`, the reaper emits
 `sweep.issue.{child}.blocker` on the existing frozen topic (#3453 — no new
 topic) for every live child whose `depends_on` names that parent, so the stuck
 stack surfaces to the operator and the child does not auto-progress. This is
-implemented via `SweepRegistry::children_of` + `block_children_of`. Auto-detach
-(rebasing an orphaned child onto the default branch) is **out of scope for v1**.
+implemented inline in `reap_once_impl`: it calls `SweepRegistry::children_of`
+and, only when the parent issue carries `loom:blocked`, buffers one
+`Event::SweepBlocker` per child for emission once the pass has finished
+mutating the registry. Auto-detach (rebasing an orphaned child onto the default
+branch) is **out of scope for v1**.
 
 **Reconciliation is triggered automatically on parent merge (v2 item 1,
 #3747).** After the parent merges to the default branch (as a merge commit,
@@ -11214,6 +11218,20 @@ is likewise WARNed once per referencing account, naming the set entry path.
   the next pass and never interrupted. A held (`session stop`) or disabled
   account is skipped; a binding never lifts a hold.
 - A repository already registered with that base costs no `docker` call.
+  During a first start, `first-start.json` records the chosen image alongside
+  `workspace.json`. If provisioning or the control check fails, the next
+  eligible pass finishes the batch and its mirror work before reporting the
+  repositories as present.
+- Every missing binding of an idle account converges in **one leased batch per
+  pass** (#16550): one lease, one `workspace.json` write, one container start
+  and primary `prepare`/`setup`/`control`, no matter how many repositories are
+  added. An unattended registration refreshes the host origin mirror
+  (`~/.loom/mirrors/<slug>/`) only for the repositories it just added — never a
+  sweep over those registered before — and a repository a sibling seat already
+  refreshed in the same pass is not fetched again. A bad binding fails alone;
+  an absent account fails every due binding and keeps its early retry. The
+  daemon log's `registered N repositories in one batch` line splits
+  container/primary-prepare time from host-mirror time. No budget knob exists.
 - Removing a binding **deletes nothing**. While the account still has at least
   one binding, any registered repository no binding declares is WARNed once per
   distinct set as drift and retained.

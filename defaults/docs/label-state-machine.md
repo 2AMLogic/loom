@@ -108,6 +108,20 @@ structurally cannot.
 | Cross-repo or time-gated leftover (a sweep standing down, not a human ask) | File the child in the other repo and `loom-daemon park-record apply <N> --blocked-by OWNER/REPO#N --by <role> --remove-label loom:building`; the park releases when the child closes. For a time-gated wait, park on the tracking issue or PR whose closing is the signal; with none, file a same-repo tracking issue. If the fleet identity cannot see the other repo (404 on filing), use the capability row below, not `loom:operator`. A reason-only `--reason "wait until <date>: ..."` park is the last resort: **no date release exists today**, so it sits until a human or a fingerprint change moves it, and the reason must say so. Never `loom:operator` just to stop re-dispatch |
 | Waiting on a capability a fleet host may hold (host or admin access, a credential profile) | `loom:blocked` with a reason-only park record and a `<!-- loom:capability=<name> -->` marker naming it, plus a linked capability-request issue: the capability lane (below) proposes it on a host that holds it |
 
+**An operator comment that gives direction is input, not a hold (#17032).** A
+trusted operator comment that says what should happen, a scope note or a
+chosen approach, is requirement input for the role holding the item, the same
+as a review finding: reconcile it, do what fits the item, and say in the
+hand-off what you did with it and what you left. It routes to a human only
+when it asks a question or offers alternatives, when two operator directions
+conflict, or when it says to pause, hold or wait. Direction that widens an
+item beyond what its issue asked is not settled by parking the item: name it
+in the hand-off and file or link a follow-up issue for it, unless the
+direction says it belongs in this item. On 2026-12-06 a direction-only scope
+note beside actionable findings parked a chip repo's spec PR under
+`loom:operator` for nine hours, until the operator answered a question they
+had not asked.
+
 **`loom:operator` needs a stated reason class.** Only these classes qualify:
 physical (bench, hardware, or an install on an operator machine);
 credential/access (grant, mint or rotate); money (spend or a standing cost);
@@ -320,6 +334,15 @@ usual. Judge's queue and review gate serve `loom:review-requested` +
 `loom:blocked` the same way (`judge_may_review`); both verdicts leave the label
 on, the re-approval restores `loom:pr` + `loom:blocked` (the janitor exception)
 and the precheck re-judges the hold. The push is release signal (c).
+
+A reason-only park record in the PR body that is **newer than the hold's own
+record** supersedes the hold for Doctor (#17037): an operator's `by=human`
+park ("parked until after …") is the current hold, the way a newer
+reason-only park outranks resolved blockers
+([`park-record.md`](park-record.md)). The step dispatcher passes the PR
+`blocked`, and Doctor's queue and the role runner's Doctor gate leave it
+alone, until a person lifts that park. The hold's record alone — a verified
+hold with a Doctor cycle available — keeps its round trip.
 
 A held PR whose Doctor cycle is capped (`doctor_cycle_capped`, a trusted
 `<!-- loom:doctor-cycle-cap -->` comment the sweep writes) leaves automation's
