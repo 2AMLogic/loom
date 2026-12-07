@@ -169,6 +169,7 @@ jobs:
           - 'Cargo.lock'
           - 'rust-toolchain.toml'
           - '.config/nextest.toml'
+          - 'scripts/ci-partition-integration-tests.sh'
           # An input to every cargo invocation in this workflow (`rustflags`
           # for all targets, the aarch64-apple-darwin runner, `[env]`) and
           # `include_str!`-ed by loom-daemon/tests/agent_gh_front.rs. In no
@@ -573,34 +574,20 @@ jobs:
     name: Rust Unit Tests (${{ matrix.partition }}/${{ strategy.job-total }})
     needs: changes
     if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
-    # Partitioned three ways (#9065; widened to five by #12012 for PR wall
-    # time, narrowed back by #16314 for runner-minutes). Running the suite
-    # one-process-each is CPU-bound on a 4-vCPU runner, and each leg compiles
-    # the whole workspace for itself: 304-508s of a 519-820s leg across seven
-    # green `main` push runs on 2026-12-01, i.e. 32-38 of the matrix's 53-61
-    # runner-minutes per run. Compiling costs a leg about twice its test
-    # execution (163-299s at five legs), so the fourth and fifth legs bought
-    # about 2.5 minutes of PR wall time for about 14 runner-minutes per run.
-    # A shared build was measured the same day (scratch run 46704173222) and
-    # rejected: the `cargo nextest archive` of the 180 test binaries is
-    # 2,041,703,111 bytes compressed and 11.69 GB extracted, costing about 35s
-    # to archive, 16s to upload, 24-50s per leg to download and 38-58s per
-    # `--archive-file` invocation to extract, so it wins no wall time over
-    # three legs. It is not a drop-in either: tests bake
-    # `env!("CARGO_BIN_EXE_loom-daemon")` at compile time
-    # (loom-daemon/tests/common/mod.rs), so each of three legs measured
-    # failed 105-152 tests, 87% of them `NotFound` on that binary, and none
-    # wrote target/nextest/ci/junit.xml. A local build stays the dumber of the
-    # two mechanisms (ci-principles.md rule 1).
+    # Split from `backend-integration-tests` below to eliminate compiling all
+    # ~184 separate `loom-daemon/tests/*.rs` integration binaries on every
+    # unit-test leg: `--lib --bins` holds ~90.5% of all tests (22.5k tests in
+    # the lib/bin targets) and compiles in ~5.2-5.7m instead of ~7-8.5m,
+    # cutting unit-test wall time from ~16-17.5m to ~9.3-10.9m across four legs
+    # without using a fragile nextest archive (rejected on 2026-12-01, scratch
+    # run 46704173222).
     # `--partition count:k/N` is deterministic -- within each binary, the
-    # tests sorted by name go round-robin to the N legs -- so every test runs
-    # in exactly one leg: the legs' "N tests run" lines sum to the
-    # unpartitioned total. The split is by count, not duration: the heaviest
-    # third carries about 1.3x the summed test time of the lightest.
+    # tests sorted by name go round-robin to the N legs -- so every unit test
+    # runs in exactly one leg.
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3]
+        partition: [1, 2, 3, 4]
         # The denominator is `strategy.job-total`, never a literal: editing
         # this list alone cannot silently drop a slice (a gap such as [1, 3]
         # yields an out-of-range k/N, which fails loudly).
@@ -623,7 +610,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: backend-tests
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
       # Per-test process isolation (#4385). The daemon suite mutates the process
       # environment at ~774 call sites while other tests in the same binary
       # `Command::spawn` children; `Command::spawn` reads the environ
@@ -645,8 +633,8 @@ jobs:
       # `.config/nextest.toml`'s `slow-timeout` only bounds running tests, not
       # discovery. Compile time varies with cache state, so it stays under the
       # job-level timeout.
-      - name: Compile tests (no run)
-        run: cargo nextest run --workspace --features loom-daemon/otlp --profile ci --no-run
+      - name: Compile unit tests (no run)
+        run: cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --no-run
       # Discovery on its own named step (#14066). The #11121 cap bounds the run
       # step, but a discovery stall (the per-binary `--list` pass hanging before
       # nextest prints `Starting N tests`) and a real test failure both just
@@ -656,16 +644,13 @@ jobs:
       - name: Discover tests (nextest list, partition ${{ matrix.partition }}/${{ strategy.job-total }})
         id: discover
         timeout-minutes: 3
-        run: cargo nextest list --workspace --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
+        run: cargo nextest list --workspace --lib --bins --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
       - name: Run tests (process-per-test, partition ${{ matrix.partition }}/${{ strategy.job-total }})
         id: run-tests
         # Includes merge_group_ci::workflow_identity_tests: native regression
         # coverage for this repo's cache/release identity guards (#14158).
-        # Healthy discovery plus execution was 163-299s per leg at five legs
-        # (seven `main` push runs, 2026-12-01) and projects to roughly
-        # 320-440s at three (#16314); the cap below is unchanged.
         timeout-minutes: 10
-        run: cargo nextest run --workspace --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
+        run: cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
       # Evidence for the next stall, captured before the runner tears down.
       # Runs AFTER the run step (#15094): a step's `if:` is evaluated when
       # the runner reaches it in file order, so a condition reading the run
@@ -800,25 +785,6 @@ jobs:
             ls -la "$guard_dir" 2>/dev/null || true
           done
           echo "::endgroup::"
-      # The `--ignored` OTLP collector test in dev profile (#16315). Until
-      # #16315 it was a job of its own (#12396) that compiled the daemon and
-      # this test in release on every backend PR, 411-433 runner-s per run,
-      # almost all of it that compile. "Compile tests (no run)" above already
-      # built both in dev with the same features, so this step only runs the
-      # test. One leg, not five: it needs Docker and the pinned collector
-      # image, not a per-partition run. `!cancelled()` so an unrelated unit
-      # failure in this leg cannot skip it, as the standalone job never did
-      # (ci-principles.md rule 8). merge_group is listed too: a step that runs
-      # on pull_request but is false on merge_group is a `PR_ONLY_STEP` finding
-      # in `loom-daemon merge-group-ci audit` (defaults/docs/merge-queue-ci.md),
-      # and `release-build` runs it in release profile there as well. Push is
-      # left to `release-build`, where the release artifacts already are.
-      # Placed after the stall diagnostic: that capture must not wait on a
-      # Docker pull.
-      - name: OTLP collector test, dev profile (#16315)
-        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && matrix.partition == 1 }}
-        timeout-minutes: 10
-        run: scripts/run-otlp-collector-test.sh
       - name: Upload per-test timings (#9456)
         # The JUnit XML `.config/nextest.toml`'s `[profile.ci.junit]` writes is
         # the only surface that carries per-test durations out of a finished
@@ -845,6 +811,76 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-test-timings-rust-unit-tests-${{ matrix.partition }}-${{ strategy.job-total }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  backend-integration-tests:
+    name: Rust Integration Tests (${{ matrix.partition }}/${{ strategy.job-total }})
+    needs: changes
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    # Target-level 3-way partition of the ~184 `loom-daemon/tests/*.rs`
+    # integration binaries via `scripts/ci-partition-integration-tests.sh`
+    # (`cargo metadata --no-deps`, lexicographic round-robin `(i % N) + 1`).
+    # Each leg compiles and runs only its 1/3 slice (~61 binaries) instead of
+    # all 184, reusing `backend-tests`'s Swatinem/rust-cache (`shared-key:
+    # backend-tests`, read-only here) so zero extra Actions cache space is used
+    # and wall time stays ~6m alongside `backend-tests`.
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LOOM_TEST_REQUIRE_FALLBACK_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: backend-tests
+          save-if: false
+      - uses: taiki-e/install-action@45fceba0fc176f41d2aee1ca9d6598ba628eea62 # nextest
+        with:
+          tool: nextest
+      - name: Compile integration tests (no run, partition ${{ matrix.partition }}/${{ strategy.job-total }})
+        run: |
+          raw_args="$(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")"
+          [[ -n "$raw_args" ]]
+          mapfile -t test_args <<<"$raw_args"
+          cargo nextest run --workspace --features loom-daemon/otlp --profile ci "${test_args[@]}" --no-run
+      - name: Discover integration tests (nextest list, partition ${{ matrix.partition }}/${{ strategy.job-total }})
+        id: discover
+        timeout-minutes: 3
+        run: |
+          raw_args="$(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")"
+          [[ -n "$raw_args" ]]
+          mapfile -t test_args <<<"$raw_args"
+          cargo nextest list --workspace --features loom-daemon/otlp --profile ci "${test_args[@]}"
+      - name: Run integration tests (process-per-test, partition ${{ matrix.partition }}/${{ strategy.job-total }})
+        id: run-tests
+        timeout-minutes: 10
+        run: |
+          raw_args="$(scripts/ci-partition-integration-tests.sh "${{ matrix.partition }}" "${{ strategy.job-total }}")"
+          [[ -n "$raw_args" ]]
+          mapfile -t test_args <<<"$raw_args"
+          cargo nextest run --workspace --features loom-daemon/otlp --profile ci "${test_args[@]}"
+      # The `--ignored` OTLP collector test in dev profile (#16315). Runs on
+      # partition 1 where `libloom_daemon` and `loom-daemon` are already built
+      # in dev/test profile with `--features loom-daemon/otlp`. `!cancelled()`
+      # so an unrelated failure cannot skip it (ci-principles.md rule 8).
+      - name: OTLP collector test, dev profile (#16315)
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && matrix.partition == 1 }}
+        timeout-minutes: 10
+        run: scripts/run-otlp-collector-test.sh
+      - name: Upload per-test timings (#9456)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-test-timings-rust-integration-tests-${{ matrix.partition }}-${{ strategy.job-total }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 14
@@ -1862,6 +1898,29 @@ jobs:
       - name: premise gate exit-code contract (#8396)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-premise-check.sh
+
+  native-suites-daemon:
+    name: Native Port Suites (worktree, daemon)
+    needs: [changes, build-daemon]
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true' || needs.changes.outputs.scripts == 'true')
+    # Third native-suite leg (split from `native-suites` to balance wall time
+    # across ~5-6m per leg alongside `native-suites` and `native-suites-agents`).
+    # Holds worktree remove/link/branch suites and the daemon lifecycle/watchdog
+    # suites (`loom-daemon-start`, `loom-daemon-update`, `loom-daemon-watchdog`).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure git identity for suite fixtures
+        run: |
+          git config --global user.email "ci@loom.test"
+          git config --global user.name "Loom CI"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loom-daemon-debug
+          path: target/debug
+      - id: daemon-bin
+        run: chmod +x target/debug/loom-daemon && target/debug/loom-daemon --version
       # Moved out of shell-suite-tests by #8195 slice 3: `worktree.sh remove`
       # is now a thin stub over `loom-daemon worktree-remove`, so these three
       # suites' 80 assertions — unchanged from the shell implementation, and
@@ -2982,10 +3041,12 @@ jobs:
       - node-packages
       - backend-lint-and-check
       - backend-tests
+      - backend-integration-tests
       - macos-check
       - lint
       - shell-syntax
       - native-suites
+      - native-suites-daemon
       - native-suites-agents
       - installer-tests
       - shell-suite-tests

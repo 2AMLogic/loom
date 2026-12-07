@@ -76,6 +76,7 @@ fn sweep_completed() -> TelemetryRecord {
             cache_write_5m: 500,
             cache_write_1h: 1_500,
             output: 6_120,
+            ..ModelUsageTotals::default()
         }]),
     })
 }
@@ -114,6 +115,7 @@ pub(super) fn sweep_outcome() -> TelemetryRecord {
             cache_write_5m: 500,
             cache_write_1h: 1_500,
             output: 6_120,
+            ..ModelUsageTotals::default()
         }]),
         tokens_unattributed: None,
         failure_class: None,
