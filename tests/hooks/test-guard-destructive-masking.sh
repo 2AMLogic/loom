@@ -1001,6 +1001,17 @@ c17060_deny_names "write-confinement (#17060): a quoted ';#' is data, so the rea
 assert_allow "ask tier (#17060): ;# then 'git stash pop' in the comment -> allow (ASKED before)" \
     "echo hi ;# git stash pop"
 
+# --- (c) Extglob pattern (#17060 review): inside @( ?( *( +( a | & ; is data, so
+#     the # after it is pattern text. Real bash runs the cp that follows.
+c17060_deny_names "write-confinement (#17060 review): [[ == @(a|#b) ]] then cp -> deny, pattern not truncated" \
+    "$(c17060 '[[ $x == @(a|#b) ]] && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[ == +(a&#b) ]] then cp -> deny, pattern not truncated" \
+    "$(c17060 '[[ $x == +(a&#b) ]] && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): nested extglob then cp -> deny" \
+    "$(c17060 '[[ $x == @(a|?(b|#c)) ]] && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed extglob still stripped, cp on next line -> deny" \
+    "$(c17060_two "[[ \$x == @(a|b) ]] ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+
 rm -rf "$C17060_MAIN"
 
 echo ""

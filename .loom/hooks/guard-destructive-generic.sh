@@ -5562,12 +5562,12 @@ dq_subst_span_text() {
 # extglob patterns. Also `<` and `>`: a redirect left without its operand is
 # a syntax error, so nothing after it runs.
 #
-# KNOWN LIMIT. Inside an extglob pattern a `|` or `&` is literal data, so the
-# `#` after it is not a comment start, and this walker strips it anyway:
-# `[[ $x == @(a|#b) ]] && cp /tmp/a MAIN/b` really copies and is allowed
-# (it denied before #17060). Telling that apart needs pattern tracking in
-# this walker, and `!( ...` is a negated subshell unless extglob is on, so
-# that is its own change (#17109).
+# EXTGLOB PATTERNS. Inside an extglob pattern a `|` or `&` is literal data,
+# so the `#` after it is not a comment start: `[[ $x == @(a|#b) ]] && cp
+# /tmp/a MAIN/b` really copies and must stay visible. The walker tracks the
+# paren depth of an unquoted `@(`, `?(`, `*(` or `+(` and keeps the `#` there.
+# KNOWN LIMIT: `!(` is not tracked, since it is a negated subshell unless
+# extglob is on (#17109).
 # =============================================================================
 _MASKCOMMENT_AWK='
 # comment_starts(s, i, prev) -- is the unquoted "#" at s[i] at the start of a
@@ -5582,6 +5582,9 @@ _MASKCOMMENT_AWK='
 function comment_starts(s, i, prev,   k, run) {
     if (prev == "" || prev == "\n" || prev == " " || prev == "\t") return 1
     if (prev != ";" && prev != "|" && prev != "&") return 0
+    # Inside an extglob pattern (@( ?( *( +() a ";" "|" "&" is literal data,
+    # so the "#" after it is pattern text, not a comment (#17060 review).
+    if (XG > 0) return 0
     run = 0
     for (k = i - 2; k >= 1 && substr(s, k, 1) == "\\"; k--) run++
     return run % 2 == 0
@@ -5594,6 +5597,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     i = 1
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     prev = ""    # previous character, for the start-of-line/whitespace test
+    XG = 0       # open extglob-pattern depth (#17060 review)
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -5603,6 +5607,10 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
                 while (i <= n && substr(s, i, 1) != "\n") i++
                 continue
             }
+            # Track an unquoted extglob pattern: "(" right after @ ? * + opens
+            # one; nested "(" and the closing ")" keep the depth balanced.
+            if (c == "(" && (XG > 0 || prev == "@" || prev == "?" || prev == "*" || prev == "+")) XG++
+            else if (c == ")" && XG > 0) XG--
             out = out c
             prev = c
             i++
