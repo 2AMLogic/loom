@@ -102,8 +102,9 @@ sed() {
 # report to STDOUT while exiting non-zero.
 file_mtime() {
   local v
-  v="$(stat -c %Y "$1" 2>/dev/null || true)"
-  [[ "$v" =~ ^[0-9]+$ ]] || v="$(stat -f %m "$1" 2>/dev/null || true)"
+  if ! v="$(stat -c %Y "$1" 2>/dev/null)" || [[ ! "$v" =~ ^[0-9]+$ ]]; then
+    v="$(stat -f %m "$1" 2>/dev/null)" && [[ "$v" =~ ^[0-9]+$ ]] || return 1
+  fi
   printf '%s\n' "$v"
 }
 
@@ -175,15 +176,17 @@ make_version() {
 }
 
 # fingerprint <dir> — every entry (files, dirs, links) with file contents and
-# mtimes, each read in a form both userlands have: a read that fails on both
-# sides leaves an empty field, and the comparison below passes on nothing.
+# mtimes, each read in a form both userlands have. A failed read invalidates
+# the whole fingerprint so two incomplete snapshots cannot compare equal.
 fingerprint() {
-  local dir="$1" f
+  local dir="$1" f digest mtime
   (cd "$dir" && find . | sort | while IFS= read -r f; do
+    mtime="$(file_mtime "$f")" || exit 1
     if [[ -f "$f" && ! -L "$f" ]]; then
-      printf '%s %s %s\n' "$f" "$(file_sha256 "$f")" "$(file_mtime "$f")"
+      digest="$(file_sha256 "$f")" && [[ -n "$digest" ]] || exit 1
+      printf '%s %s %s\n' "$f" "$digest" "$mtime"
     else
-      printf '%s %s\n' "$f" "$(file_mtime "$f")"
+      printf '%s %s\n' "$f" "$mtime"
     fi
   done)
 }
@@ -359,7 +362,7 @@ echo "=== 2. a Builder, Judge and Doctor session completes and writes nothing un
 # Writable host tree: a write would succeed, so an unchanged tree means none
 # was attempted.
 chmod -R u+w "$HOST"
-HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")"
+HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")" || fixture_fail "fingerprint the link root before the role runs"
 MARKER="$WORK/marker"; sleep 1; touch "$MARKER"
 for role in builder judge doctor; do
   if role_run "$role" "$C1"; then
@@ -370,7 +373,8 @@ for role in builder judge doctor; do
 done
 sleep 1
 assert_eq "nothing under the link root was written during the runs" "" "$(newer_than "$MARKER" "$LINK_ROOT")"
-assert_eq "the link root is byte-identical after the runs" "$HOST_SNAPSHOT" "$(fingerprint "$LINK_ROOT")"
+AFTER_SNAPSHOT="$(fingerprint "$LINK_ROOT")" || fixture_fail "fingerprint the link root after the role runs"
+assert_eq "the link root is byte-identical after the runs" "$HOST_SNAPSHOT" "$AFTER_SNAPSHOT"
 # A guard that records its decisions writes them to the consumer (#16394).
 out="$(cd "$C1" && guard_input Bash '{"command": "gh pr merge 123"}' "$C1" \
   | LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$C1" "$C1/.loom/hooks/guard-loom-workflow.sh" 2>/dev/null)"
@@ -390,7 +394,8 @@ TREE_BEFORE="$(git -C "$C1" rev-parse 'HEAD^{tree}')"
 # activate` does it with one rename(2). In two steps here: no mv(1) flag that
 # keeps mv(1) from descending into a symlinked directory is portable (`-T` is
 # GNU, `-h` BSD), and without one `mv` files the link away inside the version.
-rm -f "$HOST/stable" && ln -s versions/1.0.1 "$HOST/stable"
+rm -f "$HOST/stable" && ln -s versions/1.0.1 "$HOST/stable" ||
+  fixture_fail "move the stable channel to 1.0.1"
 assert_eq "the channel points at the newer version" "versions/1.0.1" "$(readlink "$HOST/stable")"
 assert_eq "the consumer now serves the newer release through its links" "0" \
   "$([[ -f "$C1/.loom/docs/new-in-1.0.1.md" ]] && echo 0 || echo 1)"
@@ -461,13 +466,20 @@ OUT="$(cd "$C6" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" 2>&1)"; RC=
 assert_eq "dangling link: exit 2" "2" "$RC"
 assert_eq "dangling link: the path is named" "yes" \
   "$(printf '%s' "$OUT" | grep -qF '.loom/scripts is a dangling link' && echo yes || echo no)"
-# Without jq the gate still reads the marker.
-mkdir -p "$WORK/nojq-bin"
+# Without jq the gate still reads the marker. Resolve executables on PATH
+# because command -v sed would find the suite's function and link sed to itself.
+mkdir -p "$WORK/nojq-bin" || fixture_fail "create the no-jq PATH"
 for b in git sed grep tr find sort head tail readlink cat sha256sum awk stat mv ln rm chmod cp mkdir bash env uname date dirname basename wc; do
-  [[ -e "$WORK/nojq-bin/$b" ]] || ln -sf "$(command -v "$b")" "$WORK/nojq-bin/$b"
+  binary="$(type -P "$b")" || continue
+  ln -s "$binary" "$WORK/nojq-bin/$b" || fixture_fail "link $b into the no-jq PATH"
 done
+[[ -x "$WORK/nojq-bin/sed" ]] || fixture_fail "the no-jq PATH needs an executable sed"
+OUT="$(cd "$C1" && PATH="$WORK/nojq-bin" "$C1/.loom/scripts/resync-installed.sh" 2>&1)"; RC=$?
+assert_eq "no jq on PATH: the linked gate accepts an intact consumer" "0" "$RC"
 OUT="$(cd "$C2" && PATH="$WORK/nojq-bin" "$C2/.loom/scripts/resync-installed.sh" 2>&1)"; RC=$?
 assert_eq "no jq on PATH: the linked gate still answers (drifted link)" "2" "$RC"
+assert_eq "no jq on PATH: the linked gate names the drifted link" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF '.loom/docs is not a symlink' && echo yes || echo no)"
 
 echo ""
 echo "=== 5. verify-install.sh on an intact and a drifted linked consumer ==="
@@ -490,7 +502,7 @@ assert_ne "verify: a dangling link fails" "0" "$RC"
 echo ""
 echo "=== 6. uninstall removes only the symlinks; the host tree is untouched ==="
 host_readonly
-HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")"
+HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")" || fixture_fail "fingerprint the link root before uninstall"
 # A consumer of its own: c5 is section 4's, drifted on purpose.
 C7="$WORK/c7"
 make_consumer "$C7" stable
@@ -506,7 +518,8 @@ for pair in "${LINKS[@]}"; do
   [[ -L "$C7/${pair%%:*}" || -e "$C7/${pair%%:*}" ]] && gone=no
 done
 assert_eq "uninstall: all eight managed symlinks are unlinked" "yes" "$gone"
-assert_eq "uninstall: the host tree is byte-identical" "$HOST_SNAPSHOT" "$(fingerprint "$LINK_ROOT")"
+AFTER_SNAPSHOT="$(fingerprint "$LINK_ROOT")" || fixture_fail "fingerprint the link root after uninstall"
+assert_eq "uninstall: the host tree is byte-identical" "$HOST_SNAPSHOT" "$AFTER_SNAPSHOT"
 assert_eq "uninstall: the marker is removed" "no" "$([[ -f "$C7/.loom/install-metadata.json" ]] && echo yes || echo no)"
 assert_eq "uninstall: the consumer's own file is kept" "yes" "$([[ -f "$C7/README.md" ]] && echo yes || echo no)"
 assert_eq "uninstall: the consumer stays on the commit it had, minus the staged removals" "0" \
