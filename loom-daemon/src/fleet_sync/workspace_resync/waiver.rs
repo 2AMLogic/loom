@@ -535,7 +535,14 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     let pins = src
         .resync_ignore(head)
         .map_err(|e| format!("{} unreadable at head: {e}", crate::resync_pin::IGNORE_FILE))?;
-    let verified = verified_scripts(src, head, tag, &pins)?;
+    // A pin admits a differing hook only if the repo already had it: the pin
+    // file is outside the kept set, so a pin the PR itself adds or edits would
+    // otherwise vouch for its own hook. The installer starting from the base
+    // would not have had that pin.
+    let base_pins = src
+        .resync_ignore(base)
+        .map_err(|e| format!("{} unreadable at base: {e}", crate::resync_pin::IGNORE_FILE))?;
+    let verified = verified_scripts(src, head, tag, &pins, &base_pins)?;
     let expected = match wire(&base_text, |name| verified.contains(name)) {
         Wired::Unchanged => base_text,
         Wired::Changed(text) => text,
@@ -553,7 +560,8 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
 
 /// The hook scripts present at the head that the carve-out wires into its
 /// replay: those whose blob is the tag's `defaults/hooks/<name>`, and those
-/// the repo pins in `.loom/resync-ignore` as a regular file (#17157). A pin
+/// the repo pins in `.loom/resync-ignore` at both the base and the head, as a
+/// regular file (#17157). A pin
 /// is by construction not the tag's bytes, yet `wire` renders an entry from
 /// the hook's event and name alone, so the pin cannot change what the
 /// installer writes for it. An unreadable blob or mode is `Err`; an absent
@@ -564,6 +572,7 @@ fn verified_scripts(
     head: &str,
     tag: &str,
     pins: &[String],
+    base_pins: &[String],
 ) -> Result<BTreeSet<&'static str>, String> {
     use crate::init::hook_wiring::HOOKS;
     let mut verified = BTreeSet::new();
@@ -582,13 +591,15 @@ fn verified_scripts(
             Ok(Some(up)) if !up.is_empty() && up == sha => {
                 verified.insert(name);
             }
-            Ok(_) if pinned_exact(pins, &path) => match src.repo_mode(&path, head) {
-                Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {
-                    verified.insert(name);
+            Ok(_) if pinned_exact(pins, &path) && pinned_exact(base_pins, &path) => {
+                match src.repo_mode(&path, head) {
+                    Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {
+                        verified.insert(name);
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(format!("{path} unreadable at head: {e}")),
                 }
-                Ok(_) => {}
-                Err(e) => return Err(format!("{path} unreadable at head: {e}")),
-            },
+            }
             Ok(_) => {}
             Err(e) => return Err(format!("{} unreadable at {tag}: {e}", defaults_hook(name))),
         }

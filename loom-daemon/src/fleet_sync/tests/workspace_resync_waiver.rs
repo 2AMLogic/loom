@@ -49,9 +49,17 @@ fn file(name: &str, sha: &str, status: &str) -> File {
 }
 
 impl Fake {
+    /// The pin file at the head only: a pin the PR itself adds or edits.
     fn set_pin_file(&mut self, text: &str) {
         self.texts
             .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), Some(text.into())));
+    }
+
+    /// The pin file at the base and the head alike: a pin the repo already had.
+    fn set_existing_pin_file(&mut self, text: &str) {
+        self.set_pin_file(text);
+        self.texts
+            .push((crate::resync_pin::IGNORE_FILE.into(), BASE.into(), Some(text.into())));
     }
 
     /// A resync with one kept-set file (`.loom/hooks/guard-x.sh`) and one
@@ -720,7 +728,7 @@ fn pinned_hook_pr() -> Fake {
 }
 
 fn pin(f: &mut Fake, entry: &str) {
-    f.set_pin_file(&format!("# local overrides\n\n{entry}  # maintained here\n"));
+    f.set_existing_pin_file(&format!("# local overrides\n\n{entry}  # maintained here\n"));
 }
 
 #[test]
@@ -745,7 +753,28 @@ fn settings_json_wiring_a_pinned_hook_is_eligible_only_because_of_the_pin() {
     pin(&mut f, &format!("loom/hooks/{PINNED}"));
     holds(&f, SETTINGS);
     assert_ne!(land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(), "landed-by-daemon");
-    // The pin file decides which scripts the replay wires: unreadable holds.
+    // A pin the PR itself adds (absent at the base) vouches for nothing: the
+    // installer starting from the base would not have had it, and the pin file
+    // is outside the kept set, so the waiver must not read it as the repo's.
+    let mut f = pinned_hook_pr();
+    f.set_pin_file(&format!("hooks/{PINNED}\n"));
+    holds(&f, SETTINGS);
+    assert_ne!(land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(), "landed-by-daemon");
+    // Present at the base without the entry, added at the head: same.
+    let mut f = pinned_hook_pr();
+    f.texts.push((
+        crate::resync_pin::IGNORE_FILE.into(),
+        BASE.into(),
+        Some("hooks/post-worktree.sh\n".into()),
+    ));
+    f.set_pin_file(&format!("hooks/post-worktree.sh\nhooks/{PINNED}\n"));
+    holds(&f, SETTINGS);
+    // The pin file decides which scripts the replay wires: unreadable holds,
+    // at the head and at the base.
+    let mut f = pinned_hook_pr();
+    f.fail_reads
+        .push((crate::resync_pin::IGNORE_FILE.into(), BASE.into()));
+    holds(&f, ".loom/resync-ignore unreadable");
     let mut f = pinned_hook_pr();
     f.fail_reads
         .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into()));
