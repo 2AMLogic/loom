@@ -924,9 +924,7 @@ fn bindable_objects_dir(objects: &Path) -> bool {
 /// objects directory answers `None`, and that repository is not bound.
 fn retained_objects(root: &Path, id: &RepoId) -> Option<PathBuf> {
     let store = MirrorStore::open(root, id).ok()?;
-    if store.pinned_grant().ok()?.is_none() {
-        return None;
-    }
+    store.pinned_grant().ok()??;
     let objects = store.objects_dir();
     bindable_objects_dir(&objects).then_some(objects)
 }
