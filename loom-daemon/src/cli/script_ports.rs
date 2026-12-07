@@ -998,6 +998,16 @@ pub(crate) enum MergePrCommand {
     /// classifier's kind itself on any fault — see `cli::merge_pr_merge_route`.
     MergeRoute(super::merge_pr_merge_route::MergeRouteArgs),
 
+    /// The strict-base recovery of the merge-retry ladder (#17231), on its
+    /// own: stdin is the failed merge's response; decides from it plus a
+    /// fresh read of the PR's merge state, and either updates the branch from
+    /// base ONCE (`LOOM-STRICT-BASE UPDATED` + hold warning, exit 0),
+    /// declines (`LOOM-STRICT-BASE NOT-STRICT`, exit 0, nothing written) or
+    /// reports a refused update (`LOOM-STRICT-BASE FAILED` + refusal, exit 1).
+    /// The shell fallback loop's reach to the arm `merge-exec` runs
+    /// in-process — see `cli::merge_pr_strict_base`.
+    StrictBase(super::merge_pr_strict_base::StrictBaseArgs),
+
     /// The whole post-merge worktree/branch cleanup block (#8191, slice 1 of
     /// the orchestrator port): target naming, the remove-vs-preserve decision,
     /// the primary/sentinel/dirty-work guards, the removal, the ledger, the
@@ -1056,6 +1066,7 @@ impl MergePrCommand {
             MergePrCommand::PrState(args) => args.run(),
             MergePrCommand::MergeExec(args) => args.run(),
             MergePrCommand::MergeRoute(args) => args.run(),
+            MergePrCommand::StrictBase(args) => args.run(),
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),

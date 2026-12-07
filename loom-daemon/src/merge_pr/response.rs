@@ -12,6 +12,14 @@
 //! | [`MergeResponseKind::BaseModified`] | sleep, then retry the merge within the attempt budget |
 //! | [`MergeResponseKind::Other`] | hard stop, exit 1, quoting the response |
 //!
+//! One route needs more than the text (#17231): a base branch whose rules
+//! require up-to-date branches (strict required status checks) refuses a
+//! BEHIND head in the same words as a pending check, so
+//! [`classify_with_state`] also reads the PR's live merge state and routes
+//! that one case to [`MergeResponseKind::StrictBaseStale`] — one
+//! `update-branch`, then exit 5 for the new head's CI
+//! (`merge_pr::strict_base`). [`classify`] alone never selects it.
+//!
 //! # Why this is the dangerous one
 //!
 //! The two middle routes are opposites over near-identical English. "Base
@@ -81,7 +89,7 @@
 //!   `HeadMismatch`. That second case is the load-bearing one and now has a
 //!   direct unit test instead of a source-layout scan.
 
-/// The four routes `merge-pr.sh`'s retry loop can take from a failed merge.
+/// The routes `merge-pr.sh`'s retry loop can take from a failed merge.
 ///
 /// Deliberately closed and exhaustive: `Other` is a real classification ("no
 /// marker matched, stop and quote the response"), not an error value. A caller
@@ -99,6 +107,13 @@ pub enum MergeResponseKind {
     /// attempt budget — which still spends another merge attempt, so a head
     /// mismatch must never be routed here (#5579).
     BaseModified,
+    /// #17231: the head is BEHIND a base branch whose rules require branches
+    /// to be up to date (strict required status checks), so the forge refused
+    /// the merge with the required-check text. One `update-branch` recovers
+    /// it; see [`classify_with_state`]. Never produced by [`classify`] alone,
+    /// because the text does not distinguish it from an ordinary pending
+    /// check.
+    StrictBaseStale,
     /// No marker matched. The shell's terminal `error`, quoting the response.
     Other,
 }
@@ -116,6 +131,7 @@ impl MergeResponseKind {
             Self::MergeInProgress => "merge-in-progress",
             Self::HeadMismatch => "head-mismatch",
             Self::BaseModified => "base-modified",
+            Self::StrictBaseStale => "strict-base-stale",
             Self::Other => "other",
         }
     }
@@ -162,6 +178,11 @@ const HEAD_MISMATCH: [&[u8]; 3] = [
 ///    routed into the rebase-and-retry path (#5579).
 /// 3. `Base branch was modified` — the retryable one.
 /// 4. everything else — stop.
+///
+/// Text only: a required-status-check refusal lands in `Other` here, exactly
+/// as it did in the retired three-`grep` ladder. The loop's fourth matcher is
+/// [`is_required_status_check_response`], and the one case that needs the
+/// PR's live state on top of it is [`classify_with_state`].
 #[must_use]
 pub fn classify(response: &[u8]) -> MergeResponseKind {
     if contains(response, MERGE_IN_PROGRESS) {
@@ -186,6 +207,105 @@ pub fn is_head_mismatch(response: &[u8]) -> bool {
     HEAD_MISMATCH
         .iter()
         .any(|needle| ascii_icontains(response, needle))
+}
+
+/// `merge-pr.sh`'s fourth matcher,
+/// `[[ "$MERGE_RESPONSE" =~ [Rr]equired\ status\ check ]]` (#12063 slice 2):
+/// the forge refused the merge over a required status check.
+///
+/// Pattern fidelity, per the same recipe as the three above: the literal
+/// contains no newline, so per-line and whole-buffer scans agree; it is pure
+/// ASCII (`b'R'` or `b'r'` then exact lowercase), so there is no folding; and
+/// it scans bytes, so a forge body that is not UTF-8 never fails decoding.
+#[must_use]
+pub fn is_required_status_check_response(bytes: &[u8]) -> bool {
+    const TAIL: &[u8] = b"equired status check";
+    let needle_len = 1 + TAIL.len();
+    bytes
+        .windows(needle_len)
+        .any(|w| (w[0] == b'R' || w[0] == b'r') && &w[1..] == TAIL)
+}
+
+/// Whether the forge reports the PR's head BEHIND its base (#17231).
+///
+/// GitHub reports `mergeable_state: "behind"` (REST; `mergeStateStatus:
+/// BEHIND` in GraphQL) ONLY when the base branch's rules require branches to
+/// be up to date — the `strict_required_status_checks_policy` of a
+/// `required_status_checks` rule. A PR that is merely behind a non-strict
+/// base reads `clean` or `blocked` instead. Verified live on 2026-12-07:
+/// nine PRs 7–66 commits behind `2AMLogic/loom#main` (strict `false`) all
+/// read `CLEAN`/`BLOCKED`, while the strict incident recorded in
+/// 2AMLogic/sky130-gcedram#341 read `behind`. So the state IS the live strict
+/// check: no setting, and no separate ruleset read.
+///
+/// Anything the forge does not positively report as `behind` — another state,
+/// a missing field (Gitea has none), an unreadable body — is [`Self::NotBehind`],
+/// which is the direction that never updates a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeState {
+    /// `mergeable_state: "behind"`: the base requires up-to-date branches and
+    /// this head is not.
+    Behind,
+    /// Every other answer, including "could not tell".
+    NotBehind,
+}
+
+impl MergeState {
+    /// `.mergeable_state // empty` out of an uncached `GET pulls/{n}` body,
+    /// as `jq -r` reads it; empty when absent or the body is not JSON.
+    #[must_use]
+    pub fn mergeable_state(pr_json: &str) -> String {
+        pr_json
+            .parse::<serde_json::Value>()
+            .ok()
+            .as_ref()
+            .and_then(|v| v.get("mergeable_state"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// Read the state out of that PR body.
+    #[must_use]
+    pub fn from_pr_json(pr_json: &str) -> Self {
+        if Self::mergeable_state(pr_json) == "behind" {
+            Self::Behind
+        } else {
+            Self::NotBehind
+        }
+    }
+}
+
+/// [`classify`] with the PR's live merge state in hand (#17231).
+///
+/// Every existing precedence is unchanged: the answer is [`classify`] of the
+/// same bytes unless that is `Other` AND the body is a required-status-check
+/// refusal AND the forge reports the head [`MergeState::Behind`]. Only then
+/// is it [`MergeResponseKind::StrictBaseStale`], because the text alone
+/// cannot say so — the forge words an ordinary pending check exactly the
+/// same way:
+///
+/// ```text
+/// 405 Repository rule violations found
+///
+/// 4 of 4 required status checks are expected.
+/// ```
+///
+/// is what the strict incident above recorded with all four checks GREEN on
+/// the head ("expected" meaning "not reported against an up-to-date tree"),
+/// and a head whose checks have not reported yet is refused in the same
+/// words. Reading the state is what keeps a non-strict repo's hold from
+/// ever becoming a branch update (#12063's rule stands there).
+#[must_use]
+pub fn classify_with_state(response: &[u8], state: MergeState) -> MergeResponseKind {
+    match classify(response) {
+        MergeResponseKind::Other
+            if state == MergeState::Behind && is_required_status_check_response(response) =>
+        {
+            MergeResponseKind::StrictBaseStale
+        }
+        other => other,
+    }
 }
 
 /// Case-sensitive byte substring search — a bare `grep -q <literal>`.

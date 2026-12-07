@@ -241,6 +241,18 @@ impl Host for RecordingHost<'_> {
             .unwrap_or_else(|| "{}".to_string())
     }
 
+    fn update_branch(
+        &self,
+        _repo: &str,
+        _pr_number: &str,
+        expected_head_sha: &str,
+    ) -> Result<(), Vec<u8>> {
+        // The retired loop had no strict-base arm (#17231), so no corpus
+        // scenario reports `behind`; a call here means the Rust side widened.
+        self.push_op(&format!("UPDATE-BRANCH {expected_head_sha}"));
+        Ok(())
+    }
+
     fn sleep_secs(&self, secs: u64) {
         self.push_op(&format!("SLEEP {secs}"));
     }
@@ -295,7 +307,7 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
             host.push_out_bytes(b"\n");
         }
         Outcome::HelperError(err) => host.push_out_bytes(&err.message),
-        Outcome::HeldRequiredCheck { warning } => {
+        Outcome::HeldRequiredCheck { warning } | Outcome::StrictBaseUpdated { warning } => {
             host.push_out_bytes(b"warning\t");
             host.push_out_bytes(&warning);
             host.push_out_bytes(b"\n");
@@ -665,6 +677,11 @@ forge_merge_pr() {
       printf 'gh: refused\nLOOM-MERGE-EXEC DONE\n'
       return 1
       ;;
+    strict_behind)
+      # #17231: the refusal the strict incident recorded (sky130-gcedram#341).
+      printf '405 Repository rule violations found\n\n4 of 4 required status checks are expected.\n'
+      return 1
+      ;;
     *)
       echo "unknown test mode: $TEST_MODE"
       return 1
@@ -676,8 +693,19 @@ forge_get_pr_nocache() {
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
     bad_state) echo "upstream temporarily unavailable" ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
+    strict_behind)
+      # 1st read: the recheck after the refusal — BEHIND a strict base. 2nd: the re-read after the update.
+      local n; n=$(( $(cat "$REPO_ROOT/strict-gets" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$REPO_ROOT/strict-gets"
+      if [[ "$n" == "1" ]]; then
+        echo '{"merged":false,"mergeable_state":"behind","head":{"sha":"aaaa1111bbbb2222cccc3333dddd4444eeee5555"}}'
+      else
+        echo '{"merged":false,"mergeable_state":"blocked","head":{"sha":"ffff9999eeee8888dddd7777cccc6666bbbb5555"}}'
+      fi ;;
     *) echo '{"merged":false}' ;;
   esac
+}
+forge_update_branch() {
+  echo "update $3" >> "$REPO_ROOT/writes"
 }
 "#;
     fs::write(&path, script).unwrap();
@@ -754,6 +782,46 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert_eq!(out.status.code(), Some(1), "stdout={stdout}\nstderr={stderr}");
     assert!(stderr.contains("Failed to merge PR #42:"), "{stderr}");
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
+}
+
+/// #17231 through the real wrapper: a strict base's refusal on a BEHIND head
+/// is ONE `forge_update_branch` pinned to the gated head, then the HOLD
+/// sentinel — exit 5, the same silent re-queue as any hold, and never a
+/// second merge call.
+#[test]
+fn live_wrapper_recovers_a_strict_base_refusal_with_one_update_then_exit_5() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = write_stub_forge_helpers(tmp.path());
+    let real = env!("CARGO_BIN_EXE_loom-daemon");
+    fs::write(tmp.path().join("writes"), "").unwrap();
+    let (out, attrs) = traced_attempt::run_in_attempt(
+        Command::new("bash")
+            .env("LC_ALL", "C")
+            .env_remove("LOOM_GH_BOOKED")
+            .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+            .arg(merge_pr_path())
+            .arg(&helpers)
+            .arg(tmp.path())
+            .args(["strict_behind", real, "-"]),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("Merge held: PR #42 is behind its base branch"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "Branch updated from base once: head aaaa1111bbbb2222cccc3333dddd4444eeee5555 -> ffff9999eeee8888dddd7777cccc6666bbbb5555."
+        ),
+        "{stdout}"
+    );
+    assert!(stderr.contains("Exiting 5"), "{stderr}");
+    assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("writes")).unwrap(),
+        "merge\nupdate aaaa1111bbbb2222cccc3333dddd4444eeee5555\n",
+        "exactly one merge call and one update, pinned to the gated head"
+    );
+    assert_eq!(attrs.get("loom.output.merges"), None, "nothing merged");
 }
 
 #[test]

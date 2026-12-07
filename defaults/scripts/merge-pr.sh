@@ -213,7 +213,12 @@
 #       re-date remedy are gone; never emitted.
 #   5 = held: a required context is missing or pending on this head (#10688),
 #       or the forge refused the merge call because a required status check is
-#       pending or red (#12063 slice 2). Re-queue.
+#       pending or red (#12063 slice 2). Re-queue. One such refusal updates
+#       the branch first (#17231): on a base whose rules require up-to-date
+#       branches (strict required checks) a BEHIND head is refused in the same
+#       words, and the merge loop (`merge-pr merge-exec`; `merge-pr strict-base`
+#       on the shell fallback) updates it from base ONCE, re-reads the head and
+#       still exits 5, so the new head's CI runs.
 #   7 = held by a sequencing order (#11330): the PR carries loom:pr +
 #       loom:sequenced and no other blocker. Prints `LOOM-SEQUENCED-HOLD
 #       pr=<N> after=<M>`; the predecessor landing clears it (#9378). Re-queue
@@ -884,7 +889,7 @@ _check_loom_pr_label
 # build-stampede guard (#8252). The refusal named neither the version nor the
 # roll command. That is what these markers and the hint below fix.
 #
-# requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
+# requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), strict-base — a binary without it leaves the strict-base recovery (#17231) unrun: the PR holds on exit 5 exactly as before and the warning names the roll, never a merge and never a branch update, version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
 # requires-daemon: merge-pr-refs >= 0.19.170   closing-reference analysis (#8191, landed in #8199)
 # requires-daemon: forge optional   --merge-method validation (#8845); command -v probes first, and any non-0/1 exit (older daemon lacking the subcommand, or a Gitea decline) falls back to the unvalidated request with a warning
 # The `merge-pr >=` floor above covers the whole subcommand group, including
@@ -1472,6 +1477,37 @@ if [[ "$DRY_RUN" == "true" ]]; then
   exit 0
 fi
 
+# #17231: the strict-base recovery for the shell fallback loop below (a daemon
+# without `merge-exec`). A base whose rules require branches to be up to date
+# — strict required status checks — refuses a BEHIND head with the required-
+# check wording, so a strict repo used to re-queue such a PR on exit 5 every
+# pass, forever (the 2026-11-15 fleet incident #17231 records). The behaviour is `loom-daemon merge-pr
+# strict-base` (Rust, loom-daemon/src/merge_pr/strict_base.rs): the arm
+# `merge-exec` runs in-process. It decides from the refusal text AND the PR's
+# live merge state (`behind`, which GitHub reports only under a strict base,
+# so a non-strict repo's hold never becomes an update, #12063), then updates
+# the branch from base ONCE, pinned to the gated head, and re-reads the head.
+# This is only the seam onto it, reading the failed merge's response on stdin:
+#   LOOM-STRICT-BASE UPDATED    its hold warning, then exit 5 (the new head's CI runs)
+#   LOOM-STRICT-BASE NOT-STRICT return, so the plain required-check hold follows
+#   LOOM-STRICT-BASE FAILED     the forge refused the update: exit 1, loudly, never a re-queue
+# A daemon without the verb gives no verdict: the plain hold plus a warning
+# naming the roll. Nothing updated, nothing merged — the safe direction.
+_strict_base_recovery() {
+  local out="" rc=0 nl=$'\n'
+  out="$(printf '%s' "$MERGE_RESPONSE" | "${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr strict-base --repo "$REPO_NWO" --pr "$PR_NUMBER" --precondition-sha "$MERGE_PRECONDITION_SHA" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --forge-type "${FORGE_TYPE:-github}" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT" 2>/dev/null)" || rc=$?
+  if [[ $rc -eq 0 && "$out" == "LOOM-STRICT-BASE UPDATED$nl"* ]]; then
+    warning "${out#LOOM-STRICT-BASE UPDATED$nl}"
+    warning "Exiting 5: not merged this pass. Re-attempt on a later pass." >&2
+    exit 5
+  fi
+  if [[ $rc -eq 1 && "$out" == "LOOM-STRICT-BASE FAILED$nl"* ]]; then
+    error "${out#LOOM-STRICT-BASE FAILED$nl}"
+  fi
+  [[ $rc -eq 0 && "$out" == "LOOM-STRICT-BASE NOT-STRICT "* && "$out" != *$nl* ]] && return 0
+  warning "PR #${PR_NUMBER}: the strict-base recovery (#17231) did not run — 'merge-pr strict-base' exited $rc without a verdict (missing, or a loom-daemon predating #17231). Holding without updating the branch: on a base that requires up-to-date branches this PR then holds every pass. Roll this host to a loom-daemon carrying 'merge-pr strict-base': ${SCRIPT_DIR:-.loom/scripts}/cli/loom-daemon-update.sh --fetch"
+}
+
 # Synchronous merge-retry loop and post-merge verification, ported to Rust
 # (#8191 orchestrator slice; loom-daemon/src/merge_pr/merge_exec.rs): executes
 # `forge_merge_pr`, checks for race-condition merges, classifies failures
@@ -1598,7 +1634,11 @@ for MERGE_ATTEMPT in $(seq 1 $MAX_MERGE_RETRIES); do
 
   # A required check the forge still waits on (pending or red) is a hold, not a failure (#12063 slice 2):
   # this script no longer waits for checks, GitHub is the gate. Exit 5, re-queue later.
+  # #17231: first, whether it is a strict base refusing a BEHIND head instead — that one is
+  # recoverable. The verb decides with the live merge state and either exits here (5 after one
+  # branch update, or 1 if the forge refused it) or returns for the plain hold below.
   if [[ "$MERGE_RESPONSE" =~ [Rr]equired\ status\ check ]]; then
+    _strict_base_recovery
     warning "Merge held: PR #$PR_NUMBER has a required status check the forge has not accepted: ${MERGE_RESPONSE:0:300}"; warning "Exiting 5: not merged this pass. Re-attempt on a later pass." >&2; exit 5
   fi
 

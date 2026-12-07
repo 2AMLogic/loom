@@ -184,7 +184,18 @@
 //! recorded in `test-merge-pr-head-mismatch.sh`. All five patterns were pure
 //! literals under two DIFFERENT `grep` invocations — one `-Ei`, two bare — so
 //! the asymmetric case-sensitivity is upstream behaviour the port preserves
-//! verbatim rather than an oversight it tidies.
+//! verbatim rather than an oversight it tidies. #17231 added the one route
+//! text cannot choose alone: a strict base refuses a BEHIND head in the same
+//! words as a pending check, so `response::classify_with_state` also reads the
+//! PR's live merge state (`behind` — which GitHub reports only under a strict
+//! base) and routes that case to `StrictBaseStale`.
+//!
+//! [`strict_base`] is what that route does: ONE `forge_update_branch` pinned
+//! to the gated head, a bounded re-read of the head, then exit 5 for the new
+//! head's CI. Before it, a strict repo held every BEHIND PR on exit 5 forever
+//! (2AMLogic/2am#7309). A refused update is a loud exit 1, never a re-queue.
+//! `merge-exec` runs it in-process; `merge-pr strict-base` is the shell
+//! fallback loop's reach to the same arm.
 //!
 //! [`reconcile`] supplies the daemon's merged-stack pass with the decision
 //! to replay a child or defer it while a Builder holds the claim (#3747).
@@ -281,6 +292,7 @@ pub mod retarget_children;
 pub mod sequence;
 pub mod stacked_children;
 pub mod stale_checks;
+pub mod strict_base;
 pub mod superseded_runs;
 pub mod tree_checks;
 pub mod usage;

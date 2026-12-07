@@ -2242,6 +2242,12 @@ jobs:
       - name: merge-pr head-SHA-mismatch classifier (#5579, #8191)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-merge-pr-head-mismatch.sh
+      # Added by #17231: the strict-base recovery of the merge-retry ladder is
+      # `loom-daemon merge-pr strict-base`, so this suite's require-daemon-bin
+      # harness needs the binary this job downloads.
+      - name: merge-pr strict-base recovery (#17231)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-merge-pr-strict-base.sh
       # Moved out of shell-suite-tests by #8583: reconcile-stack.sh's rebase
       # planning/execution (fetch + PIN the remote default-branch tip, worktree
       # routing, parent-ref resolution and its ancestry check, the rebase

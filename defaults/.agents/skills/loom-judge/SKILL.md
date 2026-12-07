@@ -606,7 +606,7 @@ completion write — see `doctor.md`'s "Verdict-Time CAS Recheck".
       and NOT `gh pr review` — it is the sole merge-gating writer (#12136)
 - [ ] I understand `gh pr review --approve` WILL fail with "cannot approve your own PR"
 - [ ] All CI checks pass (verified via `loom-daemon forge wait-checks`)
-- [ ] Merge state is CLEAN or BEHIND (verified via `gh pr view --json mergeStateStatus`; BEHIND is reviewed as-is, see "BEHIND: review as-is")
+- [ ] Merge state is CLEAN or BEHIND (verified via `gh pr view --json mergeStateStatus`; BEHIND is reviewed as-is and never pushed, but on a strict base it blocks the merge until `merge-pr.sh` updates the branch — see "BEHIND: review as-is")
 - [ ] I will NEVER call `gh pr review` in any form
 - [ ] `post-verdict.sh` exited 0 (it applied the verdict label; exit 8 = run its repair command)
 - [ ] If my review body came from a scratch file, the filename is namespaced by
@@ -1083,7 +1083,7 @@ gh pr view <number> --json mergeStateStatus --jq '.mergeStateStatus'
 | Status | Action |
 |--------|--------|
 | `CLEAN` | Continue to evaluation |
-| `BEHIND` | Continue to evaluation, no update push (see BEHIND below) |
+| `BEHIND` | Continue to evaluation, no update push. GitHub reports `BEHIND` only on a base whose rules require up-to-date branches, so this PR cannot merge until its branch is updated — `merge-pr.sh` does that at merge time, not you (#17231; see BEHIND below) |
 | `DIRTY` | Attempt automated rebase (see If DIRTY section below; never on a resync PR) |
 | `BLOCKED`/`UNSTABLE` | Continue to evaluation (CI issue, not branch issue) |
 
@@ -1190,12 +1190,31 @@ fi
 
 ### BEHIND: review as-is (#12063)
 
-`BEHIND` is not a blocker: the ruleset does not require branches to be up to
-date, so a BEHIND PR merges as it is. Do **not** merge or rebase `origin/main`
-into it: that push moves the head, voids your own verdict and costs a CI run
-for nothing. Review the head in front of you, and do not re-judge an approved
-PR only because `main` moved. Only `DIRTY` (a real conflict) is updated here
-or routed to Doctor.
+Review the head in front of you and never push to it. Do **not** merge or
+rebase `origin/main` into it: that push moves the head, voids your own verdict
+and costs a CI run for nothing. Do not re-judge an approved PR only because
+`main` moved. Only `DIRTY` (a real conflict) is updated here or routed to
+Doctor.
+
+What `BEHIND` means depends on the base branch's rules (#17231):
+
+- **Non-strict base** — the ruleset does not require branches to be up to
+  date, Loom's default. A PR that is merely behind `main` reads `CLEAN`, not
+  `BEHIND`, and merges as it is.
+- **Strict base** — `strict_required_status_checks_policy: true` on a
+  `required_status_checks` rule. Here GitHub reports `BEHIND`, and the PR
+  **cannot merge until its branch is up to date**: the forge refuses it with
+  "N of N required status checks are expected" even when every required check
+  is green on the head. `BEHIND` is the strict base saying so; it is not
+  "behind but fine".
+
+So on a strict base `BEHIND` blocks the merge, and the recovery is not yours:
+`merge-pr.sh` updates the branch from base once, re-reads the head and
+re-queues (exit 5), and your verdict carries across that clean automatic
+merge (`clean-merge` equivalence, #9416) — it needs no fresh Judge pass. Keep
+reviewing the diff as-is, never promise that the head merges untouched, and
+never `update-branch` it yourself *because it is BEHIND* (the CI-never-reported
+retrigger under "Pending is not always running" is its own, separate case).
 
 ### Simple vs Complex Conflicts
 
@@ -1360,7 +1379,7 @@ gh pr view <PR_NUMBER> --json mergeStateStatus --jq '.mergeStateStatus'
 
 | Status | Action |
 |--------|--------|
-| `CLEAN` or `BEHIND` | Continue review against the evaluated head. Verify CI separately. A base advance alone requires no branch update (#12063). |
+| `CLEAN` or `BEHIND` | Continue review against the evaluated head. Verify CI separately. A base advance alone requires no branch update **from you** (#12063): on a non-strict base the PR merges as it is, and `BEHIND` — reported only on a strict base — is updated by `merge-pr.sh` at merge time (#17231), never pushed here. |
 | `BLOCKED` or `UNSTABLE` | Inspect check and review state. Route observed failures through “When CI Fails”, pending checks through “When CI is Pending”, and unresolved threads through Formal Review. |
 | `DIRTY` | Use the Rebase Check conflict procedure. |
 | `UNKNOWN` | Retry the live read once. If unresolved, release the claim and hand back without posting a verdict. |

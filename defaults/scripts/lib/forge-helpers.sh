@@ -441,19 +441,41 @@ forge_merge_pr() {
   fi
 }
 
-# Update a PR branch (rebase on base branch).
-# Usage: forge_update_branch NWO PR_NUMBER
-# GitHub: PUT /repos/{nwo}/pulls/{n}/update-branch
+# Update a PR branch: the forge merges the base branch into the PR head.
+# Usage: forge_update_branch NWO PR_NUMBER [EXPECTED_HEAD_SHA]
+# GitHub: PUT /repos/{nwo}/pulls/{n}/update-branch (HTTP 202; the merge is
+#         performed asynchronously, so a caller that needs the new head re-reads it)
 # Gitea: POST /repos/{owner}/{repo}/pulls/{n}/update
+#
+# The one caller is the strict-base recovery of the merge-retry ladder
+# (#17231, loom-daemon/src/merge_pr/strict_base.rs): a base whose rules
+# require up-to-date branches refuses a BEHIND PR until the branch is updated.
+#
+# EXPECTED_HEAD_SHA (optional, #17231): GitHub's `expected_head_sha` — the
+# update is refused (422) unless the PR head is this SHA, so a head that moved
+# since the caller gated on it is never updated blind. Omitted, GitHub updates
+# whatever head stands. Gitea's endpoint takes no such field.
+#
+# Like forge_merge_pr: the repo is vetted through the write scope (#9548) and
+# GitHub goes through the #6752 permission ladder, so an update works wherever
+# the merge did. Output is the forge's own (stdout, and stderr on failure),
+# with the call's exit status.
 forge_update_branch() {
   local nwo="$1"
   local pr_number="$2"
+  local expected_head_sha="${3:-}"
+  nwo="$(loom_write_repo "$nwo")" || return 1
 
   if [[ "$FORGE_TYPE" == "gitea" ]]; then
     forge_split_nwo "$nwo"
     gitea_api POST "repos/$FORGE_OWNER/$FORGE_REPO/pulls/$pr_number/update"
+  elif [[ -n "$expected_head_sha" ]]; then
+    forge_gh_perm_safe api "repos/$nwo/pulls/$pr_number/update-branch" \
+      -X PUT \
+      -f expected_head_sha="$expected_head_sha" 2>&1
   else
-    gh api "repos/$nwo/pulls/$pr_number/update-branch" -X PUT 2>&1
+    forge_gh_perm_safe api "repos/$nwo/pulls/$pr_number/update-branch" \
+      -X PUT 2>&1
   fi
 }
 
