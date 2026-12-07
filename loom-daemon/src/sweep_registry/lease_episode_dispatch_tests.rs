@@ -620,29 +620,6 @@ fn break_lease_comment_reads(ws: &Path, store: &Path) {
     std::fs::write(&fake_gh, script.replacen(&marker, &format!("exit 1\n{marker}"), 1)).unwrap();
 }
 
-/// RAII guard for [`COLLISION_DETECT_ENV`], restoring whatever the ambient
-/// process environment actually had. Mirrors `HostIdentityEnvGuard` in
-/// `mod.rs`: a test that unconditionally `remove_var`s leaks into the next
-/// test's `resolve_collision_detection()` result.
-struct CollisionDetectEnvGuard(Option<String>);
-
-impl CollisionDetectEnvGuard {
-    fn enable() -> Self {
-        let prior = std::env::var(guards::COLLISION_DETECT_ENV).ok();
-        std::env::set_var(guards::COLLISION_DETECT_ENV, "1");
-        Self(prior)
-    }
-}
-
-impl Drop for CollisionDetectEnvGuard {
-    fn drop(&mut self) {
-        match &self.0 {
-            Some(v) => std::env::set_var(guards::COLLISION_DETECT_ENV, v),
-            None => std::env::remove_var(guards::COLLISION_DETECT_ENV),
-        }
-    }
-}
-
 /// **Concurrent promotion.** The incident's in-session sweep published its
 /// lease *before* curation, so across the whole `loom:curating` ->
 /// `loom:issue` -> `loom:building` transition the forge label set carried no
@@ -669,7 +646,11 @@ fn a_renewed_lease_yields_the_dispatch_from_either_promotion_state() {
             INCIDENT_CREATED_SECS_AGO,
             INCIDENT_RENEWED_SECS_AGO,
         );
-        let _detect = CollisionDetectEnvGuard::enable();
+        // Restores whatever the ambient process environment actually had for
+        // `guards::COLLISION_DETECT_ENV` — the same shared guard `mod.rs`'s tests
+        // use as `HostIdentityEnvGuard`: a test that unconditionally `remove_var`s
+        // leaks into the next test's `resolve_collision_detection()` result.
+        let _detect = crate::env_test_support::EnvGuard::set(guards::COLLISION_DETECT_ENV, "1");
 
         let err = registry
             .dispatch(&SweepKind::Issue(issue), None, None, None, None)

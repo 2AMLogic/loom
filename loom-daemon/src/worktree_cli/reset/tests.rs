@@ -745,7 +745,7 @@ fn utc_stamp_matches_dates_own_format_at_a_known_instant() {
     // 2026-09-26T06:33:39Z — the shape a real rescue writes.
     let t = epoch + std::time::Duration::from_secs(1_790_404_419);
     assert_eq!(utc_stamp(t), "20260926T063339Z");
-    // A leap day, because the civil-date arithmetic is hand-rolled.
+    // A leap day — the stamp is a calendar date, not a day-of-year count.
     let leap = epoch + std::time::Duration::from_secs(1_709_164_800);
     assert_eq!(utc_stamp(leap), "20240229T000000Z");
 }
