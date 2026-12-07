@@ -3993,8 +3993,8 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #     pass never collected the second body, so
 #     `cat <<'"'"'A'"'"' <<U` / `x` / `A` / `$( cp /tmp/a <main>/b )` / `U` wrote
 #     into the main checkout from a managed worktree while the guard allowed.
-#     heredoc_openers_on() places every opener for both passes now, and a later
-#     body goes through the same per-sink rules in the masker as the first.
+#     heredoc_openers_on() places later openers only for the additive span
+#     pass. The masker stops after the first closed candidate on each line.
 #     When the later opener is itself unterminated and unquoted, its
 #     end-of-input body holds a quoted heredoc "opened" on a later line, which
 #     the masker still places and blanks as inert -- so this pass must read
@@ -4041,29 +4041,27 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     HEREDOC_DELIM_QUOTED = (qc != "")
     return d
 }
-# heredoc_openers_on(lines, nl, i) -- place every heredoc body that line i
-# opens, the way bash reads them (#17088), and return how many there are (0
-# when the line opens none). bash collects EVERY `<<` operator of a command
+# heredoc_openers_on(lines, nl, i, first_closed_only) -- place heredoc bodies
+# for line i and return how many were found. Bash collects the operators of a command
 # line and then reads the bodies one after another: the first starts on the
 # line after the opener line, and each later one starts right after the
 # delimiter line of the previous body. A loop that places only the FIRST
 # recognized opener of a line left every later one owning no body, so that
 # body was neither masked nor collected as live text
 # (`cat <<'"'"'A'"'"' <<U` + a `$( cp ... )` line wrote into the main checkout from a
-# managed worktree while the guard allowed). ONE placement, shared by
-# mask_heredoc_bodies_selective() and heredoc_unquoted_subst_spans(), is what
-# keeps the two passes agreeing about WHICH text is a body.
+# managed worktree while the guard allowed). The additive span scan places
+# all candidates. The masker uses first_closed_only because this detector
+# does not distinguish redirections from quoted text or arithmetic. A later
+# false candidate must never make the masker discard ordinary command lines.
 #
 # Results are in these globals, indexed by opener k in operator order:
-#   _HO_DELIM[k]   the delimiter
 #   _HO_QUOTED[k]  1 when it was quoted, 0 when bare
 #   _HO_POS[k]     byte offset of that `<<` on line i
 #   _HO_FROM[k]    first body line
 #   _HO_TO[k]      last body line, inclusive (empty when _HO_FROM > _HO_TO)
-#   _HO_EOF[k]     1 when no delimiter line ever came and the body runs to
-#                  the end of the input instead -- always the LAST opener
 #   _HO_RESUME     the line at which the line loop of the caller resumes:
 #                  the last delimiter line placed, or line i when none was
+#                  closed. The span scan may look inside an EOF body again.
 #
 # Candidates are examined left to right, exactly as the two callers always
 # did: a `<<` heredoc_delim_at() does not recognize (a herestring, an
@@ -4072,14 +4070,13 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
 # opener placed over the same lines masks or scans inert text only. An
 # UNTERMINATED UNQUOTED opener is different (#17062): bash reads every later
 # line as its live body and has none left to give a later opener, so it is
-# recorded with _HO_EOF set and it ends the list.
-function heredoc_openers_on(lines, nl, i,   line, off, p, delim, delim_quoted, cur, closeat, j, trimmed, n) {
-    delete _HO_DELIM
+# recorded through EOF and it ends the list. First-closed mode skips all
+# unterminated candidates and resumes only after a matching delimiter line.
+function heredoc_openers_on(lines, nl, i, first_closed_only,   line, off, p, delim, delim_quoted, cur, closeat, j, trimmed, n) {
     delete _HO_QUOTED
     delete _HO_POS
     delete _HO_FROM
     delete _HO_TO
-    delete _HO_EOF
     _HO_RESUME = i
     line = lines[i]
     if (index(line, "<<") == 0) return 0
@@ -4113,27 +4110,24 @@ function heredoc_openers_on(lines, nl, i,   line, off, p, delim, delim_quoted, c
             # end-of-file") and expands it when the delimiter is unquoted.
             # Nothing is masked for the block itself (#5087 -- the opener may
             # be a false one); each caller decides what its body is worth.
-            if (delim_quoted) continue
+            if (first_closed_only || delim_quoted) continue
             n++
-            _HO_DELIM[n] = delim
             _HO_QUOTED[n] = 0
             _HO_POS[n] = p
             _HO_FROM[n] = cur + 1
             _HO_TO[n] = nl
-            _HO_EOF[n] = 1
             break
         }
         # PASS 2 -- the block is closed: its body is strictly between the
         # line the search started at (the opener line for the first body, the
         # previous delimiter line for a later one) and its own.
         n++
-        _HO_DELIM[n] = delim
         _HO_QUOTED[n] = delim_quoted
         _HO_POS[n] = p
         _HO_FROM[n] = cur + 1
         _HO_TO[n] = closeat - 1
-        _HO_EOF[n] = 0
         cur = closeat            # the next body starts after this line
+        if (first_closed_only) break
     }
     _HO_RESUME = cur
     return n
@@ -4481,19 +4475,11 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # reference primitive (identical minus the interpreter carve-out) but now
 # has no runtime caller.
 #
-# EVERY OPENER OF THE LINE (#17088). Block detection is heredoc_openers_on():
-# all the heredocs a command line opens are placed in operator order, each
-# body starting right after the delimiter line of the previous body, and each one
-# goes through the same per-sink rules below. The first cut of this function
-# placed the first recognized opener only and resumed after its delimiter
-# line, so `cat <<'"'"'A'"'"' <<U` gave `U` no body at all: its live lines were
-# scanned as ordinary command lines (where no command-word scan sees a `cp`
-# inside `$( ... )`), or -- when `U` was unterminated and a quoted heredoc was
-# "opened" further down -- blanked as the inert body of that quoted one. An
-# end-of-input body masks nothing (#5087). Plain mask_heredoc_bodies() keeps
-# its first-opener placement on purpose: its only readers are the mktemp
-# decoy scans, for which a masked line can only be the UNSAFE direction to
-# get wrong (a decoy assignment they cannot see cannot vouch for a target).
+# Mask only the first closed candidate per opener line, as before #17088.
+# Additional candidates are useful to the additive span pass, but allowing
+# them to mask text would hide ordinary command lines when a candidate is
+# just part of a quoted word or arithmetic expression. The span pass works
+# from the pre-masking buffer so it still sees expansions in later bodies.
 #
 # shell_only (#6353): an OPTIONAL second argument, forwarded verbatim to
 # is_interpreter_opener() -- see the header comment on that function for the
@@ -4557,25 +4543,17 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, body, bodytext, delim_quoted, p, from, to, MASKC, hasmarker, first, nopen, k) {
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, body, bodytext, delim_quoted, p, from, to, MASKC, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
-        # EVERY heredoc this line opens is placed here, in operator order
-        # (#17088), and each body then goes through the same per-sink rules
-        # below -- a second `<<` on the line used to own no body at all, and
-        # its live `$( ... )` reached neither this masker nor the #8035 span
-        # pass. An end-of-input body (_HO_EOF) masks nothing, per #5087.
-        nopen = heredoc_openers_on(lines, nl, i)
-        if (nopen == 0) continue
-        for (k = 1; k <= nopen; k++) {
-            if (_HO_EOF[k]) continue
-            delim_quoted = _HO_QUOTED[k]
-            p = _HO_POS[k]
-            from = _HO_FROM[k]
-            to = _HO_TO[k] + 1        # the delimiter line
+        if (heredoc_openers_on(lines, nl, i, 1)) {
+            delim_quoted = _HO_QUOTED[1]
+            p = _HO_POS[1]
+            from = _HO_FROM[1]
+            to = _HO_TO[1] + 1        # the delimiter line
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
             # sentinel; forward-ported for Loom #16442). Scoped to the
             # write-confinement scan (shell_only=1, the ONLY caller that
@@ -4655,7 +4633,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 }
             }
         }
-        i = _HO_RESUME            # resume scanning after the last delimiter line
+        i = _HO_RESUME            # resume scanning after the first closed body
     }
     out = lines[1]
     for (i = 2; i <= nl; i++) out = out "\n" lines[i]
@@ -5091,10 +5069,8 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
         i++
     }
 }
-# Block detection is the SAME heredoc_openers_on() mask_heredoc_bodies_selective()
-# calls -- one placement for both passes, so they can never disagree about
-# WHICH text is a heredoc body: every opener of a line, in operator order,
-# each body starting right after the previous body delimiter line (#17088).
+# Use heredoc_openers_on() in additive mode: place every candidate in
+# operator order and start each body after the previous delimiter (#17088).
 # An unterminated UNQUOTED opener is a block whose body runs to the last line
 # of the command, exactly as it is for bash (#17062); a quoted one is skipped
 # and the next opener is placed over the same lines.
@@ -5104,7 +5080,7 @@ function heredoc_unquoted_subst_spans(s,   lines, nl, i, body, nopen, k, j) {
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
-        nopen = heredoc_openers_on(lines, nl, i)
+        nopen = heredoc_openers_on(lines, nl, i, 0)
         if (nopen == 0) continue
         for (k = 1; k <= nopen; k++) {
             if (_HO_QUOTED[k]) continue
@@ -5134,10 +5110,8 @@ function heredoc_unquoted_subst_spans(s,   lines, nl, i, body, nopen, k, j) {
 #
 # SHARED BY BOTH SPAN PASSES ON PURPOSE. extract_write_targets() (#8035) and
 # extract_rm_targets() (#8217) each run their own scanner over this text as an
-# independent SECOND pass. Routing both through one wrapper is what keeps them
-# from ever disagreeing about WHICH text bash will expand -- the same reason
-# heredoc_unquoted_subst_spans()'s block detection is kept byte-identical to
-# mask_heredoc_bodies_selective()'s.
+# independent SECOND pass. Both scan the same expansions, including later
+# bodies outside the masker's first-closed limit.
 #
 # HOT PATH: the awk fork is gated behind a pure-bash substring test for a `<<`
 # AND a `$(`/backtick in the same command -- the same "only fork when the

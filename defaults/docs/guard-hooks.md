@@ -1370,8 +1370,8 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
-**Every `<<` on a line opens a heredoc, and bash reads the bodies in order
-(issue #17088).** `cat <<'A' <<U` ⏎ `x` ⏎ `A` ⏎ `$( cp /tmp/src.txt
+**Bash reads heredoc bodies in operator order (issue #17088).**
+`cat <<'A' <<U` ⏎ `x` ⏎ `A` ⏎ `$( cp /tmp/src.txt
 <main>/pwned.txt )` ⏎ `U` really writes that file: one command line may open
 several heredocs, and bash reads their bodies one after another — the body
 of `A` first, then the body of `U` right after the `A` delimiter line —
@@ -1385,19 +1385,17 @@ body as ordinary command lines, where no command-word scan sees a `cp` inside
 masking error: bash reads `U` to the end of the input, so a `cat <<'V'` line
 further down is body text, yet the masker placed it and blanked the live
 `$( … )` line as `V`'s inert body. All three shapes were **allowed** from a
-`.loom-managed` worktree cwd. `heredoc_openers_on()` is now the one placement
-for both detectors: every opener of the line in operator order, each body
-starting right after the previous body's delimiter line, and each body then
-passes through the same per-sink rules as the first (interpreter-fed,
-structured, quoted capture). Two rules it needs for a later unterminated
-opener ride along, since the second and third shape cannot deny without them:
-an unterminated **unquoted** opener is a block delimited by end of input
-(issue #17062), and the span pass reads `COMMAND_SPAN_SOURCE`, the ask-scan
-copy from *before* heredoc masking, so that end-of-input body reaches it
-unblanked (issue #17071). The quoted control keeps its verdict —
-`cat <<'A' <<'B'` with the same `$( cp )` text allows, and its second body is
-now blanked as the inert body it is instead of being scanned as code, which
-also lifts a false deny on a plain write-idiom line in a second quoted body.
+`.loom-managed` worktree cwd. `heredoc_openers_on()` places candidates in
+operator order for the additive span scan, with each body starting after the
+previous delimiter line. The masker stops at the first closed candidate on
+each line. A later `<<` inside a quoted word or arithmetic expression can
+look like an opener, so masking based on that candidate could hide ordinary
+command lines. An unterminated **unquoted** opener can extend to end of input
+(issue #17062). The span pass reads `COMMAND_SPAN_SOURCE`, the ask-scan copy
+from before heredoc masking, so it can see expansions anywhere in that body
+(issue #17071). The quoted control `cat <<'A' <<'B'` still allows the same
+literal substitution text. A plain write-idiom line in a second quoted body
+can still trigger a false deny because that body stays visible to the masker.
 Stated cost, in the safe direction only: after an unquoted *false* opener
 (`"<<U"` in quotes, `$(( x << U ))`) on a line that also opens a real quoted
 heredoc, a `$( … )` in a quoted heredoc body further down is scanned as code
