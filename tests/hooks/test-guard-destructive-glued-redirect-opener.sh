@@ -24,10 +24,14 @@
 # NOT HERE. Two rows of the issue's table, `cat <<'EOF' > >(bash>&2)` and
 # `coproc bash>&2 <<'EOF'`, hide the interpreter behind a process substitution
 # or the `coproc` reserved word before the glued operator does; the classifier
-# resolves those shapes only with #17098, which owns them. And a redirection
-# whose own word part is not empty -- an IO number or a `{var}` -- still hides
-# the command word behind it (`2>/dev/null bash <<'EOF'`): that is a separate
-# shape, not the glued operator of this issue.
+# resolves those shapes only with #17098, which owns them. A redirection that
+# carries an IO number (`2>/dev/null bash <<'EOF'`) is stepped over by the same
+# walk and now denies -- section (3b) pins that. What still hides the command
+# word is a different set: the `;`/`&`/`|` segment split cuts `>|` and the `&`
+# of `2>&1` in two (`>| out bash <<'EOF'`, `2>&1 bash <<'EOF'`, so the second
+# segment's command word is `out` / `1`), and a `{var}>out` redirection.
+# Section (3b) pins the first two as allows, so the boundary is fixed on both
+# sides.
 #
 # Usage: ./tests/hooks/test-guard-destructive-glued-redirect-opener.sh
 
@@ -215,6 +219,44 @@ deny_confined "write-confinement (#17121): 'timeout 5 >out bash <<EOF ... EOF' d
     "timeout 5 >out bash <<'EOF'
 cp /tmp/a $GLUE_MAIN_FILE
 EOF"
+
+# -------------------------------------------------------------------------
+# (3b) AN IO-NUMBERED REDIRECTION IS STEPPED OVER TOO. `_is_redir()` matches
+#      `^[0-9]*[<>]`, so `2>/dev/null bash <<'EOF'` resolves to `bash` and its
+#      body is scanned: bash runs the body in each row below. Pinned so a later
+#      refactor of the walk cannot revert the widening silently (judge, #17145).
+deny_confined "write-confinement (#17121): '2>/dev/null bash <<EOF ... EOF' (IO-numbered redirection ahead of the command word) denies" \
+    "2>/dev/null bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+deny_confined "write-confinement (#17121): '2>x sudo bash <<EOF ... EOF' (IO-numbered redirection ahead of a wrapper) denies" \
+    "2>x sudo bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+deny_confined "write-confinement (#17121): '> out bash <<EOF ... EOF' (spaced redirection ahead of the shell) denies" \
+    "> out bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+deny_confined "write-confinement (#17121): 'cat <<EOF | 2>/dev/null bash' (IO-numbered redirection in pipe position) denies" \
+    "cat <<'EOF' | 2>/dev/null bash
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+# The shapes that still allow, for reasons outside this cut: the segment split
+# cuts the word in two before the walk sees it. Pinned as the other side of
+# the boundary; a change that closes them should flip these rows deliberately.
+assert_allow "write-confinement (#17121 known gap): '>| out bash <<EOF' still allows (the segment split cuts '>|', the command word reads 'out')" \
+    ">| out bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121 known gap): '2>&1 bash <<EOF' still allows (the segment split cuts the '&' of '2>&1', the command word reads '1')" \
+    "2>&1 bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
 
 # -------------------------------------------------------------------------
 # (4) INERT TWINS. The operator glued to the word does not make an ordinary
