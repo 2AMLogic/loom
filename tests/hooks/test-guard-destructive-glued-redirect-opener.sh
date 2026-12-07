@@ -391,6 +391,60 @@ deny_confined "write-confinement (#17121): 'env >\"notes x\" bash <<EOF' (wrappe
 cp /tmp/a $GLUE_MAIN_FILE
 EOF"
 
+# (4e) A wrapper's own glued operator, and an escaped blank followed by a
+#      second blank (judge findings, #17145). `env> bash cat` runs cat and
+#      writes a file named bash; `> log\\  grep bash` is the file `log ` then
+#      the command grep, whose pattern is bash.
+assert_allow "write-confinement (#17121): 'env> bash cat <<EOF' (glued operator on a wrapper, spaced operand) -> allow" \
+    "env> bash cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): 'command env> bash cat <<EOF' (two wrappers) -> allow" \
+    "command env> bash cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): 'env>bash cat <<EOF' (glued operand) -> allow" \
+    "env>bash cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): '> log\\  grep bash <<EOF' (escaped blank, then a second blank ends the word) -> allow" \
+    "> log\\  grep bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): '>log\\  grep bash <<EOF' (attached) -> allow" \
+    ">log\\  grep bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): 'env > log\\  grep bash <<EOF' (wrapper path) -> allow" \
+    "env > log\\  grep bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): '> \"log \" grep bash <<EOF' (quoted equivalent) -> allow" \
+    "> \"log \"  grep bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+deny_confined "write-confinement (#17121): 'env> x bash <<EOF' (wrapper operand consumed, then the shell) denies" \
+    "env> x bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+deny_confined "write-confinement (#17121): 'env>\"a b\" bash <<EOF' (glued quoted operand, then the shell) denies" \
+    "env>\"a b\" bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+deny_confined "write-confinement (#17121): '> log\\ bash <<EOF' (single escaped blank stays in the word, then the shell) denies" \
+    "> log\\ x bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
 # -------------------------------------------------------------------------
 # (5) A STRUCTURED interpreter's word is cut the same way. `python3>/dev/null`
 #     read as `null` before -- an ordinary inert sink -- so its body skipped

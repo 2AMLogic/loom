@@ -4190,12 +4190,31 @@ function _is_redir(tok) { return tok ~ /^[0-9]*[<>]/ }
 # A BARE operator (`>`, `2>>`, `<<`, `&>`-less forms): its operand is the NEXT
 # token, which is a file/delimiter, never a command word.
 function _redir_bare(tok) { return tok ~ /^[0-9]*(>>?|>&|<&|<>|>\||<<<|<<-?|<)$/ }
+# 1-based position of the first UNQUOTED, UNESCAPED `<`/`>` in a token, or 0.
+# `env>` -> 4: the shell lexes that operator off the word, so the token is the
+# word `env` plus a redirection whose operand may be the NEXT token.
+function _redir_pos(tok,   k, n, c, q, SQ, DQ) {
+    SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+    q = ""; n = length(tok)
+    for (k = 1; k <= n; k++) {
+        c = substr(tok, k, 1)
+        if (q == SQ) { if (c == SQ) q = "" }
+        else if (c == "\\") k++
+        else if (q == DQ) { if (c == DQ) q = "" }
+        else if (c == SQ || c == DQ) q = c
+        else if (c == "<" || c == ">") return k
+    }
+    return 0
+}
 # Index of the LAST whitespace-split token of the shell word that begins at
 # token j. interpreter_opener_kind() splits on blanks, so a quoted or
 # backslash-escaped blank inside a redirect operand (`> "notes bash" cat`,
 # `>"notes bash" cat`, `> notes\ bash cat`) spans several tokens; the word
 # ends at the first token that leaves no quote open and no dangling escape.
-function _word_end(toks, j, m,   k, t, n, q, c, p, esc, SQ, DQ) {
+# gaps[k] is the whitespace that followed token k: a dangling escape consumes
+# only the FIRST blank of it, so a gap of two or more ends the word
+# (`> log\  grep bash` is the file `log ` and the command `grep`).
+function _word_end(toks, gaps, j, m,   k, t, n, q, c, p, esc, SQ, DQ) {
     SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
     q = ""
     for (k = j; k <= m; k++) {
@@ -4207,11 +4226,12 @@ function _word_end(toks, j, m,   k, t, n, q, c, p, esc, SQ, DQ) {
             else if (q == DQ) { if (c == DQ) q = "" }
             else if (c == SQ || c == DQ) q = c
         }
+        if (q == "" && esc && length(gaps[k]) >= 2) return k
         if (q == "" && !esc) return k
     }
     return m
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, gaps, rest, j, e, pos, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4225,8 +4245,16 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
-        m = split(seg, toks, /[ \t]+/)
-        if (m == 0) continue
+        if (seg == "") continue
+        # Tokenise on blanks, keeping the trailing whitespace of each token in
+        # gaps[] (_word_end() needs it to bound an escaped blank).
+        m = 0; rest = seg
+        while (match(rest, /[ \t]+/)) {
+            toks[++m] = substr(rest, 1, RSTART - 1)
+            gaps[m] = substr(rest, RSTART, RLENGTH)
+            rest = substr(rest, RSTART + RLENGTH)
+        }
+        toks[++m] = rest; gaps[m] = ""
         j = 1
         # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
         # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
@@ -4238,7 +4266,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # in (2) below (#17121): it cuts to no word (_interp_basename()), and
         # the command word is the one after it -- `>x bash <<EOF` is bash.
         while (j <= m) {
-            if (_is_redir(toks[j])) { j = _word_end(toks, _redir_bare(toks[j]) ? j + 1 : j, m) + 1; continue }
+            if (_is_redir(toks[j])) { j = _word_end(toks, gaps, _redir_bare(toks[j]) ? j + 1 : j, m) + 1; continue }
             if (toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
             break
         }
@@ -4251,10 +4279,18 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # A redirection between a wrapper and its command (`sudo >x bash`)
         # is stepped over here as in (1).
         while (j <= m) {
-            if (_is_redir(toks[j])) { j = _word_end(toks, _redir_bare(toks[j]) ? j + 1 : j, m) + 1; continue }
+            if (_is_redir(toks[j])) { j = _word_end(toks, gaps, _redir_bare(toks[j]) ? j + 1 : j, m) + 1; continue }
             base = _interp_basename(toks[j])
             if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
-                j++
+                # A glued operator (`env> out bash`, `env>"a b" bash`) belongs
+                # to the wrapper word: consume its operand before looking for
+                # the wrapped command.
+                pos = _redir_pos(toks[j])
+                if (pos > 0) {
+                    e = _word_end(toks, gaps, j, m)
+                    if (_redir_bare(substr(toks[j], pos)) && e == j) e = _word_end(toks, gaps, j + 1, m)
+                    j = e + 1
+                } else j++
                 while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
                 continue
             }
