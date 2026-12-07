@@ -108,6 +108,24 @@ impl Identity {
     }
 }
 
+impl Identity {
+    /// Insert the well-formed fields as `loom.role`, `loom.runtime`,
+    /// `loom.repo` and `loom.sweep_id`; a malformed one is dropped. Shared
+    /// with [`crate::guard_shadow`]'s `guard.shadow` span.
+    pub fn stamp(&self, attributes: &mut TraceAttributes) {
+        for (key, value, slash) in [
+            ("loom.role", &self.role, false),
+            ("loom.runtime", &self.runtime, false),
+            ("loom.repo", &self.repo, true),
+            ("loom.sweep_id", &self.sweep_id, false),
+        ] {
+            if let Some(v) = token(value.as_deref(), slash) {
+                attributes.insert(key.into(), v);
+            }
+        }
+    }
+}
+
 /// `[A-Za-z0-9._-]`, plus `/` when `slash`, 1..=128 bytes. Anything else is
 /// dropped rather than cleaned: these are ids, never free text.
 fn token(value: Option<&str>, slash: bool) -> Option<String> {
@@ -230,16 +248,7 @@ pub fn verdict_span(
     attributes.insert(ATTR_CATEGORY.into(), category(tag).into());
     attributes.insert(ATTR_RULE.into(), rule_id(tag));
     attributes.insert(ATTR_COMMAND_SHA.into(), sha);
-    for (key, value, slash) in [
-        ("loom.role", &identity.role, false),
-        ("loom.runtime", &identity.runtime, false),
-        ("loom.repo", &identity.repo, true),
-        ("loom.sweep_id", &identity.sweep_id, false),
-    ] {
-        if let Some(v) = token(value.as_deref(), slash) {
-            attributes.insert(key.into(), v);
-        }
-    }
+    identity.stamp(&mut attributes);
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     SpanRecord {
         context,
