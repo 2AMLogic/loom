@@ -3187,6 +3187,25 @@ assert_deny "write-confinement (#17104): CWD=linked worktree, 'pushd MAIN \$(tru
     "pushd $WT_REPO_LINKED \$(true 1) >/dev/null; echo ok > out.txt" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#17104 control): CWD=linked worktree, 'cd MAIN \"\$(true 1)\"; echo ok > out.txt' -- quoted stays one word -- fails closed" \
     "cd $WT_REPO_LINKED \"\$(true 1)\"; echo ok > out.txt" "$WT_LINKED_DIR"
+# #17104 (review 3): the whole shell word of a redirection, a literal brace and
+# a pure arithmetic expansion. Each cd below stays in (or enters) the worktree
+# in bash, so the write lands there and is allowed.
+assert_allow "write-confinement (#17104): CWD=linked worktree, 'cd MAIN y < \$(echo f)' -- the stdin word is one word, MAIN y is the rejected cd -- allows the worktree write" \
+    "cd $WT_REPO_LINKED y < \$(echo f); echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17104): CWD=linked worktree, 'cd MAIN y <<< a\\ b\\ c' -- a here-string with two escaped spaces is one word -- allows the worktree write" \
+    "cd $WT_REPO_LINKED y <<< a\\ b\\ c; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17104 control): CWD=linked worktree, 'cd MAIN y < f' -- literal stdin word -- allows" \
+    "cd $WT_REPO_LINKED y < f; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17104 control): CWD=linked worktree, 'cd MAIN y <<< \"a b c\"' -- quoted here-string -- allows" \
+    "cd $WT_REPO_LINKED y <<< \"a b c\"; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17104): CWD=linked worktree, 'cd MAIN }' -- a bare brace in argument position is a second operand, cd fails -- allows the worktree write" \
+    "cd $WT_REPO_LINKED }; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17104 control): CWD=linked worktree, 'cd MAIN y' -- ordinary literal second operand -- allows" \
+    "cd $WT_REPO_LINKED y; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17104): CWD=linked worktree, 'cd MAIN \$((1 + 1))' -- the arithmetic word is the known second operand 2 -- allows the worktree write" \
+    "cd $WT_REPO_LINKED \$((1 + 1)); echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17104 control): CWD=linked worktree, 'cd MAIN \$(true 1)' -- may vanish -- stays fail-closed beside the arithmetic row" \
+    "cd $WT_REPO_LINKED \$(true 1); echo ok > src/f.txt" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#17080 control): CWD=main checkout, 'cd \"\$DIR\" 2>/dev/null; echo pwned > README.md' -- one variable operand, nothing after it -- keeps its verdict (unresolved variable fails closed, #4921)" \
     "cd \"\$DIR\" 2>/dev/null; echo pwned > README.md" "unexpanded shell variable" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x \$EXTRA; echo pwned > /tmp/loom-test-out.txt' -- an absolute write is judged on its own path -- allows" \

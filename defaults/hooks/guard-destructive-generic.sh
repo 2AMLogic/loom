@@ -2704,6 +2704,15 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_IDX = j
     return "cd"
 }
+# cd_word_open(s) -- 1 when s, read as the text of ONE shell word, is not yet
+# complete: an open quote, `$(`, `${` or backtick, or a trailing backslash that
+# escapes the whitespace the token split removed. It reuses skip_assign_words(),
+# which walks a word the way bash delimits it: a probe word follows s, and the
+# walk reaches that probe only when s ended its own word.
+function cd_word_open(s,   p) {
+    p = "X=" s " Z"
+    return (skip_assign_words(p) != length(p))
+}
 # cd_extra_operand(toks, cdw) -- what the words AFTER the cd / pushd word at
 # toks[cdw] mean for the directory change (#17080). `cd` and `pushd` take ONE
 # directory operand; with a second one bash answers `too many arguments` and
@@ -2720,7 +2729,13 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
 #     `2>>log`, `<<<word`) carries it, and `>(` / `<(` is a word (a process
 #     substitution). Only the token PATTERN is read, from the RAW word, so a
 #     quoted `>` starts with a quote byte and stays data.
-#   * `)` / `}` close a group: the command ends there.
+#   * `)` closes a group: the command ends there. A `}` does not: a brace
+#     group closes only at a command word, which the segment split already
+#     put in the next segment, so a `}` here is a literal second operand.
+#   * the tokens of ONE shell word are read as one word: an unquoted `$( )`,
+#     `$(( ))` or `${ }` holding whitespace, an escaped space, and the word of a
+#     redirection (`< $(echo f)`, `<<< a\ b`). A pure arithmetic expansion is
+#     one known operand; a command substitution may vanish.
 #   * options are read before the operand only and are never permuted past
 #     it: a `-x` word (not a lone `-`, which is OLDPWD) is an option up to the
 #     first operand or `--`. After either, EVERY word is an operand --
@@ -2743,8 +2758,8 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
 # Callers leave the cwd alone on 1 and fail closed on 2. Control-flow
 # insensitive like the rest of the trackers: after `cd /tmp/x y && cmd` bash
 # runs no cmd, and the cwd kept for it is the one it would have had.
-function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, region, certain, maybe, rdt, glued, sawunk) {
-    sawunk = 0; noopt = 0; unproven = 0; region = 0; certain = 0; maybe = 0; rdt = 0; glued = 0
+function cd_extra_operand(toks, cdw,    k, kend, last, w, fw, ntok, s, op, noopt, unproven, region, certain, maybe, rdt, racc, sawunk, rem) {
+    sawunk = 0; noopt = 0; unproven = 0; region = 0; certain = 0; maybe = 0; rdt = 0; racc = ""
     # An output/input operator, optionally behind an fd number or a `{var}`
     # fd word, in its BARE form ("$" appended) or with its operand glued on.
     op = "^([{][A-Za-z_][A-Za-z0-9_]*[}])?[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)"
@@ -2753,19 +2768,47 @@ function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, r
     for (k = cdw + 1; k <= last; k++) {
         w = toks[k]
         if (w == "") continue
-        if (glued) { glued = 0; continue }
-        glued = 0
-        t = w
-        if (sub(/\\+$/, "", t)) glued = ((length(w) - length(t)) % 2 == 1)
-        if (w == ")" || w == "}") break
-        if (rdt) { rdt = 0; continue }
-        if (w ~ (op "$")) { rdt = 1; continue }
-        if (w ~ (op "[^ \t(]")) continue
-        s = cmdword_static(w)
+        # The word that belongs to a redirection: consume every token of it
+        # (`< $(echo f)`, `<<< a\ b\ c`), so no fragment is read as an operand.
+        if (rdt) {
+            racc = (racc == "") ? w : racc " " w
+            if (!cd_word_open(racc)) { rdt = 0; racc = "" }
+            continue
+        }
+        if (w == ")") break
+        if (w ~ (op "$")) { rdt = 1; racc = ""; continue }
+        if (w ~ (op "[^ \t(]")) {
+            rem = w
+            sub(op, "", rem)
+            if (cd_word_open(rem)) { rdt = 1; racc = rem }
+            continue
+        }
+        # Fuse the tokens of one shell word: an unquoted `$( ... )`, `$(( ... ))`
+        # or `${ ... }` holding whitespace, or an escaped space, arrives as
+        # several tokens. The word boundary is established only where the
+        # word closes (#17104).
+        fw = w
+        ntok = 1
+        kend = k
+        while (kend < last && cd_word_open(fw)) {
+            kend++
+            fw = fw " " toks[kend]
+            ntok++
+        }
+        k = kend
+        s = cmdword_static(fw)
         if (CMDW_UNKNOWN) {
+            # A pure arithmetic expansion always becomes exactly one word (a
+            # number, or an error that aborts the command): a known operand
+            # once the options are over. A command substitution may vanish.
+            if (fw ~ /^\$\(\([-+*\/%0-9 \t()<>=!&|^~?:,]*\)\)$/ && (region == 2 || noopt)) {
+                region = 2
+                certain++
+                continue
+            }
             sawunk = 1
-            if (w == "\\" && k == last) { region = 2; certain++; continue }
-            if (region == 0) { region = 1; unproven = 1; continue }
+            if (fw == "\\" && k == last) { region = 2; certain++; continue }
+            if (region == 0) { region = 1; unproven = 1; if (ntok > 1) maybe++; continue }
             maybe++
             continue
         }
@@ -2774,10 +2817,9 @@ function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, r
             if (s ~ /^-./) { if (region == 1) maybe++; continue }
         }
         region = 2
-        # An unresolved word before this one may be a FRAGMENT of one shell
-        # word the whitespace split cut apart (`$(true 1)` -> `$(true`, `1)`),
-        # and may vanish at runtime: a later word is then only a maybe, never
-        # proof of a second operand (#17104).
+        # An unresolved word before this one may vanish at runtime, and a
+        # fragment this walk could not fuse may be the rest of it: a later
+        # word is then only a maybe, never proof of a second operand (#17104).
         if (sawunk) maybe++; else certain++
     }
     if (certain >= 2) return 1
