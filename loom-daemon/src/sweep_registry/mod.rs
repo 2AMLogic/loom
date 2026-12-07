@@ -918,6 +918,10 @@ pub struct SweepRegistry {
     /// its launch: the step's `loom.sweep` close says it was escalated. In
     /// memory only; pruned to the registry's entries on every insert.
     step_escalations: HashMap<SweepId, crate::step_dispatch::glm_escalation::Escalation>,
+    /// #17036: what a Builder step's claim release did with its pushed,
+    /// PR-less branch, keyed by sweep id. In memory only; the step's end
+    /// takes it, for its failure class and the ledger.
+    builder_pr_recoveries: HashMap<SweepId, step_spawn::ended::PrRecovery>,
 }
 
 /// Env var restoring the pre-#6322 behavior of publishing this host's RAW
@@ -1140,6 +1144,7 @@ impl SweepRegistry {
             step_points: HashMap::new(),
             step_hold_auth: HashMap::new(),
             step_escalations: HashMap::new(),
+            builder_pr_recoveries: HashMap::new(),
         };
         registry.restore_step_ledger();
         registry

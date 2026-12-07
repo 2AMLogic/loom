@@ -66,6 +66,25 @@
 #   write-confinement scan (shell_only), so the catastrophic tier keeps
 #   interpreter bodies visible for #5198/#5205.
 # ------------------------------------------------------------------------
+# FORWARD-PORT (Loom #16821, 2026-12-05) -- same route as above: the fix for
+# rjwalters/repo#930 (`<>` read-write redirection is not seen as a write) went
+# upstream first and is forward-ported here so this copy stops carrying the
+# gap while #16470 waits for a pinned release.
+#
+#   Source : rjwalters/repo PR #934, branch feature/issue-930 @
+#            ba33659a5fe44f5b6fc2d52aac8a96144ba95a57 -- UNMERGED upstream at
+#            port time, so there is no release commit to pin; re-check the
+#            upstream state at the #16470 re-vendor.
+#   Ported : rw_redir() / rw_target(), applied at the three scan sites
+#            (emit_redirs(), which here also serves the cd/pushd arm where
+#            upstream has a separate cd_redir_targets(); the
+#            STDIN-REDIRECTION EXCLUSION; and the NUMBERED-FD OUTPUT-REDIRECT
+#            EXCLUSION, this copy's name for upstream's stdout_redir).
+#   Adapted: targets go through resolve_var_q(), this copy's quote-aware
+#            resolver, as every emit_redirs() site does; upstream's
+#            ln/install/touch creator cases are dropped (this copy has no
+#            creator scan) and its mkdir scan is covered instead.
+# ------------------------------------------------------------------------
 # ============================================================================
 #
 # Claude Code PreToolUse hook that intercepts Bash commands before execution.
@@ -136,7 +155,7 @@ _loom_hook_log_dir() {
         local d=""
         d="$(git rev-parse --git-common-dir 2>/dev/null)" || d=""
         if [[ -n "$d" ]]; then
-            d="$(cd "$d/.." 2>/dev/null && pwd)" || d=""
+            d="$(CDPATH='' cd -- "$d/.." 2>/dev/null && pwd)" || d=""
         fi
         if [[ -n "$d" ]]; then
             HOOK_LOG_DIR="$d/.loom/logs"
@@ -198,9 +217,27 @@ log_hook_error() {
 # One-liner to summarize fires by pattern (AC — full tooling is #3772):
 #   jq -r '.pattern' .loom/logs/guard-decisions.log | sort | uniq -c | sort -rn
 # =============================================================================
+
+# guard.verdict telemetry (epic #17177): every deny/ask, independent of the
+# decision-log toggle, becomes one `guard.verdict` span in the execution's trace
+# journal, written by `loom-daemon guards verdict` (loom-daemon/src/
+# guard_verdict.rs: verdict, rule family, stable rule id, a 12-hex hash of the
+# command; never the command itself, which goes on stdin, not argv). Skipped
+# with no spawn unless this session is inside a traced execution and the binary
+# resolves. Fire-and-forget: every failure is silent and the verdict, already
+# decided by the caller, never depends on it. Returns 0 unconditionally.
+guard_verdict_telemetry() {
+    [[ -n "${LOOM_TRACE_CONTEXT_FILE:-}" && -n "${LOOM_TRACEPARENT:-}" ]] || return 0
+    local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    { printf '%s' "$COMMAND" | "$bin" guards verdict --verdict "$1" --rule "$2" >/dev/null 2>&1; } 2>/dev/null || true
+    return 0
+}
+
 log_guard_decision() {
     # Args: <decision> <tier> <pattern-tag>. The command is read from the global
     # $COMMAND and redacted here. Returns 0 unconditionally.
+    guard_verdict_telemetry "$1" "${3:-$1}" || true
     decision_log_enabled || return 0
     local decision="$1" tier="$2" tag="${3:-$1}"
     local ts redacted line
@@ -263,7 +300,7 @@ CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null) || CWD=""
 _CHAMPION_STATE_RE='\$\(git rev-parse --git-common-dir\)/(loom-champion-(pin|facts)-pr-[0-9]+(\.json)?)([^A-Za-z0-9._/-]|$)'
 _CHAMPION_COMMON_DIR=""
 if [[ -n "$CWD" && -d "$CWD" ]]; then
-    _CHAMPION_COMMON_DIR=$(cd "$CWD" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) || _CHAMPION_COMMON_DIR=""
+    _CHAMPION_COMMON_DIR=$(cd "$CWD" 2>/dev/null && CDPATH='' cd -- "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) || _CHAMPION_COMMON_DIR=""
 fi
 if [[ -n "$_CHAMPION_COMMON_DIR" && "$COMMAND" == *'$(git rev-parse --git-common-dir)/loom-champion-'* ]]; then
     _cs_rest="$COMMAND"
@@ -5128,6 +5165,453 @@ heredoc_subst_span_text() {
         END { printf "%s", heredoc_unquoted_subst_spans(buf) }')
 }
 
+# =============================================================================
+# DOUBLE-QUOTED COMMAND SUBSTITUTION -> LIVE WRITE IDIOMS AS EXECUTABLE TEXT
+# (#16823 -- the double-quoted sibling of the #8035 heredoc-body pass above)
+#
+# THE GAP THIS CLOSES. `"$( cmd )"` runs `cmd` exactly as `$( cmd )` does; the
+# double quotes only join the captured output into one word. But the primary
+# write-target scan read the command with two quote-blind spots:
+#
+#   * mask_gt() masks every `>` inside a double-quoted span -- for the OUTER
+#     shell that byte is quoted data -- so `echo "$(cat > <main>/evil.sh)"`
+#     produced no redirection target at all;
+#   * the tee / sed -i / cp / mv / mkdir idioms are keyed on the COMMAND WORD of
+#     a `;`/`&`/`|`-delimited segment, and `$(` / `)` is not a segment
+#     boundary: all of `echo "$(cp ...)"` is one segment whose word is `echo`.
+#
+# So every write idiom inside a double-quoted substitution was invisible while
+# the same bytes unquoted were denied. Measured from a `.loom-managed` worktree
+# cwd on the pre-fix guard: `echo "$(cat > <main>/evil.sh)"`,
+# `X="$(echo hi > <main>/evil.sh)"`,
+# `echo "$(cat > <main>/evil.sh | tr a b)"`,
+# `echo "$(echo hi | tee <main>/evil.sh)"` and
+# `echo "$(cp /tmp/src.txt <main>/evil.sh)"` all ALLOWED, each `$( ... )`
+# control DENIED. The everyday spelling with the target quoted INSIDE the
+# substitution (`echo "$(cat > "<main>/evil.sh")"`) allowed for a second
+# reason: qsplit() closes the outer quote at the first inner one. And the same
+# mask_gt() blindness hid a double-quoted write inside a body that IS live
+# code, a heredoc fed to a shell (`bash <<'EOF'`), where #5351 had made the
+# plain `cat > <main>/evil.sh` deny.
+#
+# WHAT THIS DOES. dq_subst_spans() walks the command once with an explicit
+# quoting-context stack and returns the inner text of every live `$( … )` /
+# backtick substitution that has a DOUBLE-QUOTED ancestor. extract_write_targets()
+# runs the SAME write-idiom scan over that text as an independent second pass
+# (see its own body), so `cat` / `tee` / `cp` above become the command word of
+# their own segment and deny exactly as the bare form does.
+#
+# WHY A SECOND PASS AND NOT AN APPEND: the #8035 reason, unchanged -- sharing
+# qsplit()'s quote state with the original command is how an unbalanced quote
+# swallows a real segment boundary (#7978/#8025). A separate pass can only
+# PRINT MORE write targets, never fewer.
+#
+# WHY A WALKER AND NOT mask_gt() / qsplit(): those two are SHARED with
+# extract_rm_targets() / parse_force_ops() / lifecycle_or_cloud_reason() and
+# must reach the same quote-state conclusion at every byte (the
+# #6472/#8025/#8166 lockstep fixes). Inside a double-quoted `$( … )` the
+# inner quotes start a FRESH context, so the outer quote does not close at the
+# first inner one -- teaching either scanner that is a rewrite of the
+# lockstep, not a patch. The walker keeps its own state and touches neither.
+#
+# WHAT IS DELIBERATELY LEFT OUT:
+#   * Arithmetic `$(( x > 0 ))` is not a span. Its `>` is a comparison; the
+#     inner text would reach the scan without the `(( ))` that mask_gt() needs
+#     to mask it, and from a main-checkout cwd the phantom relative target
+#     (`0`) would be DENIED -- a false positive on the commonest shell
+#     arithmetic. A `$( … )` nested inside it is still live and still emitted.
+#   * A substitution with NO double-quoted ancestor, i.e. the plain unquoted
+#     `$(cp … )` form. The primary scan already sees its unquoted `>`; that
+#     its command-word idioms are the same toks[1] gap in another quoting form
+#     is a sibling defect, left to its own change (#16823 is scoped to the
+#     double-quoted form).
+#
+# THE PRELUDE. A span is scanned on its own, so a variable the OUTER command
+# assigns is invisible inside it: `D=/tmp/out; X="$(cat > "$D/f")"` would
+# fail closed as an unresolved `$D`, while the unquoted form resolves it and
+# allows. The walker therefore also collects the LEADING assignment words of
+# every top-level command -- the same words the primary scan hands its own
+# record_assign(), nothing more -- and the wrapper puts them in front of the
+# spans, so a span resolves exactly what the bare form resolves and still
+# fails closed when the value is not a literal.
+#
+# HEREDOCS. The walk is line-aware so that a heredoc BODY is never mistaken for
+# the code around it. Every closed block opened from a code context (detected
+# with the masker's own heredoc_delim_at(), one body per opener on the line,
+# in delimiter order) is jumped over, and the walk resumes after the delimiter
+# line with the stack it had at the end of the opener line -- which is how
+# `X="$(cat <<EOF ... EOF)"` still closes its substitution.
+#
+# A jumped body is BLANKED in the span text the walker emits: its bytes become
+# spaces, so the second pass sees an empty body between the opener line and
+# the delimiter line. It would otherwise read that body as top-level code:
+# the masker keeps the live line of an unquoted body visible, and an
+# apostrophe in its prose opens a quote the scanner never sees closed, hiding
+# every later target in the same buffer.
+# Blank or not, each body is already somebody else's job:
+#   * a quoted-delimiter body fed to an ordinary sink is inert (the masker
+#     blanks it in the buffer this pass receives), so documentation prose
+#     that merely QUOTES the idiom inside a --body capture stays allowed;
+#   * the live spans of an UNQUOTED-delimiter body at depth 0 (the hook's own
+#     command) are the #8035 pass's;
+#   * a quoted-delimiter body fed to a SHELL (is_interpreter_opener(line, 1):
+#     bash/sh/eval/..., or a word the guard cannot resolve) is walked as its
+#     own program, depth + 1: `bash <<'EOF'` really runs its body. Its plain
+#     redirections stay visible to the primary scan; its double-quoted
+#     substitutions are what the walk collects.
+#
+# DIRECTION / LIMITS, stated rather than claimed away:
+#   * Purely ADDITIVE like #8035: the primary scan sees exactly what it saw.
+#     The pass can turn an ALLOW into a DENY, never the reverse.
+#   * The span pass starts from the ORIGINAL cwd (the #8035 limit, unchanged):
+#     a `cd` earlier in the command is not threaded into it, so
+#     `cd <main> && echo "$(cat > evil.sh)"` -- a RELATIVE target behind an
+#     outer cd -- still resolves against the hook cwd.
+#   * Only the buffer this pass RECEIVES is walked, and that buffer has
+#     already been through mask_heredoc_bodies_selective(), whose interpreter
+#     test reads the whole OPENER LINE. A quoted heredoc fed to a shell from
+#     inside a substitution whose opener line names an ordinary sink
+#     (`echo "$(bash <<'EOF' ... EOF)"`) is masked as inert before the walk
+#     starts and keeps its pre-fix ALLOW.
+#   * A `case` pattern `)` inside a substitution closes it early: the text up
+#     there is emitted, the rest is missed.
+#   * An UNQUOTED-delimiter heredoc nested inside a walked program is not
+#     collected: its live spans are command substitutions, and those are this
+#     pass's subject only behind a double quote.
+#   * A walked heredoc program is 5 levels deep. Past that nothing more is
+#     collected -- not-covered, never newly allowed.
+# =============================================================================
+_DQSUBST_AWK='
+# Could the write-idiom scan find ANY target in span text t? Every target
+# _extract_write_targets_scan() prints needs one of three things: a ">" byte
+# (every redirection operator is spelled with one, and so is the ">(tee ...)"
+# process-substitution form), a heredoc opener (the opaque interpreter-heredoc
+# write marker, which the masker of that scan derives from a "<<" block), or
+# one of the five COMMAND-WORD idioms at a token boundary (tee / sed -i / cp /
+# mv / mkdir are keyed on toks[1], so in the raw text the word is always
+# delimited by non-word bytes). A span with none of them cannot yield a
+# target and is dropped here, which is what keeps a routine
+# "$(git rev-parse HEAD)" at one small fork instead of a second full scan.
+# A WRITE IDIOM ADDED TO _extract_write_targets_scan() MUST BE ADDED HERE TOO
+# -- tests/hooks/test-guard-destructive-dq-subst.sh pins the command-word list
+# against the scanner source.
+function dq_span_scanworthy(t) {
+    if (index(t, ">") > 0) return 1
+    if (index(t, "<<") > 0) return 1
+    return t ~ /(^|[^A-Za-z0-9_])(tee|sed|cp|mv|mkdir)([^A-Za-z0-9_]|$)/
+}
+# dq_subst_spans(s, depth) -- append to _DQSPANS the inner text of every LIVE
+# "$( ... )" / backtick substitution of s that sits inside a double-quoted
+# span, and return _DQSPANS (one span per line, each behind a "\n"). A context
+# stack models the quoting, the way bash does:
+#   u  unquoted code      s  single-quoted       d  double-quoted
+#   q  $-quoted (ANSI-C: a backslash escapes)
+#   c  "$( ... )"         b  backtick span      a  "$(( ... ))" arithmetic
+# Pushing a context never hides the ones below it, and dc counts the open
+# double quotes: a closing c/b emits its inner text exactly when dc > 0.
+# Per-character access is by ARRAY, never substr(str, i, 1) (#16267).
+function dq_spaces(k,   r, u) {
+    r = ""
+    u = " "
+    while (k > 0) {
+        if (k % 2) r = r u
+        u = u u
+        k = int(k / 2)
+    }
+    return r
+}
+# dq_inner(s, a, b, nbl, bstart, bend) -- s[a..b) with every byte of a BLANKED
+# heredoc body (bstart[k] <= x < bend[k]) replaced by a space. The ranges are
+# few and short, so the text is copied in runs: one substr() per run, never a
+# concatenation per byte (#16488).
+function dq_inner(s, a, b, nbl, bstart, bend,   out, x, k, e) {
+    out = ""
+    x = a
+    for (k = 1; k <= nbl; k++) {
+        if (bend[k] <= x || bstart[k] >= b) continue
+        if (bstart[k] > x) { out = out substr(s, x, bstart[k] - x); x = bstart[k] }
+        e = (bend[k] < b) ? bend[k] : b
+        out = out dq_spaces(e - x)
+        x = e
+        if (x >= b) return out
+    }
+    return out substr(s, x, b - x)
+}
+# dq_unbs(t) -- the text a backtick body is parsed as when the backticks sit
+# inside double quotes: a backslash before $ ` " \ or a newline is removed
+# (backslash-newline vanishes entirely).
+function dq_unbs(t,   m, A, k, out, e) {
+    m = split(t, A, "")
+    out = ""
+    for (k = 1; k <= m; k++) {
+        if (A[k] == "\\" && k < m) {
+            e = A[k + 1]
+            if (e == "\n") { k++; continue }
+            if (e == "$" || e == "`" || e == "\"" || e == "\\") { out = out e; k++; continue }
+        }
+        out = out A[k]
+    }
+    return out
+}
+# dq_emit_assign(t) -- append a leading assignment word to the span stream, IN
+# SOURCE ORDER with the spans. Only a plain single-line, quote-balanced RHS is
+# copied verbatim; anything else (a substitution, heredoc, backslash, odd
+# quotes) is replaced by a quote-free poison RHS so the scan still poisons the
+# name but its quote parity can never be corrupted for later spans.
+function dq_emit_assign(t,   nm, q1, q2, tmp) {
+    nm = t
+    sub(/=.*/, "", nm)
+    tmp = t
+    q1 = gsub(/\047/, "", tmp)
+    tmp = t
+    q2 = gsub(/"/, "", tmp)
+    if (index(t, "$(") > 0 || index(t, "`") > 0 || index(t, "<<") > 0 ||
+        index(t, "\n") > 0 || index(t, "\\") > 0 || q1 % 2 || q2 % 2)
+        t = nm "=$__loom_ambig__"
+    _DQSPANS = _DQSPANS "\n" t
+}
+function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx, sp, st, dep, opn, dc, hdn, hdd, hdsh, nbl, bstart, bend, segstart, lead, decl, aw, apend, w, delim, closeat, j, k, cur, to, trimmed, body, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    if (depth > 5) return _DQSPANS
+    n = split(s, C, "")
+    if (n == 0) return _DQSPANS
+    nl = split(s, lines, "\n")
+    nlt = 1
+    loff[1] = 1
+    for (i = 1; i <= n; i++) if (C[i] == "\n") loff[++nlt] = i + 1
+    sp = 0
+    st[0] = "u"
+    dc = 0
+    ln = 1
+    hdn = 0
+    nbl = 0
+    segstart = 1
+    lead = 1
+    decl = 0
+    apend = 0
+    i = 1
+    while (i <= n) {
+        c = C[i]
+        if (c == "\n") {
+            # End of a line: the heredoc blocks opened on it start HERE, one
+            # body per opener, in delimiter order.
+            if (st[sp] == "u") {
+                if (apend) { dq_emit_assign(substr(s, aw, i - aw)); apend = 0 }
+                segstart = 1
+                lead = 1
+            }
+            cur = ln
+            ln++
+            i++
+            if (hdn == 0) continue
+            for (k = 1; k <= hdn; k++) {
+                closeat = 0
+                for (j = cur + 1; j <= nl; j++) {
+                    trimmed = lines[j]
+                    sub(/^\t+/, "", trimmed)
+                    if (trimmed == hdd[k]) { closeat = j; break }
+                }
+                # Unterminated: nothing is jumped over, exactly as the
+                # masker masks nothing for it (#5087).
+                if (closeat == 0) continue
+                # The body is blanked in whatever span contains it: the second
+                # pass must not read its prose as code.
+                if (closeat > cur + 1) {
+                    nbl++
+                    bstart[nbl] = loff[cur + 1]
+                    bend[nbl] = loff[closeat] - 1
+                }
+                # A body fed to a shell is walked as its own program.
+                if (hdsh[k] && closeat > cur + 1) {
+                    body = ""
+                    for (j = cur + 1; j < closeat; j++)
+                        body = body (body == "" ? "" : "\n") lines[j]
+                    dq_subst_spans(body, depth + 1)
+                }
+                cur = closeat
+            }
+            to = cur + 1
+            if (to <= nlt) { i = loff[to]; ln = to } else { i = n + 1 }
+            hdn = 0
+            continue
+        }
+        ctx = st[sp]
+        if (ctx == "s") {
+            # A backslash is an ordinary byte inside single quotes.
+            if (c == SQ) sp--
+            i++
+            continue
+        }
+        if (ctx == "q") {
+            if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
+            if (c == SQ) sp--
+            i++
+            continue
+        }
+        if (ctx == "b") {
+            if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
+            if (c == BT) {
+                if (dc > 0) {
+                    body = dq_unbs(dq_inner(s, opn[sp] + 1, i, nbl, bstart, bend))
+                    if (dq_span_scanworthy(body)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
+                }
+                sp--
+                i++
+                continue
+            }
+            if (c == "<" && C[i + 1] == "<") {
+                delim = heredoc_delim_at(lines[ln], i - loff[ln] + 1)
+                if (delim != "") {
+                    hdn++
+                    hdd[hdn] = delim
+                    hdsh[hdn] = 0
+                }
+                i += 2
+                continue
+            }
+            if (c == "$" && C[i + 1] == "(") { sp++; st[sp] = "c"; dep[sp] = 0; opn[sp] = i; i += 2; continue }
+            i++
+            continue
+        }
+        if (ctx == "d") {
+            if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
+            if (c == DQ) { sp--; dc--; i++; continue }
+            if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; i++; continue }
+            if (c == "$" && C[i + 1] == "(") {
+                sp++
+                dep[sp] = 0
+                opn[sp] = i
+                if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
+                continue
+            }
+            i++
+            continue
+        }
+        # ctx is u, c or a: shell code.
+        if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
+        # A comment starts at a "#" that begins a word (the mask_comment()
+        # rule) and ends the line -- in code only, so the apostrophes of a
+        # "# dont" note cannot flip the quote state for what follows.
+        if (c == "#" && (i == 1 || C[i - 1] == "\n" || C[i - 1] == " " || C[i - 1] == "\t")) {
+            while (i <= n && C[i] != "\n") i++
+            continue
+        }
+        if (c == SQ) { sp++; st[sp] = "s"; i++; continue }
+        if (c == DQ) { sp++; st[sp] = "d"; dc++; i++; continue }
+        if (c == BT) { sp++; st[sp] = "b"; opn[sp] = i; i++; continue }
+        if (c == "$" && C[i + 1] == "(") {
+            sp++
+            dep[sp] = 0
+            opn[sp] = i
+            # "$((" is arithmetic, never a command.
+            if (C[i + 2] == "(") { st[sp] = "a"; i += 3 } else { st[sp] = "c"; i += 2 }
+            continue
+        }
+        # $-quoted word -- but not the closing "$" of "$$" (the PID).
+        if (c == "$" && C[i + 1] == SQ && C[i - 1] != "$") { sp++; st[sp] = "q"; i += 2; continue }
+        if (c == "<" && C[i + 1] == "<") {
+            # A heredoc opener only in unquoted code or a command
+            # substitution; never inside arithmetic (`$(( 1 << 3 ))`).
+            if (ctx != "a") {
+                delim = heredoc_delim_at(lines[ln], i - loff[ln] + 1)
+                if (delim != "") {
+                    hdn++
+                    hdd[hdn] = delim
+                    hdsh[hdn] = (HEREDOC_DELIM_QUOTED && is_interpreter_opener(lines[ln], 1))
+                }
+            }
+            i += 2
+            continue
+        }
+        if (ctx != "u" && c == "(") { dep[sp]++; i++; continue }
+        if (ctx != "u" && c == ")") {
+            if (dep[sp] > 0) { dep[sp]--; i++; continue }
+            if (ctx == "a") { sp--; i += (C[i + 1] == ")") ? 2 : 1; continue }
+            if (dc > 0) {
+                body = dq_inner(s, opn[sp] + 2, i, nbl, bstart, bend)
+                if (dq_span_scanworthy(body)) { _DQSPANS = _DQSPANS "\n" body; _DQHAS = 1 }
+            }
+            sp--
+            i++
+            continue
+        }
+        if (ctx == "u") {
+            # Top-level code: collect the LEADING assignment words of each
+            # command (D=/tmp/x; ..., export D=/tmp/x, A=1 cmd ...) into the
+            # prelude the span scan is fed -- the same words the primary scan
+            # hands its own record_assign(). Without them a span writing to
+            # "$D/f" could not resolve D and would fail closed on a
+            # legitimate write. One word per line, in the span stream (source order).
+            if (c == ";" || c == "|" || c == "&" || c == "(" || c == " " || c == "\t" ||
+                (c == "{" && (C[i + 1] == " " || C[i + 1] == "\t" || C[i + 1] == "\n"))) {
+                if (apend) { dq_emit_assign(substr(s, aw, i - aw)); apend = 0 }
+                if (c != " " && c != "\t") { segstart = 1; lead = 1 }
+                i++
+                continue
+            }
+            p = (i > 1) ? C[i - 1] : ""
+            if (p == "" || p == " " || p == "\t" || p == "\n" || p == ";" || p == "|" || p == "&" || p == "(") {
+                if (segstart || lead) {
+                    w = ""
+                    for (j = i; j <= n && C[j] ~ /[A-Za-z0-9_]/; j++) w = w C[j]
+                    if (w ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && C[j] == "=" && C[j + 1] != "=" && C[j + 1] != "(" && C[j + 1] != "+") {
+                        aw = i
+                        apend = 1
+                        decl = 0
+                    } else if (decl && c == "-") {
+                        # a flag of the declaration keyword in front of it
+                    } else if (w == "export" || w == "local" || w == "readonly" || w == "declare" || w == "typeset") {
+                        decl = 1
+                    } else {
+                        lead = 0
+                        decl = 0
+                    }
+                    segstart = 0
+                }
+            }
+        }
+        i++
+    }
+    if (apend) dq_emit_assign(substr(s, aw, n - aw + 1))
+    return _DQSPANS
+}
+'
+
+# dq_subst_span_text <command-text>
+#
+# Set $_DQ_SPAN_TEXT to the inner text of every live `$( … )`/backtick span of
+# <command-text> that sits inside a double-quoted span and could hold a write
+# target, one span per line, preceded by the command's leading assignment
+# words (one per line, THE PRELUDE above); set it EMPTY when there is no such
+# span. Thin shell wrapper around dq_subst_spans() above -- the same shape as
+# heredoc_subst_span_text() (#8035), and it returns a GLOBAL for the same
+# reason: no command-substitution subshell on the hot path just to learn that
+# there is no such span.
+#
+# HOT PATH: the awk fork is gated behind two pure-bash substring tests. A
+# double quote AND a `$(`/backtick must both appear -- the necessary condition
+# for a double-quoted live substitution -- so every other command pays nothing.
+# dq_span_scanworthy() then keeps a routine `"$(git rev-parse HEAD)"` at this
+# one small fork: the second write-idiom scan runs only for a span that can
+# actually hold a target.
+_DQ_SPAN_TEXT=""
+dq_subst_span_text() {
+    _DQ_SPAN_TEXT=""
+    case "$1" in
+        *'"'*) ;;
+        *) return 0 ;;
+    esac
+    case "$1" in
+        *'$('*|*'`'*) ;;
+        *) return 0 ;;
+    esac
+    _DQ_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }')
+}
+
 
 # =============================================================================
 # QUOTE-AWARE COMMENT STRIPPING (#6252) -- mask_comment()
@@ -9648,10 +10132,16 @@ _extract_rm_targets_awk() {
     # bare `cd`, a path containing whitespace, or a relative path with no known
     # base is left UNRESOLVED, which the caller fails closed on rather than
     # guessing. A later resolvable ABSOLUTE `cd` makes the directory known again.
-    printf '%s' "$1" | _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
-        -v initial_options="$5" -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+    # #16811: the newline-separated builtin list travels in the environment,
+    # not `-v` -- the one-true-awk (macOS) rejects a newline in a `-v` value
+    # ("newline in string") and this pass then fails closed as masker-failed.
+    # Same repair as resolve_primary_mutations() (#16475).
+    printf '%s' "$1" | RM_BUILTIN_NAMES="$(compgen -b)" \
+        _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
+        -v initial_options="$5" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     BEGIN {
         scan_env = 0
+        builtin_names = ENVIRON["RM_BUILTIN_NAMES"]
         options[0] = initial_options + 0
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
@@ -11316,6 +11806,10 @@ rm_scope_literal_same_command_resolve() {
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
 #     recognized and EXCLUDED — it never writes a file.
+#   - `<>` read-write redirection (#16821), in the same three spellings
+#     (`<>file`, `<> file`, `3<>file`): bash opens the target for writing and
+#     creates it when missing, so it is a write target exactly like `>`.
+#     Classified by rw_redir() below.
 #   - `tee <file>...`            — every non-flag argument is a target.
 #   - `sed -i ... <script> <file>...` — only when an -i/-i* flag is present;
 #     the FIRST non-flag argument is assumed to be the sed script, the rest
@@ -11333,13 +11827,17 @@ rm_scope_literal_same_command_resolve() {
 #     the attached `-m0755` / `--mode=0755` forms are already excluded by the
 #     leading-`-` flag test itself.
 #
-# In the four idiom scans above (NOT the `>`/`>>` scan, which has its own
+# In the four idiom scans above (NOT the `>`/`>>`/`<>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
 # (#5369): neither the operator token (`<`, `0<`, `</path`) nor the file a
 # bare `<` reads FROM is a write target. Skipping it fixes both a false DENY
 # (phantom `<repo>/<` targets on `tee f < in`) and, for `cp`/`mv` — whose
 # destination is the LAST non-flag token — a false ALLOW where a trailing
 # `< in` displaced the real destination. See the inline comment at the scan.
+# A `<>` token is NOT filed under this exclusion (#16821): it is an output
+# redirection, excluded from the idiom scans by the numbered-fd exclusion
+# below (bare form and operand included, so it cannot displace a cp/mv
+# destination either) and emitted as a write by the operator scan.
 #
 # Likewise, a same-line NUMBERED-FD output redirect (`2>/dev/null`, `2>&1`,
 # `1>/tmp/x`, ...) is recognized and EXCLUDED from those same three idiom
@@ -11478,21 +11976,24 @@ rm_scope_literal_same_command_resolve() {
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
 # UNQUOTED-HEREDOC-BODY SUBSTITUTION SPANS ARE SCANNED AS A SECOND PASS (#8035)
 #
-# extract_write_targets() is the public entry point and is now TWO scans of the
-# same scanner over two texts: the command itself, then the inner text of every
-# live `$( … )`/backtick span found in an UNQUOTED-delimiter heredoc body
-# (heredoc_unquoted_subst_spans(), see its full header beside
+# extract_write_targets() is the public entry point and is now THREE scans of
+# the same scanner over three texts: the command itself; the inner text of
+# every live `$( … )`/backtick span found in an UNQUOTED-delimiter heredoc
+# body (heredoc_unquoted_subst_spans(), see its full header beside
 # _hd_collect_subst_spans() above for why bash executes that text, why a quoted
 # delimiter is excluded, and why this is a separate pass rather than a buffer
-# append). The two passes never share awk process state, so the second one can
-# only ever ADD write targets to the caller's list; every pre-#8035 verdict
-# reachable without such a span is byte-for-byte unchanged.
+# append); and, as of #16823, the inner text of every live substitution that
+# hides behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED
+# COMMAND SUBSTITUTION" block comment above). The passes never share awk
+# process state, so the later ones can only ever ADD write targets to the
+# caller's list; every pre-#8035 verdict reachable without such a span is
+# byte-for-byte unchanged.
 #
-# HOT PATH: the extra awk fork is gated inside heredoc_subst_span_text() behind
-# a pure-bash substring test for a `<<` AND a `$(`/backtick in the same command
-# — see that wrapper's own header. A command with no heredoc, or a plain prose
-# heredoc with no substitution anywhere in it (the overwhelmingly common Loom
-# shape), pays nothing at all.
+# HOT PATH: each extra awk fork is gated inside its wrapper behind pure-bash
+# substring tests for the constructs it handles — a `<<` AND a `$(`/backtick
+# for heredoc_subst_span_text(), a double quote AND a `$(`/backtick for
+# dq_subst_span_text(); see each wrapper's own header. A command with none of
+# them pays nothing at all.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11504,6 +12005,12 @@ extract_write_targets() {
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
+    fi
+    # A third text over the same scanner (#16823): the live substitutions that
+    # hide behind a double quote, which the first scan cannot see through.
+    dq_subst_span_text "$1" || _wt_rc=$?
+    if [[ -n "$_DQ_SPAN_TEXT" ]]; then
+        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
@@ -11523,11 +12030,68 @@ _extract_write_targets_scan() {
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
-function emit_redirs(cwd,   j, k, mt, op, closed) {
+#
+# rw_redir(mt) -- `<>` read-write redirection (#16821, forward-ported from the
+# upstream fix for the same defect, rjwalters/repo#930). bash opens its target
+# for reading AND writing and creates it when missing (`cat <> f` leaves an
+# empty `f`; a descriptor opened this way is written through), so for this
+# scan it is an OUTPUT redirection, not the stdin redirect the
+# STDIN-REDIRECTION EXCLUSION used to file it under. Classifies a
+# quote-MASKED token (mtoks[], so a quoted `>` is never the operator):
+#   1   bare `<>` / `n<>`             -- the target is the NEXT token
+#   2   attached `<>file` / `n<>file` -- the target is the rest of the token
+#   3   `<>` glued to `&`, `(`, `<` or `>` -- bash rejects `<>&x`, `<>(x)`,
+#       `<><x` and `<>>x` outright: an operator token that names no file,
+#       and still never a tee/sed/cp/mv/mkdir operand
+#   0   not a `<>` operator
+# Same token-boundary shape as the `>`/`>>` operator tests in emit_redirs().
+function rw_redir(mt) {
+    if (mt ~ /^[0-9]*<>$/) return 1
+    if (mt ~ /^[0-9]*<>[^ \t&(<>]/) return 2
+    if (mt ~ /^[0-9]*<>/) return 3
+    return 0
+}
+# rw_target() -- text of the file the `<>` token at j writes, given its
+# rw_redir() kind; "" when it names none. The bare form skips an operand that
+# starts with `&`, `<` or `>`: those bytes begin another operator or a process
+# substitution (`<> <(cmd)` opens the substitution /dev/fd path), never a
+# filename -- unquoted they cannot start a word, and a quoted one reaches
+# mtoks[] behind its quote byte.
+function rw_target(j, rw,   op) {
+    if (rw == 1) {
+        if (j + 1 > m || mtoks[j+1] ~ /^[&<>]/) return ""
+        return toks[j+1]
+    }
+    if (rw != 2) return ""
+    op = toks[j]
+    sub(/^[0-9]*<>/, "", op)
+    return op
+}
+# The operator prefix (#16826) is an optional fd number OR the `&` of the
+# combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
+# form of `&>`. #16203 stopped qsplit() from reading that `&` as the
+# background operator, but the three operator tests below still anchored on
+# `^[0-9]*>>?`, so a token starting with `&` never matched and NO target was
+# emitted: from a managed worktree, `cmd &> <main>/f` and its `&>>` / attached
+# twins ALLOWED while the plain `>` twin denied. bash opens the `&>` target
+# for writing exactly as `>` does (a shell without the operator, such as
+# dash, reads it as `&` plus a redirect-only command that truncates the same
+# file), so each test takes the same alternative. It can only ADD a target --
+# those tokens matched nothing before -- so no pre-existing verdict flips
+# from deny to allow.
+function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         if (mt == "") continue
-        if (mt ~ /^[0-9]*>>?$/) {
+        # `<>` (#16821) is a write target in every spelling, except an
+        # operand rw_target() refuses.
+        rw = rw_redir(mt)
+        if (rw) {
+            op = rw_target(j, rw)
+            if (op != "") print cwd SEP resolve_var_q(op)
+            continue
+        }
+        if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
@@ -11535,7 +12099,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             }
             continue
         }
-        if (mt ~ /^[0-9]*>>?\(tee$/) {
+        if (mt ~ /^([0-9]*|&)>>?\(tee$/) {
             # Output process substitution into tee (`>(tee F ...)`,
             # #13814): not a file named `(tee`, but its operands ARE
             # write targets, so emit them to keep nested writes judged.
@@ -11549,14 +12113,137 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             }
             continue
         }
-        if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
-            # Attached form (`>file`, `2>file`, `>>file`). `>(` is
+        if (mt ~ /^([0-9]*|&)>>?[^ \t&(>]/) {
+            # Attached form (`>file`, `2>file`, `>>file`, `&>file`). `>(` is
             # process substitution, not an attached target (#13814).
             op = toks[j]
-            sub(/^[0-9]*>>?/, "", op)
+            sub(/^([0-9]*|&)>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
     }
+}
+# sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
+# directly after it opens a subshell (#17077). `{` and `!` count only as whole
+# words; a `)` or `{` that merely ENDS a word (a case-item closer `a)`, a
+# function header `f()`, `f(){`) is recognised by sw_mid_open() through lastc.
+function sw_is_intro(w) {
+    return (w == "!" || w == "{" || w == "if" || w == "then" || w == "elif" || w == "else" || \
+            w == "while" || w == "until" || w == "do" || w == "time" || w == "coproc" || w == "function")
+}
+# sw_is_cont(w, prev) -- a word that keeps a command expected after an
+# introducer: a further `!` or `{`, and the one option the `time` keyword takes.
+function sw_is_cont(w, prev) {
+    return (w == "!" || w == "{" || (w == "-p" && prev == "time"))
+}
+# sw_mid_open(s) -- byte offset (1-based) in segment s of the first `(` that
+# opens a subshell WITHOUT starting the segment, or 0 when there is none
+# (#17077). A `(` that starts the segment is pushed by the caller itself, so
+# offset 1 is never returned.
+#
+# WHY: qsplit() cuts on `;`, `&`, `|` and newlines only. bash opens a subshell
+# in the MIDDLE of a segment whenever a compound command introduces a command
+# without such an operator before it:
+#
+#     case $y in a) (cd MAIN; echo hi > f) ;; esac      case-item closer
+#     f() { (cd MAIN; echo hi > f); }; f                function header + `{`
+#     f() (cd MAIN; echo hi > f); f                     function body subshell
+#     function f { (cd MAIN; echo hi > f); }; f         the `function` keyword
+#     time (cd MAIN; echo hi > f)     ! (cd MAIN; ...)  pipeline prefixes
+#     if (..)  then (..)  elif (..)  else (..)
+#     while (..)  until (..)  do (..)  coproc (..)      reserved words
+#
+# Until #17077 only a `(` that STARTED its segment was pushed, so none of these
+# was: the cd inside stayed untracked and the relative write was judged against
+# the hook cwd (the worktree) although it had landed in the main checkout --
+# the #4178 class, through a subshell the tracker never opened.
+#
+# A `(` is a subshell opener only in COMMAND POSITION, i.e. right after such an
+# introducer. Everywhere else the same byte belongs to a construct this scan
+# must leave alone -- the `(` of a `$(..)` / `<(..)` / `>(..)` substitution,
+# `((` arithmetic, an array assignment `a=(..)`, a `[[ ( .. ) ]]` group, the
+# pattern group of `case x in (pat)`, the `()` of a function header -- so an
+# unrecognised shape returns 0 and the segment is scanned exactly as before.
+#
+# Conservative by construction:
+#   * one character walk tracks quotes and backslash escapes itself, so a `(`
+#     or `)` inside a string is neither an opener nor an introducer, and a
+#     quoted or partly quoted word (`"time"`, `ti"me"`) is never a keyword;
+#   * a parenthesis depth csd counts a substitution opened earlier in the SAME
+#     segment (`case $(git ..) in x) (cd ..`), so its `(` is never an opener
+#     and its `)` never an introducer. A substitution still open where the
+#     candidate sits keeps csd > 0, and the candidate is not returned: qsplit()
+#     also splits inside a live substitution, and this scan cannot tell the
+#     closer of a `$(..)` from the closer of a real subshell.
+function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skipname, lc, csd, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = split(s, C, "")
+    q = ""; word = ""; wq = 0; lastc = ""
+    expect = 0; prev = ""; skipname = 0; csd = 0
+    # word      -- the UNQUOTED characters of the word being walked
+    # wq        -- that word also had a quoted or escaped part
+    # lastc     -- its last unquoted character
+    # expect    -- a command may start at the next word
+    # prev      -- the previous word (`in` flags a case pattern group)
+    # skipname  -- one word (a function or coproc NAME) is still to be skipped
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        if (q) {
+            if (c == "\\" && q == DQ && i < n) { i++; wq = 1; continue }
+            if (c == q) q = ""
+            wq = 1
+            continue
+        }
+        if (c == "\\") {
+            # An escaped byte is literal word text, never an introducer.
+            if (i < n) { i++; word = word "?"; wq = 1 }
+            continue
+        }
+        if (c == DQ || c == SQ) { q = c; wq = 1; continue }
+        if (c == " " || c == "\t") {
+            if (word != "" || wq) {
+                if (skipname) { skipname = 0; expect = 1 }
+                else if (!wq && sw_is_intro(word)) {
+                    expect = 1
+                    if (word == "function" || word == "coproc") skipname = 1
+                }
+                else if (expect && !wq && sw_is_cont(word, prev)) { }
+                else if (lastc == ")" || lastc == "{") expect = 1
+                else expect = 0
+                prev = word
+            }
+            word = ""; wq = 0; lastc = ""
+            continue
+        }
+        if (c == "(") {
+            if (csd > 0) { csd++; continue }
+            nc = (i < n) ? C[i + 1] : ""
+            # `name()` -- the parens of a function header, never an opener.
+            if (nc == ")" && (word == "" || word ~ /^[A-Za-z_][A-Za-z0-9_]*$/)) {
+                word = word "()"; lastc = ")"; i++
+                continue
+            }
+            if (word != "" || wq) {
+                # Attached to the word so far: the `(` is a metacharacter, so
+                # it ends that word and its last character is the introducer.
+                lc = substr(word, length(word), 1)
+                if (lc == "$" || lc == "<" || lc == ">") { csd++; continue }
+                if (lc == ")" || lc == "{" || lc == "!") return i
+                if (!wq && sw_is_intro(word)) return i
+                if (skipname) return i
+                if (expect && !wq && sw_is_cont(word, prev)) return i
+                return 0
+            }
+            if (nc == "(") return 0             # (( -- arithmetic, never a subshell
+            if (expect) return i
+            if (prev == "in") continue          # case x in (pat) -- a pattern group
+            return 0
+        }
+        if (c == ")" && csd > 0) { csd--; continue }
+        word = word c
+        lastc = c
+    }
+    return 0
 }
     BEGIN {
         SEP = sprintf("%c", 31)
@@ -11675,11 +12362,34 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
             }
-            while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
-            while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
-                sw_depth++
-                sw_stack[sw_depth] = curcwd
-                sub(/^\([ \t]*/, "", seg)
+            # The two strips repeat (#17077): qsplit() cuts on `;`, `&`, `|`
+            # and newlines only, so bash also opens a subshell in the MIDDLE
+            # of a segment (`case $y in a) (cd ..`, `f() { (cd ..`, `time
+            # (cd ..`). sw_mid_open() finds that `(` when it sits in command
+            # position; the segment is then cut down to it and pushed by the
+            # same segment-start rule. Until #17077 the push was segment-start
+            # only, so the cd inside such a subshell was never tracked and a
+            # relative write after it was judged against the hook cwd although
+            # it landed wherever the cd had gone.
+            while (1) {
+                while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
+                while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
+                    sw_depth++
+                    sw_stack[sw_depth] = curcwd
+                    sub(/^\([ \t]*/, "", seg)
+                }
+                if (contseg[i] || testseg[i]) break
+                _swo = sw_mid_open(seg)
+                if (_swo == 0) break
+                # The prefix being cut away can hold a REAL redirection inside
+                # a closed substitution (`case $(echo hi > f) in x) (echo ok)`);
+                # judge it against the cwd it ran in before it is dropped.
+                _swp = origlen - length(seg)
+                m = split(substr(wsegs[i], _swp + 1, _swo - 1), toks, /[ \t]+/)
+                for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+                mm = split(substr(gsegs[i], _swp + 1, _swo - 1), mtoks, /[ \t]+/)
+                emit_redirs(curcwd)
+                seg = substr(seg, _swo)
             }
             if (!testseg[i] && sw_depth > 0) {
                 _pq = seg
@@ -11952,8 +12662,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Deliberately NOT matched: `<<`, `<<-`, `<<<`. Those are heredoc
             # /herestring operators handled separately by the pre-tokenization
             # heredoc machinery above (mask_heredoc_bodies_selective) and by
-            # #5232/#5233; the `[^<]` guard below keeps this fix strictly
-            # disjoint from that one.
+            # #5232/#5233; excluding a second `<` in the class below keeps this
+            # fix strictly disjoint from that one. A second `>` is excluded for
+            # the same reason (#16821): `<>` is the read-WRITE operator, an
+            # output redirection -- rw_redir() marks its tokens in the
+            # NUMBERED-FD OUTPUT-REDIRECT EXCLUSION and emit_redirs() emits
+            # its target as a write.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -11964,7 +12678,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (mtoks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (mtoks[j] ~ /^[0-9]*<[^<>]/) {
                     stdin_redir[j] = 1
                 }
             }
@@ -12003,6 +12717,15 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Attached form (`2>/dev/null`, `2>>/tmp/log`): the single token
             # already carries both the operator and its target, so only that
             # one token needs excluding.
+            #
+            # `<>` read-write redirection (#16821, rw_redir()) is excluded here
+            # in EVERY spelling, the bare one included -- unlike a bare
+            # `>`/`>>`, which stays outside as just stated. Its operator token
+            # is never a tee/sed-i/cp/mv/mkdir operand and the bare form owns
+            # the next token as well, so neither can displace the
+            # LAST-operand destination of cp/mv (the #5369 displacement, through
+            # `<>`). Kind 3 (a form bash rejects) names no file and is marked
+            # for the same reason.
             delete numfd_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -12014,6 +12737,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 } else if (mtoks[j] ~ /^[0-9]+>>?[^ \t&(>]/) {
                     numfd_redir[j] = 1
                 }
+                rw = rw_redir(mtoks[j])
+                if (rw > 0) numfd_redir[j] = 1
+                if (rw == 1 && j + 1 <= m && toks[j+1] != "") numfd_redir[j+1] = 1
             }
 
             if (toks[1] == "tee") {
@@ -12264,7 +12990,8 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             }
 
-            # >/>>  redirection — token-boundary detection only (never a
+            # >/>> (and &>/&>>, #16826) redirection — token-boundary
+            # detection only (never a
             # mid-token char scan), so scanning stays anchored to whitespace
             # boundaries rather than manufacturing a target out of a `>`
             # sitting inside an already-multi-char token. The MATCH test reads
@@ -12939,10 +13666,20 @@ _wt_dist_scratch_path() {
     return 1
 }
 
+# The cp / mv triggers carry a trailing BLANK on purpose -- the bare two-letter
+# sequences are common in prose -- and that blank is spelled TWICE, once per
+# blank bash lexes between a command word and its operands (space, tab), so
+# each test stays a plain literal glob. With the space alone (#16974),
+# `cp<TAB>src<TAB><main>/f` from a managed worktree held none of the other
+# triggers, never entered this block and ALLOWED the copy into the main
+# checkout while its spaced twin denied, although extract_write_targets()
+# below -- which splits on space AND tab -- would have denied it. A newline is
+# no such blank: it ends the command instead of introducing an operand.
 if worktree_isolation_guard_enabled && \
    { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *$'cp\t'* ]] || [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *$'mv\t'* ]] || [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; }; then
     # `<<` is ALSO in this pre-check (repo#331, forward-ported with repo#722
     # for Loom #16442): a structured-interpreter (python/perl/ruby/node)
@@ -12976,7 +13713,7 @@ if worktree_isolation_guard_enabled && \
     if [[ -n "$CWD" && -d "$CWD" ]]; then
         _wt_common=$(cd "$CWD" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _wt_common=""
         if [[ -n "$_wt_common" ]]; then
-            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
+            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && CDPATH='' cd -- "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
             # ...and the LOGICAL spelling of the same root (symlinks intact).
             # `pwd -P` alone was NOT sufficient (#4495): the write targets this
             # block compares against are produced by normalize_abs_path(), which
@@ -12986,7 +13723,7 @@ if worktree_isolation_guard_enabled && \
             # never string-matched the physical root, so EVERY Bash write into
             # the main checkout was silently allowed there — the exact #4178
             # escape this block exists to close. Both spellings are checked.
-            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
+            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && CDPATH='' cd -- "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
         fi
     fi
     [[ -n "$_WT_MAIN_ROOT" ]] || _WT_MAIN_ROOT="$REPO_ROOT"
@@ -15821,7 +16558,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
 
         _stash_common=$(cd "$_stash_effective_cwd" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _stash_common=""
         if [[ -n "$_stash_common" ]]; then
-            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && cd "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
+            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && CDPATH='' cd -- "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
         fi
     fi
 

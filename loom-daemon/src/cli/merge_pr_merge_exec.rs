@@ -20,9 +20,10 @@ use std::io::Write;
 use anyhow::Result;
 
 use crate::merge_pr::merge_exec::{
-    execute, Inputs, SystemHost, DEFAULT_INITIAL_DELAY_SECS, DEFAULT_MAX_RETRIES,
+    execute, Inputs, Outcome, SystemHost, DEFAULT_INITIAL_DELAY_SECS, DEFAULT_MAX_RETRIES,
     DEFAULT_VERIFY_RETRY_DELAY_SECS,
 };
+use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
 
 #[derive(clap::Args)]
 pub(crate) struct MergeExecArgs {
@@ -90,6 +91,9 @@ impl MergeExecArgs {
         let host =
             SystemHost::new(self.forge_helpers, self.forge_type, self.gh_cmd, self.repo_root);
         let result = execute(&inputs, &host);
+        if let (Outcome::Merged { .. }, Ok(pr)) = (&result.outcome, inputs.pr_number.parse()) {
+            record_ambient(&ForgeOutput::Merged(pr));
+        }
         let exit_code = result.exit_code();
         {
             let mut out = std::io::stdout().lock();

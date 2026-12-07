@@ -602,6 +602,29 @@ fn recover_publishes_scoped_branches_and_leaves_others_unpublished() {
 #[test]
 #[serial_test::serial]
 #[serial_test::serial(private_workspace_fork)]
+fn recover_publish_reports_divergence_and_preserves_both_tips() {
+    let _fork = fork_guard();
+    let (f, repo, local_tip, _) = two_unpublished_branches();
+    git(&f.remote, &["switch", "-c", "issue-3"]);
+    git(&f.remote, &["commit", "--allow-empty", "-m", "remote work"]);
+    let remote_tip = git(&f.remote, &["rev-parse", "HEAD"]);
+    git(&f.remote, &["switch", "main"]);
+
+    let mut args = recover_args(&f.remote);
+    args.publish = true;
+    args.branch = vec!["issue-3".into()];
+    let refusal = repository::recover(&f.root, &args).unwrap_err().to_string();
+    assert_eq!(
+        refusal,
+        "workspace Git push failed (exit status: 1, cause: non-fast-forward); work is retained for recovery"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "issue-3"]), local_tip);
+    assert_eq!(git(&f.remote, &["rev-parse", "issue-3"]), remote_tip);
+}
+
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_discard_requires_a_scope_and_only_touches_named_branches() {
     let _fork = fork_guard();
     let (f, repo, _issue3, issue4) = two_unpublished_branches();
