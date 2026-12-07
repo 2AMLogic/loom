@@ -31,6 +31,12 @@ regex = "1.12"
 clap = { version = "4.6", features = ["derive", "env"] }
 sha2 = "0.11.0"
 hex = "0.4.3"
+# The Rust destructive-command guard (epic #17177, ADR 0028), linked for
+# `loom-daemon guard bash`. Pinned to a release tag; Cargo.lock records the
+# commit it resolved to (v0.1.0 = a35ffe2b), so a moved tag cannot change the
+# build silently. Upgrade by PR to the next tag. The crate is pure (it
+# records nothing); `guard_shadow` records its verdict.
+loom-guard = { version = "0.1", git = "https://github.com/2AMLogic/loom-guard", tag = "v0.1.0" }
 toml = "1.1"
 # Minimal async HTTP client for the observability exporter (#4705): JSON-over-
 # HTTPS push only, no TLS-backend duplication with other tooling in this repo.
