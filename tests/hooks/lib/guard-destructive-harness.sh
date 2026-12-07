@@ -46,13 +46,17 @@ set -euo pipefail
 # LOOM_WORKSPACE (#15483): a dispatched agent's session exports it, and the
 # primary-checkout mutation guard scopes itself to the repository it names —
 # left ambient, it would silently narrow that guard for every suite.
+# LOOM_TRACE_CONTEXT_FILE / LOOM_TRACEPARENT / LOOM_DAEMON_SELF_BIN (#17177):
+# a traced session exports them, and every deny/ask a suite provokes would
+# then journal a guard.verdict span into the REAL execution's trace. The
+# verdict-telemetry suite sets them per invocation instead.
 unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
       LOOM_GUARD_REVERSIBLE_GH LOOM_RM_SCOPE LOOM_GUARD_READONLY_FASTPATH \
       LOOM_GUARD_WORKTREE_ISOLATION LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT \
       LOOM_WORKSPACE \
       LOOM_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG_FILE LOOM_GUARD_STASH_SCOPE \
       LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
-      LOOM_SWEEP_ID
+      LOOM_SWEEP_ID LOOM_TRACE_CONTEXT_FILE LOOM_TRACEPARENT LOOM_DAEMON_SELF_BIN
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"

@@ -313,9 +313,11 @@ tests/hooks/test-guard-destructive-peer-worktree.sh
 tests/hooks/test-guard-destructive-primary-checkout.sh
 tests/hooks/test-guard-destructive-readonly-fastpath.sh
 tests/hooks/test-guard-destructive-rm-scope.sh
+tests/hooks/test-guard-destructive-rw-redirect.sh
 tests/hooks/test-guard-destructive-sed-operands.sh
 tests/hooks/test-guard-destructive-session-scratch.sh
 tests/hooks/test-guard-destructive-stash-scope.sh
+tests/hooks/test-guard-destructive-verdict-telemetry.sh
 tests/hooks/test-guard-destructive-write-confinement.sh
 tests/hooks/test-guard-guide-step3-admissible.sh
 tests/hooks/test-guard-confinement-evidence.sh
