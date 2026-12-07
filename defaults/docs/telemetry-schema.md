@@ -3818,15 +3818,85 @@ than a `0`; the next successful read is exported as it is, lower or higher.
 Additive optional field: no `schema_version` bump, and a record written
 without it decodes with the field absent.
 
+**CPU package energy (Issue #17238).** On Linux each record also carries the
+optional `cpu_package_energy_joules`: the energy the host's CPU packages have
+drawn, cumulative, in joules. It comes from the kernel's powercap interface:
+every top-level `intel-rapl:<n>` zone under `/sys/class/powercap`, read through
+its `energy_uj` (microjoules) and `max_energy_range_uj`, each package once. The
+`core`, `uncore` and `dram` zones (`intel-rapl:<n>:<m>`) are parts of a package
+and are not read, so a package is never counted twice. It is exported raw as
+one gauge-typed series per host, `loom.host.cpu_package_energy_joules_total`
+(unit `J`), the way `host.health` exports its own cumulative counters
+(`loom.host.swap_in_bytes_total`): no `_ewma_` twin and not a `SIGNALS` entry.
+Additive optional field: no `schema_version` bump, and a record written without
+it decodes with the field absent.
+
+**Counter semantics.** The value never decreases while one daemon runs.
+
+- *First read*: the counters as read, summed over the packages. A reading, not a
+  zero baseline.
+- *Every later tick* adds what each package consumed since the previous tick. A
+  package's counter wraps within its own `max_energy_range_uj` (65,532,610,987
+  µJ, about 65.5 kJ, on the host this was built on: every few minutes at server
+  power); the wrap is undone with the reported range, so the total passes the
+  range without a jump.
+- *Reset*: the counter restarts from a lower value, falling by more than a wrap
+  explains. That interval adds nothing: the total holds, and the new reading is
+  the baseline. The test is a ceiling: a decrease counts as a wrap only when the
+  energy it implies is at most 1 kW sustained over the interval between the two
+  reads (`MAX_PACKAGE_WATTS`), well above any shipping server socket's rating. A
+  reset that begins with the counter in the last few kilojoules of its range is
+  indistinguishable from a wrap and is counted as one; the ceiling bounds that
+  mistake to one interval of at most 1 kW per package.
+- *Gap*: a tick that could not read every package has no point, never `0`. When
+  the counters return they are a fresh baseline: what they gained in between is
+  not added, because nothing proves they ran on. A package that appears or
+  disappears mid-run likewise adds or subtracts nothing by itself.
+- *Daemon restart*: the total starts again from the kernel's counters, which
+  are lower by every wrap the last daemon undid, so the series steps down there
+  and a consumer treats it as a reset.
+
+**Absent when unreadable.** The reading is all of the host's packages or none:
+a host with one unreadable package zone exports no point rather than a sum that
+quietly leaves a package out. That is the usual state for a daemon running as
+an ordinary user: on the host this was built on the package zones' `energy_uj`
+is mode `0400` (root only), so the daemon has no reading until an operator
+grants its user read access to those files. No powercap class, no `intel-rapl`
+driver (most VMs, every non-Linux host), or a zone file that is missing or
+malformed is absent the same way.
+
+**From energy to watts.** Watts are a difference of the cumulative value over
+an interval; the absolute value matters only within one daemon run. For points
+`(t_i, E_i)` in seconds and joules over a stated window:
+
+- average watts: `(E_last - E_first) / (t_last - t_first)`
+- peak interval-average watts: the largest `(E_i - E_j) / (t_i - t_j)` over
+  each pair of consecutive points `j`, `i`
+
+Example: one socket sampled every 5 s over a 60 s window, 13 points. The
+counter's gain per interval, in joules, is 750 eight times, then 1200, 600, 900
+and 300; it wrapped once between the 6th and 7th point, which the total does not
+show. The series runs from `41000.0` to `50000.0`. Average watts over the window
+are `(50000 - 41000) / (60 - 0) = 150`; the peak interval-average is
+`1200 / 5 = 240` W, between the 9th and 10th point. An interval that spans a
+reset or a gap reads as low power, never as a spike. (These numbers are the unit
+test `the_documented_window_example_yields_its_mean_and_peak_watts`.)
+
+**Scope.** This is CPU package energy: what the processor packages report
+drawing, not the machine's wall draw. Fans, drives, add-in cards, the power
+supply's own losses and anything on another rail are outside it, and RAPL itself
+is an estimate. Whole-machine power needs an external meter.
+
 **Absent is never zero.** A reading that failed, a counter that went backwards
 (reboot or reset) and the first tick of any rate have no data point, and the
-filter keeps its state instead of taking a fake zero. A volume that is not
-filling has no fill rate above zero and no time-to-full. A filter that has gone
-unread for more than five time constants re-seeds. Linux reads every signal;
-macOS reads load, memory pressure, swap and volume space, and leaves CPU
-utilisation, disk I/O and network absent (no cheap non-blocking source). The
-`volume` label is a closed value, never a path, and is on the collector's
-datapoint allowlist.
+filter keeps its state instead of taking a fake zero. The cumulative package
+energy is the one counter that stays through a reset: it holds its value, as
+above. A volume that is not filling has no fill rate above zero and no
+time-to-full. A filter that has gone unread for more than five time constants
+re-seeds. Linux reads every signal; macOS reads load, memory pressure, swap and
+volume space, and leaves CPU utilisation, disk I/O and network absent (no cheap
+non-blocking source). The `volume` label is a closed value, never a path, and is
+on the collector's datapoint allowlist.
 
 ### `host.export`
 
