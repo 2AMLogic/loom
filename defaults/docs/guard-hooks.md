@@ -1370,6 +1370,42 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**Every `<<` on a line opens a heredoc, and bash reads the bodies in order
+(issue #17088).** `cat <<'A' <<U` ⏎ `x` ⏎ `A` ⏎ `$( cp /tmp/src.txt
+<main>/pwned.txt )` ⏎ `U` really writes that file: one command line may open
+several heredocs, and bash reads their bodies one after another — the body
+of `A` first, then the body of `U` right after the `A` delimiter line —
+expanding `U`'s because its delimiter is unquoted. Both block detectors
+(`mask_heredoc_bodies_selective()` and `heredoc_unquoted_subst_spans()`)
+placed only the **first** recognized opener of a line and resumed after its
+delimiter line, so a second heredoc owned no body at all: the #8035 pass never
+collected its live spans, and the masker treated the lines after the first
+body as ordinary command lines, where no command-word scan sees a `cp` inside
+`$( … )`. With a **later** opener left unterminated the same gap turned into a
+masking error: bash reads `U` to the end of the input, so a `cat <<'V'` line
+further down is body text, yet the masker placed it and blanked the live
+`$( … )` line as `V`'s inert body. All three shapes were **allowed** from a
+`.loom-managed` worktree cwd. `heredoc_openers_on()` is now the one placement
+for both detectors: every opener of the line in operator order, each body
+starting right after the previous body's delimiter line, and each body then
+passes through the same per-sink rules as the first (interpreter-fed,
+structured, quoted capture). Two rules it needs for a later unterminated
+opener ride along, since the second and third shape cannot deny without them:
+an unterminated **unquoted** opener is a block delimited by end of input
+(issue #17062), and the span pass reads `COMMAND_SPAN_SOURCE`, the ask-scan
+copy from *before* heredoc masking, so that end-of-input body reaches it
+unblanked (issue #17071). The quoted control keeps its verdict —
+`cat <<'A' <<'B'` with the same `$( cp )` text allows, and its second body is
+now blanked as the inert body it is instead of being scanned as code, which
+also lifts a false deny on a plain write-idiom line in a second quoted body.
+Stated cost, in the safe direction only: after an unquoted *false* opener
+(`"<<U"` in quotes, `$(( x << U ))`) on a line that also opens a real quoted
+heredoc, a `$( … )` in a quoted heredoc body further down is scanned as code
+and can deny where bash writes nothing. The masker still places a quoted
+heredoc opened inside an end-of-input body, so after such a false opener its
+inert `cd` line still never reaches the cwd tracker. Regression coverage:
+`tests/hooks/test-guard-destructive-heredoc-openers.sh`.
+
 **A double-quoted command substitution is not quoted data (issue #16823).**
 `"$( cmd )"` runs `cmd` exactly as `$( cmd )` does — the double quotes only
 join the captured output into one word — but the write-target scan read it
