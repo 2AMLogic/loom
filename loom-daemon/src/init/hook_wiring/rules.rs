@@ -177,18 +177,27 @@ impl Wiring {
             let Some(entries) = entries.as_array_mut() else {
                 return Wired::Unusable(format!("`hooks.{}` is not an array", row.event));
             };
-            if is_wired(entries, &row.name) {
-                changed |= row.converge(entries);
-                continue;
+            // The release's matcher slot is selected first, and both the
+            // duplicate check and the in-place upgrade are limited to it, as
+            // provision-hooks.sh's `_phook_merge_one` does: a copy under
+            // another matcher neither suppresses the insertion nor gets
+            // converged.
+            let slot_idx = entries.iter().position(|e| {
+                e.get("matcher").and_then(Value::as_str).unwrap_or("") == row.matcher
+                    && e.get("hooks").is_none_or(Value::is_array)
+            });
+            if let Some(i) = slot_idx {
+                let slot = std::slice::from_mut(&mut entries[i]);
+                if is_wired(slot, &row.name) {
+                    changed |= row.converge(slot);
+                    continue;
+                }
             }
             let new_hook = match row.timeout {
                 Some(t) => json!({"type": "command", "command": row.command, "timeout": t}),
                 None => json!({"type": "command", "command": row.command}),
             };
-            let slot = entries.iter_mut().find(|e| {
-                e.get("matcher").and_then(Value::as_str).unwrap_or("") == row.matcher
-                    && e.get("hooks").is_none_or(Value::is_array)
-            });
+            let slot = slot_idx.map(|i| &mut entries[i]);
             match slot {
                 Some(entry) => {
                     let list = entry

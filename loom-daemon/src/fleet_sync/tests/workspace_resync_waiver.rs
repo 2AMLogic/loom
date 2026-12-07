@@ -893,6 +893,31 @@ fn settings_json_that_is_the_wiring_the_tag_declares_is_eligible_for_an_older_da
 }
 
 #[test]
+fn settings_json_is_eligible_when_the_release_moves_a_launcher_to_another_matcher() {
+    // A release that changes the SessionStart matcher as well as the launcher
+    // text: the shell installer selects the new matcher's slot first, so a
+    // copy under the old matcher neither suppresses the insertion nor is
+    // upgraded. The replay must do the same (the shell producer is the oracle).
+    let moved = INSTALLER.replace(
+        r#"_PHOOK_MATCHERS=(Bash Bash "Edit|Write" "mcp__loom__.*" "" "" "" "" "*""#,
+        r#"_PHOOK_MATCHERS=(Bash Bash "Edit|Write" "mcp__loom__.*" "" "" "" "resume" "*""#,
+    );
+    assert_ne!(moved, INSTALLER);
+    let declaration = release_declaration().replace(
+        r#"("SessionStart", "", "gh-front-env.sh", Some(10))"#,
+        r#"("SessionStart", "resume", "gh-front-env.sh", Some(10))"#,
+    );
+    assert_ne!(declaration, release_declaration());
+    // Already wired under the old matcher by an earlier installer.
+    let wired = producer_output(BASE_SETTINGS, INSTALLER);
+    let head = producer_output(&wired, &moved);
+    assert_ne!(head, wired);
+    let mut f = newer_release_pr(&wired, head);
+    f.upstream_texts[0].1 = declaration;
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+}
+
+#[test]
 fn settings_json_holds_when_the_producer_uses_other_rendering_or_update_rules() {
     // Both releases declare the same data. Change one rule at a time in
     // the Rust writer and the independent shell producer.
