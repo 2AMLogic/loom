@@ -483,8 +483,14 @@ fn a_grant_that_is_not_a_directory_is_refused_and_nothing_runs() {
     let sentinel = f.root.join("ran");
     let touch = format!("touch {}", Fixture::quoted(&sentinel));
     let refused = |flag: &str, path: &Path| {
-        let out = Command::new(bin())
-            .args(["sandbox", "exec", flag])
+        let mut cmd = Command::new(bin());
+        cmd.args(["sandbox", "exec"]);
+        if flag != "--worktree" {
+            // Without a valid `--worktree`, clap rejects the command first.
+            cmd.arg("--worktree").arg(&f.worktree);
+        }
+        let out = cmd
+            .arg(flag)
             .arg(path)
             .args(["--", "sh", "-c", &touch])
             .env_remove(SEAM)
@@ -498,6 +504,8 @@ fn a_grant_that_is_not_a_directory_is_refused_and_nothing_runs() {
     };
     refused("--worktree", &f.root.join("nope"));
     refused("--worktree", &f.worktree.join("seed"));
+    // A primary checkout would leave `.git/hooks` and `.git/config` writable.
+    refused("--worktree", &f.git.parent().unwrap().to_path_buf());
     refused("--scratch", &f.worktree.join("seed"));
     refused("--cargo-target", &f.root.join("nope"));
 

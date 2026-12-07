@@ -24,7 +24,11 @@
 //! `.loom/hooks` — and `.git/hooks`, `.git/config` in the shared git dir, every
 //! other worktree, and the rest of the user config tree. The git-dir grants
 //! cover a *linked* worktree's writes; a primary checkout's index and HEAD
-//! live in the shared git dir and are not granted.
+//! live in the shared git dir and are not granted. `--worktree` must be a
+//! linked worktree (or outside any repository): a primary checkout is refused,
+//! since its `.git` sits beneath the recursive write grant. A linked
+//! worktree's own `.loom/hooks` is beneath that grant too and stays writable
+//! by design; the read-only `.loom/hooks` is the primary checkout's.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -284,6 +288,15 @@ fn collect_inputs(args: &SandboxExecArgs) -> Result<GrantInputs> {
         .map(|path| directory(path, "--cargo-target"))
         .transpose()?;
     let (git_common_dir, git_worktree_dir) = git_dirs(&worktree);
+    if git_common_dir.is_some() && git_worktree_dir.is_none() {
+        // A primary checkout holds its `.git` beneath the recursive write grant,
+        // which would make `.git/hooks` and `.git/config` writable.
+        bail!(
+            "--worktree {} is a primary checkout, not a linked worktree: its `.git/hooks` and \
+             `.git/config` would be writable",
+            worktree.display()
+        );
+    }
     let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
     let tmp = tmpdirs(std::env::var_os("TMPDIR").as_deref());
     Ok(GrantInputs {
