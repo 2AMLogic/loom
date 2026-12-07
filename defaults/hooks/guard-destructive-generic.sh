@@ -5525,6 +5525,42 @@ dq_subst_span_text() {
 # so a quoted argument that itself spans multiple lines is tracked
 # correctly too, unlike sed'"'"'s original per-physical-line pattern space.
 #
+# HEREDOC-AWARE as of #17107 -- but only for one shape. A `#` starts a
+# comment for bash only in shell code; inside a heredoc BODY it is ordinary
+# text. This walker had no heredoc notion (#16910 is about its quote state
+# there), so it stripped `# $( git checkout . )` -- a line of an
+# UNQUOTED-delimiter body -- as a comment, although bash expands that
+# substitution while building the body and runs the command (measured under
+# bash 5.2.21, with a marker-writing command in its place). Every ask and deny
+# scan downstream reads this copy, so the command ALLOWED where the bare one
+# asks, and `# $( halt )` was not denied either.
+#
+# With `hd` set, the caller has marked the lines of every unquoted-delimiter
+# heredoc body in _CM_UNQ[] (_cm_heredoc_bodies(), in _MASKCOMMENT_HD_AWK
+# below, built with the masker'"'"'s own block detection). A `#` the walker
+# reads as a comment start on such a line is not one: the text from there to
+# the end of the line is body text, of which bash executes only the live
+# `$( … )`/backtick substitutions. Exactly those spans are kept, verbatim and
+# in place, and the rest of the line is dropped (_cm_hd_comment_span()), so a
+# span reaches every scan as it does on a body line that does not begin with
+# `#`, while the line'"'"'s other words stay invisible: a `# cd /tmp` or
+# `# NAME=value` there is never followed by the cwd / variable trackers, and
+# a `# git checkout .` with no substitution stays out of every scan. A
+# substitution still open at the end of the line is read on from the next
+# line, as bash reads it, for as long as that line is an unquoted body line.
+#
+# Everything else is byte-for-byte what it was: a QUOTED-delimiter body is
+# inert and its `#` lines are stripped exactly as before, a comment outside
+# any heredoc is still stripped, and a command with no unquoted opener does
+# not take this path at all (the caller'"'"'s gate). The kept span is read
+# with the deliberate blindness every heredoc-body scan in this file has
+# (_hd_collect_subst_spans(), _heredoc_mark_live_lines()): quote characters
+# carry no quoting meaning at the body level, a backslash escapes the next
+# byte, and every `)` is counted, whether or not bash reads it as the
+# substitution'"'"'s closer. A miscount can only END a kept span early (a
+# `case` pattern `)` inside it); the rest of that line then stays dropped, as
+# it was before this change -- never a new allow.
+#
 # Deliberately does NOT model backslash-escaped quotes -- same accepted
 # simplification qsplit()/mask_gt()/strip_target_quoting() already make for
 # this file'"'"'s other quote-tracking scans (see mask_gt()'"'"'s header for the
@@ -5534,23 +5570,36 @@ dq_subst_span_text() {
 # and the write-confinement scan), never over-stripping into a missed DENY.
 # =============================================================================
 _MASKCOMMENT_AWK='
-function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
+function mask_comment(s, hd,   out, n, i, c, prev, mode, SQ, DQ, lineno, kept) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
+    delete _CM_KEPTS          # one entry per `#`-led body line whose spans were kept (#17107)
+    _CM_NKEPTS = 0
     n = length(s)
     i = 1
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     prev = ""    # previous character, for the start-of-line/whitespace test
+    lineno = 1   # physical line of s[i]; indexes the _CM_UNQ[] body map (#17107)
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
             if (c == SQ) { mode = 1; out = out c; prev = c; i++; continue }
             if (c == DQ) { mode = 2; out = out c; prev = c; i++; continue }
             if (c == "#" && (prev == "" || prev == "\n" || prev == " " || prev == "\t")) {
+                # A `#` on a line of an UNQUOTED heredoc body is body text,
+                # not a comment: keep its live substitution spans (#17107).
+                if (hd && (lineno in _CM_UNQ)) {
+                    kept = _cm_hd_comment_span(s, i, n, lineno)
+                    out = out kept
+                    i = _CM_I
+                    lineno = _CM_LINENO
+                    continue
+                }
                 while (i <= n && substr(s, i, 1) != "\n") i++
                 continue
             }
+            if (c == "\n") lineno++
             out = out c
             prev = c
             i++
@@ -5562,6 +5611,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
             if (c == SQ) mode = 0
             out = out c
             prev = c
+            if (c == "\n") lineno++
             i++
             continue
         }
@@ -5569,9 +5619,141 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
         if (c == DQ) mode = 0
         out = out c
         prev = c
+        if (c == "\n") lineno++
         i++
     }
     return out
+}
+# The live substitution bytes of ONE physical line of an unquoted heredoc
+# body (#17107). Appends to its return value every byte that is part of a
+# `$( … )`/backtick substitution -- the openers and closers themselves and
+# everything between them -- and nothing else. _CM_DEPTH (unclosed `$(`
+# count) and _CM_BT (an open backtick) carry in and out, so a substitution
+# that opens on one line and closes on a later one stays one span.
+#
+# Body-level rules, the same ones _hd_collect_subst_spans() applies at its
+# top level: quote-blind (quote characters carry no quoting meaning in a
+# heredoc body), and a backslash makes the next byte literal -- so `\$(` and
+# an escaped backtick open nothing, and `\\` is consumed as a pair, leaving a
+# following `$(` live (backslash parity, #7498). Inside an open span every
+# `(`/`)` is counted, nested or not (#7425).
+function _cm_live_bytes(t,   n, i, c, out, BTC) {
+    BTC = sprintf("%c", 96)   # backtick
+    n = length(t); i = 1; out = ""
+    while (i <= n) {
+        c = substr(t, i, 1)
+        if (c == "\\") {
+            if (_CM_DEPTH > 0 || _CM_BT) out = out substr(t, i, 2)
+            i += 2
+            continue
+        }
+        if (c == "$" && substr(t, i + 1, 1) == "(") { _CM_DEPTH++; out = out c "("; i += 2; continue }
+        if (c == "(" && _CM_DEPTH > 0) { _CM_DEPTH++; out = out c; i++; continue }
+        if (c == ")" && _CM_DEPTH > 0) { _CM_DEPTH--; out = out c; i++; continue }
+        if (c == BTC) { _CM_BT = !_CM_BT; out = out c; i++; continue }
+        if (_CM_DEPTH > 0 || _CM_BT) out = out c
+        i++
+    }
+    return out
+}
+# _cm_hd_comment_span(s, i, n, lineno) -- s[i] is a `#` the walker reads as a
+# comment start, on line `lineno` of an UNQUOTED-delimiter heredoc body
+# (#17107). Returns the live substitution spans of that comment span,
+# verbatim, and drops its other text. Sets _CM_I to the index the walker
+# resumes at (the newline that ends the span, or n + 1) and _CM_LINENO to the
+# line that index is on; the kept text is also appended to the _CM_KEPTS[]
+# list, one entry per comment span, so the caller can collect the inner text
+# of each span on its own (an unbalanced entry then yields nothing without
+# swallowing the next entry).
+#
+# The comment span is the `#`-led line, extended by every later line an
+# unclosed substitution opened on it continues across: bash expands a
+# `$( … )` that spans several body lines exactly like a one-line one
+# (measured), and the text after its closer on the last of those lines is
+# body text like any other, so only span bytes are kept there as well.
+function _cm_hd_comment_span(s, i, n, lineno,   out, nl, ce, nextline) {
+    out = ""
+    _CM_DEPTH = 0; _CM_BT = 0
+    nl = index(substr(s, i), "\n")
+    while (1) {
+        # ce = index of the newline that ends this line, or n + 1.
+        if (nl == 0) ce = n + 1; else ce = i + nl - 1
+        out = out _cm_live_bytes(substr(s, i, ce - i))
+        if (_CM_DEPTH == 0 && !_CM_BT) { _CM_I = ce; _CM_LINENO = lineno; break }
+        # A substitution is still open at the end of the line: it continues on
+        # the next line, but only while that line is still an unquoted body
+        # line. Where the body ends first, bash finds no closer and runs
+        # nothing; what was kept so far stays visible (an ask, never a miss).
+        nextline = lineno + 1
+        if (ce > n || !((nextline) in _CM_UNQ)) { _CM_I = ce; _CM_LINENO = lineno; break }
+        out = out "\n"
+        i = ce + 1
+        lineno = nextline
+        nl = index(substr(s, i), "\n")
+    }
+    _CM_KEPTS[++_CM_NKEPTS] = out
+    return out
+}
+'
+
+# =============================================================================
+# _MASKCOMMENT_HD_AWK -- the heredoc body map mask_comment() reads (#17107).
+#
+# Concatenated AFTER _MASKHEREDOC_AWK (it calls that snippet'"'"'s
+# heredoc_delim_at()) and _MASKCOMMENT_AWK, and only on the caller'"'"'s
+# unquoted-opener path: a command with no unquoted `<<DELIM` has no line the
+# map could mark, so it never pays to parse the heredoc snippet.
+#
+# _cm_heredoc_bodies(s) marks _CM_UNQ[j] = 1 for every line j of s that is
+# the body of an UNQUOTED-delimiter heredoc -- closed or not. Block detection
+# is the one mask_heredoc_bodies_selective() and heredoc_unquoted_subst_spans()
+# use (same heredoc_delim_at(), same terminator search with the `<<-` tab
+# strip, same resume after the delimiter line), so the comment stripper and
+# the masker cannot disagree about which text is a heredoc body. A QUOTED
+# block is jumped, not marked: its body is inert, and an opener that merely
+# sits inside it is body text to bash, not an opener.
+#
+# ONE ADDITION, the end-of-input body: bash delimits an unterminated heredoc
+# by the end of the command and expands an unquoted one there exactly like a
+# closed block'"'"'s (#17062). The masker leaves those lines visible today
+# (#5087), so marking them changes nothing outside a `#`-led line, whose
+# spans can only become visible, never hidden. An unterminated QUOTED opener
+# is skipped like the masker skips it.
+# =============================================================================
+_MASKCOMMENT_HD_AWK='
+function _cm_heredoc_bodies(s,   lines, nl, i, j, line, trimmed, delim, closeat, p, off) {
+    delete _CM_UNQ
+    if (index(s, "<<") == 0) return 0
+    nl = split(s, lines, "\n")
+    if (nl == 0) return 0
+    for (i = 1; i <= nl; i++) {
+        line = lines[i]
+        off = 1
+        while (1) {
+            p = index(substr(line, off), "<<")
+            if (p == 0) break
+            p = off + p - 1
+            off = p + 2
+            delim = heredoc_delim_at(line, p)
+            if (delim == "") continue
+            closeat = 0
+            for (j = i + 1; j <= nl; j++) {
+                trimmed = lines[j]
+                sub(/^\t+/, "", trimmed)
+                if (trimmed == delim) { closeat = j; break }
+            }
+            if (closeat == 0) {
+                if (HEREDOC_DELIM_QUOTED) continue
+                for (j = i + 1; j <= nl; j++) _CM_UNQ[j] = 1
+                return 1
+            }
+            if (!HEREDOC_DELIM_QUOTED)
+                for (j = i + 1; j < closeat; j++) _CM_UNQ[j] = 1
+            i = closeat
+            break
+        }
+    }
+    return 1
 }
 '
 
@@ -9458,14 +9640,84 @@ fi
 # position false positive"); regression coverage in
 # tests/hooks/test-guard-destructive.sh. The awk only runs when a `#` is
 # actually present, keeping it off the hot path (#3553).
+#
+# HEREDOC-AWARE as of #17107, for the one shape that was wrong: a `#`-led
+# line of an UNQUOTED-delimiter heredoc body is not a comment (bash expands
+# the body), so mask_comment() keeps that line's live `$( … )`/backtick spans
+# and strips only the rest -- see its header. That needs the heredoc snippet
+# parsed, so it runs only when the command also carries an unquoted opener
+# (`<<DELIM`, `<<-DELIM`): heredoc_delim_at() takes a bare delimiter that
+# starts with a letter or an underscore, and a command without one has no
+# line the body map could mark, so the plain program is byte-for-byte the
+# right answer there -- for the quoted `--body "$(cat <<'EOF' … EOF)"` idiom
+# included. The two gates keep both programs off the hot path.
 # =============================================================================
 # scan-contract: COMMAND_NO_COMMENT=deny-safe from=COMMAND
+_HD_UNQUOTED_OPENER_RE='<<-?[[:space:]]*[A-Za-z_]'
 if [[ "$COMMAND" == *"#"* ]]; then
-    COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_MASKCOMMENT_AWK"'
+    if [[ "$COMMAND" =~ $_HD_UNQUOTED_OPENER_RE ]]; then
+        COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_MASKCOMMENT_AWK""$_MASKCOMMENT_HD_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { _cm_heredoc_bodies(buf); printf "%s", mask_comment(buf, 1) }') || _mask_failed mask_comment "$?"
+    else
+        COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_MASKCOMMENT_AWK"'
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END { printf "%s", mask_comment(buf) }') || _mask_failed mask_comment "$?"
+    fi
 else
     COMMAND_NO_COMMENT="$COMMAND"
+fi
+
+# =============================================================================
+# COMMENT-STRIPPED HEREDOC SPANS AS EXECUTABLE TEXT (#17107)
+#
+# WHAT THIS IS. The spans mask_comment() just kept from `#`-led lines of
+# unquoted heredoc bodies, as a text of their own: the inner text of each live
+# `$( … )`/backtick substitution found there, one span per line, collected by
+# the same _hd_collect_subst_spans() the #8035/#8217 span passes use, each
+# kept comment span on its own.
+#
+# WHY A SECOND TEXT. Keeping the span in COMMAND_NO_COMMENT hands it to every
+# PATTERN scan, which is all those readers need: a pattern matches
+# `$( git checkout . )` as it matches `git checkout .`. The segment-parsed
+# lifecycle scan is the exception. lifecycle_or_cloud_reason() splits on
+# `; | & && ||` and newline and reads each segment's COMMAND WORD, and `$(`
+# is not a segment boundary, so `$( halt )` is one segment whose word is
+# `$(`. Measured on `main` before this change: `# $( halt )` in an unquoted
+# body was ALLOWED, and `$( halt )` on a body line without the `#` still is
+# -- that one is #17106's, together with every other segment-parsed site
+# (systemctl, printenv, ssh-cat) and the top-level `echo $( halt )`. This
+# text closes THIS issue's shape only: it is built from the `#`-led lines
+# alone and handed to that one scan, so `# $( halt )` denies with the reason
+# the bare command gets.
+#
+# DIRECTION / LIMITS, stated rather than claimed away:
+#   * Purely ADDITIVE. COMMAND_ASK_SCAN is untouched, and the scan runs over
+#     this text in an awk process of its own -- never appended to the first,
+#     so an unbalanced quote in one text cannot swallow a segment boundary of
+#     the other. It can turn an ALLOW into a decision, never the reverse.
+#   * The collector's limits are inherited unchanged: an UNBALANCED `$(`, an
+#     unterminated backtick and recursion past depth 5 yield no span
+#     (not-covered, the pre-#8035 behaviour).
+#   * Only heredoc bodies, and only `#`-led lines in them.
+#
+# HOT PATH: gated in bash on an unquoted opener AND a `#` AND a `$(`/backtick
+# -- the "only fork when the command mentions the construct" rule
+# heredoc_subst_span_text() uses.
+# =============================================================================
+# scan-contract: COMMAND_COMMENT_SPAN_SCAN=deny-safe from=COMMAND
+COMMAND_COMMENT_SPAN_SCAN=""
+if [[ "$COMMAND" == *"#"* && "$COMMAND" =~ $_HD_UNQUOTED_OPENER_RE && \
+     ( "$COMMAND" == *'$('* || "$COMMAND" == *'`'* ) ]]; then
+    COMMAND_COMMENT_SPAN_SCAN=$(printf '%s' "$COMMAND" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_HDSUBST_AWK""$_MASKCOMMENT_AWK""$_MASKCOMMENT_HD_AWK"'
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        _cm_heredoc_bodies(buf)
+        mask_comment(buf, 1)
+        _HDSPANS = ""
+        for (_k = 1; _k <= _CM_NKEPTS; _k++) _hd_collect_subst_spans(_CM_KEPTS[_k], 0, 0)
+        printf "%s", substr(_HDSPANS, 2)
+    }') || _mask_failed comment_span_text "$?"
 fi
 
 # =============================================================================
@@ -9744,14 +9996,27 @@ lifecycle_or_cloud_reason() {
 # The literal-redacted copy blanks only that quoted-value text; a real
 # `… ; halt` outside a flag value, or a `bash -c 'halt'` payload (never
 # redacted), still reaches this check and still denies.
+#
+# A SECOND TEXT (#17107): COMMAND_COMMENT_SPAN_SCAN, the inner text of the
+# live substitutions mask_comment() kept from `#`-led lines of unquoted
+# heredoc bodies (see its own header). The segment parser cannot see through
+# `$(`, so `# $( halt )` in such a body was one segment whose word was `$(`.
+# The span text is scanned in a process of its own and its reasons join the
+# list, so a lifecycle command there denies, and an `az`/`gcloud … delete`
+# asks, exactly as the bare command does. lifecycle_or_cloud_reason() works
+# per physical line, so nothing is shared between the two texts.
 _LIFECYCLE_CLOUD_REASONS=$(lifecycle_or_cloud_reason "$COMMAND_ASK_SCAN") || _mask_failed lifecycle_or_cloud_reason "$?"
+if [[ -n "$COMMAND_COMMENT_SPAN_SCAN" ]]; then
+    _COMMENT_SPAN_REASONS=$(lifecycle_or_cloud_reason "$COMMAND_COMMENT_SPAN_SCAN") || _mask_failed lifecycle_or_cloud_reason "$?"
+    [[ -z "$_COMMENT_SPAN_REASONS" ]] || _LIFECYCLE_CLOUD_REASONS="${_LIFECYCLE_CLOUD_REASONS:+$_LIFECYCLE_CLOUD_REASONS$'\n'}$_COMMENT_SPAN_REASONS"
+fi
 _LIFECYCLE_DENY=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^system lifecycle command:' | head -1)
 if [[ -n "$_LIFECYCLE_DENY" ]]; then
-    deny "BLOCKED: $_LIFECYCLE_DENY" "lifecycle"  # scan-reads: COMMAND_ASK_SCAN
+    deny "BLOCKED: $_LIFECYCLE_DENY" "lifecycle"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_COMMENT_SPAN_SCAN
 fi
 _CLOUD_DELETE_ASK=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^cloud resource deletion:' | head -1)
 if [[ -n "$_CLOUD_DELETE_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND ($_CLOUD_DELETE_ASK — retiered to the ungated ask tier in #4216; an interactive operator confirms, a headless session still blocks)" "cloud-delete-ask"  # scan-reads: COMMAND_ASK_SCAN
+    ask "Command requires confirmation: $COMMAND ($_CLOUD_DELETE_ASK — retiered to the ungated ask tier in #4216; an interactive operator confirms, a headless session still blocks)" "cloud-delete-ask"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_COMMENT_SPAN_SCAN
 fi
 
 # =============================================================================

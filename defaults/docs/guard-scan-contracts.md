@@ -86,6 +86,7 @@ COMMAND  (raw, masks nothing — implicitly catastrophic-safe)
  │   └─ COMMAND_WT_MKTEMP_SCAN   deny-safe
  ├─ COMMAND_HEREDOC_MASKED       deny-safe
  │   └─ COMMAND_GH_API_RAWFIELD_SCAN   deny-safe
+ ├─ COMMAND_COMMENT_SPAN_SCAN    deny-safe
  └─ COMMAND_NO_COMMENT           deny-safe
      └─ COMMAND_ASK_SCAN         deny-safe
          ├─ COMMAND_CLOUD_ASK_SCAN      ask-only
@@ -101,7 +102,8 @@ COMMAND  (raw, masks nothing — implicitly catastrophic-safe)
 | `COMMAND_WT_MKTEMP_SCAN` | `deny-safe` | inherits the above, plus selective heredoc-body masking | narrow branch feeding the write-confinement denies only |
 | `COMMAND_HEREDOC_MASKED` | `deny-safe` | closed, quoted-delimiter heredoc bodies; **interpreter-fed** bodies (`bash <<EOF`, `cat <<EOF \| sh`) stay visible (#5198) | feeds a hard deny, not the ALWAYS_BLOCK floor |
 | `COMMAND_GH_API_RAWFIELD_SCAN` | `deny-safe` | the above, plus `check-duplicate.sh` positional args and flag-keyed literal text | `gh api … -f body=@path` deny only |
-| `COMMAND_NO_COMMENT` | `deny-safe` | `#…EOL` shell comments, **quote-aware** since #6252 — a `#` inside a quoted span is never a comment start | quote-awareness is exactly what promoted this copy from ask-tier to deny-tier; under-strips rather than over-strips on an unterminated quote |
+| `COMMAND_NO_COMMENT` | `deny-safe` | `#…EOL` shell comments, **quote-aware** since #6252 — a `#` inside a quoted span is never a comment start. Since #17107 a `#`-led line of an **unquoted-delimiter heredoc body** is not treated as a comment either (bash expands that body): only the line's live `$(`…`)`/backtick spans are kept, in place; the rest of the line is dropped, so an inert `# cd /tmp` there never reaches the trackers. A quoted-delimiter body is inert and its `#` lines are still stripped | quote-awareness is exactly what promoted this copy from ask-tier to deny-tier; under-strips rather than over-strips on an unterminated quote, and #17107 only moves text *into* the copy that bash executes |
+| `COMMAND_COMMENT_SPAN_SCAN` | `deny-safe` | nothing is masked out — the copy holds only text bash executes: the inner text of the live `$(`…`)`/backtick substitutions that `mask_comment()` kept from `#`-led lines of unquoted heredoc bodies (#17107), one span per line | a text of its own for the segment-parsed lifecycle scan, which reads a segment's command word and so cannot see through `$(`; the inherited collector limits (an unbalanced `$(`, an unterminated backtick, recursion past depth 5) yield no span |
 | `COMMAND_ASK_SCAN` | `deny-safe` | the above, plus heredoc bodies (selective + unquoted-`cat` with no live `$(`/backtick), `check-duplicate.sh` positional args, flag-keyed literal text | every pass masks only provably-non-executing text; a real invocation chained after a heredoc, or smuggled through `bash -c`, still reaches the deny sites |
 | `COMMAND_CLOUD_ASK_SCAN` | **`ask-only`** | the above, plus for-loop word lists, grep/rg/jq positional args, `NAME='…'` dead assignments | justified *because* `CLOUD_ASK_PATTERNS` is a toggleable (`guards.cloudCli`) **ask** tier, not the denial floor — the masking is more aggressive than any deny consumer may accept |
 | `COMMAND_STASH_SCAN` | `deny-safe` | the `COMMAND_ASK_SCAN` set, plus grep/egrep/fgrep/rg/awk quoted positional **search patterns** carrying no live (unescaped) `$(`/backtick | search-pattern text is inert by construction; feeds the `stash-scope:create-redirect` deny as well as the stash asks |
@@ -127,7 +129,7 @@ list.
 | `gh-comment-body-literal-at-var` | *none* (raw `$COMMAND`) |
 | `gh-edit-body-literal-at-var` | *none* (raw `$COMMAND`) |
 | `gh-api-rawfield-body-literal-at` | `COMMAND_GH_API_RAWFIELD_SCAN` |
-| `lifecycle` | `COMMAND_ASK_SCAN` |
+| `lifecycle` | `COMMAND_ASK_SCAN`, `COMMAND_COMMENT_SPAN_SCAN` |
 | `sql-ddl` | `COMMAND_ASK_SCAN` |
 | `sql-delete-no-where` | `COMMAND_NO_COMMENT` |
 | `rm-protected-path` (×2) | `COMMAND_ASK_SCAN`, `COMMAND_RM_MKTEMP_SCAN` |
@@ -142,7 +144,7 @@ list.
 
 | Reason code | Reads |
 |---|---|
-| `cloud-delete-ask` | `COMMAND_ASK_SCAN` |
+| `cloud-delete-ask` | `COMMAND_ASK_SCAN`, `COMMAND_COMMENT_SPAN_SCAN` |
 | `force-op:all`, `force-op:detached`, `force-op:protected` | `COMMAND_ASK_SCAN` |
 | `ask:<pattern>` (ASK_PATTERNS loop) | `COMMAND_ASK_SCAN` |
 | `ask:<systemctl reason>` | `COMMAND_NO_COMMENT` |

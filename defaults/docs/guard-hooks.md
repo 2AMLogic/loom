@@ -1370,6 +1370,42 @@ behaviour rather than a new false positive on prose. The sibling
 the same way by #8217 — see § "Same-command literal declaration" → "An unquoted
 heredoc body is not literal here either" below.
 
+**A `#`-led line of an unquoted heredoc body is not a comment (issue
+#17107).** `mask_comment()` strips `# … EOL` whenever the `#` starts a line or
+follows whitespace, and it had no notion of a heredoc body. But inside an
+*unquoted*-delimiter body a `#` is ordinary text, and the body is still
+expanded: `cat <<EOF` ⏎ `# $( git checkout . )` ⏎ `EOF` runs `git checkout .`
+(measured under bash 5.2.21). The line was stripped out of
+`COMMAND_NO_COMMENT` as a comment, so every ask and deny scan that reads that
+copy — and `COMMAND_ASK_SCAN` cut from it — saw nothing, and the command
+ALLOWED where the bare one asks; `# $( halt )` was not denied, and
+`# $( cp … <main>/pwned.txt )` was not a write target. The stripper now
+carries the heredoc body map the masker uses (same `heredoc_delim_at()`, same
+terminator search, plus the end-of-input body of an unterminated heredoc). On
+a `#`-led line of an unquoted body it keeps exactly the live `$( … )`
+/backtick spans, verbatim and in place, and drops the rest of the line, so a
+span reaches every scan as it does on a body line that does not begin with
+`#` — including the #8035 second pass above — while the line's other words
+stay invisible: a `# cd /tmp` or `# NAME=value` there is never followed by
+the cwd / variable trackers, and `# git checkout .` with no substitution
+stays out of every scan. One reader needs more: the segment-parsed lifecycle
+scan keys on a segment's command word and `$(` is not a segment boundary, so
+it is handed the inner text of those spans as a text of their own
+(`COMMAND_COMMENT_SPAN_SCAN`), and `# $( halt )` denies with the reason the
+bare command gets. A substitution that opens on the `#`-led line and closes
+on a later body line is read on across the lines, as bash reads it.
+Everything else is unchanged: a **quoted**-delimiter body is inert and its
+`#` lines are still stripped, a comment outside any heredoc is still
+stripped, and a command with no unquoted `<<DELIM` opener never takes the
+heredoc-aware path at all. Two limits, both stated rather than claimed away.
+The kept span is read with the blindness every heredoc-body scan here has —
+quote-blind, backslash-honouring, every `)` counted — so a `case` pattern `)`
+inside it ends the kept span early and the rest of that line stays dropped
+as it was before. And the non-`#` spelling of the lifecycle shape,
+`$( halt )` on a body line without the `#`, and the same command at the top
+level (`echo $( halt )`), keep their verdict until #17106: that is a gap in
+the segment-parsed sites themselves, not in the comment stripper.
+
 **A double-quoted command substitution is not quoted data (issue #16823).**
 `"$( cmd )"` runs `cmd` exactly as `$( cmd )` does — the double quotes only
 join the captured output into one word — but the write-target scan read it

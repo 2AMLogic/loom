@@ -156,6 +156,234 @@ rm -rf "$WT8035_REPO"
 
 echo ""
 
+echo -e "${YELLOW}--- A \`#\`-led line of an UNQUOTED heredoc body is not a comment (#17107) ---${NC}"
+# =========================================================================
+# #17107 — mask_comment() stripped `# … EOL` with no notion of a heredoc body
+# =========================================================================
+#
+# In an UNQUOTED-delimiter heredoc body a `#` is ordinary text, and the body is
+# still expanded: `cat <<EOF` + `# $( git checkout . )` + `EOF` runs
+# `git checkout .` (measured under bash 5.2.21, with a marker-writing command in
+# its place). mask_comment() stripped that line out of COMMAND_NO_COMMENT as a
+# comment, so every ask and deny scan downstream read a copy without it and the
+# command ALLOWED where the bare one asks.
+#
+# The comment stripper now carries the heredoc body map the masker uses. On a
+# `#`-led line of an unquoted body it keeps exactly the live `$( … )`/backtick
+# spans and drops the rest of the line, so:
+#   * a span reaches every scan that reads COMMAND_NO_COMMENT /
+#     COMMAND_ASK_SCAN exactly as it does on a body line that does not begin
+#     with `#`;
+#   * inert text (`# note`, `# git checkout .` with no substitution) stays out
+#     of every scan, a quoted body stays inert, and a real comment outside any
+#     heredoc is still stripped;
+#   * the cwd / variable trackers never see a `#`-led line's own words, so they
+#     do not start following an inert `cd` / `NAME=value` there;
+#   * the segment-parsed lifecycle scan, which keys on a segment's command word
+#     and so cannot see through `$(`, is handed the inner text of those spans
+#     as a text of its own.
+#
+# NOTHING IN THIS BLOCK EXECUTES. Every command is a STRING handed to the guard
+# as JSON; the `$(` / backtick openers are escaped or single-quoted here so
+# this file contains no live substitution of them.
+WT17107_REPO=$(make_wt_repo_linked)
+WT17107_DIR="$WT17107_REPO/.loom/worktrees/issue-1"
+
+# hd17107 <terminator> <line>... -> the lines joined with newlines and closed
+# by <terminator> (no trailing newline): one heredoc command text.
+hd17107() { local _t="$1"; shift; printf '%s\n' "$@"; printf '%s' "$_t"; }
+# ere17107 <text> -> <text> with every ERE metacharacter escaped (pure bash:
+# the suite must run under macOS bash 3.2 as well)
+ere17107() {
+    local _s="$1" _m='[][.*^$()+?{}|\]' _out="" _i _c
+    for ((_i = 0; _i < ${#_s}; _i++)); do
+        _c=${_s:_i:1}
+        if [[ "$_m" == *"$_c"* ]]; then _out+="\\$_c"; else _out+="$_c"; fi
+    done
+    printf '%s' "$_out"
+}
+# run17107 <command-text> [cwd] -> "<decision|allow>|<first reason line>",
+# guard cwd and LOOM_WORKTREE_PATH = [cwd] (default: the linked worktree).
+# An allow prints nothing at all, so empty guard output reads as "allow".
+run17107() {
+    local out dec="allow" reason=""
+    out=$(run_guard_in_worktree "$1" "${2:-$WT17107_DIR}") || true
+    if [[ -n "$out" ]]; then
+        dec=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)
+        reason=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null | head -1)
+    fi
+    printf '%s|%s' "$dec" "$reason"
+}
+# verdict17107 <allow|ask|deny> <description> <command-text> [cwd]
+verdict17107() {
+    local want="$1" got
+    TOTAL=$((TOTAL + 1))
+    got=$(run17107 "$3" "${4:-$WT17107_DIR}")
+    if [[ "${got%%|*}" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $2"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $2"
+        echo -e "       Command: $3"
+        echo -e "       Expected: $want"
+        echo -e "       Got: $got"
+    fi
+}
+# reason17107 <allow|ask|deny> <ERE the reason must match> <description> <command-text> [cwd]
+reason17107() {
+    local want="$1" pat="$2" got
+    TOTAL=$((TOTAL + 1))
+    got=$(run17107 "$4" "${5:-$WT17107_DIR}")
+    if [[ "${got%%|*}" == "$want" ]] && printf '%s' "${got#*|}" | grep -qE "$pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $3"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $3"
+        echo -e "       Command: $4"
+        echo -e "       Expected: $want with reason matching /$pat/"
+        echo -e "       Got: $got"
+    fi
+}
+# same_reason17107 <ask|deny> <description> <command-text> <bare command> [cwd]
+# -- the command must get <decision> with EXACTLY the reason the bare command
+# gets (both reasons are single lines here).
+same_reason17107() {
+    local want="$1" got bare
+    TOTAL=$((TOTAL + 1))
+    got=$(run17107 "$3" "${5:-$WT17107_DIR}")
+    bare=$(run17107 "$4" "${5:-$WT17107_DIR}")
+    if [[ "${got%%|*}" == "$want" && "${got#*|}" == "${bare#*|}" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $2"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $2"
+        echo -e "       Command: $3"
+        echo -e "       Expected: $want with the bare command's reason: ${bare#*|}"
+        echo -e "       Got: $got"
+    fi
+}
+# equiv17107 <span-text> -- '# <span>' on an unquoted body line must get the
+# verdict the same <span> gets on a body line that does not begin with `#`:
+# the stripper leaves the span in place and removes only the text around it.
+equiv17107() {
+    local want got
+    TOTAL=$((TOTAL + 1))
+    want=$(run17107 "$(hd17107 EOF 'cat <<EOF' "$1")")
+    got=$(run17107 "$(hd17107 EOF 'cat <<EOF' "# $1")")
+    if [[ "${got%%|*}" == "${want%%|*}" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: scanned as its non-\`#\` control (${want%%|*}): $1"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: scanned as its non-\`#\` control: $1"
+        echo -e "       Control '$1': $want"
+        echo -e "       '# $1': $got"
+    fi
+}
+# The write-confinement denies below name the main checkout in their reason.
+WT17107_MAIN_RE="resolves to the main repository checkout \\('$(ere17107 "$WT17107_REPO")'\\)"
+
+# --- AC1: the reproduction asks, with the reason the bare command gets ------
+reason17107 ask '^Command requires confirmation: ' \
+    "ask (#17107): '# \$( git checkout . )' on an UNQUOTED body line asks like the bare command (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( git checkout . )')"
+verdict17107 ask "ask (#17107): the same with the \`#\` indented (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '  # $( git checkout . )')"
+verdict17107 ask "ask (#17107): the same with text before the \`#\` — 'x # \$( … )' (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' 'x # $( git checkout . )')"
+verdict17107 ask "ask (#17107): '# \$( git clean -fd )' asks (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( git clean -fd )')"
+verdict17107 ask "ask (#17107): '# \$( git restore . )' asks (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( git restore . )')"
+verdict17107 ask "ask (#17107): the backtick spelling '# \`git checkout .\`' asks (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# `git checkout .`')"
+verdict17107 ask "ask (#17107): a substitution that opens on the \`#\`-led line and closes on the next body line asks (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( git checkout .' ')')"
+verdict17107 ask "ask (#17107): a tab-indented \`#\`-led line in a <<-'EOF' body asks (was allow)" \
+    "$(hd17107 EOF 'cat <<-EOF' $'\t# $( git checkout . )')"
+verdict17107 ask "ask (#17107): an UNTERMINATED heredoc (bash delimits it by end of input) asks (was allow)" \
+    "$(hd17107 '' 'cat <<EOF' '# $( git checkout . )')"
+verdict17107 ask "ask (#17107): '# \$( git stash pop )' with cwd = the main checkout asks (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( git stash pop )')" "$WT17107_REPO"
+
+# --- AC2: the segment-parsed lifecycle deny sees the span -------------------
+same_reason17107 deny "deny (#17107): '# \$( halt )' denies with the reason the bare command gets (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( halt )')" "halt"
+same_reason17107 deny "deny (#17107): '# \$( sudo shutdown now )' denies with the reason 'sudo shutdown now' gets (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( sudo shutdown now )')" "sudo shutdown now"
+same_reason17107 deny "deny (#17107): a lifecycle command that follows another command in the span denies with the reason 'cd /tmp; halt' gets" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( cd /tmp; halt )')" "cd /tmp; halt"
+verdict17107 ask "ask (#17107): the same scan's cloud branch — '# \$( az group delete -n x )' asks like the bare command (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( az group delete -n x )')"
+verdict17107 allow "allow (#17107 control): '# \$( echo halt )' is not a lifecycle command (halt is an argument) and allows" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( echo halt )')"
+
+# --- deny tier: the kept span reaches the #8035 write-confinement second pass
+reason17107 deny "$WT17107_MAIN_RE" \
+    "deny (#17107): a cp into the main checkout inside '# \$( … )' denies with the target named (was allow)" \
+    "$(hd17107 EOF 'cat <<EOF' "# \$( cp /tmp/loom-17107-src.txt \"$WT17107_REPO/pwned.txt\" )")"
+
+# --- AC3: a `#`-led body line with no substitution stays out of every scan --
+verdict17107 allow "allow (#17107): a QUOTED <<'EOF' body keeps '# \$( git checkout . )' inert" \
+    "$(hd17107 EOF "cat <<'EOF'" '# $( git checkout . )')"
+verdict17107 allow "allow (#17107): a QUOTED <<\"EOF\" body keeps it inert too" \
+    "$(hd17107 EOF 'cat <<"EOF"' '# $( git checkout . )')"
+verdict17107 allow "allow (#17107): '# note' in a quoted body stays inert" \
+    "$(hd17107 EOF "cat <<'EOF'" '# note')"
+verdict17107 allow "allow (#17107): an unquoted body's '# git checkout .' carries no substitution and stays inert" \
+    "$(hd17107 EOF 'cat <<EOF' '# git checkout .')"
+verdict17107 allow "allow (#17107): an unquoted body's '# halt' carries no substitution and stays inert" \
+    "$(hd17107 EOF 'cat <<EOF' '# halt')"
+verdict17107 allow "allow (#17107): a backslash-escaped '\\\$( git checkout . )' on a \`#\`-led line is literal text" \
+    "$(hd17107 EOF 'cat <<EOF' '# \$( git checkout . )')"
+verdict17107 allow "allow (#17107): a harmless '# \$( date )' span adds no decision" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( date )')"
+verdict17107 allow "allow (#17107): a comment AFTER the heredoc is still stripped" \
+    "$(hd17107 EOF 'cat <<EOF' 'body')"$'\n'"# git checkout ."
+verdict17107 allow "allow (#17107): a comment BEFORE the opener is still stripped" \
+    "# git checkout ."$'\n'"$(hd17107 EOF 'cat <<EOF' 'body')"
+verdict17107 allow "allow (#17107): a trailing comment outside any heredoc is still stripped" \
+    "echo hi # git checkout ."
+verdict17107 allow "allow (#17107): a comment carrying a live-looking span OUTSIDE any heredoc is still stripped — it is a real comment" \
+    "echo hi # \$( git checkout . )"
+
+# --- AC4: the cwd and variable trackers do not follow a `#`-led body line ---
+# The issue's control, in the style of #17089's third criterion: real bash
+# writes <main>/pwned.txt (the `# cd /tmp` is body text), so the relative
+# target is judged from the worktree and DENIES with that target named. A
+# tracker that followed the inert cd would judge it from /tmp and ALLOW.
+reason17107 deny "$WT17107_MAIN_RE" \
+    "deny (#17107): '# cd /tmp' on an unquoted body line is not followed — the cp after the heredoc denies with the target named" \
+    "$(hd17107 EOF 'cat <<EOF' '# cd /tmp')"$'\n'"cp /tmp/loom-17107-src.txt ../../../pwned.txt"
+# The same holds when the `#`-led line also carries a live span: only
+# `$( date )` survives the strip, and the tracker then judges the cp exactly
+# as it does for the body line `$( date )` alone (a live span as a segment of
+# its own leaves the cwd unresolved, which fails closed).
+same_reason17107 deny "deny (#17107): not followed either when the same \`#\`-led line also carries a live span ('# cd /tmp \$( date )') — judged as the body line '\$( date )' alone" \
+    "$(hd17107 EOF 'cat <<EOF' '# cd /tmp $( date )')"$'\n'"cp /tmp/loom-17107-src.txt ../../../pwned.txt" \
+    "$(hd17107 EOF 'cat <<EOF' '$( date )')"$'\n'"cp /tmp/loom-17107-src.txt ../../../pwned.txt"
+# The variable tracker's analogue: `# OUT=/tmp/x` is body text, so `$OUT`
+# stays unresolved and the write fails closed as an unexpanded variable.
+# Record the `#`-led line, and the same target resolves from /tmp/x to
+# /pwned.txt — outside the repo — and the write is ALLOWED.
+reason17107 deny "unexpanded shell variable" \
+    "deny (#17107): '# OUT=/tmp/x' on an unquoted body line is not recorded as an assignment (the cp after it fails closed)" \
+    "$(hd17107 EOF 'cat <<EOF' '# OUT=/tmp/x')"$'\n'"cp /tmp/loom-17107-src.txt \"\$OUT/../../../pwned.txt\""
+verdict17107 deny "deny (#17107 control): a cd INSIDE the span runs in a subshell and does not move the later cp, which denies" \
+    "$(hd17107 EOF 'cat <<EOF' '# $( cd /tmp )')"$'\n'"cp /tmp/loom-17107-src.txt ../../../pwned.txt"
+
+# --- The kept span is scanned exactly as the same span on a line without `#` -
+# Includes spans whose non-`#` control allows today (a force op inside a
+# substitution is invisible to the segment-parsed force-op scan, #17089): the
+# property pinned here is equality with the control, not either verdict. The
+# one deliberate exception is a lifecycle command (AC2 above): its scan is
+# handed the `#`-led span's inner text here, while the non-`#` control's is
+# #17106's.
+for s17107 in '$( git checkout . )' '$( git clean -fd )' '$( git restore . )' '`git checkout .`' \
+              '$( git stash pop )' '$( git reset --hard )' \
+              '$( git push --force origin feature/issue-1 )' '$( echo hi )'; do
+    equiv17107 "$s17107"
+done
+
+rm -rf "$WT17107_REPO"
+
+echo ""
+
 echo -e "${YELLOW}--- Direct file-write heredocs vs. the catastrophic scan (#9870) ---${NC}"
 # =========================================================================
 # #9870 — `cat > file <<'EOF' ... EOF` whose body only MENTIONS a
