@@ -268,28 +268,53 @@ fn group_check_without_a_workflow_run_trigger_needs_no_gate() {
 }
 
 #[test]
-fn shipped_group_check_template_pins_permissions_and_recheck_trigger() {
-    let template =
-        include_str!("../../../defaults/optional/github-workflows/merge-group-check.yml");
-    // Uncommented lines only, so the explanatory comments cannot satisfy a pin.
-    let live: Vec<&str> = template
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#'))
-        .collect();
-    for needed in [
-        "statuses: write",
-        "pull-requests: read",
-        "checks: read",
-        "contents: read",
-        "workflow_run:",
-        "types: [completed]",
-        "branches: ['gh-readonly-queue/**']",
-        // `.loom/` comes from the protected branch, not the commit being judged.
-        "ref: refs/heads/main",
-        "persist-credentials: false",
+fn shipped_group_check_workflows_hold_no_authority_to_publish() {
+    // Both shipped copies: the optional template and this repository's
+    // installed one. Uncommented lines only, so an explanatory comment cannot
+    // fail (or satisfy) a pin.
+    for (label, text) in [
+        (
+            "template",
+            include_str!("../../../defaults/optional/github-workflows/merge-group-check.yml"),
+        ),
+        ("installed", include_str!("../../../.github/workflows/merge-group-check.yml")),
     ] {
-        assert!(live.contains(&needed), "template lost `{needed}`");
+        let live: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        let joined = live.join("\n");
+        for forbidden in [
+            "statuses: write",
+            "forge merge-queue group-check",
+            "statuses:",
+        ] {
+            assert!(!joined.contains(forbidden), "{label} copy still carries `{forbidden}`");
+        }
+        assert!(
+            live.contains(&"permissions: {}"),
+            "{label} copy must disable every workflow permission"
+        );
+        // No `merge_group` trigger: nothing runs for a group, so no check run
+        // named like the context appears beside the real status.
+        assert!(
+            !live.iter().any(|l| l.starts_with("merge_group:")),
+            "{label} copy must not trigger on merge_group"
+        );
+        let w = wf("merge-group-check.yml", text);
+        let perms = w.permissions.as_deref().unwrap_or_default();
+        assert!(
+            !perms.contains("statuses") && !perms.contains("write"),
+            "{label} copy: workflow permissions `{perms}`"
+        );
+        assert!(
+            w.jobs
+                .iter()
+                .all(|j| j.permissions.is_none() && w.trigger("merge_group").is_none()),
+            "{label} copy: a job-level permission or merge_group trigger is back"
+        );
+        assert!(super::authorization_status::producer(std::slice::from_ref(&w)).is_none());
     }
 }
 
@@ -484,7 +509,20 @@ fn org_facts(rules: Vec<Rule>) -> RepoFacts {
         writer_statuses: None,
         status_route: None,
         status_command_error: None,
+        writer_app_id: None,
     }
+}
+
+fn facts_with_authorization(mut rules: Vec<Rule>) -> RepoFacts {
+    let mut auth = required_rule(&[]);
+    auth.parameters = Some(json!({"required_status_checks": [{
+        "context": crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT,
+        "integration_id": 42
+    }]}));
+    rules.push(auth);
+    let mut facts = org_facts(rules);
+    facts.writer_app_id = Some("42".into());
+    facts
 }
 
 fn mq_rule() -> Rule {
@@ -516,29 +554,36 @@ mod authorization_status;
 
 #[test]
 fn eligible_when_every_prerequisite_holds() {
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate", "Tests (1/2)"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate", "Tests (1/2)"])]);
     let e = evaluate(&facts, &[qualified()], &[]);
     assert!(e.eligible, "{:#?}", e.failures);
-    assert_eq!(e.required_checks, vec!["Gate", "Tests (1/2)"]);
+    assert_eq!(
+        e.required_checks,
+        vec![
+            "Gate",
+            "Tests (1/2)",
+            crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT
+        ]
+    );
     assert!(e.merge_queue.is_some());
 }
 
 #[test]
 fn user_owned_repository_is_rejected() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.owner_type = Some("User".into());
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::OwnerNotOrganization]);
 }
 
 #[test]
 fn missing_queue_rule_is_rejected() {
-    let facts = org_facts(vec![required_rule(&["Gate"])]);
+    let facts = facts_with_authorization(vec![required_rule(&["Gate"])]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::NoMergeQueueRule]);
 }
 
 #[test]
 fn unknown_permission_and_unreadable_rules_are_rejected() {
-    let mut facts = org_facts(vec![]);
+    let mut facts = facts_with_authorization(vec![]);
     facts.can_push = None;
     facts.rules = None;
     facts.owner_type = None;
@@ -557,16 +602,16 @@ fn unknown_permission_and_unreadable_rules_are_rejected() {
 
 #[test]
 fn missing_and_skipped_required_suites_are_rejected() {
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate", "Nope"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate", "Nope"])]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::MissingRequiredSuite]);
 
     let pr_only = wf("ci.yml", include_str!("fixtures/pr_only.yml"));
-    let facts = org_facts(vec![mq_rule(), required_rule(&["PR Gate"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["PR Gate"])]);
     let got = prereqs(&facts, std::slice::from_ref(&pr_only));
     assert!(got.contains(&Prereq::RequiredSuiteUncovered), "{got:?}");
     assert!(got.contains(&Prereq::WorkflowNotQualified), "{got:?}");
 
-    let facts = org_facts(vec![mq_rule()]);
+    let facts = facts_with_authorization(vec![mq_rule()]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::NoRequiredChecks]);
 }
 
@@ -582,6 +627,7 @@ fn this_repository_shape_is_ineligible() {
         writer_statuses: None,
         status_route: None,
         status_command_error: None,
+        writer_app_id: None,
     };
     let got = prereqs(&facts, &[]);
     assert!(got.contains(&Prereq::OwnerNotOrganization));
@@ -641,7 +687,7 @@ fn probe_makes_only_get_reads_and_maps_facts() {
     assert_eq!(facts.branch.as_deref(), Some("main"));
     assert_eq!(facts.can_push, Some(true));
     assert_eq!(facts.rules.as_ref().unwrap().len(), 2);
-    assert!(evaluate(&facts, &[qualified()], &[]).eligible);
+    assert_eq!(prereqs(&facts, &[qualified()]), [Prereq::AuthorizationSourceUnbound]);
 }
 
 #[test]
@@ -690,7 +736,7 @@ fn probe_failures_fail_closed_with_zero_mutations() {
 fn evaluate_is_pure() {
     // `evaluate` takes no forge handle at all; this pins that it stays a pure
     // function of its inputs (same facts in, same verdict out).
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     let a = serde_json::to_value(evaluate(&facts, &[qualified()], &[])).unwrap();
     let b = serde_json::to_value(evaluate(&facts, &[qualified()], &[])).unwrap();
     assert_eq!(a, b);
@@ -698,7 +744,7 @@ fn evaluate_is_pure() {
 
 #[test]
 fn writer_app_with_statuses_read_is_not_eligible() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.writer_statuses = Some("read".into());
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::WriterCannotPostStatuses]);
     assert_eq!(Prereq::WriterCannotPostStatuses.as_str(), "WRITER_CANNOT_POST_STATUSES");
@@ -708,7 +754,7 @@ fn writer_app_with_statuses_read_is_not_eligible() {
 
 #[test]
 fn status_command_route_replaces_the_writer_permission_prerequisite() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.writer_statuses = Some("read".into());
     facts.status_route = Some("statusCommand".into());
     assert!(prereqs(&facts, &[qualified()]).is_empty(), "writer permission is moot");
@@ -733,6 +779,39 @@ fn installation_permissions_fixture_decides_the_statuses_level() {
     assert_eq!(installation_statuses(&body, "11", None).as_deref(), Some("write"));
     assert_eq!(installation_statuses(&body, "99", None), None, "not listed: unknown");
     assert_eq!(installation_statuses(&json!({"message": "x"}), "42", None), None);
+}
+
+#[test]
+fn writer_app_id_follows_the_per_owner_writer_then_the_default() {
+    use super::eligibility::writer_app_id;
+    use crate::forge_identity::{from_config, Roster};
+    assert_eq!(writer_app_id(&Roster::default(), "acme"), None);
+    let key = "/tmp/none.pem";
+    let single = from_config(
+        &json!({"forge": {"githubApp": {"appId": "424242", "privateKeyPath": key}}}),
+        None,
+        &[],
+    );
+    assert_eq!(writer_app_id(&single, "acme").as_deref(), Some("424242"));
+    assert_eq!(
+        writer_app_id(&single, "ACME").as_deref(),
+        Some("424242"),
+        "owner is case-insensitive"
+    );
+    // `writers[]` entries write for the owners they list (#12446); every other
+    // owner keeps the default writer.
+    let per_owner = from_config(
+        &json!({"forge": {
+            "githubApp": {"appId": "424242", "privateKeyPath": key},
+            "identities": {"writers": [
+                {"appId": 99, "privateKeyPath": key, "owners": ["gizmo"]}
+            ]}
+        }}),
+        None,
+        &[],
+    );
+    assert_eq!(writer_app_id(&per_owner, "gizmo").as_deref(), Some("99"));
+    assert_eq!(writer_app_id(&per_owner, "acme").as_deref(), Some("424242"));
 }
 
 /// Static shape of the `changes` job's fail-open Detect Changes (#13969):
