@@ -142,6 +142,17 @@ done
 check_cwd 'unset</dev/null HOME; cd' "$unknown"
 check_cwd 'unset -v</dev/null HOME; cd' "$unknown"
 check_cwd 'unset HOME </dev/null; cd' "$unknown"
+check_cwd 'builtin unset HOME; cd' "$unknown"
+check_cwd 'command unset HOME; cd' "$unknown"
+check_cwd 'time unset HOME; cd' "$unknown"
+check_cwd "eval 'unset HOME'; cd" "$unknown"
+check_cwd 'eval unset HOME; cd' "$unknown"
+check_cwd 'C=unset; $C HOME; cd' "$unknown"
+check_cwd 'printf -v HOME /root; cd' "$unknown"
+check_cwd 'if true; then unset HOME; fi; cd' "$unknown"
+check_cwd 'f() { unset HOME; }; f; cd' "$unknown"
+# A $HOME READ is not a rebinding: the cd still lands in the fixture home.
+check_cwd 'echo $HOME; cd' "$fixture_home"
 # A HOME assignment behind a leading redirection is performed by bash too.
 check_cwd '>/dev/null HOME=@FX@/saved; cd' "$unknown"
 check_cwd '2>/dev/null HOME=/tmp; cd' "$unknown"

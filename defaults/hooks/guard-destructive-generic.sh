@@ -3138,7 +3138,17 @@ function scope_command_home(seg,   off, words, n, j, r, s, m, w, skipped, rest, 
         varmap["HOME"] = "$"
         return
     }
-    if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !(index(seg, "HOME=") || index(seg, "HOME+="))) return
+    if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !(index(seg, "HOME=") || index(seg, "HOME+="))) {
+        # Fail closed (#16990): no recognizer above claimed this segment, but
+        # the only way to rebind HOME is to NAME it (builtin/command/time/eval
+        # unset, $C unset, printf -v, a compound or function body). A bare
+        # HOME word that is not a $HOME / ${HOME} read leaves it UNPROVEN.
+        # Declarations (export/declare/typeset/readonly/local HOME=...) are
+        # tracked by the ordinary variable map, so they are not claimed here.
+        if (seg !~ /^(export|declare|typeset|readonly|local)[ \t]/ &&
+            match(seg, /(^|[^A-Za-z0-9_${])HOME([^A-Za-z0-9_]|$)/)) varmap["HOME"] = "$"
+        return
+    }
     off = skip_assign_words(seg)
     if (!CDW_HOME_PREFIX || off > length(seg)) return
     n = split(mask_ws(substr(seg, off)), words, /[ \t]+/)
