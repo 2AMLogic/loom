@@ -3042,6 +3042,142 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #17080: a cd / pushd with a SECOND OPERAND fails in bash (`too many
+# arguments`) and leaves the cwd where it was, but the cwd tracker applied the
+# first operand anyway.
+#
+# `cd` and `pushd` take one directory operand. bash 5.2.21 answers `cd: too
+# many arguments` / `pushd: too many arguments` to every row marked DENY or
+# ALLOW below and does not change directory, while the redirection of the
+# same command is still performed. The tracker read the directory from
+# `CT[CDW_IDX + 1]` / `toks[2]` and never looked at the words after it: from
+# the main checkout `cd /tmp/x y; echo pwned > README.md` was judged against
+# /tmp/x and ALLOWED a write that lands in the checkout; from the worktree
+# `cd MAIN y; echo ok > src/f.txt` DENIED a write that lands in the worktree.
+# A redirection on the cd (`2>/dev/null`) is not an operand: those controls
+# must keep their verdicts. Read back under bash 5.2.21 and probed on
+# origin/main @ 293f62def: of the sixteen non-control rows that deny after
+# the fix, twelve ALLOWED there, two denied by a wrong cwd (`cd -L /tmp/x y`
+# named `<MAIN>-L/README.md`, `cd -- /tmp/x extra` `<MAIN>--/README.md`) and
+# two for another reason (an unresolved variable, a tracked MAIN); the four
+# rows that allow after the fix DENIED there; every control kept its verdict.
+_C17080_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C17080_TMP="/tmp/loom-test-$$-17080"
+
+# 1. From the MAIN checkout: the write lands in the checkout, like the bare
+# write, and the deny names the real target.
+assert_deny "write-confinement (#17080): CWD=main checkout, bare 'echo pwned > README.md' denies (the verdict of the operation alone)" \
+    "echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x y; echo pwned > README.md' -- cd: too many arguments -- denies and names the target" \
+    "cd $_C17080_TMP y; echo pwned > README.md" \
+    "write to '$_C17080_MAIN_RE/README\\.md' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x /tmp/y; echo pwned > README.md' -- two directories -- denies and names the target" \
+    "cd $_C17080_TMP $_C17080_TMP-2; echo pwned > README.md" \
+    "write to '$_C17080_MAIN_RE/README\\.md' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x extra 2>/dev/null; echo pwned > README.md' -- the redirect hides the error, not the operand -- denies" \
+    "cd $_C17080_TMP extra 2>/dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=main checkout, 'pushd /tmp/x extra >/dev/null; echo pwned > README.md' -- pushd: too many arguments -- denies" \
+    "pushd $_C17080_TMP extra >/dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+# <BS> in a description is one backslash: the harness prints through `echo -e`.
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x <BS>; echo pwned > README.md' -- one command, the escaped ';' is a fourth operand -- denies" \
+    "cd $_C17080_TMP \\; echo pwned > README.md" "$WT_REPO_LINKED"
+
+# 2. What counts as a second operand to bash: any word after the directory.
+# Options are read before the operand only, so a `-L` after it is one.
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x -L; echo pwned > README.md' -- an option word after the operand is a second operand -- denies" \
+    "cd $_C17080_TMP -L; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x --; echo pwned > README.md' -- '--' after the operand is a second operand -- denies" \
+    "cd $_C17080_TMP --; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x \"\"; echo pwned > README.md' -- an empty word is an operand -- denies" \
+    "cd $_C17080_TMP \"\"; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17080): CWD=main checkout, 'cd -L /tmp/x y; echo pwned > README.md' -- option, operand, second operand -- denies naming '<MAIN>/README.md'" \
+    "cd -L $_C17080_TMP y; echo pwned > README.md" \
+    "write to '$_C17080_MAIN_RE/README\\.md' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17080): CWD=main checkout, 'cd -- /tmp/x extra; echo pwned > README.md' -- denies naming '<MAIN>/README.md', no longer '<MAIN>--/README.md' by accident" \
+    "cd -- $_C17080_TMP extra; echo pwned > README.md" \
+    "write to '$_C17080_MAIN_RE/README\\.md' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x 2 > /dev/null; echo pwned > README.md' -- a bare '2' is an operand, only the '>' is a redirect -- denies" \
+    "cd $_C17080_TMP 2 > /dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17080): CWD=main checkout, a quoted second operand ('cd /tmp/x \"/tmp/y\"; echo pwned > README.md') denies and names the target" \
+    "cd $_C17080_TMP \"$_C17080_TMP-2\"; echo pwned > README.md" \
+    "write to '$_C17080_MAIN_RE/README\\.md' resolves to the main repository checkout" "$WT_REPO_LINKED"
+
+# 3. From the WORKTREE: the cd does not run, the write lands in the worktree,
+# exactly like the bare write.
+assert_allow "write-confinement (#17080): CWD=linked worktree, bare 'echo ok > src/f.txt' allows (the verdict of the operation alone)" \
+    "echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17080): CWD=linked worktree, 'cd MAIN y; echo ok > src/f.txt' -- cd: too many arguments -- allows" \
+    "cd $WT_REPO_LINKED y; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17080): CWD=linked worktree, 'cd MAIN extra 2>/dev/null; echo ok > src/f.txt' allows" \
+    "cd $WT_REPO_LINKED extra 2>/dev/null; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17080): CWD=linked worktree, 'pushd MAIN extra >/dev/null; echo ok > src/f.txt' -- pushd: too many arguments, stack untouched -- allows" \
+    "pushd $WT_REPO_LINKED extra >/dev/null; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17080): CWD=linked worktree, 'pushd MAIN extra >/dev/null; echo ok > src/f.txt; popd >/dev/null; echo ok > src/g.txt' -- the failed pushd left nothing to pop -- allows" \
+    "pushd $WT_REPO_LINKED extra >/dev/null; echo ok > src/f.txt; popd >/dev/null; echo ok > src/g.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17080 control): CWD=linked worktree, 'cd MAIN; echo ok > src/f.txt' -- a real cd -- still denies and names the target" \
+    "cd $WT_REPO_LINKED; echo ok > src/f.txt" \
+    "write to '$_C17080_MAIN_RE/src/f\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17080 control): CWD=linked worktree, 'cd MAIN 2>/dev/null; echo ok > src/f.txt' -- a redirect is not an operand, the cd runs -- still denies" \
+    "cd $WT_REPO_LINKED 2>/dev/null; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17080 control): CWD=linked worktree, 'pushd MAIN >/dev/null; echo ok > src/f.txt' -- one operand -- still denies" \
+    "pushd $WT_REPO_LINKED >/dev/null; echo ok > src/f.txt" "$WT_LINKED_DIR"
+
+# 4. Controls: every redirection spelling on an ordinary cd keeps allowing,
+# and the operators after the operand are judged in the cwd the cd starts in.
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x && echo pwned > README.md' allows" \
+    "cd $_C17080_TMP && echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x; echo pwned > README.md' allows" \
+    "cd $_C17080_TMP; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x 2>/dev/null; echo pwned > README.md' -- attached redirect -- allows" \
+    "cd $_C17080_TMP 2>/dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x 2> /dev/null; echo pwned > README.md' -- bare operator, spaced operand -- allows" \
+    "cd $_C17080_TMP 2> /dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x > /dev/null; echo pwned > README.md' allows" \
+    "cd $_C17080_TMP > /dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x >/dev/null; echo pwned > README.md' allows" \
+    "cd $_C17080_TMP >/dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x < /dev/null; echo pwned > README.md' -- stdin redirect -- allows" \
+    "cd $_C17080_TMP < /dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x 2>&1; echo pwned > README.md' -- the dup qsplit cuts at -- allows" \
+    "cd $_C17080_TMP 2>&1; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x &> /dev/null; echo pwned > README.md' allows" \
+    "cd $_C17080_TMP &> /dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x <<< here; echo pwned > README.md' -- herestring -- allows" \
+    "cd $_C17080_TMP <<< here; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'D=/tmp/x; cd \"\$D\" 2>/dev/null; echo pwned > README.md' -- same-command variable and redirect -- allows" \
+    "D=$_C17080_TMP; cd \"\$D\" 2>/dev/null; echo pwned > README.md" "$WT_REPO_LINKED"
+# The command's own redirections open where the cd starts, redirected or not.
+assert_deny_reason_matches "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x y > README.md' -- the redirect of the failing cd writes the checkout -- denies and names the target" \
+    "cd $_C17080_TMP y > README.md" \
+    "write to '$_C17080_MAIN_RE/README\\.md' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17080 control): CWD=main checkout, 'pushd /tmp/x extra >README.md' -- the redirect of the failing pushd writes the checkout -- denies and names the target" \
+    "pushd $_C17080_TMP extra >README.md" \
+    "write to '$_C17080_MAIN_RE/README\\.md' resolves to the main repository checkout" "$WT_REPO_LINKED"
+# A comment is stripped before the trackers read the words: the cd is real.
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x # comment' then a relative write on the next line allows" \
+    "cd $_C17080_TMP # comment
+echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17080 control): CWD=linked worktree, 'cd MAIN # comment' then a relative write on the next line still denies" \
+    "cd $WT_REPO_LINKED # comment
+echo ok > src/f.txt" \
+    "write to '$_C17080_MAIN_RE/src/f\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 5. A word after the operand this guard cannot resolve (a variable, a
+# substitution) may vanish or be a second operand: the cwd is unknown for the
+# rest of the command and a relative write fails closed, like repo#600.
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x \"\$EXTRA\"; echo pwned > README.md' -- a quoted word never vanishes, bash reports too many arguments -- denies" \
+    "cd $_C17080_TMP \"\$EXTRA\"; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd /tmp/x \$EXTRA; echo pwned > README.md' -- unassigned variable -- fails closed" \
+    "cd $_C17080_TMP \$EXTRA; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=main checkout, 'cd \$OPTS /tmp/x y; echo pwned > README.md' -- a word the guard cannot place before two directory words -- fails closed" \
+    "cd \$OPTS $_C17080_TMP y; echo pwned > README.md" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17080): CWD=linked worktree, 'cd MAIN \$EXTRA; echo ok > src/f.txt' -- may run in MAIN -- fails closed" \
+    "cd $WT_REPO_LINKED \$EXTRA; echo ok > src/f.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17080 control): CWD=main checkout, 'cd \"\$DIR\" 2>/dev/null; echo pwned > README.md' -- one variable operand, nothing after it -- keeps its verdict (unresolved variable fails closed, #4921)" \
+    "cd \"\$DIR\" 2>/dev/null; echo pwned > README.md" "unexpanded shell variable" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17080 control): CWD=main checkout, 'cd /tmp/x \$EXTRA; echo pwned > /tmp/loom-test-out.txt' -- an absolute write is judged on its own path -- allows" \
+    "cd $_C17080_TMP \$EXTRA; echo pwned > /tmp/loom-test-$$-17080-abs.txt" "$WT_REPO_LINKED"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

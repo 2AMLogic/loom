@@ -592,6 +592,35 @@ assert_ask_reason_matches "stash-scope (#5372): unbalanced leading single-quote 
 assert_ask_reason_matches "stash-scope (#5372): cd quoted main root then stash pop still asks (hook cwd=worktree)" \
     "cd '$CD_ST_REPO' && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
 
+# --- #17080: a cd with a SECOND OPERAND fails in bash (`too many arguments`)
+# and leaves the cwd where it was. resolve_stash_cwd() read the directory off
+# the word after cd and never looked past it, so the stash commands below
+# resolved against the worktree although they run in the MAIN checkout -- the
+# verdict of each bare command at the top of this file. Read back under bash
+# 5.2.21; probed on origin/main @ 293f62def, where the five ask rows ALLOWED,
+# the from-the-worktree row ASKED, and the two control rows kept their
+# verdicts.
+assert_ask_reason_matches "stash-scope (#17080): 'cd <worktree> y; git stash pop' -- cd: too many arguments, the stash command runs in the MAIN checkout -- asks" \
+    "cd $CD_ST_WT_DIR y; git stash pop" "MAIN checkout" "$CD_ST_REPO"
+assert_ask_reason_matches "stash-scope (#17080): 'cd <worktree> extra 2>/dev/null; git stash pop' -- the redirect hides the error, not the operand -- asks" \
+    "cd $CD_ST_WT_DIR extra 2>/dev/null; git stash pop" "MAIN checkout" "$CD_ST_REPO"
+# <BS> in a description is one backslash: the harness prints through `echo -e`.
+assert_ask_reason_matches "stash-scope (#17080): 'cd <worktree> <BS>; git stash pop' -- one command, bash hands ';' and 'git' to cd -- asks" \
+    "cd $CD_ST_WT_DIR \\; git stash pop" "MAIN checkout" "$CD_ST_REPO"
+assert_ask "stash-scope (#17080): 'cd <worktree> y; git stash drop' asks" \
+    "cd $CD_ST_WT_DIR y; git stash drop" "$CD_ST_REPO"
+assert_ask "stash-scope (#17080): 'cd <worktree> y; git stash clear' asks" \
+    "cd $CD_ST_WT_DIR y; git stash clear" "$CD_ST_REPO"
+# From the worktree the failed cd leaves the stash command in the worktree:
+# the false ask is removed.
+assert_allow "stash-scope (#17080): from the worktree, 'cd MAIN y; git stash pop' runs in the worktree and allows" \
+    "cd $CD_ST_REPO y; git stash pop" "$CD_ST_WT_DIR"
+# Controls: a redirection on the cd is not an operand, so the cd is real.
+assert_allow "stash-scope (#17080 control): 'cd <worktree> 2>/dev/null && git stash pop' -- a redirect is not an operand -- allows" \
+    "cd $CD_ST_WT_DIR 2>/dev/null && git stash pop" "$CD_ST_REPO"
+assert_ask_reason_matches "stash-scope (#17080 control): from the worktree, a real cd into MAIN ('cd MAIN 2>/dev/null && git stash pop') still asks" \
+    "cd $CD_ST_REPO 2>/dev/null && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+
 rm -rf "$CD_ST_REPO"
 
 # Worktree-collision (#4821) consistency: the SAME cd-threaded

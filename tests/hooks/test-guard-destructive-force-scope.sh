@@ -228,6 +228,42 @@ assert_ask "forceScope protected (#5156): cd into an unresolvable directory stil
 assert_ask_env "forceScope protected (#5156): cd-prefixed push naming a protected refspec branch still asks (explicit-refspec path untouched)" \
     "LOOM_DEFAULT_BRANCH=develop" "cd $FORCE_CD_WT && git push --force origin develop" "$FORCE_CD_REPO"
 
+# --- #17080: a cd with a SECOND OPERAND fails in bash (`too many arguments`)
+# and leaves the cwd where it was. parse_force_ops() read the directory off
+# the word after cd and never looked past it, so the force ops below were
+# judged against the worktree although they run in the MAIN checkout. Each
+# row gets the verdict of its operation alone there. Read back under bash
+# 5.2.21; probed on origin/main @ 293f62def, where the four ask rows ALLOWED,
+# the two from-the-worktree rows ASKED, and the control rows kept their
+# verdicts.
+assert_ask_reason_matches "forceScope protected (#17080): 'cd <worktree> y; git reset --hard own branch' -- cd: too many arguments, the reset runs in the MAIN checkout -- asks" \
+    "cd $FORCE_CD_WT y; git reset --hard origin/feature/issue-1" "targets protected branch" "$FORCE_CD_REPO"
+assert_ask_reason_matches "forceScope protected (#17080): 'cd <worktree> y; git push --force' runs in the MAIN checkout and asks" \
+    "cd $FORCE_CD_WT y; git push --force" "targets protected branch" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17080): 'cd <worktree> extra 2>/dev/null; git push --force' -- the redirect hides the error, not the operand -- asks" \
+    "cd $FORCE_CD_WT extra 2>/dev/null; git push --force" "$FORCE_CD_REPO"
+# <BS> in a description is one backslash: the harness prints through `echo -e`.
+assert_ask "forceScope protected (#17080): 'cd <worktree> <BS>; git push --force' -- one command, bash hands ';' and 'git' to cd -- asks" \
+    "cd $FORCE_CD_WT \\; git push --force" "$FORCE_CD_REPO"
+# Same verdict as the operation alone in the main checkout.
+assert_ask "forceScope protected (#17080): 'git reset --hard origin/feature/issue-1' alone asks in the main checkout" \
+    "git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17080): 'git push --force' alone asks in the main checkout" \
+    "git push --force" "$FORCE_CD_REPO"
+# From the worktree the failed cd leaves the force op on the worktree's own
+# branch: the false ask is removed.
+assert_allow "forceScope protected (#17080): from the worktree, 'cd MAIN y; git push --force' runs in the worktree and allows" \
+    "cd $FORCE_CD_REPO y; git push --force" "$FORCE_CD_WT"
+assert_allow "forceScope protected (#17080): from the worktree, 'cd MAIN y; git reset --hard origin/feature/issue-1' runs in the worktree and allows" \
+    "cd $FORCE_CD_REPO y; git reset --hard origin/feature/issue-1" "$FORCE_CD_WT"
+# Controls: a redirection on the cd is not an operand, so the cd is real.
+assert_allow "forceScope protected (#17080 control): 'cd <worktree> 2>/dev/null && git reset --hard own branch' -- a redirect is not an operand -- allows" \
+    "cd $FORCE_CD_WT 2>/dev/null && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#17080 control): 'cd <worktree> 2>/dev/null && git push --force' allows" \
+    "cd $FORCE_CD_WT 2>/dev/null && git push --force" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17080 control): from the worktree, a real cd into MAIN ('cd MAIN && git push --force') still asks" \
+    "cd $FORCE_CD_REPO && git push --force" "$FORCE_CD_WT"
+
 # #5315: the SAME cd-tracking here now tilde/$HOME-expands its argument via
 # expand_cd_arg(). With HOME set to the main repo root, `cd ~/.loom/worktrees/
 # issue-1` must resolve to the worktree exactly like the literal-path control

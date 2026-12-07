@@ -2592,6 +2592,10 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #                    control-flow-insensitive scan cannot follow.
 #         ""         not a directory change.
 #
+# A "cd" changes the directory only if bash accepts the whole argument list:
+# the caller asks cd_extra_operand() (below) whether a SECOND OPERAND makes
+# bash reject the command (#17080).
+#
 # Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
 # `/`, so no consumer can mistake it for a real path, and it is STICKY: a
 # relative cd from it stays unknown, only an absolute (or fresh-root `$NAME`)
@@ -2699,6 +2703,80 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     if (pre) return "unknown"
     CDW_IDX = j
     return "cd"
+}
+# cd_extra_operand(toks, cdw) -- what the words AFTER the cd / pushd word at
+# toks[cdw] mean for the directory change (#17080). `cd` and `pushd` take ONE
+# directory operand; with a second one bash answers `too many arguments` and
+# leaves the cwd (and the directory stack) where they were, while the
+# redirections of the same command are still performed. The trackers read the
+# operand off toks[cdw + 1] and never looked past it, so `cd /tmp/x y; echo
+# pwned > README.md` was judged against /tmp/x although the write lands in
+# the checkout the shell never left, and from a worktree `cd MAIN y; echo ok >
+# src/f.txt` denied a write that lands in the worktree.
+#
+# The walk reads the list the way bash 5.2.21 does (each rule measured):
+#   * a redirection is never an operand: a BARE operator (`>`, `2>`, `<<`,
+#     `&>`) takes the NEXT word as its own, the attached form (`>/dev/null`,
+#     `2>>log`, `<<<word`) carries it, and `>(` / `<(` is a word (a process
+#     substitution). Only the token PATTERN is read, from the RAW word, so a
+#     quoted `>` starts with a quote byte and stays data.
+#   * `)` / `}` close a group: the command ends there.
+#   * options are read before the operand only and are never permuted past
+#     it: a `-x` word (not a lone `-`, which is OLDPWD) is an option up to the
+#     first operand or `--`. After either, EVERY word is an operand --
+#     `cd /tmp/x -L` is `too many arguments` exactly like `cd /tmp/x y`, and
+#     so is an empty word (`cd /tmp/x ""`).
+#   * a word is an operand for sure only when cmdword_static() resolves it:
+#     it is then exactly one word, whatever the shell expands elsewhere. A
+#     word with a runtime expansion may be an option, may vanish (`cd /tmp/x
+#     $(true)` is `cd /tmp/x`) or may be a second operand.
+#   * a word that ENDS in a backslash escapes the first byte of the next one:
+#     the two are ONE word to bash (`cd /tmp/x a\ b`). A word that is ONLY a
+#     backslash and ends the list is the escape of a byte qsplit() cut off
+#     behind it (`cd /tmp/x \; echo pwned > README.md` hands `;`, `echo` and
+#     `pwned` to cd): one more operand.
+#
+# Returns, for a cd word at toks[cdw] (a pushd word is read by the same walk):
+#   0  nothing that keeps the directory change from happening
+#   1  bash rejects the list (a second operand for sure): the cwd stays
+#   2  the list may hold a second operand: the cwd after it is unknown
+# Callers leave the cwd alone on 1 and fail closed on 2. Control-flow
+# insensitive like the rest of the trackers: after `cd /tmp/x y && cmd` bash
+# runs no cmd, and the cwd kept for it is the one it would have had.
+function cd_extra_operand(toks, cdw,    k, last, w, s, t, op, noopt, unproven, region, certain, maybe, rdt, glued) {
+    noopt = 0; unproven = 0; region = 0; certain = 0; maybe = 0; rdt = 0; glued = 0
+    # An output/input operator, optionally behind an fd number or a `{var}`
+    # fd word, in its BARE form ("$" appended) or with its operand glued on.
+    op = "^([{][A-Za-z_][A-Za-z0-9_]*[}])?[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)"
+    last = cdw
+    while ((last + 1) in toks) last++
+    for (k = cdw + 1; k <= last; k++) {
+        w = toks[k]
+        if (w == "") continue
+        if (glued) { glued = 0; continue }
+        glued = 0
+        t = w
+        if (sub(/\\+$/, "", t)) glued = ((length(w) - length(t)) % 2 == 1)
+        if (w == ")" || w == "}") break
+        if (rdt) { rdt = 0; continue }
+        if (w ~ (op "$")) { rdt = 1; continue }
+        if (w ~ (op "[^ \t(]")) continue
+        s = cmdword_static(w)
+        if (CMDW_UNKNOWN) {
+            if (w == "\\" && k == last) { region = 2; certain++; continue }
+            if (region == 0) { region = 1; unproven = 1; continue }
+            maybe++
+            continue
+        }
+        if (region < 2 && !noopt) {
+            if (s == "--" && region == 0) { noopt = 1; continue }
+            if (s ~ /^-./) { if (region == 1) maybe++; continue }
+        }
+        region = 2; certain++
+    }
+    if (certain >= 2) return 1
+    if (maybe > 0 || (unproven && certain == 1)) return 2
+    return 0
 }
 # skip_assign_words(s) -- byte offset of the first word of segment s that is
 # NOT a leading NAME=value assignment. A whitespace split cannot find it: in
@@ -6239,6 +6317,12 @@ parse_force_ops() {
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(mask_ws(seg))
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
+                # #17080: a second operand makes bash reject the cd (`too many
+                # arguments`) and the cwd stays; a word this walk cannot place
+                # makes it unknown.
+                cd_extra = cd_extra_operand(CT, CDW_IDX)
+                if (cd_extra == 1) continue
+                if (cd_extra == 2) { curcwd = UNK; continue }
                 ci = CDW_IDX; cdtok = CT[ci + 1]
                 if (cdtok != "" && cdtok != "-") {
                     cdunq = strip_cd_quoting(cdtok)
@@ -6433,6 +6517,12 @@ resolve_stash_cwd() {
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(wseg)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
+                # #17080: a second operand makes bash reject the cd (`too many
+                # arguments`) and the cwd stays; a word this walk cannot place
+                # makes it unknown.
+                cd_extra = cd_extra_operand(CT, CDW_IDX)
+                if (cd_extra == 1) continue
+                if (cd_extra == 2) { curcwd = UNK; continue }
                 ci = CDW_IDX; cdtok = CT[ci + 1]
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
@@ -12175,6 +12265,23 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                # #17080: a second operand makes bash reject the cd / pushd
+                # (`too many arguments`): the cwd and the stack stay. The
+                # redirections were judged above where the command starts,
+                # because bash performs them anyway. A word the walk cannot
+                # place makes the cwd unknown for the later segments.
+                cd_extra = 0
+                if (cdk == "cd") {
+                    cd_extra = cd_extra_operand(CT, CDW_IDX)
+                } else {
+                    # pushd keeps its literal-word arm: only a directory word
+                    # that is exactly one word and not a stack rotation (`+N`,
+                    # which bash lets ignore what follows it) is read here.
+                    pdword = cmdword_static(toks[2])
+                    if (!CMDW_UNKNOWN && pdword !~ /^[-+][0-9]+$/) cd_extra = cd_extra_operand(toks, 1)
+                }
+                if (cd_extra == 1) continue
+                if (cd_extra == 2) { pend_unknown = 1; continue }
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
