@@ -126,6 +126,14 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     CargoTargetDir(super::cargo_target_dir::CargoTargetDirCommand),
 
+    /// `loom-daemon scratch dir <name>` (#16718): create this session's
+    /// private directory under the session-scratch root, with the ownership
+    /// marker the rm-scope carve-out (#8460) requires, and print its path.
+    ///
+    /// Creates only; removal stays the guard's decision. New logic, not a shell port.
+    #[command(subcommand)]
+    Scratch(super::scratch::ScratchCommand),
+
     /// `worktree.sh`'s WIP-shelving verbs (#8195, slice 2): `snapshot`,
     /// `stash-push`, `stash-pop`. The part of that script whose entire purpose
     /// is not losing somebody's uncommitted work — and whose `stash-push` runs
@@ -439,7 +447,8 @@ pub(crate) enum ScriptPortCommand {
     /// Guard configuration diagnostics (#10434): `guards status` shows each
     /// guard category's effective value and source, hook wiring, a decision-log
     /// summary, and misconfiguration warnings. Read-only; always exits 0.
-    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568).
+    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568);
+    /// `guards verdict` journals the generic guard's ask/deny span (#17177).
     #[command(subcommand)]
     Guards(super::guards_status::GuardsCommand),
 
@@ -575,6 +584,14 @@ pub(crate) enum ScriptPortCommand {
     /// shell-language policy.
     HooksHome(super::hooks_home_cmd::HooksHomeArgs),
 
+    /// Linked install mode (#16399): install this release once per machine
+    /// under `<link-root>/loom/versions/<version>/` and point `stable` /
+    /// `canary` channels at it (`install`, `activate`, `list`, `prune`). The
+    /// consumer side is `loom-daemon init --link`. Not a port: brand-new
+    /// logic, native per the shell-language policy.
+    #[command(subcommand)]
+    LinkedInstall(super::linked_install::LinkedCommand),
+
     /// Print this host's identity (#11530): `fleet.hostId` > `LOOM_HOST_ID` >
     /// the persisted `~/.loom/host-id`, never the hostname. One line on
     /// stdout, exit 0; exits non-zero (nothing on stdout) on `unknown-host`.
@@ -613,6 +630,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::MergePrRefs(cmd) => cmd.run(),
             ScriptPortCommand::Worktree(cmd) => cmd.run(),
             ScriptPortCommand::CargoTargetDir(cmd) => cmd.run(),
+            ScriptPortCommand::Scratch(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeWip(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeReset(args) => args.run(),
             ScriptPortCommand::WorktreeUpstream(args) => args.run(),
@@ -623,6 +641,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::DaemonWatchdog(args) => args.run(),
             ScriptPortCommand::DaemonStart(args) => args.run(),
             ScriptPortCommand::Host(cmd) => cmd.run(),
+            ScriptPortCommand::LinkedInstall(args) => args.run(),
             ScriptPortCommand::DaemonUpdate(args) => args.run(),
             ScriptPortCommand::InstallBinary(cmd) => cmd.run(),
             ScriptPortCommand::FleetSend(args) => args.run(),
@@ -662,7 +681,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
             ScriptPortCommand::SecretScan(args) => args.run(),
-            ScriptPortCommand::NotifyClearedBlockers(args) => args.run(),
+            ScriptPortCommand::NotifyClearedBlockers(args) => {
+                args.run_gated(crate::tools_mode::Entry::Daemon)
+            }
             ScriptPortCommand::LabelDuplicates(args) => args.run(),
             ScriptPortCommand::ForgeInventory(cmd) => cmd.run(),
             ScriptPortCommand::CiDocsOnly(args) => args.run(),

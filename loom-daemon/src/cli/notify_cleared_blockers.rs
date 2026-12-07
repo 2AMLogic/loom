@@ -64,6 +64,7 @@ use crate::gh_invocation::GhTarget;
 use crate::script_helpers::{gh_read, gh_write};
 use crate::stale_blocked::notify::{self, marker_for};
 use crate::stale_blocked::{batch, budget, classify, resolved, Artifact, Evidence, Verdict};
+use crate::tools_mode::{curation_broker, workflow_gate, Entry};
 use crate::write_scope::Verdict as Scope;
 
 use super::stale_blocked::DEFAULT_LIMIT;
@@ -157,6 +158,7 @@ struct Dispatch<'a> {
     reasons: &'a [String],
     evidence: &'a Evidence,
     eligible: bool,
+    had_curated: bool,
     root: &'a Path,
     repo: Option<&'a str>,
     scanned: Option<&'a str>,
@@ -181,6 +183,24 @@ impl NotifyClearedBlockersArgs {
     /// is reported per dependent — nothing falls back to a local writer.
     pub fn run_fleet<T: Transport>(&self, broker: &Broker<T>) -> Result<()> {
         self.run_routed(Some(broker))
+    }
+
+    /// Run on the route `mode` selects for `entry` (#14465, #15254): the
+    /// fleet route sends every write to the scoped broker
+    /// ([`Self::run_fleet`]); every other route is [`Self::run`]. One gate
+    /// call: its notes and env side effects happen once. A dry run evaluates
+    /// it with `writes = false`, so a preview is never refused, and never
+    /// takes the broker route (#15260).
+    pub fn run_gated(self, entry: Entry) -> Result<()> {
+        let root = self
+            .repo_root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if workflow_gate(&root, !self.dry_run, entry)? && !self.dry_run {
+            self.run_fleet(&curation_broker()?)
+        } else {
+            self.run()
+        }
     }
 
     fn run_routed<T: Transport>(&self, broker: Option<&Broker<T>>) -> Result<()> {
@@ -278,6 +298,7 @@ impl NotifyClearedBlockersArgs {
                     reasons: &reasons,
                     evidence: &evidence,
                     eligible,
+                    had_curated: g.labels.iter().any(|l| l == "loom:curated"),
                     root: &root,
                     repo,
                     scanned: scanned.as_deref(),
@@ -327,11 +348,31 @@ impl NotifyClearedBlockersArgs {
             reasons,
             evidence,
             eligible,
+            had_curated,
             root,
             repo,
             scanned,
             permission,
         } = d;
+        let record = |posted: bool, unparked: bool| {
+            use crate::telemetry::trace::journal::forge_output::{
+                record_ambient, record_labels, ForgeOutput,
+            };
+            let Ok(item) = u64::try_from(number) else {
+                return;
+            };
+            if posted {
+                record_ambient(&ForgeOutput::Comment(item));
+            }
+            if unparked {
+                let added = if had_curated {
+                    vec![]
+                } else {
+                    vec!["loom:curated".into()]
+                };
+                record_labels(item, added, vec!["loom:blocked".into()]);
+            }
+        };
         let kind_label = kind.label();
         if self.dry_run {
             return WriteOutcome::Preview;
@@ -368,6 +409,7 @@ impl NotifyClearedBlockersArgs {
                 let body = comment_body_for(kind, cited, reasons, unparked, self.resweep);
                 post_comment(kind, number, &body, r, root)
             });
+            record(posted, unparked);
             return WriteOutcome::Done {
                 posted,
                 unparked,
@@ -393,7 +435,12 @@ impl NotifyClearedBlockersArgs {
         let mut why: Option<String> = None;
         for closed in closed_set {
             match broker.notify_cleared_blocker(repo, number, closed) {
-                Ok(outcome) => unparked |= outcome.unblocked,
+                Ok(outcome) => {
+                    if !outcome.replayed {
+                        record(outcome.comment.is_some(), outcome.unblocked);
+                    }
+                    unparked |= outcome.unblocked;
+                }
                 Err(e) => {
                     posted = false;
                     why.get_or_insert_with(|| format!("#{closed}: {e}"));

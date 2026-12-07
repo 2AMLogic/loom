@@ -28,7 +28,6 @@ Prepare Loom issues for implementation. Preserve the filer's requested outcome.
 - [Draining `loom:blocked-unnamed` (#10558)](#draining-loomblocked-unnamed-10558)
 - [Operator-held issues: no Curator action (#11861)](#operator-held-issues-no-curator-action-11861)
 - [Issue Quality Checklist](#issue-quality-checklist)
-- [Terminal Probe Protocol](#terminal-probe-protocol)
 - [Completion](#completion)
 <!-- toc:end -->
 
@@ -1501,22 +1500,18 @@ Two obligations follow for curation:
   covers the previously-dropped shape" is a testable criterion; dressing it up as
   "confirm it works on the next real run" holds the issue open for a step nobody
   needed to perform, and a gate that fires on issues that did not need it is a
-  gate people learn to ignore. To state that nothing is out-of-band, the one
-  spelling the classifier exempts (`OUT_OF_BAND_NONE_RE`, #16385) is the
-  whole-item bullet `- [ ] Out-of-band: none; all criteria are CI-checkable.` —
-  any other phrasing (the spaced `out of band: none`, a bare `Out-of-band: none`,
+  gate people learn to ignore. To state that nothing is out-of-band, the two
+  spellings the classifier exempts (`OUT_OF_BAND_NONE_BARE_RE` and
+  `OUT_OF_BAND_NONE_RE`, #16385/#16871) are the whole-item bullets
+  `- [ ] Out-of-band: none.` and
+  `- [ ] Out-of-band: none; all criteria are CI-checkable.` — any other phrasing
+  (the spaced `out of band: none`, a qualifier such as `Out-of-band: none yet`,
   or any extra text in the same bullet) still matches the vocabulary; its
   boundaries are in `champion-pr-merge.md` → "Out-of-Band Acceptance-Criteria
   Gate".
 
 The full vocabulary, the marker convention, and what the gate deliberately does
 not catch are in `champion-pr-merge.md` → "Out-of-Band Acceptance-Criteria Gate".
-
-## Terminal Probe Protocol
-
-When you receive a probe command, respond with: `AGENT:Curator:<brief-task>` — e.g. `AGENT:Curator:enhancing-issue-456`.
-
-**The full probe protocol** (format, per-role examples, task-description conventions, and rationale) **lives in [`probe-protocol.md`](probe-protocol.md).**
 
 ## Completion
 
