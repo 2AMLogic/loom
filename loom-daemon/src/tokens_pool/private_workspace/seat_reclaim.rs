@@ -14,7 +14,10 @@
 //!
 //! - **Scratch**: `cache/<role>-<n>.*` entries and top-level step dirs
 //!   (`<role>-<n>.*`, `*-tmp`) older than the existing
-//!   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`.
+//!   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`. A step's own
+//!   scratch directory ([`step_scratch_dir`], #17174) is one of these entries:
+//!   the worker removes it when the invocation ends, and this pass removes one
+//!   a killed worker left behind, past the same floor.
 //! - **Worktrees**: linked checkouts under `repo` and `work/<slug>` that are
 //!   clean, fully published, and whose branch has a confirmed **merged** PR
 //!   at that exact tip past the existing reaper grace
@@ -332,6 +335,53 @@ pub fn is_step_scratch_name(name: &str) -> bool {
 #[must_use]
 pub fn is_tmp_step_name(name: &str) -> bool {
     name.len() > 4 && name.ends_with("-tmp")
+}
+
+/// The env entry a private-clone exec carries whose value is the step's
+/// scratch directory on the seat volume ([`step_scratch_dir`]): the host names
+/// it, the session-exec worker creates it, points the step's `TMPDIR` at it
+/// and removes it when the invocation ends (#17174).
+pub const STEP_SCRATCH_ENV: &str = "LOOM_PRIVATE_SCRATCH";
+
+/// The per-step scratch directory one job runs with:
+/// [`super::CACHE`]/`<role>-<issue>.<id>`, a name [`is_step_scratch_name`]
+/// accepts, so a directory a killed worker leaves behind is an ordinary
+/// scratch entry to [`reclaim_scratch`] and its age floor. `role` is the job's
+/// `LOOM_ROLE` with every character that is not a plain identifier rewritten,
+/// else `step`; `issue` is the job's, `0` without one. Pure.
+#[must_use]
+pub fn step_scratch_dir(role: Option<&str>, issue: Option<u64>, id: &str) -> String {
+    let role: String = role
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let role = if role.is_empty() { "step" } else { &role };
+    let id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let id = if id.is_empty() { "0" } else { &id };
+    format!("{}/{role}-{}.{id}", super::CACHE, issue.unwrap_or(0))
+}
+
+/// Whether `path` is a directory [`step_scratch_dir`] could have named under
+/// `root`: exactly one component below it, of the step-scratch shape. The
+/// worker acts on the entry only in this shape, so a value naming anything
+/// else — a clone, a cache, a path off the volume — is ignored. Pure.
+#[must_use]
+pub fn is_step_scratch_dir(root: &str, path: &str) -> bool {
+    path.strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !name.contains('/') && is_step_scratch_name(name))
 }
 
 /// The item's path relative to the volume root (#14889): the record names
@@ -1887,6 +1937,58 @@ mod tests {
         assert!(!is_tmp_step_name("work"));
     }
 
+    /// #17174: the directory a job's step scratch lives in is a step-scratch
+    /// entry directly under the cache root, whatever the role and issue look
+    /// like — so the idle pass reclaims one a killed worker leaves behind —
+    /// and nothing else is mistaken for it.
+    #[test]
+    fn a_per_step_scratch_dir_is_a_step_scratch_entry_under_the_cache_root() {
+        for (role, issue, id, dir) in [
+            (
+                Some("builder"),
+                Some(17174),
+                "1a2b3c4d",
+                "/workspace/cache/builder-17174.1a2b3c4d",
+            ),
+            (Some("sweep-lifecycle"), None, "0a1b", "/workspace/cache/sweep_lifecycle-0.0a1b"),
+            (None, Some(7), "ff", "/workspace/cache/step-7.ff"),
+            (Some("role_1"), Some(2), "a1b2", "/workspace/cache/role_1-2.a1b2"),
+            (Some("!!!"), Some(1), "a/b", "/workspace/cache/___-1.ab"),
+            (Some(""), Some(1), "", "/workspace/cache/step-1.0"),
+        ] {
+            let named = step_scratch_dir(role, issue, id);
+            assert_eq!(named, dir);
+            let name = Path::new(&named).file_name().unwrap().to_str().unwrap();
+            assert!(is_step_scratch_name(name), "{named}");
+            assert!(is_step_scratch_dir(super::super::CACHE, &named), "{named}");
+        }
+        for path in [
+            "",
+            "/workspace/cache",
+            "/workspace/cache/",
+            "/workspace/cache/uv",
+            "/workspace/cache/builder-x",
+            "/workspace/cache/builder-1714.x/y",
+            "/workspace/cache/../repo/builder-1.x",
+            "/tmp/builder-17174.1a2b3c4d",
+            "/workspace/cachex/builder-1.x",
+        ] {
+            assert!(!is_step_scratch_dir(super::super::CACHE, path), "{path}");
+        }
+        // The names the filing found filling a seat's `/tmp` are of no shape
+        // the lease-end drain matches: that is why they survived it, and why
+        // a step's scratch now goes in a directory that goes whole.
+        for name in [
+            "loom-judge-1414.VITbTlZZ",
+            "judge497-release.vWFeYu",
+            "tpor574-loom.nUOMhzok",
+        ] {
+            assert!(!is_step_scratch_name(name), "{name}");
+            assert!(!is_tmp_step_name(name), "{name}");
+            assert!(!is_step_scratch_dir(super::super::CACHE, &format!("/workspace/cache/{name}")));
+        }
+    }
+
     // ===================================================================
     // The periodic-pass fixture: eligible beside dirty / unpublished /
     // open-PR / closed-unmerged siblings. Only the eligible checkout
@@ -2107,6 +2209,47 @@ mod tests {
         assert_eq!(outcome.scratch_removed, 1);
         assert_eq!(outcome.worktrees_removed, 0);
         assert!(volume.repo().join("stray").exists(), "the dirty main checkout is untouched");
+    }
+
+    /// #17174: a step's scratch directory a killed worker left behind is an
+    /// ordinary scratch entry to the idle pass — removed whole once older than
+    /// the age floor and recorded like any other — while a younger one and the
+    /// long-lived caches beside it stay.
+    #[test]
+    fn a_leftover_per_step_scratch_dir_is_reclaimed_by_the_seat_pass() {
+        let volume = Volume::new();
+        let cache = volume.root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let name = |role: &str, issue: u64, id: &str| {
+            Path::new(&step_scratch_dir(Some(role), Some(issue), id))
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let leftover_name = name("builder", 17174, "1a2b3c4d");
+        let leftover = cache.join(&leftover_name);
+        std::fs::create_dir_all(leftover.join("tmp.a1B2c3Dd4e")).unwrap();
+        std::fs::write(leftover.join("tmp.a1B2c3Dd4e/loom-judge-1414.VITbTlZZ"), "105 MB").unwrap();
+        let fresh = cache.join(name("judge", 9661, "deadbeef"));
+        std::fs::create_dir(&fresh).unwrap();
+        let uv = cache.join("uv");
+        std::fs::create_dir(&uv).unwrap();
+        let now = Utc::now();
+        set_mtime(&leftover, now - Duration::hours(48));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now)
+                .unwrap();
+
+        assert!(!leftover.exists(), "a leftover older than the floor is reclaimed");
+        assert_eq!(outcome.scratch_removed, 1);
+        assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
+        assert_eq!(outcome.removed[0].kind, "scratch");
+        assert_eq!(outcome.removed[0].path, format!("cache/{leftover_name}"));
+        assert!(fresh.exists(), "a directory younger than the floor is kept");
+        assert!(uv.exists(), "a long-lived cache is never step scratch");
     }
 
     // ===================================================================
