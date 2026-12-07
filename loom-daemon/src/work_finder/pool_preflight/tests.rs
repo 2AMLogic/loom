@@ -386,7 +386,7 @@ const PREFERENCE_ENV: [&str; 8] = [
 /// the third the crate-wide `LOOM_CODEX_HOME` lock (#15174), acquired before it
 /// and released after (see `codex_home_env`'s documented lock order).
 struct PreferenceEnvGuard(
-    Vec<(&'static str, Option<String>)>,
+    #[allow(dead_code)] crate::env_test_support::EnvGuard,
     #[allow(dead_code)] crate::tokens_pool::profile_root_env::ProfileRootLock,
     #[allow(dead_code)] crate::tokens_pool::codex_home_env::CodexHomeLock,
 );
@@ -395,26 +395,9 @@ impl PreferenceEnvGuard {
     fn new(profile_root: &Path) -> Self {
         let codex_home_lock = crate::tokens_pool::codex_home_env::lock();
         let lock = crate::tokens_pool::profile_root_env::lock();
-        let prior = PREFERENCE_ENV
-            .iter()
-            .map(|key| (*key, std::env::var(key).ok()))
-            .collect();
-        for key in PREFERENCE_ENV {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("LOOM_CODEX_PROFILE_ROOT", profile_root);
-        Self(prior, lock, codex_home_lock)
-    }
-}
-
-impl Drop for PreferenceEnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.0.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
+        let env = crate::env_test_support::EnvGuard::clear(&PREFERENCE_ENV)
+            .and_set("LOOM_CODEX_PROFILE_ROOT", Some(profile_root.as_os_str()));
+        Self(env, lock, codex_home_lock)
     }
 }
 

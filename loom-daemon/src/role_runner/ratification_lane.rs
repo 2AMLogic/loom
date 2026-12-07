@@ -1191,7 +1191,7 @@ pub enum WithheldClass {
     VerdictPlaceholder,
     /// The forge did not accept a comment, or a re-read of the PR's comments
     /// right before the dispatch or right before posting failed or was shed
-    /// (#16859).
+    /// (#16859). One class, and one counted attempt each (#15329).
     PostFailed,
     /// The review needs more than [`MAX_VERDICT_PARTS`] parts (#16143): it
     /// is withheld whole, never posted in part.
@@ -1334,19 +1334,20 @@ fn superseded_meanwhile(comments: &[Comment], key: Key, head_sha: &str, block_id
 /// Post one key's parsed review whole (#16143): its continuations first
 /// (parts 2..n), then the marker comment with part 1 — so the gate never
 /// sees "key posted" over a partial review. A continuation the forge refuses
-/// leaves no marker (`PostFailed`) and the next pass posts the whole review
-/// again. The full review text is logged once, first, so recovering a
-/// review — posted, refused or withheld — is a re-read and never a
-/// re-review. One that needs more than [`MAX_VERDICT_PARTS`] parts is
-/// withheld whole as [`WithheldClass::VerdictTooLong`].
+/// leaves no marker (`PostFailed`); the attempt counts toward the cap
+/// (#15329) and the next pass posts the whole review again. The full review
+/// text is logged once, first, so recovering a review — posted, refused or
+/// withheld — is a re-read and never a re-review. One that needs more than
+/// [`MAX_VERDICT_PARTS`] parts is withheld whole as
+/// [`WithheldClass::VerdictTooLong`].
 ///
 /// Right before the first comment goes out, the PR's trusted comments are
 /// read again through `prs` (#16859): the last look before it is a session
 /// old, and another writer may have marked this key at this head since. A
 /// marker already there — by [`marked_in`], the rule selection reads —
 /// posts nothing ([`KeyPost::Superseded`]). A re-read that fails or is shed
-/// withholds the post as [`WithheldClass::PostFailed`] (a backoff for this
-/// PR, never a counted attempt) rather than mint on an unread history.
+/// withholds the post as [`WithheldClass::PostFailed`] (a counted attempt,
+/// #15329) rather than mint on an unread history.
 #[allow(clippy::too_many_arguments)]
 fn post_review(
     pr: u64,
@@ -1530,7 +1531,10 @@ pub struct LanePass {
 /// candidate's sessions ended: a counted attempt
 /// ([`ratification_attempts::counts_toward_cap`]) is recorded in the ledger,
 /// anything else starts its backoff
-/// ([`ratification_attempts::backoff_for`]). The ledger is saved after each
+/// ([`ratification_attempts::backoff_for`]). A counted
+/// [`WithheldClass::PostFailed`] also emits one `ratification_lane.post_failed`
+/// span ([`post_failed_span`], #15329), where the attempt is recorded — never
+/// for an entry the pass merely loaded. The ledger is saved after each
 /// candidate that recorded an attempt, and pruned and saved again at the
 /// end; a ledger that cannot be read is treated as empty and one that
 /// cannot be saved is kept in `state.memory`, so the bound fails open and
@@ -1708,6 +1712,13 @@ pub fn run_lane_stats_with(
                             at: ended,
                         });
                         dirty = true;
+                        // One event per failed post just counted (#15329).
+                        // It is emitted here, where the attempt is recorded,
+                        // so loading or merging existing ledger entries
+                        // emits none.
+                        if *class == WithheldClass::PostFailed {
+                            record_post_failed(target_repo, pr, &head_sha, *key);
+                        }
                     } else {
                         let kind = backoff_for(*class, dispatched.failure(*key));
                         lock(state.memory).back_off(kind, &slot(*key), ended);
@@ -1995,6 +2006,20 @@ fn record_key(repo: &str, pr: u64, head_sha: &str, key: Key, outcome: &str) {
     }
 }
 
+/// Emit one `ratification_lane.post_failed` span for a failed post the pass
+/// just counted (when spans are exported on this host).
+fn record_post_failed(repo: &str, pr: u64, head_sha: &str, key: Key) {
+    if crate::observability::ops::spans_exported() {
+        crate::observability::ops::emit_span(post_failed_span(
+            repo,
+            pr,
+            head_sha,
+            key,
+            chrono::Utc::now(),
+        ));
+    }
+}
+
 /// Span attribute keys on `ratification_lane.tick`. They must be namespaced
 /// and registered in `bounded_attributes()`; bare keys are dropped at export.
 pub const KEY_REASON: &str = "loom.ratification.reason";
@@ -2109,8 +2134,10 @@ pub const KEY_REVIEW_KEY: &str = "loom.ratification.key";
 /// What the lane did for that key ([`KeyPost::wire`], or
 /// [`OUTCOME_CAPPED`] / [`OUTCOME_DEFERRED`] for a key not dispatched).
 pub const KEY_OUTCOME: &str = "loom.ratification.outcome";
-/// The per-key span's own attribute keys. They must be namespaced and
-/// registered in `bounded_attributes()`; bare keys are dropped at export.
+/// The per-key span's own attribute keys, on `ratification_lane.key` and on
+/// `ratification_lane.post_failed` ([`post_failed_span`]). They must be
+/// namespaced and registered in `bounded_attributes()`; bare keys are
+/// dropped at export.
 pub const KEY_SPAN_KEYS: [&str; 2] = [KEY_REVIEW_KEY, KEY_OUTCOME];
 /// The per-key outcome of a missing key the attempt cap kept from dispatch.
 pub const OUTCOME_CAPPED: &str = "capped";
@@ -2133,10 +2160,60 @@ pub fn key_span(
     outcome: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
-    use crate::telemetry::trace::{
-        instant, SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext,
-    };
-    let name = SpanName::RatificationLaneKey;
+    lane_span(
+        crate::telemetry::trace::SpanName::RatificationLaneKey,
+        repo,
+        pr,
+        head_sha,
+        key,
+        outcome,
+        at,
+    )
+}
+
+/// The `ratification_lane.post_failed` span (#15329): one per failed post
+/// the [attempt bound](super::ratification_attempts) counts, so the
+/// operator's `count` ruling can be read against its own frequency. The tick
+/// span's `loom.ratification.<key>.post_failed` says how many posts a tick
+/// lost; this says which repo, PR, head and key each one was, under its own
+/// queryable name — one span per failure, so two keys failing in one tick
+/// are two. It is emitted only where the lane records the attempt: a
+/// posted key, any other withheld class, a capped or deferred key and a
+/// reloaded ledger entry emit none. Its payload is the identifiers and the
+/// failure class (`loom.ratification.outcome` is `post_failed`), keyed like
+/// [`key_span`] and always its own root.
+#[must_use]
+pub fn post_failed_span(
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    lane_span(
+        crate::telemetry::trace::SpanName::RatificationLanePostFailed,
+        repo,
+        pr,
+        head_sha,
+        key,
+        WithheldClass::PostFailed.wire(),
+        at,
+    )
+}
+
+/// The construction behind [`key_span`] and [`post_failed_span`]: an
+/// instant, its own root, named `name` and keyed by repo, PR, head, key,
+/// outcome and the instant.
+fn lane_span(
+    name: crate::telemetry::trace::SpanName,
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    outcome: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    use crate::telemetry::trace::{instant, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
     let pr = pr.to_string();
     let head_sha = head_sha.to_ascii_lowercase();
     let context = TraceContext::derived(
@@ -4154,8 +4231,9 @@ cat "${{0%/*}}/$body"
     /// #16859: the re-read right before a marker is posted is one more
     /// Hygiene read of the comment history. When the router sheds it, the
     /// pass withholds the marker as `post_failed` — never minting on an
-    /// unread history — and that PR backs off; once it is served again the
-    /// keys post.
+    /// unread history — and each withheld key is one counted attempt
+    /// (#15329), with no backoff; once the page is served again the keys
+    /// post.
     #[cfg(unix)]
     #[test]
     fn a_shed_reread_before_the_post_withholds_the_marker() {
@@ -4163,7 +4241,7 @@ cat "${{0%/*}}/$body"
         use crate::forge_identity::{ReadClass, RouteRequest};
         use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
         use crate::gh_invocation::test_routing::{self, TestRouting};
-        use crate::role_runner::ratification_attempts::LaneMemory;
+        use crate::role_runner::ratification_attempts::{ledger_path, load, LaneMemory};
         use crate::role_runner::ratification_dispatch::GhInstructionSource;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -4205,10 +4283,11 @@ cat "${{0%/*}}/$body"
         let instructions = GhInstructionSource { root: dir.path() };
         let sink = Posted::default();
         let memory = std::sync::Mutex::new(LaneMemory::default());
+        let ledger = ledger_path(dir.path());
         let now = Cell::new(chrono::Utc::now());
         let state = LaneState {
             memory: &memory,
-            ledger: None,
+            ledger: Some(&ledger),
             clock: &|| now.get(),
         };
 
@@ -4242,33 +4321,17 @@ cat "${{0%/*}}/$body"
         }
         let o = TickOutcome::from_pass(&pass);
         assert_eq!((o.posted, o.withheld, o.superseded), (0, 2, 0));
+        // The sessions were spent and nothing was posted: one counted
+        // attempt per key (#15329), and no backoff.
+        let records = load(&ledger).unwrap().attempts;
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // Pass 2: the PR is backed off, so no session runs and only
-        // selection's read is made.
+        // Pass 2: with the page served again (the conditional reader's
+        // `304`), nothing holds the keys back: both sessions run again and
+        // both keys post.
         shed.set(false);
-        let mut idle = Reviewing {
-            last: Cell::new(None),
-            calls: Vec::new(),
-            shed: None,
-        };
         let routes = comment_routes.get();
-        let pass = run_lane_stats_with(
-            &cfg,
-            None,
-            "o/r",
-            &source,
-            &instructions,
-            &sink,
-            &mut idle,
-            &state,
-        );
-        assert!(idle.calls.is_empty());
-        assert_eq!((pass.deferred, pass.held), (2, 1));
-        assert_eq!(comment_routes.get(), routes + 1);
-
-        // Pass 3: after the backoff the re-reads are served again (the
-        // conditional reader's `304`), and both keys post.
-        now.set(now.get() + chrono::TimeDelta::minutes(16));
         let mut r = Reviewing {
             last: Cell::new(None),
             calls: Vec::new(),
@@ -4279,7 +4342,7 @@ cat "${{0%/*}}/$body"
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!(
             comment_routes.get(),
-            routes + 5,
+            routes + 4,
             "selection, the re-read before the dispatch and two before the posts"
         );
         assert!(
@@ -4288,6 +4351,7 @@ cat "${{0%/*}}/$body"
             pass.results
         );
         assert_eq!(TickOutcome::from_pass(&pass).posted, 2);
+        assert_eq!(load(&ledger).unwrap().attempts.len(), 2, "a posted key adds no record");
         let posted = sink.0.borrow();
         assert!(posted[0].starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
         assert!(posted[1].starts_with("<!-- RATIFY-KEY: market "), "{posted:?}");
@@ -4297,8 +4361,8 @@ cat "${{0%/*}}/$body"
     /// Hygiene read. When the router sheds it, the pass dispatches nothing
     /// for that PR — no session, no instruction read — and withholds its
     /// keys as `post_failed`, never reviewing on a history it did not read;
-    /// the PR backs off, and once the page is served again both keys run
-    /// and post.
+    /// each is one counted attempt (#15329), with no backoff, and once the
+    /// page is served again both keys run and post.
     #[cfg(unix)]
     #[test]
     fn a_shed_reread_before_the_dispatch_withholds_the_sessions() {
@@ -4306,7 +4370,7 @@ cat "${{0%/*}}/$body"
         use crate::forge_identity::{ReadClass, RouteRequest};
         use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
         use crate::gh_invocation::test_routing::{self, TestRouting};
-        use crate::role_runner::ratification_attempts::LaneMemory;
+        use crate::role_runner::ratification_attempts::{ledger_path, load, LaneMemory};
         use crate::role_runner::ratification_dispatch::GhInstructionSource;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -4350,10 +4414,11 @@ cat "${{0%/*}}/$body"
         let instructions = GhInstructionSource { root: dir.path() };
         let sink = Posted::default();
         let memory = std::sync::Mutex::new(LaneMemory::default());
+        let ledger = ledger_path(dir.path());
         let now = Cell::new(chrono::Utc::now());
         let state = LaneState {
             memory: &memory,
-            ledger: None,
+            ledger: Some(&ledger),
             clock: &|| now.get(),
         };
 
@@ -4386,34 +4451,17 @@ cat "${{0%/*}}/$body"
             (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
             ("held", 1, 0, 0, 2, 0)
         );
+        // `post_failed` is one class with the refused post (#15329): each key
+        // is one counted attempt, and no backoff starts.
+        let records = load(&ledger).unwrap().attempts;
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // Pass 2: the PR is backed off, so no session runs and no re-read
-        // is made — only selection's read, served again.
-        served.set(comment_routes.get() + 1);
-        let mut idle = Reviewing {
-            last: Cell::new(None),
-            calls: Vec::new(),
-            shed: None,
-        };
-        let routes = comment_routes.get();
-        let pass = run_lane_stats_with(
-            &cfg,
-            None,
-            "o/r",
-            &source,
-            &instructions,
-            &sink,
-            &mut idle,
-            &state,
-        );
-        assert!(idle.calls.is_empty());
-        assert_eq!((pass.deferred, pass.held), (2, 1));
-        assert_eq!(comment_routes.get(), routes + 1);
-
-        // Pass 3: after the backoff the re-read is served again (the
-        // conditional reader's `304`), both sessions run, and both keys post.
+        // Pass 2: with the page served again (the conditional reader's
+        // `304`), nothing holds the keys back: both sessions run, and both
+        // keys post.
         served.set(u32::MAX);
-        now.set(now.get() + chrono::TimeDelta::minutes(16));
+        let routes = comment_routes.get();
         let mut r = Reviewing {
             last: Cell::new(None),
             calls: Vec::new(),
@@ -4424,7 +4472,7 @@ cat "${{0%/*}}/$body"
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!(
             comment_routes.get(),
-            routes + 5,
+            routes + 4,
             "selection, the re-read before the dispatch and two before the posts"
         );
         assert!(
@@ -4433,6 +4481,7 @@ cat "${{0%/*}}/$body"
             pass.results
         );
         assert_eq!(TickOutcome::from_pass(&pass).posted, 2);
+        assert_eq!(load(&ledger).unwrap().attempts.len(), 2, "a posted key adds no record");
         let posted = sink.0.borrow();
         assert!(posted[0].starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
         assert!(posted[1].starts_with("<!-- RATIFY-KEY: market "), "{posted:?}");
