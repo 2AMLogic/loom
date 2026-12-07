@@ -1,0 +1,293 @@
+//! The pick journal across the session boundary (#17083).
+//!
+//! The daemon hands a launched step or role tick a pick journal
+//! ([`crate::observability::pick_journal`]): the file its process tree
+//! appends what it did to, which the step's end reads back
+//! ([`crate::observability::step_verdict`]). A session container cannot
+//! reach that file. A private-clone seat has no host path in it at all
+//! (`private_workspace::transport::child_env` drops the variable), and no
+//! session image mounts the host's temp directory, so a host-mode container
+//! and a Claude or OpenCode seat were handed a path whose directory does not
+//! exist inside. Every journal write made inside one was lost at the
+//! boundary — a Judge's `forge verdict-labels --sha`, a Doctor's hand-back —
+//! and the step ended as the line-only `judge_step_v1 / reviewed`: 0 of
+//! 4,014 Codex Judge verdicts reached `judge_v1` in the week to 2026-12-06.
+//!
+//! The relay gives the container its own copy of the journal and drains it.
+//! Before the exec, the copy's directory is created ([`Relay::prepare`]).
+//! After the worker has exited, the copy is read back and appended to the
+//! host's file, then removed ([`Relay::drain`]). The host transport
+//! (`super::host::run_with_seat`) does both while it still holds the
+//! dispatch lock, so the entries land before the process the daemon watches
+//! exits and the step's end reads the journal. The container gains no host
+//! path and no mount: it is the host that reads one file out of the
+//! container's own temp directory.
+//!
+//! Only what the container cannot reach is relayed. A container that binds a
+//! host directory read-write at the same path inside, covering the host's
+//! file, is left exactly as it was: its writes already land.
+//!
+//! Both execs are bounded, and a failure changes no exit code — a journal
+//! failure never changes what the caller prints or runs. Not covered: a
+//! transport killed outright (SIGKILL, no grace) drains nothing, as before.
+
+use std::ffi::OsStr;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::SIGNAL;
+use crate::observability::pick_journal::{self, PICK_JOURNAL_ENV};
+
+/// Where a session container keeps its copy of a journal, whatever the
+/// host's own path is.
+const CONTAINER_DIR: &str = "/tmp/loom-pick-journal";
+
+/// `$0` of the read-back script; the copy's path is its `$1`.
+const READ_BACK_ARG0: &str = "loom-pick-journal";
+
+/// The launch waits this long for the copy's directory. The same bound as
+/// the transport's other pre-exec probes.
+const PREPARE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// The step's end waits this long for the read-back: well past a loaded
+/// engine's `docker exec` round trip, short enough never to hold the end.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// One launch's pick journal: the host's file, and the copy its container
+/// writes.
+pub(super) struct Relay {
+    host: PathBuf,
+    in_container: PathBuf,
+}
+
+impl Relay {
+    /// Point the exec `args` describes at the container's copy of the
+    /// journal its launch names. `None`, with `args` untouched, when the
+    /// launch names none, names one that cannot be copied, or the container
+    /// can already write the host's file itself.
+    pub(super) fn bind(args: &mut super::HostArgs, state: &Value) -> Option<Self> {
+        Self::bind_with(args, state, std::env::var_os(PICK_JOURNAL_ENV).as_deref())
+    }
+
+    /// [`Self::bind`] with the process's own value given explicitly: what a
+    /// by-name entry copies, and the file the private-clone env builder
+    /// derived its entry from.
+    fn bind_with(args: &mut super::HostArgs, state: &Value, own: Option<&OsStr>) -> Option<Self> {
+        // Docker resolves a duplicated name to its last entry.
+        let mut named: Option<Option<PathBuf>> = None;
+        for entry in &args.env {
+            if entry == PICK_JOURNAL_ENV {
+                named = Some(own.map(PathBuf::from));
+            } else if let Some(value) = journal_value(entry) {
+                named = Some(Some(PathBuf::from(value)));
+            }
+        }
+        let value = named??;
+        let in_container = container_copy(&value)?;
+        let own = own.map(PathBuf::from);
+        // An entry already naming the copy is the private-clone env
+        // builder's, derived from the journal this process was launched
+        // with: that is the host's file.
+        let host = if value.parent() == Some(Path::new(CONTAINER_DIR))
+            && own
+                .as_ref()
+                .is_some_and(|own| own.file_name() == value.file_name())
+        {
+            own?
+        } else {
+            value
+        };
+        if reaches_host_file(state, &host) {
+            return None;
+        }
+        let copy = in_container.display().to_string();
+        let mut by_name = false;
+        for entry in &mut args.env {
+            if *entry == PICK_JOURNAL_ENV {
+                by_name = true;
+            } else if journal_value(entry).is_some() {
+                *entry = format!("{PICK_JOURNAL_ENV}={copy}");
+            }
+        }
+        if by_name {
+            // Set on the `docker` child alone (#13916): the bare entry copies
+            // it from there, so no value rides on argv.
+            args.child_env.retain(|(key, _)| key != PICK_JOURNAL_ENV);
+            args.child_env.push((PICK_JOURNAL_ENV.to_owned(), copy));
+        }
+        Some(Self { host, in_container })
+    }
+
+    /// Create the copy's directory in `container`, so the run's first
+    /// journal write finds it. Best-effort: a failure is named on stderr and
+    /// the launch goes on.
+    pub(super) fn prepare(&self, container: &str, parent: i32) {
+        let argv = prepare_argv(container);
+        if let Answer::Failed { why, .. } = exec(&argv, parent, PREPARE_DEADLINE) {
+            eprintln!(
+                "session-exec: pick journal directory not created in {container} ({why}); \
+                 journal writes inside this run are lost"
+            );
+        }
+    }
+
+    /// Append what the run journaled in `container` to the host's file, then
+    /// drop the copy. Best-effort: the complete lines that were read are
+    /// relayed whatever else happened, and a failure is named on stderr.
+    pub(super) fn drain(&self, container: &str, parent: i32) {
+        let argv = read_back_argv(container, &self.in_container);
+        let (stdout, failed) = match exec(&argv, parent, DRAIN_DEADLINE) {
+            Answer::Done(stdout) => (stdout, None),
+            Answer::Failed { why, stdout } => (stdout, Some(why)),
+        };
+        pick_journal::append_relayed(&self.host, &stdout);
+        if let Some(why) = failed {
+            eprintln!("session-exec: pick journal not relayed from {container} ({why})");
+        }
+    }
+}
+
+/// The value of an explicit `LOOM_PICK_JOURNAL=<path>` entry.
+fn journal_value(entry: &str) -> Option<&str> {
+    entry
+        .strip_prefix(PICK_JOURNAL_ENV)
+        .and_then(|rest| rest.strip_prefix('='))
+}
+
+/// The `LOOM_PICK_JOURNAL=` entry a private-clone exec carries for a launch
+/// that names `host` on the host: the container's copy, never the host path.
+/// `None` when `host` cannot be copied.
+pub(crate) fn container_entry(host: &str) -> Option<String> {
+    container_copy(Path::new(host)).map(|copy| format!("{PICK_JOURNAL_ENV}={}", copy.display()))
+}
+
+/// The container's copy of the journal a launch names as `host`: the same
+/// file name under the container's own directory. `None` for a relative path
+/// or a name that is not a plain file name — nothing is relayed then, and
+/// the launch keeps the entry it gave.
+fn container_copy(host: &Path) -> Option<PathBuf> {
+    if !host.is_absolute() {
+        return None;
+    }
+    let name = host.file_name()?.to_str()?;
+    plain_name(name).then(|| Path::new(CONTAINER_DIR).join(name))
+}
+
+/// A file name that is one path component and printable: what the daemon's
+/// own journal names are (`step-<sha256>-<sweep>.jsonl`, `<role>-<uuid>.jsonl`).
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Whether the container can write `host` itself: a read-write bind of a
+/// host directory at the same path inside covers it.
+fn reaches_host_file(state: &Value, host: &Path) -> bool {
+    state["Mounts"].as_array().is_some_and(|mounts| {
+        mounts.iter().any(|mount| {
+            mount["Type"] == "bind"
+                && mount["RW"] == true
+                && mount["Source"]
+                    .as_str()
+                    .zip(mount["Destination"].as_str())
+                    .is_some_and(|(source, destination)| {
+                        Path::new(source) == Path::new(destination) && host.starts_with(destination)
+                    })
+        })
+    })
+}
+
+/// `docker exec <container> /bin/mkdir -p <CONTAINER_DIR>`.
+fn prepare_argv(container: &str) -> Vec<String> {
+    vec![
+        container.into(),
+        "/bin/mkdir".into(),
+        "-p".into(),
+        CONTAINER_DIR.into(),
+    ]
+}
+
+/// `docker exec <container> /bin/sh -c <read-back script> <ARG0> <copy>`.
+/// The script prints the copy, bounded, and removes it once printed; a
+/// missing copy is an exit 0 that prints nothing — the run journaled
+/// nothing — so only a failed exec answers non-zero.
+fn read_back_argv(container: &str, in_container: &Path) -> Vec<String> {
+    let cap = pick_journal::MAX_JOURNAL_BYTES + 1;
+    vec![
+        container.into(),
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("if [ -f \"$1\" ]; then head -c {cap} -- \"$1\" && rm -f -- \"$1\"; fi"),
+        READ_BACK_ARG0.into(),
+        in_container.display().to_string(),
+    ]
+}
+
+/// What one relay exec answered: its stdout when the exec exited zero, else
+/// the reason it did not, with whatever stdout it still produced.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Done(Vec<u8>),
+    Failed { why: String, stdout: Vec<u8> },
+}
+
+impl Answer {
+    fn failed(why: impl Into<String>) -> Self {
+        Self::Failed {
+            why: why.into(),
+            stdout: Vec::new(),
+        }
+    }
+}
+
+/// Run `docker exec <argv>` under `deadline`, giving up early once the host
+/// is being signalled or the launcher `parent` is gone.
+fn exec(argv: &[String], parent: i32, deadline: Duration) -> Answer {
+    let Ok(program) = super::host::probe_program() else {
+        return Answer::failed("docker CLI could not be resolved");
+    };
+    let mut command = Command::new(program);
+    command.arg("exec").args(argv).stdin(Stdio::null());
+    let gone = || SIGNAL.load(Ordering::Relaxed) != 0 || unsafe { libc::getppid() } != parent;
+    match crate::proc_exec::run_bounded_cancellable(command, deadline, gone) {
+        Ok(crate::proc_exec::Completion::Exited(output)) => {
+            if output.status.success() {
+                return Answer::Done(output.stdout);
+            }
+            let code = output
+                .status
+                .code()
+                .unwrap_or_else(|| 128 + output.status.signal().unwrap_or(1));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = match stderr
+                .trim()
+                .rsplit('\n')
+                .find(|line| !line.trim().is_empty())
+            {
+                Some(line) => format!(": {}", line.trim()),
+                None => String::new(),
+            };
+            Answer::Failed {
+                why: format!("docker exec exited {code}{detail}"),
+                stdout: output.stdout,
+            }
+        }
+        Ok(crate::proc_exec::Completion::TimedOut { .. }) => {
+            Answer::failed(format!("no answer within {}s", deadline.as_secs()))
+        }
+        Err(error) => Answer::failed(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+#[path = "journal_relay_tests.rs"]
+mod tests;

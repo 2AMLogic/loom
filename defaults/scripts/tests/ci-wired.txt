@@ -59,6 +59,7 @@ test-champion-merged-before-hold.sh
 test-champion-merge-queue-step-no-fallthrough.sh
 test-champion-out-of-band-ac-gate-switch.sh
 test-champion-merge-risk-self-release.sh
+test-champion-pr-merge-aged-holds.sh
 test-champion-pr-merge-digest-dedup.sh
 test-champion-pr-merge-hold-release.sh
 test-champion-pr-merge-negation-guard.sh
@@ -275,6 +276,7 @@ test-claude-wrapper-proxy-rotation.sh
 test-sync-labels-repo-flag.sh
 test-sync-labels-write-failures.sh
 test-verdict-staleness-guard.sh
+test-verify-install-newline-paths.sh
 test-verify-install-scope.sh
 test-verify-install-scope-tmpfail.sh
 test-version-bump-notify-failure.sh
@@ -312,9 +314,11 @@ tests/hooks/test-guard-destructive-peer-worktree.sh
 tests/hooks/test-guard-destructive-primary-checkout.sh
 tests/hooks/test-guard-destructive-readonly-fastpath.sh
 tests/hooks/test-guard-destructive-rm-scope.sh
+tests/hooks/test-guard-destructive-rw-redirect.sh
 tests/hooks/test-guard-destructive-sed-operands.sh
 tests/hooks/test-guard-destructive-session-scratch.sh
 tests/hooks/test-guard-destructive-stash-scope.sh
+tests/hooks/test-guard-destructive-verdict-telemetry.sh
 tests/hooks/test-guard-destructive-write-confinement.sh
 tests/hooks/test-guard-guide-step3-admissible.sh
 tests/hooks/test-guard-confinement-evidence.sh
@@ -334,6 +338,10 @@ tests/hooks/test-pre-commit-missing-formatter.sh
 # sources the real harness with every baseline name exported and asserts each
 # one is unset. Hermetic: temp fixture + the harness's own throwaway repo.
 tests/hooks/test-guard-destructive-harness-baseline.sh
+# #17181: the guard parity corpus for the Rust rewrite (#17177) parses, the
+# runner judges correctly, and the bash guard matches every status=ok row;
+# open-bug rows are reported, never fatal. Hermetic: /var/tmp fixture tree.
+tests/hooks/test-guard-parity-corpus.sh
 
 # defaults/hooks/tests/ — remaining unwired guard-hook suites, wired since #4451.
 defaults/hooks/tests/test-guard-background-subagents.sh
@@ -345,6 +353,7 @@ defaults/hooks/tests/test-guard-worktree-paths.sh
 defaults/hooks/tests/test-hook-wiring.sh
 defaults/hooks/tests/test-methodology-inject.sh
 defaults/hooks/tests/test-skill-router.sh
+defaults/hooks/tests/test-guard-cdpath-root-resolution.sh
 
 # tests/install/ — installer/uninstaller unit suites, wired since #5275 (were
 # previously orphaned entirely — appeared in ci.yml only as a paths-filter
