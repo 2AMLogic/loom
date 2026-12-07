@@ -4081,7 +4081,9 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 #   * a bare `VAR=value` assignment prefix (`LC_ALL=C bash <<EOF`),
 #   * a leading wrapper command with its own flags, assignments and
 #     numeric/duration operands (env, command, exec, builtin, sudo, doas,
-#     nohup, setsid, nice, ionice, stdbuf, timeout, time, xargs, unbuffer).
+#     nohup, setsid, nice, ionice, stdbuf, timeout, time, xargs, unbuffer),
+#   * a redirection operator glued to the word, which is where the shell
+#     ends it (`bash>&2 <<EOF`, `bash>x <<EOF`, `sudo>x bash <<EOF`, #17121).
 # So `/bin/bash <<EOF`, `env bash <<EOF`, `LC_ALL=C bash <<EOF`,
 # `sudo bash <<EOF`, `cat <<EOF | sudo bash`, `timeout 60 bash <<EOF`,
 # `"bash" <<EOF`, `\bash <<EOF` and `/usr/bin/python3 <<EOF` all resolve to
@@ -4116,9 +4118,29 @@ function _interp_basename(tok,   base, SQ, DQ) {
     # quotes/backslashes ANYWHERE in the word (not just at its edges) also
     # collapses the `b"a"sh` / `b\ash` splitting idioms, which the shell
     # resolves to that same command.
+    #
+    # THE WORD ENDS AT ITS FIRST REDIRECTION OPERATOR (#17121). The shell
+    # lexes an unquoted `<`/`>` as an operator even when it is glued to the
+    # word in front of it, and the whitespace split in
+    # interpreter_opener_kind() hands the whole token over here. Read whole,
+    # `bash>&2`, `bash>x`, `sh>/dev/null` and `sudo>x` resolved to names that
+    # are not a shell but ARE resolvable, so a quoted heredoc opened by any
+    # of them was masked as inert data and a write inside it was never
+    # scanned. Cut first, those words are `bash`, `bash`, `sh` and `sudo`.
+    # The cut runs before the basename step on purpose: in `sh>/dev/null`
+    # and `cat>/tmp/bash` the text after the last `/` is the redirect
+    # TARGET. A word that STARTS with the operator cuts to nothing: it is a
+    # redirection, not a command word (`>x bash <<EOF`, `<<'EOF' bash`), and
+    # the walk in interpreter_opener_kind() steps over it to the word that
+    # follows. Failing closed on that empty word was measured and rejected:
+    # it denies the canonical capture `R=$(cat <<'EOF' ... EOF)`, whose
+    # assignment strip leaves the heredoc operator itself in command-word
+    # position (#8156). The empty word still fails closed where it is a real
+    # one (`"" <<EOF`).
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     base = tok
+    sub(/[<>].*$/, "", base)
     gsub(SQ, "", base)
     gsub(DQ, "", base)
     gsub(/\\/, "", base)
@@ -4147,14 +4169,21 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # most common prefix in practice; before #5226 it fell straight
         # through, because assignments were only skipped AFTER an
         # env/command/exec/builtin token had already been seen.
-        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+        #
+        # A redirection written AHEAD of the word is stepped over here and
+        # in (2) below (#17121): it cuts to no word (_interp_basename()), and
+        # the command word is the one after it -- `>x bash <<EOF` is bash.
+        while (j <= m && (toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[<>]/)) j++
         # (2) Strip leading wrapper commands that do not change what runs,
         # each followed by its own -flags, `VAR=value` assignments and
         # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
         # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
         # The wrapper word goes through _interp_basename() too, so
         # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
+        # A redirection between a wrapper and its command (`sudo >x bash`)
+        # is stepped over here as in (1).
         while (j <= m) {
+            if (toks[j] ~ /^[<>]/) { j++; continue }
             base = _interp_basename(toks[j])
             if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
                 j++

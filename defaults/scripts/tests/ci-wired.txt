@@ -303,6 +303,11 @@ tests/hooks/test-guard-destructive-cp-mv-continuation.sh
 tests/hooks/test-guard-destructive-decision-log.sh
 tests/hooks/test-guard-destructive-dq-subst.sh
 tests/hooks/test-guard-destructive-force-scope.sh
+# #17121: heredoc openers whose interpreter word carries a glued redirection
+# operator (`bash>&2 <<EOF`). Same hermetic-fixture pattern as its siblings
+# (a throwaway linked worktree, hook JSON through the shared harness, no
+# forge/network calls).
+tests/hooks/test-guard-destructive-glued-redirect-opener.sh
 tests/hooks/test-guard-destructive-heredoc-subst.sh
 tests/hooks/test-guard-destructive-masking.sh
 tests/hooks/test-guard-destructive-masker-failed.sh
