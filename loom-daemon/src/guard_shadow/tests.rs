@@ -191,12 +191,12 @@ fn cli_parses_shadow_arguments() {
     assert!(args.shadow);
     assert_eq!(args.bash_verdict, BashVerdict::Deny);
     assert_eq!(args.bash_rule, "-weird:tag");
-    assert_eq!(args.deadline_ms, 20);
+    assert_eq!(args.deadline_ms, Some(20));
     let cli = GuardCli::try_parse_from(["loom-daemon guard", "bash"]).unwrap();
     let GuardCommand::Bash(args) = cli.command;
     assert!(!args.shadow);
     assert_eq!(args.bash_verdict, BashVerdict::Allow);
-    assert_eq!(args.deadline_ms, DEFAULT_DEADLINE_MS);
+    assert_eq!(args.deadline_ms, None);
 }
 
 /// A probe with no checkout: config comes from env alone.
@@ -279,4 +279,20 @@ fn deadline_is_clamped_so_no_value_removes_the_hang_protection() {
     assert_eq!(effective_deadline(0), Duration::ZERO);
     assert_eq!(effective_deadline(MAX_DEADLINE_MS), Duration::from_millis(MAX_DEADLINE_MS));
     assert_eq!(effective_deadline(u64::MAX), Duration::from_millis(MAX_DEADLINE_MS));
+}
+
+#[test]
+fn a_malformed_env_deadline_means_the_default_not_a_usage_error() {
+    assert_eq!(requested_deadline(None, None), DEFAULT_DEADLINE_MS);
+    assert_eq!(requested_deadline(None, Some("200")), 200);
+    assert_eq!(requested_deadline(None, Some(" 200 ")), 200);
+    for junk in ["", "fast", "-5", "1.5", "50ms", "99999999999999999999999"] {
+        assert_eq!(requested_deadline(None, Some(junk)), DEFAULT_DEADLINE_MS, "{junk:?}");
+    }
+    // The flag wins over the env var.
+    assert_eq!(requested_deadline(Some(20), Some("400")), 20);
+    // And clap never sees the env var, so a junk value cannot fail the parse.
+    let cli = GuardCli::try_parse_from(["loom-daemon guard", "bash", "--shadow"]).unwrap();
+    let GuardCommand::Bash(args) = cli.command;
+    assert_eq!(args.deadline_ms, None);
 }

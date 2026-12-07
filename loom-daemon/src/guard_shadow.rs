@@ -159,10 +159,22 @@ struct BashArgs {
     bash_rule: String,
 
     /// Hard deadline for the whole process, in milliseconds, clamped to
-    /// [`MAX_DEADLINE_MS`]. The env var is a seam for tests on loaded
-    /// machines, where a debug build can need more.
-    #[arg(long, env = "LOOM_GUARD_SHADOW_DEADLINE_MS", default_value_t = DEFAULT_DEADLINE_MS)]
-    deadline_ms: u64,
+    /// [`MAX_DEADLINE_MS`]. Unset: `LOOM_GUARD_SHADOW_DEADLINE_MS` (a seam for
+    /// tests on loaded machines), else [`DEFAULT_DEADLINE_MS`].
+    #[arg(long)]
+    deadline_ms: Option<u64>,
+}
+
+/// Env seam for the deadline, read by [`requested_deadline`].
+pub const DEADLINE_ENV: &str = "LOOM_GUARD_SHADOW_DEADLINE_MS";
+
+/// The deadline asked for: the flag, else the env var when it is a number,
+/// else the default. A malformed env value falls back to the default rather
+/// than failing the parse, which would skip evaluation altogether.
+#[must_use]
+pub fn requested_deadline(flag: Option<u64>, env: Option<&str>) -> u64 {
+    flag.or_else(|| env.and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(DEFAULT_DEADLINE_MS)
 }
 
 /// The bash guard's verdict, as the hook passes it.
@@ -251,7 +263,11 @@ fn arm_deadline(deadline: Duration) {
 }
 
 fn run_bash(args: &BashArgs) {
-    arm_deadline(effective_deadline(args.deadline_ms));
+    let env_deadline = std::env::var(DEADLINE_ENV).ok();
+    arm_deadline(effective_deadline(requested_deadline(
+        args.deadline_ms,
+        env_deadline.as_deref(),
+    )));
     let env = |k: &str| std::env::var(k).ok();
     if args.shadow {
         // Outside a traced execution: read nothing, write nothing.
