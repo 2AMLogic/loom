@@ -120,6 +120,35 @@ _resync_settings_wiring() {
   return "$rc"
 }
 
+# _resync_retired_skill <release-tree> <pr-head-checkout> <diff-base-commit>
+# <path> -- succeed only when <path> is a removal the RELEASE's installer makes
+# itself: what its retire_agent_skills() (#12507) deletes. That set is derived
+# (installed minus shipped) and never listed in .loom-retired.list (#16670),
+# because ownership is proven by the marker in the file -- so this is the
+# installer's own predicate, read where the installer reads it: the path is
+# `.agents/skills/loom-<name>/SKILL.md`; the release ships no
+# `defaults/.agents/skills/<name>/` and holds at least one marker-carrying
+# skill (it removes nothing otherwise); the copy at <diff-base-commit> carries
+# the `<!-- loom-managed-skill -->` marker; and no .loom/resync-ignore pin
+# holds it, in the spelling the installer checks. Nothing from the checkout
+# is executed and nothing is written; one git grep reads the base commit.
+# Any read failure fails: the caller reads that as not retired.
+_resync_retired_skill() {
+  local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name s valid=0
+  local marker='<!-- loom-managed-skill -->'
+  [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
+  [[ "$p" =~ ^\.agents/skills/(loom-[^/]+)/SKILL\.md$ ]] || return 1
+  name="${BASH_REMATCH[1]}"
+  [[ -d "$rel/defaults/.agents/skills" ]] || return 1
+  [[ -e "$rel/defaults/.agents/skills/$name" || -L "$rel/defaults/.agents/skills/$name" ]] && return 1
+  for s in "$rel"/defaults/.agents/skills/loom-*/SKILL.md; do
+    [[ -f "$s" && -r "$s" ]] && grep -qF -e "$marker" "$s" 2>/dev/null && { valid=1; break; }
+  done
+  [[ "$valid" -eq 1 ]] || return 1
+  _resync_hit "$(_resync_list "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
+  git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
+}
+
 # resync_pr_title <title> -- succeed when <title> begins either resync PR
 # form: the versionless `chore: resync installed Loom surfaces` or the
 # daemon's `chore(loom): resync installed Loom to v` (#17039), the two
@@ -135,8 +164,9 @@ resync_pr_title() {
 # stdin: the PR's changed files as "<status>\t<path>" lines. Prints
 # "<class>\t<path>" per file and a final RESYNC_PR_SCOPE=clean|dirty. Fails
 # closed: anything it cannot classify as resync output is dirty.
-#   PAYLOAD      a byte-copy of a defaults/ file at <release-tree>, or a
-#                removal its defaults/.loom-retired.list names
+#   PAYLOAD      a byte-copy of a defaults/ file at <release-tree>, a
+#                removal its defaults/.loom-retired.list names, or a generated
+#                skill the release's installer retires (_resync_retired_skill)
 #   MANAGED      installer-written housekeeping with no single upstream file,
 #                or a modified .claude/settings.json that _resync_settings_wiring
 #                proves is the installer's hook wiring against <diff-base-commit>
@@ -174,7 +204,12 @@ resync_pr_scope() {
               && _resync_settings_wiring "$rel" "$root" "$base" && cls=MANAGED
           fi ;;
         removed)
-          [[ -z "$up" || ! -f "$rel/$up" ]] && _resync_hit "$retired" "$p" && cls=PAYLOAD ;;
+          if [[ -z "$up" || ! -f "$rel/$up" ]]; then
+            if _resync_hit "$retired" "$p"; then cls=PAYLOAD
+            # A retired generated skill is derived, not listed (#16670).
+            elif _resync_retired_skill "$rel" "$root" "$base" "$p"; then cls=PAYLOAD
+            fi
+          fi ;;
       esac
     fi
     [[ "$cls" == REPO_OWNED || "$cls" == OFF_SURFACE ]] && dirty=1
@@ -200,8 +235,9 @@ gh api "repos/2AMLogic/loom/compare/main...$LOOM_COMMIT" --jq .status
 SCRATCH=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar -xz -C "$SCRATCH" && REL=$(printf '%s\n' "$SCRATCH"/*/)
 # 1. Scope -- every changed file is resync output, none of it the repo's own.
 #    DIFF_BASE is the merge base the PR's file list is measured from, as a full
-#    commit id present in this checkout: only a modified .claude/settings.json
-#    reads it, and an empty or unreadable one leaves that file OFF_SURFACE.
+#    commit id present in this checkout: a modified .claude/settings.json and a
+#    removed .agents/skills/loom-<name>/SKILL.md read it, and an empty or
+#    unreadable one leaves that file OFF_SURFACE.
 BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref)
 DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$BASE_REF...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
 gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE"
@@ -267,6 +303,20 @@ release's; invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the file.
 An added, removed or renamed settings file never qualifies. A `dirty` line for
 this file therefore means the PR changed more than the installer's wiring, not
 that the proof is missing a case.
+
+**A removed generated skill is the one removal the retired list does not name**
+(#17282). The release's `retire_agent_skills()` deletes an installed
+`.agents/skills/loom-<name>/SKILL.md` once the release stops shipping the
+skill, and `.loom-retired.list` carries no entry for it (#16670): the set is
+derived, installed minus shipped, because ownership is proven by the
+`<!-- loom-managed-skill -->` marker in the file itself. The classifier mirrors
+that predicate (`_resync_retired_skill`) and reads `PAYLOAD` when the release
+ships no `defaults/.agents/skills/loom-<name>/`, the copy at `DIFF_BASE` carried
+the marker, and no pin holds it. A release that still ships the skill, a base
+copy without the marker (a consumer-authored or detached skill), or a missing
+`DIFF_BASE` leaves it `OFF_SURFACE`, and a pin on it keeps it the repo's
+(`REPO_OWNED`); either way it blocks, as before — the bytes proof alone cannot
+tell that removal from a deletion of the repo's own.
 
 ### File it upstream (Judge and Doctor)
 

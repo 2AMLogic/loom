@@ -632,6 +632,7 @@ fn start_batch(
             volume: workspace_volume_name(&account.id.name),
             profile,
             gh_config,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -697,6 +698,13 @@ fn start_batch(
         // Resume the interrupted creation with its chosen image and binds,
         // even if the daemon version or live session settings have changed.
         start_image = Some(serde_json::from_slice(&std::fs::read(&pending_path)?)?);
+        if config
+            .gh_gateway
+            .as_ref()
+            .is_some_and(|p| !crate::forge_gateway::safe_base(p))
+        {
+            config.gh_gateway = None;
+        }
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -714,6 +722,7 @@ fn start_batch(
             None
         };
         config.extra_mounts = configured.extra_mounts;
+        config.gh_gateway = resolve_gh_gateway(workspace);
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -722,8 +731,10 @@ fn start_batch(
         // proved, refreshed and attached here, under this account's lease, so
         // the binds are in place before Docker exposes the objects
         // directories. A repository whose mirror cannot be established keeps
-        // a fully private clone (no bind, no alternate); the session is
-        // never refused for a mirror's sake.
+        // a fully private clone (no bind, no alternate) — unless the host
+        // still holds a store that repository was proved for once, which is
+        // bound as-is so a clone that already borrows keeps preparing
+        // (#17218); the session is never refused for a mirror's sake.
         mirrors_planned = configured.object_mirrors;
         config.mirror_binds = if configured.object_mirrors {
             let plan_started = std::time::Instant::now();
@@ -935,6 +946,56 @@ fn daemon_owned_gh_config(workspace: &Path, primary_root: Option<&Path>, path: &
         })
 }
 
+/// The host's published gateway read-profile directory
+/// (`<root>/.loom/gh-config-gateway`) a newly created or rolled private
+/// session binds read-only at [`GH_GATEWAY`], or `None` when no trusted
+/// publication is present (#17271).
+fn resolve_gh_gateway(workspace: &Path) -> Option<PathBuf> {
+    resolve_gh_gateway_with(
+        workspace,
+        crate::forge_gateway::active().map(|a| a.base),
+        std::env::var_os(crate::forge_gateway::DIR_ENV),
+        crate::credential_preflight::primary_workspace_root(),
+        std::env::var_os("LOOM_WORKSPACE"),
+    )
+}
+
+pub(super) fn resolve_gh_gateway_with(
+    workspace: &Path,
+    active_base: Option<PathBuf>,
+    env_gateway: Option<std::ffi::OsString>,
+    primary_root: Option<PathBuf>,
+    loom_workspace: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(base) = active_base {
+        candidates.push(base);
+    }
+    if let Some(env) = env_gateway.filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env));
+    }
+    for root in [
+        primary_root,
+        loom_workspace.filter(|v| !v.is_empty()).map(PathBuf::from),
+        Some(workspace.to_path_buf()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        candidates.push(crate::forge_gateway::base_dir(&root));
+    }
+    candidates.into_iter().find_map(|dir| {
+        let loom_is_real_dir = dir
+            .parent()
+            .and_then(|p| p.symlink_metadata().ok())
+            .is_some_and(|m| m.file_type().is_dir());
+        if !loom_is_real_dir || !crate::forge_gateway::safe_base(&dir) {
+            return None;
+        }
+        dir.canonicalize().ok()
+    })
+}
+
 /// Unattended recovery of an already-configured private session whose
 /// container is stopped or gone (#12772). Unlike [`start`] it never provisions:
 /// it resolves the persisted identity, resumes a stopped container or recreates
@@ -957,7 +1018,7 @@ pub fn recover(
     image: Option<&str>,
     check_hold: &dyn Fn() -> Result<()>,
 ) -> Result<Status> {
-    let (config, dir) = resolve(workspace, name)?;
+    let (mut config, dir) = resolve(workspace, name)?;
     let lease = lease::Lease::acquire(&dir)?;
     let held = || -> Result<()> {
         if session_hold::held_across(std::slice::from_ref(&config.profile)) {
@@ -1007,6 +1068,14 @@ pub fn recover(
             }
             check_extra_mounts(workspace, &config)?;
             held()?;
+            if config
+                .gh_gateway
+                .as_ref()
+                .is_some_and(|p| !crate::forge_gateway::safe_base(p))
+            {
+                config.gh_gateway = None;
+                save(&dir.join("workspace.json"), &config)?;
+            }
             // The recreation must install exactly the mirror binds the lost
             // container carried (#14680): a clone that shed published objects
             // into its mirror needs that store back, so a missing one is
@@ -1213,7 +1282,12 @@ pub fn roll(
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     held()?;
-    image_roll::replace(&config, &now, image)?;
+    let mut target_config = config.clone();
+    target_config.gh_gateway = resolve_gh_gateway(workspace);
+    image_roll::replace(&config, &target_config, &now, image)?;
+    if target_config != config {
+        save(&dir.join("workspace.json"), &target_config)?;
+    }
     log::warn!(
         "private session {}: ran {}; recreated it from {} against its existing volume, clones \
                  and profile",
@@ -1237,6 +1311,7 @@ fn check_extra_mounts(workspace: &Path, config: &Config) -> Result<()> {
         PathBuf::from(ROOT),
         PathBuf::from(PROFILE),
         PathBuf::from(GH_CONFIG),
+        PathBuf::from(GH_GATEWAY),
         // The origin mirror bind namespace (#14680): an operator extra mount
         // must never squat on a mirror's `MIRRORS/<slug>/objects` path.
         PathBuf::from(MIRRORS),
@@ -1727,6 +1802,11 @@ pub fn seat_reclaim(
         // 600s-bounded exec — where the `reaper.pass` spans alone publish
         // only point-in-time results.
         let started = std::time::Instant::now();
+        // The image the container runs, for the seat's `loom.seat_reclaim`
+        // span (#17217): filled once the attempt inspects the container, so
+        // it is known for a seat that ran as well as for one the verb
+        // refused, and `None` for an attempt that returned before that.
+        let mut image = None;
         let result = seat_reclaim_one(
             workspace,
             &config,
@@ -1734,11 +1814,13 @@ pub fn seat_reclaim(
             clone_max_age_secs,
             clone_remove_after_secs,
             grace_secs,
+            &mut image,
         );
         out.push(super::seat_reclaim::SeatWalkResult {
             account: name,
             result,
             elapsed: started.elapsed(),
+            image,
         });
     }
     out
@@ -1748,6 +1830,9 @@ pub fn seat_reclaim(
 /// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
 /// working as designed; every other step's failure is a seat the pass should
 /// have reached and could not, and the walk reports it at `warn` (#15968).
+/// `image` receives the session image reference the container runs, set as
+/// soon as the container is inspected (#17217), so a skip before that point
+/// leaves it `None`.
 fn seat_reclaim_one(
     workspace: &Path,
     config: &Config,
@@ -1755,6 +1840,7 @@ fn seat_reclaim_one(
     clone_max_age_secs: i64,
     clone_remove_after_secs: i64,
     grace_secs: i64,
+    image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
     use super::seat_reclaim::SeatSkip;
     let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
@@ -1768,6 +1854,7 @@ fn seat_reclaim_one(
     let state = docker::inspect(&config.container)
         .map_err(|e| SeatSkip::Other(e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
+    *image = state["Config"]["Image"].as_str().map(str::to_owned);
     docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
     lease
         .recover(config, Some(&state))

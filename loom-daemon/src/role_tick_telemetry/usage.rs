@@ -55,17 +55,26 @@ pub fn journal_execution(
     // `loom.runtime.run` spans (stamped by the launcher, or carried back to
     // the run span by the `tokens select` that drew it).
     if let Ok(completed) = journal.completed() {
-        let runs: Vec<&SpanRecord> = completed
+        let trace_spans: Vec<SpanRecord> = completed
+            .into_iter()
+            .filter(|span| span.context.trace_id == trace.context.trace_id)
+            .collect();
+        let runs: Vec<SpanRecord> = trace_spans
             .iter()
-            .filter(|span| {
-                span.name == SpanName::RuntimeRun && span.context.trace_id == trace.context.trace_id
-            })
+            .filter(|span| span.name == SpanName::RuntimeRun)
+            .cloned()
             .collect();
         for span in &mut spans {
             crate::observability::llm_account::stamp_agreed(
                 &mut span.attributes,
                 runs.iter().map(|run| &run.attributes),
             );
+            crate::observability::runtime_usage::stamp_trace_context(
+                &mut span.attributes,
+                &trace_spans,
+                &runs,
+            );
+            *span = span.clone().bounded();
         }
     }
     if let Err(error) = append_new(&journal, spans) {
@@ -103,6 +112,10 @@ pub fn missing_span(
     let mut common = TraceAttributes::new();
     common.insert("loom.role".into(), role.to_string());
     common.insert("loom.sweep_id".into(), trace.execution.clone());
+    common.insert(
+        "loom.lane".into(),
+        crate::observability::runtime_usage::lane_for_execution(&trace.execution).to_string(),
+    );
     if let Some(runtime) = runtime {
         common.insert("loom.runtime".into(), runtime.to_string());
     }
@@ -129,6 +142,10 @@ pub fn execution_usage(
     let mut common = TraceAttributes::new();
     common.insert("loom.role".into(), role.to_string());
     common.insert("loom.sweep_id".into(), trace.execution.clone());
+    common.insert(
+        "loom.lane".into(),
+        crate::observability::runtime_usage::lane_for_execution(&trace.execution).to_string(),
+    );
     if let Some(runtime) = runtime {
         common.insert("loom.runtime".into(), runtime.to_string());
     }
