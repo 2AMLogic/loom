@@ -5596,10 +5596,12 @@ dq_subst_span_text() {
 # operators, and a bad expression (`(( 1|#2 ))`) prints an error, returns
 # non-zero and lets the rest of the line run: `(( 1|#2 )) || cp ... MAIN/b`
 # really copies. The walker tracks the paren depth of an unquoted `((` and
-# keeps the `#` there. The `$(( ))` expansion, the `let`/`declare -i`/`$[ ]`
-# shapes and subscripts are left alone: bash aborts at their error, so
-# nothing after them runs (those shapes are deliberately left stripped: `let`,
-# `declare -i`, `$[ ]`, subscripts, `case` patterns, `$(( ))`). Only the arithmetic `((` is tracked; a blanket
+# keeps the `#` there. The `$(( ))` expansion is tracked too, as a side
+# effect of the `((` test (it cannot tell `$((` from `((`), which costs nothing.
+# The `let`/`declare -i`/`$[ ]` shapes and subscripts are left alone: bash
+# aborts at their error, so nothing after them runs (those shapes are
+# deliberately left stripped: `let`, `declare -i`, `$[ ]`, subscripts, `case`
+# patterns). Only the arithmetic `((` is tracked; a blanket
 # "any open paren" rule would keep real comments (`( echo x ;# don't`), and
 # a kept comment is exactly the #17060 mechanism, so it is not free.
 #
@@ -5609,7 +5611,8 @@ dq_subst_span_text() {
 # after it really runs. The walker tracks the brace depth of an unquoted
 # `${` and the span of an unquoted word-start `[[ ... ]]` and keeps the `#`
 # there. `$(` stays untracked: that is command-level shell, where the
-# comments are genuine. Shapes bash aborts on (`let`, `declare -i`, `$[ ]`,
+# comments are genuine. An unquoted backtick span is tracked too: a comment in
+# it ends at the closing backtick, so the write after it really runs. Shapes bash aborts on (`let`, `declare -i`, `$[ ]`,
 # subscripts, `case` patterns, the other `[[` operators) never reach the
 # write, so their stripping costs nothing.
 # =============================================================================
@@ -5644,6 +5647,10 @@ function comment_starts(s, i, prev) {
     # conditional (its =~ regex operand) the same bytes are word data, so the
     # "#" after one is not a comment (#17060 review).
     if (BR > 0 || CB > 0) return 0
+    # Inside an unquoted backtick substitution a comment ends at the closing
+    # backtick, not at end of line, so the write after it still runs; keep the
+    # text rather than strip past the closer (#17060 review).
+    if (BT > 0) return 0
     return !escaped(s, i - 1)
 }
 function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
@@ -5658,11 +5665,13 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     AR = 0       # open arithmetic (( paren depth (#17060 review)
     BR = 0       # open ${ ... } brace depth (#17060 review)
     CB = 0       # inside a [[ ... ]] conditional (#17060 review)
+    BT = 0       # inside an unquoted backtick substitution (#17060 review)
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
             if (c == SQ) { mode = 1; out = out c; prev = c; i++; continue }
             if (c == DQ) { mode = 2; out = out c; prev = c; i++; continue }
+            if (c == "`" && !escaped(s, i)) BT = (BT > 0 ? 0 : 1)
             if (c == "#" && comment_starts(s, i, prev)) {
                 while (i <= n && substr(s, i, 1) != "\n") i++
                 continue

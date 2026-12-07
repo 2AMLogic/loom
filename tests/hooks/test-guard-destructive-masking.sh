@@ -1094,6 +1094,34 @@ c17060_deny_names "write-confinement (#17060 review): escaped closer \${v%\}a|#b
     "$(c17060 'v=q; echo ${v%\}a|#b} ; cp /tmp/a @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review): escaped closer (( 1 \)\)|#2 )) ; cp -> deny, not truncated" \
     "$(c17060 '(( 1 \)\)|#2 )) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (cp) -> deny, not truncated" \
+    "$(c17060 'echo `echo a|#b` ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (tee) -> deny, not truncated" \
+    "$(c17060 'echo `echo a|#b` ; tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (echo >) -> deny, not truncated" \
+    "$(c17060 'echo `echo a|#b` ; echo z > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (echo >>) -> deny, not truncated" \
+    "$(c17060 'echo `echo a|#b` ; echo z >> @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (mkdir) -> deny, not truncated" \
+    "$(c17060 'echo `echo a|#b` ; mkdir @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (mv) -> deny, not truncated" \
+    "$(c17060 'echo `echo a|#b` ; mv /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (& cp) -> deny, not truncated" \
+    "$(c17060 'echo `echo a&#b` ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (; cp) -> deny, not truncated" \
+    "$(c17060 'echo `echo a;#b` ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (spaced | cp) -> deny, not truncated" \
+    "$(c17060 'echo `echo a |# b` ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (assignment cp) -> deny, not truncated" \
+    "$(c17060 'v=`echo x;#y` ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (&& cp) -> deny, not truncated" \
+    "$(c17060 'echo `true|#b` && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (second span cp) -> deny, not truncated" \
+    "$(c17060 'echo `date` `echo a|#b` ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): backtick body comment ends at the closing backtick (nested in $( ) cp) -> deny, not truncated" \
+    "$(c17060 'echo $(echo `echo a|#b`) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed backtick span still stripped, cp on next line -> deny" \
+    "$(c17060_two "echo \`date\` ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 rm -rf "$C17060_MAIN"
 
 echo ""
