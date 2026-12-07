@@ -85,23 +85,28 @@ _resync_hit() {
   return 1
 }
 
-# _resync_settings_wiring <release-tree> <pr-head-checkout> <diff-base-commit>
+# _resync_settings_wiring <release-tree> <pr-head-checkout> <diff-base-commit> [<pins>]
 # -- succeed only when .claude/settings.json in the checkout is exactly what the
 # RELEASE's installer writes into the diff base's copy (#16491). The file is
 # repo-owned and is no byte-copy of any defaults/ file, so the proof replays
 # the installer: in a scratch directory, the base's settings plus the hook
-# scripts the head carries byte-identical to the release's defaults/hooks/ go
-# through the release's own ensure_project_hook_wiring, and the whole result
-# must equal the head's file as JSON (keys sorted, array order kept). A script
-# the head wires but does not carry verbatim is not in the replay, so the
-# comparison fails; so does any extra permission, hook, command or timeout.
+# scripts the head carries byte-identical to the release's defaults/hooks/ --
+# or pinned in .loom/resync-ignore (<pins>, its entries; #17157) -- go through
+# the release's own ensure_project_hook_wiring, and the whole result must
+# equal the head's file as JSON (keys sorted, array order kept). The entry the
+# installer renders is a function of the hook's event and name alone, so a
+# pin, which by construction is not the release's bytes, cannot change what is
+# written for it. A script the head wires but carries in neither form, or as a
+# symlink, is not in the replay, so the comparison fails; so does any extra
+# permission, hook, command or timeout.
 # Nothing from the checkout is executed -- its settings are only parsed -- and
 # every write lands under the scratch directory. Any read, parse or provenance
 # failure fails: the caller reads that as dirty.
 _resync_settings_wiring() {
-  local rel root base lib head hooks scratch name rc=1
+  local rel root base pins lib head hooks scratch name rc=1
   rel="$(cd "${1:-}" 2>/dev/null && pwd)" && root="$(cd "${2:-}" 2>/dev/null && pwd)" || return 1
   base="${3:-}"
+  pins="${4:-}"
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
   lib="$rel/scripts/install/provision-hooks.sh"; head="$root/.claude/settings.json"; hooks="$root/.loom/hooks"
   [[ -f "$lib" && -f "$head" && ! -L "$head" && ! -L "$root/.claude" ]] || return 1
@@ -121,8 +126,8 @@ _resync_settings_wiring() {
     # shellcheck source=/dev/null
     source "$lib" >/dev/null 2>&1 || exit 1
     for name in "${_PHOOK_NAMES[@]}"; do
-      [[ -f "$hooks/$name" && ! -L "$hooks/$name" && -f "$rel/defaults/hooks/$name" ]] || continue
-      cmp -s "$hooks/$name" "$rel/defaults/hooks/$name" || continue
+      [[ -f "$hooks/$name" && ! -L "$hooks/$name" ]] || continue
+      cmp -s "$hooks/$name" "$rel/defaults/hooks/$name" || _resync_hit "$pins" ".loom/hooks/$name" || continue
       cp "$hooks/$name" ".loom/hooks/$name" || exit 1
     done
     ensure_project_hook_wiring "$scratch" >/dev/null 2>&1 || exit 1
@@ -183,7 +188,7 @@ resync_pr_scope() {
             # Only a MODIFIED settings file can be the installer's wiring of an
             # existing one; an added, removed or renamed one is not (#16491).
             [[ "$st" == modified && "$p" == .claude/settings.json ]] \
-              && _resync_settings_wiring "$rel" "$root" "$base" && cls=MANAGED
+              && _resync_settings_wiring "$rel" "$root" "$base" "$pins" && cls=MANAGED
           fi ;;
         removed)
           [[ -z "$up" || ! -f "$rel/$up" ]] && _resync_hit "$retired" "$p" && cls=PAYLOAD ;;
@@ -270,15 +275,18 @@ byte-copy of `defaults/.claude/settings.json` (upstream carries no `hooks`
 block; the installer renders one), so the classifier replays the release's own
 `ensure_project_hook_wiring` in a scratch directory on the settings the PR's
 diff base carries, wiring only the `.loom/hooks/` scripts the head holds
-byte-identical to the release's `defaults/hooks/`, and requires the result to
-equal the head's file as JSON (key order ignored, array order kept). A match
-reads `MANAGED` and needs no hand-read. Anything else reads `OFF_SURFACE` and
-blocks, as before: an extra permission, hook, edited command or changed
-timeout; a wired script or launcher (`hook-wiring.sh`) that is not the
-release's; invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the file.
-An added, removed or renamed settings file never qualifies. A `dirty` line for
-this file therefore means the PR changed more than the installer's wiring, not
-that the proof is missing a case.
+byte-identical to the release's `defaults/hooks/` or that `.loom/resync-ignore`
+pins (#17157), and requires the result to equal the head's file as JSON (key
+order ignored, array order kept). A match reads `MANAGED` and needs no
+hand-read. Anything else reads `OFF_SURFACE` and blocks, as before: an extra
+permission, hook, edited command or changed timeout; a wired script that is
+neither the release's nor pinned, that is absent from the head, or that is a
+symlink; a launcher (`hook-wiring.sh`) that is not the release's, pin or no
+pin; invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the settings
+file itself. An added, removed or renamed settings file never qualifies. A
+`dirty` line for this file therefore means the PR changed more than the
+installer's wiring, or that the head wires a script no pin covers — a repo
+that pins a hook gets the same `MANAGED` as one that does not.
 
 ### File it upstream (Judge and Doctor)
 
