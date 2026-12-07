@@ -12,6 +12,7 @@ use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::points_marker::resolve_points;
 use crate::story_points::POINTS_LABEL_PREFIX;
 use crate::telemetry::trace::journal::forge_output::record_labels;
+use crate::tools_mode::{curation_broker, workflow_gate, Entry};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
@@ -51,6 +52,19 @@ impl CurationCompleteArgs {
         self.run_with(std::ffi::OsStr::new("gh"), &policy, Some(&may_write), &|issue, points| {
             self.project_labels(std::ffi::OsStr::new("gh"), issue, points)
         })
+    }
+
+    /// Run on the route `mode` selects for `entry` (#14465, #15254): the
+    /// fleet route carries the label projection to the scoped broker
+    /// ([`Self::run_fleet`]); every other route is [`Self::run`]. The broker
+    /// resolves once the gate chose that route, and before the first forge
+    /// read, so a missing caller key is the actionable error.
+    pub fn run_gated(self, entry: Entry) -> Result<()> {
+        if workflow_gate(&self.workspace_root, true, entry)? {
+            self.run_fleet(&curation_broker()?)
+        } else {
+            self.run()
+        }
     }
 
     /// The fleet route (#14465): the reads (issue body, trusted comments)
