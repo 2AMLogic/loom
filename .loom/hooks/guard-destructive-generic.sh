@@ -12943,6 +12943,12 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (mt ~ /^\)/) {
                         sub(/^\)+/, "", mt)
                         sub(/^\)+/, "", tk)
+                        # An EMPTY command/arith substitution (`$( )`, `$(( ))`)
+                        # splits as an opener token plus a closer token: the
+                        # closer belongs to the substitution, which supplies no
+                        # field, so the opener is not an operand either --
+                        # else it is promoted into the destination slot.
+                        if (nf > 0 && nfargs[nf] ~ /^\$\(+$/) nf--
                         if (mt == "") continue
                         if (mt ~ /^#/) break
                         closer = 1
