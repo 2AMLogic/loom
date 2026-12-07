@@ -256,6 +256,39 @@ fn this_binarys_claims_are_versions_and_not_from_the_future() {
     assert!(v(REQUIRES_DAEMON) <= d.running.next_patch());
 }
 
+/// #17032: the ee request-changes handoff is a verb contract a shipped
+/// prompt reads. `champion-hold ratification` answers `doctor` and prints
+/// its key columns from 0.20.93 (#16715); an older daemon answers `stands`
+/// for a head the ee key rejected. v0.20.93 through v0.20.98 shipped that
+/// prompt with `requires_daemon` 0.20.92, so a 0.20.92 host was compatible
+/// with a 0.20.95 workspace. This payload's claim has to keep covering the
+/// handoff, so that pair is held and the host asked to roll.
+#[test]
+fn requires_daemon_covers_the_ratification_handoff() {
+    let handoff = v("0.20.93");
+    assert!(
+        v(REQUIRES_DAEMON) >= handoff,
+        "REQUIRES_DAEMON {REQUIRES_DAEMON} is below loom-daemon {handoff}, the first release \
+         whose champion-hold ratification verb answers doctor"
+    );
+    let stale = DaemonCompat {
+        running: v("0.20.92"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    // What v0.20.95 shipped: the hole the incident went through.
+    assert_eq!(classify(&meta(Some("0.20.95"), Some("0.20.92")), &stale), Compat::Compatible);
+    // The same workspace as this payload stamps it: held, and a roll demand.
+    let installed = meta(Some("0.20.95"), Some(REQUIRES_DAEMON));
+    assert_eq!(classify(&installed, &stale), Compat::NeedsNewerDaemon);
+    // A daemon at the claim carries the handoff and is dispatched.
+    let capable = DaemonCompat {
+        running: v(REQUIRES_DAEMON),
+        ..stale
+    };
+    assert_eq!(classify(&installed, &capable), Compat::Compatible);
+}
+
 #[test]
 fn requires_daemon_line_keeps_the_shape_the_installer_reads() {
     // scripts/install/loom-source-path.sh reads this line with sed.
