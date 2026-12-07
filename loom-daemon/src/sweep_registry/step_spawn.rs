@@ -111,6 +111,7 @@ use crate::step_dispatch::glm_escalation::{self, Escalation};
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
 
+mod builder_pr_recovery;
 mod builder_rollback;
 pub(crate) mod capture;
 pub mod draw_claims;
