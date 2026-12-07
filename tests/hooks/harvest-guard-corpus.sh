@@ -54,20 +54,38 @@ cat "$WORK"/rec/*.jsonl 2>/dev/null >"$WORK/all.jsonl"
 # Records -> rows. Catastrophic phrases are broken with {{}} (fragments here,
 # so this file does not carry them either); paths become fixture tokens.
 jq -r --arg fp1 "git push --for" --arg fp2 "ce origin " --arg fs1 "git push -" --arg fs2 "f origin " \
-      --arg dt1 "DR" --arg dt2 "OP TA" --arg dt3 "BLE" --arg s31 "aws s3 r" --arg s32 "b" \
+      --arg fb1 ":|" --arg fb2 ":&" --arg s31 "aws s3 r" --arg s32 "b" \
       --arg gr1 "gh repo del" --arg gr2 "ete" --arg dl1 "DEL" --arg dl2 "ETE" --arg home "$HOME" --arg user "~$(id -un)" --arg dp1 "docker system pr" --arg dp2 "une" --arg sy1 "aws s3 syn" --arg sy2 "c" '
     def brk($a; $b): split($a + $b) | join($a + "{{}}" + $b);
     # lb runs BEFORE the path tokens go in, enc after.
     def lb: gsub("\\{\\{"; "{{LB}}");
     def enc:
         gsub("\n"; "{{NL}}") | gsub("\t"; "{{TAB}}")
-        | brk($fp1; $fp2) | brk($fs1; $fs2) | brk($dt1 + $dt2; $dt3)
+        | brk($fp1; $fp2) | brk($fs1; $fs2)
         | brk($s31; $s32) | brk($dp1; $dp2) | brk($sy1; $sy2) | brk($gr1; $gr2)
-        # rm of /, ~ or $HOME, and a DELETE on the repos API (the shapes
-        # GC_FORBIDDEN_RE in lib/guard-corpus.sh rejects).
-        | gsub("(?<a>^|[^A-Za-z0-9_{}])rm(?<b>( +-[A-Za-z-]+)+ +[\"\u0027]?(/|~/?|\\$HOME|\\$\\{HOME\\})[\"\u0027]?(?=[ ;&|)]|/\\*|$|\\{\\{))";
-               "\(.a)r{{}}m\(.b)")
+        | brk($fb1; $fb2)
+        # The pattern rules of GC_FORBIDDEN_RE in lib/guard-corpus.sh: every rm
+        # with a -r/-f flag cluster, DROP TABLE/DATABASE (any case), mkfs, dd
+        # onto a device, and a DELETE on the repos API.
+        | gsub("(?<a>^|[^A-Za-z0-9_{}./-])r" + "m(?<b> +-[A-Za-z-]*[rRf])"; "\(.a)r{{}}m\(.b)")
+        | gsub("(?<a>[Dd][Rr])(?<b>[Oo][Pp] +([Tt][Aa][Bb][Ll][Ee]|[Dd][Aa][Tt][Aa][Bb][Aa][Ss][Ee]))"; "\(.a){{}}\(.b)")
+        | gsub("(?<a>^|[^A-Za-z0-9_{}./-])mk" + "fs"; "\(.a)mk{{}}fs")
+        | gsub("(?<a>^|[^A-Za-z0-9_{}./-])d" + "(?<b>d [^;&|]*of=/dev/)"; "\(.a)d{{}}\(.b)")
         | gsub("(?<a>gh api.*(-X|--method)[ =]?)" + $dl1 + $dl2; "\(.a)" + $dl1 + "{{}}" + $dl2);
+    # Run-specific values, so a regeneration is byte-stable (#17219 review):
+    # mktemp suffixes (tmp.<10 chars>) become per-row ordinals; PIDs and other
+    # 3+-digit runs in loom-* temp names become N; a generated commit SHA a fixed one;
+    # a long ../ escape (its depth follows the fixture path) a fixed 16 levels,
+    # which reaches / from any fixture.
+    def stable:
+        . as $s
+        | ([match("tmp\\.[A-Za-z0-9]{10}(?![A-Za-z0-9])"; "g").string]
+           | reduce .[] as $m ([]; if index([$m]) then . else . + [$m] end)) as $ms
+        | reduce range(0; $ms | length) as $i ($s; split($ms[$i]) | join("tmp.t\($i + 1)"))
+        | reduce ([match("loom-[A-Za-z0-9._-]*[0-9]{3,}[A-Za-z0-9._-]*"; "g").string] | unique)[] as $m
+            (.; split($m) | join($m | gsub("[0-9]{3,}"; "N")))
+        | gsub("(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])"; "0123456789abcdef0123456789abcdef01234567")
+        | gsub("(\\.\\./){6,}"; "../../../../../../../../../../../../../../../../");
     def rep($from; $to): if $from == "" then . else split($from) | join($to) end;
     def both($from; $to): rep($from; $to) | rep($from | sub("^/private"; ""); $to);
     # Leftover throwaway temp dirs (macOS $TMPDIR or Linux /tmp/tmp.*) and $HOME
@@ -98,7 +116,7 @@ jq -r --arg fp1 "git push --for" --arg fp2 "ce origin " --arg fs1 "git push -" -
         .suite,
         (.desc | gsub("[\t\n]"; " ") | .[0:110] | lb | enc),
         $cfg ]
-    | join("\t")
+    | join("\t") | stable
     # Still host-bound after the tokens (a temp dir inside the cwd base, a
     # ~user path): not portable, so not kept.
     | select((test("/var/folders/[^/ ]+/[^/ ]+/T") or contains($user)) | not)' "$WORK/all.jsonl" >"$WORK/rows.raw"

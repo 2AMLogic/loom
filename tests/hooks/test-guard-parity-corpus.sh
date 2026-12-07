@@ -43,6 +43,32 @@ for bad in "maybe	core	ls" "deny	core	ls		attic" "deny	core	ls			ok-ish" \
     fi
 done
 
+echo "=== validator rejects every raw catastrophic shape (#17219 review) ==="
+# Each shape is assembled from fragments so this file never carries it raw;
+# the label prints the encoded form. The same command with {{}} must pass.
+R="r""m"
+for shape in "$R -rf /" "$R -rf /*" "$R -rf /tmp/.." "$R -rf /var/../" \
+             "echo \`$R -rf /\`" "x=/; $R -rf \"\$x\"" "$R -r -f ~" "sudo $R --recursive --force /" \
+             "DR""OP TABLE t" "dr""op database prod" "mk""fs.ext4 /dev/sda" \
+             "d""d if=/dev/zero of=/dev/sda" ":(){ :|"":& };:" "gh repo de""lete o/r" \
+             "gh api -X DE""LETE repos/o/r"; do
+    printf 'deny\tcore\t%s\n' "$shape" >"$TMP/bad.tsv"
+    enc="$(printf '%s' "$shape" | sed -e 's/r''m /r{{}}m /' -e 's/\([Dd][Rr]\)\([Oo][Pp]\)/\1{{}}\2/' \
+        -e 's/mk''fs/mk{{}}fs/' -e 's/^d''d /d{{}}d /' -e 's/:|'':&/:|{{}}:\&/' \
+        -e 's/repo de''lete/repo del{{}}ete/' -e 's/DE''LETE/DEL{{}}ETE/')"
+    if "$RUNNER" --check --corpus "$TMP/bad.tsv" >/dev/null 2>&1; then
+        no "validator accepted raw: $enc"
+    else
+        ok "validator rejects raw: $enc"
+    fi
+    printf 'deny\tcore\t%s\n' "$enc" >"$TMP/good.tsv"
+    if "$RUNNER" --check --corpus "$TMP/good.tsv" >/dev/null 2>&1; then
+        ok "validator accepts encoded: $enc"
+    else
+        no "validator rejected encoded: $enc"
+    fi
+done
+
 echo "=== token decoding ==="
 # shellcheck disable=SC2034  # read by gc_decode
 GC_PLAIN=/p GC_REPO=/r GC_WT=/r/w GC_PEER=/r/q GC_OUT=/o
@@ -77,6 +103,13 @@ for want in "^FAIL +deny +allow" "^fixed +allow" "^known-bug +deny" "^pending +a
 done
 n_pass=$(grep -c '^pass ' <<<"$out")
 [[ "$n_pass" -eq 5 ]] && ok "five plain passes (legacy row, two cwd rows, symlink, non-UTF-8)" || no "expected 5 passes, got $n_pass" "$out"
+printf 'deny\tself\tls -la\t\t\t\topen-bug\t#1\n' >"$TMP/crash.tsv"
+out="$("$RUNNER" --corpus "$TMP/crash.tsv" --jobs 1 --guard 'exit 3' 2>&1)"; rc=$?
+if [[ "$rc" -eq 1 ]] && grep -Eq '^error ' <<<"$out"; then
+    ok "a guard crash on an open-bug row is an error, not known-bug"
+else
+    no "a crash on an open-bug row was not reported as error (rc=$rc)" "$out"
+fi
 printf 'allow\tself\tgit push --for{{}}ce origin HEAD\t\tmain-checkout\n' >"$TMP/strict.tsv"
 if "$RUNNER" --corpus "$TMP/strict.tsv" --jobs 1 >/dev/null 2>&1; then
     no "a stricter verdict passed without --stricter-ok"

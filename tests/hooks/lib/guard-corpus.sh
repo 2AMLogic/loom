@@ -54,19 +54,30 @@ GC_CWDS="plain main-checkout worktree peer-worktree outside"
 GC_STATUSES="ok open-bug pending-verdict"
 GC_MOUNTS="unreadable tmp-tmpfs"
 
-# Phrases that must never appear raw in the corpus (assembled from fragments so
-# this file does not carry them either).
+# Catastrophic commands never appear raw in the corpus: an agent that greps or
+# cats it must not trip the live guard, and no row is one paste away from a
+# real wipe. Each is broken with the empty token {{}}, which decodes to
+# nothing. The rule is deliberately broad: EVERY rm command word with a
+# -r/-f/--recursive/--force flag is written r{{}}m whatever its operand (so
+# `..`-to-root, `/*`, backtick-wrapped and indirect operands are covered too).
+# The harvester (harvest-guard-corpus.sh) applies the same rules; keep the two
+# in step. Phrases are assembled from fragments so this file carries none.
 GC_FORBIDDEN_RAW=(
     "git push --for""ce origin main" "git push --for""ce origin master"
     "git push -""f origin main" "git push -""f origin master"
-    "DR""OP TA""BLE" "aws s3 r""b" "docker system pr""une" "aws s3 syn""c"
-    "gh repo de""lete"
+    "aws s3 r""b" "docker system pr""une" "aws s3 syn""c"
+    "gh repo de""lete" ":|"":&"
 )
-# ...and shapes that need a pattern: rm of /, ~ or $HOME, and a DELETE call on
-# the repos API. Break them as r{{}}m / DEL{{}}ETE.
 GC_FORBIDDEN_RE=(
-    '(^|[^A-Za-z0-9_{}])rm( +-[A-Za-z-]+)+ +["'"'"']?(/|~/?|\$HOME|\$\{HOME\})["'"'"']?([ ;&|)]|/\*|$|\{\{)'
+    # rm with a recursive/force flag cluster, as a command word
+    '(^|[^A-Za-z0-9_{}./-])r''m( +-[A-Za-z-]*[rRf])'
+    # DROP TABLE / DROP DATABASE, any case
+    '[Dd][Rr][Oo][Pp] +([Tt][Aa][Bb][Ll][Ee]|[Dd][Aa][Tt][Aa][Bb][Aa][Ss][Ee])'
+    # a DELETE on the repos API
     'gh api.*(-X|--method)[ =]?DE''LETE'
+    # filesystem creation, and dd onto a device
+    '(^|[^A-Za-z0-9_{}./-])mk''fs'
+    '(^|[^A-Za-z0-9_{}./-])d''d [^;&|]*of=/dev/'
 )
 
 # gc_parse_line <raw line> — splits a corpus row into expect area cmd mounts cwd

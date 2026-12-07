@@ -136,8 +136,10 @@ while IFS=$'\t' read -r id got; do
         if [[ "$status" == open-bug ]]; then res=fixed; else res=pass; fi
     elif [[ "$STRICTER" -eq 1 && "$(gc_rank "$got")" -gt "$(gc_rank "$expect")" ]]; then
         if [[ "$status" == open-bug ]]; then res=fixed; else res=stricter; fi
-    elif [[ "$status" == open-bug ]]; then res=known-bug
+    # A crash is an error whatever the row's status: a known-bug row must not
+    # hide a guard that no longer runs.
     elif [[ "$got" == error ]]; then res=error
+    elif [[ "$status" == open-bug ]]; then res=known-bug
     else res=FAIL
     fi
     case "$res" in FAIL|error) fails=$((fails + 1)) ;; esac
