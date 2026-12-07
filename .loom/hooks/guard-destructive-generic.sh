@@ -5553,6 +5553,14 @@ dq_subst_span_text() {
 # segment, no cp at toks[1]. Direction, stated: a target from this pass can
 # only turn an allow into a deny, never the reverse.
 #
+# One consequence reaches outside the write idioms, in that same direction.
+# A `cd` behind an escaped separator is no cd to bash and none in the view,
+# so a RELATIVE write after one is judged in the checkout the shell stands
+# in -- the verdict of the bare write. The first pass still reads that tail
+# as a cd (#17064 owns the cwd trackers); from the main checkout it judged
+# `echo a\; cd /tmp/x; echo pwned > README.md` against /tmp/x and allowed
+# a write that lands in the main checkout, which this pass now denies.
+#
 # WHAT THE WALKER MODELS. Backslash parity: a backslash outside single quotes
 # consumes the NEXT byte with it -- an escaped byte is literal and opens no
 # quote -- so `a\\;` is an escaped backslash and a REAL separator, left alone,

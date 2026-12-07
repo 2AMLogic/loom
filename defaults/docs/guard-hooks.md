@@ -1413,12 +1413,16 @@ inert word byte, so the idiom's real operand is judged and the deny names it.
 The cut itself stays — `echo a\; cp … <main>/f` denies only because the cut
 exposes the cp — and the pass is additive like #8035 and #16823: it can turn
 an allow into a deny, never the reverse, and a command with no escaped
-separator outside quotes gets no further pass. Not modelled, each stated with
-its direction in the walker's header: quote state is read flat across a
-`$( … )` body rather than restarted inside it, a legacy backtick body folds
-one more backslash pair than the walker counts, and ANSI-C `$'…'` is read as
-qsplit() reads it. Regression coverage:
-`tests/hooks/test-guard-destructive-cp-mv-continuation.sh`.
+separator outside quotes gets no further pass. One consequence stays inside
+that direction: a `cd` behind an escaped separator is as little a cd in the
+view as it is to bash, so a relative write after one is judged in the
+checkout the shell stands in — a row the first pass allowed from the main
+checkout (`echo a\; cd /tmp/x; echo pwned > README.md`) now denies, exactly
+as its bare write always did. Not modelled, each stated with its direction in
+the walker's header: quote state is read flat across a `$( … )` body rather
+than restarted inside it, a legacy backtick body folds one more backslash
+pair than the walker counts, and ANSI-C `$'…'` is read as qsplit() reads it.
+Regression coverage: `tests/hooks/test-guard-destructive-cp-mv-continuation.sh`.
 
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 

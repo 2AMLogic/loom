@@ -628,8 +628,9 @@ echo -e "${YELLOW}--- qsplit() ESCAPED SEPARATOR: <BS>; / <BS>& / <BS>| do not e
 # CWD is the linked managed worktree of the issue's fixture
 # (make_wt_repo_linked); MAIN names the main checkout by absolute path.
 # Every row was read back under bash 5.2.21 in a throwaway sandbox; probed
-# on origin/main @ af7a48857, where every SAFETY row and the three-backslash
-# PARITY row (ca) ALLOWED and every other row already had this verdict. In
+# on origin/main @ af7a48857, where every SAFETY row, the three-backslash
+# PARITY row (ca) and the PIN (cl) ALLOWED and every other row already had
+# this verdict. In
 # the descriptions <BS> is one backslash: the harness prints them through
 # `echo -e`, which folds a pair.
 
@@ -745,6 +746,22 @@ assert_deny_reason_matches "cp-mv-continuation (cj): 'echo a<BS>; b; cp /tmp/a <
 # allows, like every other worktree-write-confinement deny.
 assert_allow_env "cp-mv-continuation (ck) PIN: 'cp /tmp/a <BS>; <main>/oos/' with LOOM_GUARD_WORKTREE_ISOLATION=0 -> allow" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a ${BS1}; $WT_ES_REPO/oos/" "$WT_ES_DIR"
+
+# --- PIN (cl)/(cm): what the outer view does to a `cd` behind an escaped
+# separator, which bash does not run. The view has no cd there either, so the
+# write is judged in the checkout the shell stands in. From the main checkout
+# that is the verdict of the bare write: (cl) ALLOWED before #17140, because
+# the first pass read the tail of the cut as a real cd and judged README.md
+# against /tmp/x, and bash writes the main checkout. From the worktree the
+# write lands in the worktree and both passes allow. The cwd trackers are
+# #17064's (PR #17082) and are not touched here: the first pass still tracks
+# the phantom cd, so `echo a<BS>; cd <main>; echo ok > src/f.txt` from the
+# worktree keeps its false deny. These two rows pin only this pass's half.
+assert_deny_reason_matches "cp-mv-continuation (cl) PIN: from the main checkout, 'echo a<BS>; cd /tmp/x; echo pwned > README.md' runs no cd -> deny naming README.md" \
+    "echo a${BS1}; cd /tmp/x; echo pwned > README.md" \
+    "write to '${WT_ES_MAIN_RE}/README\\.md' resolves to the main repository checkout" "$WT_ES_REPO"
+assert_allow "cp-mv-continuation (cm) PIN: from the worktree, 'echo a<BS>; cd /tmp/x; echo pwned > README.md' writes the worktree -> allow" \
+    "echo a${BS1}; cd /tmp/x; echo pwned > README.md" "$WT_ES_DIR"
 
 rm -rf "$WT_ES_REPO"
 
