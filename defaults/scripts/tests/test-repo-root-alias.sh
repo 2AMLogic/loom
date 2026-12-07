@@ -21,7 +21,12 @@
 # something there — and runs representative scripts and guards through the
 # symlinks from a consumer cwd.
 #
-# Part 3 (#17153): _find_workspace_root_from is the ONE `.loom`-directory walk
+# Part 3 (#16420, parent #16387): the same walk-up spelled straight from
+# ${BASH_SOURCE[0]} — the last tier of three hooks' MAIN_ROOT and of the two
+# spawn scripts' workspace, and worktree.sh's loom-tools backstop root. A last
+# tier behind a cwd tier only answers from a non-git cwd, so Part 3 runs each
+# site from one, by the payload's physical path.
+# Part 4 (#17153): _find_workspace_root_from is the ONE `.loom`-directory walk
 # (the opposite contract from _find_repo_root: here a `.loom` directory IS the
 # root signal, plus a `.git`-file branch to the main checkout). Eleven entry
 # points and lib/live-daemon-guard.sh used to carry private copies of it; this
@@ -352,9 +357,194 @@ fi
 git -C "$CONSUMER" worktree remove --force "$TMP/wt"
 
 # ---------------------------------------------------------------------------
-# Part 3 (#17153) — _find_workspace_root_from: one body for the `.loom` walk
+# Part 3 — the roots spelled from BASH_SOURCE (#16420)
 # ---------------------------------------------------------------------------
-echo "Part 3: workspace-root walk (one shared body)"
+# Part 2 covered roots derived from $SCRIPT_DIR. Six more shipped sites spelled
+# the same walk-up straight from ${BASH_SOURCE[0]}: the last tier of the three
+# hooks' MAIN_ROOT and of the two spawn scripts' workspace (each behind a
+# cwd-based `git rev-parse --git-common-dir`), and the root worktree.sh hands
+# its loom-tools backstop. (The seventh, locate-daemon-bin.sh's `self_root`, is
+# deliberately script-relative and unchanged.) A last tier behind a cwd tier
+# only answers when the cwd is NOT a git checkout, so each site runs from a
+# non-git cwd, by the payload's PHYSICAL path — machine-level wiring — where
+# the walk-up lands in the payload. In the three hooks even that did not reach
+# it: `cd "$(git rev-parse --git-common-dir)/.."` is `cd "/.."` outside a repo,
+# which SUCCEEDS as `/` (#7761), so MAIN_ROOT was `/`. The substitution is
+# emptiness-tested first now, and the non-git cwd falls through to the resolver.
+echo "Part 3: roots spelled from BASH_SOURCE (#16420)"
+
+NOGIT="$TMP/nogit"
+mkdir -p "$NOGIT"
+NOGIT_P="$(phys "$NOGIT")"
+cp "$DEFAULTS/hooks/skill-router.sh" "$DEFAULTS/hooks/methodology-inject.sh" "$INSTALL/defaults/hooks/"
+cp "$SCRIPTS/spawn-claude.sh" "$SCRIPTS/spawn-codex.sh" "$SCRIPTS/worktree.sh" "$INSTALL/defaults/scripts/"
+# What a payload-derived root would read, and where it would log. That nothing
+# was WRITTEN under the payload is observable (#16394); every check re-asserts it.
+mkdir -p "$INSTALL/.loom/config" "$INSTALL/.loom/context"
+printf '%s\n' '{"routes":[{"pattern":"implement the new feature","agent":"/loom:payload-agent","description":"payload"}]}' > "$INSTALL/.loom/config/skill-routes.json"
+printf '%s\n' 'PAYLOAD-CONTEXT' > "$INSTALL/.loom/context/universal.md"
+payload_untouched() { [[ ! -e "$INSTALL/.loom/logs" ]]; }
+via() { [[ "$1" == "$CONSUMER"/* ]] && echo "via the symlinked $2" || echo "from its physical payload path"; }
+
+# --- UserPromptSubmit hooks: MAIN_ROOT's last tier ------------------------------
+# A matching prompt with a session id: skill-router.sh answers with the route
+# and leaves a per-session marker, methodology-inject.sh with universal.md and
+# its own marker — each under whichever root MAIN_ROOT resolved.
+run_prompt_hook() { # <hook> [VAR=value ...]; cwd = $NOGIT
+    local hook="$1"
+    shift
+    (cd "$NOGIT" && "${CLEAN_ENV[@]}" "$@" bash "$hook" <<<'{"prompt":"please implement the new feature","session_id":"s1"}')
+}
+
+if command -v jq >/dev/null 2>&1; then
+    rm -rf "$CONSUMER/.loom/config"
+    out="$(run_prompt_hook "$INSTALL/defaults/hooks/skill-router.sh")"
+    [[ -z "$out" ]] && payload_untouched \
+        && pass "skill-router.sh from its physical payload path with a non-git cwd injects no payload route" \
+        || fail "skill-router.sh read the payload's routes: '$out'"
+
+    mkdir -p "$CONSUMER/.loom/config"
+    printf '%s\n' '{"routes":[{"pattern":"implement the new feature","agent":"/loom:consumer-agent","description":"consumer"}]}' > "$CONSUMER/.loom/config/skill-routes.json"
+    for hook in "$INSTALL/defaults/hooks/skill-router.sh" "$CONSUMER/.loom/hooks/skill-router.sh"; do
+        rm -rf "$CONSUMER/.loom/logs" "$INSTALL/.loom/logs"
+        out="$(run_prompt_hook "$hook" LOOM_PROJECT_ROOT="$CONSUMER")"
+        [[ "$out" == *"/loom:consumer-agent"* && "$out" != *"payload-agent"* && -f "$CONSUMER/.loom/logs/skill-router-seen/s1" ]] && payload_untouched \
+            && pass "skill-router.sh $(via "$hook" "hooks dir") with LOOM_PROJECT_ROOT routes by the consumer's table and marks the session there" \
+            || fail "skill-router.sh $hook with LOOM_PROJECT_ROOT: '$out'"
+    done
+
+    mkdir -p "$NOGIT/.loom/config"
+    printf '%s\n' '{"routes":[{"pattern":"implement the new feature","agent":"/loom:cwd-agent","description":"cwd"}]}' > "$NOGIT/.loom/config/skill-routes.json"
+    out="$(run_prompt_hook "$INSTALL/defaults/hooks/skill-router.sh")"
+    [[ "$out" == *"/loom:cwd-agent"* ]] && payload_untouched \
+        && pass "skill-router.sh with a non-git cwd and no root env falls back to the cwd" \
+        || fail "skill-router.sh cwd fallback: '$out'"
+
+    out="$(run_prompt_hook "$INSTALL/defaults/hooks/methodology-inject.sh")"
+    [[ -z "$out" ]] && payload_untouched \
+        && pass "methodology-inject.sh from its physical payload path with a non-git cwd injects no payload context" \
+        || fail "methodology-inject.sh injected the payload's context: '$out'"
+
+    mkdir -p "$CONSUMER/.loom/context"
+    printf '%s\n' 'CONSUMER-CONTEXT' > "$CONSUMER/.loom/context/universal.md"
+    for hook in "$INSTALL/defaults/hooks/methodology-inject.sh" "$CONSUMER/.loom/hooks/methodology-inject.sh"; do
+        rm -rf "$CONSUMER/.loom/logs" "$INSTALL/.loom/logs"
+        out="$(run_prompt_hook "$hook" LOOM_PROJECT_ROOT="$CONSUMER")"
+        [[ "$out" == *"CONSUMER-CONTEXT"* && "$out" != *"PAYLOAD-CONTEXT"* && -f "$CONSUMER/.loom/logs/methodology-inject-seen/s1" ]] && payload_untouched \
+            && pass "methodology-inject.sh $(via "$hook" "hooks dir") with LOOM_PROJECT_ROOT injects the consumer's context and marks the session there" \
+            || fail "methodology-inject.sh $hook with LOOM_PROJECT_ROOT: '$out'"
+    done
+
+    mkdir -p "$NOGIT/.loom/context"
+    printf '%s\n' 'NOGIT-CONTEXT' > "$NOGIT/.loom/context/universal.md"
+    out="$(run_prompt_hook "$INSTALL/defaults/hooks/methodology-inject.sh")"
+    [[ "$out" == *"NOGIT-CONTEXT"* ]] && payload_untouched \
+        && pass "methodology-inject.sh with a non-git cwd and no root env falls back to the cwd" \
+        || fail "methodology-inject.sh cwd fallback: '$out'"
+
+    # guard-worktree-paths.sh decides against MAIN_ROOT. Both roots carry a
+    # managed worktree (a `.loom-managed` sentinel two levels under
+    # `.loom/worktrees/`), so a target under the root the hook resolves is
+    # denied — and the deny is logged under it — and any other target allowed.
+    mkdir -p "$INSTALL/.loom/worktrees/issue-1" "$CONSUMER/.loom/worktrees/issue-1"
+    : > "$INSTALL/.loom/worktrees/issue-1/.loom-managed"
+    : > "$CONSUMER/.loom/worktrees/issue-1/.loom-managed"
+    guard_edit() { # <hook> <target> [VAR=value ...]; cwd = $NOGIT
+        local hook="$1" target="$2"
+        shift 2
+        jq -n --arg f "$target" --arg c "$NOGIT" '{tool_name:"Edit",tool_input:{file_path:$f},cwd:$c}' > "$TMP/p3-edit.json"
+        (cd "$NOGIT" && "${CLEAN_ENV[@]}" "$@" bash "$hook" < "$TMP/p3-edit.json")
+    }
+
+    out="$(guard_edit "$INSTALL/defaults/hooks/guard-worktree-paths.sh" "$INSTALL/README.md")"
+    [[ -z "$out" ]] && payload_untouched \
+        && pass "guard-worktree-paths.sh from its physical payload path with a non-git cwd does not guard the payload's checkout" \
+        || fail "guard-worktree-paths.sh took the payload for the main checkout: '$out'"
+
+    for hook in "$INSTALL/defaults/hooks/guard-worktree-paths.sh" "$CONSUMER/.loom/hooks/guard-worktree-paths.sh"; do
+        rm -rf "$CONSUMER/.loom/logs" "$INSTALL/.loom/logs"
+        out="$(guard_edit "$hook" "$CONSUMER/README.md" LOOM_PROJECT_ROOT="$CONSUMER")"
+        [[ "$out" == *"main repository checkout ('$CONSUMER_P')"* && -f "$CONSUMER/.loom/logs/hook-errors.log" ]] && payload_untouched \
+            && pass "guard-worktree-paths.sh $(via "$hook" "hooks dir") with LOOM_PROJECT_ROOT guards the consumer's checkout and logs the deny there" \
+            || fail "guard-worktree-paths.sh $hook with LOOM_PROJECT_ROOT: '$out'"
+    done
+
+    mkdir -p "$NOGIT/.loom/worktrees/issue-1"
+    : > "$NOGIT/.loom/worktrees/issue-1/.loom-managed"
+    out="$(guard_edit "$INSTALL/defaults/hooks/guard-worktree-paths.sh" "$NOGIT/README.md")"
+    [[ "$out" == *"main repository checkout ('$NOGIT_P')"* ]] && payload_untouched \
+        && pass "guard-worktree-paths.sh with a non-git cwd and no root env falls back to the cwd" \
+        || fail "guard-worktree-paths.sh cwd fallback: '$out'"
+else
+    skip "jq not installed: the three hook checks need it to build hook payloads"
+fi
+
+# --- spawn-claude.sh / spawn-codex.sh: the workspace's last tier ----------------
+# Neither script can run end-to-end here (the nice re-exec, CPU quota, container
+# admission and token selection all need a built loom-daemon), so a DEBUG trap
+# loaded through BASH_ENV stops the shell at the first simple command after
+# $WORKSPACE is assigned, and prints it.
+cat > "$TMP/stop-at-workspace.bash" <<'EOF'
+trap 'if [[ -n "${WORKSPACE:-}" ]]; then printf "%s\n" "$WORKSPACE"; exit 0; fi' DEBUG
+EOF
+spawn_workspace() { # <script> [VAR=value ...] -> the workspace; cwd = $NOGIT
+    local script="$1"
+    shift
+    (cd "$NOGIT" && "${CLEAN_ENV[@]}" BASH_ENV="$TMP/stop-at-workspace.bash" "$@" bash "$script")
+}
+
+for sp in spawn-claude.sh spawn-codex.sh; do
+    out="$(spawn_workspace "$INSTALL/defaults/scripts/$sp")"; rc=$?
+    [[ $rc -eq 0 && "$out" == "$NOGIT_P" ]] \
+        && pass "$sp from its physical payload path with a non-git cwd falls back to the cwd" \
+        || fail "$sp fallback: expected $NOGIT_P, got '$out' (rc=$rc)"
+
+    out="$(spawn_workspace "$CONSUMER/.loom/scripts/$sp" LOOM_PROJECT_ROOT="$CONSUMER")"; rc=$?
+    [[ $rc -eq 0 && "$out" == "$CONSUMER" ]] \
+        && pass "$sp via the symlinked scripts dir with LOOM_PROJECT_ROOT resolves that root" \
+        || fail "$sp with LOOM_PROJECT_ROOT: expected $CONSUMER, got '$out' (rc=$rc)"
+done
+
+# --- worktree.sh: the root handed to the loom-tools backstop -------------------
+# A loom-tools "build" that records its argv: it answers `worktree-lock --help`,
+# so the backstop accepts it, and refuses everything else, so `--sparse` stops
+# at its gate (exit 2) before anything is created. One per root — the payload's
+# is what a script-relative root would find. No installed loom-tools may come
+# first: the root is loom_locate_tools_bin's LAST tier.
+fake_tools() { # <root> <label>
+    mkdir -p "$1/target/release"
+    printf '#!/usr/bin/env bash\nprintf "%%s: %%s\\n" "%s" "${1:-}" >> "%s/tools-calls"\n[ "${1:-}" = worktree-lock ]\n' \
+        "$2" "$TMP" > "$1/target/release/loom-tools"
+    chmod +x "$1/target/release/loom-tools"
+}
+fake_tools "$CONSUMER_P" consumer
+fake_tools "$INSTALL_P" payload
+BARE_ENV=(env -i PATH="$(dirname "$(command -v git)"):/usr/bin:/bin" HOME="$TMP/emptyhome")
+EXPECT_CALLS=$'consumer: worktree-lock\nconsumer: worktree-sparse'
+
+: > "$TMP/tools-calls"
+out="$(cd "$CONSUMER" && "${BARE_ENV[@]}" bash "$INSTALL/defaults/scripts/worktree.sh" 4242 --sparse README.md 2>&1)"; rc=$?
+calls="$(cat "$TMP/tools-calls")"
+[[ $rc -eq 2 && "$calls" == "$EXPECT_CALLS" ]] \
+    && pass "worktree.sh from its physical payload path hands the backstop the consumer root, not the payload's build" \
+    || fail "worktree.sh backstop (rc=$rc): calls='$calls', out='$out'"
+
+: > "$TMP/tools-calls"
+out="$(cd "$NOGIT" && "${BARE_ENV[@]}" LOOM_PROJECT_ROOT="$CONSUMER" bash "$CONSUMER/.loom/scripts/worktree.sh" 4242 --sparse README.md 2>&1)"; rc=$?
+calls="$(cat "$TMP/tools-calls")"
+[[ $rc -eq 2 && "$calls" == "$EXPECT_CALLS" ]] \
+    && pass "worktree.sh via the symlinked scripts dir hands the backstop the LOOM_PROJECT_ROOT root" \
+    || fail "worktree.sh backstop with LOOM_PROJECT_ROOT (rc=$rc): calls='$calls', out='$out'"
+
+: > "$TMP/tools-calls"
+out="$(cd "$NOGIT" && "${BARE_ENV[@]}" bash "$INSTALL/defaults/scripts/worktree.sh" 4242 --sparse README.md 2>&1)"; rc=$?
+[[ $rc -eq 2 && ! -s "$TMP/tools-calls" && "$out" == *"no resolvable loom-daemon"* ]] \
+    && pass "worktree.sh with a non-git cwd and no root env finds no build — not the payload's" \
+    || fail "worktree.sh cwd fallback (rc=$rc): calls='$(cat "$TMP/tools-calls")', out='$out'"
+
+# Part 4 (#17153) — _find_workspace_root_from: one body for the `.loom` walk
+# ---------------------------------------------------------------------------
+echo "Part 4: workspace-root walk (one shared body)"
 
 # <cwd> -> the root the shared walk resolves from that cwd
 ws_from_cwd() { ( cd "$1" && source "$LIB/repo-root.sh" && _find_workspace_root_from ); }

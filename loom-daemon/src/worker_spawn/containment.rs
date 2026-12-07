@@ -651,6 +651,16 @@ fn extra_mounts(
     if let Some((host, dir)) = sink.filter(|(_, d)| !d.starts_with(workspace)) {
         out.push((host.clone(), dir.display().to_string(), false));
     }
+    // #17271: the daemon's gateway read-profile directory (`LOOM_GH_GATEWAY_DIR`),
+    // mounted read-only at path parity so contained reads reach `github-read`
+    // even when the daemon root sits outside the mounted workspace (and
+    // overlaying `:ro` when it sits inside it).
+    if let Some(dir) = env_nonempty(crate::forge_gateway::DIR_ENV).map(PathBuf::from) {
+        if dir.is_absolute() && crate::forge_gateway::safe_base(&dir) {
+            let spec = dir.display().to_string();
+            out.push((dir, spec, true));
+        }
+    }
     out
 }
 

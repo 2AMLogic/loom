@@ -327,6 +327,20 @@ fn child_env(
     if let Some(issue) = job.issue {
         env.push(format!("LOOM_PRIVATE_ISSUE={issue}"));
     }
+    // #17174: the step's scratch directory on the seat's cache volume, which
+    // the worker creates and points the step's `TMPDIR` at. An older image
+    // ignores the name and runs as before on the container's own temp base,
+    // so this is a Loom name, never `TMPDIR` itself: a `TMPDIR` naming a
+    // directory nobody created would fail every `mktemp` in the step.
+    let role = input
+        .iter()
+        .find_map(|item| item.strip_prefix("LOOM_ROLE="));
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    env.push(format!(
+        "{}={}",
+        seat_reclaim::STEP_SCRATCH_ENV,
+        seat_reclaim::step_scratch_dir(role, job.issue, &id[..8])
+    ));
     // Forced guard policy and the bound control identity. Both are set by this
     // host on the container process itself, so no worker-writable configuration
     // tier can weaken a guard category and no in-container process can forge
@@ -370,6 +384,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -430,6 +445,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -485,6 +501,65 @@ mod tests {
         // The value rule covers the new names too.
         let bad = ["GIT_AUTHOR_NAME=a\nb".to_string()];
         assert!(child_env(&bad, &config, &job, &config.primary(), &no_auth()).is_err());
+    }
+
+    /// #17174: a private-clone exec names the step a scratch directory on the
+    /// seat's cache volume — shaped so the idle seat pass reclaims a leftover
+    /// — carrying the job's role and issue, and never naming one twice.
+    #[test]
+    fn child_env_names_a_per_step_scratch_dir_on_the_seat_volume() {
+        let config = github_config("https://github.com/acme/widget");
+        let job = |issue: Option<u64>| lease::Job {
+            owner: "step-builder-17174-1".into(),
+            kind: JobKind::Sweep,
+            issue,
+            branch: None,
+            container_id: "a".repeat(64),
+            base_revision: "b".repeat(40),
+            host_pid: 1,
+            control: "c".repeat(64),
+            repository: String::new(),
+        };
+        let scratch = |input: &[&str], issue: Option<u64>| {
+            let input: Vec<String> = input.iter().map(|v| (*v).to_string()).collect();
+            let env =
+                child_env(&input, &config, &job(issue), &config.primary(), &no_auth()).unwrap();
+            env.into_iter()
+                .filter(|v| v.starts_with(&format!("{}=", seat_reclaim::STEP_SCRATCH_ENV)))
+                .map(|v| v.split_once('=').unwrap().1.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let named = scratch(&["LOOM_ROLE=builder"], Some(17174));
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].starts_with("/workspace/cache/builder-17174."), "{named:?}");
+        assert!(
+            seat_reclaim::is_step_scratch_dir(
+                crate::tokens_pool::private_workspace::CACHE,
+                &named[0]
+            ),
+            "{}",
+            named[0]
+        );
+        assert_ne!(named, scratch(&["LOOM_ROLE=builder"], Some(17174)), "each exec names its own");
+        // A role tick without an issue, a launch without a role, and a role
+        // that is not a plain identifier each still name a step-scratch shape.
+        for (input, issue, prefix) in [
+            (&["LOOM_ROLE=judge"][..], None, "/workspace/cache/judge-0."),
+            (&[][..], Some(7), "/workspace/cache/step-7."),
+            (
+                &["LOOM_ROLE=sweep-lifecycle"][..],
+                Some(9),
+                "/workspace/cache/sweep_lifecycle-9.",
+            ),
+        ] {
+            let named = scratch(input, issue);
+            assert_eq!(named.len(), 1, "{named:?}");
+            assert!(named[0].starts_with(prefix), "{named:?} does not start with {prefix}");
+            assert!(seat_reclaim::is_step_scratch_dir(
+                crate::tokens_pool::private_workspace::CACHE,
+                &named[0]
+            ));
+        }
     }
 
     /// #17083: the pick journal crosses a private clone as the container's
@@ -549,6 +624,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -593,6 +669,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -737,6 +814,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

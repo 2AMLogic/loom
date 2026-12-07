@@ -37,6 +37,12 @@
 //! `git.read-objects` (`ratification.pin_commit`) and the target repo's
 //! visibility as `repo.view` (`ratification.repo_private`).
 //!
+//! The PR's record and each page of its formal review history go out as
+//! `gh api --include` (#17244): the facade reads a call's HTTP status and
+//! rate-limit headers only from the status block that flag prints, so each
+//! of those reads is booked measured — charged or failed, never
+//! `unmeasured` — and the caller gets the body alone.
+//!
 //! # Read class (#15928)
 //!
 //! Every read a tick makes is a [`ReadClass::Hygiene`] read: the lane is a
@@ -1191,7 +1197,7 @@ pub enum WithheldClass {
     VerdictPlaceholder,
     /// The forge did not accept a comment, or a re-read of the PR's comments
     /// right before the dispatch or right before posting failed or was shed
-    /// (#16859).
+    /// (#16859). One class, and one counted attempt each (#15329).
     PostFailed,
     /// The review needs more than [`MAX_VERDICT_PARTS`] parts (#16143): it
     /// is withheld whole, never posted in part.
@@ -1334,19 +1340,20 @@ fn superseded_meanwhile(comments: &[Comment], key: Key, head_sha: &str, block_id
 /// Post one key's parsed review whole (#16143): its continuations first
 /// (parts 2..n), then the marker comment with part 1 — so the gate never
 /// sees "key posted" over a partial review. A continuation the forge refuses
-/// leaves no marker (`PostFailed`) and the next pass posts the whole review
-/// again. The full review text is logged once, first, so recovering a
-/// review — posted, refused or withheld — is a re-read and never a
-/// re-review. One that needs more than [`MAX_VERDICT_PARTS`] parts is
-/// withheld whole as [`WithheldClass::VerdictTooLong`].
+/// leaves no marker (`PostFailed`); the attempt counts toward the cap
+/// (#15329) and the next pass posts the whole review again. The full review
+/// text is logged once, first, so recovering a review — posted, refused or
+/// withheld — is a re-read and never a re-review. One that needs more than
+/// [`MAX_VERDICT_PARTS`] parts is withheld whole as
+/// [`WithheldClass::VerdictTooLong`].
 ///
 /// Right before the first comment goes out, the PR's trusted comments are
 /// read again through `prs` (#16859): the last look before it is a session
 /// old, and another writer may have marked this key at this head since. A
 /// marker already there — by [`marked_in`], the rule selection reads —
 /// posts nothing ([`KeyPost::Superseded`]). A re-read that fails or is shed
-/// withholds the post as [`WithheldClass::PostFailed`] (a backoff for this
-/// PR, never a counted attempt) rather than mint on an unread history.
+/// withholds the post as [`WithheldClass::PostFailed`] (a counted attempt,
+/// #15329) rather than mint on an unread history.
 #[allow(clippy::too_many_arguments)]
 fn post_review(
     pr: u64,
@@ -1530,7 +1537,10 @@ pub struct LanePass {
 /// candidate's sessions ended: a counted attempt
 /// ([`ratification_attempts::counts_toward_cap`]) is recorded in the ledger,
 /// anything else starts its backoff
-/// ([`ratification_attempts::backoff_for`]). The ledger is saved after each
+/// ([`ratification_attempts::backoff_for`]). A counted
+/// [`WithheldClass::PostFailed`] also emits one `ratification_lane.post_failed`
+/// span ([`post_failed_span`], #15329), where the attempt is recorded — never
+/// for an entry the pass merely loaded. The ledger is saved after each
 /// candidate that recorded an attempt, and pruned and saved again at the
 /// end; a ledger that cannot be read is treated as empty and one that
 /// cannot be saved is kept in `state.memory`, so the bound fails open and
@@ -1708,6 +1718,13 @@ pub fn run_lane_stats_with(
                             at: ended,
                         });
                         dirty = true;
+                        // One event per failed post just counted (#15329).
+                        // It is emitted here, where the attempt is recorded,
+                        // so loading or merging existing ledger entries
+                        // emits none.
+                        if *class == WithheldClass::PostFailed {
+                            record_post_failed(target_repo, pr, &head_sha, *key);
+                        }
                     } else {
                         let kind = backoff_for(*class, dispatched.failure(*key));
                         lock(state.memory).back_off(kind, &slot(*key), ended);
@@ -1995,6 +2012,20 @@ fn record_key(repo: &str, pr: u64, head_sha: &str, key: Key, outcome: &str) {
     }
 }
 
+/// Emit one `ratification_lane.post_failed` span for a failed post the pass
+/// just counted (when spans are exported on this host).
+fn record_post_failed(repo: &str, pr: u64, head_sha: &str, key: Key) {
+    if crate::observability::ops::spans_exported() {
+        crate::observability::ops::emit_span(post_failed_span(
+            repo,
+            pr,
+            head_sha,
+            key,
+            chrono::Utc::now(),
+        ));
+    }
+}
+
 /// Span attribute keys on `ratification_lane.tick`. They must be namespaced
 /// and registered in `bounded_attributes()`; bare keys are dropped at export.
 pub const KEY_REASON: &str = "loom.ratification.reason";
@@ -2109,8 +2140,10 @@ pub const KEY_REVIEW_KEY: &str = "loom.ratification.key";
 /// What the lane did for that key ([`KeyPost::wire`], or
 /// [`OUTCOME_CAPPED`] / [`OUTCOME_DEFERRED`] for a key not dispatched).
 pub const KEY_OUTCOME: &str = "loom.ratification.outcome";
-/// The per-key span's own attribute keys. They must be namespaced and
-/// registered in `bounded_attributes()`; bare keys are dropped at export.
+/// The per-key span's own attribute keys, on `ratification_lane.key` and on
+/// `ratification_lane.post_failed` ([`post_failed_span`]). They must be
+/// namespaced and registered in `bounded_attributes()`; bare keys are
+/// dropped at export.
 pub const KEY_SPAN_KEYS: [&str; 2] = [KEY_REVIEW_KEY, KEY_OUTCOME];
 /// The per-key outcome of a missing key the attempt cap kept from dispatch.
 pub const OUTCOME_CAPPED: &str = "capped";
@@ -2133,10 +2166,60 @@ pub fn key_span(
     outcome: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
-    use crate::telemetry::trace::{
-        instant, SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext,
-    };
-    let name = SpanName::RatificationLaneKey;
+    lane_span(
+        crate::telemetry::trace::SpanName::RatificationLaneKey,
+        repo,
+        pr,
+        head_sha,
+        key,
+        outcome,
+        at,
+    )
+}
+
+/// The `ratification_lane.post_failed` span (#15329): one per failed post
+/// the [attempt bound](super::ratification_attempts) counts, so the
+/// operator's `count` ruling can be read against its own frequency. The tick
+/// span's `loom.ratification.<key>.post_failed` says how many posts a tick
+/// lost; this says which repo, PR, head and key each one was, under its own
+/// queryable name — one span per failure, so two keys failing in one tick
+/// are two. It is emitted only where the lane records the attempt: a
+/// posted key, any other withheld class, a capped or deferred key and a
+/// reloaded ledger entry emit none. Its payload is the identifiers and the
+/// failure class (`loom.ratification.outcome` is `post_failed`), keyed like
+/// [`key_span`] and always its own root.
+#[must_use]
+pub fn post_failed_span(
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    lane_span(
+        crate::telemetry::trace::SpanName::RatificationLanePostFailed,
+        repo,
+        pr,
+        head_sha,
+        key,
+        WithheldClass::PostFailed.wire(),
+        at,
+    )
+}
+
+/// The construction behind [`key_span`] and [`post_failed_span`]: an
+/// instant, its own root, named `name` and keyed by repo, PR, head, key,
+/// outcome and the instant.
+fn lane_span(
+    name: crate::telemetry::trace::SpanName,
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    outcome: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    use crate::telemetry::trace::{instant, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
     let pr = pr.to_string();
     let head_sha = head_sha.to_ascii_lowercase();
     let context = TraceContext::derived(
@@ -2236,23 +2319,63 @@ impl<'a> GhPrSource<'a> {
         .map_err(|why| format!("comments could not be read: {why:#}"))
     }
 
-    /// A paginated REST listing as one JSON array, booked as
-    /// `ratification.pr_reviews` (`review.list-formal`): the PR's formal
-    /// review history. Any failed or unparseable read is an `Err` with the
-    /// bounded `gh` failure detail.
+    /// The PR's formal review history as one JSON array, booked as
+    /// `ratification.pr_reviews` (`review.list-formal`): `endpoint` is the
+    /// reviews listing without its query, read one page at a time, each page
+    /// its own `gh api --include` read (#17244), so the facade books it with
+    /// the HTTP status and rate-limit headers of that page's status block.
+    ///
+    /// One status block per execution, on purpose. `gh api --include
+    /// --paginate` prints every page's status block into the same stdout as
+    /// the bodies, and no boundary in that stream is independent of what the
+    /// forge returned — the reason `gh_invocation::paged` walks the pages
+    /// itself. A single-page execution opens with exactly one block, ended by
+    /// the first blank line.
+    ///
+    /// A page is followed while its `Link` header names a `rel="next"` page
+    /// or it is a full page (a proxy may drop the header); a walk that would
+    /// fill [`REVIEW_MAX_PAGES`] or outlive `gh_call::GH_TIMEOUT` — the
+    /// deadline the one `--paginate` process used to have — is an error,
+    /// never a shorter history. Any failed or unparseable page is an `Err`
+    /// with the bounded `gh` failure detail.
     fn get_detailed(&self, endpoint: &str) -> Result<Value, String> {
+        self.listing_pages(
+            endpoint,
+            std::time::Instant::now() + crate::claim_reconciliation::gh_call::GH_TIMEOUT,
+        )
+    }
+
+    /// [`Self::get_detailed`]'s walk, every page read before `deadline`.
+    fn listing_pages(&self, endpoint: &str, deadline: std::time::Instant) -> Result<Value, String> {
+        use crate::claim_reconciliation::gh_call;
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-        let inv =
-            crate::claim_reconciliation::gh_call::read("ratification.pr_reviews", &gh, self.root)
-                .args(["api", endpoint, "--paginate"]);
-        match inv.run() {
-            crate::cmd_out::CmdOutcome::Ran(out) if out.status.success() => {
-                crate::comment_trust::parse_listing(&out.stdout)
-                    .map(Value::Array)
-                    .ok_or_else(|| "listing did not parse".to_string())
+        let mut rows = Vec::new();
+        for page in 1..=REVIEW_MAX_PAGES {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!(
+                    "listing read outlived its {}s deadline",
+                    gh_call::GH_TIMEOUT.as_secs()
+                ));
             }
-            other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
+            let url = format!("{endpoint}?per_page={REVIEW_PER_PAGE}&page={page}");
+            let inv = gh_call::read_within("ratification.pr_reviews", &gh, self.root, left).args([
+                "api",
+                "--include",
+                &url,
+            ]);
+            let response = included_response(inv.run())?;
+            let batch = crate::comment_trust::parse_listing(response.body.as_bytes())
+                .ok_or_else(|| "listing did not parse".to_string())?;
+            let more = response.next_page || batch.len() >= REVIEW_PER_PAGE;
+            rows.extend(batch);
+            if !more {
+                return Ok(Value::Array(rows));
+            }
         }
+        Err(format!(
+            "listing fills all {REVIEW_MAX_PAGES} pages; the history may be incomplete"
+        ))
     }
 
     fn raw(&self, path: &str, git_ref: &str) -> Result<String, String> {
@@ -2265,6 +2388,39 @@ impl<'a> GhPrSource<'a> {
 /// 32-bit; a wider one is not a PR this forge can name.
 fn pr_number(pr: u64) -> Result<u32, String> {
     u32::try_from(pr).map_err(|_| format!("PR number {pr} is out of range"))
+}
+
+/// Reviews on a page of the formal review history: GitHub's REST maximum.
+const REVIEW_PER_PAGE: usize = crate::forge_pull_listing::PER_PAGE;
+
+/// The page budget of a PR's formal review history, the same 30 pages of 100
+/// the shared changed-file and comment walkers allow. A history that fills
+/// every page cannot be told from a `Link` loop, so it is an error: an
+/// incomplete history must never read as a complete one.
+const REVIEW_MAX_PAGES: usize = 30;
+
+/// Why a `gh api --include` that exited 0 is still no answer: its output did
+/// not open with a `2xx` status block, so there is no body to hand a caller.
+const NO_2XX_STATUS_BLOCK: &str = "exit 0 with no 2xx HTTP status block";
+
+/// The response of one `gh api --include` read (#17244). The facade reads a
+/// call's HTTP status and rate-limit headers only from the status block that
+/// flag prints, and `telemetry-query github-spend` books an `ok` row with no
+/// status as `unmeasured`; so the read is sent with `--include`, and the
+/// block is split off here with the shared parser — the caller gets the
+/// body alone. A run that did not exit 0 is its bounded `gh` failure detail;
+/// a zero exit with no `2xx` block to split is an error, never a body.
+fn included_response(
+    out: crate::cmd_out::CmdOutcome,
+) -> Result<crate::forge_listing::HttpResponse, String> {
+    match out {
+        crate::cmd_out::CmdOutcome::Ran(output) if output.status.success() => {
+            crate::forge_listing::parse_http_response(&String::from_utf8_lossy(&output.stdout))
+                .filter(|response| (200..=299).contains(&response.status))
+                .ok_or_else(|| NO_2XX_STATUS_BLOCK.to_string())
+        }
+        other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
+    }
 }
 
 /// Page budget of the open-PR listing: 10 x 100 open PRs, the budget the
@@ -2714,30 +2870,30 @@ impl GhPrSource<'_> {
     /// The PR's head and author (#15870), or why the record could not be
     /// read. The same fail-closed contract as the head check always had: a
     /// missing or malformed head is an error, never a guess.
+    ///
+    /// Sent as `gh api --include` (#17244), so the facade books the read with
+    /// its HTTP status and rate-limit headers; the status block is split off
+    /// before the record is parsed.
     pub fn pr_record(&self, pr: u64) -> Result<PrRecord, String> {
         let endpoint = format!("repos/{}/pulls/{pr}", self.nwo);
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
         let inv =
             crate::claim_reconciliation::gh_call::read("ratification.pr_head", &gh, self.root)
-                .args(["api", &endpoint]);
-        match inv.run() {
-            crate::cmd_out::CmdOutcome::Ran(out) if out.status.success() => {
-                let record: Value = serde_json::from_slice(&out.stdout)
-                    .map_err(|_| "PR record was not valid JSON".to_string())?;
-                let sha = record
-                    .pointer("/head/sha")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "head sha missing from the PR record".to_string())?;
-                if !is_full_sha(sha) {
-                    return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
-                }
-                Ok(PrRecord {
-                    head_sha: sha.to_ascii_lowercase(),
-                    author: crate::comment_trust::Author::from_json(&record),
-                })
-            }
-            other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
+                .args(["api", "--include", &endpoint]);
+        let response = included_response(inv.run())?;
+        let record: Value = serde_json::from_str(&response.body)
+            .map_err(|_| "PR record was not valid JSON".to_string())?;
+        let sha = record
+            .pointer("/head/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "head sha missing from the PR record".to_string())?;
+        if !is_full_sha(sha) {
+            return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
         }
+        Ok(PrRecord {
+            head_sha: sha.to_ascii_lowercase(),
+            author: crate::comment_trust::Author::from_json(&record),
+        })
     }
 
     /// The PR's complete review history as the REST listing reports it, in
@@ -2750,7 +2906,7 @@ impl GhPrSource<'_> {
     /// dropped: no login, no operator.
     pub fn pr_reviews(&self, pr: u64) -> Result<Vec<Value>, String> {
         let list = self
-            .get_detailed(&format!("repos/{}/pulls/{pr}/reviews?per_page=100", self.nwo))
+            .get_detailed(&format!("repos/{}/pulls/{pr}/reviews", self.nwo))
             .map_err(|why| format!("reviews could not be read: {why}"))?;
         let Value::Array(list) = list else {
             return Err("reviews could not be read: listing was not an array".to_string());
@@ -3669,7 +3825,9 @@ cat "${{0%/*}}/$body"
     /// A `gh` stand-in for the lane's three remaining reads (#15912): the PR
     /// record (`GET pulls/{n}`), the pin's commit (`GET commits/{sha}`) and
     /// the repo's visibility (`GET repos/{o}/{r}`), plus the instruction
-    /// content a resolved pin goes on to read. A `fail` file fails them all.
+    /// content a resolved pin goes on to read. The record answers only an
+    /// `--include` request, behind its status block (#17244). A `fail` file
+    /// fails them all.
     fn write_record_gh(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(dir.join("instructions.md"), "Review the key.").unwrap();
@@ -3680,7 +3838,8 @@ case "$*" in
   *'Accept: application/vnd.github.raw'*) cat '{instructions}'; exit 0 ;;
 esac
 case "$2" in
-  repos/o/r/pulls/7) printf '%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"fixture-owner","type":"User"}},"author_association":"OWNER"}}' ;;
+  --include) test "$3" = repos/o/r/pulls/7 || exit 64
+    printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"fixture-owner","type":"User"}},"author_association":"OWNER"}}' ;;
   repos/o/instructions/commits/{sha}) printf '%s' '{sha}' ;;
   repos/o/r) printf 'false' ;;
   *) exit 64 ;;
@@ -3760,10 +3919,308 @@ esac
         assert_eq!(rows.len(), 3, "exactly the three reads: {rows:?}");
     }
 
+    /// The status block a core read answers with under `--include`, as
+    /// `printf` prints it: a `200` with the free rate-limit headers. A read's
+    /// arm adds its own last header, if it has one, then the blank line
+    /// before the body.
+    const INCLUDED_200: &str = r"HTTP/2.0 200 OK\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Limit: 15000\r\nX-Ratelimit-Remaining: 4446\r\nX-Ratelimit-Used: 10554\r\nX-Ratelimit-Reset: 1899999999\r\n";
+
+    /// A `gh` stand-in for the lane's PR record and review-history reads
+    /// (#17244), answering like the real one: a status block only when
+    /// `--include` was asked for, then the body. The record is `pr.json`.
+    /// Page 1 of the review history is `reviews-1.json`, every later page
+    /// `reviews-2.json`; a page's `Link` header names the next page — page
+    /// 1's unless a `last1` file exists, a later page's while an `endless`
+    /// file exists. A `fail` file fails every read and a `fail2` file every page
+    /// past the first, with gh's `502` diagnostic; a `bare` file leaves the
+    /// status block off, and a `notfound` file answers `404` with a zero
+    /// exit. Anything else is a refusal, so a read the test did not plan is
+    /// loud. Returns the program and the log every argv was appended to.
+    fn write_measured_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.join("gh.log");
+        let script = format!(
+            r#"printf '%s\n' "$*" >> '{log}'
+if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
+test "$1" = api && test "$2" = --include || exit 64
+if test -f '{notfound}'; then printf 'HTTP/2.0 404 Not Found\r\n\r\n{{"message":"Not Found"}}\n'; exit 0; fi
+block() {{
+  test -f '{bare}' || printf '{block}'
+  test -z "$link" || printf 'Link: <https://api.github.com/repositories/7/pulls/7/reviews?per_page=100&page=2>; rel="next"\r\n'
+  printf '\r\n'
+}}
+case "$3" in
+  repos/o/r/pulls/7) block; cat '{pr}' ;;
+  'repos/o/r/pulls/7/reviews?per_page=100&page=1') test -f '{last1}' || link=1; block; cat '{reviews1}' ;;
+  'repos/o/r/pulls/7/reviews?per_page=100&page='*)
+    test ! -f '{fail2}' || {{ echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; }}
+    test ! -f '{endless}' || link=1
+    block; cat '{reviews2}' ;;
+  *) echo "unexpected: $*" 1>&2; exit 64 ;;
+esac"#,
+            log = log.display(),
+            fail = dir.join("fail").display(),
+            fail2 = dir.join("fail2").display(),
+            bare = dir.join("bare").display(),
+            notfound = dir.join("notfound").display(),
+            last1 = dir.join("last1").display(),
+            endless = dir.join("endless").display(),
+            block = INCLUDED_200,
+            pr = dir.join("pr.json").display(),
+            reviews1 = dir.join("reviews-1.json").display(),
+            reviews2 = dir.join("reviews-2.json").display(),
+        );
+        (crate::gh_invocation::test_support::stub(dir, "gh-measured", &script), log)
+    }
+
+    /// The sink lines a read booked: the `calls-` files of `sink`, as JSON.
+    fn sink_lines(sink: &std::path::Path) -> Vec<serde_json::Value> {
+        let mut lines = Vec::new();
+        for entry in std::fs::read_dir(sink).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("calls-") {
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                lines.extend(text.lines().map(|l| serde_json::from_str(l).unwrap()));
+            }
+        }
+        lines
+    }
+
+    /// The row booked under `caller`.
+    fn booked<'a>(lines: &'a [serde_json::Value], caller: &str) -> &'a serde_json::Value {
+        lines
+            .iter()
+            .find(|l| l["c"] == caller)
+            .unwrap_or_else(|| panic!("no {caller} row in {lines:?}"))
+    }
+
+    /// The row is `ok` under `operation` with the response's rate-limit
+    /// headers: its status block was read, so `github-spend` books it
+    /// charged, never `unmeasured`.
+    fn assert_measured(row: &serde_json::Value, operation: &str) {
+        assert_eq!((row["o"].as_str(), row["op"].as_str()), (Some("ok"), Some(operation)), "{row}");
+        assert_eq!(
+            (row["rem"].as_u64(), row["usd"].as_u64(), row["rst"].as_i64()),
+            (Some(4446), Some(10554), Some(1_899_999_999)),
+            "no rate-limit headers on the row: {row}"
+        );
+    }
+
+    /// Run `read` over a [`write_measured_gh`] stub in `dir`, with the call
+    /// sink on this thread: every argv the stub saw, and the rows booked.
+    fn measured_reads(
+        dir: &std::path::Path,
+        read: impl FnOnce(&GhPrSource<'_>),
+    ) -> (String, Vec<serde_json::Value>) {
+        use crate::forge_call_stats::set_test_sink_dir;
+        let (program, log) = write_measured_gh(dir);
+        let _routing = lane_routing(dir, program);
+        let policy = lane_policy();
+        let source = GhPrSource::new(dir, "o/r", &policy);
+        let sink = tempfile::tempdir().unwrap();
+        set_test_sink_dir(Some(sink.path().to_path_buf()));
+        read(&source);
+        set_test_sink_dir(None);
+        (std::fs::read_to_string(&log).unwrap_or_default(), sink_lines(sink.path()))
+    }
+
+    /// A formal review record as the REST listing reports it.
+    fn review(id: u64) -> Value {
+        json!({"id": id, "state": "APPROVED", "commit_id": SHA, "user": {"login": "fixture-owner"}})
+    }
+
+    /// #17244: the PR record read goes out as `gh api --include`, so the
+    /// facade books it with its status and rate-limit headers — never the
+    /// bare `ok` that `github-spend` reports as `unmeasured` — and the caller
+    /// still gets the record: the head, and the author the trust policy reads.
+    #[cfg(unix)]
+    #[test]
+    fn the_pr_record_read_is_booked_with_its_http_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pr.json"),
+            json!({"head": {"sha": SHA}, "user": {"login": "alice", "type": "User"},
+                   "author_association": "NONE"})
+            .to_string(),
+        )
+        .unwrap();
+        let (argv, lines) = measured_reads(dir.path(), |source| {
+            let record = source.pr_record(7).expect("record");
+            assert_eq!(record.head_sha, SHA);
+            assert_eq!(record.author.login.as_deref(), Some("alice"));
+        });
+        assert_eq!(argv, "api --include repos/o/r/pulls/7\n");
+        assert_eq!(lines.len(), 1, "one read, one row: {lines:?}");
+        assert_measured(booked(&lines, "ratification.pr_head"), "pr.view-state");
+    }
+
+    /// #17244: the review history is read one `gh api --include` page at a
+    /// time, so each page is booked with its own HTTP evidence — never the
+    /// bare `ok` that `github-spend` reports as `unmeasured` — and a history
+    /// that spans pages comes back whole, in the forge's order.
+    #[cfg(unix)]
+    #[test]
+    fn the_review_history_is_booked_page_by_page_and_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        // A full first page that names the next one, then a short last page.
+        let page_one: Vec<_> = (1..=100).map(review).collect();
+        std::fs::write(
+            dir.path().join("reviews-1.json"),
+            serde_json::to_string(&page_one).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("reviews-2.json"),
+            serde_json::to_string(&vec![review(101), review(102)]).unwrap(),
+        )
+        .unwrap();
+        let (argv, lines) = measured_reads(dir.path(), |source| {
+            let history = source.pr_reviews(7).expect("reviews");
+            let ids: Vec<u64> = history.iter().map(|r| r["id"].as_u64().unwrap()).collect();
+            assert_eq!(
+                ids,
+                (1..=102).collect::<Vec<_>>(),
+                "every review of both pages, in the forge's order"
+            );
+        });
+        assert_eq!(
+            argv,
+            "api --include repos/o/r/pulls/7/reviews?per_page=100&page=1\n\
+             api --include repos/o/r/pulls/7/reviews?per_page=100&page=2\n"
+        );
+        let rows: Vec<_> = lines
+            .iter()
+            .filter(|l| l["c"] == "ratification.pr_reviews")
+            .collect();
+        assert_eq!((lines.len(), rows.len()), (2, 2), "one row per page: {lines:?}");
+        for row in rows {
+            assert_measured(row, "review.list-formal");
+        }
+    }
+
+    /// #17244: the forge's `Link` header ends the walk, and a short page that
+    /// names a next page does not — nor does a full page that names none,
+    /// since a proxy may drop the header. Each case is `(rows on page 1,
+    /// whether page 1 names the next, rows on page 2, pages read, reviews)`.
+    #[cfg(unix)]
+    #[test]
+    fn the_review_walk_follows_the_link_header_and_never_stops_at_a_full_page() {
+        for (first, named, second, pages, reviews) in [
+            (3, false, 0, 1, 3),
+            (100, false, 0, 2, 100),
+            (3, true, 2, 2, 5),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let page = |n: usize| {
+                serde_json::to_string(&(1..=n as u64).map(review).collect::<Vec<_>>()).unwrap()
+            };
+            std::fs::write(dir.path().join("reviews-1.json"), page(first)).unwrap();
+            std::fs::write(dir.path().join("reviews-2.json"), page(second)).unwrap();
+            if !named {
+                std::fs::write(dir.path().join("last1"), "").unwrap();
+            }
+            let (argv, _) = measured_reads(dir.path(), |source| {
+                assert_eq!(source.pr_reviews(7).expect("reviews").len(), reviews);
+            });
+            assert_eq!(argv.lines().count(), pages, "{first}/{named}/{second}: {argv}");
+        }
+    }
+
+    /// #17244: a history whose every page names the next is a `Link` loop,
+    /// not a listing. The walk stops at the page budget and the read is an
+    /// error — never the pages it managed to read.
+    #[cfg(unix)]
+    #[test]
+    fn a_review_history_that_never_ends_is_an_error_at_the_page_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("reviews-1.json"), "[]").unwrap();
+        std::fs::write(dir.path().join("reviews-2.json"), "[]").unwrap();
+        std::fs::write(dir.path().join("endless"), "").unwrap();
+        let (argv, _) = measured_reads(dir.path(), |source| {
+            let why = source.pr_reviews(7).unwrap_err();
+            assert!(why.contains("fills all 30 pages"), "{why}");
+        });
+        assert_eq!(argv.lines().count(), 30, "{argv}");
+    }
+
+    /// #17244: the walk keeps the deadline the one `--paginate` process had.
+    /// With no time left it sends no page and is an error — never a shorter
+    /// history.
+    #[cfg(unix)]
+    #[test]
+    fn a_review_walk_out_of_time_sends_no_page_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("reviews-1.json"), "[]").unwrap();
+        let (program, log) = write_measured_gh(dir.path());
+        let _routing = lane_routing(dir.path(), program);
+        let policy = lane_policy();
+        let source = GhPrSource::new(dir.path(), "o/r", &policy);
+        let why = source
+            .listing_pages("repos/o/r/pulls/7/reviews", std::time::Instant::now())
+            .unwrap_err();
+        assert!(why.contains("outlived its"), "{why}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "", "no page was sent");
+    }
+
+    /// #17244: both reads fail closed on an answer that is not a `2xx` status
+    /// block followed by the body the read expects — a zero exit with no
+    /// block to split, a non-`2xx` block, a malformed body, a `gh` failure —
+    /// and a review history whose later page fails or does not parse is
+    /// unread, never its first page alone.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_that_is_not_a_2xx_block_and_its_body_fails_closed() {
+        // (name, the stub file that makes it answer so, what each read says)
+        for (name, file, said) in [
+            ("bare", "bare", "no 2xx HTTP status block"),
+            ("notfound", "notfound", "no 2xx HTTP status block"),
+            ("fail", "fail", "502"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("pr.json"), "{}").unwrap();
+            std::fs::write(dir.path().join("reviews-1.json"), "[]").unwrap();
+            std::fs::write(dir.path().join(file), "").unwrap();
+            measured_reads(dir.path(), |source| {
+                let why = source.pr_record(7).unwrap_err();
+                assert!(why.contains(said), "{name}, record: {why}");
+                let why = source.pr_reviews(7).unwrap_err();
+                assert!(why.contains(said), "{name}, reviews: {why}");
+            });
+        }
+
+        // A malformed body: the record is not JSON, the listing not an array.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pr.json"), "{").unwrap();
+        std::fs::write(dir.path().join("reviews-1.json"), "[{").unwrap();
+        std::fs::write(dir.path().join("last1"), "").unwrap();
+        measured_reads(dir.path(), |source| {
+            assert!(source.pr_record(7).unwrap_err().contains("not valid JSON"));
+            assert!(source.pr_reviews(7).unwrap_err().contains("did not parse"));
+        });
+
+        // A later page that fails, or that does not parse, loses the history.
+        for (file, second, said) in [("fail2", "[]", "502"), ("", "[{", "did not parse")] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("reviews-1.json"),
+                serde_json::to_string(&vec![review(1)]).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("reviews-2.json"), second).unwrap();
+            if !file.is_empty() {
+                std::fs::write(dir.path().join(file), "").unwrap();
+            }
+            let (argv, _) = measured_reads(dir.path(), |source| {
+                let why = source.pr_reviews(7).unwrap_err();
+                assert!(why.contains(said), "{file}: {why}");
+            });
+            assert_eq!(argv.lines().count(), 2, "the walk reached the second page: {argv}");
+        }
+    }
+
     /// A `gh` stand-in for every read the lane and the status report make
     /// (#15928): the open-PR listing, PR 7's changed files and its comment
     /// page (`--include`, each with its ETag), the head content of a
-    /// candidate file, the PR's record and its review history. Anything else
+    /// candidate file, the PR's record and its review history — the last two
+    /// only under `--include`, behind a status block (#17244). Anything else
     /// is a refusal, so a read the test did not plan is loud. A pass that
     /// dispatches (#16859) also reads a pin's commit and the target repo's
     /// visibility, and its instruction pins are answered by the raw case.
@@ -3791,11 +4248,12 @@ case "$*" in
   *'pulls?state=open'*) etag=p1; body=listing.json ;;
   *'/pulls/7/files?'*) etag=f1; body=files.json ;;
   *'/issues/7/comments?'*) etag=c1; body=comments.json ;;
-  *repos/o/r/pulls/7/reviews*) echo '[]'; exit 0 ;;
+  *repos/o/r/pulls/7/reviews*) test "$2" = --include || exit 64; printf 'HTTP/2.0 200 OK\r\n\r\n[]'; exit 0 ;;
   *'/commits/'*) printf '%s' '{sha}'; exit 0 ;;
   *'repos/o/r --jq .private') printf 'false'; exit 0 ;;
   *repos/o/r/pulls/7)
-    printf '%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"alice","type":"User"}},"author_association":"NONE"}}'
+    test "$2" = --include || exit 64
+    printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"alice","type":"User"}},"author_association":"NONE"}}'
     exit 0 ;;
   *) echo "unexpected: $*" 1>&2; exit 64 ;;
 esac
@@ -4154,8 +4612,9 @@ cat "${{0%/*}}/$body"
     /// #16859: the re-read right before a marker is posted is one more
     /// Hygiene read of the comment history. When the router sheds it, the
     /// pass withholds the marker as `post_failed` — never minting on an
-    /// unread history — and that PR backs off; once it is served again the
-    /// keys post.
+    /// unread history — and each withheld key is one counted attempt
+    /// (#15329), with no backoff; once the page is served again the keys
+    /// post.
     #[cfg(unix)]
     #[test]
     fn a_shed_reread_before_the_post_withholds_the_marker() {
@@ -4163,7 +4622,7 @@ cat "${{0%/*}}/$body"
         use crate::forge_identity::{ReadClass, RouteRequest};
         use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
         use crate::gh_invocation::test_routing::{self, TestRouting};
-        use crate::role_runner::ratification_attempts::LaneMemory;
+        use crate::role_runner::ratification_attempts::{ledger_path, load, LaneMemory};
         use crate::role_runner::ratification_dispatch::GhInstructionSource;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -4205,10 +4664,11 @@ cat "${{0%/*}}/$body"
         let instructions = GhInstructionSource { root: dir.path() };
         let sink = Posted::default();
         let memory = std::sync::Mutex::new(LaneMemory::default());
+        let ledger = ledger_path(dir.path());
         let now = Cell::new(chrono::Utc::now());
         let state = LaneState {
             memory: &memory,
-            ledger: None,
+            ledger: Some(&ledger),
             clock: &|| now.get(),
         };
 
@@ -4242,33 +4702,17 @@ cat "${{0%/*}}/$body"
         }
         let o = TickOutcome::from_pass(&pass);
         assert_eq!((o.posted, o.withheld, o.superseded), (0, 2, 0));
+        // The sessions were spent and nothing was posted: one counted
+        // attempt per key (#15329), and no backoff.
+        let records = load(&ledger).unwrap().attempts;
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // Pass 2: the PR is backed off, so no session runs and only
-        // selection's read is made.
+        // Pass 2: with the page served again (the conditional reader's
+        // `304`), nothing holds the keys back: both sessions run again and
+        // both keys post.
         shed.set(false);
-        let mut idle = Reviewing {
-            last: Cell::new(None),
-            calls: Vec::new(),
-            shed: None,
-        };
         let routes = comment_routes.get();
-        let pass = run_lane_stats_with(
-            &cfg,
-            None,
-            "o/r",
-            &source,
-            &instructions,
-            &sink,
-            &mut idle,
-            &state,
-        );
-        assert!(idle.calls.is_empty());
-        assert_eq!((pass.deferred, pass.held), (2, 1));
-        assert_eq!(comment_routes.get(), routes + 1);
-
-        // Pass 3: after the backoff the re-reads are served again (the
-        // conditional reader's `304`), and both keys post.
-        now.set(now.get() + chrono::TimeDelta::minutes(16));
         let mut r = Reviewing {
             last: Cell::new(None),
             calls: Vec::new(),
@@ -4279,7 +4723,7 @@ cat "${{0%/*}}/$body"
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!(
             comment_routes.get(),
-            routes + 5,
+            routes + 4,
             "selection, the re-read before the dispatch and two before the posts"
         );
         assert!(
@@ -4288,6 +4732,7 @@ cat "${{0%/*}}/$body"
             pass.results
         );
         assert_eq!(TickOutcome::from_pass(&pass).posted, 2);
+        assert_eq!(load(&ledger).unwrap().attempts.len(), 2, "a posted key adds no record");
         let posted = sink.0.borrow();
         assert!(posted[0].starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
         assert!(posted[1].starts_with("<!-- RATIFY-KEY: market "), "{posted:?}");
@@ -4297,8 +4742,8 @@ cat "${{0%/*}}/$body"
     /// Hygiene read. When the router sheds it, the pass dispatches nothing
     /// for that PR — no session, no instruction read — and withholds its
     /// keys as `post_failed`, never reviewing on a history it did not read;
-    /// the PR backs off, and once the page is served again both keys run
-    /// and post.
+    /// each is one counted attempt (#15329), with no backoff, and once the
+    /// page is served again both keys run and post.
     #[cfg(unix)]
     #[test]
     fn a_shed_reread_before_the_dispatch_withholds_the_sessions() {
@@ -4306,7 +4751,7 @@ cat "${{0%/*}}/$body"
         use crate::forge_identity::{ReadClass, RouteRequest};
         use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
         use crate::gh_invocation::test_routing::{self, TestRouting};
-        use crate::role_runner::ratification_attempts::LaneMemory;
+        use crate::role_runner::ratification_attempts::{ledger_path, load, LaneMemory};
         use crate::role_runner::ratification_dispatch::GhInstructionSource;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -4350,10 +4795,11 @@ cat "${{0%/*}}/$body"
         let instructions = GhInstructionSource { root: dir.path() };
         let sink = Posted::default();
         let memory = std::sync::Mutex::new(LaneMemory::default());
+        let ledger = ledger_path(dir.path());
         let now = Cell::new(chrono::Utc::now());
         let state = LaneState {
             memory: &memory,
-            ledger: None,
+            ledger: Some(&ledger),
             clock: &|| now.get(),
         };
 
@@ -4386,34 +4832,17 @@ cat "${{0%/*}}/$body"
             (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
             ("held", 1, 0, 0, 2, 0)
         );
+        // `post_failed` is one class with the refused post (#15329): each key
+        // is one counted attempt, and no backoff starts.
+        let records = load(&ledger).unwrap().attempts;
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // Pass 2: the PR is backed off, so no session runs and no re-read
-        // is made — only selection's read, served again.
-        served.set(comment_routes.get() + 1);
-        let mut idle = Reviewing {
-            last: Cell::new(None),
-            calls: Vec::new(),
-            shed: None,
-        };
-        let routes = comment_routes.get();
-        let pass = run_lane_stats_with(
-            &cfg,
-            None,
-            "o/r",
-            &source,
-            &instructions,
-            &sink,
-            &mut idle,
-            &state,
-        );
-        assert!(idle.calls.is_empty());
-        assert_eq!((pass.deferred, pass.held), (2, 1));
-        assert_eq!(comment_routes.get(), routes + 1);
-
-        // Pass 3: after the backoff the re-read is served again (the
-        // conditional reader's `304`), both sessions run, and both keys post.
+        // Pass 2: with the page served again (the conditional reader's
+        // `304`), nothing holds the keys back: both sessions run, and both
+        // keys post.
         served.set(u32::MAX);
-        now.set(now.get() + chrono::TimeDelta::minutes(16));
+        let routes = comment_routes.get();
         let mut r = Reviewing {
             last: Cell::new(None),
             calls: Vec::new(),
@@ -4424,7 +4853,7 @@ cat "${{0%/*}}/$body"
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!(
             comment_routes.get(),
-            routes + 5,
+            routes + 4,
             "selection, the re-read before the dispatch and two before the posts"
         );
         assert!(
@@ -4433,6 +4862,7 @@ cat "${{0%/*}}/$body"
             pass.results
         );
         assert_eq!(TickOutcome::from_pass(&pass).posted, 2);
+        assert_eq!(load(&ledger).unwrap().attempts.len(), 2, "a posted key adds no record");
         let posted = sink.0.borrow();
         assert!(posted[0].starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
         assert!(posted[1].starts_with("<!-- RATIFY-KEY: market "), "{posted:?}");

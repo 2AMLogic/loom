@@ -540,6 +540,9 @@ path = "loom-daemon/src/claim_reconciliation/curating_reclaim.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_pull_listing.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 [[operation]]
 id = "comment.edit-delete"
@@ -624,6 +627,9 @@ path = "loom-daemon/src/intake_reconcile/demote.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/merge_pr/post_merge_bookkeeping.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 # --- epics-relationships -----------------------------------------------------
 
