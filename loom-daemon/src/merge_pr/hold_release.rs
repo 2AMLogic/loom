@@ -11,16 +11,40 @@
 //!
 //! 1. labels are exactly the hold shape ([`super::labels::hold_shape`]): no
 //!    other contradicting label, no `loom:frozen`;
-//! 2. a trusted `champion:hold-state head=<sha>` marker exists and names the
-//!    current head;
-//! 3. the newest trusted `loom:verdict-sha` marker is an `approved` verdict
-//!    on the current head;
+//! 2. a trusted `champion:hold-state head=<sha>` marker exists, and its head
+//!    is the current head or the current head was reached from it only by
+//!    merging the base branch ([`Lineage`]);
+//! 3. the newest trusted `loom:verdict-sha` marker is an `approved` verdict,
+//!    and its head is the current head or the current head was reached from
+//!    it only by merging the base branch;
 //! 4. the newest successful required check at the head did not complete
 //!    before the base branch's tip commit ([`staleness`], #16144).
 //!
 //! Every input is forge text, so a missing or unparseable input is a refusal,
 //! never a pass. `comments` must already be filtered to trusted authors
 //! (#9548) by the caller.
+//!
+//! # The head checks across a base merge (#16907)
+//!
+//! Guard 4's remedy is `gh pr update-branch`, and it moves the head: it mints
+//! a two-parent merge whose first parent is the approved head and whose second
+//! parent is the base tip. Checks 2 and 3 then refused it — "the head moved
+//! since Champion's hold", "since the Judge approval" — so every released hold
+//! went round a loop: `--allow-stale-checks`, or a second Judge pass that
+//! could itself trip guard 4 again.
+//!
+//! A recorded head that differs from the current head is therefore handed to
+//! the caller's lineage reader. Only [`Lineage::BaseMerge`] releases: the
+//! current head is the recorded head plus nothing but clean automatic merges
+//! of the base branch, which [`crate::verdict_equivalence::clean_merge`]
+//! proves from git objects and the forge — every merge has the recorded head
+//! on its first-parent side, a commit on the base branch as its second parent,
+//! and exactly the tree `git merge-tree --write-tree` gives for the two. That
+//! tree comparison is what refuses a hand-resolved or edited merge, whose
+//! parent shape is identical. A new commit, a rebase, a merge of any other
+//! branch, or an ancestry that cannot be read refuses exactly as before.
+//! Nothing here is read from a marker, and `--allow-stale-checks` stays the
+//! stale-check guard's override alone.
 //!
 //! # The stale-check guard (#16144)
 //!
@@ -44,11 +68,13 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::merge_pr::checks_failure::required::{context_state, State, Status, GREEN_CONCLUSIONS};
 use crate::merge_pr::stale_checks::CheckRun;
+use crate::verdict_equivalence::{clean_merge, Evidence, VERDICT_EQUIVALENCE_ENABLED_ENV};
 
 /// First stdout line of an eligible release; the audit-comment body follows.
 pub const OK: &str = "LOOM-HOLD-RELEASE-OK";
@@ -58,6 +84,31 @@ pub const RELEASED_MARKER: &str = "champion:hold-released-by-operator";
 
 /// The `merge-pr.sh` flag that skips [`staleness`] (#16144).
 pub const ALLOW_STALE_CHECKS: &str = "--allow-stale-checks";
+
+/// The rule every unreadable-ancestry refusal states (#16907).
+const UNREADABLE_LINEAGE: &str = "An unreadable ancestry is not permission to release.";
+
+/// How the current head relates to a head a trusted marker recorded (#16907).
+///
+/// `evaluate` asks its caller for this only about a recorded head that
+/// differs from the current head, so an unmoved head costs no git or forge
+/// read. Of the four, only [`Lineage::BaseMerge`] lets a record that names
+/// another head still stand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lineage {
+    /// The recorded head is the current head.
+    Same,
+    /// The current head is the recorded head plus only clean automatic merges
+    /// of the base branch and tree-identical commits ([`clean_merge`]).
+    BaseMerge,
+    /// The current head carries something else: a commit, a rebase, a merge
+    /// that is not the clean automatic one, a merge of another branch.
+    Other,
+    /// The question could not be answered. It refuses exactly like
+    /// [`Lineage::Other`], naming the cause: "could not tell" is never "only
+    /// the base branch moved".
+    Unreadable(String),
+}
 
 /// The outcome of [`evaluate`].
 #[derive(Debug, PartialEq, Eq)]
@@ -334,8 +385,12 @@ fn valid_operator_login(op: &str) -> bool {
 /// `freshness` is the stale-check guard's inputs, or the reason they could not
 /// be read; `allow_stale_checks` is `merge-pr.sh --allow-stale-checks`, which
 /// only ever turns a guard refusal into a release that says so in the audit
-/// comment. The marker checks run first, so an obviously unreleasable PR is
-/// refused for that, not for whatever the forge reads happened to return.
+/// comment. `lineage` answers, for a head a marker recorded, how the current
+/// head relates to it (#16907); it is consulted only when the recorded head
+/// is not the current one. The marker checks run first, so an obviously
+/// unreleasable PR is refused for that, not for whatever the forge reads
+/// happened to return.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn evaluate(
     pr: &str,
@@ -345,6 +400,7 @@ pub fn evaluate(
     operator: &str,
     freshness: Result<&Freshness, &str>,
     allow_stale_checks: bool,
+    lineage: &dyn Fn(&str) -> Lineage,
 ) -> Decision {
     let refuse = |why: &str| {
         Decision::Refuse(format!(
@@ -363,53 +419,146 @@ pub fn evaluate(
              contradicting label). Any other contradiction is not releasable by this path.",
         );
     }
-    match super::hold_state::recorded_head(comments) {
-        None => {
-            return refuse("no trusted `champion:hold-state` marker records a Champion hold.");
+    let Some(hold) = super::hold_state::recorded_head(comments) else {
+        return refuse("no trusted `champion:hold-state` marker records a Champion hold.");
+    };
+    let mut hold_carried = false;
+    if hold != head_sha {
+        match lineage(&hold) {
+            Lineage::Same => {}
+            Lineage::BaseMerge => hold_carried = true,
+            Lineage::Other => {
+                return refuse(&format!(
+                    "the head moved since Champion's hold (hold-state head={hold}, current \
+                     head={head_sha}). Rerun Champion on this PR so it records its hold notice at \
+                     the current head, then retry `merge-pr.sh {pr} --release-hold`.",
+                ));
+            }
+            Lineage::Unreadable(why) => {
+                return refuse(&format!(
+                    "the head moved since Champion's hold (hold-state head={hold}, current \
+                     head={head_sha}), and whether the current head is only the base branch merged \
+                     into it could not be determined: {why}. {UNREADABLE_LINEAGE}"
+                ));
+            }
         }
-        Some(h) if h != head_sha => {
-            return refuse(&format!(
-                "the head moved since Champion's hold (hold-state head={h}, current head={head_sha}). \
-                 Rerun Champion on this PR so it records its hold notice at the current head, then \
-                 retry `merge-pr.sh {pr} --release-hold`.",
-            ));
-        }
-        Some(_) => {}
     }
-    match last_verdict(comments) {
-        Some((sha, true)) if crate::verdict_gate::same_sha(&sha, head_sha) => {}
-        Some((sha, true)) => {
-            return refuse(&format!(
-                "the head moved since the Judge approval (approved head={sha}, current \
-                 head={head_sha})."
-            ));
-        }
+    let approved = match last_verdict(comments) {
+        Some((sha, true)) => sha,
         _ => {
             return refuse(
                 "the newest trusted Judge verdict is not an approval (or none exists) for the \
                  current head.",
             );
         }
+    };
+    let mut approved_carried = false;
+    if !crate::verdict_gate::same_sha(&approved, head_sha) {
+        match lineage(&approved) {
+            Lineage::Same => {}
+            Lineage::BaseMerge => approved_carried = true,
+            Lineage::Other => {
+                return refuse(&format!(
+                    "the head moved since the Judge approval (approved head={approved}, current \
+                     head={head_sha})."
+                ));
+            }
+            Lineage::Unreadable(why) => {
+                return refuse(&format!(
+                    "the head moved since the Judge approval (approved head={approved}, current \
+                     head={head_sha}), and whether the current head is only the base branch merged \
+                     into the approved head could not be determined: {why}. {UNREADABLE_LINEAGE}"
+                ));
+            }
+        }
     }
     let guard_note = match guard(pr, freshness, allow_stale_checks) {
         Guard::Release(note) => note,
         Guard::Refuse(why) => return refuse(&why),
     };
-    Decision::Release(format!(
+    Decision::Release(release_body(
+        operator,
+        head_sha,
+        &hold,
+        hold_carried,
+        &approved,
+        approved_carried,
+        &guard_note,
+    ))
+}
+
+/// The audit comment for a release (#13517): who released what, what was
+/// verified, and what the stale-check guard saw. When the head being merged
+/// was reached from a recorded head by merging the base branch, it names the
+/// recorded head, the current head and the proof between them (#16907).
+fn release_body(
+    operator: &str,
+    head_sha: &str,
+    hold: &str,
+    hold_carried: bool,
+    approved: &str,
+    approved_carried: bool,
+    guard_note: &str,
+) -> String {
+    let merges = "plus only clean automatic merges of the base branch and tree-identical commits";
+    let lead = if approved_carried {
+        format!(
+            "is merging it at current head `{head_sha}`, which is the Judge-approved head \
+             `{approved}` {merges} (#16907)."
+        )
+    } else if hold_carried {
+        format!(
+            "is merging it at approved head `{head_sha}`, which is Champion's hold-state head \
+             `{hold}` {merges} (#16907)."
+        )
+    } else {
+        format!("is merging it at approved head `{head_sha}`.")
+    };
+    let verified = if hold_carried || approved_carried {
+        let reach = |recorded: &str| {
+            format!(
+                "`{recorded}` reaches the current head only through clean automatic merges of the \
+                 base branch"
+            )
+        };
+        let hold_fact = if hold_carried {
+            format!("Champion's hold-state head {}", reach(hold))
+        } else {
+            format!("Champion's hold-state head is the current head `{head_sha}`")
+        };
+        let approved_fact = if approved_carried {
+            format!("the Judge-approved head {}", reach(approved))
+        } else {
+            format!("the Judge-approved head is the current head `{head_sha}`")
+        };
+        format!(
+            "labels were only `loom:pr` + `loom:blocked`; the current head is `{head_sha}`; \
+             {hold_fact}; {approved_fact} — re-derived from git objects and the forge, never from \
+             a marker: each merge has the recorded head on its first-parent side, a commit on the \
+             base branch as its second parent, and exactly the tree `git merge-tree --write-tree` \
+             produces for the two, so no extra commit, rebase or conflict resolution is on the way"
+        )
+    } else {
+        format!(
+            "labels were only `loom:pr` + `loom:blocked`, the Champion hold-state head and the \
+             Judge-approved head both equal `{head_sha}`"
+        )
+    };
+    format!(
         "**Champion hold released by operator** @{operator} released the human-merge hold on \
-         this PR and is merging it at approved head `{head_sha}`.\n\n\
-         `merge-pr.sh --release-hold` verified: labels were only `loom:pr` + `loom:blocked`, the \
-         Champion hold-state head and the Judge-approved head both equal `{head_sha}`.\n\n\
+         this PR and {lead}\n\n\
+         `merge-pr.sh --release-hold` verified: {verified}.\n\n\
          {guard_note}\n\n\
          <!-- {RELEASED_MARKER} head={head_sha} -->"
-    ))
+    )
 }
 
 /// The `--from-stdin` document: `{"comments": <trusted bodies>, "required":
 /// [...], "check_runs": [...], "statuses"?: <combined-status payload>,
 /// "base_tip"?: {"sha", "committed_at"}, "merge_queue"?: bool}`. Rows use the
 /// `merge-pr required-checks --from-stdin` shape. A missing `required` or
-/// `check_runs` is unreadable, never "none".
+/// `check_runs` is unreadable, never "none". The document's `head_lineage` row
+/// is not the guard's; [`parse_lineage_doc`] reads it.
 pub fn parse_freshness_doc(doc: &Value) -> Result<Freshness, String> {
     let required: Vec<String> = doc
         .get("required")
@@ -448,6 +597,196 @@ pub fn parse_freshness_doc(doc: &Value) -> Result<Freshness, String> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     })
+}
+
+/// The `head_lineage` row of a `--from-stdin` document (#16907): the fixture's
+/// answer to the question the live path reads from git and the forge
+/// ([`head_lineage`]). Absent, a recorded head that differs from the current
+/// head is [`Lineage::Other`] — the ordinary moved head the refusals describe.
+///
+/// ```json
+/// "head_lineage": {"base_merge_from": ["<recorded head>", ...]}
+/// "head_lineage": {"unreadable": "<why>"}
+/// ```
+///
+/// The two are exclusive, and anything else about the row is an error: a
+/// malformed answer is an unreadable input, never a silent default.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LineageDoc {
+    base_merge_from: Vec<String>,
+    unreadable: Option<String>,
+}
+
+impl LineageDoc {
+    /// The fixture's answer for a recorded head. A listed head matches by
+    /// prefix, like [`crate::verdict_gate::same_sha`], so an abbreviated
+    /// marker SHA still names the head on record.
+    #[must_use]
+    pub fn lineage(&self, recorded: &str) -> Lineage {
+        if let Some(why) = &self.unreadable {
+            return Lineage::Unreadable(why.clone());
+        }
+        if self
+            .base_merge_from
+            .iter()
+            .any(|sha| crate::verdict_gate::same_sha(sha, recorded))
+        {
+            Lineage::BaseMerge
+        } else {
+            Lineage::Other
+        }
+    }
+}
+
+/// Parse the `head_lineage` row of a `--from-stdin` document; see
+/// [`LineageDoc`].
+pub fn parse_lineage_doc(doc: &Value) -> Result<LineageDoc, String> {
+    let Some(row) = doc.get("head_lineage").filter(|v| !v.is_null()) else {
+        return Ok(LineageDoc::default());
+    };
+    let row = row.as_object().ok_or("`head_lineage` is not an object")?;
+    let mut out = LineageDoc::default();
+    for (key, value) in row {
+        match key.as_str() {
+            "base_merge_from" => {
+                let list = value
+                    .as_array()
+                    .ok_or("`head_lineage.base_merge_from` is not an array")?;
+                for sha in list {
+                    let sha = sha
+                        .as_str()
+                        .filter(|s| crate::verdict_equivalence::is_sha(s))
+                        .ok_or("`head_lineage.base_merge_from` holds a non-SHA entry")?;
+                    out.base_merge_from.push(sha.to_string());
+                }
+            }
+            "unreadable" => {
+                out.unreadable = Some(
+                    value
+                        .as_str()
+                        .ok_or("`head_lineage.unreadable` is not a string")?
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("`head_lineage.{other}` is not a known key")),
+        }
+    }
+    if out.unreadable.is_some() && !out.base_merge_from.is_empty() {
+        return Err("`head_lineage` cannot both carry a head and be unreadable".into());
+    }
+    Ok(out)
+}
+
+/// [`head_lineage`] with the two verdict-equivalence kill switches passed in,
+/// so each arm is testable without the process environment.
+///
+/// An unmoved head answers before anything is read. A switched-off switch is
+/// `Unreadable`, not `Other`: nothing was asked, so nothing was proven.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lineage_with(
+    carveout_enabled: bool,
+    equivalence_enabled: bool,
+    gh: &str,
+    repo_dir: &Path,
+    pr: Option<u32>,
+    recorded: &str,
+    head_sha: &str,
+    base_ref: &str,
+) -> Lineage {
+    if crate::verdict_gate::same_sha(recorded, head_sha) {
+        return Lineage::Same;
+    }
+    if !carveout_enabled {
+        return Lineage::Unreadable(format!(
+            "verdict equivalence is switched off ({})",
+            crate::forge_tree_unchanged::VERDICT_TREE_CARVEOUT_ENABLED_ENV
+        ));
+    }
+    if !equivalence_enabled {
+        return Lineage::Unreadable(format!(
+            "the clean-merge equivalence kind is switched off ({VERDICT_EQUIVALENCE_ENABLED_ENV})"
+        ));
+    }
+    match clean_merge::assess(
+        Path::new(gh),
+        Some(repo_dir),
+        repo_dir,
+        pr,
+        recorded,
+        head_sha,
+        base_ref,
+    ) {
+        (Evidence::Proven, _) => Lineage::BaseMerge,
+        (Evidence::Refuted, _) => Lineage::Other,
+        (Evidence::Indeterminate, why) => {
+            Lineage::Unreadable(why.unwrap_or_else(|| "no reason was recorded".into()))
+        }
+    }
+}
+
+/// How the current head `head_sha` relates to `recorded`, a head a trusted
+/// marker named, read from the local clone `repo_dir` and the forge through
+/// `gh` (#16907) — never from a marker.
+///
+/// This is the same evidence function that carries a verdict across a head
+/// move on the daemon pass and the shell guard ([`clean_merge`], #9416), so
+/// the three paths cannot drift: `git merge-tree --write-tree` against the
+/// objects, and the forge's compare for "is the merged parent on the base
+/// branch". `pr` adds the PR's `refs/pull/<n>/head` as a fetch fallback for a
+/// head the clone has not seen yet (#10134). The repository's two equivalence
+/// kill switches are honoured: switched off, this answers `Unreadable`.
+pub(crate) fn head_lineage(
+    gh: &str,
+    repo_dir: &Path,
+    pr: Option<u32>,
+    recorded: &str,
+    head_sha: &str,
+    base_ref: &str,
+) -> Lineage {
+    lineage_with(
+        crate::forge_tree_unchanged::verdict_tree_carveout_enabled(),
+        crate::verdict_equivalence::verdict_equivalence_enabled(),
+        gh,
+        repo_dir,
+        pr,
+        recorded,
+        head_sha,
+        base_ref,
+    )
+}
+
+/// [`head_lineage`] as `merge-pr release-hold` reads it (#16907): the git half
+/// in `dir`, the clone the caller stands in; the forge half pointed at `repo`
+/// by pinning `LOOM_REPO`, the way `forge verdict-equivalent` does.
+///
+/// Only a recorded head that moved reads anything or touches the environment,
+/// so an unmoved head's answer is exactly what it was before #16907. A `repo`
+/// that is not a plain `OWNER/REPO` is `Unreadable`: the ancestry compare
+/// addresses `{owner}/{repo}` and must not be sent anywhere else.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lineage_for(
+    gh: &str,
+    dir: &Result<PathBuf, String>,
+    repo: &str,
+    pr: Option<u32>,
+    recorded: &str,
+    head_sha: &str,
+    base_ref: &str,
+) -> Lineage {
+    if !crate::verdict_gate::same_sha(recorded, head_sha) {
+        if !crate::forge_pr_diff::valid_repo(repo) {
+            return Lineage::Unreadable(
+                "--repo is not a plain OWNER/REPO, so the forge could not be asked whether the \
+                 merged parent is on the base branch"
+                    .into(),
+            );
+        }
+        std::env::set_var("LOOM_REPO", repo);
+    }
+    match dir {
+        Ok(dir) => head_lineage(gh, dir, pr, recorded, head_sha, base_ref),
+        Err(why) => Lineage::Unreadable(format!("the working directory could not be read: {why}")),
+    }
 }
 
 fn hex_sha(s: &str) -> bool {
