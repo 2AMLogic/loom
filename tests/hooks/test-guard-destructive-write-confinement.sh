@@ -2753,6 +2753,36 @@ assert_allow "write-confinement (#17011): from the worktree cwd, pushd <main> >/
 assert_allow "write-confinement (#17011 control): from the worktree cwd, the subshell-group twin was already allowed and still is" \
     "(cd $WT_REPO | cat); echo x > rel.txt" "$WT_DIR"
 
+# Review of #17066: a group that is itself the pipeline element is the child
+# shell, so its own cd moves the commands inside it until it closes; and the
+# last element of a foreground pipeline runs in the writing shell when the
+# inherited options are lastpipe on, job control off (default options: child).
+assert_allow "write-confinement (#17011): a parenthesized pipeline stage keeps its own cd for the next command inside it -- true | (cd <dir>; echo > rel) allows" \
+    "true | (cd $X17011; echo x > rel.txt)" "$WT_REPO"
+assert_deny "write-confinement (#17011): ...and the parent directory is back once the group closes -- true | (cd <dir>; echo > a); echo > rel denies" \
+    "true | (cd $X17011; echo x > a.txt); echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a pipe INSIDE the group still makes the cd a child -- (true | cd <dir>; echo > rel) denies" \
+    "(true | cd $X17011; echo x > rel.txt)" "$WT_REPO"
+GUARD_REAL_17011="$GUARD"
+GUARD_WRAP_17011=$(mktemp -d)
+printf '#!/usr/bin/env bash\nexec env BASHOPTS=lastpipe "%s" "$@"\n' "$GUARD_REAL_17011" >"$GUARD_WRAP_17011/lastpipe.sh"
+printf '#!/usr/bin/env bash\nexec env BASHOPTS=lastpipe SHELLOPTS=monitor "%s" "$@"\n' "$GUARD_REAL_17011" >"$GUARD_WRAP_17011/lastpipe-monitor.sh"
+chmod +x "$GUARD_WRAP_17011"/*.sh
+GUARD="$GUARD_WRAP_17011/lastpipe.sh"
+assert_allow "write-confinement (#17011): lastpipe on, job control off -- true | cd <dir>; echo > rel allows (the cd ran in the writing shell)" \
+    "true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): lastpipe on, but not the last element -- cd <dir> | cat; echo > rel denies" \
+    "cd $X17011 | cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a shopt on the same line leaves the stage's shell unresolved -- shopt -u lastpipe; true | cd <dir>; echo > rel denies" \
+    "shopt -u lastpipe; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+GUARD="$GUARD_WRAP_17011/lastpipe-monitor.sh"
+assert_deny "write-confinement (#17011): lastpipe on WITH job control -- true | cd <dir>; echo > rel denies (child shell)" \
+    "true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+GUARD="$GUARD_REAL_17011"
+rm -rf "$GUARD_WRAP_17011"
+assert_deny "write-confinement (#17011 control): default options -- true | cd <dir>; echo > rel denies (child shell)" \
+    "true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`

@@ -2937,13 +2937,16 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
 # missing entry would read empty: no child shell, the cd stays tracked, which
 # is the verdict before #17011 -- never a new one.
 #
-# NOT MODELLED: `shopt -s lastpipe` runs the last element of a foreground
-# pipeline in the writing shell, so `true | cd /tmp/x; echo > f` moves it
-# there. Such a write is judged against the incoming directory: a false deny
-# from the main checkout, a false allow from a worktree. The same accepted
-# class as a cd that fails ahead of `||` (repo#601). Also not modelled: a cd
-# behind an ESCAPED separator is no command at all, yet is still threaded
-# (#17064).
+# LASTPIPE: with `lastpipe` on and job control off the last element of a
+# foreground pipeline runs in the writing shell, so `true | cd /tmp/x; echo >
+# f` moves it there. The trackers read the options the hook inherited
+# (pipeopts, from BASHOPTS / SHELLOPTS, as the rm-scope scan does); a line that
+# itself runs `shopt` or `set` ahead of such an element leaves the directory
+# UNRESOLVED instead. A group that opens in the command (`true | (cd /; pwd)`)
+# is the child shell itself: its own cd is tracked until the group closes. A
+# brace group as a pipeline element is NOT modelled, and neither is a cd that
+# fails ahead of `||` (repo#601) nor a cd behind an ESCAPED separator, which
+# is no command at all yet is still threaded (#17064).
 function cwd_boundary_real(i, segs,   op) {
     op = qsplit_op[i]
     if (op == "quoted-newline") return 0
@@ -2961,7 +2964,7 @@ function cwd_run_blank(segs, first, last,   j, t) {
     }
     return 1
 }
-function cwd_child_seg(i, segs, n,   f, l, k, e, op) {
+function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
     # First and last segment of the logical command segment i belongs to.
     f = i
     while (f > 1 && !cwd_boundary_real(f - 1, segs)) f--
@@ -2977,14 +2980,32 @@ function cwd_child_seg(i, segs, n,   f, l, k, e, op) {
     # non-blank segment instead would stop at a false cut: in `echo a\| | cd
     # /x` the escaped pipe ends the first segment, and the real pipe follows
     # the blank tail of that same echo.
+    # A group (subshell) that opens in this very command is itself the child
+    # shell when a pipe sits in front of it: the commands inside it run
+    # together in that shell, so the pipe says nothing about THEIR cd.
+    if (gopen > 0 && gopen >= f) return 0
     e = f - 1
     while (e >= 1) {
         k = e
         while (k > 1 && !cwd_boundary_real(k - 1, segs)) k--
-        if (!cwd_run_blank(segs, k, e)) return (qsplit_op[e] == "|") ? 1 : 0
+        if (!cwd_run_blank(segs, k, e)) {
+            if (qsplit_op[e] != "|") return 0
+            return cwd_lastpipe(i, segs)
+        }
         e = k - 1
     }
     return 0
+}
+# cwd_lastpipe(i, segs) -- the command of segment i is the LAST element of a
+# foreground pipeline. 1 = a child shell (the default); 0 = it runs in the
+# writing shell (lastpipe on, job control off, from the options the hook
+# inherited, pipeopts bit 1 = lastpipe, bit 2 = monitor); 2 = unresolved: an
+# earlier command of this line is a shopt / set that may change either option,
+# so the shell that runs the element cannot be established.
+function cwd_lastpipe(i, segs,   j) {
+    for (j = 1; j < i; j++)
+        if (segs[j] ~ /(^|[^A-Za-z0-9_.\/-])(shopt|set)([ \t]|$)/) return 2
+    return ((pipeopts + 0) == 1) ? 0 : 1
 }
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
@@ -5893,7 +5914,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
 parse_force_ops() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v pipeopts="$(_cwd_pipe_options)" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -6326,7 +6347,9 @@ parse_force_ops() {
                 # #17011: a pipeline element / background job runs its cd in a
                 # child shell -- the cwd of the shell that runs the later
                 # segments is unchanged, so curcwd stays as it was.
-                if (cwd_child_seg(i, segs, n)) continue
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs) continue
                 if (cdtok != "" && cdtok != "-") {
                     cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
@@ -6475,7 +6498,7 @@ parse_force_ops() {
 # false-NEGATIVE direction out of this issue's scope) — only a `cd <dir>`
 # prefix is.
 resolve_stash_cwd() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v pipeopts="$(_cwd_pipe_options)" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
     BEGIN { curcwd = startcwd; UNK = unknown_cwd() }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
@@ -6524,7 +6547,9 @@ resolve_stash_cwd() {
                 # #17011: a pipeline element / background job runs its cd in a
                 # child shell -- the cwd of the shell that runs the later
                 # segments is unchanged, so curcwd stays as it was.
-                if (cwd_child_seg(i, segs, n)) continue
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs) continue
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     cdclass = strip_cd_quoting(cdarg)   # #5372
@@ -10065,13 +10090,19 @@ extract_rm_targets() {
     return "$_rm_rc"
 }
 
-_extract_rm_targets_scan() {
-    # Bash runs a final pipeline stage in this shell with lastpipe on and
-    # job control off. The scan follows changes to both inherited settings.
+# _cwd_pipe_options -- the inherited shell options that decide where the last
+# element of a foreground pipeline runs: bit 1 lastpipe, bit 2 monitor (job
+# control). Bash runs it in the writing shell with lastpipe on and monitor off.
+_cwd_pipe_options() {
     local pipeline_options=0
     [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && pipeline_options=1
     [[ ":${SHELLOPTS:-}:" == *:monitor:* ]] && pipeline_options=$((pipeline_options + 2))
-    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$pipeline_options"
+    printf '%s' "$pipeline_options"
+}
+
+_extract_rm_targets_scan() {
+    # The scan follows changes to both inherited settings.
+    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$(_cwd_pipe_options)"
 }
 
 _extract_rm_targets_awk() {
@@ -11980,7 +12011,7 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v pipeopts="$(_cwd_pipe_options)" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12163,6 +12194,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_open[sw_depth] = i
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
@@ -12256,7 +12288,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 # #17011: in a pipeline element / background job the popd pops
                 # the stack copy of a child shell; THIS shell keeps both its
                 # directory and its own stack.
-                if (cwd_child_seg(i, segs, n)) continue
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs) continue
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
@@ -12275,7 +12309,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 # the incoming cwd (already emitted); the directory change and
                 # the pushd stack stay with the child, so neither curcwd nor
                 # pd_stack moves here.
-                if (cwd_child_seg(i, segs, n)) continue
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs) continue
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
