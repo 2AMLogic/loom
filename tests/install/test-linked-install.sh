@@ -422,6 +422,39 @@ for b in git sed grep tr find sort head tail readlink cat sha256sum awk stat mv 
 done
 OUT="$(cd "$C2" && PATH="$WORK/nojq-bin" "$C2/.loom/scripts/resync-installed.sh" 2>&1)"; RC=$?
 assert_eq "no jq on PATH: the linked gate still answers (drifted link)" "2" "$RC"
+assert_eq "the restricted PATH has neither jq nor python3" "" \
+  "$(PATH="$WORK/nojq-bin" command -v jq python3)"
+# A link to the wrong directory of the same channel (#17126) is a symlink into
+# the channel and its target exists, so the checks above let it through. Only
+# the target the marker recorded for the link tells it apart: healthy first,
+# then the same consumer with one link redirected, each under both PATHs.
+C8="$WORK/c8"
+make_consumer "$C8" stable
+resync_c8() { (cd "$C8" && PATH="$1" "$C8/.loom/scripts/resync-installed.sh" --dry-run 2>&1); }
+OUT="$(resync_c8 "$PATH")"; RC=$?
+assert_eq "healthy linked consumer (dry run): exit 0" "0" "$RC"
+assert_eq "healthy linked consumer (dry run): nothing to refresh" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+OUT="$(resync_c8 "$WORK/nojq-bin")"; RC=$?
+assert_eq "healthy linked consumer, no jq or Python on PATH: exit 0" "0" "$RC"
+assert_eq "healthy linked consumer, no jq or Python on PATH: nothing to refresh" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+rm "$C8/.loom/docs" && ln -s "$HOST/stable/roles" "$C8/.loom/docs"
+DIRTY="$(git -C "$C8" status --porcelain)"
+OUT="$(resync_c8 "$PATH")"; RC=$?
+assert_eq "misdirected link: exit 2 (dry run)" "2" "$RC"
+assert_eq "misdirected link: the link, its target and its recorded target are named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF ".loom/docs points at $HOST/stable/roles, not its recorded target $HOST/stable/docs" && echo yes || echo no)"
+OUT="$(resync_c8 "$WORK/nojq-bin")"; RC=$?
+assert_eq "misdirected link, no jq or Python on PATH: exit 2" "2" "$RC"
+assert_eq "misdirected link, no jq or Python on PATH: the link, its target and its recorded target are named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF ".loom/docs points at $HOST/stable/roles, not its recorded target $HOST/stable/docs" && echo yes || echo no)"
+assert_eq "misdirected link: the recorded target is still in the marker" "$HOST/stable/docs" \
+  "$(jq -r '.installed_links[] | select(.path == ".loom/docs") | .target' "$C8/.loom/install-metadata.json")"
+assert_eq "misdirected link: both directories are still in the channel" "yes" \
+  "$([[ -d "$HOST/stable/docs" && -d "$HOST/stable/roles" ]] && echo yes || echo no)"
+assert_eq "misdirected link: the link itself is left as it is" "$HOST/stable/roles" "$(readlink "$C8/.loom/docs")"
+assert_eq "misdirected link: a refused resync writes nothing in the consumer" "$DIRTY" "$(git -C "$C8" status --porcelain)"
 
 echo ""
 echo "=== 5. verify-install.sh on an intact and a drifted linked consumer ==="

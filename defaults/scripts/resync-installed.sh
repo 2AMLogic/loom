@@ -508,9 +508,10 @@
 #       Lets callers (e.g. the #3770 warning) use --dry-run as a cheap check.
 #       Also, in a linked consumer (#16399; dry run or not): the host channel's
 #       layout_version differs from the consumer's, a recorded link is not a
-#       symlink into that channel, or the channel is not on this host. Nothing
-#       was written; re-link the consumer. When the layouts agree the run
-#       prints `linked: nothing to refresh` and exits 0.
+#       symlink into that channel or does not point at its recorded target
+#       (#17126), or the channel is not on this host. Nothing was written;
+#       re-link the consumer. When the layouts agree the run prints
+#       `linked: nothing to refresh` and exits 0.
 #   3 - Applied, but one or more files were HELD BACK by the local-divergence
 #       protection (#7864) and --force was not given (#14434). Everything else
 #       synced; install-metadata.json records the held paths under
@@ -711,12 +712,18 @@ fi
 # directories, and the single-file surfaces would come back as copies beside
 # the links. So the run ends here, before anything is written:
 #   * the consumer's layout_version equals the host channel's, and every link
-#     is a symlink into that channel -> `linked: nothing to refresh`, exit 0;
+#     is a symlink into that channel, pointing where the marker recorded it
+#     -> `linked: nothing to refresh`, exit 0;
 #   * otherwise -> what differs, exit 2, and the operator re-links.
-# grep and sed only: this gate must work on a host with neither jq nor python3.
+# grep and sed only for the marker's own fields and link list; the recorded
+# targets come from the shared structural reader (jq, python3, or its awk
+# fallback). Either way this gate must work on a host with neither jq nor
+# python3.
 LINKED_METADATA="$REPO_ROOT/.loom/install-metadata.json"
 if [[ -f "$LINKED_METADATA" ]] \
     && grep -Eq '^[[:space:]]*"mode"[[:space:]]*:[[:space:]]*"linked"' "$LINKED_METADATA"; then
+    # shellcheck source=lib/install-metadata-json.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/install-metadata-json.sh"
     # _linked_field <name>: one top-level scalar of the marker, as written.
     _linked_field() {
         sed -nE "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*(\"([^\"]*)\"|([0-9]+))[[:space:]]*,?[[:space:]]*\$/\2\3/p" \
@@ -753,6 +760,20 @@ if [[ -f "$LINKED_METADATA" ]] \
             _lk_problems+=("$_lk_link is a dangling link: its target is not a directory under $_lk_host_dir")
         fi
     done < <(_linked_links)
+    # Being a symlink into the channel is not enough (#17126): a link to
+    # another directory of the same channel passes the check above, and that
+    # directory exists, so the dangling-link check cannot see it either. Each
+    # link must point where the marker recorded it, compared as the literal
+    # readlink string, as verify-install.sh compares it.
+    while IFS= read -r -d '' _lk_path && IFS= read -r -d '' _lk_recorded; do
+        [[ -n "$_lk_path" && -L "$REPO_ROOT/$_lk_path" ]] || continue
+        _lk_actual="$(readlink "$REPO_ROOT/$_lk_path"; printf .)"
+        _lk_actual="${_lk_actual%.}"
+        _lk_actual="${_lk_actual%$'\n'}"
+        if [[ "$_lk_actual" != "$_lk_recorded" ]]; then
+            _lk_problems+=("$_lk_path points at $_lk_actual, not its recorded target $_lk_recorded")
+        fi
+    done < <(_parse_metadata_json links "$LINKED_METADATA")
     if (( _lk_nlinks == 0 )); then
         _lk_problems+=("the marker records no links, so nothing proves this consumer is linked to the host")
     fi
