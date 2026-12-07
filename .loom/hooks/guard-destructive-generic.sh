@@ -6668,18 +6668,35 @@ primary_checkout_document_only() {
 #      z` are no record. Fail-closed too: a pushd / popd the scan cannot
 #      place -- `pushd -x`, which bash rejects, a bare `pushd` with a single
 #      stack entry, which moves nowhere -- is UNKNOWN.
-#   9. FAIL-OPEN, pre-existing and unchanged by #17149 (measured against real
-#      bash 5.2.21). The `git` / `gh` command word and the git subcommand are
-#      compared by their bytes, so `g''it commit -m z`, `"git" commit -m z`,
-#      `git "commit" -m z` and a launcher built from a variable
-#      (`X="timeout 5"; $X git commit -m z`) are no record. A launcher option
-#      that relocates the command is an option like any other, so the record
-#      carries the cwd of the segment: `env -C "$DIR" git commit -m z`.
+#   9. FAIL-OPEN, narrowed by #17161; the rest is #17159. The `git` / `gh`
+#      command word and the git subcommand are read as the shell reads them
+#      -- the command word through the recognizer, the subcommand and the
+#      option words before it through pcm_word -- not by their bytes, so
+#      `g''it commit -m z`, `"git" commit -m z`, `git "commit" -m z` and a
+#      command word the scan cannot resolve with git behind it
+#      (`X="timeout 5"; $X git commit -m z`, `$(true) git commit -m z`) are a
+#      record now, and so is a subcommand a literal assignment earlier in the
+#      command holds (`X=commit; git "$X" -m z`). A launcher option that
+#      relocates the command is still an option like any other, so the record
+#      carries the cwd of the segment: `env -C "$DIR" git commit -m z`
+#      (#17159).
 #  10. FAIL-OPEN until #17139 lands, and outside #17149. qsplit() cuts a
 #      segment at the `&` of a dup redirection (`2>&1`, `>&2`, `<&-`), so
 #      `2>&1 cd <primary> && git commit -m x` is read as `2>` followed by
 #      `1 cd <primary>`: the cd is never the command word of its segment.
 #      Every other redirection spelling is stepped over by this walk.
+#  11. FAIL-CLOSED, since #17161. A command word the scan cannot resolve no
+#      longer hides the rest of its segment (9): the words behind it are
+#      stepped over as behind a launcher (8), so `$CMD git commit -m z`
+#      denies though `$CMD` may be the command and `git commit` its
+#      arguments, and a word before the subcommand the scan cannot place is
+#      stepped over the same way, so `git $SUB commit -m z` denies though
+#      `$SUB` may be `status`. A cd behind such a word is not known to be the
+#      builtin of this shell -- the word may be a launcher, and `timeout 5 cd`
+#      moves nothing -- so it is not followed, and the segment keeps the
+#      UNKNOWN cwd of #17094: `$X cd <worktree> && git commit` is denied. A
+#      RESOLVED word that is none of git, gh, a launcher or an option still
+#      ends the walk (`X=echo; $X git commit -m z` is no record).
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -7242,11 +7259,20 @@ resolve_primary_mutations() {
     # with its target (pcm_redirect); pushd and popd are read like cd; and
     # behind a launcher a word that is not literally an option or a duration
     # is resolved (pcm_word) instead of ending the walk.
-    function pcm_cmdidx(toks, m,    j, b, w, prevflag, skipopts) {
-        j = 1; skipopts = 0; PCM_EXT = 0; PCM_CMDUNK = 0; PCM_CMDW = ""
+    # #17161: git and gh are found by the recognizer too (a word that is git
+    # or gh once its quotes are off, as for cd), and a word it cannot resolve
+    # no longer hides the rest of its segment. That word may expand to nothing
+    # or to a launcher, so git or gh may stand behind it (`$(true) git
+    # commit`, `X="timeout 5"; $X git commit`): the walk goes on past it as
+    # behind a launcher, and the word a literal assignment makes of the next
+    # one is the command word when it is one of these (`X=git; $X commit`,
+    # `X=nice; $X git commit`). A cd behind such a word is not known to be
+    # the builtin of this shell, so it is not picked up there (unk) and the
+    # segment keeps the UNKNOWN cwd of #17094.
+    function pcm_cmdidx(toks, m,    j, b, w, prevflag, skipopts, unk) {
+        j = 1; skipopts = 0; unk = 0; PCM_EXT = 0; PCM_CMDUNK = 0; PCM_CMDW = ""
         while (j <= m) {
             b = toks[j]
-            if (b == "git" || b == "gh") { PCM_CMDW = b; return j }
             if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j = pcm_wordend(toks, m, j); continue }
             if (pcm_isredirect(b)) { j += pcm_redirect(toks, m, j); continue }
             if (cmd_is_prefix(b)) {
@@ -7261,9 +7287,11 @@ resolve_primary_mutations() {
                 # tail of a multi-line string). A trailing backslash is a line
                 # continuation, so that word may still finish as anything.
                 if ((index(b, SQ) || index(b, DQ)) && strip_cd_quoting(b) == b && b !~ /\\$/) return 0
-                if (!PCM_EXT) { PCM_CMDUNK = 1; return 0 }
+                if (!PCM_EXT) { PCM_CMDUNK = 1; unk = 1 }
+                skipopts = 1
             }
-            if (w == "cd" || w == "pushd" || w == "popd") { PCM_CMDW = w; return j }
+            if (w == "git" || w == "gh") { PCM_CMDW = w; return j }
+            if (!unk && (w == "cd" || w == "pushd" || w == "popd")) { PCM_CMDW = w; return j }
             if (skipopts) {
                 # #17149. The word as a literal assignment earlier in this
                 # command makes of it: `"$T"` in `T=5; timeout "$T" git
@@ -7275,6 +7303,13 @@ resolve_primary_mutations() {
                 # commit`).
                 w = pcm_word(pcm_wordat(toks, m, j), "argument")
                 if (index(w, UNKNOWN)) { prevflag = 0; j = PCM_WE; continue }
+                # #17161. The resolved word is judged like a literal one.
+                if (w == "git" || w == "gh") { PCM_CMDW = w; return j }
+                if (cmd_is_prefix(w)) {
+                    if (cmd_is_launcher(w)) PCM_EXT = 1
+                    j = PCM_WE; skipopts = 1; prevflag = 0; continue
+                }
+                if (!unk && (w == "cd" || w == "pushd" || w == "popd")) { PCM_CMDW = w; return j }
                 # Only a lone short flag or a long flag without `=` may take
                 # the next word as its operand; `-I{}` and `--signal=TERM`
                 # carry theirs attached (`xargs -I{} echo git commit`).
@@ -7292,7 +7327,12 @@ resolve_primary_mutations() {
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd,    wseg, m, j, toks, args, gcwd, k, sub_, ci) {
+    # #17161: the git subcommand, and each option word before it, is the word
+    # pcm_word makes of the token -- quote removal, a variable bound by a
+    # literal assignment earlier in the command, a word a blanked substitution
+    # cut consumed whole -- not the bytes of the token. `git "commit" -m z` and
+    # `git "-C" "$DIR" commit` are read as their bare spellings are.
+    function pcm_seg(seg, cwd,    wseg, m, j, toks, args, gcwd, k, sub_, ci, ow) {
         sub(/^[ \t(){]+/, "", seg)
         if (seg == "") return cwd
         wseg = mask_ws(seg)
@@ -7319,7 +7359,9 @@ resolve_primary_mutations() {
         # PR head into the checkout and moves it there. Resolved from the
         # segment cwd (a `cd` prefix threads through above; gh has no -C
         # option). Emitted with a marker subcmd the caller denies outright.
-        if (toks[1] == "gh") {
+        # The command word is the one pcm_cmdidx resolved (#17161: `g"h"`,
+        # `H=gh; $H`).
+        if (PCM_CMDW == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
                 printf "%s\037gh-pr-checkout\037\n", cwd
@@ -7327,22 +7369,26 @@ resolve_primary_mutations() {
         }
         gcwd = cwd
         k = 2
-        while (k <= m && toks[k] ~ /^-/) {
-            if (toks[k] == "-C" && k < m) {
+        # PCM_WE is the index past the option word just read. A word the scan
+        # cannot resolve is stepped over like an option: it may be empty or an
+        # option with its operand, and the subcommand may stand behind it
+        # (`git $(true) commit -m z`, `git $X -C "$DIR" commit`, X unset).
+        while (k <= m && ((ow = pcm_word(pcm_wordat(toks, m, k), "argument")) ~ /^-/ || index(ow, UNKNOWN))) {
+            if (ow == "-C" && PCM_WE <= m) {
                 # #17149: resolved like the directory of a cd (pcm_chdir),
                 # so an operand the scan cannot place is the UNKNOWN cwd
                 # instead of a directory that does not exist. The operand is
                 # one shell word even where a blanked substitution cut it.
-                gcwd = pcm_chdir(pcm_wordat(toks, m, k + 1), gcwd)
+                gcwd = pcm_chdir(pcm_wordat(toks, m, PCM_WE), gcwd)
                 k = PCM_WE
-            } else if ((toks[k] == "-c" || toks[k] == "--git-dir" || toks[k] == "--work-tree" || toks[k] == "--namespace") && k < m) {
-                k += 2
+            } else if ((ow == "-c" || ow == "--git-dir" || ow == "--work-tree" || ow == "--namespace") && PCM_WE <= m) {
+                k = pcm_wordend(toks, m, PCM_WE)
             } else {
-                k++
+                k = PCM_WE
             }
         }
         if (k > m) return cwd
-        sub_ = toks[k]
+        sub_ = pcm_word(pcm_wordat(toks, m, k), "argument")
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
         for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
         if (pcm_only_help(sub_, k+1, m, 0)) return cwd
@@ -16089,10 +16135,34 @@ primary_checkout_registry_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
-# Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
+# Also denied (#17161): the same mutation under a spelling the scanner read by
+# its bytes. The gate below matched `git` and the subcommand as literal text,
+# so `g''it commit -m z`, `"git" commit -m z` and `gh "pr" checkout 7` never
+# reached the scanner at all; in pcm_seg() the subcommand was compared raw
+# (`git "commit" -m z`, `git c\ommit -m z`), and a command word the scan
+# cannot resolve -- one that expands to nothing (`$(true) git commit -m z`) or
+# to a launcher built from a variable (`X="timeout 5"; $X git commit -m z`)
+# -- recorded nothing from the rest of its own segment. The gate is
+# quote-blind and order-blind now, the git / gh word and the subcommand go
+# through the same resolvers a cd and a -C operand do, and the walk goes on
+# past such a command word. Each used to be allowed.
+# Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily. The
+# gate only keeps the scan off a command that cannot record: what it lets
+# through is judged by resolve_primary_mutations() alone, so it has to be a
+# superset of that scan and is never a second opinion on it. It therefore
+# asks only whether the command NAMES git and a mutating subcommand, or gh
+# and checkout -- quote-blind, order-blind and line-blind (#17161): bash runs
+# the same word for g''it, "git" and git, so the quote and backslash
+# characters come off first; a variable bound earlier in the command may hold
+# the subcommand (`X=commit; git "$X"`), so the words may sit in either
+# order; and such a binding holds across lines, so the whole command is one
+# text to the gate. It over-matches on purpose (`echo commit; cat .git/x`
+# reaches the scan and is allowed there): a miss would be an allow no scan
+# can correct.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | tr -d "'\"\134\012" \
+      | grep -qE '(git.*(commit|checkout|switch))|((commit|checkout|switch).*git)|(gh.*checkout)|(checkout.*gh)' \
    && primary_checkout_mutation_guard_enabled \
    && ! primary_checkout_document_only "$COMMAND"; then
     _pcm_ws_common=""

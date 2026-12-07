@@ -2523,13 +2523,37 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   Against an unknown cwd only what a primary checkout itself allows is
   allowed (above), so `git -C "$PRIMARY" commit -h`, `... checkout main`,
   `... checkout -- <path>` and read-only git stay allowed. The deny names
-  `git -C /abs/path commit` among its remedies. Still not a record (the
-  limitation list in `resolve_primary_mutations()`'s header): a `git` / `gh`
-  word or subcommand that is not its literal bytes (`g''it commit`,
-  `"git" commit`, `git "commit"`), and `env -C <dir> git commit`, which
-  relocates the command behind the launcher. A dup redirection before the
-  command word (`2>&1 cd <primary> && git commit`) is cut by `qsplit()` at
-  its `&` and stays open until #17139.
+  `git -C /abs/path commit` among its remedies.
+- **Denied, #17161** (the word as the shell reads it). The `git` / `gh`
+  command word, the git subcommand and the option words before it are no
+  longer compared by their bytes: `g''it commit -m z`, `"git" commit -m z`,
+  `g\it commit -m z`, `git "commit" -m z`, `git c\ommit -m z`,
+  `git ''commit -m z`, `git 'checkout' -b x`, `gh "pr" checkout 7` and
+  `g''h pr checkout 7` are denied in a primary checkout and allowed in a
+  worktree, as their bare spellings are, behind a keyword, a launcher or a
+  `cd` prefix too (`if true; then g''it commit -m z; fi`,
+  `timeout 5 g''it commit -m z`). A subcommand a literal assignment earlier
+  in the command holds is read the same way (`X=commit; git "$X" -m z`,
+  across lines too), and so is a quoted option word (`git "-C" "$DIR"
+  commit`, judged like `git -C "$DIR" commit`). A command word the scan
+  cannot resolve no longer hides the rest of its segment: it may expand to
+  nothing or to a launcher, so `$(true) git commit -m z`,
+  `X="timeout 5"; $X git commit -m z`, `X=nice; $X git commit -m z`,
+  `X=git; $X commit -m z` and `H=gh; $H pr checkout 7` are denied. This
+  fails closed where the unresolved word was the command itself or an
+  ordinary option of the subcommand: `$CMD git commit -m z` denies though
+  `$CMD` may be the command, and `git $SUB commit -m z` denies though
+  `$SUB` may be `status`; `X=echo; $X git commit -m z` is still no record.
+  The prefilter gate that keeps the scan off a command that cannot record is
+  quote-blind, order-blind and line-blind now, and over-matches on purpose
+  (`gh pr view 7 | grep checkout`, `last_commit=$(git rev-parse HEAD)`
+  reach the scan and are allowed there). A cd behind an unresolved word is
+  still not followed (#17094: `$X cd <worktree> && git commit` is denied).
+  Still not a record (the limitation list in `resolve_primary_mutations()`'s
+  header): `env -C <dir> git commit`, which relocates the command behind the
+  launcher (#17159). A dup redirection before the command word (`2>&1 cd
+  <primary> && git commit`) is cut by `qsplit()` at its `&` and stays open
+  until #17139.
 - **Allowed**: everything inside a linked worktree; anything in a repository
   that is neither the workspace's nor a registered root's (an unregistered
   clone is a stranger, as before); checkout/switch whose target
@@ -2692,6 +2716,10 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   option-word and `cd -` form against a primary and a worktree target, and its
   `#17149` block the unresolved `-C` operand, a cd behind a redirection,
   `pushd` / `popd`, and a launcher operand the scan cannot place. Its
+  `#17161` block the quoted and backslashed `git` / `gh` word and
+  subcommand, a subcommand a literal assignment holds, and a command word
+  the scan cannot resolve with git behind it, the seven reproductions of
+  that issue each against a primary and a worktree. Its
   `#16371` block runs the role-runner shape —
   `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME`, no `LOOM_SWEEP_ID`, no
   `LOOM_WORKTREE_PATH` — against every denied and allowed shape, and

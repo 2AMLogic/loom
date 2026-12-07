@@ -868,6 +868,129 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the unknown-directory deny names git -C /abs/path as the remedy: $PC_OUT"
 fi
 
+# --- #17161: the git / gh word and the subcommand as the shell reads them ----
+# Three ways resolve_primary_mutations() judged a mutation by its bytes, found
+# while building #17149 (limitation 9 of its header). Every deny row here runs
+# in a primary checkout, and the seven reproductions of the issue in a linked
+# worktree as well; each was measured against real bash 5.2.21. $X, $H and
+# $CMD are unset in the hook's own environment where a row does not bind them.
+#
+# A. The gate before the scan matched `git` and the subcommand as literal
+#    text, so a quoted command word never reached the scanner: `g''it commit`,
+#    `"git" commit`, `gh "pr" checkout`. The gate is quote-blind now, and the
+#    command word goes through the shared static recognizer as a cd does.
+# B. The git subcommand was compared raw: `git "commit" -m z`,
+#    `git c\ommit -m z`. It is the word pcm_word makes of the token now --
+#    quote removal, a variable bound earlier in the command -- like a -C
+#    operand; the option words before it are read the same way.
+# C. A command word the scan could not resolve recorded nothing from the rest
+#    of its own segment, though it may expand to nothing (`$(true) git
+#    commit`) or to a launcher (`X="timeout 5"; $X git commit`). The walk
+#    goes on past it, and fails closed as behind a launcher (limitation 8).
+# --- A. the command word by the recognizer, and the gate that lets it through
+assert_deny_env "g''it commit in the primary is denied" "$AGENT" "g''it commit -m z" "$PC_REPO"
+assert_deny_env "\"git\" commit in the primary is denied" "$AGENT" '"git" commit -m z' "$PC_REPO"
+assert_deny_env "gh \"pr\" checkout in the primary is denied" "$AGENT" 'gh "pr" checkout 7' "$PC_REPO"
+assert_deny_env "g\\it commit in the primary is denied" "$AGENT" 'g\it commit -m z' "$PC_REPO"
+assert_deny_env "'git' commit in the primary is denied" "$AGENT" "'git' commit -m z" "$PC_REPO"
+assert_deny_env "g''h pr checkout in the primary is denied" "$AGENT" "g''h pr checkout 7" "$PC_REPO"
+assert_deny_env "gh -R o/r \"pr\" checkout in the primary is denied" "$AGENT" 'gh -R o/r "pr" checkout 7' "$PC_REPO"
+assert_deny_env "cd <primary> && g''it commit from a worktree cwd is denied" "$AGENT" \
+    "cd $PC_REPO && g''it commit -m z" "$PC_WT"
+assert_deny_env "g''it commit after if/then in the primary is denied (behind a keyword)" "$AGENT" \
+    "if true; then g''it commit -m z; fi" "$PC_REPO"
+assert_deny_env "timeout 5 g''it commit in the primary is denied (behind a launcher)" "$AGENT" \
+    "timeout 5 g''it commit -m z" "$PC_REPO"
+# --- B. the subcommand as a shell word
+assert_deny_env "git \"commit\" in the primary is denied" "$AGENT" 'git "commit" -m z' "$PC_REPO"
+assert_deny_env "git c\\ommit in the primary is denied" "$AGENT" 'git c\ommit -m z' "$PC_REPO"
+assert_deny_env "git ''commit in the primary is denied" "$AGENT" "git ''commit -m z" "$PC_REPO"
+assert_deny_env "git 'checkout' -b in the primary is denied" "$AGENT" "git 'checkout' -b x" "$PC_REPO"
+assert_deny_env "git \"switch\" <branch> in the primary is denied" "$AGENT" 'git "switch" other' "$PC_REPO"
+assert_deny_env "git c\\heckout of a non-ref in the primary is denied" "$AGENT" 'git c\heckout nosuchref' "$PC_REPO"
+assert_deny_env "X=commit; git \$X is a commit in the primary (a variable the command binds)" "$AGENT" \
+    'X=commit; git $X -m z' "$PC_REPO"
+assert_deny_env "X=commit; git \"\$X\" is a commit in the primary" "$AGENT" 'X=commit; git "$X" -m z' "$PC_REPO"
+assert_deny_env "S=checkout; git \$S -b is a checkout in the primary" "$AGENT" 'S=checkout; git $S -b x' "$PC_REPO"
+assert_deny_env "a bound subcommand holds across lines: X=commit / git \"\$X\" is denied" "$AGENT" \
+    $'X=commit\ngit "$X" -m z' "$PC_REPO"
+assert_deny_env "git \"-C\" \"\$PRIMARY\" commit from a worktree cwd is denied (a quoted option word)" "$AGENT" \
+    "git \"-C\" \"\$PRIMARY\" commit -m x" "$PC_WT"
+assert_deny_env "git -c \$(echo k=v) commit is denied (an operand a blanked substitution cut)" "$AGENT" \
+    'git -c $(echo k=v) commit -m z' "$PC_REPO"
+assert_allow_env "git \"-C\" <worktree> commit from the primary cwd is allowed" "$AGENT" \
+    "git \"-C\" \"$PC_WT\" commit -m x" "$PC_REPO"
+# --- C. an unresolved command word no longer hides the rest of the segment
+assert_deny_env "a launcher built from a variable: X=\"timeout 5\"; \$X git commit is denied" "$AGENT" \
+    'X="timeout 5"; $X git commit -m z' "$PC_REPO"
+assert_deny_env "a command word that expands to nothing: \$(true) git commit is denied" "$AGENT" \
+    '$(true) git commit -m z' "$PC_REPO"
+assert_deny_env "X=nice; \$X git commit is denied (a launcher the command binds)" "$AGENT" \
+    'X=nice; $X git commit -m z' "$PC_REPO"
+assert_deny_env "X=git; \$X commit is denied (the command word the command binds)" "$AGENT" \
+    'X=git; $X commit -m z' "$PC_REPO"
+assert_deny_env "X=git; \"\$X\" commit is denied" "$AGENT" 'X=git; "$X" commit -m z' "$PC_REPO"
+assert_deny_env "H=gh; \$H pr checkout is denied" "$AGENT" 'H=gh; $H pr checkout 7' "$PC_REPO"
+assert_deny_env "\$CMD git commit denies in the primary: the word may be empty or a launcher (fail closed)" "$AGENT" \
+    '$CMD git commit -m z' "$PC_REPO"
+assert_allow_env "X=echo; \$X git commit is allowed: the resolved command word ends the walk" "$AGENT" \
+    'X=echo; $X git commit -m z' "$PC_REPO"
+assert_allow_env "X=\"timeout 5\"; \$X echo git commit is allowed: the command behind is echo" "$AGENT" \
+    'X="timeout 5"; $X echo git commit -m z' "$PC_REPO"
+assert_allow_env "\$H pr checkout is no record: a word the command does not bind is not gh" "$AGENT" \
+    '$H pr checkout 7' "$PC_REPO"
+# #17094 kept. A cd behind an unresolved command word is not known to be the
+# builtin of this shell (the word may be a launcher, and `timeout 5 cd` moves
+# nothing), so it is not followed and the cwd stays unknown.
+assert_deny_env "an unresolved word then cd <worktree> from the primary keeps the unknown cwd: the commit is denied" "$AGENT" \
+    "cd $PC_REPO && \$X cd \"$PC_WT\" && git commit -m z" "$PC_WT"
+assert_deny_env "\$(true) cd <worktree> from the primary keeps the unknown cwd: the commit is denied" "$AGENT" \
+    "cd $PC_REPO && \$(true) cd \"$PC_WT\" && git commit -m z" "$PC_WT"
+# --- the seven reproductions, allowed inside a linked worktree
+assert_allow_env "g''it commit inside a worktree is allowed" "$AGENT" "g''it commit -m z" "$PC_WT"
+assert_allow_env "\"git\" commit inside a worktree is allowed" "$AGENT" '"git" commit -m z' "$PC_WT"
+assert_allow_env "git \"commit\" inside a worktree is allowed" "$AGENT" 'git "commit" -m z' "$PC_WT"
+assert_allow_env "git c\\ommit inside a worktree is allowed" "$AGENT" 'git c\ommit -m z' "$PC_WT"
+assert_allow_env "gh \"pr\" checkout inside a worktree is allowed" "$AGENT" 'gh "pr" checkout 7' "$PC_WT"
+assert_allow_env "a launcher built from a variable: X=\"timeout 5\"; \$X git commit inside a worktree is allowed" "$AGENT" \
+    'X="timeout 5"; $X git commit -m z' "$PC_WT"
+assert_allow_env "a command word that expands to nothing: \$(true) git commit inside a worktree is allowed" "$AGENT" \
+    '$(true) git commit -m z' "$PC_WT"
+# --- quoted text that merely mentions the command, and read-only git, stay inert
+assert_allow_env "double-quoted text mentioning git commit is inert" "$AGENT" 'echo "then git commit -m z"' "$PC_REPO"
+assert_allow_env "git \"status\" is allowed (read-only)" "$AGENT" 'git "status"' "$PC_REPO"
+assert_allow_env "g''it log is allowed (read-only)" "$AGENT" "g''it log" "$PC_REPO"
+assert_allow_env "\$(true) git status is allowed (read-only)" "$AGENT" '$(true) git status' "$PC_REPO"
+assert_allow_env "X=log; g\"\"it \$X is allowed (the bound subcommand is read-only)" "$AGENT" \
+    'X=log; g""it $X' "$PC_REPO"
+assert_allow_env "git \"\$X\" status is allowed (a subcommand the command does not bind)" "$AGENT" \
+    'git "$X" status' "$PC_REPO"
+# A word before the subcommand the scan cannot place is stepped over (fail
+# closed): unbound, it expands to nothing and bash runs `git commit -m z`.
+assert_deny_env "git \$X commit is a commit in the primary (an empty word before the subcommand)" "$AGENT" \
+    'git $X commit -m z' "$PC_REPO"
+assert_deny_env "git \"\$X\" commit in the primary is denied (the same, quoted)" "$AGENT" \
+    'git "$X" commit -m z' "$PC_REPO"
+assert_deny_env "git \$X -C <primary> commit is denied (the word may be an option)" "$AGENT" \
+    "git \$X -C \"$PC_REPO\" commit -m z" "$PC_REPO"
+# The gate is a prefilter only. It is quote-blind, order-blind and line-blind
+# now, so these reach the scan, which records nothing from them.
+assert_allow_env "the wider gate is a prefilter: gh pr view with checkout later in the text is allowed" "$AGENT" \
+    'gh pr view 7 | grep checkout' "$PC_REPO"
+assert_allow_env "the wider gate is a prefilter: a variable name carrying commit before git is allowed" "$AGENT" \
+    'last_commit=$(git rev-parse HEAD)' "$PC_REPO"
+assert_allow_env "the wider gate is a prefilter: ls of a hook named commit-msg is allowed" "$AGENT" \
+    'ls .git/hooks/commit-msg' "$PC_REPO"
+assert_allow_env "git \"commit\" -h is allowed (help)" "$AGENT" 'git "commit" -h' "$PC_REPO"
+assert_allow_env "git \"checkout\" main is allowed (return to the default branch)" "$AGENT" 'git "checkout" main' "$PC_REPO"
+assert_allow_env "git \"checkout\" -- <file> is allowed (a restore)" "$AGENT" 'git "checkout" -- somefile' "$PC_REPO"
+assert_allow_env "BR=main; git \"checkout\" \"\$BR\" is allowed" "$AGENT" 'BR=main; git "checkout" "$BR"' "$PC_REPO"
+assert_allow_env "a command the gate lets through is allowed when the scan finds no mutation" "$AGENT" \
+    'echo commit; cat .git/HEAD' "$PC_REPO"
+assert_allow_env "operator session g''it commit (no agent env) is untouched" "" "g''it commit -m z" "$PC_REPO"
+assert_allow_env "toggle off: g''it commit is untouched" "LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0" \
+    "g''it commit -m z" "$PC_REPO"
+
 # --- #16138: the cwd tracker blanks a substitution body exactly, and stays
 # linear on single-line bodies. Pinned through the guard's VERDICT rather than
 # by extracting the awk helper by name (#16469), so the suite also runs against
