@@ -203,12 +203,19 @@ From `defaults/hooks/guard-destructive-generic.sh` (lines 72, 83–95, 241,
 
 ### 4. Host and latency budget
 
-- **Code** lives in the `loom-daemon` crate as a library module next to
-  `cargo_target_guard` (sharing its path helpers), with the parser behind the
-  adapter from §1. **Entry point**: a `loom-daemon guard bash` subcommand that
-  is dispatched **before** the tokio runtime starts. `loom-tools` (#12708) is
-  not in the tree; the guard does not wait for it. When it exists it calls the
-  same module, so the host binary can change without touching the guard.
+- **Code** lives in its own repository,
+  [`2AMLogic/loom-guard`](https://github.com/2AMLogic/loom-guard) (operator,
+  2026-12-07: the home #8570's extraction design was waiting for). It is a
+  pure library crate, with the parser behind the adapter from §1, plus a small
+  `loom-guard` hook binary. Loom and Repo Skills each consume it as needed:
+  `loom-daemon` pins the crate to a `loom-guard` tag and links it, and Repo
+  Skills (no Loom) runs the standalone binary. The crate records nothing; the
+  caller records the verdict (§5).
+- **Entry point in Loom**: a `loom-daemon guard bash` subcommand that is
+  dispatched **before** the tokio runtime starts, and that writes the
+  `guard.verdict` span. `loom-tools` (#12708) is not in the tree; the guard
+  does not wait for it. When it exists it links the same crate, so the host
+  binary can change without touching the guard.
 - **Budget**: hook wall time, fresh process with stdin JSON included, p99
   **≤ 5 ms on a Linux fleet host**, over the parity corpus (#17181), measured
   the way the spike's `cold` mode does it. Parsing is not the constraint: 14 µs
@@ -222,8 +229,9 @@ From `defaults/hooks/guard-destructive-generic.sh` (lines 72, 83–95, 241,
   p50 / 9.2 ms p99, against 3.2 / 3.7 ms for the spike binary doing the same
   parse. So the daemon binary costs about 4 to 5 ms before the guard does
   anything. If the pre-runtime dispatch still misses
-  the budget on Linux, the fallback is a second `[[bin]]` (`loom-guard`) in the
-  same crate, sharing the module. Either is an order of magnitude under the
+  the budget on Linux, the fallback is the `loom-guard`
+  repo's own small binary, which hooks run directly while `loom-daemon` records
+  the verdict out of band. Either is an order of magnitude under the
   bash guard's 37–291 ms.
 
 ### 5. Verdict record and log-only mode
