@@ -851,6 +851,14 @@ _prepare_ephemeral() {
     if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && -n "${HOME:-}" && -d "${HOME}/.config/gh" ]]; then
         _containment_mounts+=(-v "${HOME}/.config/gh:${HOME}/.config/gh:ro")
     fi
+    # Gateway read profiles (#17271): bind read-only when present on the host
+    # (and a real directory shaped `…/.loom/gh-config-gateway`) so in-container
+    # `gh` and `loom-daemon forge` reads route through `github-read` even when
+    # the daemon root sits outside $WORKSPACE.
+    if [[ -n "${LOOM_GH_GATEWAY_DIR:-}" && -d "${LOOM_GH_GATEWAY_DIR}" && ! -L "${LOOM_GH_GATEWAY_DIR}" \
+        && "${LOOM_GH_GATEWAY_DIR}" == */.loom/gh-config-gateway ]]; then
+        _containment_mounts+=(-v "${LOOM_GH_GATEWAY_DIR}:${LOOM_GH_GATEWAY_DIR}:ro")
+    fi
     # The agent `gh` front's ledger sink (#10607), read-write, so a contained
     # worker's forge-call rows reach the daemon. Best-effort: no daemon, or one
     # without the verb, mounts nothing.
@@ -1008,6 +1016,20 @@ fi
 # `loom-daemon` on PATH -> build-output-relative candidates under $WORKSPACE.
 # shellcheck source=lib/locate-daemon-bin.sh
 source "${_script_dir}/lib/locate-daemon-bin.sh"
+
+# Prepend the agent `gh` front shim inside containerized Claude runs (#17271)
+# when not already on PATH (seats already get it from `session-exec worker`,
+# ephemeral containment runs re-enter here without passing through worker_spawn).
+# requires-daemon: gh-shim optional   `gh-shim path`; an older binary prints usage and PATH is left untouched.
+if [[ "${LOOM_SPAWN_CONTAINERIZED:-}" == "1" && "${LOOM_GH_SHIM:-1}" != "0" ]]; then
+    _gh_shim_bin="$(loom_locate_daemon_bin "$WORKSPACE" 2>/dev/null || true)"
+    if [[ -n "$_gh_shim_bin" ]]; then
+        _gh_shim_dir="$("$_gh_shim_bin" gh-shim path 2>/dev/null || true)"
+        if [[ -n "$_gh_shim_dir" && -d "$_gh_shim_dir" && ":${PATH}:" != *":${_gh_shim_dir}:"* ]]; then
+            export PATH="${_gh_shim_dir}:${PATH}"
+        fi
+    fi
+fi
 
 # --- Daemon self-claim marker visibility (Issue #3823, observability #3967) ---
 # `loom-daemon`'s `SweepRegistry::spawn_child` exports
