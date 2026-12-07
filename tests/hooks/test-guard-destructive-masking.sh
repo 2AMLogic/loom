@@ -740,6 +740,16 @@ assert_ask "#8156: the interpreter carve-out is unchanged -- a live phrase insid
 $ST8156_PHRASE
 EOF"
 
+# #17090: the same carve-out must hold with shell structure before the
+# interpreter word. On the opener line `if true; then bash <<'EOF'` the
+# command word read raw was `then`, so the body was masked as inert data and
+# the live phrase never reached the ask scan.
+assert_ask "#17090: a live phrase inside 'if true; then bash <<EOF ... EOF' still asks (the reserved word is not the command word)" \
+    "if true; then bash <<'EOF'
+$ST8156_PHRASE
+EOF
+fi"
+
 # --- Catastrophic tier is unaffected: it calls mask_heredoc_bodies_
 #     selective() WITHOUT the true original, so `orig` is "" there and its
 #     behavior is bit-for-bit what it was ------------------------------------

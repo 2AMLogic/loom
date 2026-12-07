@@ -576,6 +576,54 @@ gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
 EOF
 )"'
 
+# --- #17090: the same interpreter-fed evasion with shell STRUCTURE between
+# the start of the segment and the interpreter word --------------------------------
+#
+# interpreter_opener_kind() stripped assignments and wrapper words, but not
+# the other words the shell puts in front of a command word: a reserved word
+# that takes a command list (`then`, `do`, `else`, `elif`, `if`, `while`,
+# `until`), the pipeline negation `!`, or a function-definition header
+# (`f() {`). Each read as the command word, so the opener answered "not
+# interpreter-fed", the body was masked, and the live `gh api ... -f
+# body=@path` inside it silently ALLOWed -- the #5198/#5205/#5226 shape once
+# more. Each must DENY, exactly like the bare-`bash` control above.
+assert_deny "#17090: 'bash <<EOF ... EOF' behind a reserved word ('if true; then bash <<EOF') still denies" \
+    'if true; then bash <<'"'"'EOF'"'"'
+gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
+EOF
+fi'
+
+assert_deny "#17090: 'bash <<EOF ... EOF' behind a negation ('! bash <<EOF') still denies" \
+    '! bash <<'"'"'EOF'"'"'
+gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
+EOF'
+
+assert_deny "#17090: 'bash <<EOF ... EOF' behind a function-definition header ('f() { bash <<EOF') still denies" \
+    'f() { bash <<'"'"'EOF'"'"'
+gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
+EOF
+}
+f'
+
+# The #5181 false-positive allow must survive: the same structure in front
+# of a plain file sink leaves the body inert prose.
+assert_allow "#17090/#5181: A heredoc body to 'cat > file' behind a reserved word ('if true; then cat > file <<EOF') that merely quotes the phrase stays allowed" \
+    'if true; then cat > /tmp/report7.md <<'"'"'EOF'"'"'
+Example of the anti-pattern:
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+EOF
+fi
+echo done'
+
+assert_allow "#17090/#5181: A heredoc body to 'cat > file' behind a function header ('f() { cat > file <<EOF') that merely quotes the phrase stays allowed" \
+    'f() { cat > /tmp/report8.md <<'"'"'EOF'"'"'
+Example of the anti-pattern:
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+EOF
+}
+f
+echo done'
+
 # --- #4685: the same literal-@ loss on the `edit` subcommand — real-world
 # evidence is issue #4608's body being corrupted to the literal string
 # `@/tmp/issue4608_body_new.txt`. The #4523/#4601 rules above are hard-anchored

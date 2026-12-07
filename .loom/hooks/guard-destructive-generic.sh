@@ -4081,10 +4081,21 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 #   * a bare `VAR=value` assignment prefix (`LC_ALL=C bash <<EOF`),
 #   * a leading wrapper command with its own flags, assignments and
 #     numeric/duration operands (env, command, exec, builtin, sudo, doas,
-#     nohup, setsid, nice, ionice, stdbuf, timeout, time, xargs, unbuffer).
+#     nohup, setsid, nice, ionice, stdbuf, timeout, time, xargs, unbuffer),
+#   * SHELL STRUCTURE in front of the command word (#17090): a reserved
+#     word that takes a command list (`then`, `do`, `else`, `elif`, `if`,
+#     `while`, `until`), the pipeline negation `!`, and a
+#     function-definition header (`f() {`, `function f {`). Read raw, the
+#     command word of `if true; then bash <<EOF` was `then`, of `! bash
+#     <<EOF` it was `!`, and of `f() { bash <<EOF` it was `f()`, so none
+#     was recognized and its live body was masked. See
+#     _interp_skip_structure() for exactly which words are consumed; a
+#     brace group or subshell with NO function header (`{ bash <<EOF`,
+#     `( bash <<EOF`) is #17067 and is not consumed here.
 # So `/bin/bash <<EOF`, `env bash <<EOF`, `LC_ALL=C bash <<EOF`,
 # `sudo bash <<EOF`, `cat <<EOF | sudo bash`, `timeout 60 bash <<EOF`,
-# `"bash" <<EOF`, `\bash <<EOF` and `/usr/bin/python3 <<EOF` all resolve to
+# `"bash" <<EOF`, `\bash <<EOF`, `/usr/bin/python3 <<EOF`, `then bash <<EOF`,
+# `! bash <<EOF` and `f() { bash <<EOF` all resolve to
 # the same real interpreter and are caught, closing the evasion class where
 # those forms slipped past the older first-token-only / unwrapped checks and
 # got their live bodies silently masked (i.e. ALLOWed).
@@ -4125,6 +4136,58 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
+# #17090: advance j past the SHELL STRUCTURE that can stand between the
+# start of a command segment and its command word, so the caller reads the
+# command word and not the structure in front of it. Read raw, none of the
+# following matched an interpreter name, so the opener answered "not
+# interpreter-fed" and the heredoc body behind it was masked as inert data:
+#   * a reserved word that takes a command list -- if, elif, while, until,
+#     then, do, else -- and the pipeline negation `!`, each repeatable
+#     (`then ! bash`, `! ! bash`);
+#   * a function-definition header -- `NAME()`, `NAME ()`, or the keyword
+#     form `function NAME [()]` -- whose body runs at the call, together
+#     with the compound-command opener that must follow it: `{` as a word
+#     of its own, or `(` as its own word or glued to the first word of the
+#     subshell (`f() (bash`), since the shell lexes it as an operator.
+# for / case / select / in are deliberately NOT consumed: a word list
+# follows them, never a command word, and consuming them would read the
+# first list element as the command. A brace group or subshell with no
+# function header (`{ bash`, `( bash`) is #17067 and is left alone here.
+# Every word is matched RAW, so a quoted `"then"` stays what the shell says
+# it is: a command named then. Only words BEFORE the command word are ever
+# consumed, so this can only turn a masked body into a scanned one, never
+# the reverse.
+function _interp_skip_structure(toks, j, m,   kw, rest) {
+    while (j <= m) {
+        if (toks[j] ~ /^(if|elif|while|until|then|do|else|!)$/) { j++; continue }
+        # The keyword form: a NAME must follow `function`.
+        kw = (toks[j] == "function")
+        if (kw) j++
+        if (j > m) break
+        rest = toks[j]
+        if (rest !~ /^[A-Za-z_][A-Za-z0-9_]*/) break
+        sub(/^[A-Za-z_][A-Za-z0-9_]*/, "", rest)
+        if (rest == "" && j < m && toks[j+1] ~ /^\(\)/) {
+            # `NAME ()`: the parentheses are the next word.
+            j++
+            rest = toks[j]
+            sub(/^\(\)/, "", rest)
+        } else if (rest ~ /^\(\)/) {
+            sub(/^\(\)/, "", rest)
+        } else if (!(kw && rest == "")) {
+            # The POSIX form needs the `()`: without it this is an ordinary
+            # command word, not a header.
+            break
+        }
+        # What is left of the word is the body opener (`f(){`, `f()(`).
+        if (rest == "") j++
+        else toks[j] = rest
+        if (j > m) break
+        if (toks[j] == "{" || toks[j] == "(") { j++; continue }
+        if (toks[j] ~ /^\(/ && toks[j] !~ /^\(\(/) { sub(/^\(/, "", toks[j]); continue }
+    }
+    return j
+}
 function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
@@ -4142,6 +4205,14 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
         j = 1
+        # (0) Skip the shell structure that can precede the command word
+        # (#17090) -- reserved words, `!`, a function-definition header --
+        # so the command word of `then LC_ALL=C bash <<EOF` and of
+        # `f() { bash <<EOF` is `bash`. Runs BEFORE the walks below because
+        # that structure comes first in the grammar. See
+        # _interp_skip_structure() for what is and is not consumed.
+        j = _interp_skip_structure(toks, j, m)
+        if (j > m) continue
         # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
         # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
         # most common prefix in practice; before #5226 it fell straight
@@ -4163,6 +4234,11 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
             }
             break
         }
+        if (j > m) continue
+        # `time` is a wrapper word above AND a shell keyword, and a keyword
+        # may be followed by `!`: `time -p ! bash <<EOF` leaves the `!`
+        # behind, so the structure walk runs once more on what is left.
+        j = _interp_skip_structure(toks, j, m)
         if (j > m) continue
         base = _interp_basename(toks[j])
         # SHELL-family interpreters treat a heredoc body as genuine SHELL

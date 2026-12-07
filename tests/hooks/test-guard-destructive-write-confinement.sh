@@ -1516,6 +1516,222 @@ EOF
 )\"" "$WT_REPO"
 
 # -------------------------------------------------------------------------
+# Shell STRUCTURE before the interpreter word on the opener line (#17090).
+#
+# HISTORY: interpreter_opener_kind() split the opener line on `;`/`&`/`|` and
+# matched the interpreter names against the first token of each segment that
+# was neither a `VAR=value` assignment nor a wrapper word. The shell puts
+# other words in front of a command word inside one segment: a reserved word
+# that takes a command list (`then`, `do`, `else`, `elif`, `if`, `while`,
+# `until`), the pipeline negation `!`, and a function-definition header
+# (`f() {`, whose body runs at the call). None was stripped, so the command
+# word read as `then` / `!` / `f()` and never as `bash`: the opener answered
+# "not interpreter-fed", mask_heredoc_bodies_selective() blanked the quoted
+# body as inert data, and the write scan never read it. A write into the main
+# checkout inside each of those bodies was ALLOWed from a managed worktree,
+# while the identical body behind a bare `bash <<'EOF'` denied (#5351). Real
+# bash runs every body below (checked with `touch` in place of the write).
+#
+# Every case runs with cwd = the linked managed worktree and names the MAIN
+# checkout by absolute path, the fixture the issue was reproduced on. The
+# grouping-punctuation openers `( bash <<EOF` and `{ bash <<EOF` are #17067
+# and are not covered here.
+_17090_MAIN="$WT_REPO_LINKED/b"
+_17090_TARGET="/b' resolves to the main repository checkout"
+
+# Control: the same write behind a bare interpreter denies (#5351).
+assert_deny_reason_matches "write-confinement (#17090 control, #5351): cp into the main checkout inside 'bash <<EOF ... EOF' denies naming the target" \
+    "bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF" "$_17090_TARGET" "$WT_LINKED_DIR"
+
+# --- (a) a reserved word before the interpreter ---
+assert_deny_reason_matches "write-confinement (#17090): cp into the main checkout inside 'if true; then bash <<EOF ... EOF' denies naming the target" \
+    "if true; then bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same behind 'for f in a; do bash <<EOF ... EOF' denies naming the target" \
+    "for f in a; do bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+done" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same behind 'while true; do bash <<EOF ... EOF' denies naming the target" \
+    "while true; do bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+break
+done" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same behind 'else bash <<EOF ... EOF' denies naming the target" \
+    "if false; then :; else bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same when the interpreter IS the reserved word's list ('elif bash <<EOF ... EOF' / 'while bash <<EOF ... EOF') denies naming the target" \
+    "if false; then :; elif bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+then :; fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same behind 'while bash <<EOF ... EOF' denies naming the target" \
+    "while bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+do :; break; done" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): reserved word before another shell interpreter ('then sh <<EOF ... EOF') denies naming the target" \
+    "if true; then sh <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): reserved word, then an assignment prefix ('then LC_ALL=C bash <<EOF') denies naming the target" \
+    "if true; then LC_ALL=C bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): reserved word, then a wrapper ('then sudo bash <<EOF') denies naming the target" \
+    "if true; then sudo bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+
+# --- (b) a negation before the interpreter ---
+assert_deny_reason_matches "write-confinement (#17090): cp into the main checkout inside '! bash <<EOF ... EOF' denies naming the target" \
+    "! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same behind a double negation ('! ! bash <<EOF') denies naming the target" \
+    "! ! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): negation, then an assignment prefix ('! LC_ALL=C bash <<EOF') denies naming the target" \
+    "! LC_ALL=C bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): reserved word and negation together ('then ! bash <<EOF') deny naming the target" \
+    "if true; then ! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): negated interpreter as the condition list ('if ! bash <<EOF ... EOF') denies naming the target" \
+    "if ! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+then :; fi" "$_17090_TARGET" "$WT_LINKED_DIR"
+# `time` is a shell keyword as well as a wrapper word, and a keyword may be
+# followed by `!`.
+assert_deny_reason_matches "write-confinement (#17090): 'time ! bash <<EOF ... EOF' denies naming the target" \
+    "time ! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): 'time -p ! bash <<EOF ... EOF' denies naming the target" \
+    "time -p ! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF" "$_17090_TARGET" "$WT_LINKED_DIR"
+
+# --- (c) a function-definition header before the interpreter ---
+assert_deny_reason_matches "write-confinement (#17090): cp into the main checkout inside 'f() { bash <<EOF ... EOF }' denies naming the target" \
+    "f() { bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same with a subshell body ('f() ( bash <<EOF ... EOF )') denies naming the target" \
+    "f() ( bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+)
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same with the subshell paren glued to the interpreter ('f() (bash <<EOF') denies naming the target" \
+    "f() (bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+)
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same with a space before '()' ('f () { bash <<EOF') denies naming the target" \
+    "f () { bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same with the keyword form ('function f { bash <<EOF') denies naming the target" \
+    "function f { bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): same with 'function f() { bash <<EOF' denies naming the target" \
+    "function f() { bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): function header, then an assignment prefix ('f() { LC_ALL=C bash <<EOF') denies naming the target" \
+    "f() { LC_ALL=C bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): function header and negation together ('f() { ! bash <<EOF') deny naming the target" \
+    "f() { ! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): function header and a reserved word together ('f() { if true; then bash <<EOF') deny naming the target" \
+    "f() { if true; then bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi; }
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17090): a function defined behind a reserved word ('then f() { bash <<EOF') denies naming the target" \
+    "if true; then f() { bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+fi
+f" "$_17090_TARGET" "$WT_LINKED_DIR"
+
+# --- the issue's fixture verbatim: LOOM_WORKTREE_PATH pinned to the worktree
+assert_deny_env "write-confinement (#17090, pinned session): 'if true; then bash <<EOF ... EOF' write into the main checkout denies" \
+    "LOOM_WORKTREE_PATH=$WT_LINKED_DIR" "if true; then bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17090, pinned session): '! bash <<EOF ... EOF' write into the main checkout denies" \
+    "LOOM_WORKTREE_PATH=$WT_LINKED_DIR" "! bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF" "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17090, pinned session): 'f() { bash <<EOF ... EOF }' write into the main checkout denies" \
+    "LOOM_WORKTREE_PATH=$WT_LINKED_DIR" "f() { bash <<'EOF'
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$WT_LINKED_DIR"
+
+# --- NO REGRESSION: only the command word changes. The same structure in
+# front of a plain sink leaves its quoted body inert data, and a write inside
+# the worktree stays allowed.
+assert_allow "write-confinement (#17090): write path quoted inside a TERMINATED cat-heredoc behind a reserved word stays data -> allow (no #4914/#5181 regression)" \
+    "if true; then cat <<'EOF' > /tmp/loom-test-$$-17090-a.txt
+cp /tmp/a $_17090_MAIN
+EOF
+fi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17090): same behind a negation ('! cat <<EOF') stays data -> allow" \
+    "! cat <<'EOF' > /tmp/loom-test-$$-17090-b.txt
+cp /tmp/a $_17090_MAIN
+EOF" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17090): same behind a function header ('f() { cat <<EOF') stays data -> allow" \
+    "f() { cat <<'EOF' > /tmp/loom-test-$$-17090-c.txt
+cp /tmp/a $_17090_MAIN
+EOF
+}
+f" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17090): a write INSIDE the worktree behind a reserved word ('then bash <<EOF') allows" \
+    "if true; then bash <<'EOF'
+cp /tmp/a $WT_LINKED_DIR/src/f.sh
+EOF
+fi" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # Non-shell interpreter heredoc bodies must NOT be scanned for shell write
 # idioms in the write-confinement tier (#6353).
 #
