@@ -771,15 +771,12 @@ per-workspace, not a copy of the default workspace's tuning. The seeded default
 workspace is unaffected: `main.rs` still owns its one watchdog, and
 `get_or_provision` returns the seeded entry without spawning a second one.
 
-**Eviction on `workspace remove` (#3929)**: `DeregisterWorkspace` (the
-`workspace remove` CLI) calls `WorkspacePool::evict`, which drops the pooled
-registry and **aborts its background reaper and watchdog tasks** so neither
-leaks. The **seeded default workspace is guarded** — it is owned by `main` and
-keeps serving default-workspace IPC requests, so evicting it is a no-op. A live
-sweep child in an evicted registry is **not** killed and its lock/log files are
-untouched; only the in-memory tracking + reaper + watchdog go away, so the sweep
-finishes normally but its terminal state becomes unobservable via IPC after the
-deregister — an accepted consequence of an explicit operator `workspace remove`.
+**No eviction on `workspace remove` (#16643)**: `loom-daemon workspace
+remove` edits `~/.loom/workspaces.json` directly and never reaches the pool,
+so a removed repo's provisioned registry, reaper and watchdog stay in memory —
+and its sweeps stay observable via `list_sweeps` / `get_sweep_status` — until
+the daemon restarts. The pool has no eviction path; the work-finder simply
+stops drawing a repo once it has left `effective_roots`.
 
 ## Delegated daemon administration (`daemon.delegatedTo`, #5345)
 

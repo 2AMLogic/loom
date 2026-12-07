@@ -2243,7 +2243,7 @@ IPC request latency (Issue #10765, `observability/ops/ipc_latency.rs`).
 Each IPC request is timed from its line being read to its response being
 written, and exported every 60 s on its own ticker. `kind` is the request's
 wire `type` tag (a `Request` variant name such as `DaemonStatus`,
-`QuarantineList`, `ListWorkspaces`), or `invalid` for a frame that did not
+`QuarantineList`, `ListWatches`), or `invalid` for a frame that did not
 parse. A kind with no requests in the interval emits no point. Event
 subscriptions are not counted.
 
