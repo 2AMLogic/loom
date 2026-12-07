@@ -5569,6 +5569,16 @@ dq_subst_span_text() {
 # there. `!(` is tracked too: on the right of `[[ == ]]` it is pattern text
 # with extglob on or off, so `[[ $x == !(a|#b) ]] && cp ...` really copies.
 # Tracking only ever KEEPS text, so it cannot turn a deny into an allow.
+#
+# ARITHMETIC COMMAND `(( ... ))`. There `;`, `|` and `&` are arithmetic
+# operators, and a bad expression (`(( 1|#2 ))`) prints an error, returns
+# non-zero and lets the rest of the line run: `(( 1|#2 )) || cp ... MAIN/b`
+# really copies. The walker tracks the paren depth of an unquoted `((` and
+# keeps the `#` there. The `$(( ))` expansion, the `let`/`declare -i`/`$[ ]`
+# shapes and subscripts are left alone: bash aborts at their error, so
+# nothing after them runs. Only the arithmetic `((` is tracked; a blanket
+# "any open paren" rule would keep real comments (`( echo x ;# don't`), and
+# a kept comment is exactly the #17060 mechanism, so it is not free.
 # =============================================================================
 _MASKCOMMENT_AWK='
 # comment_starts(s, i, prev) -- is the unquoted "#" at s[i] at the start of a
@@ -5586,6 +5596,10 @@ function comment_starts(s, i, prev,   k, run) {
     # Inside an extglob pattern (@( ?( *( +( !() a ";" "|" "&" is literal data,
     # so the "#" after it is pattern text, not a comment (#17060 review).
     if (XG > 0) return 0
+    # Inside an arithmetic command (( ... )) the same three bytes are
+    # arithmetic operators, and bash reports the bad expression then keeps
+    # going, so the write after the "))" really runs (#17060 review).
+    if (AR > 0) return 0
     run = 0
     for (k = i - 2; k >= 1 && substr(s, k, 1) == "\\"; k--) run++
     return run % 2 == 0
@@ -5599,6 +5613,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     prev = ""    # previous character, for the start-of-line/whitespace test
     XG = 0       # open extglob-pattern depth (#17060 review)
+    AR = 0       # open arithmetic (( paren depth (#17060 review)
     while (i <= n) {
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -5612,6 +5627,11 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
             # one; nested "(" and the closing ")" keep the depth balanced.
             if (c == "(" && (XG > 0 || prev == "@" || prev == "?" || prev == "*" || prev == "+" || prev == "!")) XG++
             else if (c == ")" && XG > 0) XG--
+            # Track an unquoted arithmetic "((" (the second paren opens it,
+            # counting both); nested parens and the closing "))" balance it.
+            if (c == "(" && AR > 0) AR++
+            else if (c == "(" && prev == "(" && XG == 0) AR = 2
+            else if (c == ")" && AR > 0) AR--
             out = out c
             prev = c
             i++

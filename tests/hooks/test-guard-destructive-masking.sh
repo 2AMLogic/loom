@@ -1018,6 +1018,27 @@ c17060_deny_names "write-confinement (#17060 review): nested extglob then cp -> 
 c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed extglob still stripped, cp on next line -> deny" \
     "$(c17060_two "[[ \$x == @(a|b) ]] ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 
+# --- (c) Arithmetic command (( )) (#17060 review): ; | & are arithmetic operators,
+#     so the # after one is not a comment and bash runs the write that follows.
+c17060_deny_names "write-confinement (#17060 review): (( 1|#2 )) || cp -> deny, not truncated" \
+    "$(c17060 '(( 1|#2 )) || cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): (( 1|#2 )) ; cp -> deny, not truncated" \
+    "$(c17060 '(( 1|#2 )) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): (( 1&#2 )) ; cp -> deny, not truncated" \
+    "$(c17060 '(( 1&#2 )) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): (( 1;#2 )) ; cp -> deny, not truncated" \
+    "$(c17060 '(( 1;#2 )) ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): (( 1|#2 )) || tee -> deny, not truncated" \
+    "$(c17060 '(( 1|#2 )) || tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060 review): (( 1|#2 )) || echo > -> deny, not truncated" \
+    "$(c17060 '(( 1|#2 )) || echo x > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): while (( )) then cp -> deny, not truncated" \
+    "$(c17060 'while (( 1|#2 )); do break; done ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): if (( )) then cp -> deny, not truncated" \
+    "$(c17060 'if (( 1|#2 )); then :; fi ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed (( )) still stripped, cp on next line -> deny" \
+    "$(c17060_two "(( 1 )) ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+
 rm -rf "$C17060_MAIN"
 
 echo ""
