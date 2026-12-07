@@ -413,6 +413,24 @@ fn target_nwo_for(cwd: &Path, repo: Option<&str>) -> Option<String> {
     }
 }
 
+/// The `owner/repo` an unqualified `gh api repos/{owner}/{repo}` call from
+/// `cwd` lands on: `LOOM_REPO` (the invocation facade hands it to `gh` as
+/// `GH_REPO`), else `GH_REPO`, else the base repository `gh` picks from the
+/// checkout ([`target::gh_target`]). No forge call. The fleet write route
+/// names the same repository its read used (#14464).
+pub(crate) fn read_target(cwd: &Path) -> Option<String> {
+    let env = ["LOOM_REPO", "GH_REPO"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok())
+        .filter(|v| !v.trim().is_empty());
+    read_target_in(&checkout_root(cwd), env.as_deref())
+}
+
+fn read_target_in(root: &Path, gh_repo_env: Option<&str>) -> Option<String> {
+    let remotes = target::read_remotes(root);
+    target::gh_target(&remotes, gh_repo_env).map(|t| t.nwo)
+}
+
 /// Mint, publish and register the target owner's `forge.identities.writers[]`
 /// credential in this process, the establishment behind
 /// [`may_write_decision_cli`]. `Ok(())` when the credential is (or already
