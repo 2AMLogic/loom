@@ -3501,6 +3501,20 @@ done
 assert_allow "write-confinement (#16920): a '[[' inside a filename glob does not stop subshell pairing" \
     "( cd $WT_REPO_LINKED && printf '%s' build[[]1].log ); echo hi > result.txt" "$WT_LINKED_DIR"
 
+# #16920 review: `case`/`in`/`esac` count as keywords only in command position.
+# `echo case in x` is argument words; it must not stop the group's `)` pairing,
+# or the group's `cd` leaks and a later relative main-checkout write is allowed.
+assert_deny "write-confinement (#16920): 'echo case in x' inside a group does not leak the group's cd -> denies" \
+    "( cd /tmp && echo case in x ); cp /tmp/a defaults/hooks/f" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16920): 'echo case in x' before the closer of a plain group -> denies" \
+    "( cd /tmp; echo case in x ); cp /tmp/a defaults/hooks/f" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16920): 'printf case in' with a redirect after the group -> denies" \
+    "( cd /tmp && printf '%s' case in ); printf ok > defaults/hooks/f" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16920 control): a real case in the group still keeps the cd until the group closes" \
+    "( cd $WT_LINKED_DIR && case yes in yes) cp /tmp/a result.txt ;; esac )" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16920 control): a real case then a group closer still restores the cwd" \
+    "( cd /tmp && case yes in yes) : ;; esac ); cp /tmp/a defaults/hooks/f" "$WT_REPO_LINKED"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

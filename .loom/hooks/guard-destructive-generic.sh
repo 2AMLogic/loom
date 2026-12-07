@@ -3449,7 +3449,7 @@ BEGIN {
 # (a masked-away `>` can only DROP a write target, never invent a new deny).
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run, ncase, cpend, cdep, pc, w, k) {
+function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run, ncase, cpend, cdep, pc, w, k, cmdpos, pw) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted/arith-context ">"/"<" (never a real char)
@@ -3554,9 +3554,22 @@ function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, ade
                     for (k = i; k <= n && C[k] ~ /[a-z]/; k++) w = w C[k]
                     pc = (k <= n ? C[k] : " ")
                     if (pc == " " || pc == "\t" || pc == "\n" || pc == ";" || k > n) {
-                        if (w == "case") { ncase++; cpend[ncase] = 1 }
+                        # Keywords only in COMMAND position: `echo case in x`
+                        # has ordinary argument words, not a case command, and
+                        # must not open a context that eats the group closer.
+                        # `in` is the case word list opener, so it needs no
+                        # command position, only a still-pending `case`.
+                        for (k = i - 1; k >= 1 && (C[k] == " " || C[k] == "\t"); k--) { }
+                        cmdpos = (k < 1 || index(";&|\n({", C[k]) > 0)
+                        if (!cmdpos && k >= 1 && C[k] ~ /[a-z]/) {
+                            pw = ""
+                            for (; k >= 1 && C[k] ~ /[a-z]/; k--) pw = C[k] pw
+                            if (k < 1 || index(" \t\n;&|({)", C[k]) > 0)
+                                cmdpos = (pw == "then" || pw == "do" || pw == "else" || pw == "elif" || pw == "while" || pw == "until" || pw == "if")
+                        }
+                        if (w == "case" && cmdpos) { ncase++; cpend[ncase] = 1 }
                         else if (w == "in" && ncase > 0 && cpend[ncase]) { cpend[ncase] = 0; cdep[ncase] = depth }
-                        else if (w == "esac" && ncase > 0 && !cpend[ncase]) ncase--
+                        else if (w == "esac" && ncase > 0 && !cpend[ncase] && (cmdpos || (i > 1 && index(")", C[i - 1]) > 0))) ncase--
                     }
                 }
                 if (c == "(") parens[++depth] = i
@@ -12394,6 +12407,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     sw_depth++
                     sw_stack[sw_depth] = curcwd
                     sw_end[sw_depth] = paren_end[seg_base + part_start + origlen - length(seg) + 1]
+                    # FAIL CLOSED on an unpaired opener: when mask_gt() recorded
+                    # no closer for this `(`, close the group at the end of the
+                    # line so the pre-group cwd is restored. A pairing miss then
+                    # costs a false deny, never a missed one (a leaked `cd`).
+                    if (sw_end[sw_depth] == "") sw_end[sw_depth] = seg_base + length(segs[i]) + 1
                     sw_save(sw_depth)
                     sub(/^\([ \t]*/, "", seg)
                 }
@@ -12411,7 +12429,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 seg = substr(seg, _swo)
             }
             close_pos = sw_end[sw_depth] - seg_base
-            if (sw_depth && close_pos > part_start && close_pos <= length(segs[i])) {
+            if (sw_depth && close_pos > part_start && close_pos <= length(segs[i]) + 1) {
                 group_tail = close_pos
                 prefix_len = origlen - length(seg)
                 origlen = close_pos - part_start - 1
