@@ -994,16 +994,17 @@ enum PickChunkEntry {
 
 /// Split `record` into chunks whose JSON is at most `max_bytes` each (one
 /// chunk, unchanged but for `chunk_index: 0, chunk_count: 1`, when it fits).
-/// Every chunk repeats the header (`role`, `host`, `tick_id`, the tick
+/// Every chunk repeats the scalar header (`role`, `host`, `tick_id`, the tick
 /// bounds, `outcome`, `dispatch_result`, `failure_class`,
 /// `queue_unobserved`, `candidates_total`, `candidate_source`,
-/// `decisions_observed`, and `workspace_draw.seed` / `draws_total` /
-/// `seed_scheme` / `seed_minute` / `seed_host`); the
-/// `candidates`, `skipped`, `acted`, `workspace_draw.draws` and
-/// `very_important_demoted` entries are packed in order, so concatenating the
-/// chunks' lists in `chunk_index` order reproduces `record` exactly: nothing
-/// is dropped. A cut may fall between a candidate and its `skipped` / `acted`
-/// entry; a reader reassembles before reading per-candidate verdicts. Pure.
+/// `decisions_observed`, `workspace_draw.{seed, draws_total, seed_*}`, and
+/// `item_draw.{seed_*, tick_counter, draws_total, *_exponent, weight_overflow}`);
+/// the list fields (`candidates`, `skipped`, `acted`, `workspace_draw.draws`,
+/// `very_important_demoted`, and `item_draw.{repos, closures, excluded, pools,
+/// draws}`) are packed in order, so concatenating the chunks' lists in
+/// `chunk_index` order reproduces `record` exactly: nothing is dropped. A cut
+/// may fall between a candidate and its `skipped` / `acted` entry; a reader
+/// reassembles before reading per-candidate verdicts. Pure.
 #[must_use]
 pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<PickDecisionRecord> {
     let mut whole = record;
@@ -1086,8 +1087,13 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
                 .map(PickChunkEntry::ItemDraw),
         );
 
-    // Header plus room for the multi-digit chunk numbers.
-    let budget = max_bytes.saturating_sub(json_len(&header) + 32);
+    // Header plus slack for multi-digit chunk_index/chunk_count growth (~16 B)
+    // and the five `skip_serializing_if = "Vec::is_empty"` list wrappers that
+    // are absent from `json_len(&header)` until a chunk receives its first
+    // entry of each (`,"very_important_demoted":[]` 27 B, `,"repos":[]` 10 B,
+    // `,"closures":[]` 13 B, `,"excluded":[]` 13 B, `,"pools":[]` 10 B = 73 B
+    // net over the per-entry comma).
+    let budget = max_bytes.saturating_sub(json_len(&header) + 128);
     let mut chunks: Vec<PickDecisionRecord> = Vec::new();
     let mut current: Option<PickDecisionRecord> = None;
     let mut used = 0usize;
@@ -1127,8 +1133,8 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
                 .draws
                 .push(d),
             PickChunkEntry::Demoted(d) => chunk.very_important_demoted.push(d),
-            // The header's `item_draw` (with emptied `draws`) is on every
-            // chunk, so the draw lands in it.
+            // The header's `item_draw` (with emptied list fields) is on every
+            // chunk, so each chunked item-draw entry lands in it.
             PickChunkEntry::ItemRepo(r) => {
                 if let Some(item_draw) = chunk.item_draw.as_mut() {
                     item_draw.repos.push(r);
