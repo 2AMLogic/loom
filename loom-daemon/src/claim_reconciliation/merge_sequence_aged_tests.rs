@@ -363,6 +363,15 @@ fn an_unrelated_pr_mention_is_not_a_predecessor() {
 }
 
 #[test]
+fn a_failed_predecessor_read_is_evidence_unreadable_not_an_open_predecessor() {
+    let mut f = Fake::incident();
+    f.fail.push("pull");
+    let report = f.run();
+    assert!(report.holds.is_empty() && report.unreadable.is_empty());
+    assert_eq!(report.evidence_unreadable, [86]);
+}
+
+#[test]
 fn an_open_predecessor_keeps_the_hold_quiet() {
     let mut f = Fake::incident();
     f.pulls

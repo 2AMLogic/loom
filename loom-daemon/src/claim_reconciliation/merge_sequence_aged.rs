@@ -409,11 +409,17 @@ pub fn scan_with(
         let mut evidence_unreadable = false;
         let mut reasons = Vec::new();
         if let Some(after) = pull.body.as_deref().and_then(named_predecessor) {
-            if let Some((outcome, at)) = forge.pull(after).and_then(|doc| predecessor_gone(&doc)) {
-                reasons.push(Reason {
-                    kind: ReasonKind::PredecessorGone,
-                    evidence: predecessor_evidence(after, outcome, at.as_deref()),
-                });
+            match forge.pull(after) {
+                // A failed read is "could not tell", never "still open".
+                None => evidence_unreadable = true,
+                Some(doc) => {
+                    if let Some((outcome, at)) = predecessor_gone(&doc) {
+                        reasons.push(Reason {
+                            kind: ReasonKind::PredecessorGone,
+                            evidence: predecessor_evidence(after, outcome, at.as_deref()),
+                        });
+                    }
+                }
             }
         }
         let base = pull.base_ref.as_deref().filter(|b| !b.is_empty());
