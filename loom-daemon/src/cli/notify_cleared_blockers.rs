@@ -64,6 +64,7 @@ use crate::gh_invocation::GhTarget;
 use crate::script_helpers::{gh_read, gh_write};
 use crate::stale_blocked::notify::{self, marker_for};
 use crate::stale_blocked::{batch, budget, classify, resolved, Artifact, Evidence, Verdict};
+use crate::tools_mode::{curation_broker, workflow_gate, Entry};
 use crate::write_scope::Verdict as Scope;
 
 use super::stale_blocked::DEFAULT_LIMIT;
@@ -182,6 +183,24 @@ impl NotifyClearedBlockersArgs {
     /// is reported per dependent — nothing falls back to a local writer.
     pub fn run_fleet<T: Transport>(&self, broker: &Broker<T>) -> Result<()> {
         self.run_routed(Some(broker))
+    }
+
+    /// Run on the route `mode` selects for `entry` (#14465, #15254): the
+    /// fleet route sends every write to the scoped broker
+    /// ([`Self::run_fleet`]); every other route is [`Self::run`]. One gate
+    /// call: its notes and env side effects happen once. A dry run evaluates
+    /// it with `writes = false`, so a preview is never refused, and never
+    /// takes the broker route (#15260).
+    pub fn run_gated(self, entry: Entry) -> Result<()> {
+        let root = self
+            .repo_root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if workflow_gate(&root, !self.dry_run, entry)? && !self.dry_run {
+            self.run_fleet(&curation_broker()?)
+        } else {
+            self.run()
+        }
     }
 
     fn run_routed<T: Transport>(&self, broker: Option<&Broker<T>>) -> Result<()> {
