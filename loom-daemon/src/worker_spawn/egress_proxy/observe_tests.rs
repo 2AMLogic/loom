@@ -548,13 +548,10 @@ fn observe_mode_off_emits_nothing_and_changes_nothing() {
 
 #[test]
 fn an_unreachable_upstream_is_a_classified_502() {
-    let (reply, captured) = observed(async {
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("127.0.0.1:{}", l.local_addr().unwrap().port())
-        };
-        through_proxy(&dead, true, chat_request).await
-    });
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead = reserved.local_addr().unwrap().to_string();
+    let (reply, captured) = observed(async { through_proxy(&dead, true, chat_request).await });
     assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
     assert_eq!(single_span(&captured).attributes["loom.egress.error_code"], "upstream_error");
 }
