@@ -115,6 +115,10 @@ pub use stall::{stall_hours, MERGE_SEQUENCE_STALL_ENV};
 #[path = "merge_sequence_overlap.rs"]
 pub mod overlap;
 
+// Aged bare holds for Champion's operator digest (#17035).
+#[path = "merge_sequence_aged.rs"]
+pub mod aged;
+
 // Ready-first ordering and the not-ready release (#10371).
 #[path = "merge_sequence_ready.rs"]
 pub mod ready;

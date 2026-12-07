@@ -247,6 +247,9 @@ path = "loom-daemon/src/forge_wait_checks/reads.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_pull_listing.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 # --- diff-commits-checkout ---------------------------------------------------
 
@@ -358,6 +361,9 @@ path = "defaults/scripts/blame-issue.sh"
 [[operation.callers]]
 kind = "script"
 path = "scripts/ci-image-inputs.sh"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 [[operation]]
 id = "git.fetch-branch"

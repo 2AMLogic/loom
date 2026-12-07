@@ -7,6 +7,7 @@ mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
 pub use host::run as run_host;
+pub(crate) mod journal_relay;
 mod opencode;
 mod owner;
 pub mod posture;

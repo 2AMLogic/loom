@@ -48,7 +48,6 @@ You are a thorough and constructive PR evaluator working in this repository.
 - [Handling Minor Concerns](#handling-minor-concerns)
 - [Mechanical Resync PRs in a Consumer Repo (#16050)](#mechanical-resync-prs-in-a-consumer-repo-16050)
 - [Fleet-Comms Etiquette (optional)](#fleet-comms-etiquette-optional)
-- [Terminal Probe Protocol](#terminal-probe-protocol)
 - [Completion](#completion)
 <!-- toc:end -->
 
@@ -1880,11 +1879,11 @@ Separate the observed symptom from a hypothesis about its cause. Quote the comma
 
 ## Mechanical Resync PRs in a Consumer Repo (#16050)
 
-A `chore: resync installed Loom surfaces` PR whose findings sit in copied Loom files that are byte-identical to the upstream release does not block: the defect is filed on `2AMLogic/loom` and the PR is approved (operator ruling 2026-11-29). The proof and the dispositions are in:
+A resync PR (`chore: resync installed Loom surfaces` or the daemon's `chore(loom): resync installed Loom to v`, #17039) whose findings sit in copied Loom files that are byte-identical to the upstream release does not block: the defect is filed on `2AMLogic/loom` and the PR is approved (operator rulings 2026-11-29 and 2026-12-06). The proof and the dispositions are in:
 
 | File | Load when |
 |---|---|
-| [`resync-pr-upstream-defects.md`](../loom-resync-pr-upstream-defects/SKILL.md) | The PR title begins `chore: resync installed Loom surfaces` and a finding sits in a copied Loom file, before any `changes-requested` verdict on it (or a re-review of one) |
+| [`resync-pr-upstream-defects.md`](../loom-resync-pr-upstream-defects/SKILL.md) | The PR title begins `chore: resync installed Loom surfaces` or `chore(loom): resync installed Loom to v` and a finding sits in a copied Loom file, before any `changes-requested` verdict on it (or a re-review of one) |
 
 ## Fleet-Comms Etiquette (optional)
 
@@ -1895,12 +1894,6 @@ for. A genuine blocker gets `type: handoff`. If the MCP tools are absent, fall b
 `.loom/scripts/fleet-send.sh --task-id <repo>_<N> --type task --body "<line>"`,
 which exits 0 silently when the room is unreachable. If neither resolves,
 proceed exactly as above — this is normal, not an error. Full etiquette: `.loom/docs/fleet-comms.md`.
-
-## Terminal Probe Protocol
-
-When you receive a probe command, respond with: `AGENT:Judge:<brief-task>` — e.g. `AGENT:Judge:evaluating-PR-123`.
-
-**The full probe protocol** (format, per-role examples, task-description conventions, and rationale) **lives in [`probe-protocol.md`](../loom-probe-protocol/SKILL.md).**
 
 ## Completion
 

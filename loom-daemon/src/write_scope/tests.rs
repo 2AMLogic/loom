@@ -231,6 +231,40 @@ fn a_fork_checkout_with_an_upstream_remote_is_refused() {
 }
 
 #[test]
+fn an_unqualified_read_names_the_repository_gh_resolves_from_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/me/widgets.git",
+        ],
+    );
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    // `upstream` outranks `origin`, as it does for gh itself.
+    assert_eq!(read_target_in(dir.path(), None).as_deref(), Some("acme/widgets"));
+    // The repository gh is handed wins over every remote.
+    assert_eq!(
+        read_target_in(dir.path(), Some("github.com/other/place")).as_deref(),
+        Some("other/place")
+    );
+    // A directory that is not a checkout has no target.
+    let bare = tempfile::tempdir().unwrap();
+    assert_eq!(read_target_in(bare.path(), None), None);
+}
+
+#[test]
 #[serial_test::serial(write_scope_cache)]
 fn the_cache_answers_repeat_questions_without_a_second_probe() {
     let dir = tempfile::tempdir().unwrap();
@@ -1025,6 +1059,16 @@ fn daemon_write_paths_are_scoped() {
                 "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
                  `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
                  `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
+        (
+            "cli/pr_lease/cancelled_ci.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "cancelled-check rerun, PR-body park record and note POSTs (#17037): every write \
+                 builds its repo from `Gh::write_repo` (never `{owner}/{repo}` placeholders), \
+                 vetted by `pr_lease::write_target` (`may_write_from`) at every `Gh` \
+                 construction, and returns without a forge call when that vetting refused",
             ),
         ),
         ("cli/lease_release.rs", Gated),
