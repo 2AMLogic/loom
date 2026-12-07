@@ -624,6 +624,25 @@ EOF
 f
 echo done'
 
+# A shell check in an EARLIER segment does not receive the heredoc: the body
+# belongs to `cat`, so it stays inert prose (#17114 review).
+assert_allow "#17114: A heredoc to 'cat' after a shell condition ('if bash -n x; then cat <<EOF') that merely quotes the phrase stays allowed" \
+    'if bash -n /dev/null; then cat <<'"'"'DOC'"'"'
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+DOC
+fi'
+
+assert_allow "#17114: A heredoc to 'cat' after a timed negated shell check ('time ! bash -n x && cat <<EOF') that merely quotes the phrase stays allowed" \
+    'time ! bash -n /dev/null && cat <<'"'"'DOC'"'"'
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+DOC'
+
+assert_deny "#17114: 'if bash -n x; then bash <<EOF' still denies (the receiving command is the shell)" \
+    'if bash -n /dev/null; then bash <<'"'"'EOF'"'"'
+gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
+EOF
+fi'
+
 # --- #4685: the same literal-@ loss on the `edit` subcommand — real-world
 # evidence is issue #4608's body being corrupted to the literal string
 # `@/tmp/issue4608_body_new.txt`. The #4523/#4601 rules above are hard-anchored

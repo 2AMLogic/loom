@@ -4188,7 +4188,7 @@ function _interp_skip_structure(toks, j, m,   kw, rest) {
     }
     return j
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
+function interpreter_opener_kind(line,   n, segs, i, hd, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4199,6 +4199,14 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     # "unresolvable" (fail-closed tail: a command word that resolves to no
     # name at all), or "" (not interpreter-fed).
     n = split(line, segs, /[;&|]+/)
+    # The segment that carries the heredoc opener. Shell structure is only
+    # skipped from here on: a segment BEFORE it (`if bash -n x; then cat <<EOF`)
+    # does not receive the heredoc, so reading its command word through
+    # `if`/`!`/a function header would turn an inert body into a scanned one
+    # (#17114). No `<<` anywhere (or one the naive split hid) -> hd stays 1,
+    # i.e. skip everywhere, failing toward the stricter reading.
+    hd = 1
+    for (i = 1; i <= n; i++) if (segs[i] ~ /<</) { hd = i; break }
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
@@ -4211,7 +4219,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # `f() { bash <<EOF` is `bash`. Runs BEFORE the walks below because
         # that structure comes first in the grammar. See
         # _interp_skip_structure() for what is and is not consumed.
-        j = _interp_skip_structure(toks, j, m)
+        if (i >= hd) j = _interp_skip_structure(toks, j, m)
         if (j > m) continue
         # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
         # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
@@ -4238,7 +4246,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # `time` is a wrapper word above AND a shell keyword, and a keyword
         # may be followed by `!`: `time -p ! bash <<EOF` leaves the `!`
         # behind, so the structure walk runs once more on what is left.
-        j = _interp_skip_structure(toks, j, m)
+        if (i >= hd) j = _interp_skip_structure(toks, j, m)
         if (j > m) continue
         base = _interp_basename(toks[j])
         # SHELL-family interpreters treat a heredoc body as genuine SHELL
