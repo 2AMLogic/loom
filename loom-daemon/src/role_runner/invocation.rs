@@ -337,7 +337,7 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
 
 /// The log bytes appended after `start`, lossily decoded; `None` when the log
 /// is unreadable, shrank (rotated), or nothing was appended.
-fn read_log_since(path: &Path, start: u64) -> Option<String> {
+pub(super) fn read_log_since(path: &Path, start: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     if f.metadata().ok()?.len() <= start {
