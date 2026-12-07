@@ -2167,8 +2167,80 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # lists the redirections allowed after a subshell close, and without `&>>?`
 # there the `)` leaked in as a phantom operand and falsely denied an ephemeral
 # target under a cd'd directory.
+#
+# `>&` / `<&` IS ONE REDIRECTION OPERATOR TOO, NOT A `>` PLUS A BACKGROUND `&`
+# (#17139). The #16203 carve-out below only looks FORWARD from the `&`. bash's
+# lexer also reads `>` / `<` immediately followed by `&` as ONE redirection
+# operator (GREATER_AND / LESS_AND: `2>&1`, `>&2`, `<&-`, `3>&1`, `{v}>&1`),
+# so the `&` of every dup-fd redirection reached the plain `&` branch and was
+# recorded as a background-operator boundary INSIDE one simple command:
+#   cd T 2>&1 extra   ->  [cd T 2>] <&> [1 extra]
+# The tokens after the dup landed in a second segment, out of reach of the cd
+# arm of every cwd tracker (a second `cd` operand hid there, #17080/#17104),
+# and the phantom `&` op read as a child-shell boundary in the consumers that
+# honour it: the primary-checkout scanner reset its cwd to the session cwd,
+# so `cd <primary> 2>&1 && git commit` from a worktree ALLOWED while its `>`
+# twin denied (and `cd <worktree> 2>&1 && git commit` from the primary
+# denied the worktree commit). An `&` is part of the operator iff it directly
+# follows a LIVE `>`/`<` that STARTS a redirection operator (amp_dup_fd()):
+#   * live -- not backslash-escaped (an ODD backslash run behind it, the
+#     parity rule of #7978/#8166): `a\>& b` really is `a>` backgrounded, then
+#     `b`, and still splits; `a\\>& b` is the word `a\` plus the dup.
+#   * starts an operator -- the `>`/`<` is not the tail of `>>`, `<<`, `<<<`
+#     or `<>`, which bash never extends with `&` (`a>>& b` is a syntax error;
+#     its `&` is still split on).
+# Everything else in the `&` branch is unchanged: `&&` still runs first, `&>`
+# / `&>>` keep their carve-out, and an `&` preceded by whitespace, a digit or
+# a closing quote (`2>&1 & echo hi`, `cd T & ...`) is still the background
+# operator and still separates segments.
+#
+# DIRECTION, STATED: not splitting REMOVES a boundary -- the fail-OPEN
+# direction in general, like #16203 and #8166. It is the correct parse, and
+# the risk is concrete here: a `2>&1` token now reaches the token-position
+# consumers whole, where the cp/mv rule (#16830) documented leaning on this
+# very cut (a bare `>` ending its segment). Measured with this carve-out
+# alone, eight `cp`/`mv src <main>/x <dup>` rows flipped DENY -> ALLOW (the
+# dup token was taken for the destination) and six `<cmd> /tmp/f <dup>` rows
+# from the main checkout ALLOW -> DENY (the `2>` / `>` the cut left behind
+# became a phantom `<cwd>/2>` / `<cwd>/>` operand); the DUP-FD REDIRECT
+# EXCLUSION beside the numbered-fd one (#6326) in extract_write_targets()
+# restores every one. With both, a differential run of the 22 guard suites
+# that drive this hook through the test harness (about 3,370 invocations a
+# side, a pre-fix copy against this file behind a logging shim) flipped no
+# pre-existing row. The only flips are rows the change adds: the
+# primary-checkout cd link -- five allow -> deny (`cd <primary> 2>&1 && git
+# commit` from a worktree) and two deny -> allow, its mirror image -- and
+# `echo x | tee /tmp/f >&2` from the main checkout (deny -> allow: the dup
+# opens no file). rm-scope never moved: its `[<>]$` test on the segment
+# before a `&` op already kept the cd link across the cut, and its cd arm
+# already fails closed on a second operand.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
+# Is the redirection metacharacter at C[p] (`>` / `<`) LIVE, i.e. not
+# backslash-escaped? A contiguous ODD run of backslashes behind it escapes it
+# -- the same even/odd parity rule has_live_subst() (#7498) and the `\\` pair
+# branch (#7978) apply. Reads the raw character array, so it holds in both
+# loops that call amp_dup_fd() (the top-level one consumes `\\` pairs
+# atomically and leaves the array untouched).
+function rd_char_live(C, p,   bs, j) {
+    bs = 0
+    j = p - 1
+    while (j >= 1 && C[j] == "\\") { bs++; j-- }
+    return (bs % 2 == 0)
+}
+# TRUE when the `&` at C[k] is the `&` of a dup-fd redirection operator
+# (`>&` / `<&`, #17139 -- see the header comment above): it directly follows a
+# LIVE `>` / `<` that STARTS a redirection operator. A `>` / `<` that is
+# itself the tail of `>>` / `<<` / `<<<` / `<>` starts nothing, and bash never
+# extends those with `&`. Anywhere else (whitespace, a digit, `)`, a closing
+# quote behind it) the `&` is the background operator.
+function amp_dup_fd(C, k) {
+    if (k < 2) return 0
+    if (C[k - 1] != ">" && C[k - 1] != "<") return 0
+    if (!rd_char_live(C, k - 1)) return 0
+    if (k >= 3 && (C[k - 2] == ">" || C[k - 2] == "<") && rd_char_live(C, k - 2)) return 0
+    return 1
+}
 function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2309,6 +2381,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
                 if (ch == "&") {
                     if (C[k + 1] == "&") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
                     if (C[k + 1] == ">") { k++; continue }   # &> / &>> redirection (#16203, see header)
+                    if (amp_dup_fd(C, k)) { k++; continue }   # >& /<& dup-fd redirection (#17139, see header)
                     ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; k++; run = k; continue
                 }
                 if (ch == "|") {
@@ -2401,6 +2474,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
         if (c == "&") {
             if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
             if (i < n && C[i + 1] == ">") { i++; continue }   # &> / &>> redirection (#16203, see header)
+            if (amp_dup_fd(C, i)) { i++; continue }           # >& /<& dup-fd redirection (#17139, see header)
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
         }
         if (c == "|") {
@@ -12409,6 +12483,42 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 }
             }
 
+            # DUP-FD REDIRECT EXCLUSION (#17139) -- the sibling of the block
+            # above for `>&` / `<&`: an fd number or a `{var}` word, then
+            # `>` / `<` and the `&`, then the duplicated descriptor or `-`
+            # (`2>&1`, `>&2`, `<&-`, `3>&1`, `{v}>&1`, ...). It duplicates or
+            # closes a descriptor, so it is a REDIRECTION OPERATOR (plus, in
+            # the attached form, its own fd word) and never a tee / sed -i /
+            # cp/mv / mkdir file operand. Until #17139 qsplit() cut at that
+            # `&`, so `2>&1` never reached this scanner as one token and the
+            # blocks above could not see it. Recorded in the same numfd_redir
+            # set, so every branch below skips it on the already-written `j in
+            # numfd_redir` test. cp/mv takes the LAST operand as the
+            # destination: measured with the qsplit() change alone, before
+            # this block, `cp src <main>/x 2>&1` took `2>&1` for it, judged
+            # `<worktree>/2>&1` and allowed the copy.
+            #
+            # BARE operator (`2>&` / `>&` / `<&` / `{v}>&`, the fd word a
+            # separate token): the operator token AND that one word are
+            # excluded. ATTACHED (`2>&1`, `<&-`): the one token. The `<&`
+            # spellings overlap the stdin_redir set above; the bare `<& 0`
+            # form is covered here only (stdin_redir matches a lone `<&` as
+            # the attached form and marks no word).
+            #
+            # A `>`/`<` that is quoted DATA never matches: the test reads
+            # mtoks[] (mask_gt(), #4245). The word is matched unrestricted
+            # (`>& log` is `&> log` in bash): its target belongs to #16846,
+            # and it was never judged on this path before either -- the cut
+            # parked `log` in its own segment as a command word.
+            for (j = 1; j <= m; j++) {
+                if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]&$/) {
+                    numfd_redir[j] = 1
+                    if (j + 1 <= m && toks[j+1] != "") numfd_redir[j+1] = 1
+                } else if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]&[^ \t]/) {
+                    numfd_redir[j] = 1
+                }
+            }
+
             if (toks[1] == "tee") {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
@@ -12571,8 +12681,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # too (numfd_redir / emit_redirs() leave it: a dup-to-fd
                     # operand is no write TARGET) -- it is no cp/mv operand
                     # either. A bare operator that ends its segment consumes
-                    # nothing: qsplit() cuts at the `&` of `>&2` and the `|` of
-                    # `>|`, so each reaches here as a lone `>`.
+                    # nothing: qsplit() cuts at the `|` of `>|`, so it reaches
+                    # here as a lone `>`. (`>&2` used to arrive the same way,
+                    # cut at its own `&`; since #17139 it arrives whole and is
+                    # skipped above on the `j in numfd_redir` test -- the
+                    # DUP-FD REDIRECT EXCLUSION.)
                     #
                     # The bare test runs FIRST and the attached one refuses a
                     # second `>`, for the same reason emit_redirs() does: `>>?`

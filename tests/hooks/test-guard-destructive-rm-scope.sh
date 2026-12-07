@@ -849,6 +849,9 @@ assert_deny_reason_matches "#16203 (control): rm written before its own &> redir
 # so the following rm resolves in the session cwd and allows. Only an `&`
 # IMMEDIATELY followed by `>` is a redirection; a space (`& >`) or an fd-dup
 # (`2>&1`, whose `&` is followed by `1`) leaves the real background `&` live.
+# (Since #17139 an `&` immediately PRECEDED by `>` / `<` is a redirection too
+# -- the `&` of the dup itself, not the background operator after it; see the
+# #17139 block below.)
 assert_allow "#16203: bare background & still drops the cd link" \
     'cd /usr && echo hi & rm -f local-note' "$REPO_ROOT"
 assert_allow '#16203: spaced `& >` is a background & then a redirect-only command, not &>' \
@@ -868,6 +871,29 @@ assert_allow "#16203: &> directly attached to a subshell close is a redirection,
     'finish() (rm -f /tmp/x/foo)&>/dev/null; finish' "$REPO_ROOT"
 assert_deny_reason_matches "#16203 (control): an out-of-repo operand before an attached close and &> is still checked" \
     'finish() (rm -f /opt/loom-fixture)&>/dev/null; finish' '/opt/loom-fixture$' "$REPO_ROOT"
+
+# ---- #17139: `>&` / `<&` (dup-fd redirection) is one redirection operator.
+# ---- qsplit() used to cut at its `&`. scan_rm_line() already kept the cd link
+# ---- across that cut (its `[<>]$` test on the segment before a `&` op), so
+# ---- these rows denied before the fix too, as on origin/main @ c5b240609;
+# ---- they pin that the link survives the now-unsplit operator exactly as for
+# ---- #16203's `&>`, and that the `&` right after a dup's fd word is still the
+# ---- background operator (bash 5.2.21: the cd'd list runs in a child shell,
+# ---- the rm resolves in the session cwd and allows).
+assert_deny_reason_matches "#17139: plain command redirected with 2>&1 keeps the cd link to the next rm" \
+    'cd /usr && echo hi 2>&1 && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#17139: <&- form keeps the cd link to the next rm" \
+    'cd /usr && echo hi <&- && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#17139: 3>&1 form keeps the cd link to the next rm" \
+    'cd /usr && echo hi 3>&1 && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#17139: {v}>&1 form keeps the cd link to the next rm" \
+    'cd /usr && echo hi {v}>&1 && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#17139: spaced fd word 2>& 1 keeps the cd link to the next rm" \
+    'cd /usr && echo hi 2>& 1 && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#17139: a dup on the cd itself keeps the link to the next rm" \
+    'cd /usr 2>&1 && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_allow "#17139: \`2>&1&\` -- the & after the dup's fd word is the background operator and still splits" \
+    'cd /usr && echo hi 2>&1& rm -f local-note' "$REPO_ROOT"
 
 # ---- #15246: the function-definition header must also be recognised when
 # ---- the parens are spaced (`name ( ) {`, the spelling POSIX's own grammar

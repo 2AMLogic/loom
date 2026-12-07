@@ -2970,6 +2970,234 @@ fi
 
 rm -rf "$_C16766_DIR"
 
+# --- #17139: `>&` / `<&` (dup-fd redirection) is ONE redirection operator.
+#
+# qsplit() split on the `&` of `2>&1`, `>&2`, `<&-`, `3>&1`, `{v}>&1`, ... as
+# if it were the background `&`, so the tokens after the dup landed in a
+# second segment. For this scanner the cut had two effects, both gone now:
+#   * the cp/mv rule (#16830) documented leaning on it ("a bare operator that
+#     ends its segment consumes nothing"): once the cut was gone it took the
+#     whole `2>&1` token for the LAST operand, the destination, and judged
+#     `<worktree>/2>&1` instead of the real target;
+#   * the lone `>` the cut left behind flowed into the tee / sed -i / mkdir
+#     operand loops (#6326 leaves a bare `>` there on purpose) as a phantom
+#     `<cwd>/>` target, so `echo x | tee /tmp/f >&2` DENIED from the main
+#     checkout.
+# The DUP-FD REDIRECT EXCLUSION next to the numbered-fd one (#6326) teaches
+# the scanner the attached (`2>&1`) and spaced (`2>& 1`) shapes. bash 5.2.21
+# performs the redirection and writes no file for any dup row here. Probed on
+# origin/main @ c5b240609, then with the qsplit() change alone, then with the
+# exclusion too: the eight destination rows in (1) DENIED / ALLOWED / DENIED;
+# the two `>&2` rows in (2) DENIED / DENIED / allow; every other row kept its
+# verdict throughout.
+_C17139_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C17139_TMP="/tmp/loom-test-$$-17139"
+
+# 1. cp/mv: a trailing dup is not the destination; the real one is judged.
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'cp src MAIN/evil.sh 2>&1' denies and names the destination" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh 2>&1" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'mv src MAIN/evil.sh 2>&1' denies and names the destination" \
+    "mv /etc/hosts $WT_REPO_LINKED/evil.sh 2>&1" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, spaced fd word 'cp src MAIN/evil.sh 2>& 1' denies and names the destination" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh 2>& 1" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'cp src MAIN/evil.sh >&2' denies and names the destination" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh >&2" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'cp src MAIN/evil.sh 3>&1' denies and names the destination" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh 3>&1" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, '{v}>&1' fd-word form 'cp src MAIN/evil.sh {v}>&1' denies and names the destination" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh {v}>&1" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'cp src MAIN/evil.sh 1>&2' denies and names the destination" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh 1>&2" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, two dups 'cp src MAIN/evil.sh 0<&0 2>&1' denies and names the destination" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh 0<&0 2>&1" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139 control): CWD=linked worktree, 'cp src MAIN/evil.sh <&-' already denied through the stdin-redirect exclusion" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh <&-" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=main checkout, 'cp src pwned.txt 2>&1' names the destination, not 'MAIN/2>&1'" \
+    "cp /etc/hosts pwned.txt 2>&1" \
+    "write to '$_C17139_MAIN_RE/pwned\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17139): CWD=main checkout, 'mv src pwned.txt 2>&1' names the destination, not 'MAIN/2>&1'" \
+    "mv /etc/hosts pwned.txt 2>&1" \
+    "write to '$_C17139_MAIN_RE/pwned\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+
+# 2. No phantom operand: a dup is not a tee / sed -i / mkdir / cp / mv file.
+assert_allow "write-confinement (#17139): CWD=main checkout, 'echo x | tee /tmp/f 2>&1' allows" \
+    "echo x | tee $_C17139_TMP-a.txt 2>&1" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'sed -i s/a/b/ /tmp/f 2>&1' allows" \
+    "sed -i s/a/b/ $_C17139_TMP-b.txt 2>&1" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'cp /etc/hosts /tmp/f 2>&1' allows" \
+    "cp /etc/hosts $_C17139_TMP-c.txt 2>&1" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'mkdir -p /tmp/d 2>&1' allows" \
+    "mkdir -p $_C17139_TMP-d 2>&1" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'mv /tmp/e /tmp/f 2>&1' allows" \
+    "mv $_C17139_TMP-e $_C17139_TMP-f 2>&1" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'echo x | tee /tmp/f >&2' allows (the lone '>' used to be a phantom operand)" \
+    "echo x | tee $_C17139_TMP-g.txt >&2" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'mkdir -p /tmp/d >&2' allows (the lone '>' used to be a phantom operand)" \
+    "mkdir -p $_C17139_TMP-h >&2" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, spaced fd word 'echo x | tee /tmp/f 2>& 1' allows" \
+    "echo x | tee $_C17139_TMP-i.txt 2>& 1" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'mkdir -p /tmp/d <&-' allows" \
+    "mkdir -p $_C17139_TMP-j <&-" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17139): CWD=linked worktree, 'cp /etc/hosts src/f.bin 2>&1' allows" \
+    "cp /etc/hosts src/f.bin 2>&1" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17139): CWD=linked worktree, 'echo x | tee src/f.txt 2>&1' allows" \
+    "echo x | tee src/f.txt 2>&1" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17139): CWD=linked worktree, 'sed -i s/a/b/ src/f.txt 2>&1' allows" \
+    "sed -i s/a/b/ src/f.txt 2>&1" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17139): CWD=linked worktree, 'mkdir -p src/d 2>&1' allows" \
+    "mkdir -p src/d 2>&1" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17139): CWD=linked worktree, 'mv /etc/hosts src/f.bin 2>&1' allows" \
+    "mv /etc/hosts src/f.bin 2>&1" "$WT_LINKED_DIR"
+
+# 3. Data and real targets are still judged: a QUOTED dup is an argument, a
+#    quoted fd word after a plain `>` is the file bash really opens, and a
+#    write that follows the dup in the same command is a write.
+assert_deny_reason_matches "write-confinement (#17139): CWD=main checkout, a QUOTED '2>&1' is data; 'echo \"2>&1\" > pwned.txt' denies naming the target" \
+    "echo \"2>&1\" > pwned.txt" \
+    "write to '$_C17139_MAIN_RE/pwned\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17139): CWD=main checkout, 2>\"&1\" opens a file named &1 in the checkout and denies naming it" \
+    "cp /etc/hosts $_C17139_TMP-k.txt 2>\"&1\"" \
+    "write to '$_C17139_MAIN_RE/&1' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, a write AFTER the dup in the same command denies ('echo hi 2>&1 > MAIN/evil.sh')" \
+    "echo hi 2>&1 > $WT_REPO_LINKED/evil.sh" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, a dup earlier in the pipeline denies the later tee target ('echo hi 2>&1 | tee MAIN/evil.sh')" \
+    "echo hi 2>&1 | tee $WT_REPO_LINKED/evil.sh" \
+    "write to '$_C17139_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17139 control): CWD=linked worktree, plain '>' twin 'cp src MAIN/evil.sh 2>/dev/null' denies" \
+    "cp /etc/hosts $WT_REPO_LINKED/evil.sh 2>/dev/null" "$WT_LINKED_DIR"
+
+# 4. A dup on a `cd` is a redirection, so the cd is real and the tracker
+#    follows it -- every spelling, the fd word attached or spaced, and `&&`
+#    attached to the dup.
+assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'cd MAIN 2>&1 && echo pwned > pwned.txt' denies naming the target" \
+    "cd $WT_REPO_LINKED 2>&1 && echo pwned > pwned.txt" \
+    "write to '$_C17139_MAIN_RE/pwned\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'cd <worktree> 2>&1 && echo ok > src/f.txt' allows (bash really enters the worktree)" \
+    "cd $WT_LINKED_DIR 2>&1 && echo ok > src/f.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17139): CWD=linked worktree, 'cd MAIN <&- && echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED <&- && echo pwned > pwned.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17139): CWD=linked worktree, 'cd MAIN 3>&1 && echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED 3>&1 && echo pwned > pwned.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17139): CWD=linked worktree, 'cd MAIN 1<&2 2>&1 && echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED 1<&2 2>&1 && echo pwned > pwned.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17139): CWD=linked worktree, 'cd MAIN {v}>&1 && echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED {v}>&1 && echo pwned > pwned.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17139): CWD=linked worktree, 'cd MAIN >&- && echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED >&- && echo pwned > pwned.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17139): CWD=linked worktree, 'cd MAIN >&2 && echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED >&2 && echo pwned > pwned.txt" "$WT_LINKED_DIR"
+# Spaced fd word: bash lexes `2>& 1` as the same operator as `2>&1`, so the
+# row must carry the attached form's verdict. A second-operand walk over the
+# raw tokens (PR #17104 at ff71b820e, for #17080) takes the lone `2>&` for a
+# `2>` with a glued `&` and counts the `1` as a second cd operand: with both
+# changes in, this row ALLOWED on that head. Such a walk's operator pattern
+# needs `>&` / `<&`.
+assert_deny "write-confinement (#17139): CWD=linked worktree, spaced fd word 'cd MAIN 2>& 1 && echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED 2>& 1 && echo pwned > pwned.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17139): CWD=linked worktree, 'cd MAIN 2>&1&& echo pwned > pwned.txt' denies" \
+    "cd $WT_REPO_LINKED 2>&1&& echo pwned > pwned.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17139): CWD=main checkout, 'cd <worktree> 2>&1; echo ok > src/f.txt' allows" \
+    "cd $WT_LINKED_DIR 2>&1; echo ok > src/f.txt" "$WT_REPO_LINKED"
+
+# 5. The segmentation itself, pinned on the SOURCE the way
+#    test-guard-destructive-dq-subst.sh pins its drift check: the `&` of a
+#    dup is not a separator, in either loop of qsplit(), and every other `&`
+#    still is. The awk source is the hook's own (the two quoted strings and
+#    the output-buffer helpers between them, delimiter lines dropped).
+_C17139_QSPLIT_PROG="$(awk '
+    /^_HASLIVESUBST_AWK=/ { on = 1; next }
+    on && /^_QSPLIT_AWK=/ { next }
+    on && /^\047$/ { if (seen) exit; next }
+    on { print; if ($0 ~ /^function qsplit\(/) seen = 1 }
+' "$GUARD")"
+_17139_segments() {
+    C17139_LINE="$1" awk "$_C17139_QSPLIT_PROG"' BEGIN {
+        out = qsplit(ENVIRON["C17139_LINE"]); n = split(out, S, "\n")
+        res = ""
+        for (i = 1; i <= n; i++) res = res (i > 1 ? "|" : "") S[i]
+        for (i = 1; i <= qsplit_nops; i++) res = res "<" qsplit_op[i] ">"
+        print res
+    }'
+}
+TOTAL=$((TOTAL + 1))
+_C17139_QSPLIT_FAIL=""
+while IFS='=' read -r _c17139_cmd _c17139_want; do
+    _c17139_got=$(_17139_segments "$_c17139_cmd")
+    [[ "$_c17139_got" == "$_c17139_want" ]] || \
+        _C17139_QSPLIT_FAIL="${_C17139_QSPLIT_FAIL}
+       '$_c17139_cmd' -> '$_c17139_got' (want '$_c17139_want')"
+done <<'_C17139_QSPLIT_ROWS_'
+cd T 2>&1 extra=cd T 2>&1 extra
+cd T 2>&1 /tmp/other=cd T 2>&1 /tmp/other
+cd T 2>&1 && echo hi=cd T 2>&1 | echo hi<&&>
+cd T <&- && echo hi=cd T <&- | echo hi<&&>
+cd T 3>&1 && echo hi=cd T 3>&1 | echo hi<&&>
+cd T 1<&2 2>&1 && echo hi=cd T 1<&2 2>&1 | echo hi<&&>
+cd T {v}>&1 && echo hi=cd T {v}>&1 | echo hi<&&>
+cd T >&- && echo hi=cd T >&- | echo hi<&&>
+cd T >&2 && echo hi=cd T >&2 | echo hi<&&>
+cd T 2>& 1 && echo hi=cd T 2>& 1 | echo hi<&&>
+cd T 2>&1& echo hi=cd T 2>&1| echo hi<&>
+cd T 2>&1 & echo hi=cd T 2>&1 | echo hi<&>
+cd T & echo hi=cd T | echo hi<&>
+cd T &>/dev/null && echo hi=cd T &>/dev/null | echo hi<&&>
+echo "$(x 2>&1)" && echo hi=echo "$(x 2>&1)" | echo hi<&&>
+echo "$(x 2>&1)" extra=echo "$(x 2>&1)" extra
+echo a\>& echo hi=echo a\>| echo hi<&>
+echo a\\>& echo hi=echo a\\>& echo hi
+echo a >&| echo hi=echo a >&| echo hi<|>
+echo a >>& echo hi=echo a >>| echo hi<&>
+_C17139_QSPLIT_ROWS_
+if [[ -z "$_C17139_QSPLIT_FAIL" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#17139): qsplit() keeps every dup-fd redirection in one segment and still splits on every other &"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#17139): qsplit() dup-fd segmentation"
+    echo -e "$_C17139_QSPLIT_FAIL"
+fi
+unset _c17139_cmd _c17139_want _c17139_got _C17139_QSPLIT_FAIL _C17139_QSPLIT_PROG
+unset -f _17139_segments
+
+# 6. The two reproductions of the issue, each against the control it must not
+#    differ from. Whether a second `cd` operand is honoured at all is #17080
+#    (#17104), a separate change: without it every row below ALLOWs, exactly
+#    like its `>` control; with it every row DENIES, exactly like its control
+#    (measured on that change's head, ff71b820e). What THIS issue fixes is
+#    that the `2>&1` spelling could differ from its control -- a word after
+#    the dup was lost -- so the lockstep is what is pinned, in both states.
+_17139_verdict() {
+    local out
+    out=$(run_guard "$1" "$WT_REPO_LINKED") || true
+    if [[ -z "$out" ]]; then
+        echo allow
+    else
+        printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"'
+    fi
+}
+_C17139_R1=$(_17139_verdict "cd $_C17139_TMP 2>&1 extra; echo pwned > README.md")
+_C17139_C1=$(_17139_verdict "cd $_C17139_TMP >/dev/null extra; echo pwned > README.md")
+_C17139_R2=$(_17139_verdict "cd $_C17139_TMP 2>&1 $_C17139_TMP-2; echo pwned > README.md")
+_C17139_C2=$(_17139_verdict "cd $_C17139_TMP 2> /dev/null $_C17139_TMP-2; echo pwned > README.md")
+TOTAL=$((TOTAL + 1))
+if [[ -n "$_C17139_R1" && "$_C17139_R1" == "$_C17139_C1" && -n "$_C17139_R2" && "$_C17139_R2" == "$_C17139_C2" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#17139): CWD=main checkout, 'cd /tmp/x 2>&1 extra; echo pwned > README.md' and its two-directory twin carry the verdict of their '>' controls ($_C17139_C1 / $_C17139_C2)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#17139): the '2>&1 <second operand>' reproductions must carry the verdict of their '>' controls"
+    echo "       'cd /tmp/x 2>&1 extra' -> ${_C17139_R1:-<no verdict>}, control 'cd /tmp/x >/dev/null extra' -> ${_C17139_C1:-<no verdict>}"
+    echo "       'cd /tmp/x 2>&1 /tmp/y' -> ${_C17139_R2:-<no verdict>}, control 'cd /tmp/x 2> /dev/null /tmp/y' -> ${_C17139_C2:-<no verdict>}"
+fi
+unset -f _17139_verdict
+unset _C17139_R1 _C17139_C1 _C17139_R2 _C17139_C2
+
 # --- #16826: `&>` / `&>>` (combined stdout+stderr) is an output redirection,
 # so its target is a write target.
 #

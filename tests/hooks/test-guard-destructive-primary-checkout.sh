@@ -87,6 +87,35 @@ assert_deny_env "git -C <primary> commit from a worktree cwd is denied" "$AGENT"
     "git -C $PC_REPO commit -m x" "$PC_WT"
 assert_deny_env "cd <primary> && git commit from a worktree cwd is denied" "$AGENT" \
     "cd $PC_REPO && git commit -m x" "$PC_WT"
+# #17139: `2>&1` is ONE redirection operator. qsplit() used to cut at its `&`,
+# and the phantom background-operator boundary reset this scanner's cwd to the
+# session cwd, so the cd was lost. Probed on origin/main @ c5b240609 (bash
+# 5.2.21 performs the cd in every row): the deny rows ALLOWED -- a commit in
+# the primary checkout by a dispatched step -- and the two allow rows DENIED a
+# worktree commit. Each now carries the verdict of its plain twin.
+assert_allow_env "control: cd <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && git commit -m x" "$PC_REPO"
+assert_deny_env "cd <primary> 2>&1 && git commit from a worktree cwd is denied (#17139)" "$AGENT" \
+    "cd $PC_REPO 2>&1 && git commit -m x" "$PC_WT"
+assert_deny_env "cd <primary> <&- && git commit from a worktree cwd is denied (#17139)" "$AGENT" \
+    "cd $PC_REPO <&- && git commit -m x" "$PC_WT"
+assert_deny_env "cd <primary> {v}>&1 && git commit from a worktree cwd is denied (#17139)" "$AGENT" \
+    "cd $PC_REPO {v}>&1 && git commit -m x" "$PC_WT"
+assert_deny_env "cd <primary> 2>& 1 && git commit from a worktree cwd is denied (#17139)" "$AGENT" \
+    "cd $PC_REPO 2>& 1 && git commit -m x" "$PC_WT"
+assert_deny_env "cd <primary> 2>&1&& git commit from a worktree cwd is denied (#17139)" "$AGENT" \
+    "cd $PC_REPO 2>&1&& git commit -m x" "$PC_WT"
+assert_allow_env "cd <worktree> 2>&1 && git commit from the primary cwd is allowed (#17139)" "$AGENT" \
+    "cd $PC_WT 2>&1 && git commit -m x" "$PC_REPO"
+assert_allow_env "cd <worktree> 3>&1 && git commit from the primary cwd is allowed (#17139)" "$AGENT" \
+    "cd $PC_WT 3>&1 && git commit -m x" "$PC_REPO"
+# A genuine background `&` -- after a space, or attached to the dup's fd word
+# -- still separates the segments: the cd runs in a child shell and the commit
+# stays in the session cwd, the worktree.
+assert_allow_env "cd <primary> 2>&1 & git commit from a worktree cwd is allowed: the background & still separates (#17139)" "$AGENT" \
+    "cd $PC_REPO 2>&1 & git commit -m x" "$PC_WT"
+assert_allow_env "cd <primary> 2>&1& git commit from a worktree cwd is allowed: an attached background & still separates (#17139)" "$AGENT" \
+    "cd $PC_REPO 2>&1& git commit -m x" "$PC_WT"
 assert_deny_env "LOOM_WORKTREE_PATH also marks an agent step" "LOOM_WORKTREE_PATH=$PC_WT" \
     "git commit -m x" "$PC_REPO"
 
