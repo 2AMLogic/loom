@@ -1420,8 +1420,11 @@ and a relative write into the main checkout after it would be judged from the
 wrong directory. So the quoted-text and arithmetic-shift false openers keep
 their verdicts — a later quoted heredoc's plain body lines stay masked — and
 an unterminated **quoted** opener stays inert. Stated cost, in the safe
-direction: after an unquoted false opener, a `$( … )` inside a quoted heredoc
-body is scanned as code and can deny where bash writes nothing. Only the two
+direction: a `$( … )` anywhere in the end-of-input body of an unterminated
+unquoted opener (a later quoted heredoc's body, or no inner heredoc at all) is
+scanned as code and can deny where bash writes nothing. The span source gets
+the same literal-text redaction as the primary scan copy, so a quoted
+`--body '…'` that merely quotes such a shape stays allowed. Only the two
 span-pass consumers changed; the pattern tiers that read `COMMAND_ASK_SCAN`
 directly still do not see that line (#17089). Regression coverage:
 `tests/hooks/test-guard-destructive-heredoc-subst.sh`.

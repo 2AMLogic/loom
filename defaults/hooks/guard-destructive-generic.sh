@@ -3992,9 +3992,10 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #     unchanged: blanking less of COMMAND_ASK_SCAN would also expose an inert
 #     quoted body to the cwd/variable trackers (the note above
 #     heredoc_unquoted_subst_spans() has the measured shape). Cost, in the
-#     fail-closed direction only: after an unquoted false opener, a `$( ... )`
-#     in a quoted heredoc body is scanned as code and can deny where bash
-#     writes nothing.
+#     fail-closed direction only: a `$( ... )` anywhere in the end-of-input
+#     body of an unterminated unquoted opener (a quoted heredoc opened later in
+#     it, or no inner heredoc at all) is scanned as code and can deny where
+#     bash writes nothing.
 # =============================================================================
 _MASKHEREDOC_AWK='
 # Return the heredoc delimiter opened by the `<<` at byte offset p in line,
@@ -4997,8 +4998,9 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
 # opener would move the tracked cwd off the real one, and a relative write
 # into the main checkout after it would be judged from the wrong directory.
 # Cost of reading the unmasked copy, in the fail-closed direction only: after
-# an unquoted false opener, a `$( ... )` in a quoted heredoc body is scanned
-# as code and can deny where bash writes nothing. Plain body lines are not
+# an unterminated unquoted opener, a `$( ... )` anywhere in its end-of-input
+# body (the body of a later quoted heredoc, or plain text) is scanned as code and
+# can deny where bash writes nothing. Plain body lines are not
 # scanned by this pass at all.
 # Block detection here is deliberately byte-identical to
 # mask_heredoc_bodies_selective() above (same heredoc_delim_at(), same PASS-1
@@ -9614,8 +9616,13 @@ COMMAND_ASK_SCAN="$COMMAND_NO_COMMENT"  # scan-contract: COMMAND_ASK_SCAN=deny-s
 # unchanged -- they still call it with no `orig`, i.e. `orig == ""`.
 
 # HEREDOC-SPAN SOURCE (#17071) -- a snapshot of the ask-scan copy taken HERE,
-# immediately before the heredoc-body masking below: comment-stripped and
-# literal-text redacted, with every heredoc body still in place. The masking
+# immediately before the heredoc-body masking below: comment-stripped, with
+# every heredoc body still in place. The literal-text passes
+# (mask_ask_positional_args() / strip_literal_text()) run further down on
+# COMMAND_ASK_SCAN; the very same two passes, under the very same gates, are
+# re-applied to this snapshot right after them, so it is literal-text redacted
+# exactly as the primary copy is and a quoted `--body '...'` that merely
+# QUOTES a heredoc-plus-`$( ... )` shape stays inert. The masking
 # is right about every heredoc bash really opens, and it is what keeps INERT
 # quoted bodies away from the pattern scans and from the cwd/variable trackers
 # that read COMMAND_ASK_SCAN. It is wrong about one shape. An unterminated
@@ -9699,6 +9706,21 @@ if [[ "$COMMAND_NO_COMMENT" == *"--body"* || "$COMMAND_NO_COMMENT" == *"--messag
       "$COMMAND_NO_COMMENT" == *"--search"* || "$COMMAND_NO_COMMENT" == *"--arg"* ]]; then
     COMMAND_ASK_SCAN=$(strip_literal_text "$COMMAND_ASK_SCAN") || _mask_failed strip_literal_text "$?"
     COMMAND_CLOUD_ASK_SCAN=$(strip_literal_text "$COMMAND_CLOUD_ASK_SCAN") || _mask_failed strip_literal_text "$?"
+fi
+
+# (#17071) Re-apply the two literal-text passes above, under the identical
+# gates, to the heredoc-span snapshot. It was cut BEFORE them (so every heredoc
+# body is still present), and without this a `gh pr comment --body 'cat <<U` /
+# `$( rm -rf /opt/vendor )` / `U'` -- one single-quoted literal bash never runs
+# -- would reach the span pass with its text intact and false-deny.
+if [[ "$COMMAND_NO_COMMENT" == *"check-duplicate.sh"* ]]; then
+    COMMAND_SPAN_SOURCE=$(mask_ask_positional_args "$COMMAND_SPAN_SOURCE") || _mask_failed mask_ask_positional_args "$?"
+fi
+if [[ "$COMMAND_NO_COMMENT" == *"--body"* || "$COMMAND_NO_COMMENT" == *"--message"* || \
+      "$COMMAND_NO_COMMENT" == *"--title"* || "$COMMAND_NO_COMMENT" == *"--notes"* || \
+      "$COMMAND_NO_COMMENT" == *"--comment"* || "$COMMAND_NO_COMMENT" == *"-m"* || \
+      "$COMMAND_NO_COMMENT" == *"--search"* || "$COMMAND_NO_COMMENT" == *"--arg"* ]]; then
+    COMMAND_SPAN_SOURCE=$(strip_literal_text "$COMMAND_SPAN_SOURCE") || _mask_failed strip_literal_text "$?"
 fi
 
 # COMMAND_ASK_SCAN_PRINTENV (#7355) was a THIRD branched copy here, built
@@ -13010,7 +13032,8 @@ fi
 # later line -- although bash runs it, and the span pass inside
 # extract_rm_targets() reads that unmasked copy. Gating on the masked buffer
 # alone skipped the extraction entirely for that shape. The second probe only
-# runs for a command with a heredoc: without `<<` the two copies are equal.
+# runs for a command with a heredoc: the `<<` test keeps every heredoc-free
+# command off it.
 if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]' || \
    { [[ "$COMMAND_SPAN_SOURCE" == *"<<"* ]] && echo "$COMMAND_SPAN_SOURCE" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; }; then
     # Split from `| head -20` (#16331): the pipe handed the guard head's exit

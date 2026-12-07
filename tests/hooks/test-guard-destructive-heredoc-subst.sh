@@ -538,6 +538,24 @@ cat <<'W'
 \$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
 W
 V" "$WT17071_DIR"
+# The ordering the #17071 thread asked for: the inner delimiter line sits
+# BETWEEN the inner opener and the span.
+assert_deny_in_worktree "write-confinement (#17071): same-line + next-line openers, the first delimiter line BEFORE the span -- cp denies" \
+    "cat <<U <<'V'
+cat <<'W'
+V
+\$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
+W" "$WT17071_DIR"
+assert_deny_in_worktree "rm-scope (#17071): same ordering with an rm span denies" \
+    "cat <<U <<'V'
+cat <<'W'
+V
+\$( rm -rf /opt/vendor )
+W" "$WT17071_DIR"
+# No inner heredoc at all: the end-of-input body is still the live body.
+assert_deny_in_worktree "rm-scope (#17071): end-of-input body with no inner heredoc -- rm denies" \
+    "cat <<U
+then \$( rm -rf /opt/vendor ) runs" "$WT17071_DIR"
 assert_deny_in_worktree "write-confinement (#17071): the unterminated <<U on a LATER line, after a closed quoted block -- cp denies" \
     "cat <<'A'
 body of A
@@ -546,6 +564,18 @@ cat <<U
 cat <<'V'
 \$( cp /tmp/loom-17071-src-$$ \"$WT17071_REPO/pwned.txt\" )
 V" "$WT17071_DIR"
+
+# --- ALLOW: single-quoted --body text that merely QUOTES the shape -----------
+# bash runs nothing here. The span source must be literal-text redacted like
+# the primary scan copy (judge finding on #17095), or the rm gate false-denies.
+assert_allow_in_worktree "rm-scope (#17071, control): gh pr comment --body '...' quoting a heredoc + \$( rm -rf ) shape allows" \
+    "gh pr comment 5 --body 'repro: cat <<U
+\$( rm -rf /opt/vendor )
+U'" "$WT17071_DIR"
+assert_allow_in_worktree "rm-scope (#17071, control): create-issue.sh --body '...' quoting the same shape allows" \
+    "./.loom/scripts/create-issue.sh --title t --body 'repro: cat <<U
+\$( rm -rf /opt/vendor )
+U'" "$WT17071_DIR"
 
 # --- ALLOW: the quoted control keeps its verdict -----------------------------
 # Real bash writes nothing here: U's delimiter is quoted, so its end-of-input
