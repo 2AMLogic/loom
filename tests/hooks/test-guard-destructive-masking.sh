@@ -318,6 +318,21 @@ assert_allow "#17135: A real heredoc opener AFTER an earlier quoted string (no h
 systemctl restart nginx
 EOF'
 
+# --- Validator/masker agree on the body boundary (#17146 review): the masker only
+#     honours a [A-Za-z0-9_]+ delimiter word, so a hyphenated delimiter keeps the
+#     original scan (conservative ask) and text after the real terminator stays visible --
+assert_ask "#17135: A hyphenated quoted delimiter is not trusted for masking (masker would end the body at DOC)" \
+    'cat > /tmp/report-17135-f.md <<'"'"'DOC-END'"'"'
+systemctl restart nginx
+DOC-END'
+
+assert_ask "#17135: A live restart AFTER the real terminator of a hyphenated-delimiter heredoc stays visible" \
+    'cat > /tmp/report-17135-g.md <<'"'"'DOC-END'"'"'
+inert prose
+DOC
+DOC-END
+systemctl restart nginx'
+
 # An UNQUOTED cat-heredoc redirected to a file sits outside the #6056 capture
 # allowlist, so its body stays visible by design (mirrors the #6056 pin above).
 assert_ask "#17135: An unquoted cat-heredoc redirected to a file still asks (no text-data-flag capture)" \

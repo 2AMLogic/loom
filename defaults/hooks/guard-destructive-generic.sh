@@ -14916,6 +14916,10 @@ if [[ "$COMMAND_NO_COMMENT" == *"<<"* && "$COMMAND_ASK_SCAN" != "$COMMAND_NO_COM
                     }
                 }
                 if (d == "") { amb = 1; break }
+                # The masker (mask_heredoc_bodies) only honours a [A-Za-z0-9_]+ delimiter word and
+                # stops at the first other character (a quoted DOC-END delimiter -> DOC), so it would end the body
+                # at a different line than bash. Any other delimiter: boundaries not agreed -> keep the original scan.
+                if (d !~ /^[A-Za-z0-9_]+$/) { amb = 1; break }
                 npend++; pdelim[npend] = d; pdash[npend] = dash
                 i = p - 1
                 continue
