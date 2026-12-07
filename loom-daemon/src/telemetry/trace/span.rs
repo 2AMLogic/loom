@@ -124,6 +124,12 @@ pub enum SpanName {
     /// its paths or the guard's reason text.
     #[serde(rename = "guard.verdict")]
     GuardVerdict,
+    /// The Rust guard's verdict on one Bash call, evaluated in shadow beside
+    /// the enforcing bash guard (epic #17177): recorded only when the Rust
+    /// guard would act, could not fully read the command, or disagrees with
+    /// bash. Never the command, its paths or a reason text.
+    #[serde(rename = "guard.shadow")]
+    GuardShadow,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -223,6 +229,7 @@ impl SpanName {
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
             Self::GuardVerdict => "guard.verdict",
+            Self::GuardShadow => "guard.shadow",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
