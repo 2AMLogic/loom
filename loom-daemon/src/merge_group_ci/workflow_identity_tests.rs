@@ -154,15 +154,17 @@ fn compile_only_rust_jobs_gate_on_rust_and_unit_tests_keep_backend() {
             "{job} still gates on `backend`: {condition}"
         );
     }
-    let condition = gate("backend-tests");
-    assert!(
-        condition.contains("needs.changes.outputs.backend == 'true'"),
-        "backend-tests must keep `backend`: {condition}"
-    );
-    assert!(
-        !condition.contains("outputs.rust"),
-        "backend-tests must not gate on `rust`: {condition}"
-    );
+    for job in ["backend-tests", "backend-integration-tests"] {
+        let condition = gate(job);
+        assert!(
+            condition.contains("needs.changes.outputs.backend == 'true'"),
+            "{job} must keep `backend`: {condition}"
+        );
+        assert!(
+            !condition.contains("outputs.rust"),
+            "{job} must not gate on `rust`: {condition}"
+        );
+    }
 
     let filters = yaml::parse(
         at(ci, &["jobs", "changes", "env", "PR_PATH_FILTERS"])
