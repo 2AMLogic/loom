@@ -1984,12 +1984,11 @@ fn run_preflight(
     if let Some(span) = runtime_span {
         let mut attrs =
             crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
-        if runtime == "opencode" {
-            attrs.insert(
-                crate::observability::lifecycle::FAILURE_CLASS.into(),
-                "launch-failed".into(),
-            );
-        }
+        attrs.insert(crate::observability::lifecycle::FAILURE_CLASS.into(), "launch-failed".into());
+        attrs.insert(
+            crate::telemetry::trace::STATUS_MESSAGE.into(),
+            "runtime run ended with spawn_failed (launch-failed)".into(),
+        );
         span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
     }
     result

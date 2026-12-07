@@ -386,6 +386,13 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // value came from. Never the path or the command.
     "loom.guard.root",
     "loom.guard.source",
+    // `guard.verdict` spans (epic #17177): one ask or deny from the generic
+    // destructive-command guard — verdict, rule family, stable rule id and a
+    // 12-hex sha256 prefix of the command. Never the command or a path.
+    "loom.guard.verdict",
+    "loom.guard.category",
+    "loom.guard.rule",
+    "loom.guard.command_sha",
     // `build_gate.run` spans (#11690): one host-side run of
     // `buildGate.command` — stage, tier, outcome, duration and attempt.
     "loom.build_gate.stage",
