@@ -94,6 +94,13 @@ pub struct InitReport {
     /// sweep left alone because the repo declared them repo-owned by pinning
     /// them in `.loom/resync-ignore` (issue #5971).
     pub preserved_repo_owned: Vec<String>,
+    /// Paths pinned in `.loom/resync-ignore` that the current `defaults/`
+    /// tree also ships (issue #16917). The clean sweep classifies those as
+    /// Loom's and the copy step refreshes them, so the pin holds only against
+    /// `resync-installed.sh`, never against a reinstall. A path is listed
+    /// only when its installed copy differed from the shipped bytes: that
+    /// edit is gone. A refresh that rewrote identical content lists nothing.
+    pub discarded_pin_edits: Vec<String>,
     /// Files inside a managed `.loom/` directory that the reinstall clean
     /// sweep left alone because nothing attributes them to Loom: the current
     /// `defaults/` tree does not ship them and the previous install's

@@ -25,6 +25,12 @@
 //! 3. **A previous install recorded it** in `.loom/install-metadata.json`'s
 //!    `installed_files`. Removable — Loom wrote it, so Loom may retire it.
 //!
+//! A pin on a path the current `defaults/` tree ships never reaches signal 2:
+//! signal 1 answers first, the sweep removes the file and the copy step
+//! writes the shipped bytes back over the pinned edit. The pin still holds
+//! against `resync-installed.sh` between installs, so that loss is easy to
+//! miss — [`OwnershipBoundary::discarded_pin_edit`] names it (issue #16917).
+//!
 //! Anything else has **no ownership evidence at all** and is preserved
 //! (and reported), because the failure modes are not symmetric: a
 //! wrongly-kept stale Loom file is cosmetic drift that the manifest-driven
@@ -613,6 +619,37 @@ impl OwnershipBoundary {
         let key = rel_path.strip_prefix(".loom/").unwrap_or(rel_path);
         self.pinned.contains(key)
     }
+
+    /// Whether the reinstall discarded a pinned edit at `rel_path`
+    /// (issue #16917).
+    ///
+    /// A pin on a path the current `defaults/` tree ships does not reach
+    /// [`Ownership::DeclaredRepoOwned`]: [`Self::classify`] answers signal 1
+    /// first, the sweep removes the file and the copy step writes the shipped
+    /// bytes back over it. The pin still holds against `resync-installed.sh`
+    /// between installs, so the loss is easy to miss — this reports it.
+    /// `installed` is the copy the sweep is about to remove and `shipped` its
+    /// `defaults/` source; true only when the installed copy is a regular
+    /// file whose bytes differ from the shipped ones, so a refresh that
+    /// rewrites identical content says nothing.
+    pub fn discarded_pin_edit(&self, rel_path: &str, installed: &Path, shipped: &Path) -> bool {
+        self.is_declared_repo_owned(rel_path) && files_differ(installed, shipped)
+    }
+}
+
+/// Whether the installed copy `installed` is a regular file holding different
+/// bytes than `shipped`. Anything else — a missing file, a directory, a FIFO
+/// or an unreadable one — does not differ: a discarded-edit warning names only
+/// what it can show. `shipped` is read through a symlink, since that is the
+/// bytes the refresh writes.
+fn files_differ(installed: &Path, shipped: &Path) -> bool {
+    if !installed.is_file() {
+        return false;
+    }
+    match (fs::read(installed), fs::read(shipped)) {
+        (Ok(installed), Ok(shipped)) => installed != shipped,
+        _ => false,
+    }
 }
 
 /// Parse `.loom/resync-ignore`: one `.loom/`-relative path per line, `#`
@@ -745,6 +782,77 @@ mod tests {
         let tmp = workspace_with(Some("hooks/guard-destructive.sh\n"), None);
         let boundary = OwnershipBoundary::load(tmp.path());
         assert_eq!(boundary.classify(".loom/hooks/guard-destructive.sh", true), Ownership::Loom);
+    }
+
+    #[test]
+    fn a_pinned_shipped_path_is_reported_when_its_edit_was_discarded() {
+        // Issue #16917: the pin cannot hold against the clean-then-copy
+        // refresh. The file is back on disk afterwards as if nothing happened,
+        // so the edit that went missing with it is what gets reported.
+        let tmp = workspace_with(Some("roles/README.md\n"), None);
+        let ws = tmp.path();
+        let shipped = ws.join("defaults/roles/README.md");
+        let installed = ws.join(".loom/roles/README.md");
+        put(&shipped, "shipped");
+        put(&installed, "local edit");
+        let boundary = OwnershipBoundary::load(ws);
+
+        assert_eq!(
+            boundary.classify(".loom/roles/README.md", true),
+            Ownership::Loom,
+            "the classification itself does not change"
+        );
+        assert!(
+            boundary.discarded_pin_edit(".loom/roles/README.md", &installed, &shipped),
+            "a pinned copy that differs from the shipped bytes was discarded"
+        );
+    }
+
+    #[test]
+    fn a_pinned_shipped_path_matching_the_shipped_bytes_is_not_reported() {
+        // The refresh rewrote identical content: nothing was lost, so the
+        // warning naming a lost edit stays quiet.
+        let tmp = workspace_with(Some("roles/README.md\n"), None);
+        let ws = tmp.path();
+        let shipped = ws.join("defaults/roles/README.md");
+        let installed = ws.join(".loom/roles/README.md");
+        put(&shipped, "shipped");
+        put(&installed, "shipped");
+        let boundary = OwnershipBoundary::load(ws);
+
+        assert!(!boundary.discarded_pin_edit(".loom/roles/README.md", &installed, &shipped));
+    }
+
+    #[test]
+    fn a_pin_on_a_path_defaults_does_not_ship_is_never_reported_as_discarded() {
+        // Not shipped: classify answers DeclaredRepoOwned, the sweep leaves the
+        // file alone, and there is no discarded edit to report.
+        let tmp = workspace_with(Some("roles/local.md\n"), None);
+        let ws = tmp.path();
+        let installed = ws.join(".loom/roles/local.md");
+        put(&installed, "repo-owned");
+        let boundary = OwnershipBoundary::load(ws);
+
+        assert!(!boundary.discarded_pin_edit(
+            ".loom/roles/local.md",
+            &installed,
+            &ws.join("defaults/roles/local.md")
+        ));
+    }
+
+    #[test]
+    fn an_unpinned_edit_is_not_reported_as_a_discarded_pin() {
+        // No pin, nothing was promised: an unpinned local edit is the
+        // documented overwrite-on-reinstall, not a pin that failed to hold.
+        let tmp = workspace_with(None, None);
+        let ws = tmp.path();
+        let shipped = ws.join("defaults/roles/README.md");
+        let installed = ws.join(".loom/roles/README.md");
+        put(&shipped, "shipped");
+        put(&installed, "local edit");
+        let boundary = OwnershipBoundary::load(ws);
+
+        assert!(!boundary.discarded_pin_edit(".loom/roles/README.md", &installed, &shipped));
     }
 
     // ---- Migration to `.loom-project/` (issue #16396) ----
