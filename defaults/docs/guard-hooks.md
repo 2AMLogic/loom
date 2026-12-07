@@ -194,7 +194,7 @@ outside that array for parsing reasons:
 | Pipe-to-shell supply-chain execution | `curl`/`wget … \| [sudo] sh`-family | `ALWAYS_BLOCK_PATTERNS` |
 | Mass cloud destruction | `aws s3 rm … --recursive`, `aws s3 rb`, `aws cloudformation delete-stack` | `ALWAYS_BLOCK_PATTERNS` |
 | Container mass destruction | `docker system prune` | `ALWAYS_BLOCK_PATTERNS` |
-| System lifecycle | `halt` / `reboot` / `poweroff` / `shutdown` / `init 0` / `init 6` as a segment's **command word** | segment-parsed `lifecycle_or_cloud_reason()` — command-word anchored so it does not fire inside prose (#3584) |
+| System lifecycle | `halt` / `reboot` / `poweroff` / `shutdown` / `init 0` / `init 6` as a segment's **command word** — including the first command of a command substitution, `echo $( halt )` (#17106) | segment-parsed `lifecycle_or_cloud_reason()` — command-word anchored so it does not fire inside prose (#3584) |
 | Literal-`@path` comment data loss | `gh pr/issue comment --body @path` or `--body @-` (stdin spelling, #9258; only `gh api -F body=@-` reads stdin), the correlated shell-variable form, and `gh api … -f body=@path`/`=@-` (#4523, #4601) | raw-`$COMMAND` checks below the array |
 | Failed command masker | any non-blank command whose masked copy comes back empty, because the hook's own `awk` failed (tag `loom:masker-failed`) | `guard-loom-workflow.sh`, the other Bash guard — not an `ALWAYS_BLOCK_PATTERNS` entry; see "Failed command masker deny" below |
 
@@ -1396,6 +1396,39 @@ the same two limits as #8035: it is purely additive, and it starts from the
 original cwd, so a *relative* target behind an outer `cd`
 (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
+
+**A command substitution is a command of its own (issue #17106).**
+`echo $( halt )` runs `halt` exactly as the bare word does, and so do
+`X=$( halt )`, ``echo `halt` `` and `echo "$( halt )"`. But the four sites
+that decide by **command word** — the system-lifecycle hard deny
+(`lifecycle_or_cloud_reason()`), the `systemctl restart|stop|disable` ask, the
+`.ssh` private-key read ask and the credential `printenv` ask — each split the
+command into `;`/`&`/`|`/newline segments first, and `$(` is not a segment
+boundary: `echo $( halt )` was one segment whose command word is `echo`,
+`X=$( halt )` one whose command word is an assignment. Every bare form denied
+or asked while its substitution form allowed. The guard now walks the
+comment-stripped, heredoc-masked ask-scan buffer once more with the #8035 span
+collector (`live_subst_spans()`), and hands the inner text of every live
+`$( … )`/backtick span to each of the four parsers as lines of its own, after
+the original text — so the first command of a substitution is the command word
+of its own segment and is judged with the reason the bare command gets.
+Because the walk reads the **masked** buffer, the quoted-heredoc body of the
+everyday `--body "$(cat <<'EOF' … EOF)"` arrives already blanked and prose such
+as `halt the deploy if this fails` keeps its allow; a body that **is** live
+stays visible, so `cat <<EOF` + `$( halt )` + `EOF` denies too. The pass is
+purely additive: the original text is still parsed first and exactly as
+before, a command with no live substitution never reaches it, and a failed pass
+denies `masker-failed`. Limits — each the pre-#17106 verdict, none a new false
+positive: the closing `)` is found by counting parentheses without regard to
+quotes inside the span, so a `)` inside an inner double-quoted word
+(`echo "$( printf "a)b"; halt )"`) or a `case` pattern's `)` ends a span early
+and the rest is missed (a span with no such `)` is emitted whole, so a `;`
+inside it is a boundary again); an apostrophe earlier in an unquoted heredoc
+body hides a later `$( … )` of that body from this walk; a command word the
+parsers do not resolve (`$( (halt) )`, `$( "halt" )`) is not resolved here;
+and the `ASK_PATTERNS` substring loop, `sql_ddl_exec_match()`, the write-scan
+command-word idioms and `parse_force_ops()` do not read these spans.
+Regression coverage: `tests/hooks/test-guard-destructive-subst-lifecycle.sh`.
 
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 

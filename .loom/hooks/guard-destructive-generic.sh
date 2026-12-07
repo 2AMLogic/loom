@@ -4897,18 +4897,26 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 # parse them. Behaviourally identical either way -- this is purely about where
 # the parse cost lands.
 #
+# A SECOND CONSUMER (#17106): live_subst_spans() runs the same walker over the
+# WHOLE ask-scan buffer, ordinary shell code rather than a heredoc body, for
+# the four segment parsers (COMMAND_SUBST_SPANS, see its own block below). So
+# the walker now reads its text by ARRAY (split(s, C, "")), never
+# substr(s, i, 1) -- the #16267 rule above _HASLIVESUBST_AWK. Over a
+# heredoc body the per-character substr() was affordable; over every command
+# that carries a `$( … )` it is quadratic on the one-true-awk.
+#
 # Full rationale, direction and limits: the shell-comment block titled
 # "UNQUOTED-DELIMITER HEREDOC BODY -> LIVE SUBSTITUTION SPANS" above.
 # =============================================================================
 _HDSUBST_AWK='
-function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, SQ, DQ, BTC) {
+function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, SQ, DQ, BTC, C) {
     if (depth > 5) return
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BTC = sprintf("%c", 96)
-    n = length(s); i = 1; q = ""
+    n = split(s, C, ""); i = 1; q = ""
     while (i <= n) {
-        c = substr(s, i, 1)
+        c = C[i]
         if (qaware) {
             # Ordinary shell quoting, only INSIDE an already-live span.
             if (q == SQ) { if (c == SQ) q = ""; i++; continue }
@@ -4928,15 +4936,15 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
             i += 2
             continue
         }
-        if (c == "$" && substr(s, i + 1, 1) == "(") {
+        if (c == "$" && C[i + 1] == "(") {
             # Count every paren pair, not just `$(`-prefixed opens -- the same
             # rule _heredoc_mark_live_lines() applies (#7425). `$(( … ))`
             # arithmetic balances here too; its inner text carries no command
             # word, so scanning it is inert noise rather than a false positive.
             dep = 1; j = i + 2
             while (j <= n) {
-                if (substr(s, j, 1) == "(") dep++
-                else if (substr(s, j, 1) == ")") { dep--; if (dep == 0) break }
+                if (C[j] == "(") dep++
+                else if (C[j] == ")") { dep--; if (dep == 0) break }
                 j++
             }
             if (dep != 0) { i++; continue }   # unbalanced: not covered (above)
@@ -4948,7 +4956,7 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
         }
         if (c == BTC) {
             j = i + 1
-            while (j <= n && substr(s, j, 1) != BTC) j++
+            while (j <= n && C[j] != BTC) j++
             if (j > n) { i++; continue }       # unterminated: not covered
             inner = substr(s, i + 1, j - i - 1)
             _HDSPANS = _HDSPANS "\n" inner
@@ -4958,6 +4966,19 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
         }
         i++
     }
+}
+# live_subst_spans(s) -- the inner text of every live `$( … )`/backtick span
+# of s, one span per line; "" when s has none. s is ORDINARY SHELL CODE (the
+# whole ask-scan buffer), not a heredoc body, so the walk is quote-aware from
+# its first byte: a `$(`/backtick inside single quotes or behind a backslash is
+# data and yields nothing, one inside double quotes is live and yields its
+# text. A nested span is emitted on its own line as well as inside its parent.
+# (#17106) Rationale and limits: the COMMAND_SUBST_SPANS block below.
+function live_subst_spans(s) {
+    _HDSPANS = ""
+    _hd_collect_subst_spans(s, 0, 1)
+    sub(/^\n/, "", _HDSPANS)
+    return _HDSPANS
 }
 # Block detection here is deliberately byte-identical to
 # mask_heredoc_bodies_selective() above (same heredoc_delim_at(), same PASS-1
@@ -9652,6 +9673,100 @@ if [[ "$COMMAND" == *"grep"* || "$COMMAND" == *"awk"* || "$COMMAND" == *"rg "* ]
 fi
 
 # =============================================================================
+# LIVE SUBSTITUTION SPANS OF THE WHOLE ASK-SCAN BUFFER (#17106)
+#
+# `$( halt )` runs `halt`. So do `echo $( halt )`, `X=$( halt )` and
+# ``echo `halt` ``: the FIRST command of a command substitution is a command of
+# its own and bash runs it wherever the bare one runs (real bash 5.2.21,
+# harmless analogue `echo $( echo hi )`: `hi` is printed). But four sites below
+# decide by COMMAND WORD, each after splitting the command into
+# `;`/`&`/`|`/newline segments -- lifecycle_or_cloud_reason() (the hard deny
+# for halt/reboot/poweroff/shutdown/init 0/init 6), systemctl_ask_reason()
+# (restart/stop/disable), ssh_cat_ask_reason() (a private-key read) and
+# printenv_ask_reason() (a credential name) -- and `$(`/backtick is not a
+# segment boundary. `echo $( halt )` was ONE segment whose command word is
+# `echo`; `X=$( halt )` one whose command word is an assignment. Measured on
+# the pre-fix guard: `echo $( halt )`, `X=$( halt )`, ``echo `halt` `` and
+# `echo "$( sudo shutdown now )"` ALLOWED where each bare form DENIED, and
+# `echo $( systemctl stop nginx )`, `echo $( cat ~/.ssh/id_rsa )` and
+# `echo $( printenv GITHUB_TOKEN )` ALLOWED where each bare form ASKED.
+#
+# WHAT THIS DOES. The buffer is walked once more with the #8035 span collector
+# (live_subst_spans(), quote-aware from its first byte because this is ordinary
+# shell code and not a heredoc body), and the inner text of every live
+# `$( … )`/backtick span is handed to each of the four parsers AFTER the
+# original text, each span starting on a line of its own
+# (_segment_parser_input()). The first command of a substitution is then the
+# command word of its own segment and is judged exactly as the bare form is.
+#
+# WHY THIS BUFFER. COMMAND_ASK_SCAN is comment-stripped and its inert heredoc
+# bodies are blanked (#5216/#5779), so the prose of the everyday
+# `--body "$(cat <<'EOF' … EOF)"` arrives here with its body already masked
+# and the span a parser receives carries no prose line at all: a body line
+# such as `halt the deploy if this fails` keeps its ALLOW. A body that IS live
+# stays visible here and is collected: an unquoted-delimiter body is expanded
+# by the outer shell before its sink reads it, so `cat <<EOF` + `$( halt )` +
+# `EOF` denies too.
+#
+# DIRECTION. Purely additive, like #8035 and #16823: the original text is
+# still parsed first and exactly as before, so a decision can be added and
+# never removed. A failed pass denies masker-failed (#16331), since without it
+# the parsers would see neither a command's spans nor proof that it has none.
+#
+# LIMITS, stated rather than claimed away (all are the pre-#17106 verdict, none
+# is a new false positive):
+#   * The closing `)` is found by counting parentheses without regard to quotes
+#     inside the span, the collector's existing rule. A `)` inside an inner
+#     double-quoted word of a DOUBLE-quoted substitution (`echo "$( printf
+#     "a)b"; halt )"`) therefore ends the span early and what follows it is
+#     missed -- by the primary parse as well, whose quote tracking is not
+#     substitution-aware (see dq_subst_spans()' header), so that command still
+#     allows. A `case` pattern `)` ends a span the same way
+#     (`$( case $x in a) halt;; esac )`). The same blindness cuts the other way
+#     too: a span with no paren inside its inner quotes is emitted WHOLE
+#     (`echo "$( echo "it's"; halt )"`), so a `;` in it is a boundary again and
+#     the command after it denies, where the primary parse alone allowed.
+#   * An unquoted heredoc body that stays visible in this buffer is walked as
+#     ordinary code: `$( halt )` on a body line is collected, but an apostrophe
+#     earlier in the body (`it's $( halt )`) opens a quote for the walker and
+#     hides the span. The #8035 pass's quote-blind body walk is not applied here.
+#   * A command word the parsers do not resolve is not resolved here either:
+#     `$( (halt) )` (a subshell group) and `$( "halt" )` read as the words
+#     `(halt)` and `"halt"`, as their bare forms always did.
+#   * A `$'it\'s'` word closes its quote early for the walker; what follows can
+#     be read as quoted. Not covered, never newly allowed.
+#   * A process substitution (`<( halt )`) is not a command substitution and is
+#     not collected.
+#   * A quoted-delimiter heredoc fed to a shell from inside a substitution
+#     whose opener line names an ordinary sink (`echo "$(bash <<'EOF' … EOF)"`)
+#     is blanked as inert by the ask-scan masker before this walk starts, so
+#     its body yields nothing -- the limit dq_subst_spans() already states.
+#   * The ASK_PATTERNS substring loop, sql_ddl_exec_match(), the write-scan
+#     command-word idioms (#16827) and parse_force_ops() (#16941) do not read
+#     this text.
+# =============================================================================
+# scan-contract: COMMAND_SUBST_SPANS=deny-safe from=COMMAND_ASK_SCAN
+COMMAND_SUBST_SPANS=""
+if [[ "$COMMAND_ASK_SCAN" == *'$('* || "$COMMAND_ASK_SCAN" == *'`'* ]]; then
+    COMMAND_SUBST_SPANS=$(printf '%s' "$COMMAND_ASK_SCAN" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_HDSUBST_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", live_subst_spans(buf) }') || _mask_failed subst_spans "$?"
+fi
+
+# _segment_parser_input <text> [spans] -- what a segment parser reads: the
+# original buffer, then -- when non-empty -- the live substitution spans, each
+# starting on a line of its own (#17106). The original text comes FIRST, so a
+# parser that stops at its first match (or the caller's `head -1`) still
+# prefers the original text's, and the spans can only add a decision.
+_segment_parser_input() {
+    if [[ -n "${2:-}" ]]; then
+        printf '%s\n%s' "$1" "$2"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+# =============================================================================
 # SYSTEM-LIFECYCLE + CLOUD-CLI DELETE (segment-parsed, command-word anchored)
 #
 # The system-lifecycle commands (halt/reboot/poweroff/shutdown/init 0/init 6)
@@ -9676,7 +9791,9 @@ fi
 lifecycle_or_cloud_reason() {
     # Emit a deny reason (one per line) for every segment whose command word is a
     # system-lifecycle command or an az/gcloud delete. Portable awk only.
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    # $2 (optional): the live substitution spans of $1 (#17106), appended as
+    # lines of their own by _segment_parser_input().
+    _segment_parser_input "$@" | awk "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -9744,14 +9861,14 @@ lifecycle_or_cloud_reason() {
 # The literal-redacted copy blanks only that quoted-value text; a real
 # `… ; halt` outside a flag value, or a `bash -c 'halt'` payload (never
 # redacted), still reaches this check and still denies.
-_LIFECYCLE_CLOUD_REASONS=$(lifecycle_or_cloud_reason "$COMMAND_ASK_SCAN") || _mask_failed lifecycle_or_cloud_reason "$?"
+_LIFECYCLE_CLOUD_REASONS=$(lifecycle_or_cloud_reason "$COMMAND_ASK_SCAN" "$COMMAND_SUBST_SPANS") || _mask_failed lifecycle_or_cloud_reason "$?"
 _LIFECYCLE_DENY=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^system lifecycle command:' | head -1)
 if [[ -n "$_LIFECYCLE_DENY" ]]; then
-    deny "BLOCKED: $_LIFECYCLE_DENY" "lifecycle"  # scan-reads: COMMAND_ASK_SCAN
+    deny "BLOCKED: $_LIFECYCLE_DENY" "lifecycle"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_SUBST_SPANS
 fi
 _CLOUD_DELETE_ASK=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^cloud resource deletion:' | head -1)
 if [[ -n "$_CLOUD_DELETE_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND ($_CLOUD_DELETE_ASK — retiered to the ungated ask tier in #4216; an interactive operator confirms, a headless session still blocks)" "cloud-delete-ask"  # scan-reads: COMMAND_ASK_SCAN
+    ask "Command requires confirmation: $COMMAND ($_CLOUD_DELETE_ASK — retiered to the ungated ask tier in #4216; an interactive operator confirms, a headless session still blocks)" "cloud-delete-ask"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_SUBST_SPANS
 fi
 
 # =============================================================================
@@ -14559,7 +14676,9 @@ done
 # an attempt at a general-purpose fix for the whole ASK_PATTERNS family.
 # =============================================================================
 systemctl_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    # $2 (optional): the live substitution spans of the command (#17106),
+    # appended as lines of their own by _segment_parser_input().
+    _segment_parser_input "$@" | awk "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -14590,10 +14709,10 @@ systemctl_ask_reason() {
         }
     }'
 }
-_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_NO_COMMENT") || _mask_failed systemctl_ask_reason "$?"
+_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_NO_COMMENT" "$COMMAND_SUBST_SPANS") || _mask_failed systemctl_ask_reason "$?"
 _SYSTEMCTL_ASK="${_SYSTEMCTL_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_SYSTEMCTL_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_NO_COMMENT
+    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_NO_COMMENT,COMMAND_SUBST_SPANS
 fi
 
 # =============================================================================
@@ -14619,7 +14738,9 @@ fi
 # anything else) always misses the allowlist and keeps asking.
 # =============================================================================
 ssh_cat_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    # $2 (optional): the live substitution spans of $1 (#17106), appended as
+    # lines of their own by _segment_parser_input().
+    _segment_parser_input "$@" | awk "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -14669,10 +14790,10 @@ ssh_cat_ask_reason() {
         }
     }'
 }
-_SSH_CAT_ASK=$(ssh_cat_ask_reason "$COMMAND_ASK_SCAN") || _mask_failed ssh_cat_ask_reason "$?"
+_SSH_CAT_ASK=$(ssh_cat_ask_reason "$COMMAND_ASK_SCAN" "$COMMAND_SUBST_SPANS") || _mask_failed ssh_cat_ask_reason "$?"
 _SSH_CAT_ASK="${_SSH_CAT_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_SSH_CAT_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND" "ask:$_SSH_CAT_ASK"  # scan-reads: COMMAND_ASK_SCAN
+    ask "Command requires confirmation: $COMMAND" "ask:$_SSH_CAT_ASK"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_SUBST_SPANS
 fi
 
 # =============================================================================
@@ -14704,7 +14825,9 @@ fi
 # allowed.
 # =============================================================================
 printenv_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    # $2 (optional): the live substitution spans of $1 (#17106), appended as
+    # lines of their own by _segment_parser_input().
+    _segment_parser_input "$@" | awk "$_QSPLIT_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
@@ -14743,10 +14866,10 @@ printenv_ask_reason() {
         }
     }'
 }
-_PRINTENV_ASK=$(printenv_ask_reason "$COMMAND_ASK_SCAN") || _mask_failed printenv_ask_reason "$?"
+_PRINTENV_ASK=$(printenv_ask_reason "$COMMAND_ASK_SCAN" "$COMMAND_SUBST_SPANS") || _mask_failed printenv_ask_reason "$?"
 _PRINTENV_ASK="${_PRINTENV_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_PRINTENV_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND" "ask:$_PRINTENV_ASK"  # scan-reads: COMMAND_ASK_SCAN
+    ask "Command requires confirmation: $COMMAND" "ask:$_PRINTENV_ASK"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_SUBST_SPANS
 fi
 
 # =============================================================================

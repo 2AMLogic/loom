@@ -10,8 +10,9 @@
 # site downstream. Measured under a stub awk exiting 2: `sudo halt`,
 # `mysql -e 'DROP TABLE users'`, `git reset --hard`,
 # `git commit -m x && git push --force origin main` were ALL silently allowed,
-# because the unconditional lifecycle pass (the first awk on the full path)
-# tripped the trap before any of them ran. Each such assignment now records the
+# because the unconditional lifecycle pass (until #17106 the first awk on the
+# full path) tripped the trap before any of them ran. Each such assignment now
+# records the
 # failure with `_mask_failed`, and the final ALLOW refuses to fire while any
 # pass is recorded.
 #
@@ -293,6 +294,11 @@ assert_stub_deny_reason "A ssh-cat ask: masker-failed names ssh_cat_ask_reason" 
     "cat ~/.ssh/id_rsa" "$TEST_REPO" 'masker-failed.*ssh_cat_ask_reason'
 assert_stub_deny_reason "A printenv ask: masker-failed names printenv_ask_reason" \
     "printenv GITHUB_TOKEN" "$TEST_REPO" 'masker-failed.*printenv_ask_reason'
+# The substitution-span pass (#17106) feeds those three parsers and the
+# lifecycle one; a command carrying a `$( … )` reaches it first of all the awk
+# passes, so it must be the one named -- never a silent allow.
+assert_stub_deny_reason "A substitution spans: masker-failed names subst_spans" \
+    "echo \$( echo hi )" "$TEST_REPO" 'masker-failed.*subst_spans'
 # The -m gate's masker runs ahead of this site on COMMAND_NO_LITERAL_TEXT.
 assert_stub_deny_reason "A primary-checkout-mutation: masker-failed (-m gate runs ahead of the site)" \
     "git commit -m x" "$MF_WT_REPO" 'masker-failed' LOOM_SWEEP_ID=step-builder-1-1
