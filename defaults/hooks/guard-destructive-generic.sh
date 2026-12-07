@@ -3998,7 +3998,180 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #     resolves out of the worktree from that cwd, so the confinement verdict is
 #     unchanged for every shape reachable without a prior `cd`.
 # =============================================================================
+#
+# ARITHMETIC SHIFT OR SUBSCRIPT, NOT A HEREDOC OPENER (#17170)
+#
+# THE GAP THIS CLOSES. heredoc_delim_at() read every `<<` followed by a word
+# as a heredoc opener, and its bare-operand guard rejected a DIGIT operand
+# only (`$((1 << 3))`). A shift by a NAMED operand -- `value=$(( 1 << width ))`,
+# `(( x = y << shift ))`, `${a[1 << width]}` -- therefore opened a heredoc
+# whose delimiter was `width`. When a later physical line of the same command
+# equals that word (one line of a multi-line quoted argument is enough), PASS 1
+# of the block search found it and PASS 2 masked every line in between, the `"`
+# that opened on the first of them included: the quote parity of what follows
+# flipped and the scan lost the next command word. Measured ALLOW from a
+# managed worktree, where real bash writes the main checkout:
+#     width=1
+#     value=$(( 1 << width ))
+#     printf '%s\n' "first line
+#     width
+#     last line" ; cp /tmp/a <main>/b
+# The two controls denied: `+` for `<<`, or a body line other than `width`.
+#
+# WHAT THIS DOES. heredoc_delim_at() now returns "" for a `<<` that sits in
+# arithmetic or subscript context at that byte. Every block detector in this
+# file -- mask_heredoc_bodies(), mask_heredoc_bodies_selective(),
+# heredoc_unquoted_subst_spans() and the dq_subst_spans() walker -- resolves
+# its opener through that one function, so none of them reads the shift as an
+# opener any more, and the two passes that must agree on WHICH text is a body
+# (mask_heredoc_bodies_selective() and heredoc_unquoted_subst_spans()) still
+# cannot disagree. The context is a byte walk (measured on bash 5.2.21):
+#   * `$((` opens arithmetic, unquoted or inside double quotes; `((` does too,
+#     unless it follows `<` or `>`: `cat <((echo hi) <<EOF` is a process
+#     substitution holding a subshell and its `<<EOF` is a real heredoc.
+#   * Inside arithmetic, `$(` reopens shell code (`v=$(( $(cat <<EOF` opens a
+#     real heredoc) and a nested `$((` or `((` opens its own arithmetic.
+#   * A `[` directly after an identifier byte opens a subscript (`${a[`,
+#     `a[1]=`) until its `]` or the end of the line, and only on a line that
+#     also holds a `]`. A bare `[` (the test builtin, a glob bracket) and an
+#     unclosed one (`cp x[ /dst <<EOF`) do not.
+#   * An unquoted `#` that begins a word ends the walk of its line.
+# The walk is carried from line to line, because a `$((` may span lines, and
+# it is NOT carried through a heredoc body, which bash never parses. A block
+# detector gets that carry by calling _hd_line() for each line it walks; the
+# dq_subst_spans() walker, which keeps its own context, is judged from the
+# start of the line it passes.
+#
+# DIRECTION. A `<<` can only LOSE opener status here, so text that used to be
+# masked can only become VISIBLE, where each scan reads it exactly as it would
+# without any heredoc masking. What that does to the verdicts is measured, not
+# assumed: over the tests/hooks corpus (the pre-fix guard against this one
+# through LOOM_GUARD_OVERRIDE, 4,145 assertions in the 30 tests/hooks suites
+# that report per-assertion verdicts) the per-assertion verdicts move in the
+# new #17170 rows of
+# tests/hooks/test-guard-destructive-masking.sh only -- 14 rows go allow ->
+# deny, and one goes deny -> allow, where the false opener used to mask the
+# line of a REAL heredoc opener and expose its body prose to the `>` scan.
+# The known cost is a false denial on a body this walk wrongly holds for
+# arithmetic: `$((cmd <<EOF ... EOF ) )`, which bash reads as a
+# command substitution because the match of its first paren is not followed
+# directly by `)`.
+# NOT CHANGED HERE: a `<<` inside a quoted span of its own line stays a
+# candidate exactly as before -- that is KNOWN LIMITATIONS #2 above (#17124).
 _MASKHEREDOC_AWK='
+# ---- arithmetic / subscript context for heredoc_delim_at() (#17170) ----
+# HD_MODE is the quote mode (0 unquoted, 1 single-quoted, 2 double-quoted) and
+# HD_K[1..HD_N] a stack of open frames, "A" for arithmetic and "C" for a
+# command substitution, each with its own paren depth HD_D and, in HD_R, the
+# quote mode to return to when it closes. HD_BD is the subscript depth, kept
+# per line. HD_SHIFT[p] is 1 when the `<<` at byte p of the walked text is a
+# shift. The HC_* globals hold the same stack and mode at the end of the last
+# line a masker carried over (_hd_line()).
+function _hd_top() { return HD_N > 0 ? HD_K[HD_N] : "T" }
+function _hd_push(kind, depth, back) {
+    HD_N++
+    HD_K[HD_N] = kind
+    HD_D[HD_N] = depth
+    HD_R[HD_N] = back
+    HD_MODE = 0
+}
+function _hd_pop() { HD_MODE = HD_R[HD_N]; HD_N-- }
+function _hd_load(   k) {
+    HD_N = HC_N + 0
+    for (k = 1; k <= HD_N; k++) { HD_K[k] = HC_K[k]; HD_D[k] = HC_D[k]; HD_R[k] = HC_R[k] }
+    HD_MODE = HC_MODE + 0
+    delete HD_SHIFT
+}
+function _hd_store(   k) {
+    HC_N = HD_N
+    for (k = 1; k <= HD_N; k++) { HC_K[k] = HD_K[k]; HC_D[k] = HD_D[k]; HC_R[k] = HD_R[k] }
+    HC_MODE = HD_MODE
+}
+function _hd_walk(text, whole,   n, i, c, nc, pc, hasclose, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = length(text)
+    HD_BD = 0
+    # A `[` only counts as a subscript opener when its line (`whole`, of which
+    # the caller may walk just a part) also holds a `]`: an unclosed glob
+    # bracket such as `cp x[ /dst <<EOF` stays a plain word.
+    hasclose = (index(whole, "]") > 0)
+    pc = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(text, i, 1)
+        nc = substr(text, i + 1, 1)
+        # A backslash escapes the next byte outside single quotes. pc keeps the
+        # escaped byte, so `\$((` is not met as the `$` of an expansion.
+        if (c == "\\" && HD_MODE != 1) {
+            if (i < n) { pc = nc; i++ } else pc = "\\"
+            continue
+        }
+        if (HD_MODE == 1) { if (c == SQ) HD_MODE = 0; pc = c; continue }
+        if (c == "<" && nc == "<") {
+            # Inside single quotes it is never reached and stays a candidate.
+            HD_SHIFT[i] = ((_hd_top() == "A" || HD_BD > 0)) ? 1 : 0
+            i++
+            pc = "<"
+            continue
+        }
+        if (HD_MODE == 2) {
+            if (c == DQ) { HD_MODE = 0; pc = c; continue }
+            if (c == "$" && nc == "(") {
+                if (substr(text, i + 2, 1) == "(") { _hd_push("A", 2, 2); i += 3 } else { _hd_push("C", 1, 2); i++ }
+                pc = "("
+                continue
+            }
+            if (c == "[") { if (hasclose && pc ~ /^[A-Za-z0-9_]$/) HD_BD++; pc = c; continue }
+            if (c == "]") { if (HD_BD > 0) HD_BD--; pc = c; continue }
+            pc = c
+            continue
+        }
+        if (c == SQ) { HD_MODE = 1; pc = c; continue }
+        if (c == DQ) { HD_MODE = 2; pc = c; continue }
+        if (c == "$" && nc == "(") {
+            if (substr(text, i + 2, 1) == "(") { _hd_push("A", 2, 0); i += 3 } else { _hd_push("C", 1, 0); i++ }
+            pc = "("
+            continue
+        }
+        if (c == "#") {
+            if (_hd_top() != "A" && (pc == "" || pc == " " || pc == "\t" || pc == ";" || pc == "&" || pc == "|" || pc == "(" || pc == "{")) return
+            pc = c
+            continue
+        }
+        if (c == "[") { if (hasclose && pc ~ /^[A-Za-z0-9_]$/) HD_BD++; pc = c; continue }
+        if (c == "]") { if (HD_BD > 0) HD_BD--; pc = c; continue }
+        if (c == "(") {
+            # `((` is the arithmetic command, except behind `<` or `>` (a
+            # process substitution holding a subshell) and behind a `$`, whose
+            # expansion was consumed at the `$`.
+            if (nc == "(" && pc != "$" && pc != "<" && pc != ">") { _hd_push("A", 2, 0); i++; pc = "("; continue }
+            if (HD_N > 0) HD_D[HD_N]++
+            pc = c
+            continue
+        }
+        if (c == ")") {
+            if (HD_N > 0) { HD_D[HD_N]--; if (HD_D[HD_N] <= 0) _hd_pop() }
+            pc = c
+            continue
+        }
+        pc = c
+    }
+}
+# 1 when the `<<` at byte p of line is a shift or a subscript, judged from the
+# context carried into that line.
+function _hd_shift_at(line, p) {
+    _hd_load()
+    _hd_walk(substr(line, 1, p + 1), line)
+    return (p in HD_SHIFT) && HD_SHIFT[p]
+}
+# Carry the context over one line bash parses. A masker calls it AFTER judging
+# the `<<` candidates of that line, and for a confirmed block also for its
+# delimiter line, which continues the command of the opener line.
+function _hd_line(line) {
+    _hd_load()
+    _hd_walk(line, line)
+    _hd_store()
+}
 # Return the heredoc delimiter opened by the `<<` at byte offset p in line,
 # or "" when that `<<` is not a recognized heredoc opener. As a side effect,
 # sets the global HEREDOC_DELIM_QUOTED to 1 when the opening delimiter was
@@ -4015,6 +4188,10 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     start = p + 2
     # `<<<` is a herestring, never a heredoc opener.
     if (substr(line, start, 1) == "<") return ""
+    # An arithmetic shift or a subscript operand (`$(( 1 << width ))`,
+    # `${a[1 << width]}`) is never a heredoc opener, whatever the operand
+    # looks like (#17170; see _hd_walk() above).
+    if (_hd_shift_at(line, p)) return ""
     if (substr(line, start, 1) == "-") start++
     while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
     qc = ""
@@ -4035,13 +4212,18 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     HEREDOC_DELIM_QUOTED = (qc != "")
     return d
 }
-function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC) {
+function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC, hdcarry, jumped) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    # Arithmetic / subscript context (#17170), carried line to line. Nothing
+    # is judged against it unless the buffer holds a `<<` at all.
+    HC_N = 0; HC_MODE = 0
+    hdcarry = (index(s, "<<") > 0)
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
+        jumped = 0
         # Consider every `<<` on this line, left to right, until one is
         # confirmed to open a CLOSED heredoc block.
         while (1) {
@@ -4074,7 +4256,15 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
                 lines[j] = body
             }
             i = closeat            # resume scanning after the delimiter line
+            jumped = 1
             break
+        }
+        # The body of a confirmed block is never parsed, so the context is
+        # carried over the opener line and then straight over its delimiter
+        # line (#17170).
+        if (hdcarry) {
+            _hd_line(line)
+            if (jumped) _hd_line(lines[closeat])
         }
     }
     out = lines[1]
@@ -4440,13 +4630,18 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, hdcarry, jumped) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    # Arithmetic / subscript context (#17170), carried exactly as in
+    # mask_heredoc_bodies(): the two block detectors stay identical here.
+    HC_N = 0; HC_MODE = 0
+    hdcarry = (index(s, "<<") > 0)
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
+        jumped = 0
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
@@ -4541,7 +4736,14 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 }
             }
             i = closeat            # resume scanning after the delimiter line
+            jumped = 1
             break
+        }
+        # Carried over the opener line and straight over its delimiter line;
+        # the body between them is never parsed (#17170).
+        if (hdcarry) {
+            _hd_line(line)
+            if (jumped) _hd_line(lines[closeat])
         }
     }
     out = lines[1]
@@ -4982,14 +5184,18 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
 # mask_heredoc_bodies_selective() above (same heredoc_delim_at(), same PASS-1
 # close search including the `<<-` tab strip, same `i = closeat` resume), so
 # the two passes can never disagree about WHICH text is a heredoc body.
-function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim, delim_quoted, closeat, p, off, body) {
+function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim, delim_quoted, closeat, p, off, body, jumped) {
     _HDSPANS = ""
     if (index(s, "<<") == 0) return ""
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    # Arithmetic / subscript context (#17170), carried exactly as in
+    # mask_heredoc_bodies_selective(), so the two block detectors still agree.
+    HC_N = 0; HC_MODE = 0
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
+        jumped = 0
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
@@ -5012,8 +5218,13 @@ function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim
                 if (body != "") _hd_collect_subst_spans(body, 0, 0)
             }
             i = closeat
+            jumped = 1
             break
         }
+        # Carried over the opener line and straight over its delimiter line;
+        # the body between them is never parsed (#17170).
+        _hd_line(line)
+        if (jumped) _hd_line(lines[closeat])
     }
     return _HDSPANS
 }

@@ -1088,5 +1088,231 @@ rm -rf "$WT12076_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #17170: an arithmetic shift is not a heredoc opener (write-confinement) ---${NC}"
+# =========================================================================
+#
+# The write scan's heredoc masker resolves every `<<` through
+# heredoc_delim_at(), whose bare-operand guard rejected a DIGIT operand only.
+# A shift by a NAMED operand therefore opened a heredoc whose delimiter was
+# the operand (`value=$(( 1 << width ))` reads as `<< width`), and when a later
+# physical line of the same command equals that word -- one line of a
+# multi-line quoted argument is enough -- PASS 2 masked every line in between,
+# the `"` that opened on the first of them included. The quote parity of what
+# follows flipped, no segment began with `cp` any more, and a write into the
+# main checkout ALLOWed from a managed worktree, where real bash writes the
+# file. heredoc_delim_at() now carries an arithmetic / subscript context walk
+# (_hd_walk()), reads the `<<` as the shift it is and masks nothing.
+#
+# Fixture: a linked `.loom-managed` worktree, the guard run with cwd = the
+# worktree (the filing's own fixture). $WT17170_REPO is the main checkout.
+#
+# DIRECTION (measured, not assumed). Every row below was run against the
+# pre-fix guard (LOOM_GUARD_OVERRIDE) and against the fixed one. 14 `denies`
+# rows ALLOW before the fix -- the reproduction, every spelling under the
+# banner that says so, and the three marked ALLOWED BEFORE; the other four
+# `denies` rows deny before and after. One `allows` row, marked FALSE DENY
+# BEFORE, DENIES before the fix: the false opener masked the line of a REAL
+# heredoc opener and exposed its body prose. Every other `allows` row allows
+# before and after, and real bash writes nothing into the main checkout in
+# any of them. Over the whole tests/hooks corpus these 15 rows are the only
+# assertions whose verdict moves.
+WT17170_REPO=$(make_wt_repo_linked)
+WT17170_DIR="$WT17170_REPO/.loom/worktrees/issue-1"
+WT17170_NAMES_B="write to '[^']*/b' resolves to the main repository checkout"
+
+# --- The reproduction and its controls --------------------------------------
+assert_deny_reason_matches "write-confinement (#17170 repro, ALLOWED BEFORE): a shift by a named operand is not a heredoc opener -- the cp after the multi-line argument denies and names its target" \
+    "width=1
+value=\$(( 1 << width ))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" \
+    "$WT17170_NAMES_B" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 control 1): '+' instead of '<<' keeps denying" \
+    "width=1
+value=\$(( 1 + width ))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 control 2): a body line other than the operand keeps denying" \
+    "width=1
+value=\$(( 1 << width ))
+printf '%s\n' \"first line
+other
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no-false-deny twin): the same shape with no write allows" \
+    "width=1
+value=\$(( 1 << width ))
+printf '%s\n' \"first line
+width
+last line\"" "$WT17170_DIR"
+
+# --- Every arithmetic / subscript spelling of the shift (each ALLOWED BEFORE) --
+assert_deny "write-confinement (#17170): the arithmetic command '(( x = 1 << shift ))' is a shift too" \
+    "shift=1
+(( x = 1 << shift ))
+printf '%s\n' \"first line
+shift
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): \"\$(( 1 << width ))\" inside double quotes is arithmetic (measured on bash 5.2.21)" \
+    "width=1
+echo \"\$(( 1 << width ))\"
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): an array subscript \"\${a[1 << width]}\" is arithmetic" \
+    "width=1
+a=(1 2 3 4)
+echo \"\${a[1 << width]}\"
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): the context is carried across lines -- a \$(( that spans lines" \
+    "width=1
+value=\$((
+  1 << width
+))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): a quoted operand inside arithmetic (\$(( 1 << \"width\" ))) is a shift, not a quoted delimiter" \
+    "width=1
+value=\$(( 1 << \"width\" ))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): a C-style for loop's arithmetic is a shift" \
+    "width=1
+for ((i = 0; i < 1 << width; i++)); do echo \"\$i\"; done
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): arithmetic nested in arithmetic is a shift" \
+    "width=1
+echo \$(( \$(( 1 << width )) + 1 ))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): a function body's arithmetic command is a shift" \
+    "f() (( 1 << width ))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): a shift at the start of a continued line, inside the \$(( of the line above" \
+    "v=\$(( 1 \\
+<< width ))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): a shift, then a real heredoc inside its own \$(), then the shift itself" \
+    "n=\$(( \$(cat <<EOF
+1
+EOF
+) << width ))
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+
+# --- Other idioms hidden by the false body, and other quoting of the argument --
+assert_deny_reason_matches "write-confinement (#17170, ALLOWED BEFORE): a '>' redirect between the shift line and the operand line denies and names its target" \
+    "value=\$(( 1 << width ))
+echo x > $WT17170_REPO/b
+width" \
+    "$WT17170_NAMES_B" "$WT17170_DIR"
+assert_deny "write-confinement (#17170, ALLOWED BEFORE): a multi-line SINGLE-quoted argument whose line equals the operand" \
+    "width=1
+v=\$(( 1 << width ))
+printf '%s\n' 'first line
+width
+last line' ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170, ALLOWED BEFORE): a write after a real heredoc that follows the shift denies -- the false opener reached past the real one" \
+    "width=1
+v=\$(( 1 << width ))
+cat <<'EOF'
+prose
+EOF
+printf '%s\n' \"x
+width
+y\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): a write before the shift line still denies" \
+    "cp /tmp/a $WT17170_REPO/b
+value=\$(( 1 << width ))
+width" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 floor): the pre-existing digit-operand guard still denies" \
+    "value=\$(( 1 << 3 ))
+printf '%s\n' \"first line
+3
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+
+# --- A REAL heredoc is still an opener: its inert body stays masked -----------
+assert_allow "write-confinement (#17170 no false deny): a quoted heredoc after a shift keeps its body masked" \
+    "width=1
+value=\$(( 1 << width ))
+cat <<'EOF'
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): a plain unquoted file-sink heredoc after a shift keeps its prose masked" \
+    "n=\$(( 1 << width ))
+cat > /tmp/loom-test-$$-17170-x.txt <<EOF
+rotting >=3d, clean a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): a real heredoc opened right after the arithmetic closes, on the same line" \
+    "width=1
+echo \"\$(( 1 << width ))\" extra <<EOF
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): 'cat <((echo hi) <<EOF' is a process substitution holding a subshell -- its <<EOF is a real heredoc (measured)" \
+    "cat <((echo hi) <<EOF
+a > $WT17170_REPO/prose.txt
+EOF
+) > /tmp/loom-test-$$-17170-y.txt" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): inside arithmetic a \$( reopens shell code -- the heredoc in '\$(( \$(cat <<EOF' is real" \
+    "n=\$(( \$(cat <<EOF
+a > $WT17170_REPO/prose.txt
+EOF
+) + 1 ))" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): the --body \"\$(cat <<'EOF' shape after a shift is unchanged" \
+    "width=1
+value=\$(( 1 << width ))
+gh pr comment 1 --body \"\$(cat <<'EOF'
+a > $WT17170_REPO/prose.txt
+EOF
+)\"" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): quotes and a \$(( inside a heredoc body do not leak into the carried context" \
+    "cat <<'EOF'
+prose \"\$(( 1 <<
+EOF
+cat <<'EOF'
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): a bare '[' (the test builtin) is not a subscript" \
+    "[ -f x ] <<'EOF'
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): a balanced glob bracket is not held for a subscript" \
+    "cp src[0-9].c /tmp/loom-test-$$-17170-dst <<'EOF'
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): an unclosed glob bracket ('cp x[ /dst') stays a plain word" \
+    "cp x[ /tmp/loom-test-$$-17170-dst <<'EOF'
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): 'let y=1<<width' is a REAL heredoc in bash (measured) -- its body line is data" \
+    "let y=1<<width
+echo x > $WT17170_REPO/b
+width" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 FALSE DENY BEFORE): the false opener used to mask the line of a REAL heredoc and expose its body -- real bash writes nothing" \
+    "width=1
+v=\$(( 1 << width ))
+cat <<'EOF'
+width
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
+
+rm -rf "$WT17170_REPO"
+
+echo ""
+
+# =========================================================================
 
 print_summary
