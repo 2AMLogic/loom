@@ -2813,6 +2813,20 @@ assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pus
     "> /dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pushd P 2>&1 && ...' (cut inside a redirection) still tracks" \
     "> /dev/null pushd \"$WT_REPO_LINKED\" 2>&1 && echo hi > evil.sh" "$_C16942_EVIL" "$WT_LINKED_DIR"
+# A trailing `2>&1` / `>&2` is cut by qsplit() as its own segment; the `|` / `&`
+# after it is what scopes the command to a subshell (forward walk, #16942).
+assert_allow "write-confinement (#16942): '> /dev/null pushd P 2>&1 | cat' runs in a subshell and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" 2>&1 | cat; echo hi > sub16942f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P 2>&1 &' runs in a background job and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" 2>&1 & echo hi > sub16942g.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P >&2 | cat' runs in a subshell and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" >&2 | cat; echo hi > sub16942h.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null popd 2>&1 | cat' does not pop the parent stack and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd 2>&1 | cat; echo hi > sub16942i.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): '> /dev/null popd 2>&1 &' does not pop the parent stack and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd 2>&1 & echo hi > sub16942j.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): '2>&1 pushd P 2>&1 | cat' (glued prefix) runs in a subshell and allows" \
+    "> /dev/null 2>&1 pushd \"$WT_REPO_LINKED\" 2>&1 | cat; echo hi > sub16942k.txt" "$WT_LINKED_DIR"
 
 # 10. A declaration keyword is the command word: `pushd` / `popd` after it is an
 #     operand naming a variable, never a directory change. The shell stays in

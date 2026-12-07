@@ -12484,7 +12484,15 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) f--; else break
                 }
                 if (f > 1 && qsplit_op[f - 1] ~ /^[&|]$/) sub_scope = 1
-                if (i < n && qsplit_op[i] ~ /^[&|]$/ && toks[m] !~ /^[0-9]*[<>]$/) sub_scope = 1
+                # Forward walk, symmetric with the one above: a trailing `2>&1`
+                # / `>&2` cut belongs to the command itself, so step past it
+                # to the operator that really ends the command (#16942).
+                g = i
+                while (g < n && qsplit_op[g] ~ /^[&|]$/) {
+                    gpn = split(gsegs[g], gptoks, /[ \t]+/)
+                    if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) g++; else break
+                }
+                if (g < n && qsplit_op[g] ~ /^[&|]$/) sub_scope = 1
             }
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
