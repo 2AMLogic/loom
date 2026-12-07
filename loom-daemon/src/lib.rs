@@ -273,6 +273,8 @@ pub mod git_tmp_reclaim;
 pub mod git_utils;
 mod gitea_builder;
 pub(crate) mod gitea_read;
+/// `guard.verdict` spans for the generic destructive-command guard (epic #17177).
+pub mod guard_verdict;
 pub mod guard_wiring;
 pub mod guards_status;
 pub mod hard_exclusion;
