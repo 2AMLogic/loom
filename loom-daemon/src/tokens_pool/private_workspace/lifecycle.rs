@@ -1729,6 +1729,11 @@ pub fn seat_reclaim(
         // 600s-bounded exec — where the `reaper.pass` spans alone publish
         // only point-in-time results.
         let started = std::time::Instant::now();
+        // The image the container runs, for the seat's `loom.seat_reclaim`
+        // span (#17217): filled once the attempt inspects the container, so
+        // it is known for a seat that ran as well as for one the verb
+        // refused, and `None` for an attempt that returned before that.
+        let mut image = None;
         let result = seat_reclaim_one(
             workspace,
             &config,
@@ -1736,11 +1741,13 @@ pub fn seat_reclaim(
             clone_max_age_secs,
             clone_remove_after_secs,
             grace_secs,
+            &mut image,
         );
         out.push(super::seat_reclaim::SeatWalkResult {
             account: name,
             result,
             elapsed: started.elapsed(),
+            image,
         });
     }
     out
@@ -1750,6 +1757,9 @@ pub fn seat_reclaim(
 /// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
 /// working as designed; every other step's failure is a seat the pass should
 /// have reached and could not, and the walk reports it at `warn` (#15968).
+/// `image` receives the session image reference the container runs, set as
+/// soon as the container is inspected (#17217), so a skip before that point
+/// leaves it `None`.
 fn seat_reclaim_one(
     workspace: &Path,
     config: &Config,
@@ -1757,6 +1767,7 @@ fn seat_reclaim_one(
     clone_max_age_secs: i64,
     clone_remove_after_secs: i64,
     grace_secs: i64,
+    image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
     use super::seat_reclaim::SeatSkip;
     let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
@@ -1770,6 +1781,7 @@ fn seat_reclaim_one(
     let state = docker::inspect(&config.container)
         .map_err(|e| SeatSkip::Other(e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
+    *image = state["Config"]["Image"].as_str().map(str::to_owned);
     docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
     lease
         .recover(config, Some(&state))
