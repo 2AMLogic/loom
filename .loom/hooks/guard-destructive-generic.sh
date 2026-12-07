@@ -4125,6 +4125,26 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
+# Find case arms at command boundaries, with an optional inline header and
+# opening parenthesis. Quoted and escaped operators are part of a word.
+function case_arm_commands(line,   quoted, word, prefix, segment, arm, commands) {
+    if (!index(line, ")")) return ""
+    quoted = "\\\\.|\"([^\"\\\\]|\\\\.)*\"|\047[^\047]*\047"
+    word = "([^[:blank:]();&|<>\"\047\\\\]|" quoted ")+"
+    prefix = "^[ \t]*(case[ \t]+" word "[ \t]+in[ \t]*)?[(]?[ \t]*" \
+             word "([ \t]*[|][ \t]*" word ")*[ \t]*[)]"
+    segment = "^([^;&|\"\047\\\\]|" quoted ")*[;&|]+"
+    while (line != "") {
+        arm = sub(prefix, "", line)
+        if (!match(line, segment)) {
+            if (arm) commands = commands ";" line
+            break
+        }
+        if (arm) commands = commands ";" substr(line, 1, RLENGTH)
+        line = substr(line, RLENGTH + 1)
+    }
+    return commands
+}
 function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
@@ -4135,6 +4155,9 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     # eval/source/.), "structured" (python[0-9.]*/perl/ruby/node/nodejs),
     # "unresolvable" (fail-closed tail: a command word that resolves to no
     # name at all), or "" (not interpreter-fed).
+    # Inspect the branch command with the same wrapper and interpreter rules.
+    # Keep the original segments too, preserving existing conservative hits.
+    line = line case_arm_commands(line)
     n = split(line, segs, /[;&|]+/)
     for (i = 1; i <= n; i++) {
         seg = segs[i]

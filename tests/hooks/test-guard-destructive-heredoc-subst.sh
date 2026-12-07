@@ -152,6 +152,28 @@ assert_allow_in_worktree "write-confinement (#8035): an UNBALANCED '\$(' in an U
 use \$( to open a command substitution
 EOF" "$WT8035_DIR"
 
+# #17113: the guard receives command text via JSON. The help flag keeps the
+# fixture harmless even if pasted into a shell.
+case_body="<<'END'
+cp --help . \"$WT8035_REPO/b\"
+END"
+for opener in 'case a in a) bash' $'case a in\n  a) bash' \
+              'case "a b" in ("a b" | c) env bash' \
+              'case a in z) : ;; a) bash'; do
+    LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+        "case arm scans its shell heredoc (#17113): ${opener//$'\n'/ }" \
+        "$opener $case_body
+esac" "$WT8035_REPO/b" "$WT8035_DIR"
+done
+LOOM_WORKTREE_PATH="$WT8035_DIR" assert_deny_reason_matches \
+    "standalone shell heredoc names the same target (#17113)" \
+    "bash $case_body" "$WT8035_REPO/b" "$WT8035_DIR"
+assert_allow_in_worktree "interpreter name in a case pattern is data (#17113)" \
+    "case bash in bash) cat $case_body
+esac" "$WT8035_DIR"
+assert_allow_in_worktree "a quoted parenthesis in an argument is data (#17113)" \
+    "echo 'text; a) bash' $case_body" "$WT8035_DIR"
+
 rm -rf "$WT8035_REPO"
 
 echo ""
