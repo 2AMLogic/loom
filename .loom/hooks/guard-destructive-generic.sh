@@ -1674,10 +1674,16 @@ _any_managed_worktree_exists() {
 # block has exactly ONE definition of "what the shell would do to these
 # quotes" — a second, hand-copied quote parser is precisely how the two
 # consumers would drift apart, and a drift in this grammar IS a guard bypass.
+#
+# An optional $2 (#17206) is substituted for each EXPANDABLE backtick as well,
+# for a caller that judges a command substitution of EITHER spelling as
+# unresolvable -- today only the Bash-tool write-confinement block below. Every
+# other caller (rm scope, the mktemp fast paths) passes nothing and so keeps
+# its exact pre-#17206 treatment of a backtick.
 # =============================================================================
 _MARKED_TOKEN=""
 mark_expandable_dollars() {
-    _scan_token_quoting "$1" $'\001'
+    _scan_token_quoting "$1" $'\001' "${2:-}"
     _MARKED_TOKEN="$_SCANNED_TOKEN"
 }
 
@@ -1727,6 +1733,9 @@ strip_target_quoting() {
 #
 #   $1  raw token (quote characters preserved verbatim, per qsplit's contract)
 #   $2  text substituted for each EXPANDABLE `$`; empty keeps the `$` literal
+#   $3  text substituted for each EXPANDABLE backtick (#17206; unquoted or
+#       double-quoted -- a single-quoted or backslash-escaped one is literal
+#       data, exactly like `$`); empty keeps the backtick literal
 #
 # Sets _SCANNED_TOKEN. Returns 0 when every quote was closed, 1 when the token
 # ended inside an unterminated quote (callers decide the fallback; no caller
@@ -1734,7 +1743,7 @@ strip_target_quoting() {
 # =============================================================================
 _SCANNED_TOKEN=""
 _scan_token_quoting() {
-    local tok="$1" dollar="$2"
+    local tok="$1" dollar="$2" btick="${3:-}"
     local out="" c
     local n=${#tok}
     local i=0 in_s=0 in_d=0
@@ -1757,6 +1766,8 @@ _scan_token_quoting() {
                 [[ $i -lt $n ]] && out+="${tok:i:1}" ;;
             '$')
                 if [[ -n "$dollar" ]]; then out+="$dollar"; else out+="$c"; fi ;;
+            '`')
+                if [[ -n "$btick" ]]; then out+="$btick"; else out+="$c"; fi ;;
             *)
                 out+="$c" ;;
         esac
@@ -11884,10 +11895,13 @@ rm_scope_literal_same_command_resolve() {
 # delimiter is excluded, and why this is a separate pass rather than a buffer
 # append); and, as of #16823, the inner text of every live substitution that
 # hides behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED
-# COMMAND SUBSTITUTION" block comment above). The passes never share awk
-# process state, so the later ones can only ever ADD write targets to the
-# caller's list; every pre-#8035 verdict reachable without such a span is
-# byte-for-byte unchanged.
+# COMMAND SUBSTITUTION" block comment above); and, as of #17206, the OUTER
+# VIEW of the command when an unquoted `$( … )` body holds whitespace
+# (subst_ws_outer_view(), see its own header below for the measured fail-open
+# and why this is a separate pass rather than a wider mask_ws()). The passes
+# never share awk process state, so the later ones can only ever ADD write
+# targets to the caller's list; every pre-#8035 verdict reachable without such
+# a span is byte-for-byte unchanged.
 #
 # HOT PATH: each extra awk fork is gated inside its wrapper behind pure-bash
 # substring tests for the constructs it handles — a `<<` AND a `$(`/backtick
@@ -11912,7 +11926,197 @@ extract_write_targets() {
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
+    # A fourth text over the same scanner (#17206): the OUTER view of the
+    # command when an unquoted `$( … )` body holds whitespace, which the first
+    # scan splits into several words. Appended last for the same reason as the
+    # two above, so a command that denies today keeps its exact reason.
+    subst_ws_outer_view_text "$1" || _wt_rc=$?
+    if [[ -n "$_SW_OUTER_TEXT" ]]; then
+        _extract_write_targets_scan "$_SW_OUTER_TEXT" "$2" || _wt_rc=$?
+    fi
     return "$_wt_rc"
+}
+
+# =============================================================================
+# OUTER VIEW OF A COMMAND: WHITESPACE INSIDE A `$( … )` BODY (#17206)
+#
+# _extract_write_targets_scan() splits every segment into words with
+# `split(seg, toks, /[ \t]+/)` -- plain whitespace splitting. An UNQUOTED
+# `$( … )` body is ONE word to bash, whitespace and all; to that split it is
+# several: `cp a src/$(echo x y)/f` yields `src/$(echo`, `x`, `y)/f`, and the
+# cp/mv branch takes the LAST as the destination. The real destination is
+# whatever the substitution yields under `src/`, unknowable here, and the
+# #4921 fail-closed backstop never engages because the fragment it judges has
+# no `$` left in it.
+#
+# MEASURED FAIL-OPEN (main at 85625b659, Linux, gawk 5.2.1, fixture
+# make_wt_repo_linked, cwd = the linked worktree, MAIN = the main checkout):
+#
+#     cp report.txt src/$(echo sub)/f                            -> ALLOW
+#     cp report.txt src/$(echo ../../../../defaults/hooks)/p.sh  -> ALLOW
+#
+# Real bash runs the second row as ONE command whose destination is
+# `src/../../../../defaults/hooks/p.sh`: a copy over a guard hook in MAIN,
+# confirmed on disk.
+#
+# THE FIX, additive like the #8035 / #16823 span passes: when any outermost
+# `$( … )` body holds whitespace, subst_ws_outer_view() returns the command
+# with that body collapsed to `$(_)` -- the command as the OUTER shell words
+# see it, the substitution opaque -- and extract_write_targets() runs the SAME
+# scanner over that view as one more pass. In the view the row above is
+# `cp report.txt src/$(_)/p.sh`: the cp/mv branch judges `src/$(_)/p.sh`, and
+# the existing #4921 directory-component deny names it. The first scan still
+# runs over the original text, so every inner `>` or write idiom it exposes
+# today (`echo $(cat x > y)`) is judged exactly as before.
+#
+# WHY NOT MASK THAT WHITESPACE IN mask_ws() (#4934): mask_ws() IS the first
+# scan, and it also feeds nl_cont_flags(), which reads a masked byte as "this
+# newline is QUOTED". Merging the body there turns an inner redirect into
+# just more of one word and removes it from the scan -- an allow the guard
+# stops even judging. As a separate pass the change can only ADD write
+# targets: one the view adds can turn an allow into a deny, never the
+# reverse, and a command with no such body gets no extra pass at all.
+#
+# WHAT THE WALKER MODELS. bash parses a `$( … )` body as a fresh command, even
+# inside double quotes, so state is kept PER NESTING LEVEL:
+#   `$(`          opens a level (at the outer level, emits `$(_` and suppresses
+#                 the body until its closing `)`). It closes on the `)` that
+#                 balances it, counting every `(` / `)` at that level, so
+#                 `$(( … ))` arithmetic and `$( (x; y) )` balance too.
+#   ' … '         inert at every level: no `$(` opens, no `)` closes.
+#   " … "         inert, except that `$(` stays live inside it.
+#   \x            outside single quotes the next byte is literal data: `\$(`
+#                 opens nothing and `\)` closes nothing.
+#   ` … `         a backtick INSIDE a level opens an opaque span to the next
+#                 backtick, so a `)` in it cannot close the level early.
+#   whitespace    at any level below the outer one marks the command, whatever
+#                 quotes it sits in: `$(echo "a b")` splits into two words at
+#                 expansion exactly like `$(echo a b)`.
+#
+# A backtick at the OUTER level opens nothing and is opaque to the next
+# backtick. #16842 owns that spelling and its verdicts are not changed here;
+# a backtick INSIDE a path component is handled where such a target is judged
+# (the #4921 block in the Bash-tool write-confinement check).
+#
+# NOT MODELLED, with the direction of each:
+#   * A `case` inside the body: its pattern `)` closes the level early. The
+#     rest of the command is then copied verbatim, so the view ends with the
+#     same last word the first scan already judges: the verdict the command
+#     has today, never a new one.
+#   * An UNTERMINATED `$(` suppresses the rest of the command in the view.
+#     bash rejects that command (nothing runs), and the first scan still scans
+#     the text unmasked.
+#   * A `$(` inside a heredoc BODY is walked as if live (the body is not
+#     masked yet at this point). It can only shorten the view.
+#   * Statement separators inside a body are not special here -- the walker
+#     never cuts at them -- so a body holding BOTH a separator and whitespace
+#     is collapsed too. That is the correct outer view; the separator-only
+#     shapes stay with #16861.
+# =============================================================================
+_SUBSTWSOUTER_AWK="$_HASLIVESUBST_AWK"'
+function subst_ws_outer_view(s,   n, C, i, j, c, nx, lvl, q, par, kind, esc, run, hasws, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    n = split(s, C, "")
+    ob_reset()
+    run = 1
+    i = 1
+    lvl = 0
+    esc = 0
+    hasws = 0
+    q[0] = ""; par[0] = 0; kind[0] = ""
+    while (i <= n) {
+        c = C[i]
+        nx = (i < n) ? C[i + 1] : ""
+        if (lvl > 0 && (c == " " || c == "\t" || c == "\n")) hasws = 1
+        # Single quotes at this level: only the matching quote ends them.
+        if (q[lvl] == SQ) {
+            if (c == SQ) q[lvl] = ""
+            i++
+            continue
+        }
+        # The byte after an escaping backslash is literal data.
+        if (esc) { esc = 0; i++; continue }
+        if (c == "\\") { esc = 1; i++; continue }
+        # A backtick body is opaque to the next backtick (parsed lazily), and
+        # a quote in it is data.
+        if (lvl > 0 && kind[lvl] == "B") {
+            if (c == BQ) lvl--
+            i++
+            continue
+        }
+        if (c == "$" && nx == "(") {
+            # The OUTERMOST body is opaque in this view: emit `$(_` and resume
+            # at its closing `)`, so a word or operand inside the body is never
+            # an outer argument.
+            if (lvl == 0) { ob_run(s, C, run, i + 2); ob_lit("_"); run = n + 1 }
+            lvl++
+            q[lvl] = ""; par[lvl] = 0; kind[lvl] = "P"
+            i += 2
+            continue
+        }
+        # Only INSIDE a level: a backtick there can hide the closing paren.
+        if (c == BQ && lvl > 0) {
+            lvl++
+            q[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
+            i++
+            continue
+        }
+        # Double quotes at this level: only the matching quote ends them (a
+        # `$(` in them was already taken above; it stays live).
+        if (q[lvl] == DQ) {
+            if (c == DQ) q[lvl] = ""
+            i++
+            continue
+        }
+        if (lvl > 0) {
+            if (c == "(") { par[lvl]++; i++; continue }
+            if (c == ")") {
+                if (par[lvl] > 0) par[lvl]--
+                else { lvl--; if (lvl == 0) run = i }
+                i++
+                continue
+            }
+        } else if (c == BQ) {
+            # Outer level: opaque to the next backtick (#16842 owns it).
+            j = i + 1
+            while (j <= n && C[j] != BQ) j++
+            i = j + 1
+            continue
+        }
+        if (c == SQ) { q[lvl] = SQ; i++; continue }
+        if (c == DQ) { q[lvl] = DQ; i++; continue }
+        i++
+    }
+    if (!hasws) return ""
+    ob_run(s, C, run, n + 1)
+    return ob_done()
+}
+'
+
+# subst_ws_outer_view_text <command-text>
+#
+# Set $_SW_OUTER_TEXT to the outer view of <command-text>
+# (subst_ws_outer_view() above), or EMPTY when no `$( … )` body holds
+# whitespace. Global rather than stdout, same convention and reason as
+# dq_subst_span_text()/_DQ_SPAN_TEXT: no command-substitution subshell on the
+# hot path just to learn there is nothing to do.
+#
+# HOT PATH: the awk fork is gated behind two pure-bash tests -- a `$(` in the
+# command, then whitespace somewhere after it, a cheap necessary condition for
+# the shape. The walker makes the real decision.
+_SW_OUTER_TEXT=""
+subst_ws_outer_view_text() {
+    _SW_OUTER_TEXT=""
+    case "$1" in
+        *'$('*) ;;
+        *) return 0 ;;
+    esac
+    [[ "$1" =~ \$\(.*[[:space:]] ]] || return 0
+    _SW_OUTER_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_SUBSTWSOUTER_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", subst_ws_outer_view(buf) }')
 }
 
 _extract_write_targets_scan() {
@@ -14133,12 +14337,25 @@ if worktree_isolation_guard_enabled && \
         #     really is a relative path to a file named `$A` (mirrors the
         #     quoted-tilde treatment in expand_leading_tilde, #4382).
         #
+        # A BACKTICK IS AN UNRESOLVABLE `$` TOO (#17206). The other spelling of
+        # a command substitution carries no `$`, so a target such as
+        # ``src/`echo sub`/f`` used to mark to itself: no expandable `$` in
+        # any component, so it was judged as the literal relative path it is
+        # not, and `cp report.txt src/`echo sub`/f` from a managed worktree
+        # ALLOWED. The TARGET token is therefore marked with backticks counted
+        # as expandable (mark_expandable_dollars' optional $2) and enters both
+        # tests below exactly like a `$`: the same fail-closed treatment, the
+        # same two carve-outs (final component only; literal in single quotes
+        # or backslash-escaped), and the same accepted friction as `src/$V/f`.
+        # Only the target is marked this way: the tracked cwd, and every other
+        # caller of the marker, are untouched.
+        #
         # Fail-open contract is preserved: like every other deny in this
         # block, it only fires when a managed worktree actually exists for
         # this repo (_wt_isolation_in_play).
         # -------------------------------------------------------------
-        if [[ "$_wtarget" == *'$'* || "$_wcwd" == *'$'* ]]; then
-            mark_expandable_dollars "$_wtarget"
+        if [[ "$_wtarget" == *'$'* || "$_wtarget" == *'`'* || "$_wcwd" == *'$'* ]]; then
+            mark_expandable_dollars "$_wtarget" $'\001'
             _wmarked="$_MARKED_TOKEN"
             # The cwd itself can carry the unexpanded `$` instead of the
             # target (`cd $A && echo x > f.sh` — extract_write_targets threads

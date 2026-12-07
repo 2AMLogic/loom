@@ -600,6 +600,136 @@ assert_allow "cp-mv-continuation (bj) PIN: prose holding the letters cp / mv wit
 assert_allow "cp-mv-continuation (bk) PIN: cp at the very end of the command, no operand -> allow" \
     "echo about to run: cp" "$WT_TAB_DIR"
 
+# =========================================================================
+# A `$( … )` / BACKTICK INSIDE A DIRECTORY COMPONENT (#17206)
+#
+# extract_write_targets() splits a segment into words on plain whitespace, so
+# an UNQUOTED `$( … )` body -- ONE word to bash, whitespace and all -- reached
+# the cp/mv branch as several: `src/$(echo x y)/f` became `src/$(echo`, `x`,
+# `y)/f`, and the LAST fragment was judged as the destination. That fragment
+# has no `$` left, so the #4921 fail-closed backstop never engaged, and
+# `cp report.txt src/$(echo ../../../../defaults/hooks)/p.sh` ALLOWED from a
+# managed worktree: real bash copies over a guard hook in the main checkout
+# (confirmed on disk). The other spelling, a backtick, carries no `$` at all
+# and was never unresolvable to that backstop.
+#
+# Two changes, both fail-closed only:
+#   * an extra scan over the OUTER view of the command (each `$( … )` body
+#     holding whitespace collapsed to `$(_)`), so the destination is judged
+#     as one word -- see subst_ws_outer_view() in guard-destructive-generic.sh;
+#   * a live backtick in a write TARGET is marked unresolvable like a `$`
+#     (the #4921 block only; rm scope is untouched).
+#
+# Rows (sa)-(sh) are the issue's verdict table plus its controls; the rest pin
+# the boundary: a `$` or backtick in the FINAL component only keeps the #4921
+# carve-out (`src/$f` parity), a substitution in a SOURCE operand is not a
+# destination, and the first scan still exposes an inner redirect.
+#
+# Commands are single-quoted on purpose: the test script must not run the
+# substitution it hands to the guard.
+# =========================================================================
+
+WT_SUB_REPO=$(make_wt_repo_linked)
+WT_SUB_DIR="$WT_SUB_REPO/.loom/worktrees/issue-1"
+WT_SUB_SA_RE=$'write target \'src/\\$\\(_\\)/p\\.sh\' contains an unexpanded shell variable in a directory component, and its known prefix \\('
+WT_SUB_DIR_RE=$'write target \'[^\']*\\$\\(_\\)[^\']*\' contains an unexpanded shell variable in a directory component'
+WT_SUB_BT_RE=$'write target \'[^\']*`[^\']*\' contains an unexpanded shell variable in a directory component'
+
+# --- the reported fail-open: a `$( … )` body with no separator, climbing out
+# of the worktree from INSIDE a directory component -> deny, naming the
+# unresolvable component and its known prefix exactly as `src/$V/f` does.
+assert_deny_reason_matches "cp-mv-continuation (sa) #17206: unquoted \$( … ) holding a climb inside a directory component -> deny naming the unresolvable component" \
+    'cp report.txt src/$(echo ../../../../defaults/hooks)/p.sh' "$WT_SUB_SA_RE'$WT_SUB_DIR/src'" "$WT_SUB_DIR"
+
+assert_deny "cp-mv-continuation (sb) #17206: same via mv -> deny" \
+    'mv report.txt src/$(echo ../../../../defaults/hooks)/p.sh' "$WT_SUB_DIR"
+
+# --- the backtick spelling of the same component -> deny the same way.
+assert_deny_reason_matches "cp-mv-continuation (sc) #17206: backtick inside a directory component -> deny as unresolvable (#4921)" \
+    'cp report.txt src/`echo sub`/f' "$WT_SUB_BT_RE" "$WT_SUB_DIR"
+
+assert_deny "cp-mv-continuation (sd) #17206: same backtick spelling via mv -> deny" \
+    'mv report.txt src/`echo sub`/f' "$WT_SUB_DIR"
+
+# --- the issue's fourth table row: a `$( … )` body with a separator, still
+# INSIDE a path component (the stranded-destination shapes are #16861's).
+assert_deny_reason_matches "cp-mv-continuation (se) #17206: \$( … ) with a separator inside a directory component -> deny naming the component" \
+    'cp report.txt src/x$(echo sub; :)y/f' \
+    $'write target \'src/x\\$\\(_\\)y/f\' contains an unexpanded shell variable in a directory component' "$WT_SUB_DIR"
+
+# --- the harmless expansion of the same shape: a DENY, by decision on the
+# issue. The guard cannot evaluate ANY expansion, so every unquoted `$( … )`
+# in a directory component fails closed, as `src/$V/f` already did.
+assert_deny_reason_matches "cp-mv-continuation (sf) #17206: harmless \$( … ) in a directory component -> deny too (accepted friction, src/\$V/f policy)" \
+    'cp report.txt src/$(echo sub)/f' "$WT_SUB_DIR_RE" "$WT_SUB_DIR"
+
+# --- CONTROLS from the issue's table: the pre-existing verdicts are kept.
+assert_deny "cp-mv-continuation (sg) #17206 CONTROL: short climbing body, no whitespace -> deny (unchanged)" \
+    'cp report.txt src/$(echo ../../..)/p.sh' "$WT_SUB_DIR"
+
+assert_deny "cp-mv-continuation (sh) #17206 CONTROL: src/\$V/f -> deny (unchanged, #4921)" \
+    'cp report.txt src/$V/f' "$WT_SUB_DIR"
+
+assert_deny "cp-mv-continuation (si) #17206 CONTROL: src/\${V}/f -> deny (unchanged, #4921)" \
+    'cp report.txt src/${V}/f' "$WT_SUB_DIR"
+
+assert_allow "cp-mv-continuation (sj) #17206 CONTROL: destination with no unresolvable component -> allow" \
+    "cp report.txt src/sub/f" "$WT_SUB_DIR"
+
+assert_allow "cp-mv-continuation (sk) #17206 CONTROL: destination outside the repository -> allow" \
+    "cp report.txt /tmp/outside/f" "$WT_SUB_DIR"
+
+# --- BOUNDARY: a `$` or backtick in the FINAL component only is the #4921
+# carve-out (the directory is fully known), for either spelling. Not a claim
+# that the shape is safe -- a pin of where this fix stops.
+assert_allow "cp-mv-continuation (sl) #17206 BOUNDARY: \$( … ) in the FINAL component only -> allow (src/\$f parity)" \
+    'cp report.txt src/$(echo x y)' "$WT_SUB_DIR"
+
+assert_allow "cp-mv-continuation (sm) #17206 BOUNDARY: backtick in the FINAL component only -> allow (out-\$STAMP.log parity)" \
+    'cp report.txt src/out-`date`.log' "$WT_SUB_DIR"
+
+# --- BOUNDARY: a single-quoted backtick is a literal file name.
+assert_allow "cp-mv-continuation (sn) #17206 BOUNDARY: single-quoted backtick is literal -> allow" \
+    'cp report.txt '\''src/`echo sub`/f'\''' "$WT_SUB_DIR"
+
+# --- BOUNDARY: a substitution in a SOURCE operand is not the destination.
+assert_allow "cp-mv-continuation (so) #17206 BOUNDARY: \$( … ) in a source operand, literal destination -> allow" \
+    'cp $(cat report.txt) src/sub/' "$WT_SUB_DIR"
+
+assert_allow "cp-mv-continuation (sp) #17206 BOUNDARY: backtick in a source operand, literal destination -> allow" \
+    'cp `cat list.txt` src/' "$WT_SUB_DIR"
+
+# --- BOUNDARY: the extra scan is additive. The first scan still sees the
+# words inside the body, so an inner redirect into the main checkout is
+# judged exactly as before the fix.
+assert_deny "cp-mv-continuation (sq) #17206 BOUNDARY: inner redirect exposed by the first scan -> still deny" \
+    'echo $(cat x > ../../defaults/hooks/q.sh)' "$WT_SUB_DIR"
+
+# --- the destination that follows a body is judged as the real destination
+# (the walker does not model separators; this is the same outer view).
+assert_deny_reason_matches "cp-mv-continuation (sr) #17206: destination after a \$( … ) body -> deny naming the destination" \
+    'cp /tmp/a $(echo x; :) '"$WT_SUB_REPO"'/defaults/hooks/oos/' \
+    "Bash-tool write to '$WT_SUB_REPO/defaults/hooks/oos' resolves to the main repository checkout" "$WT_SUB_DIR"
+
+# --- the same component through the other write idioms.
+assert_deny "cp-mv-continuation (ss) #17206: tee into a \$( … ) directory component -> deny" \
+    'tee src/$(echo x y)/f' "$WT_SUB_DIR"
+
+assert_deny "cp-mv-continuation (st) #17206: redirect into a \$( … ) directory component -> deny" \
+    'echo hi > src/$(echo x y)/f' "$WT_SUB_DIR"
+
+assert_deny "cp-mv-continuation (su) #17206: sed -i on a \$( … ) directory component -> deny" \
+    'sed -i s/a/b/ src/$(echo x y)/f' "$WT_SUB_DIR"
+
+assert_deny "cp-mv-continuation (sv) #17206: mkdir -p on a \$( … ) directory component -> deny" \
+    'mkdir -p src/$(echo x y)/d' "$WT_SUB_DIR"
+
+# --- the reported shape with a trailing redirect: the copy destination is
+# still what gets judged, not /dev/null.
+assert_deny_reason_matches "cp-mv-continuation (sw) #17206: reported shape with a trailing redirect -> deny naming the destination" \
+    'cp report.txt src/$(echo ../../../../defaults/hooks)/p.sh > /dev/null' \
+    $'write target \'src/\\$\\(_\\)/p\\.sh\' contains an unexpanded shell variable in a directory component' "$WT_SUB_DIR"
+
 echo ""
 
 # =========================================================================
