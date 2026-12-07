@@ -305,6 +305,17 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   "ran out of candidates" into "the seat pass could not run" with that
   cause; a walk whose seats ran and found nothing keeps the old wording.
 
+The walk exports the same facts to the store (#17217): one `loom.seat_reclaim`
+span per seat, ran or skipped — the seat's account name, the host, the
+session image (the in-container verb's version proxy), the outcome, the bytes
+and the scratch / worktree / tree / clone counts it freed, and the attempt's
+wall time. Every span of a walk that reached no seat, with at least one skip
+an operator must act on, is an **error**, so an alert rule can match a host
+whose reclaim is not running at all; before this the completion line was the
+only record, and days of `skip(image)` walks filled seat volumes to `ENOSPC`
+unseen (the incident behind #17217). The attributes and the outcome
+vocabulary are in [`telemetry-schema.md`](telemetry-schema.md).
+
 The preservation guarantee — a dirty, unpublished, open-PR or
 closed-unmerged worktree is never removed — is the **seat pass's** rule. A
 dirty worktree whose tip is published at a merged PR past grace is the
