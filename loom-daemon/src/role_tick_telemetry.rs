@@ -1088,6 +1088,58 @@ fn untraced_label(tick: &RoleTickTelemetry) -> String {
     }
 }
 
+/// #16938: one `loom.runtime.finish` span per OpenCode session a step's own
+/// dispatch region names — its final assistant message's finish reason and
+/// reasoning tokens, and what its text said about the outcome line — under
+/// the step's root, so a `no-outcome-line` close splits by cause from the
+/// trace alone. A step on any other runtime, a role tick (which reads its own
+/// invocation, not a dispatch region) or a step whose own log could not be
+/// read journals nothing. With no resolvable trace there is nowhere to hang
+/// the spans, so the daemon warns, naming the run.
+fn journal_step_finish(
+    tick: &RoleTickTelemetry,
+    step_log: Option<&(String, String)>,
+    source: crate::usage_source::UsageSource,
+    runtime: Option<&str>,
+    trace: Option<&crate::observability::lifecycle::RoleTrace>,
+) {
+    if source != crate::usage_source::UsageSource::OpenCodeSessionDb {
+        return;
+    }
+    let Some((_, region)) = step_log else {
+        return;
+    };
+    // The step's own outcome-line test: its role name and item, as
+    // `capture::read_outcome_line` matches a line against them. A Champion
+    // step writes `CHAMPION-STEP` and never a `LOOM_STEP_OUTCOME` line, so
+    // it is asked nothing about one.
+    let outcome = tick
+        .step_item
+        .filter(|_| tick.role != "champion")
+        .map(|(item, _)| (tick.role.as_str(), item));
+    let attempts = crate::opencode_finish::attempts(region, outcome);
+    if attempts.is_empty() {
+        return;
+    }
+    match trace {
+        Some(trace) => crate::opencode_finish::journal_step(
+            &tick.root,
+            trace,
+            &tick.role,
+            tick.ended_at,
+            runtime,
+            &attempts,
+        ),
+        None => log::warn!(
+            "role_tick_telemetry: {} {} named {} OpenCode session(s) and the run has no \
+             resolvable trace to journal their finish spans on (#16938)",
+            tick.role,
+            untraced_label(tick),
+            attempts.len()
+        ),
+    }
+}
+
 /// Append one `role_tick.outcome` envelope for `tick` to the role-tick
 /// journal under its workspace root.
 ///
@@ -1349,6 +1401,15 @@ fn emit_correlated(
         ),
         (_, None, None) => {}
     }
+    // #16938: an OpenCode step's sessions, each with its final assistant
+    // message, under the step's root — independent of whether usage was read.
+    journal_step_finish(
+        tick,
+        step_log.as_ref(),
+        source,
+        usage_runtime_name.as_deref(),
+        usage_trace.as_ref(),
+    );
     // #9231: the tick's terminal transition, mirroring
     // `runtime_usage::finish_sweep` — the usage spans above, then the close of
     // the join entry `lifecycle::role_invocation` opened at dispatch.

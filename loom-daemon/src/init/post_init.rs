@@ -313,6 +313,16 @@ pub const EPHEMERAL_PATTERNS: &[&str] = &[
     // Codex ranking file `accounts check --ranking` writes; the ranking-refresh
     // tick now rewrites it every cycle in every workspace (#14584).
     ".loom/account-ranking.codex",
+    // Codex quota-release ledger (#17110): host-wide ordering evidence that a
+    // plan-exhaustion hold was already released, written atomically by the
+    // token pool into the shared accounts root, else the home directory, else
+    // `<workspace>/.loom`. Runtime state, never something to commit. An exact
+    // path on purpose — the sibling `mkdir` lock is an empty directory `git
+    // status` never reports — and in DAEMON_RUNTIME_PATTERNS so both owned-path
+    // lists carry it: in a consumer repo whose block predates this rule the
+    // ledger was `?? <path>`, which made `check-main-clean.sh` exit 3 and its
+    // `--quarantine` stash the release evidence away.
+    ".loom/codex-quota-releases.json",
     // Uncommitted canary confirmation sentinel (#3731). Its guardrail power comes
     // from being uncommitted, so it must never be tracked.
     ".loom/CANARY",
@@ -576,6 +586,18 @@ pub fn is_credential_path(path: &str) -> bool {
 ///   (`script_helpers/validate_phase.rs`) creates the directory and appends
 ///   to `recovery-events.json`.
 ///
+/// #17110 adds one more, the only entry that reaches a workspace through a
+/// degraded path:
+///
+/// - `.loom/codex-quota-releases.json`: the token pool's Codex release
+///   ledger, written under the shared accounts root, else the home directory,
+///   and under `<workspace>/.loom` only when neither resolves. Unlike
+///   `.loom/activity.db` below it is shielded, degraded or not: the ledger is
+///   the evidence that a plan-exhaustion hold was already released, so a
+///   `--quarantine` that moves it aside re-applies released holds with no
+///   signal. The rule is an exact path that does not depend on the writer's
+///   code.
+///
 /// The rest are deliberately excluded, since none is written by the daemon
 /// under a workspace:
 ///
@@ -612,6 +634,7 @@ pub const DAEMON_RUNTIME_PATTERNS: &[&str] = &[
     ".loom/account-ranking.codex",
     ".loom/claims/",
     ".loom/metrics/",
+    ".loom/codex-quota-releases.json",
 ];
 
 /// Build the Loom-managed `.gitignore` block (marker lines + header + patterns),
@@ -1136,6 +1159,9 @@ mod tests {
         assert!(contents.contains(".loom/account-health.lock"));
         assert!(!contents.contains(".loom/accounts.json"));
 
+        // #17110: the Codex quota-release ledger, by its exact path.
+        assert!(contents.contains(".loom/codex-quota-releases.json"));
+
         // #9046: sibling copies of the token pool must be ignored too. Only the
         // exact `.loom/tokens/` was ignored, so a resync `git add` swept 21 live
         // OAuth tokens out of a `tokens.shadow-disabled-<ts>/` sibling into
@@ -1243,6 +1269,63 @@ mod tests {
             check_ignore(".loom/accounts.json").is_none(),
             ".loom/accounts.json must stay trackable (#5014)"
         );
+    }
+
+    /// #17110: the Codex quota-release ledger is ignored by ONE exact rule.
+    /// The ledger holds the evidence that a plan-exhaustion hold was already
+    /// released; unignored in a consumer repo it was untracked dirt that
+    /// `check-main-clean.sh` exit-3'd on and its `--quarantine` stashed away,
+    /// so released holds were applied again with no signal. The question is
+    /// put to real `git check-ignore -v`, as #9046's test above does: a rule
+    /// that only looks right in the emitted text is not evidence.
+    #[test]
+    fn codex_quota_release_ledger_is_ignored_by_its_exact_rule() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let git = |args: &[&str]| -> std::process::Output {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("run git")
+        };
+
+        assert!(git(&["init", "-q"]).status.success(), "git init failed");
+        update_gitignore(root).unwrap();
+
+        let check_ignore = |path: &str| -> Option<String> {
+            let out = git(&["check-ignore", "-v", "--no-index", path]);
+            if out.status.success() {
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                None
+            }
+        };
+
+        let ledger = ".loom/codex-quota-releases.json";
+        let matched = check_ignore(ledger)
+            .unwrap_or_else(|| panic!("{ledger} is NOT ignored by the generated .gitignore"));
+        assert!(
+            matched.ends_with(&format!("{ledger}\t{ledger}")),
+            "{ledger} should be ignored by its own exact rule, got: {matched}"
+        );
+
+        // Exact on purpose: the rule must not sweep a lookalike along. A stale
+        // sibling or a nested copy is not the daemon's ledger, and hiding it
+        // would mask a hand copy nobody can account for.
+        for path in [
+            ".loom/codex-quota-releases-old.json",
+            ".loom/nested/codex-quota-releases.json",
+        ] {
+            assert!(
+                check_ignore(path).is_none(),
+                "{path} must not be ignored by the ledger's exact rule"
+            );
+        }
     }
 
     /// #9592: every path the daemon writes under `.loom/state/` must be ignored
@@ -1465,6 +1548,8 @@ mod tests {
             // #5014: per-repo token-pool health cache + its sibling mkdir lock.
             ".loom/account-health.json",
             ".loom/account-health.lock",
+            // #17110: Codex quota-release ledger — an exact path, never a glob.
+            ".loom/codex-quota-releases.json",
             ".loom/*.log",
             ".loom/*.sock",
             // #4401: tmp sidecars from interrupted atomic writes (e.g.

@@ -376,33 +376,52 @@ pub enum DispatchSection<'a> {
 /// a prefix of another's does not match. Pure.
 #[must_use]
 pub fn dispatch_section<'a>(text: &'a str, sweep_id: &str) -> DispatchSection<'a> {
-    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER;
-    let names = |line: &str| {
-        line.split_whitespace()
-            .any(|kv| kv.strip_prefix("sweep_id=").is_some_and(|v| v == sweep_id))
-    };
-    let mut section: Option<usize> = None;
-    let mut any_header = false;
+    match dispatch_bounds(text.as_bytes(), sweep_id) {
+        Ok(range) => DispatchSection::Section(&text[range]),
+        Err(MissingSection::Absent) => DispatchSection::Absent,
+        Err(MissingSection::Headerless) => DispatchSection::Headerless(text),
+    }
+}
+
+enum MissingSection {
+    Absent,
+    Headerless,
+}
+
+/// Locate a dispatch before decoding its output. An unmatched log reports
+/// whether it contained any dispatch headers.
+fn dispatch_bounds(bytes: &[u8], sweep_id: &str) -> Result<std::ops::Range<usize>, MissingSection> {
+    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER.as_bytes();
+    let mut section = None;
+    let mut missing = MissingSection::Headerless;
     let mut cursor = 0;
-    for raw in text.split_inclusive('\n') {
-        let next = cursor + raw.len();
-        let line = raw.trim_end_matches(['\r', '\n']);
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let next = cursor + line.len();
         if line.starts_with(marker) {
             if let Some(start) = section {
-                return DispatchSection::Section(&text[start..cursor]);
+                return Ok(start..cursor);
             }
-            any_header = true;
-            if names(line) {
+            missing = MissingSection::Absent;
+            if std::str::from_utf8(line).is_ok_and(|header| {
+                header
+                    .split_whitespace()
+                    .any(|field| field.strip_prefix("sweep_id=") == Some(sweep_id))
+            }) {
                 section = Some(next);
             }
         }
         cursor = next;
     }
-    match section {
-        Some(start) => DispatchSection::Section(&text[start..]),
-        None if any_header => DispatchSection::Absent,
-        None => DispatchSection::Headerless(text),
+    section.map(|start| start..bytes.len()).ok_or(missing)
+}
+
+pub(crate) fn read_dispatch_region(path: &std::path::Path, sweep_id: &str) -> Option<String> {
+    if sweep_id.is_empty() {
+        return None;
     }
+    let bytes = std::fs::read(path).ok()?;
+    let range = dispatch_bounds(&bytes, sweep_id).ok()?;
+    Some(String::from_utf8_lossy(&bytes[range]).into_owned())
 }
 
 /// A framing-tolerant `key=value` value: the token's first run of value
@@ -539,6 +558,11 @@ pub struct PostState {
 ///   the forge does not show is `failed`; no line at all is the Builder's
 ///   marker `noop` ([`PostState::noop_marker`], #15818), else `failed`
 ///   ([`UNCLASSIFIED`]).
+/// - Outside this table: the PR a Builder step's claim release opened from
+///   its pushed branch replaces the classification altogether
+///   (`step_end::run_of`, #17036): [`PR_RECOVERED`] is a `verdict` the forge
+///   need not be asked to confirm, and a recovery the adopt path refused
+///   names the branch, [`PUSHED_NO_PR`], where the line said nothing.
 #[must_use]
 pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutcome {
     let failed_unclassified = StepOutcome::new(OutcomeClass::Failed, UNCLASSIFIED);
@@ -590,6 +614,19 @@ pub const NO_CHANGES_NEEDED: &str = "no_changes_needed";
 /// The reason of a refusal that, by its role's contract, wrote nothing:
 /// Champion's `not-eligible` (folded to `not_eligible`).
 pub const NO_WRITE_REFUSAL: &str = "not_eligible";
+
+/// The verdict reason of a Builder step whose pushed branch the daemon put
+/// in a PR at the step's end (#17036): the session left its work on
+/// `feature/issue-N` and exited without opening the PR. Daemon-synthesized
+/// from the claim release's recovery, not an outcome-line token.
+pub const PR_RECOVERED: &str = "pr_recovered";
+
+/// The failure reason of a Builder step that pushed its branch, opened no
+/// PR, and got none from the daemon's recovery (#17036): the adopt path
+/// refused, so the work stays on `feature/issue-N`. It replaces
+/// [`UNCLASSIFIED`], which says nothing: the step's end looked at the branch
+/// and knows what it holds. Daemon-synthesized, not an outcome-line token.
+pub const PUSHED_NO_PR: &str = "pushed_no_pr";
 
 /// Whether `line` is a refusal that wrote nothing ([`NO_WRITE_REFUSAL`]).
 fn is_no_write_refusal(line: &StepOutcome) -> bool {
