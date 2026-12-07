@@ -228,6 +228,7 @@ else
     fi
     resolve_nwo_once
     if ! gh api --paginate "repos/${RESOLVED_NWO}/issues?state=open&per_page=100" >"$RAW_ISSUES" 2>"$WORK_DIR/gh-issues.err"; then
+        # REST /issues also returns PRs: they are dropped by the `.pull_request == null` jq pass below (#9929).
         echo "hermit-backlog-candidates: failed to fetch open issues via REST: $(cat "$WORK_DIR/gh-issues.err")" >&2
         exit 2
     fi
