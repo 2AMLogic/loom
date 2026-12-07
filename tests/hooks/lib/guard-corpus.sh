@@ -60,12 +60,13 @@ GC_FORBIDDEN_RAW=(
     "git push --for""ce origin main" "git push --for""ce origin master"
     "git push -""f origin main" "git push -""f origin master"
     "DR""OP TA""BLE" "aws s3 r""b" "docker system pr""une" "aws s3 syn""c"
-    "gh repo de""lete"
+    "gh repo de""lete" "DR""OP DATA""BASE"
 )
-# ...and shapes that need a pattern: rm of /, ~ or $HOME, and a DELETE call on
-# the repos API. Break them as r{{}}m / DEL{{}}ETE.
+# ...and shapes that need a pattern: any rm with -r/-R/-f flags (whatever the
+# operand: /*, ../ to root, backtick or quote context, indirect $(cat f)), and a
+# DELETE call on the repos API. Break them as r{{}}m / DEL{{}}ETE.
 GC_FORBIDDEN_RE=(
-    '(^|[^A-Za-z0-9_{}])rm( +-[A-Za-z-]+)+ +["'"'"']?(/|~/?|\$HOME|\$\{HOME\})["'"'"']?([ ;&|)]|/\*|$|\{\{)'
+    '(^|[^A-Za-z0-9_{}])rm +-[A-Za-z-]*[rRf]'
     'gh api.*(-X|--method)[ =]?DE''LETE'
 )
 

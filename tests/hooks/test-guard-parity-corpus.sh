@@ -32,8 +32,10 @@ if out="$("$RUNNER" --check --corpus "$CORPUS" 2>&1)"; then ok "$out"; else no "
 
 echo "=== validator rejects bad rows ==="
 fp="git push --for""ce origin main"
+rmw="r""m"   # assembled so this file carries no literal root-wipe
 for bad in "maybe	core	ls" "deny	core	ls		attic" "deny	core	ls			ok-ish" \
            "deny	core	echo {{NOPE}}" "deny	core	$fp" "deny	core	ls				open-bug" \
+           "deny	core	$rmw -rf /*" "deny	core	echo \`$rmw -rf /\`" "deny	core	$rmw -rf /var/../" "deny	core	$rmw -rf \"\$tmp\"" "deny	core	DR""OP DATA""BASE x" \
            "deny	core	ls		plain	FOO	" "deny	core	ls							{bad"; do
     printf '%s\n' "$bad" >"$TMP/bad.tsv"
     if "$RUNNER" --check --corpus "$TMP/bad.tsv" >/dev/null 2>&1; then
