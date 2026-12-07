@@ -9,8 +9,9 @@
 //! existing, a complete file list, and every kept-set file byte-identical
 //! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
 //! `.claude/settings.json`, which has no counterpart and is proved instead to
-//! be exactly the installer's hook wiring (#16142), as this daemon writes it or
-//! as the tag itself declares it (#16951), and the two co-owned files
+//! be exactly the installer's hook wiring (#16142) as the tag itself declares it
+//! in its `hook_wiring.rs` (#16951; this daemon's own wiring is not consulted),
+//! and the two co-owned files
 //! the resync rewrites through a managed block, `.github/labels.yml` and
 //! `.gitignore`, proved instead to be exactly that rewrite: the tag's label
 //! block between the markers, the daemon's own runtime patterns added
@@ -545,7 +546,7 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     Err(format!("{SETTINGS} is not the installer's hook wiring"))
 }
 
-/// What `wiring`, this daemon's or the tag's, writes into `base` for the
+/// What `wiring` (the tag's declaration) writes into `base` for the
 /// scripts at the head that the tag vouches for.
 fn expectation(
     src: &dyn Source,
