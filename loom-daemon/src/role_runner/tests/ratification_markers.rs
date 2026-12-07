@@ -3377,7 +3377,8 @@ fn status_reads_head_and_history_through_the_forge_and_performs_only_reads() {
     let calls = dir.path().join("calls");
     // The comment history is the conditional reader's (#15877): one
     // `--include` request per page, the page named in the URL, each answered
-    // with a `200` and an ETag.
+    // with a `200` and an ETag. The PR record is an `--include` request too
+    // (#17244), answered with a `200` and the record as the body.
     let program = test_support::stub(
         dir.path(),
         "gh-status",
@@ -3385,9 +3386,9 @@ fn status_reads_head_and_history_through_the_forge_and_performs_only_reads() {
             r#"printf '%s\n' "$*" >> '{calls}'
 test "$1" = api || exit 64
 case "$2" in
-  repos/o/r/pulls/98) test ! -f "${{0%/*}}/prfail" || exit 1; cat "${{0%/*}}/pr" ;;
   --include)
     case "$3" in
+      repos/o/r/pulls/98) test ! -f "${{0%/*}}/prfail" || exit 1; printf 'HTTP/2.0 200 OK\r\n\r\n'; cat "${{0%/*}}/pr"; exit 0 ;;
       'repos/o/r/issues/98/comments?per_page=100&page=1') p=reply1 ;;
       'repos/o/r/issues/98/comments?per_page=100&page=2') p=reply2 ;;
       *) exit 64 ;;
@@ -3574,7 +3575,11 @@ esac"#,
             .lines()
             .filter(|line| line.contains("/98"))
             .collect();
-        assert_eq!(delta, ["api repos/o/r/pulls/98"], "the head read, then nothing of PR 98");
+        assert_eq!(
+            delta,
+            ["api --include repos/o/r/pulls/98"],
+            "the head read, then nothing of PR 98"
+        );
     }
 
     // Every forge call was a read: `gh api <endpoint>` with no method verb
