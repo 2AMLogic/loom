@@ -71,7 +71,12 @@ WORKTREE_ABS="$(cd "$WORKTREE_ROOT_DIR/issue-84" && pwd)"
 
 # 4. Do your work using ABSOLUTE paths (implement, test, commit)
 #    - Write/Edit: pass "$WORKTREE_ABS/<file>"
-#    - Bash:       git -C "$WORKTREE_ABS" ...  OR  cd "$WORKTREE_ABS" && <cmd>
+#    - Bash, read-only git:   git -C "$WORKTREE_ABS" status
+#    - Bash, git commit / checkout / switch — spell the path LITERALLY:
+#          git -C /abs/repo/.loom/worktrees/issue-84 commit -m "fix: ..."
+#      The guard cannot see this shell's variables, so git -C "$WORKTREE_ABS"
+#      commit is denied as a possibly-primary checkout (#17149), exactly as
+#      cd "$WORKTREE_ABS" && git commit is (#17094) — see the next section.
 # ... work work work ...
 
 # 5. Push and create PR from the worktree.
@@ -107,9 +112,14 @@ silently contaminating main (#3513, recurrence of #2802).
 2. Use absolute paths for **every** file-mutating operation thereafter:
    - **Write / Edit tools** — pass the full path `"$WORKTREE_ABS/path/to/file"`.
      These tools have no cwd; the path you give is the path written.
-   - **Bash** — either re-assert `cd "$WORKTREE_ABS" &&` at the **start of each
-     file-mutating invocation**, or use `git -C "$WORKTREE_ABS" ...` and
-     absolute paths. Never assume an earlier `cd` is still in effect.
+   - **Bash** — never assume an earlier `cd` is still in effect. A write
+     (`> f`, `tee`, `sed -i`, `cp`) and a `git commit` / `checkout` / `switch`
+     name the worktree **literally**: `cd /abs/repo/.loom/worktrees/issue-N
+     && <cmd>`, or `git -C /abs/repo/.loom/worktrees/issue-N commit -m "..."`.
+     The guards run as a separate process and never see this shell's
+     variables, so the same command through `"$WORKTREE_ABS"` is denied as a
+     possibly-primary checkout (#17094, #17149). Other git commands keep the
+     variable: `git -C "$WORKTREE_ABS" status`, `diff`, `push`.
 3. Before committing, verify your changes are in the worktree and main is clean:
    ```bash
    git -C "$WORKTREE_ABS" status        # changes should be HERE
