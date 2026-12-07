@@ -12084,8 +12084,10 @@ function pushd_apply(   pdw, pdplain) {
         if (!PD_NOCD) pend_unknown = 1
         return 0
     }
+    # A bare basename can contain any ordinary character, including Unicode
+    # and an embedded #. Exclude shell syntax and a word-initial comment.
     pdplain = (pdw != "" && pdw != "-" && \
-               (index(pdw, "/") > 0 || pdw ~ /^[-+A-Za-z0-9._~@,%:=]+$/ || \
+               (index(pdw, "/") > 0 || pdw !~ /^#|[][[:space:][:cntrl:]$\047"`\\*?{}()<>|;&!]/ || \
                 pushd_quoted_literal(PD_WORD)))
     # `-n` never changes directory, whatever the word is.
     if (PD_NOCD) {
@@ -12390,7 +12392,6 @@ function pushd_apply(   pdw, pdplain) {
                     }
                     pd_kind = pushd_apply()
                     if (pd_kind == 0) continue
-                    if (pd_kind == 2) pd_saved = curcwd
                     cdtok = PD_WORD
                 }
                 if (cdtok != "" && cdtok != "-") {
@@ -12496,28 +12497,20 @@ function pushd_apply(   pdw, pdplain) {
                     # only ever fire for a genuinely unresolved bare
                     # reference, never mask a real resolution.
                     cdclass = strip_cd_quoting(cdarg)
-                    if (cdclass ~ /^\// || \
+                    if (ispd && pd_kind == 2) {
+                        # Bash resolves a relative -n entry at pop time. Save
+                        # only a proven absolute path and keep the current cwd.
+                        pd_stack[++pd_depth] = (cdclass ~ /^\//) ? cdarg : UNK
+                    } else if (ispd && cdtok ~ /^~/ && cdclass ~ /^~/) {
+                        # An unexpanded tilde can name a different account.
+                        curcwd = UNK
+                    } else if (cdclass ~ /^\// || \
                         cdclass ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}(\/.*)?$/ || \
                         cdclass ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/) {
                         curcwd = cdarg
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
                     }
-                }
-                # `pushd -n DIR` (pd_kind == 2): the block above resolved DIR
-                # against the incoming cwd exactly like a cd, but bash only
-                # puts it on the stack, right under the top entry, and never
-                # changes directory -- so the resolved directory becomes the
-                # next entry a `popd` restores, and the cwd is given back.
-                # A RELATIVE directory stays relative on the shell stack and is
-                # resolved against the cwd at POP time, not push time, so the entry
-                # this scan resolved now is not what a later popd restores unless
-                # the word is absolute: record the unknown cwd for it instead.
-                if (ispd && pd_kind == 2) {
-                    pd_depth++
-                    pdabs = (pushd_word_class(PD_WORD) ~ /^\//) || (PD_WORD ~ /^~/)
-                    pd_stack[pd_depth] = pdabs ? curcwd : UNK
-                    curcwd = pd_saved
                 }
                 continue
             }

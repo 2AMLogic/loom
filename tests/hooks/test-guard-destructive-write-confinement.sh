@@ -3160,11 +3160,30 @@ assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pus
 assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd -n src; popd then a relative write denies as unknown-cwd" \
     "pushd -n src >/dev/null; popd >/dev/null; echo hi > result.txt" \
     'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
-# 5c. A quoted word is one literal directory name, spaces included.
+# The guard expands the current home, but does not look up named users.
+for _named_home in "~$(id -un)" '~loom-no-such-user-17013'; do
+    assert_deny_reason_matches "write-confinement (#17013): pushd -n $_named_home keeps the stack entry unknown" \
+        "pushd -n $_named_home; popd; echo ok > result.txt" \
+        'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#17013): pushd $_named_home cannot establish its cwd" \
+        "pushd $_named_home && echo ok > result.txt" \
+        'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#17013): pushd -n ~/ keeps the expanded home as an absolute stack entry" \
+    "pushd -n ~/; popd; echo ok > result.txt" "$WT_REPO_LINKED"
+# 5c. Track literal directory names, including quoted spaces and unquoted
+# Unicode or an embedded hash. Shell expansion still needs a known value.
 assert_allow "write-confinement (#17013): CWD=linked worktree, pushd \"build artifacts\" (double-quoted literal with a space) then a relative write allows" \
     "pushd \"build artifacts\" && echo ok > result.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#17013): CWD=linked worktree, pushd 'build artifacts' (single-quoted literal with a space) then a relative write allows" \
     "pushd 'build artifacts' && echo ok > result.txt" "$WT_LINKED_DIR"
+for _literal_dir in café 資料 'src#1'; do
+    assert_allow "write-confinement (#17013): pushd tracks unquoted $_literal_dir inside the worktree" \
+        "pushd $_literal_dir && echo ok > result.txt" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#17013): pushd tracks unquoted $_literal_dir inside the main checkout" \
+        "pushd $_literal_dir && echo ok > result.txt" \
+        "write to '$_C17013_MAIN_RE/$_literal_dir/result\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+done
 assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd \"\$D x\" (expandable quoted word) still denies as unknown-cwd" \
     "pushd \"\$D x\" && echo ok > result.txt" \
     'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
