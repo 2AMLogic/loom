@@ -3058,7 +3058,11 @@ function scope_command_home(seg,   off, words, n, j, r) {
     # be established, so it is UNPROVEN (a leading dollar sign) from here on.
     if (seg ~ /^unset[ \t]/) {
         n = split(seg, words, /[ \t]+/)
-        for (j = 2; j <= n; j++) if (cmdword_static(words[j]) == "HOME") varmap["HOME"] = "$"   # "HOME", \HOME: the same variable
+        for (j = 2; j <= n; j++) {
+            # "HOME", \HOME: the same variable. An operand that cannot be
+            # read statically ($V, backquote, glob) may name HOME: UNPROVEN.
+            if (cmdword_static(words[j]) == "HOME" || CMDW_UNKNOWN) varmap["HOME"] = "$"
+        }
         return
     }
     if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !(index(seg, "HOME=") || index(seg, "HOME+="))) return
@@ -3097,7 +3101,8 @@ function cd_home_arg(home,   h) {
 #      command runs after it.
 #   2: path does not exist now. The cd fails and stays put -- unless an
 #      earlier command of the same line creates it -- so the cwd is UNKNOWN.
-#   0: path is a directory (or relative, which this scan does not judge).
+#   0: path is an enterable directory (or relative, which this scan does not judge).
+#      A directory without the search bit is 2: the bash cd fails, but permissions are runtime state.
 # $HOME is runtime state, so unlike an explicit cd operand it is never
 # followed without proof that it is a directory. The path is passed to
 # test(1) single-quoted with embedded single quotes closed and escaped.
@@ -3111,7 +3116,10 @@ function bare_cd_fails(path,   q, sq, k, rest) {
         rest = substr(rest, k + 1)
     }
     q = sq q rest sq
-    if (system("test -d " q) == 0) return 0
+    if (system("test -d " q " && test -x " q) == 0) return 0
+    # A directory bash cannot enter (no search bit: /root, mode 000) fails
+    # the cd too, but the permission is runtime state: UNKNOWN, not followed.
+    if (system("test -d " q) == 0) return 2
     return (system("test -e " q) == 0) ? 1 : 2
 }
 # cd_split_redirs(s) -- s with one space put before every UNQUOTED redirection

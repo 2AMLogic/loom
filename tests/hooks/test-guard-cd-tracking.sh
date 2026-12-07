@@ -130,6 +130,22 @@ for spelling in HOME '"HOME"' "'HOME'" '\HOME' 'H""OME'; do
     check_cwd "unset $spelling; cd" "$unknown"
     check_cwd "unset -v $spelling; cd" "$unknown"
 done
+# An operand that cannot be read statically may name HOME, so it is unproven.
+check_cwd 'V=HOME; unset $V; cd' "$unknown"
+check_cwd 'unset `echo HOME`; cd' "$unknown"
+check_cwd 'unset HO*; cd' "$unknown"
+# A directory without the search bit fails the cd too, but permissions are
+# runtime state: UNKNOWN rather than followed (skipped where chmod cannot bite).
+mkdir "$fs/noenter"
+chmod 000 "$fs/noenter"
+if [ ! -x "$fs/noenter" ]; then
+    fixture_home=$fs/noenter
+    check_cwd 'cd' "$unknown"
+    fixture_home=$fx/home
+    check_cwd "HOME=$fs/noenter; cd" "$unknown"
+    check_cwd "HOME=$fs/noenter cd" "$unknown"
+fi
+chmod 755 "$fs/noenter"
 
 printf 'Passed: %d  Failed: %d\n' "$passed" "$failed"
 (( failed == 0 ))
