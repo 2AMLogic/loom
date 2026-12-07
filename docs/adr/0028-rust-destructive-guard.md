@@ -161,12 +161,14 @@ they fall under §2.
 
 Every decision carries a **parse status**: `understood`, or the class below.
 For each class the guard records a verdict record (§5) and allows, unless a
-rule has been promoted on evidence for that class. A rule matched on facts the
-parser did resolve keeps its ported verdict.
+rule has been promoted on evidence for that class. During shadow mode the Bash
+guard stays the enforcer: a rule in the Rust guard, ported or new, records the
+verdict it *would* have given on the facts the parser resolved, and enforces
+nothing until it is promoted (§5).
 
 | Class | Example | Tier: catastrophic | Write confinement | Primary-checkout mutation | rm / force-op / stash scope |
 |---|---|---|---|---|---|
-| Top-level parse error | `select` loop, unterminated quote | judge the complete commands before the error (bash runs those, then stops), log the rest, allow | same | same | same |
+| Top-level parse error | `select` loop, unterminated quote | log, allow. Whether bash runs the input is a separate question: a true syntax error stops it, but valid bash that brush rejects (`select`, unterminated heredoc) may still run to the end. The guard does not rely on either | same | same | same |
 | Nested parse error (`$( )`, backticks, heredoc fed to a shell) | `$(case a in a) …)` | log, allow; outer command judged normally | same | same | same |
 | `eval` / `source` / `bash -c` of a computed string | `eval "$X"` | log, allow | log, allow | log, allow | log, allow |
 | Unresolved variable or substitution in a target | `cat > "$OUT/f"` | log, allow | log, allow | log, allow | log, allow |
@@ -191,9 +193,16 @@ From `defaults/hooks/guard-destructive-generic.sh` (lines 72, 83–95, 241,
   `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"|"ask","permissionDecisionReason":"…"}}`,
   exit 0. `hookEventName` is required (#3550: without it Claude Code discards
   the decision). The reason carries the rule's toggle hint, as `toggle_hint_for_tag` adds today.
-- **Never fail the call**: any internal error is logged and is an allow with
-  exit 0 (the bash guard's `ERR` trap), because a non-zero exit becomes a
-  "PreToolUse:Bash hook error" that the harness retries.
+- **Never fail the call**: the bash guard has two internal-failure paths, and
+  neither exits non-zero, because a non-zero exit becomes a "PreToolUse:Bash
+  hook error" that the harness retries. An unexpected error trips the `ERR`
+  trap (line 241), which logs and allows with exit 0. A failed analysis pass
+  (an awk masker that exits without output) is recorded and, at the end of the
+  hook, becomes a `masker-failed` **deny** with exit 0 (#16331, lines
+  16419–16426). The Rust guard keeps the distinction: an internal analysis
+  failure is not the same as valid syntax the parser does not support. The
+  latter is a §2 class (log, allow); what the former does is decided in the
+  slice that writes the guard.
 - **Configuration**: the same `guards.*` keys in `.loom/config.json` and the
   same `LOOM_*` environment overrides, with the same precedence.
 - **Tiers**: catastrophic (deny), write confinement, primary-checkout mutation,
@@ -244,14 +253,19 @@ and allows with a non-`understood` parse status:
   `construct_class` (the node kind that was not resolved), `harness`, `role`,
   `repo`, `step_id`, `command_sha256`, `parse_us`.
 - **Never** the raw command, a path or an argument: commands can carry secrets.
-- **Transport**: the hook appends the record to the execution's trace journal
-  (`LOOM_TRACE_CONTEXT_FILE`), as `cargo_target_guard` already does for
-  `guard.cargo_target_dir.denied`; the daemon drains it to OTLP. Inside a
-  session container the journal is relayed by the host, the pattern of the
-  pick-journal relay (#17102). No CLI emitter.
-- **Every rule starts log-only**, except rules ported from the bash guard,
-  which keep their verdict on understood facts until shadow mode (slice 4)
-  shows their would-block rate.
+- **Transport**: the hook appends the record through the trace journal API,
+  `Journal::for_context(&file).append_completed(span)`, as `cargo_target_guard`
+  does for `guard.cargo_target_dir.denied`. `LOOM_TRACE_CONTEXT_FILE` names a
+  JSON context document, not the journal: the journal is the sibling `.jsonl`
+  that `for_context` derives, and appending a verdict to the document itself
+  would break later context reads. The daemon drains the journal to OTLP.
+  Relaying it out of a session container is work for the transport slice;
+  #17102 copies the pick journal specifically. No CLI emitter.
+- **Every rule starts in shadow mode, ported rules included.** The Bash guard
+  keeps enforcing. The Rust guard records what each rule would have decided
+  (`enforced` false). A rule is enforced only after its recorded samples have
+  been reviewed (slice 4 shows the would-block rate), per the evidence the
+  addendum on #17177 requires.
 
 Named here, specified later: the workaround signal (addendum item 2) and the
 weekly per-rule review query (addendum item 4) are follow-up slices after
