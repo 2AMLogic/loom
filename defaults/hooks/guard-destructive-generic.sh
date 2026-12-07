@@ -11945,7 +11945,18 @@ function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, ru
     DQ = sprintf("%c", 34)    # double quote
     P[1] = tok
     Q[1] = mt
-    if (length(mt) < 2 || index(mt, "<") == 0 || index(mt, "`") > 0) return 1
+    if (index(mt, "`") > 0) return 1
+    # A parameter expansion can span tokens: bash splits on whitespace only
+    # AFTER expansion, but the scanner splits the raw text first, so
+    # `${v:-a b<c>d}` reaches here as `${v:-a` and `b<c>d}`. gl_depth is the
+    # `${` nesting still open at the end of the previous token of this segment
+    # (reset per segment by the caller); this token is lexed as the rest of
+    # that expansion, so its `<` / `>` stay pattern / default bytes. A token
+    # with no `<` is still walked when it opens or continues an expansion,
+    # to keep the count (#16876 review).
+    depth = gl_depth + 0
+    gl_depth = 0
+    if (depth == 0 && (length(mt) < 2 || (index(mt, "<") == 0 && index(mt, "${") == 0))) return 1
     n = split(mt, C, "")    # C[i] is character i of mt (#16267, linear walk on one-true-awk)
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     esc = 0      # the previous byte was an unescaped backslash (mode 0/2 only)
@@ -11975,18 +11986,19 @@ function glued_stdin_lex(tok, mt, P, Q,   n, i, c, mode, esc, first, k, from, ru
         }
         if (c == SQ) { mode = 1; run = 0; continue }
         if (c == DQ) { mode = 2; run = 0; continue }
-        if (c == "$" && i < n && C[i + 1] == "{") {
+        if (depth > 0 || (c == "$" && i < n && C[i + 1] == "{")) {
             # A parameter expansion (`${v#<p>}`, `${v%>x}`, `${v:-<d>}`) is
             # ONE word part: the `<` / `>` inside it is a pattern or default
             # byte, never a redirection, so skip to the matching `}` (nesting
-            # counted, a backslash-escaped brace ignored). An unterminated
-            # `${` runs to the end of the token and splits nothing.
-            depth = 0
+            # counted, a backslash-escaped brace ignored). An expansion still
+            # open at the end of the token continues into the next token of
+            # the segment (gl_depth) and splits nothing here.
             for (; i <= n; i++) {
                 if (C[i] == "\\") { i++; continue }
                 if (C[i] == "{") depth++
                 else if (C[i] == "}" && --depth == 0) break
             }
+            if (i > n) gl_depth = depth
             run = 0
             continue
         }
@@ -12501,6 +12513,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 delete _rl_t
                 delete _rl_m
                 delete _rl_s
+                gl_depth = 0
                 for (j = 1; j <= m; j++) {
                     _rl_p[1] = toks[j]
                     _rl_q[1] = mtoks[j]

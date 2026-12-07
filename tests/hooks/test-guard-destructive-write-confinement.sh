@@ -2662,6 +2662,22 @@ assert_allow "write-confinement (#16876): mkdir in /tmp with a \${v#<p>} pattern
 assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout with '< /dev/null' glued after a \${v} expansion still denies naming the destination" \
     "cp /tmp/a $_16876_MAIN/p.sh\${x}< /dev/null" "defaults/hooks/p\\.sh" "$WT_LINKED_DIR"
 
+# An expansion whose body holds whitespace spans two scanner tokens: the
+# second must still be lexed as the rest of the expansion (review of #16927).
+assert_allow "write-confinement (#16876): printf with a whitespace-bearing \${v:-a b<c>d} default allows" \
+    "printf \"%s\\\\n\" \${value:-prefix suffix<mid>end}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): printf with a whitespace-bearing \${v#a b<c>d} pattern allows" \
+    "printf \"%s\\\\n\" \${value#prefix suffix<mid>end}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): printf with a three-token \${v:-a b c<d>e} default allows" \
+    "printf \"%s\\\\n\" \${value:-a b c<d>e}" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16876): printf with a nested whitespace-bearing \${v:-\${w:-a b}<c>} default allows" \
+    "printf \"%s\\\\n\" \${value:-\${w:-a b}<c>d}" "$WT_LINKED_DIR"
+# The carried expansion closes at its brace: a real operator after it still splits.
+assert_deny_reason_matches "write-confinement (#16876): cp into the main checkout after a closed whitespace-bearing \${v:-a b} expansion with '< /dev/null' still denies naming the destination" \
+    "cp \${value:-a b} $_16876_MAIN/p.sh< /dev/null" "defaults/hooks/p\\.sh" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16876): the expansion state does not leak into the next segment (cp ... < /dev/null after ';')" \
+    "printf x \${value:-a b}; cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "defaults/hooks/p\\.sh" "$WT_LINKED_DIR"
+
 # --- the category toggle still switches the whole check off ---
 assert_allow_env "write-confinement (#16876): LOOM_GUARD_WORKTREE_ISOLATION=0 -> cp into the main checkout with '< /dev/null' glued to the destination allows" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a $_16876_MAIN/p.sh< /dev/null" "$WT_LINKED_DIR"
