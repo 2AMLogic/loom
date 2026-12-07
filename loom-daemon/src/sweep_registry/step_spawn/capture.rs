@@ -16,7 +16,11 @@
 //! (`targeted-role-invocation.md`, #11868), read from the step's log after
 //! its own dispatch header. The class rides the record's detail and the end
 //! log line; the outcome ledger (#11900) consumes it from
-//! [`read_outcome_line`]. The line is advisory: the ledger decides with the
+//! [`read_outcome_line`]. A text that carries the prefix but is not the
+//! step's line is refused for one named check ([`OutcomeLineReject`], #16938):
+//! [`outcome_line_verdict`] is the single test both the step's own read and
+//! the trace's record of a refused line go through, so they cannot disagree.
+//! The line is advisory: the ledger decides with the
 //! forge post-state, which this module does not read: the end queues the
 //! step ([`super::ended`]) and the work finder's step tick reads the
 //! post-state with the lock released (`step_dispatch::step_end`, #11909),
@@ -29,7 +33,7 @@ use crate::ram_peaks::ScopeMemory;
 use crate::role_runner::RoleTickOutcome;
 use crate::telemetry::trace::TraceContext;
 
-use super::ended::ProviderRefusal;
+use super::ended::{PrRecovery, ProviderRefusal};
 
 /// The four outcome classes of a targeted step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +96,31 @@ fn bound_reason(reason: &str) -> &str {
     }
 }
 
+/// The outcome-line fields of the text after [`OUTCOME_PREFIX`]: the parser's
+/// own checks in its own order, naming the first one a refused line fails
+/// (#16938), so a reader that says why a line was refused and the parser that
+/// refused it cannot disagree. Pure.
+fn outcome_line_fields(rest: &str) -> Result<StepOutcomeLine, OutcomeLineReject> {
+    let field = |key: &str| {
+        rest.split_whitespace()
+            .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+            .map(crate::step_dispatch::outcome_ledger::token_value)
+    };
+    let role = field("role").ok_or(OutcomeLineReject::Role)?;
+    let target = field("target").ok_or(OutcomeLineReject::TargetMissing)?;
+    let target = target
+        .parse()
+        .map_err(|_| OutcomeLineReject::TargetNotNumber)?;
+    let class = field("class").ok_or(OutcomeLineReject::Class)?;
+    let class = StepOutcomeClass::parse(class).ok_or(OutcomeLineReject::Class)?;
+    Ok(StepOutcomeLine {
+        role: role.to_string(),
+        target,
+        class,
+        reason: bound_reason(&field("reason").unwrap_or("").replace('-', "_")).to_string(),
+    })
+}
+
 /// Parse one outcome line. The prompt's own template
 /// (`class=<verdict|noop|refused|failed>`) is not one. The prefix may sit
 /// anywhere in the line — bare, backticked, or inside a JSON text event
@@ -100,17 +129,67 @@ fn bound_reason(reason: &str) -> &str {
 /// end the value instead of riding in it. Pure.
 #[must_use]
 pub fn parse_outcome_line(line: &str) -> Option<StepOutcomeLine> {
-    let rest = &line[line.find(OUTCOME_PREFIX)? + OUTCOME_PREFIX.len()..];
-    let field = |key: &str| {
-        rest.split_whitespace()
-            .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
-            .map(crate::step_dispatch::outcome_ledger::token_value)
-    };
-    Some(StepOutcomeLine {
-        role: field("role")?.to_string(),
-        target: field("target")?.parse().ok()?,
-        class: StepOutcomeClass::parse(field("class")?)?,
-        reason: bound_reason(&field("reason").unwrap_or("").replace('-', "_")).to_string(),
+    let at = line.find(OUTCOME_PREFIX)?;
+    outcome_line_fields(&line[at + OUTCOME_PREFIX.len()..]).ok()
+}
+
+/// Why a text carrying `LOOM_STEP_OUTCOME ` is not the outcome line of the
+/// step it was read for (#16938): the first check it failed. A closed
+/// vocabulary, small enough to `GROUP BY`, and the only thing recorded about a
+/// refused line — never the line's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeLineReject {
+    /// It names no `role`, or one other than the step's.
+    Role,
+    /// It carries no `target`.
+    TargetMissing,
+    /// Its `target` is not a number (`target=none`).
+    TargetNotNumber,
+    /// Its `target` is another item's than the step's.
+    TargetMismatch,
+    /// It carries no `class`, or one outside the four classes.
+    Class,
+}
+
+impl OutcomeLineReject {
+    /// The wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Role => "role",
+            Self::TargetMissing => "target_missing",
+            Self::TargetNotNumber => "target_not_number",
+            Self::TargetMismatch => "target_mismatch",
+            Self::Class => "class",
+        }
+    }
+}
+
+/// What one text carrying `LOOM_STEP_OUTCOME ` is to the `(role, item)` step
+/// it was read for (#16938).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutcomeLineVerdict {
+    /// The step's outcome line: every parser check passed, for this role
+    /// and this item.
+    Accepted(StepOutcomeLine),
+    /// The parser refused it; [`OutcomeLineReject`] says which check it
+    /// failed, the role and target match included.
+    Rejected(OutcomeLineReject),
+}
+
+/// [`parse_outcome_line`]'s checks and [`read_outcome_line`]'s role and
+/// target match on one text, saying which check a refused text failed. `None`
+/// for a text that carries no `LOOM_STEP_OUTCOME ` prefix at all. Pure.
+#[must_use]
+pub fn outcome_line_verdict(text: &str, role: &str, item: u32) -> Option<OutcomeLineVerdict> {
+    let at = text.find(OUTCOME_PREFIX)?;
+    Some(match outcome_line_fields(&text[at + OUTCOME_PREFIX.len()..]) {
+        Ok(line) if line.role != role => OutcomeLineVerdict::Rejected(OutcomeLineReject::Role),
+        Ok(line) if line.target != item => {
+            OutcomeLineVerdict::Rejected(OutcomeLineReject::TargetMismatch)
+        }
+        Ok(line) => OutcomeLineVerdict::Accepted(line),
+        Err(reject) => OutcomeLineVerdict::Rejected(reject),
     })
 }
 
@@ -133,7 +212,10 @@ pub fn read_outcome_line(
         _ => return None,
     };
     section.lines().rev().find_map(|line| {
-        parse_outcome_line(line).filter(|l| l.role == role.role_name() && l.target == item)
+        match outcome_line_verdict(line, role.role_name(), item) {
+            Some(OutcomeLineVerdict::Accepted(line)) => Some(line),
+            _ => None,
+        }
     })
 }
 
@@ -535,6 +617,31 @@ pub(crate) fn no_outcome_line_with_pr(failure: RoleFailure) -> RoleFailure {
     }
 }
 
+/// #17036: the failure of a Builder step whose pushed, PR-less branch its
+/// claim release tried to put in a PR. A PR the daemon opened is the step's
+/// result whatever the session wrote (`lifecycle::step::PR_RECOVERED`); a
+/// recovery that was refused only renames the no-PR classes the end already
+/// gave the exit (`lifecycle::step::NO_PR_PUSHED_BRANCH`) — a cause on
+/// record that says more, a provider refusal or the session's own `failed`,
+/// stays. The exit code rides along. Pure.
+#[must_use]
+pub(crate) fn recovered_pr_failure(failure: RoleFailure, recovery: PrRecovery) -> RoleFailure {
+    use crate::observability::lifecycle::step;
+    let code = failure.exit_code();
+    match recovery {
+        PrRecovery::Opened(_) => recovery.step_site().failure(code),
+        PrRecovery::Refused
+            if matches!(
+                failure.class(),
+                c if c == step::NO_PR.class || c == step::NO_OUTCOME_LINE.class
+            ) =>
+        {
+            recovery.step_site().failure(code)
+        }
+        PrRecovery::Refused => failure,
+    }
+}
+
 /// The closed-vocabulary failure behind a failed [`tick_outcome`] (#12480):
 /// `Some` exactly when `tick_outcome` is a `Failure`, one class per branch.
 /// The exit code rides `exit_code`, never the class. A step whose provider
@@ -726,6 +833,9 @@ impl SweepRegistry {
             .launch_rejections
             .remove(sweep_id)
             .and_then(crate::worker_spawn::rejection::Receiver::reason);
+        // #17036: what the claim release did with a Builder's pushed, PR-less
+        // branch. Taken here, so the step's every record reads one answer.
+        let recovery = self.builder_pr_recoveries.remove(sweep_id);
         let info = self.entries.get(sweep_id);
         let log_path =
             info.map_or_else(|| self.compute_step_log_path(item, role), |i| i.log_path.clone());
@@ -841,7 +951,7 @@ impl SweepRegistry {
             ran_for,
             fast_fail_window(self.quarantine_config.insta_crash_secs),
         );
-        let release_class = fast_fail_release_class(
+        let mut release_class = fast_fail_release_class(
             role,
             release_class,
             line.as_ref().map(|l| l.reason.as_str()),
@@ -851,13 +961,20 @@ impl SweepRegistry {
         // #16722: the outcome line's reason (or its section's fold), which
         // decides whether a no-progress release sends the claim's inputs. A
         // seat or provider refusal has its own token and sends none.
-        let release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
+        let mut release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
             None
         } else {
             line.as_ref()
                 .map(|l| l.reason.as_str())
                 .or_else(|| unlined.as_ref().map(|o| o.outcome.reason.as_str()))
         };
+        // #17036: a PR the daemon opened from the session's pushed branch is
+        // the step's verdict, so the captain reads progress (#12450), never a
+        // no-progress release for an item that moved.
+        if let Some((class, reason)) = recovery.and_then(PrRecovery::release_outcome) {
+            release_class = class;
+            release_reason = Some(reason);
+        }
         crate::fleet_dispatch::worker::release(sweep_id, release_class, release_reason);
         if !self.config.skip_label_flip {
             let reason = seat_busy.or(never_started).unwrap_or(match end {
@@ -903,6 +1020,7 @@ impl SweepRegistry {
                         runtime: info
                             .map(|i| i.runtime.clone())
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
+                        pr_recovery: recovery,
                     },
                 },
             );
@@ -911,16 +1029,22 @@ impl SweepRegistry {
         // #13521: so does a clean-exit Builder step that wrote no line, to
         // tell "PR opened, no line" from "no PR, no line". An unreadable PR
         // stays unknown, so that case keeps the `no-outcome-line` class.
-        let pr_number = (role == StepRole::Builder
-            && match line.as_ref() {
-                Some(l) => l.class == StepOutcomeClass::Verdict,
-                None => matches!(end, StepEnd::Exited(Some(0))),
-            })
-        .then(|| self.builder_pr(item))
-        .flatten();
+        // #17036: a PR the claim release opened is known without a read.
+        let pr_number = recovery.and_then(PrRecovery::opened_pr).or_else(|| {
+            (role == StepRole::Builder
+                && match line.as_ref() {
+                    Some(l) => l.class == StepOutcomeClass::Verdict,
+                    None => matches!(end, StepEnd::Exited(Some(0))),
+                })
+            .then(|| self.builder_pr(item))
+            .flatten()
+        });
         let mut failure = step_failure(role, end, line.as_ref(), provider_refusal);
         if pr_number.is_some() {
             failure = failure.map(no_outcome_line_with_pr);
+        }
+        if let Some(recovery) = recovery {
+            failure = failure.map(|f| recovered_pr_failure(f, recovery));
         }
         // #16273: a death at the scope's memory ceiling is `memory-ceiling`
         // on both vocabularies — `role_tick.outcome` here and the `loom.sweep`

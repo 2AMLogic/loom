@@ -310,10 +310,25 @@ fn project_merge(e: &Evidence) -> Option<Projection> {
         },
         Some("not-eligible") => projection("refused", "not_eligible", set),
         Some("failed") => projection("failed", "failed", set),
-        _ if e.step_path => projection("failed", "unclassified", set),
+        _ if e.step_path => Projection {
+            detail: Some(unclassified_detail(outcome)),
+            ..projection("failed", "unclassified", set)
+        },
         _ => return None,
     };
     Some(p)
+}
+
+/// Why the merge gate's catch-all was reached (#17195), for the record's
+/// `detail`: the step log carries no `CHAMPION-STEP` line for the item (and
+/// no released lease names an outcome); the line carries no `outcome=`; or
+/// its word is one no row above matches, kept in token characters only.
+fn unclassified_detail(outcome: Option<&str>) -> String {
+    match outcome {
+        None => "no_step_line".to_string(),
+        Some("") => "missing_outcome".to_string(),
+        Some(word) => format!("unknown_outcome:{}", sanitize_detail(word)),
+    }
 }
 
 fn project_promotion(e: &Evidence) -> Option<Projection> {

@@ -1990,9 +1990,9 @@ It asks when **both** hold:
 
 It sees through `bash -c`, `eval`, wrappers (`sudo`, `timeout`, `env`, …), `$( … )` and heredocs fed to a local shell. `ssh host 'git status'`, a read-only script, and any host off the roster (a dev VM) are unaffected; prose in a `--body` / `-m` value is never an invocation, because the classifier's lexer is quote-aware.
 
-The ask text states the approval rule — `continue`, `go on` and silence are **not** approval; only an explicit yes to the specific action counts — and names the **break-glass record** to write if approved (FLEET.md §"Changing the fleet"): `break-glass/<YYYY-MM-DD>-<host>.md` in the fleet store repo (named from the fleet-sync status when known). The same text is returned as `additionalContext`, so the session still sees the reminder after the operator approves.
+The ask text states the approval rule — `continue`, `go on` and silence are **not** approval; only an explicit yes to the specific action counts — and names the **break-glass record** to leave if approved (#11568): a pull request on the fleet store that adds `break-glass/<YYYY-MM-DD>-<host>.md`, saying what ran, on which hosts, why, and who approved it. It is a PR, never a direct write: a store run the Loom way is read-only from a host (every edit lands as a branch + PR, see `fleet_store::propose`) and refuses a push to its default branch, so an instruction to write a file "in" the store could not be followed and the record of an approved change would be lost. The store it names is the one this host is configured to read — `LOOM_FLEET_REPO`, else config key `fleet.repo`, through the same lookup the sync pass uses (`fleet_store::resolve_location`) over the config tiers of the workspace enclosing the command's directory. A `~/.loom/fleet-sync-status.json` snapshot is never passed off as that store: nothing rewrites the file once the daemon stops, so it goes on naming a store that was renamed or replaced. With nothing configured the ask says so — a snapshot is then cited only as *last synced from*, and with neither it names no store; a configured value that is not a usable `OWNER/REPO` is reported as unusable rather than named. The same text is returned as `additionalContext`, so the session still sees the reminder after the operator approves.
 
-Parsing, script reading, the roster and the toggle read live in `loom-daemon guards remote-exec --for-command <cmd> --cwd <dir>` (`loom-daemon/src/remote_fleet_exec/`); the hook passes the raw command, asks on exit 1 plus the `ASK [remote-fleet-exec]` prefix, and runs last so every deny above it wins. A fork-free prefilter (`ssh`/`scp`/`rsync`/`ssm`) keeps the daemon off every other command; a `loom-daemon` without the verb leaves the rule inert. `LOOM_GUARD_TAILSCALE_STATUS_FILE` replaces the `tailscale status --json` call with a file (a test seam; an empty file means no peers).
+Parsing, script reading, the roster, the toggle and the store lookup live in `loom-daemon guards remote-exec --for-command <cmd> --cwd <dir>` (`loom-daemon/src/remote_fleet_exec/`); the hook passes the raw command, asks on exit 1 plus the `ASK [remote-fleet-exec]` prefix, and runs last so every deny above it wins. A fork-free prefilter (`ssh`/`scp`/`rsync`/`ssm`) keeps the daemon off every other command; a `loom-daemon` without the verb leaves the rule inert. `LOOM_GUARD_TAILSCALE_STATUS_FILE` replaces the `tailscale status --json` call with a file (a test seam; an empty file means no peers).
 
 The category is **on by default** and sits **above** the ungated floor — a repo may opt out:
 
@@ -3090,6 +3090,17 @@ LOOM_GUARD_DECISION_LOG=1 claude -p "/loom:builder" --dangerously-skip-permissio
 # Force off for one command even when the repo opts in
 LOOM_GUARD_DECISION_LOG=0 <command>
 ```
+
+### Verdict telemetry (`guard.verdict`, epic #17177)
+
+Separate from the opt-in decision log above, **every** deny and ask from `guard-destructive-generic.sh` becomes one `guard.verdict` instant span whenever the session runs inside a traced execution (`LOOM_TRACE_CONTEXT_FILE` and `LOOM_TRACEPARENT` set, as for every dispatched step). The hook pipes the command on stdin to `loom-daemon guards verdict --verdict <ask|deny> --rule <tag>`, which appends the span to the execution's trace journal; the daemon drains it to its OTLP exporters, the same route as `guard.cargo_target_dir.denied`. It carries:
+
+- `loom.guard.verdict` (`ask`, `deny`) and `loom.guard.category`, the rule family from the tag prefix (`catastrophic`, `write-confinement`, `primary-checkout-mutation`, `rm-scope`, `force-op`, `stash-scope`, `ask`, `cloud`, `reversible-gh`, `sql`, `lifecycle`, `gh-body-literal`, `cargo-clean`, `git-read-tree`, `masker-failed`, `untagged`, `other`);
+- `loom.guard.rule`, the stable rule tag: kept verbatim when it is a plain token (`stash-scope:main-checkout`), else its leading word plus `h` and a 12-hex sha256 of the suffix (`ask:printenv:h…`, `catastrophic:h…` for a regex pattern), so no command-derived text survives;
+- `loom.guard.command_sha`, the first 12 hex digits of the command's sha256, to group repeats;
+- `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` from the environment when set.
+
+It never carries the command, a path from it, or the reason text. Outside a traced execution the hook spawns nothing. Every failure (no binary, unwritable journal) is silent, and the verdict is decided before the call, so telemetry can never change it. Allows are not recorded.
 
 ### Autonomous Guard Defaults + Standing Per-Trigger Review Policy (#3898)
 

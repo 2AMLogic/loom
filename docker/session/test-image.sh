@@ -604,11 +604,42 @@ await() {
     return 1
 }
 
+# left TEXT...: the prompt showing TEXT was just answered with Enter; returns
+# once the pane no longer shows it. The TUI discards an Enter that lands
+# within a few ms of the prompt's first frame — it is not queued, so the pane
+# then stays on that prompt for good (#17065) — so Enter is sent again while
+# the prompt is still on screen. Each Enter gets a few seconds to take effect
+# before the next one goes out: a repeat that arrived after the TUI had moved
+# on would answer the NEXT prompt with its preselected option. Bounded like
+# await, and dumps the pane on timeout the same way.
+left() {
+    local want i shown pane
+    for i in $(seq 1 60); do
+        sleep 1
+        pane="$(tmux capture-pane -p -t trust 2>/dev/null)"
+        shown=0
+        for want in "$@"; do
+            case "$pane" in *"$want"*) shown=1 ;; esac
+        done
+        if [ "$shown" -eq 0 ]; then
+            return 0
+        fi
+        if [ $((i % 3)) -eq 0 ]; then
+            tmux send-keys -t trust Enter
+        fi
+    done
+    echo "TRUST_TIMEOUT still on: $*"
+    tmux capture-pane -p -t trust 2>/dev/null
+    return 1
+}
+
 tmux new-session -d -s trust -x 200 -y 50 "bash /opt/loom-engine-tui.sh" || exit 92
 # The folder-trust prompt — option 1 is preselected. Codex <= 0.149 asks "Do you
 # trust the contents of this directory?"; 0.160 asks "Trust this folder?".
-await "trust the contents of this directory" "Trust this folder?" || exit 93
+folder_prompt=("trust the contents of this directory" "Trust this folder?")
+await "${folder_prompt[@]}" || exit 93
 tmux send-keys -t trust Enter
+left "${folder_prompt[@]}" || exit 94
 # "Hooks can run outside the sandbox after you trust them." — 2 = trust all,
 # 3 = continue without trusting.
 await "Hooks can run outside the sandbox" || exit 94
