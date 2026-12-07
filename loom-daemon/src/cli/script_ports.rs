@@ -718,8 +718,10 @@ pub(crate) enum MergePrCommand {
 
     /// Refuse a plain merge whose head has a required context that concluded
     /// red (#10688); hold (exit 3) on a missing/pending one.
-    /// `--allow-red-required <ctx>` overrides named contexts with an audit
-    /// comment. Exit 0 = clean/bypassed, 1 = refuse, 2 = forge unreadable.
+    /// `--allow-red-required <ctx>` overrides named red contexts and
+    /// `--allow-missing-required <ctx>` (#17273) overrides named missing/pending
+    /// contexts, each with an audit comment. Exit 0 = clean/bypassed, 1 = refuse,
+    /// 2 = forge unreadable.
     RequiredChecks(super::merge_pr_required_checks::RequiredChecksArgs),
 
     /// The pre-merge `loom:pr` review-signal guard (#7419): refuse a merge
@@ -761,6 +763,11 @@ pub(crate) enum MergePrCommand {
     /// nothing (#9686) — the read-only replay surface: groups, chain edges,
     /// and what the sequencing pass would apply this tick.
     SequencePlan(super::merge_pr_sequence::SequencePlanArgs),
+
+    /// List, as JSON, the aged bare `loom:sequenced` holds that outlived
+    /// their subject (#17035) — what Champion's operator digest renders.
+    /// Read-only; exit 1 when the open-PR listing fails.
+    AgedHolds(super::merge_pr_sequence::AgedHoldsArgs),
 
     /// Prepare a combined candidate PR from an eligible group of component
     /// PRs (#9688, contract ADR-0023): verify eligibility fresh, construct
@@ -1029,6 +1036,7 @@ impl MergePrCommand {
             MergePrCommand::HoldState(args) => args.run(),
             MergePrCommand::SequenceEval(args) => args.run(),
             MergePrCommand::SequencePlan(args) => args.run(),
+            MergePrCommand::AgedHolds(args) => args.run(),
             MergePrCommand::ConsolidatePrepare(args) => args.run(),
             MergePrCommand::ConsolidateAbort(args) => args.run(),
             MergePrCommand::ConsolidateReconcile(args) => args.run(),

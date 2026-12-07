@@ -25,7 +25,7 @@ pub(crate) mod opencode_version;
 mod phase_run;
 mod profile_check;
 pub(crate) mod profiles;
-mod prompt;
+pub(crate) mod prompt;
 pub(crate) mod rejection;
 pub mod sccache_server;
 

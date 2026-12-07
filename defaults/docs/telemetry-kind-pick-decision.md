@@ -341,7 +341,11 @@ pins that; a busy tick is now tens of chunks). Known limit: the scalar header
 repeats on every chunk and a lone oversized entry goes out whole, so a single
 entry (or a `weight_overflow[]` list) larger than the cap would still exceed
 it; `item_draw.{repos[], closures[], excluded[]}` are chunked in order so
-hundreds of repos stay inside `CHUNK_BYTES`. The compact
+hundreds of repos stay inside `CHUNK_BYTES`. Measured on `loom-crew-6`
+(2026-12-07, #13538): one 695-candidate tick with a 95-repo header was 2,106
+records and 133 MB while those lists repeated, more than the 2,000-record
+export queue holds; chunked, that tick is 28 chunks
+(`a_measured_fleet_tick_packs_into_tens_of_chunks_within_the_cap`). The compact
 `[repo_idx, number, reason_code]` encoding remains the fallback if volume
 proves unacceptable.
 

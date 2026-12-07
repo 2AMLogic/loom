@@ -10,11 +10,10 @@
 //! This module owns that registry: a small JSON file at
 //! `~/.loom/workspaces.json` listing the managed repo roots (each with optional
 //! per-repo config overrides). It is the persistence + mutation surface consumed
-//! by both the `loom-daemon workspace add|remove|list` CLI and the
-//! `RegisterWorkspace` / `DeregisterWorkspace` / `ListWorkspaces` IPC requests.
-//! Because both surfaces read and write the same file, and downstream loops
-//! (the work-finder, epic supervisor) can re-read it each tick, registry edits
-//! are **hot-applied** without a daemon restart.
+//! by the `loom-daemon workspace add|remove|list` CLI. Because the daemon's
+//! downstream loops (the work-finder, epic supervisor) re-read the same file
+//! each tick, registry edits are **hot-applied** without a daemon restart. The
+//! daemon's IPC socket carries no workspace-registry request (#16643).
 //!
 //! ## Scope (phase 1)
 //!
