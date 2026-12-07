@@ -147,8 +147,9 @@ struct BashArgs {
     )]
     bash_rule: String,
 
-    /// Hard deadline for the whole process, in milliseconds.
-    #[arg(long, default_value_t = DEFAULT_DEADLINE_MS)]
+    /// Hard deadline for the whole process, in milliseconds. The env var is a
+    /// seam for tests on loaded machines, where a debug build can need more.
+    #[arg(long, env = "LOOM_GUARD_SHADOW_DEADLINE_MS", default_value_t = DEFAULT_DEADLINE_MS)]
     deadline_ms: u64,
 }
 

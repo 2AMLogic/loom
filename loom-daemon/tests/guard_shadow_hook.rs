@@ -62,6 +62,9 @@ impl Fixture {
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
             .env("LOOM_GUARD_DECISION_LOG", "0")
             .env("LOOM_ROLE", "builder")
+            // A debug build on a loaded machine can pass the 50 ms default
+            // before it records; the deadline test sets its own.
+            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", "10000")
             .env("LOOM_RUNTIME", "claude")
             .env("LOOM_SWEEP_ID", "step-builder-17177-1")
             .env_remove("LOOM_TRACEPARENT")
