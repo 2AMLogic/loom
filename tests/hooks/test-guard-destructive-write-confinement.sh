@@ -3454,6 +3454,205 @@ assert_allow "write-confinement (#17077 control): a process substitution '<(..)'
 assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
+# --- #17287: a cd inside a case arm was invisible to the cwd tracker ---
+# qsplit() cuts on `;`, `&`, `|` and newlines, so the first command of a case
+# arm either shares its segment with the header (`case a in a) cd MAIN; echo
+# > f`) or opens a segment behind its label (`a) cd MAIN`: after `;;`, after a
+# `|` inside the pattern, or on its own line). The command word of such a
+# segment is `case`, `in` or the label `a)`, never `cd`, so the shared
+# recognizer (_CDWORD_AWK) answered "not a directory change": the cwd stayed
+# the hook cwd (the worktree) and a later relative write was ALLOWED although
+# bash had left for the main checkout -- the #4178 escape with no pipeline,
+# group or subshell anywhere in sight.
+#
+# An arm runs only when its pattern matches, so its cd cannot be followed.
+# Like a cd behind if/then/do/`!`/time it now leaves the cwd UNKNOWN, and
+# every relative write after it fails closed.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree (WT_LINKED_DIR) and P is its main checkout (WT_REPO_LINKED).
+# Probed with bash 5.2.21, every row below that expects a deny really writes
+# its target under P unless the description says otherwise. On main all of
+# part 1 and part 3 ALLOWED, and the two denies in part 2 came from another
+# route (a subshell or a `cd` segment of its own).
+P17287="$WT_REPO_LINKED"
+_C17287_MAIN_RE=$(printf '%s' "$P17287" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+OUT17287="/tmp/loom-test-$$-17287"
+mkdir -p "$OUT17287"
+
+# 1. The three reproductions of the issue, from the worktree cwd.
+assert_deny "write-confinement (#17287): case a in a) cd MAIN; echo x > rel.txt;; esac denies" \
+    "case a in a) cd \"$P17287\"; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): cat /etc/hostname | case a in a) cd MAIN; echo x > rel.txt;; esac denies" \
+    "cat /etc/hostname | case a in a) cd \"$P17287\"; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): case a in a) cd MAIN; echo x > rel.txt;; esac & denies (a background job)" \
+    "case a in a) cd \"$P17287\"; echo x > rel.txt;; esac &" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17287): case a in a) cd MAIN; echo x > rel.txt;; esac denies with LOOM_WORKTREE_PATH set too" \
+    "case a in a) cd \"$P17287\"; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+# Through the unknown-cwd fallback: the arm is conditional, so its cd is not
+# followed, exactly like `if true; then cd MAIN; echo x > rel.txt; fi`.
+assert_deny_reason_matches "write-confinement (#17287): the case-arm cd leaves the cwd unknown -- the deny names the unknown-cwd route" \
+    "case a in a) cd \"$P17287\"; echo x > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+
+# 2. The three controls of the issue keep their verdicts.
+assert_deny "write-confinement (#17287 control): if true; then cd MAIN; echo x > rel.txt; fi still denies" \
+    "if true; then cd \"$P17287\"; echo x > rel.txt; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287 control): { cd MAIN; echo x > rel.txt; } still denies" \
+    "{ cd \"$P17287\"; echo x > rel.txt; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287 control): for i in 1; do cd MAIN; echo x > rel.txt; done still denies" \
+    "for i in 1; do cd \"$P17287\"; echo x > rel.txt; done" "$WT_LINKED_DIR"
+# Already denied: the `cd` is a segment of its own there, so it was tracked.
+assert_deny_reason_matches "write-confinement (#17287 control): an arm label on its own line, the cd on the next -- still denied through the tracked cd" \
+    "case a in
+a)
+cd \"$P17287\" >/dev/null
+echo hi > rel.txt
+;;
+esac" "write to '$_C17287_MAIN_RE/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 3. Every segment shape that hides the arm's cd: same defect, same fix.
+assert_deny "write-confinement (#17287): a later arm -- case a in b) echo hi;; a) cd MAIN; echo x > rel.txt;; esac denies" \
+    "case a in b) echo hi;; a) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): after a ;;& fall-through -- case a in b) echo hi;;& a) cd MAIN; echo x > rel.txt;; esac denies" \
+    "case a in b) echo hi;;& a) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): a pattern alternation -- case a in a|b) cd MAIN; echo x > rel.txt;; esac denies" \
+    "case a in a|b) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): a pattern group -- case a in (a) cd MAIN; echo x > rel.txt;; esac denies" \
+    "case a in (a) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): the default arm -- case a in *) cd MAIN; echo x > rel.txt;; esac denies" \
+    "case a in *) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): the arm command glued to its label -- case a in a)cd MAIN; echo x > rel.txt;; esac denies" \
+    "case a in a)cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): an arm on its own line, the cd on that line denies" \
+    "case a in
+a) cd \"$P17287\" >/dev/null
+echo hi > rel.txt
+;;
+esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): the header and the arm on separate lines deny" \
+    "case a
+in a) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): an unquoted command substitution as the case word -- case \$(git branch --show-current) in *) cd MAIN; echo x > rel.txt;; esac denies" \
+    "case \$(git branch --show-current) in *) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): a quoted ')' in the pattern -- case 'a)' in \"a)\") cd MAIN; echo x > rel.txt;; esac denies" \
+    "case 'a)' in \"a)\") cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): cd MAIN && echo x > rel.txt inside the arm denies" \
+    "case a in a) cd \"$P17287\" >/dev/null && echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): builtin cd inside the arm denies" \
+    "case a in a) builtin cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): command cd inside the arm denies" \
+    "case a in a) command cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): time cd inside the arm denies" \
+    "case a in a) time cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): ! cd inside the arm denies (the negation does not stop the cd)" \
+    "case a in a) ! cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): a brace group inside the arm denies" \
+    "case a in a) { cd \"$P17287\" >/dev/null; echo hi > rel.txt; } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): an if inside the arm denies" \
+    "case a in a) if true; then cd \"$P17287\" >/dev/null; echo hi > rel.txt; fi;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): a nested case inside the arm denies" \
+    "case a in a) case b in b) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): an assignment prefix on the cd inside the arm denies" \
+    "case a in a) X=1 cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17287): a provable disguised cd (c''d) inside the arm denies as unknown-cwd" \
+    "case a in a) c''d \"$P17287\"; echo hi > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+# The cd outlives the case: so does the unknown cwd.
+assert_deny_reason_matches "write-confinement (#17287): case a in a) cd MAIN;; esac; echo x > rel.txt denies as unknown-cwd (bash is in MAIN)" \
+    "case a in a) cd \"$P17287\" >/dev/null;; esac; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# A header that qsplit() cut inside a command substitution: the arm sits in a
+# later segment behind text this scan cannot read, so the cwd is unknown.
+assert_deny_reason_matches "write-confinement (#17287): a separator inside a quoted substitution as the case word -- case \"\$(echo a; echo b)\" in *) cd MAIN; echo x > rel.txt;; esac denies as unknown-cwd" \
+    "case \"\$(echo a; echo b)\" in *) cd \"$P17287\" >/dev/null; echo x > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17287): a separator inside a substitution as the pattern -- case \"\$(echo a; echo b)\" in \$(echo a; echo b)) cd MAIN; echo x > rel.txt;; esac denies as unknown-cwd" \
+    "case \"\$(echo a; echo b)\" in \$(echo a; echo b)) cd \"$P17287\" >/dev/null; echo x > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17287): a separator inside a backtick substitution as the case word denies as unknown-cwd" \
+    "case \`echo a; echo b\` in *) cd \"$P17287\" >/dev/null; echo x > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+
+# Every other write idiom after the arm's cd.
+assert_deny "write-confinement (#17287): case-arm cd + tee denies" \
+    "case a in a) cd \"$P17287\" >/dev/null; echo hi | tee rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): case-arm cd + cp destination denies" \
+    "case a in a) cd \"$P17287\" >/dev/null; cp /etc/hostname rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): case-arm cd + sed -i denies" \
+    "case a in a) cd \"$P17287\" >/dev/null; sed -i s/a/b/ rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): case-arm cd + mkdir denies" \
+    "case a in a) cd \"$P17287\" >/dev/null; mkdir rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): case-arm cd + heredoc redirect denies" \
+    "case a in a) cd \"$P17287\" >/dev/null; cat <<EOF > rel.txt
+hi
+EOF
+;; esac" "$WT_LINKED_DIR"
+
+# 4. Fail closed by design, exactly like `! cd /tmp; echo > f`: the scan
+#    cannot know whether an arm runs, so a cd to a harmless directory inside
+#    an arm leaves the cwd unknown too, and so does an arm bash skips.
+assert_deny_reason_matches "write-confinement (#17287): cd <outside dir>; echo hi > rel.txt inside an arm denies as unknown-cwd though bash writes outside the repo" \
+    "case a in a) cd \"$OUT17287\"; echo hi > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17287): an arm bash skips -- case a in b) cd MAIN;; esac; echo hi > rel.txt denies as unknown-cwd (bash stays in the worktree)" \
+    "case a in b) cd \"$P17287\" >/dev/null;; esac; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# ...and a `|` inside a substitution in the case word cuts the header before
+#    its `in`, which this scan can only read as a header it cannot finish.
+assert_deny_reason_matches "write-confinement (#17287): a | inside a substitution in the case word -- case \$(a | b) in x) echo hi > rel.txt;; esac denies as unknown-cwd though bash runs only the arm" \
+    "case \$(a | b) in x) echo hi > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+# Absolute targets are never judged against the cwd, so they keep their verdict.
+assert_allow "write-confinement (#17287): case-arm cd; echo hi > <worktree>/ok.txt allows (absolute target inside the worktree)" \
+    "case a in a) cd \"$P17287\" >/dev/null; echo hi > $WT_LINKED_DIR/src/ok.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287): case-arm cd; echo hi > /tmp target allows" \
+    "case a in a) cd \"$P17287\" >/dev/null; echo hi > /tmp/loom-test-$$-17287-abs.txt" "$WT_LINKED_DIR"
+
+# 5. No new false positives (all from the same linked-worktree cwd).
+assert_allow "write-confinement (#17287 control): an ordinary case, then a relative write allows" \
+    "case a in a) echo hi;; esac; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a cd in ARGUMENT position inside an arm is not a cd -- allows" \
+    "case a in a) echo cd;; esac; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a disguised cd quoted as data inside an arm is inert -- allows" \
+    "case a in a) echo \"c''d x\";; esac; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a pattern group without a cd is not a subshell opener -- allows" \
+    "case \$x in (a) echo hi > src/inside.txt ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a cd tracked BEFORE the case is the cwd of the arm -- cd /tmp; case a in a) echo hi > rel.txt;; esac allows" \
+    "cd \"$OUT17287\"; case a in a) echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a case-arm subshell cd still does not leak past its closer -- allows" \
+    "case a in a) (cd \"$P17287\" >/dev/null); esac; echo hi > b.txt" "$WT_LINKED_DIR"
+# A function header `f()` ends in `)` too but introduces a body that does not
+# run: it is not a case-item label, and the definition changes no cwd.
+assert_allow "write-confinement (#17287 control): a function definition whose body cds -- f() { cd MAIN; echo x > rel.txt; } allows (no statement runs)" \
+    "f() { cd \"$P17287\" >/dev/null; echo hi > rel.txt; }" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a subshell-bodied function definition does not leak its cd" \
+    "f() (cd \"$P17287\" >/dev/null); echo hi > b.txt" "$WT_LINKED_DIR"
+# A `for` word list on its own line puts `in` in command position too. It
+# names no label and runs nothing, so it must not read as a case header.
+assert_allow "write-confinement (#17287 control): a for word list on its own line is not a case header -- allows" \
+    "for f
+in a.txt b.txt; do echo hi > out.txt; done" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a for word list with an expansion on its own line is not a case header either -- allows" \
+    "for f
+in \"\$@\" a.txt; do echo hi > out.txt; done" "$WT_LINKED_DIR"
+# `in` on the next line is read the same way, and a substitution without a
+# separator does not cut the header.
+assert_allow "write-confinement (#17287 control): the case word on its own line, in on the next -- an ordinary arm allows" \
+    "case \$x
+in a) echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17287): the case word on its own line, in on the next -- the arm cd denies" \
+    "case \$x
+in a) cd \"$P17287\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): a quoted substitution without a separator as the case word -- allows" \
+    "case \"\$(git branch --show-current)\" in a) echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): an unquoted command substitution without a separator as the case word -- allows" \
+    "case \$(git branch --show-current) in a) echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+# A `*)` label used to be an unresolvable command word (the glob), so every
+# relative write after an ordinary case with a default arm denied. It is a
+# label like any other: the arm command decides, and `usage` is not a cd.
+assert_allow "write-confinement (#17287 control): an ordinary case with a default arm, then a relative write allows" \
+    "case \"\$mode\" in
+  build) make ;;
+  *) usage ;;
+esac; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): case a in a) echo hi;; *) echo bye;; esac; echo hi > rel.txt allows" \
+    "case a in a) echo hi;; *) echo bye;; esac; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17287 control): quoted text that merely mentions a case-arm cd is inert -- allows" \
+    "echo \"case a in a) cd /tmp; echo x > rel.txt;; esac\" > src/inside.txt" "$WT_LINKED_DIR"
+
+rm -rf "$OUT17287"
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

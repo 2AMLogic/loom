@@ -2630,6 +2630,11 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #     skip_assign_words() walks a whole segment);
 #   - cmd_has_unproven_cwd_change() / wt_write_mktemp_cd_chain_ok() (repo#597)
 #     are not ported: this copy has no cd-chain proof for them to harden.
+#   - Loom #17287: cd_word_class() also reads the header and the item labels
+#     of a case command (`case x in a) cd ..`, `in a) cd ..`, `a) cd ..`); the
+#     upstream recognizer still lists a cd inside a case arm as unmodelled
+#     (repo#601). The helpers it adds are cdw_label_end(), cdw_open_subst()
+#     and cdw_tail().
 #
 # Every cwd tracker in this file (extract_write_targets, parse_force_ops,
 # resolve_stash_cwd) used to recognise a directory change only when the command
@@ -2660,8 +2665,9 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #                    the command word itself is ambiguous (see above), or a
 #                    cd sits behind a grouping / conditional / wrapper prefix
 #                    (`(`, `{`, `!`, if/then/elif/else, while/until/do, time,
-#                    builtin, command) whose scope or execution this
-#                    control-flow-insensitive scan cannot follow.
+#                    builtin, command, the label of a case arm) whose scope or
+#                    execution this control-flow-insensitive scan cannot
+#                    follow.
 #         ""         not a directory change.
 #
 # Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
@@ -2675,11 +2681,20 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # comments that merely mention a disguised cd (`echo "c''d x"`) stay inert.
 #
 # Scope (documented, deliberately NOT a general shell interpreter): popd,
-# eval/source, functions or aliases defined in the same command, cd inside a
-# case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
-# modelled by these trackers (repo#601). extract_write_targets() keeps its own
-# #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
-# calls this recognizer, so a grouped cd it already tracks stays tracked.
+# eval/source, functions or aliases defined in the same command and
+# short-circuit control flow (`false && cd /tmp; ...`) are not modelled by
+# these trackers (repo#601). extract_write_targets() keeps its own #12082
+# subshell/pushd tracking and strips a leading `(` / `{ ` before it calls
+# this recognizer, so a grouped cd it already tracks stays tracked.
+#
+# A cd inside a case arm (Loom #17287) is not followed either, but it is no
+# longer invisible. qsplit() cuts on `;`, `&`, `|` and newlines only, so the
+# first command of an arm shares its segment with the header (`case $x in a)
+# cd /tmp; ...`) or opens one behind its label (`a) cd /tmp` after `;;`, after
+# a `|` inside the pattern, or on its own line), and the command word is
+# `case`, `in` or the label. The recognizer reads those as introducers of a
+# CONDITIONAL command -- an arm runs only when its pattern matches -- so the
+# cd behind one is "unknown", the answer it gives a cd behind `then`.
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -2735,7 +2750,73 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
     return out
 }
-function cd_word_class(toks, m, start,   j, w, pre, cls) {
+# cdw_label_end(w) -- byte index of the LAST unquoted `)` of the word w that
+# no unquoted `(` of the same word opens, or 0 when there is none. Same quote
+# and escape model as cmdword_static(): a `)` inside quotes or behind a
+# backslash is data, and a `)` matched inside the word closes only that part
+# -- the pattern group of a label (`(a)`), an extglob part (`a+(b))`), a
+# function header (`name()`), a substitution (`c$()d`). What remains is the
+# `)` of a case-item label (`a)`, `*)`): the one command-position word bash
+# lets another command follow in the same segment. The last one is the
+# closer, so a first command glued behind it (`a)cd`) stays after the index.
+function cdw_label_end(w,   n, C, i, c, q, esc, depth, last, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = split(w, C, "")
+    q = ""; esc = 0; depth = 0; last = 0
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        if (esc) { esc = 0; continue }
+        if (q == SQ) { if (c == SQ) q = ""; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (q == DQ) { if (c == DQ) q = ""; continue }
+        if (c == SQ || c == DQ) { q = c; continue }
+        if (c == "(") depth++
+        else if (c == ")") { if (depth > 0) depth--; else last = i }
+    }
+    return last
+}
+# cdw_open_subst(toks, j, m) -- 1 when the words j..m end inside a `$(..)` or
+# backtick substitution opened outside single quotes: qsplit() splits on
+# `;`, `&`, `|` and newlines inside one, so the segment was cut there and
+# whatever follows it in the next segment is not where bash sees it. Quote
+# and escape model of cmdword_static().
+function cdw_open_subst(toks, j, m,   k, C, n, i, c, nc, q, esc, depth, bt, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    q = ""; esc = 0; depth = 0; bt = 0
+    for (k = j; k <= m; k++) {
+        n = split(toks[k], C, "")
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            nc = (i < n) ? C[i + 1] : ""
+            if (esc) { esc = 0; continue }
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (c == "\\") { esc = 1; continue }
+            if (c == "$" && nc == "(") { depth++; i++; continue }
+            if (c == BQ) { bt = !bt; continue }
+            if (q == DQ) { if (c == DQ) q = ""; continue }
+            if (c == DQ) { q = DQ; continue }
+            if (c == SQ) { q = SQ; continue }
+            if (c == ")" && depth > 0) depth--
+        }
+    }
+    return (depth > 0 || bt) ? 1 : 0
+}
+# cdw_tail(toks, m, j, p) -- classifies the command that starts INSIDE token
+# j right after byte p: a first word glued to its case-item label (`a)cd`).
+# The rest of that token, then the tokens after it, are what bash splits the
+# segment into once the label is off the word, so the answer is the one
+# cd_word_class() gives on them.
+function cdw_tail(toks, m, j, p,   T, k, n) {
+    split("", T)
+    n = 1
+    T[1] = substr(toks[j], p + 1)
+    for (k = j + 1; k <= m; k++) T[++n] = toks[k]
+    return cd_word_class(T, n, 1)
+}
+function cd_word_class(toks, m, start,   j, w, pre, cls, k, p) {
     CDW_IDX = 0
     pre = 0
     j = start
@@ -2744,6 +2825,37 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
         w = toks[j]
         while (substr(w, 1, 1) == "(") { w = substr(w, 2); pre = 1 }
         if (w == "") { j++; continue }
+        if (w == "case" || w == "in") {
+            # Loom #17287: the header of a case command. Its first arm shares
+            # this segment (`case $x in a) cd ..`), and qsplit() also hands
+            # out `in a) cd ..` and a bare label `a) cd ..` (after `;;`, a `|`
+            # inside the pattern, a newline). Skip the word list up to `in`,
+            # then every word before the label: a pattern may span tokens
+            # (`$(echo a b))`). bash requires an unquoted `)` to close a
+            # label, so a segment without one holds header text only and runs
+            # nothing -- `case $x in` at a line end, a pattern cut by `|`, or
+            # the word list of a `for` whose `in` starts a line. The optional
+            # leading `(` of a pattern group is looked past, as the loop does.
+            # A header that stops short of `in`, or whose label never arrives
+            # because a word before it was cut open, only does so when qsplit()
+            # split inside a substitution (`case $(a; b) in a) cd ..`): the arm
+            # is then invisible from here, so the cwd is unknown.
+            pre = 1
+            k = j
+            if (w == "case") {
+                while (k <= m && toks[k] != "in") k++
+                if (k > m) return cdw_open_subst(toks, j + 1, m) ? "unknown" : ""
+            }
+            j = k + 1
+            while (j <= m) {
+                w = toks[j]
+                sub(/^\(+/, "", w)
+                if (cdw_label_end(w) > 0) break
+                j++
+            }
+            if (j > m) return cdw_open_subst(toks, k + 1, m) ? "unknown" : ""
+            continue
+        }
         if (w == "!" || w == "{" || w == "if" || w == "then" || w == "elif" || \
             w == "else" || w == "do" || w == "while" || w == "until" || \
             w == "time" || w == "builtin" || w == "command") {
@@ -2756,6 +2868,19 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
                     j++
                 }
             }
+            while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
+            continue
+        }
+        # Loom #17287: a case-item label. bash starts a new command after
+        # it, so it introduces one exactly like `then` does (assignment words
+        # and prefix words included), and that command is conditional. A
+        # function header NAME() has no unmatched `)` and never reaches this
+        # branch: its body does not run here.
+        p = cdw_label_end(w)
+        if (p > 0) {
+            pre = 1
+            if (length(w) > p) return (cdw_tail(toks, m, j, p) == "") ? "" : "unknown"
+            j++
             while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
             continue
         }
