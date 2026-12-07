@@ -634,6 +634,240 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the unknown-directory deny names the remedy and worktree.sh: $PC_OUT"
 fi
 
+# --- #17149: the directory the command really runs in --------------------------
+# Four more ways resolve_primary_mutations() judged a mutation against a
+# directory it does not run in, found while building #17094. Every deny row
+# that starts in a worktree cwd ends in the primary checkout, and the reverse;
+# each was measured against real bash 5.2.21. $PRIMARY, $T, $N, $R, $USER and
+# $CMD are unset in the hook's own environment, as a variable of the agent's
+# shell always is; $X, $T, $O and $TIMEOUT are bound where a row binds them.
+#
+# A. The operand of `git -C` was read raw: `"$PRIMARY"` stayed a quoted word, a
+# directory that does not exist, and the shell side skipped the record at its
+# -d test. It is resolved like a cd's directory now, and what the scan cannot
+# resolve is the UNKNOWN cwd (#17094).
+assert_deny_env "git -C \"\$PRIMARY\" commit from a worktree cwd is denied" "$AGENT" \
+    "git -C \"\$PRIMARY\" commit -m x" "$PC_WT"
+assert_deny_env "git -C \"\$PRIMARY\" checkout -b from a worktree cwd is denied" "$AGENT" \
+    "git -C \"\$PRIMARY\" checkout -b x" "$PC_WT"
+assert_deny_env "git -C \"\$PRIMARY\" switch <branch> from a worktree cwd is denied" "$AGENT" \
+    "git -C \"\$PRIMARY\" switch other" "$PC_WT"
+assert_deny_env "X=<primary>; git -C \"\$X\" commit from a worktree cwd is denied" "$AGENT" \
+    "X=$PC_REPO; git -C \"\$X\" commit -m x" "$PC_WT"
+assert_deny_env "export X=<primary>; git -C \"\$X\" commit from a worktree cwd is denied" "$AGENT" \
+    "export X=$PC_REPO; git -C \"\$X\" commit -m x" "$PC_WT"
+assert_deny_env "X=<primary> && git -C \"\$X\" commit from a worktree cwd is denied" "$AGENT" \
+    "X=$PC_REPO && git -C \"\$X\" commit -m x" "$PC_WT"
+assert_deny_env "a quoted \$HOME in -C is a variable the command does not bind: denied" "$AGENT" \
+    "git -C \"\$HOME\" commit -m x" "$PC_WT"
+assert_deny_env "a command substitution as the -C operand is denied" "$AGENT" \
+    "git -C \$(echo $PC_REPO) commit -m x" "$PC_WT"
+assert_deny_env "a quoted command substitution as the -C operand is denied" "$AGENT" \
+    "git -C \"\$(echo $PC_REPO)\" commit -m x" "$PC_WT"
+assert_deny_env "an unknown cwd is sticky through a relative -C: cd \"\$PRIMARY\" && git -C sub commit" "$AGENT" \
+    "cd \"\$PRIMARY\" && git -C sub commit -m x" "$PC_WT"
+assert_deny_env "> /dev/null git -C \"\$PRIMARY\" commit from a worktree cwd is denied" "$AGENT" \
+    "> /dev/null git -C \"\$PRIMARY\" commit -m x" "$PC_WT"
+assert_deny_env "cd <primary> && git -C \"\$X\" commit is denied: an unresolved -C keeps the primary" "$AGENT" \
+    "cd $PC_REPO && git -C \"\$X\" commit -m x" "$PC_WT"
+# A -C operand the scan resolves is judged where it runs.
+assert_allow_env "X=<worktree>; git -C \"\$X\" commit from the primary cwd is allowed" "$AGENT" \
+    "X=$PC_WT; git -C \"\$X\" commit -m x" "$PC_REPO"
+assert_allow_env "export X=<worktree>; git -C \"\$X\" switch <branch> from the primary cwd is allowed" "$AGENT" \
+    "export X=$PC_WT; git -C \"\$X\" switch other" "$PC_REPO"
+assert_allow_env "X=<worktree> && git -C \"\$X\" checkout -b from the primary cwd is allowed" "$AGENT" \
+    "X=$PC_WT && git -C \"\$X\" checkout -b x" "$PC_REPO"
+assert_allow_env "git -C \"<worktree>\" commit from the primary cwd is allowed" "$AGENT" \
+    "git -C \"$PC_WT\" commit -m x" "$PC_REPO"
+assert_allow_env "git -C <worktree> commit from the primary cwd is allowed" "$AGENT" \
+    "git -C $PC_WT commit -m x" "$PC_REPO"
+assert_allow_env "git -C \"\" moves nowhere: a commit inside a worktree is allowed" "$AGENT" \
+    "git -C \"\" commit -m x" "$PC_WT"
+assert_allow_env "git -C \"\$X\" then -C \"<worktree>\": an absolute -C replaces the unknown cwd" "$AGENT" \
+    "git -C \"\$X\" -C \"$PC_WT\" commit -m x" "$PC_REPO"
+assert_allow_env "git -C <worktree> && git -C sub commit from the primary cwd is allowed (a relative -C joins)" "$AGENT" \
+    "git -C $PC_WT && git -C sub commit -m x" "$PC_REPO"
+# Against an unknown cwd only what a primary checkout itself allows is allowed.
+assert_allow_env "git -C \"\$PRIMARY\" commit -h is allowed" "$AGENT" "git -C \"\$PRIMARY\" commit -h" "$PC_WT"
+assert_allow_env "git -C \"\$PRIMARY\" checkout main is allowed" "$AGENT" "git -C \"\$PRIMARY\" checkout main" "$PC_WT"
+assert_allow_env "git -C \"\$PRIMARY\" checkout -- <file> is allowed" "$AGENT" \
+    "git -C \"\$PRIMARY\" checkout -- somefile" "$PC_WT"
+assert_allow_env "git -C \"\$PRIMARY\" status is allowed (read-only)" "$AGENT" "git -C \"\$PRIMARY\" status" "$PC_WT"
+assert_deny_env "git -C \"\$PRIMARY\" checkout <path> cannot be told from a branch: denied" "$AGENT" \
+    "git -C \"\$PRIMARY\" checkout somefile" "$PC_WT"
+# B. A redirection may precede the command word. The walk ended at the
+# redirection word, so the cd behind it was never the command word. A
+# redirection word is `[io-number]operator` with its target attached or as
+# the next word; a live substitution in the target was blanked to spaces and
+# cut into further words, which are one word to bash.
+assert_deny_env "> /dev/null cd <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "> /dev/null cd $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "2>/dev/null c''d <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "2>/dev/null c''d $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "2> log c\\d <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "2> log c\\d $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "&> /dev/null cd \"\$PRIMARY\" && git commit from a worktree cwd is denied" "$AGENT" \
+    "&> /dev/null cd \"\$PRIMARY\" && git commit -m x" "$PC_WT"
+assert_deny_env ">> log cd <primary> && git checkout -b from a worktree cwd is denied" "$AGENT" \
+    ">> log cd $PC_REPO && git checkout -b x" "$PC_WT"
+assert_deny_env "< /dev/null cd <primary> && git switch <branch> from a worktree cwd is denied" "$AGENT" \
+    "< /dev/null cd $PC_REPO && git switch other" "$PC_WT"
+assert_deny_env "&> /dev/null cd <primary> && gh pr checkout from a worktree cwd is denied" "$AGENT" \
+    "&> /dev/null cd $PC_REPO && gh pr checkout 7" "$PC_WT"
+assert_deny_env "<<< x cd <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "<<< x cd $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "a heredoc opener before the command word: <<EOF cd <primary> && git commit is denied" "$AGENT" \
+    "<<EOF cd $PC_REPO && git commit -m x${PC_NL}EOF" "$PC_WT"
+assert_deny_env "a quoted target with a blank: > \"my log\" cd <primary> && git commit is denied" "$AGENT" \
+    "> \"my log\" cd $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "a substitution as the target: < \$(echo f) c''d <primary> && git commit is denied" "$AGENT" \
+    "< \$(echo f) c''d $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "a backtick substitution as the target: < \`echo f\` c''d <primary> && git commit is denied" "$AGENT" \
+    "< \`echo f\` c''d $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "a process substitution as the target: < <(cat) c''d <primary> && git commit is denied" "$AGENT" \
+    "< <(cat) c''d $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "a quoted parenthesis as the target: > \"(\" c''d <primary> && git commit is denied" "$AGENT" \
+    "> \"(\" c''d $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "if > /dev/null git commit -m z; then ... is denied in the primary" "$AGENT" \
+    "if > /dev/null git commit -m z; then echo y; fi" "$PC_REPO"
+assert_deny_env "> /dev/null git commit -m z in the primary is denied" "$AGENT" \
+    "> /dev/null git commit -m z" "$PC_REPO"
+assert_deny_env "an assignment whose body is a live substitution: X=\$(true) git commit in the primary is denied" "$AGENT" \
+    "X=\$(true) git commit -m z" "$PC_REPO"
+assert_allow_env "> /dev/null git commit -m z inside a worktree is allowed" "$AGENT" \
+    "> /dev/null git commit -m z" "$PC_WT"
+assert_allow_env "a quoted redirection operator is a word: echo '>' git commit is allowed" "$AGENT" \
+    "echo '>' git commit -m z" "$PC_REPO"
+assert_allow_env "< \$(echo f) echo hi is allowed" "$AGENT" "< \$(echo f) echo hi" "$PC_REPO"
+assert_allow_env "< <(cat) echo hi is allowed" "$AGENT" "< <(cat) echo hi" "$PC_REPO"
+assert_allow_env "< \`echo f\` echo hi is allowed" "$AGENT" "< \`echo f\` echo hi" "$PC_REPO"
+assert_allow_env "X=\$(true) git status is allowed (read-only)" "$AGENT" "X=\$(true) git status" "$PC_REPO"
+assert_allow_env "X=\$(true) git commit inside a worktree is allowed" "$AGENT" "X=\$(true) git commit -m z" "$PC_WT"
+# C. pushd and popd change the directory of this shell as cd does, and were not
+# in the cd arm at all. `pushd <dir>` is read like a cd; every form that moves
+# to an entry of the runtime directory stack is the UNKNOWN cwd.
+assert_deny_env "pushd <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "pushd $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "pushd \"\$PRIMARY\" (unbound) && git commit from a worktree cwd is denied" "$AGENT" \
+    "pushd \"\$PRIMARY\" && git commit -m x" "$PC_WT"
+assert_deny_env "p\"\"ushd <primary> && git checkout -b from a worktree cwd is denied" "$AGENT" \
+    "p\"\"ushd $PC_REPO && git checkout -b x" "$PC_WT"
+assert_deny_env "pushd <primary> >/dev/null && git switch <branch> from a worktree cwd is denied" "$AGENT" \
+    "pushd $PC_REPO >/dev/null && git switch other" "$PC_WT"
+assert_deny_env "pushd <primary> &>/dev/null; gh pr checkout from a worktree cwd is denied" "$AGENT" \
+    "pushd $PC_REPO &>/dev/null; gh pr checkout 7" "$PC_WT"
+assert_deny_env "command pushd <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "command pushd $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "time pushd <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "time pushd $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "> /dev/null pushd <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "> /dev/null pushd $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "X=<primary>; pushd \"\$X\" && git commit from a worktree cwd is denied" "$AGENT" \
+    "X=$PC_REPO; pushd \"\$X\" && git commit -m x" "$PC_WT"
+assert_deny_env "echo \"\$(pushd <primary> >/dev/null && git commit -m z)\": a pushd inside a substitution" "$AGENT" \
+    "echo \"\$(pushd $PC_REPO >/dev/null && git commit -m z)\"" "$PC_WT"
+assert_deny_env "(pushd <primary> >/dev/null && git commit -m z): a pushd inside a group" "$AGENT" \
+    "(pushd $PC_REPO >/dev/null && git commit -m z)" "$PC_WT"
+assert_deny_env "pushd +1 moves to a directory-stack entry: pushd +1 && git commit in the primary is denied" "$AGENT" \
+    "pushd +1 && git commit -m x" "$PC_REPO"
+assert_deny_env "pushd -0 moves to a directory-stack entry: denied in the primary" "$AGENT" \
+    "pushd -0 && git commit -m x" "$PC_REPO"
+assert_deny_env "pushd - runs to \$OLDPWD: pushd - && git commit in the primary is denied" "$AGENT" \
+    "pushd - && git commit -m x" "$PC_REPO"
+assert_deny_env "a bare pushd swaps the top two entries: pushd && git commit in the primary is denied" "$AGENT" \
+    "pushd && git commit -m x" "$PC_REPO"
+assert_deny_env "popd moves to a directory-stack entry: popd && git commit in the primary is denied" "$AGENT" \
+    "popd && git commit -m x" "$PC_REPO"
+assert_deny_env "popd +0 moves to a directory-stack entry: denied in the primary" "$AGENT" \
+    "popd +0 && git commit -m x" "$PC_REPO"
+assert_deny_env "pushd <worktree> >/dev/null && popd >/dev/null && git commit from the primary cwd is denied" "$AGENT" \
+    "pushd $PC_WT >/dev/null && popd >/dev/null && git commit -m x" "$PC_REPO"
+assert_deny_env "pushd <worktree> && git commit && popd && git commit: the second commit is in the primary" "$AGENT" \
+    "pushd $PC_WT >/dev/null && git commit -m x && popd >/dev/null && git commit -m x" "$PC_REPO"
+assert_allow_env "pushd \"<worktree>\" && git commit from the primary cwd is allowed" "$AGENT" \
+    "pushd \"$PC_WT\" && git commit -m x" "$PC_REPO"
+assert_allow_env "X=<worktree>; pushd \"\$X\" && git commit from the primary cwd is allowed" "$AGENT" \
+    "X=$PC_WT; pushd \"\$X\" && git commit -m x" "$PC_REPO"
+assert_allow_env "pushd <worktree> && cd sub && git commit from the primary cwd is allowed" "$AGENT" \
+    "pushd $PC_WT && cd sub && git commit -m x" "$PC_REPO"
+assert_allow_env "pushd -n <primary> only pushes: the commit stays in the worktree (allowed)" "$AGENT" \
+    "pushd -n $PC_REPO && git commit -m x" "$PC_WT"
+assert_allow_env "O=-n; pushd \$O <primary> only pushes: allowed from a worktree" "$AGENT" \
+    "O=-n; pushd \$O $PC_REPO && git commit -m x" "$PC_WT"
+assert_allow_env "popd -n does not move: allowed from a worktree" "$AGENT" "popd -n && git commit -m x" "$PC_WT"
+assert_allow_env "popd -n +1 does not move: allowed from a worktree" "$AGENT" "popd -n +1 && git commit -m x" "$PC_WT"
+assert_allow_env "pushd \"\" pushes the cwd again and moves nowhere: allowed from a worktree" "$AGENT" \
+    "pushd \"\" && git commit -m x" "$PC_WT"
+assert_deny_env "pushd \"\" moves nowhere: a commit in the primary stays denied" "$AGENT" \
+    "pushd \"\" && git commit -m x" "$PC_REPO"
+assert_allow_env "pipeline element: pushd <primary> does not move a later command (worktree)" "$AGENT" \
+    "pushd $PC_REPO | cat; git commit -m x" "$PC_WT"
+assert_allow_env "( ) group: pushd <primary> does not move a later command (worktree)" "$AGENT" \
+    "(pushd $PC_REPO); git commit -m x" "$PC_WT"
+assert_allow_env "a backgrounded pushd <primary> does not move the next command (worktree)" "$AGENT" \
+    "pushd $PC_REPO & git commit -m x" "$PC_WT"
+assert_allow_env "timeout 5 pushd <primary> is not the builtin: the commit stays in the worktree" "$AGENT" \
+    "timeout 5 pushd $PC_REPO && git commit -m x" "$PC_WT"
+assert_allow_env "pushd +1 without a mutation is allowed (the cwd is unknown, nothing is judged)" "$AGENT" \
+    "pushd +1" "$PC_REPO"
+assert_allow_env "popd without a mutation is allowed" "$AGENT" "popd" "$PC_REPO"
+assert_allow_env "pushd <worktree> && popd is back in the primary with no mutation: allowed" "$AGENT" \
+    "pushd $PC_WT && popd" "$PC_REPO"
+assert_allow_env "echo pushd <primary>: an argument is not the command word" "$AGENT" "echo pushd $PC_REPO" "$PC_REPO"
+assert_allow_env "'pushd' <primary> quoted is a word: an argument is not the command word" "$AGENT" \
+    "echo 'pushd' $PC_REPO" "$PC_REPO"
+# D. Behind a launcher, a word that is not literally an option or a duration
+# ended the walk before `git`, and nothing was recorded. It is what a literal
+# assignment earlier in the same command makes of it; one the scan cannot
+# resolve may be the duration, an option or an operand, so the walk goes on.
+assert_deny_env "timeout \"\$T\" git commit in the primary is denied (T=5 in the agent's shell)" "$AGENT" \
+    "timeout \"\$T\" git commit -m z" "$PC_REPO"
+assert_deny_env "TIMEOUT=5; timeout \$TIMEOUT git commit in the primary is denied" "$AGENT" \
+    "TIMEOUT=5; timeout \$TIMEOUT git commit -m z" "$PC_REPO"
+assert_deny_env "nice \"\$N\" git commit in the primary is denied" "$AGENT" "nice \"\$N\" git commit -m z" "$PC_REPO"
+assert_deny_env "env \"FOO=bar\" git commit in the primary is denied" "$AGENT" "env \"FOO=bar\" git commit -m z" "$PC_REPO"
+assert_deny_env "timeout \$(echo 5) git commit in the primary is denied" "$AGENT" "timeout \$(echo 5) git commit -m z" "$PC_REPO"
+assert_deny_env "timeout 5 > /dev/null git commit in the primary is denied" "$AGENT" \
+    "timeout 5 > /dev/null git commit -m z" "$PC_REPO"
+assert_deny_env "xargs -I \"\$R\" git commit in the primary is denied" "$AGENT" "xargs -I \"\$R\" git commit -m z" "$PC_REPO"
+assert_deny_env "timeout \"\$T\" git checkout -b in the primary is denied" "$AGENT" "timeout \"\$T\" git checkout -b x" "$PC_REPO"
+assert_deny_env "cd <primary> && timeout \"\$T\" git commit from a worktree cwd is denied" "$AGENT" \
+    "cd $PC_REPO && timeout \"\$T\" git commit -m z" "$PC_WT"
+assert_allow_env "T=5; timeout \"\$T\" git commit inside a worktree is allowed" "$AGENT" \
+    "T=5; timeout \"\$T\" git commit -m z" "$PC_WT"
+assert_allow_env "TIMEOUT=5; timeout \$TIMEOUT git commit inside a worktree is allowed" "$AGENT" \
+    "TIMEOUT=5; timeout \$TIMEOUT git commit -m z" "$PC_WT"
+assert_allow_env "cd <worktree> && timeout \"\$T\" git commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && timeout \"\$T\" git commit -m z" "$PC_REPO"
+assert_allow_env "T=5; timeout \"\$T\" git status is allowed (read-only)" "$AGENT" "T=5; timeout \"\$T\" git status" "$PC_REPO"
+assert_allow_env "T=5; timeout \"\$T\" git commit -h is allowed" "$AGENT" "T=5; timeout \"\$T\" git commit -h" "$PC_REPO"
+assert_allow_env "T=5; timeout \"\$T\" git checkout main is allowed" "$AGENT" "T=5; timeout \"\$T\" git checkout main" "$PC_REPO"
+assert_allow_env "timeout \"\$T\" echo hi is allowed (no mutation)" "$AGENT" "timeout \"\$T\" echo hi" "$PC_REPO"
+assert_allow_env "timeout 5 echo git commit names no record: allowed" "$AGENT" "timeout 5 echo git commit -m z" "$PC_REPO"
+assert_allow_env "timeout \"\$T\" echo hi && git commit inside a worktree is allowed" "$AGENT" \
+    "timeout \"\$T\" echo hi && git commit -m z" "$PC_WT"
+assert_allow_env "sudo -u \"\$USER\" echo git commit is allowed (the operand of -u is stepped over)" "$AGENT" \
+    "sudo -u \"\$USER\" echo git commit -m z" "$PC_REPO"
+assert_allow_env "xargs -I \"\$R\" echo git commit is allowed" "$AGENT" "xargs -I \"\$R\" echo git commit -m z" "$PC_REPO"
+assert_allow_env "timeout \"\$T\" bash -c 'git commit -m z' stays out of scope (#14973)" "$AGENT" \
+    "timeout \"\$T\" bash -c 'git commit -m z'" "$PC_REPO"
+# FAIL-CLOSED on purpose: a word the scan cannot resolve may be the command
+# itself, and a git mutation named later in the segment is then its argument.
+# A resolved word still ends the walk where it is the command.
+assert_deny_env "timeout \"\$CMD\" git commit denies in the primary: the unresolved word may be the command (fail closed)" "$AGENT" \
+    "timeout \"\$CMD\" git commit -m z" "$PC_REPO"
+assert_allow_env "timeout \"\$T\" echo git commit is no record: the resolved command word ends the walk" "$AGENT" \
+    "timeout \"\$T\" echo git commit -m z" "$PC_REPO"
+# The deny for an unknown cwd cannot name a checkout; it names -C among its causes.
+TOTAL=$((TOTAL + 1))
+PC_OUT=$(run_guard_env "$AGENT" "git -C \"\$PRIMARY\" commit -m x" "$PC_WT") || true
+if echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'cannot resolve' \
+   && echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q -- 'git -C /abs/path'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the unknown-directory deny names git -C /abs/path as the remedy"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the unknown-directory deny names git -C /abs/path as the remedy: $PC_OUT"
+fi
+
 # --- #16138: the cwd tracker blanks a substitution body exactly, and stays
 # linear on single-line bodies. Pinned through the guard's VERDICT rather than
 # by extracting the awk helper by name (#16469), so the suite also runs against
@@ -1926,6 +2160,11 @@ pc_verdict deny "role-runner step: git -C <primary> checkout from a worktree cwd
     "git -C $PC_REPO checkout other" "$PC_WT" "${RR_ENV[@]}"
 pc_verdict deny "role-runner step: cd <primary> && git commit from a worktree cwd is denied" \
     "cd $PC_REPO && git commit -m x" "$PC_WT" "${RR_ENV[@]}"
+# #17149: the same through a -C operand the scan cannot resolve, and a pushd.
+pc_verdict deny "role-runner step: git -C \"\$PRIMARY\" commit from a worktree cwd is denied" \
+    "git -C \"\$PRIMARY\" commit -m x" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: pushd <primary> >/dev/null && git commit from a worktree cwd is denied" \
+    "pushd $PC_REPO >/dev/null && git commit -m x" "$PC_WT" "${RR_ENV[@]}"
 pc_verdict deny "role-runner step: LOOM_WORKSPACE alone (no role or runtime) marks the step" \
     "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=$PC_REPO"
 pc_verdict deny "role-runner step: an unusable LOOM_WORKSPACE value still marks the step (fail closed)" \
@@ -1951,6 +2190,8 @@ pc_verdict allow "role-runner step: pr-worktree.sh from the primary is allowed" 
 pc_verdict allow "role-runner step: git commit inside a linked worktree is allowed" "git commit -m x" "$PC_WT" "${RR_ENV[@]}"
 pc_verdict allow "role-runner step: git checkout <branch> inside a linked worktree is allowed" "git checkout other" "$PC_WT" "${RR_ENV[@]}"
 pc_verdict allow "role-runner step: gh pr checkout inside a linked worktree is allowed" "gh pr checkout 7" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git -C <worktree> commit from the primary cwd is allowed" \
+    "git -C $PC_WT commit -m x" "$PC_REPO" "${RR_ENV[@]}"
 pc_verdict allow "role-runner step: LOOM_WORKSPACE naming a linked worktree allows a commit there" \
     "git commit -m x" "$PC_WT" "LOOM_WORKSPACE=$PC_WT" "LOOM_ROLE=judge"
 pc_verdict allow "role-runner step: LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 still opts out" \

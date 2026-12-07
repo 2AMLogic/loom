@@ -258,6 +258,15 @@ deletion is irreversible.
    stays at its prior tip. Index and working files travel with the checkout.
    If either git command refuses, stop and inspect the checkout wherever it
    currently sits — do not add `--force`.
+
+   In an agent step — a terminal Loom launched exports `LOOM_WORKSPACE` — the
+   last line of that block is denied as written: the primary-checkout mutation
+   guard cannot carry `$saved` past the `mkdir` and `move` lines, reads a `-C`
+   operand it cannot resolve as a possibly-primary checkout and fails closed
+   (#17149). There, bind both names on the line that uses them —
+   `saved=… recovery_branch=…; git -C "$saved" switch -c "$recovery_branch"` —
+   or name the paths literally. An operator's plain interactive session is not
+   guarded.
 4. **Verify, then retry the normal claim.**
 
    ```bash

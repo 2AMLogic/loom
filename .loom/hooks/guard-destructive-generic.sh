@@ -6484,10 +6484,11 @@ primary_checkout_document_only() {
 # List every `git checkout|switch|commit` segment of a command with the cwd it
 # would run in (#13589), plus `gh pr checkout` segments (#14973). One line per
 # segment: "<cwd>\x1f<subcmd>\x1f<args>" (gh segments carry the subcmd marker
-# "gh-pr-checkout"). Threads `cd <dir>` across segments (same as
-# resolve_stash_cwd) and a `git -C <dir>` global option (relative -C joins the
-# running cwd). Only a segment whose COMMAND WORD is `git`, `gh pr checkout` or
-# `cd` counts, so quoted text mentioning `git commit` is inert. The command
+# "gh-pr-checkout"). Threads a directory change across segments (same as
+# resolve_stash_cwd) -- `cd <dir>`, and since #17149 `pushd` / `popd` -- and a
+# `git -C <dir>` global option (relative -C joins the running cwd). Only a
+# segment whose COMMAND WORD is `git`, `gh pr checkout`, `cd`, `pushd` or
+# `popd` counts, so quoted text mentioning `git commit` is inert. The command
 # word is looked for past what may PRECEDE it in its segment (#15523): `(`,
 # `{`, assignments, the shell keywords and command launchers cmd_is_prefix()
 # names (`if`, `then`, `do`, `!`, `time`, `nohup`, `command`, `nice`,
@@ -6530,6 +6531,34 @@ primary_checkout_document_only() {
 # environment that ran the cd (the subshell scopes above). A RESOLVED
 # directory that does not exist at hook time is not UNKNOWN: it is judged as
 # before, and not scanned.
+#
+# THE DIRECTORY THE COMMAND RUNS IN (#17149). Four more ways a mutation was
+# judged against a directory it does not run in, each measured against real
+# bash 5.2.21:
+#   - a REDIRECTION may precede the command word (`> /dev/null cd <dir>`,
+#     `2>/dev/null c''d <dir>`, `timeout 5 >/dev/null git commit`). The walk
+#     ended at the redirection word, so the cd behind it was never the
+#     command word. A redirection word is an unquoted `[io-number]operator`
+#     with its target attached (`2>/dev/null`) or as the next word; each is
+#     stepped over, target included. A quoted or escaped `<` / `>` is a word.
+#   - `pushd` and `popd` change the directory of this shell as `cd` does and
+#     are found and read the same way. `pushd <dir>` moves to <dir>,
+#     `pushd -n <dir>` only pushes, and `pushd ""` pushes the cwd again and
+#     moves nowhere. Every other form moves to an entry of the runtime
+#     directory stack and is UNKNOWN: a bare `pushd` (swaps the top two),
+#     `pushd +N` / `-N`, `pushd -` (which is $OLDPWD), and every `popd` but
+#     `popd -n`.
+#   - behind a launcher, a word that is not literally an option or a duration
+#     -- `"$T"` in `timeout "$T" git commit`, with T=5 in the agent's shell --
+#     is what a literal assignment earlier in the same command makes of it
+#     (pcm_word). The walk used to end there, before `git`, and record
+#     nothing. A word the scan cannot resolve may be the duration, an option
+#     or an operand, so the walk goes on to the command behind it; a RESOLVED
+#     word that is none of those is the command (`timeout 5 echo git commit`
+#     is no record, as before).
+#   - the operand of `git -C` is resolved like a cd's directory (pcm_chdir),
+#     so `git -C "$DIR" commit` is the UNKNOWN cwd instead of a directory
+#     that does not exist. An empty `-C ""` moves nowhere, as in git.
 #
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
@@ -6627,8 +6656,30 @@ primary_checkout_document_only() {
 #      against a fabricated <cwd>/-P) or bound to a variable by the same
 #      command (`OPTS=-P; cd $OPTS <dir>`); #17056 places the operand. A cd
 #      with no directory word runs to $HOME while the cwd is left unchanged.
-#      The -C operand is still read raw: `git -C "$DIR" commit` is judged
-#      against a directory that does not exist, and so not scanned.
+#      (The -C operand was read just as raw -- `git -C "$DIR" commit` judged
+#      against a directory that does not exist -- until #17149.)
+#   8. FAIL-CLOSED, since #17149. Behind a launcher a word the scan cannot
+#      resolve is stepped over, so a git mutation named later in the same
+#      segment is recorded also where that word was the command itself:
+#      `timeout "$CMD" git commit -m z` denies though `$CMD` may be the
+#      command and `git commit` its arguments. A RESOLVED word that is none
+#      of an option, a duration or a flag operand still ends the walk, so
+#      `timeout 5 echo git commit -m z` and `timeout "$T" echo git commit -m
+#      z` are no record. Fail-closed too: a pushd / popd the scan cannot
+#      place -- `pushd -x`, which bash rejects, a bare `pushd` with a single
+#      stack entry, which moves nowhere -- is UNKNOWN.
+#   9. FAIL-OPEN, pre-existing and unchanged by #17149 (measured against real
+#      bash 5.2.21). The `git` / `gh` command word and the git subcommand are
+#      compared by their bytes, so `g''it commit -m z`, `"git" commit -m z`,
+#      `git "commit" -m z` and a launcher built from a variable
+#      (`X="timeout 5"; $X git commit -m z`) are no record. A launcher option
+#      that relocates the command is an option like any other, so the record
+#      carries the cwd of the segment: `env -C "$DIR" git commit -m z`.
+#  10. FAIL-OPEN until #17139 lands, and outside #17149. qsplit() cuts a
+#      segment at the `&` of a dup redirection (`2>&1`, `>&2`, `<&-`), so
+#      `2>&1 cd <primary> && git commit -m x` is read as `2>` followed by
+#      `1 cd <primary>`: the cd is never the command word of its segment.
+#      Every other redirection spelling is stepped over by this walk.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -7069,16 +7120,113 @@ resolve_primary_mutations() {
         return 1
     }
 
-    # The index of the command word in toks[1..m]: the first `git`, `gh` or
-    # `cd` past what may precede it. Skipped on the way: assignments, the
-    # shell keywords and the command launchers cmd_is_prefix() names, and
-    # after a launcher its options, the operands of those options and its own
-    # assignments (`timeout 5 git commit`, `xargs -I{} git commit`,
-    # `nice -n 10 git commit`, `env -u K V=1 git commit`); a word right after
-    # an option is the operand of that option unless it is the command itself.
-    # 0 when the words run out, or a word that is none of these comes first.
-    # PCM_EXT is set when a launcher was crossed: what follows runs as a
-    # child process, not as a builtin of this shell.
+    # +1 per unquoted `(` of tok, -1 per `)`; a backquote toggles PCM_BT.
+    # Characters inside quotes are data.
+    function pcm_wopen(tok,    n, i, c, q, d, C) {
+        n = split(tok, C, ""); q = ""; d = 0
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (c == "\\") { i++; continue }
+            if (q == DQ) { if (c == DQ) q = ""; continue }
+            if (c == DQ || c == SQ) { q = c; continue }
+            if (c == "(") d++
+            else if (c == ")") d--
+            else if (c == "`") PCM_BT = 1 - PCM_BT
+        }
+        return d
+    }
+    # The index of the first token AFTER the shell word that starts at
+    # toks[j] (#17149). pcm_text blanks the body of a live substitution, and
+    # outside quotes that body is plain blanks once the segment is split:
+    # `< $( echo f ) cd <dir>`, `git -C $( pwd ) commit` and `X=$( pwd ) git
+    # commit` are three tokens each where bash reads ONE word. The word runs
+    # through the token that closes what its fragments opened -- an unquoted
+    # `(`, or a backquote span -- so a cd, a -C operand or the command behind
+    # it is not hidden inside another word. PCM_WE is set by pcm_wordat().
+    function pcm_wordend(toks, m, j,    open, k) {
+        PCM_BT = 0
+        open = pcm_wopen(toks[j])
+        k = j
+        while ((open > 0 || PCM_BT) && k < m) { open += pcm_wopen(toks[++k]) }
+        return k + 1
+    }
+    # The shell word that starts at toks[j] -- its tokens joined by a blank
+    # where a blanked substitution cut it -- and PCM_WE, the index of the
+    # first token after it.
+    function pcm_wordat(toks, m, j,    w, e, k) {
+        e = pcm_wordend(toks, m, j)
+        PCM_WE = e
+        w = toks[j]
+        for (k = j + 1; k < e; k++) w = w " " toks[k]
+        return w
+    }
+    # A redirection word (#17149): an unquoted `[io-number]operator` -- `>`,
+    # `>>`, `2>`, `&>`, `<<`, `<<<`, `>|` -- at the head of tok. bash lets
+    # any number of them precede the command word. A quoted or escaped
+    # `<` / `>` is an ordinary word. The dup forms (`2>&1`, `<&-`) are cut
+    # by qsplit() before this walk sees them (limitation 10 in the header).
+    function pcm_isredirect(tok) {
+        return (tok ~ /^([0-9]*[<>]|&>)/)
+    }
+    # How many tokens the redirection that starts at toks[j] takes: the
+    # operator word, the target written attached to it (`2>/dev/null`,
+    # `<<EOF`), and otherwise the next word (`> /dev/null`, `<<` with a quoted
+    # delimiter). The operators are tried longest first inside one anchored
+    # group, so `<<-` is not read as `<<` followed by a target `-`.
+    function pcm_redirect(toks, m, j,    t, end) {
+        t = toks[j]
+        sub(/^[0-9]*/, "", t)
+        sub(/^(&>>|&>|<<<|<<-|<<|<>|<&|<|>&|>>|>[|]|>)/, "", t)
+        end = pcm_wordend(toks, m, j)
+        if (t == "" && end <= m) end = pcm_wordend(toks, m, end)
+        return end - j
+    }
+    # The cwd after a directory operand tok read from cwd: the word after
+    # `cd` / `pushd`, or the operand of `git -C` (#17094 for cd, #17149 for
+    # the others). The directory is a bare ~ or $HOME (expand_cd_arg), then
+    # what pcm_word makes of it -- quote removal, and a variable bound by a
+    # literal assignment earlier in the same command, as for a checkout
+    # target (#15003). A word that still cannot be resolved is the UNKNOWN
+    # cwd. An empty directory moves nowhere: bash leaves the cwd alone on
+    # `cd ""`, and git on `-C ""`. A relative directory joins a known cwd
+    # and leaves an unknown one unknown.
+    function pcm_chdir(tok, cwd,    arg) {
+        arg = pcm_word(expand_cd_arg(tok, home), "argument")
+        if (index(arg, UNKNOWN)) return PCM_UNK
+        if (strip_cd_quoting(arg) ~ /^\//) return arg
+        if (cwd != PCM_UNK && arg != "" && cwd != "") return cwd "/" arg
+        return cwd
+    }
+    # The cwd after `pushd` / `popd` (#17149), the other two builtins that
+    # change the directory of this shell. `pushd <dir>` moves to <dir> and
+    # `pushd -n <dir>` only pushes; `popd -n` only pops; `pushd ""` pushes
+    # the cwd again and moves nowhere. Every other form moves to an entry of
+    # the runtime directory stack, which the scan cannot know: a bare `pushd`
+    # (it swaps the top two), `pushd +N` / `-N` (and `pushd -`, which is
+    # $OLDPWD), any `popd` but `popd -n`. A directory word the scan cannot
+    # resolve carries the UNKNOWN marker, which is neither empty nor a sign,
+    # and is UNKNOWN through pcm_chdir.
+    function pcm_dirstack(w, toks, m, cwd,    a) {
+        if (m < 2) return PCM_UNK
+        a = pcm_word(toks[2], "argument")
+        if (a == "-n" || a == "") return cwd
+        if (w == "popd") return PCM_UNK
+        if (a ~ /^[-+]/) return PCM_UNK
+        return pcm_chdir(toks[2], cwd)
+    }
+
+    # The index of the command word in toks[1..m]: the first `git`, `gh`,
+    # `cd`, `pushd` or `popd` past what may precede it. Skipped on the way:
+    # assignments, redirections, the shell keywords and the command
+    # launchers cmd_is_prefix() names, and after a launcher its options, the
+    # operands of those options and its own assignments (`timeout 5 git
+    # commit`, `xargs -I{} git commit`, `nice -n 10 git commit`, `env -u K
+    # V=1 git commit`); a word right after an option is the operand of that
+    # option unless it is the command itself. 0 when the words run out, or a
+    # word that is none of these comes first. PCM_EXT is set when a launcher
+    # was crossed: what follows runs as a child process, not as a builtin of
+    # this shell.
     # #17094: a cd is found by the shared static recognizer (cmdword_static),
     # not by its bytes -- c\d / "c"d are the same builtin -- and it is looked
     # for before the operand a keyword flag would take, so `time -p` and a
@@ -7089,12 +7237,18 @@ resolve_primary_mutations() {
     # as a child process and moves nothing, and it may be the operand of one
     # of the launcher options. PCM_UNK (BEGIN) is the unknown-cwd sentinel
     # such a segment leaves behind.
+    # #17149: a word a blanked substitution cut is consumed whole
+    # (pcm_wordend); a redirection before the command word is stepped over
+    # with its target (pcm_redirect); pushd and popd are read like cd; and
+    # behind a launcher a word that is not literally an option or a duration
+    # is resolved (pcm_word) instead of ending the walk.
     function pcm_cmdidx(toks, m,    j, b, w, prevflag, skipopts) {
         j = 1; skipopts = 0; PCM_EXT = 0; PCM_CMDUNK = 0; PCM_CMDW = ""
         while (j <= m) {
             b = toks[j]
             if (b == "git" || b == "gh") { PCM_CMDW = b; return j }
-            if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+            if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j = pcm_wordend(toks, m, j); continue }
+            if (pcm_isredirect(b)) { j += pcm_redirect(toks, m, j); continue }
             if (cmd_is_prefix(b)) {
                 if (cmd_is_launcher(b)) PCM_EXT = 1
                 j++; skipopts = 1; prevflag = 0; continue
@@ -7109,17 +7263,28 @@ resolve_primary_mutations() {
                 if ((index(b, SQ) || index(b, DQ)) && strip_cd_quoting(b) == b && b !~ /\\$/) return 0
                 if (!PCM_EXT) { PCM_CMDUNK = 1; return 0 }
             }
-            if (w == "cd") { PCM_CMDW = w; return j }
+            if (w == "cd" || w == "pushd" || w == "popd") { PCM_CMDW = w; return j }
             if (skipopts) {
+                # #17149. The word as a literal assignment earlier in this
+                # command makes of it: `"$T"` in `T=5; timeout "$T" git
+                # commit` is the duration 5. A word the scan cannot resolve
+                # may be the duration, an option or an operand, so the walk
+                # goes on to the command behind it; it used to end there and
+                # record nothing. The walk stops only at a resolved word that
+                # is none of those: that is the command (`xargs -I{} echo git
+                # commit`).
+                w = pcm_word(pcm_wordat(toks, m, j), "argument")
+                if (index(w, UNKNOWN)) { prevflag = 0; j = PCM_WE; continue }
                 # Only a lone short flag or a long flag without `=` may take
                 # the next word as its operand; `-I{}` and `--signal=TERM`
                 # carry theirs attached (`xargs -I{} echo git commit`).
-                if (b ~ /^-/) {
-                    prevflag = (b ~ /^-[A-Za-z]$/ || (b ~ /^--/ && index(b, "=") == 0))
-                    j++; continue
+                if (w ~ /^-/) {
+                    prevflag = (w ~ /^-[A-Za-z]$/ || (w ~ /^--/ && index(w, "=") == 0))
+                    j = PCM_WE; continue
                 }
-                if (b ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
-                if (prevflag) { prevflag = 0; j++; continue }
+                if (w ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j = PCM_WE; continue }
+                if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j = PCM_WE; continue }
+                if (prevflag) { prevflag = 0; j = PCM_WE; continue }
             }
             return 0
         }
@@ -7127,7 +7292,7 @@ resolve_primary_mutations() {
     }
 
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci) {
+    function pcm_seg(seg, cwd,    wseg, m, j, toks, args, gcwd, k, sub_, ci) {
         sub(/^[ \t(){]+/, "", seg)
         if (seg == "") return cwd
         wseg = mask_ws(seg)
@@ -7138,26 +7303,16 @@ resolve_primary_mutations() {
         if (ci == 0) return (PCM_CMDUNK ? PCM_UNK : cwd)
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
-        if (PCM_CMDW == "cd") {
+        if (PCM_CMDW == "cd" || PCM_CMDW == "pushd" || PCM_CMDW == "popd") {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
+            # #17149: pushd and popd are read like a cd (pcm_dirstack).
+            if (PCM_CMDW != "cd") return pcm_dirstack(PCM_CMDW, toks, m, cwd)
             # #17094. `cd -` runs to the runtime value of $OLDPWD: unknown.
-            # The directory is a bare ~ or $HOME (expand_cd_arg), then what
-            # pcm_word makes of it -- quote removal, and a variable bound by a
-            # literal assignment earlier in the same command, as for a
-            # checkout target (#15003). A word that still cannot be resolved
-            # is the UNKNOWN cwd. An empty directory is no cd: bash leaves
-            # the cwd alone. A relative directory joins a known cwd and
-            # leaves an unknown one unknown.
+            # The directory is read by pcm_chdir.
             if (m >= 2 && toks[2] == "-") return PCM_UNK
-            if (m >= 2 && toks[2] != "") {
-                cdarg = pcm_word(expand_cd_arg(toks[2], home), "argument")
-                if (index(cdarg, UNKNOWN)) return PCM_UNK
-                cdclass = strip_cd_quoting(cdarg)
-                if (cdclass ~ /^\//) cwd = cdarg
-                else if (cwd != PCM_UNK && cdarg != "" && cwd != "") cwd = cwd "/" cdarg
-            }
+            if (m >= 2 && toks[2] != "") return pcm_chdir(toks[2], cwd)
             return cwd
         }
         # `gh [global flags] pr checkout <N>` (#14973, #15003): gh fetches the
@@ -7174,10 +7329,12 @@ resolve_primary_mutations() {
         k = 2
         while (k <= m && toks[k] ~ /^-/) {
             if (toks[k] == "-C" && k < m) {
-                carg = expand_cd_arg(toks[k+1], home)
-                if (strip_cd_quoting(carg) ~ /^\//) gcwd = carg
-                else if (gcwd != PCM_UNK && gcwd != "") gcwd = gcwd "/" carg
-                k += 2
+                # #17149: resolved like the directory of a cd (pcm_chdir),
+                # so an operand the scan cannot place is the UNKNOWN cwd
+                # instead of a directory that does not exist. The operand is
+                # one shell word even where a blanked substitution cut it.
+                gcwd = pcm_chdir(pcm_wordat(toks, m, k + 1), gcwd)
+                k = PCM_WE
             } else if ((toks[k] == "-c" || toks[k] == "--git-dir" || toks[k] == "--work-tree" || toks[k] == "--namespace") && k < m) {
                 k += 2
             } else {
@@ -15909,6 +16066,19 @@ primary_checkout_registry_protected() {
 # static recognizer now and the directory is resolved like a checkout target;
 # what cannot be resolved is an UNKNOWN cwd and fails closed
 # (resolve_primary_mutations()'s header). It used to be allowed.
+# Also denied (#17149): the same mutation behind a directory change the
+# tracker did not see. A redirection before the command word ended the walk
+# (`> /dev/null cd "$PRIMARY" && git commit -m x`,
+# `2>/dev/null c''d <primary> && git commit -m x`); `pushd` and `popd` were
+# not read at all (`pushd "$PRIMARY" && git commit -m x`); the operand of
+# `git -C` was read raw, so `git -C "$PRIMARY" commit -m x` was judged
+# against a directory that does not exist; and behind a launcher a word that
+# was not literally an option or a duration ended the walk
+# (`timeout "$T" git commit -m z`, T=5 in the agent's shell). The redirection
+# is stepped over with its target, pushd and popd are read like cd, the -C
+# operand is resolved like the directory of a cd, and a word behind a
+# launcher is resolved -- and stepped over when it cannot be. Each used to be
+# allowed.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
@@ -16042,7 +16212,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
             if [[ "$_pcm_unknown" == true ]]; then
                 # #17094: no checkout can be named -- resolving it is what the
                 # scan could not do -- so the remedy is named instead.
-                deny "Blocked: $COMMAND ($_pcm_cmd after a command that may be a cd whose directory this guard cannot resolve statically — a disguised spelling (c\$()d, \${C:-c}d, a command word built from a variable or a glob), a directory named through a variable the command does not bind (cd \"\$DIR\"), an option word in a variable (cd \$OPTS <dir>), or cd - (\$OLDPWD). During an agent step that directory is treated as the PRIMARY checkout, which this would move off the default branch or commits onto, holding fleet sync (wrong-branch). Name the directory literally (cd /abs/path && git commit), bind it in the same command (D=/abs/path; cd \"\$D\" && git commit), or run git from inside the issue worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
+                deny "Blocked: $COMMAND ($_pcm_cmd in a directory this guard cannot resolve statically — a disguised cd spelling (c\$()d, \${C:-c}d, a command word built from a variable or a glob), a directory named through a variable the command does not bind (cd \"\$DIR\", git -C \"\$DIR\" commit), an option word in a variable (cd \$OPTS <dir>), cd - (\$OLDPWD), or a pushd / popd that moves to an entry of the directory stack (pushd \"\$DIR\", pushd +1, popd). During an agent step that directory is treated as the PRIMARY checkout, which this would move off the default branch or commits onto, holding fleet sync (wrong-branch). Name the directory literally (cd /abs/path && git commit, git -C /abs/path commit), bind it in the same command (D=/abs/path; cd \"\$D\" && git commit), or run git from inside the issue worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
             fi
             deny "Blocked: $COMMAND ($_pcm_cmd in the PRIMARY checkout $_pcm_top during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi
