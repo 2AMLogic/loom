@@ -59,6 +59,10 @@
 #   (``` ... ```) is skipped, since those commonly show illustrative link
 #   syntax or example paths that are not meant to resolve.
 #
+#   A target may spell a filename space as "%20" (GitHub and browsers decode
+#   it), so that one escape is decoded to a space before the on-disk
+#   comparison (#16950). No other percent-escape is decoded.
+#
 #   Path resolution normalizes "." / ".." segments algebraically rather than
 #   relying on the OS to walk a literal path — a destination-aware target
 #   like `../../../.loom/docs/foo.md` resolved from an installed directory
@@ -90,8 +94,10 @@
 #     `defaults/**` mode (a link that only resolves once rebased to its
 #     installed directory, and a `defaults/.loom/CLAUDE.md`-style fixture
 #     whose root-relative link must be flagged and whose `.loom/`-relative
-#     links must resolve) — and asserts the checker discriminates correctly
-#     in both modes. Does not touch the real repo tree.
+#     links must resolve) plus a `%20`-spelled filename space (not flagged
+#     when the decoded file exists, still flagged when it does not) — and
+#     asserts the checker discriminates correctly in each. Does not touch
+#     the real repo tree.
 #
 # Exit codes: 0 = clean (or self-test passed); 1 = dangling link(s) found (or
 # self-test failed) — details printed to stderr as `file:line`.
@@ -159,7 +165,7 @@ check_file() {
   while IFS=$'\t' read -r lineno target; do
     [[ -z "$lineno" ]] && continue
 
-    local path_part resolved
+    local path_part decoded resolved
     case "$target" in
       http://* | https://* | mailto:* | "#"*) continue ;;
     esac
@@ -179,7 +185,13 @@ check_file() {
     # "ftp://") not covered by the case above.
     [[ "$path_part" == *"://"* ]] && continue
 
-    resolved="$(normalize_path "${dir}/${path_part}")"
+    # A Markdown destination may spell a filename space as "%20" (#16950):
+    # GitHub and browsers decode it before touching the filesystem, so the
+    # comparison uses the decoded path — the same one-escape decode #16924
+    # specified for the resync migration's link scan. Nothing else is decoded.
+    decoded="${path_part//%20/ }"
+
+    resolved="$(normalize_path "${dir}/${decoded}")"
 
     # `.claude/commands/loom/` only exists on disk as a gitignored, dogfood-
     # only symlink in this repo's own PRIMARY checkout (`scripts/install/
@@ -399,12 +411,69 @@ EOF
   return 0
 }
 
+# --- Self-test: percent-encoded space in the link target --------------------
+# Regression-tests issue #16950: a "%20"-spelled filename space must resolve
+# when the decoded file exists, and must still be flagged when it does not.
+run_self_test_percent_encoded_space() {
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+
+  local self_test_fail=0
+
+  mkdir -p "$tmp/.loom/roles"
+  echo "# Team" >"$tmp/.loom/roles/Team Reviewer.md"
+
+  cat >"$tmp/README.md" <<'EOF'
+# Fixture
+
+A link that spells the filename space as %20: [Reviewer](.loom/roles/Team%20Reviewer.md#team).
+EOF
+
+  echo "check-dangling-links --self-test (percent-encoded space): asserting a %20 link to an existing file is NOT flagged..."
+  local out
+  if out="$(check_file "$tmp" "README.md" 2>&1)"; then
+    echo "  ok: %20 link to an existing file correctly NOT flagged"
+  else
+    echo "SELF-TEST FAIL: a %20 link to an existing file was flagged as dangling: $out" >&2
+    self_test_fail=1
+  fi
+
+  cat >"$tmp/README.md" <<'EOF'
+# Fixture
+
+A %20 link to a file that does not exist: [Gone](.loom/roles/Missing%20Role.md).
+EOF
+
+  echo "check-dangling-links --self-test (percent-encoded space): asserting a %20 link to a missing file is still flagged..."
+  if out="$(check_file "$tmp" "README.md" 2>&1)"; then
+    echo "SELF-TEST FAIL: expected the %20 link to a missing file to be flagged as dangling" >&2
+    self_test_fail=1
+  elif [[ "$out" == *"links '.loom/roles/Missing%20Role.md'"* ]]; then
+    echo "  ok: %20 link to a missing file correctly flagged"
+  else
+    echo "SELF-TEST FAIL: unexpected report: $out" >&2
+    self_test_fail=1
+  fi
+
+  if [[ "$self_test_fail" -ne 0 ]]; then
+    echo "" >&2
+    echo "check-dangling-links --self-test (percent-encoded space): FAIL." >&2
+    return 1
+  fi
+
+  echo "check-dangling-links --self-test (percent-encoded space): OK."
+  return 0
+}
+
 # --- Entry point -------------------------------------------------------------
 if [[ "${1:-}" == "--self-test" ]]; then
   self_test_status=0
   run_self_test || self_test_status=1
   echo ""
   run_self_test_installed_destination_mode || self_test_status=1
+  echo ""
+  run_self_test_percent_encoded_space || self_test_status=1
   exit "$self_test_status"
 fi
 

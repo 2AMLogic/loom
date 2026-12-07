@@ -278,6 +278,50 @@ fn ratification_key_span_attributes_survive_export() {
     }
 }
 
+/// #15329: each failed post the attempt bound counts is one
+/// `ratification_lane.post_failed` span, so it must reach the store under
+/// that name — the one a per-failure query filters on — with the repo, PR,
+/// head and key that say which post was lost.
+#[test]
+fn ratification_post_failed_span_reaches_the_wire_under_its_own_name() {
+    use crate::role_runner::ratification_lane::{post_failed_span, Key};
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let record = post_failed_span(
+        "example-org/part-repo",
+        810,
+        &head.to_ascii_uppercase(),
+        Key::Market,
+        Utc::now(),
+    );
+    let request = build_traces_request(&[TelemetryEnvelope::new(
+        "host",
+        TelemetryRecord::Span(record),
+    )])
+    .unwrap();
+    let wire = request.encode_to_vec();
+    let json =
+        serde_json::to_value(ExportTraceServiceRequest::decode(wire.as_slice()).unwrap()).unwrap();
+    let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["name"], "ratification_lane.post_failed");
+    let attrs = span["attributes"].as_array().unwrap();
+    for (key, value) in [
+        ("loom.repo", "example-org/part-repo"),
+        ("loom.pr_number", "810"),
+        ("loom.head_sha", head),
+        ("loom.ratification.key", "market"),
+        ("loom.ratification.outcome", "post_failed"),
+    ] {
+        assert!(
+            attrs
+                .iter()
+                .any(|pair| pair["key"] == key && pair["value"]["stringValue"] == value),
+            "OTLP lost {key}"
+        );
+    }
+}
+
 /// #9985: an `invoke github` span reaches the OTLP wire with its fixed name,
 /// derived IDs, every `github.*` attribute and `service.name=loom-daemon`.
 #[test]
