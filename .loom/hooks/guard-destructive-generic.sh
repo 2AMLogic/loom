@@ -2005,8 +2005,8 @@ _HASLIVESUBST_AWK='
 # array, which never touches s; only a LONG run pays for one substr(), and
 # that cost is amortised over its >256 chars. Appends land in the small buffer
 # _ob (flushed at ~1 KiB), so a left-operand copy is bounded by the buffer,
-# not by everything built so far. Globals, not locals: the three callers never
-# nest, and each calls ob_reset() first.
+# not by everything built so far. The callers never nest and each calls
+# ob_reset() before it starts writing to the shared buffer.
 function ob_reset() { _oo = ""; _ob = ""; _obn = 0 }
 function ob_flush() { _oo = _oo _ob; _ob = ""; _obn = 0 }
 function ob_lit(t,   l) {
@@ -11905,8 +11905,8 @@ rm_scope_literal_same_command_resolve() {
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
 # UNQUOTED-HEREDOC-BODY SUBSTITUTION SPANS ARE SCANNED AS A SECOND PASS (#8035)
 #
-# extract_write_targets() is the public entry point and is now THREE scans of
-# the same scanner over three texts: the command itself; the inner text of
+# extract_write_targets() runs the same scanner over the command itself and
+# three additional views when applicable: the inner text of
 # every live `$( … )`/backtick span found in an UNQUOTED-delimiter heredoc
 # body (heredoc_unquoted_subst_spans(), see its full header beside
 # _hd_collect_subst_spans() above for why bash executes that text, why a quoted
@@ -11914,7 +11914,7 @@ rm_scope_literal_same_command_resolve() {
 # append); and, as of #16823, the inner text of every live substitution that
 # hides behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED
 # COMMAND SUBSTITUTION" block comment above); and, as of #17206, the OUTER
-# VIEW of the command when an unquoted `$( … )` body holds whitespace
+# VIEW of the command when a live `$( … )` or backtick body holds whitespace
 # (subst_ws_outer_view(), see its own header below for the measured fail-open
 # and why this is a separate pass rather than a wider mask_ws()). The passes
 # never share awk process state, so the later ones can only ever ADD write
@@ -11945,7 +11945,7 @@ extract_write_targets() {
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
     # A fourth text over the same scanner (#17206): the OUTER view of the
-    # command when an unquoted `$( … )` body holds whitespace, which the first
+    # command when a `$( … )` or backtick body holds whitespace, which the first
     # scan splits into several words. Appended last for the same reason as the
     # two above, so a command that denies today keeps its exact reason.
     subst_ws_outer_view_text "$1" || _wt_rc=$?
@@ -11956,7 +11956,7 @@ extract_write_targets() {
 }
 
 # =============================================================================
-# OUTER VIEW OF A COMMAND: WHITESPACE INSIDE A `$( … )` BODY (#17206)
+# OUTER VIEW OF A COMMAND: WHITESPACE INSIDE A COMMAND SUBSTITUTION (#17206)
 #
 # _extract_write_targets_scan() splits every segment into words with
 # `split(seg, toks, /[ \t]+/)` -- plain whitespace splitting. An UNQUOTED
@@ -11978,10 +11978,10 @@ extract_write_targets() {
 # confirmed on disk.
 #
 # THE FIX, additive like the #8035 / #16823 span passes: when any outermost
-# `$( … )` body holds whitespace, subst_ws_outer_view() returns the command
-# with that body collapsed to `$(_)` -- the command as the OUTER shell words
-# see it, the substitution opaque -- and extract_write_targets() runs the SAME
-# scanner over that view as one more pass. In the view the row above is
+# `$( … )` or backtick body holds whitespace, subst_ws_outer_view() returns
+# the command with an underscore between the original delimiters of each
+# substitution. extract_write_targets() scans this view for the destination
+# seen by the outer command. In the view the row above is
 # `cp report.txt src/$(_)/p.sh`: the cp/mv branch judges `src/$(_)/p.sh`, and
 # the existing #4921 directory-component deny names it. The first scan still
 # runs over the original text, so every inner `>` or write idiom it exposes
@@ -12002,19 +12002,14 @@ extract_write_targets() {
 #                 balances it, counting every `(` / `)` at that level, so
 #                 `$(( … ))` arithmetic and `$( (x; y) )` balance too.
 #   ' … '         inert at every level: no `$(` opens, no `)` closes.
-#   " … "         inert, except that `$(` stays live inside it.
+#   " … "         both substitution openers stay live inside it.
 #   \x            outside single quotes the next byte is literal data: `\$(`
 #                 opens nothing and `\)` closes nothing.
-#   ` … `         a backtick INSIDE a level opens an opaque span to the next
-#                 backtick, so a `)` in it cannot close the level early.
+#   ` … `         opens an opaque level until the next unescaped backtick;
+#                 quotes and parentheses inside do not close it.
 #   whitespace    at any level below the outer one marks the command, whatever
 #                 quotes it sits in: `$(echo "a b")` splits into two words at
 #                 expansion exactly like `$(echo a b)`.
-#
-# A backtick at the OUTER level opens nothing and is opaque to the next
-# backtick. #16842 owns that spelling and its verdicts are not changed here;
-# a backtick INSIDE a path component is handled where such a target is judged
-# (the #4921 block in the Bash-tool write-confinement check).
 #
 # NOT MODELLED, with the direction of each:
 #   * A `case` inside the body: its pattern `)` closes the level early. The
@@ -12029,10 +12024,10 @@ extract_write_targets() {
 #   * Statement separators inside a body are not special here -- the walker
 #     never cuts at them -- so a body holding BOTH a separator and whitespace
 #     is collapsed too. That is the correct outer view; the separator-only
-#     shapes stay with #16861.
+#     shapes stay with #16861 and #16842.
 # =============================================================================
 _SUBSTWSOUTER_AWK="$_HASLIVESUBST_AWK"'
-function subst_ws_outer_view(s,   n, C, i, j, c, nx, lvl, q, par, kind, esc, run, hasws, SQ, DQ, BQ) {
+function subst_ws_outer_view(s,   n, C, i, c, nx, lvl, q, par, kind, esc, run, hasws, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -12060,29 +12055,29 @@ function subst_ws_outer_view(s,   n, C, i, j, c, nx, lvl, q, par, kind, esc, run
         # A backtick body is opaque to the next backtick (parsed lazily), and
         # a quote in it is data.
         if (lvl > 0 && kind[lvl] == "B") {
-            if (c == BQ) lvl--
+            if (c == BQ) {
+                lvl--
+                if (lvl == 0) run = i
+            }
             i++
             continue
         }
-        if (c == "$" && nx == "(") {
-            # The OUTERMOST body is opaque in this view: emit `$(_` and resume
-            # at its closing `)`, so a word or operand inside the body is never
-            # an outer argument.
-            if (lvl == 0) { ob_run(s, C, run, i + 2); ob_lit("_"); run = n + 1 }
+        if ((c == "$" && nx == "(") || c == BQ) {
+            # Copy the opening delimiter, replace the entire outer body with
+            # one marker, and resume copying at its closing delimiter.
+            i += (c == BQ ? 1 : 2)
+            if (lvl == 0) {
+                ob_run(s, C, run, i)
+                ob_lit("_")
+                run = n + 1
+            }
             lvl++
-            q[lvl] = ""; par[lvl] = 0; kind[lvl] = "P"
-            i += 2
+            q[lvl] = ""
+            par[lvl] = 0
+            kind[lvl] = (c == BQ ? "B" : "P")
             continue
         }
-        # Only INSIDE a level: a backtick there can hide the closing paren.
-        if (c == BQ && lvl > 0) {
-            lvl++
-            q[lvl] = ""; par[lvl] = 0; kind[lvl] = "B"
-            i++
-            continue
-        }
-        # Double quotes at this level: only the matching quote ends them (a
-        # `$(` in them was already taken above; it stays live).
+        # Both live substitution openers were already handled above.
         if (q[lvl] == DQ) {
             if (c == DQ) q[lvl] = ""
             i++
@@ -12096,12 +12091,6 @@ function subst_ws_outer_view(s,   n, C, i, j, c, nx, lvl, q, par, kind, esc, run
                 i++
                 continue
             }
-        } else if (c == BQ) {
-            # Outer level: opaque to the next backtick (#16842 owns it).
-            j = i + 1
-            while (j <= n && C[j] != BQ) j++
-            i = j + 1
-            continue
         }
         if (c == SQ) { q[lvl] = SQ; i++; continue }
         if (c == DQ) { q[lvl] = DQ; i++; continue }
@@ -12116,22 +12105,22 @@ function subst_ws_outer_view(s,   n, C, i, j, c, nx, lvl, q, par, kind, esc, run
 # subst_ws_outer_view_text <command-text>
 #
 # Set $_SW_OUTER_TEXT to the outer view of <command-text>
-# (subst_ws_outer_view() above), or EMPTY when no `$( … )` body holds
+# (subst_ws_outer_view() above), or EMPTY when no command substitution holds
 # whitespace. Global rather than stdout, same convention and reason as
 # dq_subst_span_text()/_DQ_SPAN_TEXT: no command-substitution subshell on the
 # hot path just to learn there is nothing to do.
 #
-# HOT PATH: the awk fork is gated behind two pure-bash tests -- a `$(` in the
-# command, then whitespace somewhere after it, a cheap necessary condition for
-# the shape. The walker makes the real decision.
+# HOT PATH: only fork awk when whitespace follows a possible opening
+# delimiter. The walker checks quoting and finds the end of the body.
 _SW_OUTER_TEXT=""
 subst_ws_outer_view_text() {
     _SW_OUTER_TEXT=""
     case "$1" in
-        *'$('*) ;;
+        *'$('*|*'`'*) ;;
         *) return 0 ;;
     esac
-    [[ "$1" =~ \$\(.*[[:space:]] ]] || return 0
+    local opener_re='(\$\(|`).*[[:space:]]'
+    [[ "$1" =~ $opener_re ]] || return 0
     _SW_OUTER_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_SUBSTWSOUTER_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { printf "%s", subst_ws_outer_view(buf) }')

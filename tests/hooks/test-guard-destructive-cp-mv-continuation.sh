@@ -614,8 +614,8 @@ assert_allow "cp-mv-continuation (bk) PIN: cp at the very end of the command, no
 # and was never unresolvable to that backstop.
 #
 # Two changes, both fail-closed only:
-#   * an extra scan over the OUTER view of the command (each `$( … )` body
-#     holding whitespace collapsed to `$(_)`), so the destination is judged
+#   * an extra scan over the OUTER view of the command with command
+#     substitutions collapsed to one word, so the destination is judged
 #     as one word -- see subst_ws_outer_view() in guard-destructive-generic.sh;
 #   * a live backtick in a write TARGET is marked unresolvable like a `$`
 #     (the #4921 block only; rm scope is untouched).
@@ -650,6 +650,21 @@ assert_deny_reason_matches "cp-mv-continuation (sc) #17206: backtick inside a di
 
 assert_deny "cp-mv-continuation (sd) #17206: same backtick spelling via mv -> deny" \
     'mv report.txt src/`echo sub`/f' "$WT_SUB_DIR"
+
+# Use a fictitious lookup as input to the hook. The last word in its body
+# contains a climb, but the known directory prefix of the target is src/.
+bt_component='`fixture_lookup ../../../../fixture-only/branch`'
+bt_dir_reason="write target 'src/\`_\`/leaf' contains an unexpanded shell variable in a directory component"
+for writer in 'cp report.txt' 'mv report.txt' 'echo hi >' 'tee' 'sed -i s/a/b/' 'mkdir -p'; do
+    assert_deny_reason_matches "#17206: $writer checks the whole backtick destination" \
+        "$writer src/$bt_component/leaf" "$bt_dir_reason" "$WT_SUB_DIR"
+done
+assert_deny_reason_matches "#17206: backtick with multiple arguments keeps the destination prefix" \
+    'cp report.txt src/`fixture_lookup %s ../../../../fixture-only/branch`/leaf' "$bt_dir_reason" "$WT_SUB_DIR"
+assert_deny_reason_matches "#17206: escaped backtick inside a body keeps the destination prefix" \
+    'cp report.txt src/`fixture_lookup\`name ../../../../fixture-only/branch`/leaf' "$bt_dir_reason" "$WT_SUB_DIR"
+assert_deny_reason_matches "#17206: backtick as the first component leaves the path root unknown" \
+    "cp report.txt $bt_component/leaf" "write target '\`_\`/leaf' is an unexpanded shell variable from the path root down" "$WT_SUB_DIR"
 
 # --- the issue's fourth table row: a `$( … )` body with a separator, still
 # INSIDE a path component (the stranded-destination shapes are #16861's).
@@ -691,6 +706,8 @@ assert_allow "cp-mv-continuation (sm) #17206 BOUNDARY: backtick in the FINAL com
 # --- BOUNDARY: a single-quoted backtick is a literal file name.
 assert_allow "cp-mv-continuation (sn) #17206 BOUNDARY: single-quoted backtick is literal -> allow" \
     'cp report.txt '\''src/`echo sub`/f'\''' "$WT_SUB_DIR"
+assert_allow "#17206: escaped backticks in a directory name stay literal" \
+    'cp report.txt src/\`literal\`/leaf' "$WT_SUB_DIR"
 
 # --- BOUNDARY: a substitution in a SOURCE operand is not the destination.
 assert_allow "cp-mv-continuation (so) #17206 BOUNDARY: \$( … ) in a source operand, literal destination -> allow" \
