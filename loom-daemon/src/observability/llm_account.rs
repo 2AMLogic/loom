@@ -100,6 +100,19 @@ pub fn agreed<'a>(launches: impl IntoIterator<Item = &'a TraceAttributes>) -> Op
     agreed_under(launches, KEY)
 }
 
+/// Whether `tokens.cacheAffinity` matched its preferred account (`"true"` /
+/// `"false"`), stamped on `loom.runtime.run` at seat draw and propagated to
+/// `loom.runtime.usage`. Absent when affinity was disabled or pinned.
+pub const CACHE_AFFINITY_HIT_KEY: &str = "loom.tokens.cache_affinity_hit";
+
+/// Stamp [`CACHE_AFFINITY_HIT_KEY`] on a launch's attributes (`"true"` /
+/// `"false"`). No-op when prompt-cache affinity was inactive or bypassed.
+pub fn stamp_cache_affinity_hit(attributes: &mut TraceAttributes, hit: Option<bool>) {
+    if let Some(hit) = hit {
+        attributes.insert(CACHE_AFFINITY_HIT_KEY.into(), if hit { "true" } else { "false" }.into());
+    }
+}
+
 /// Stamp the seats `launches` agree on onto a usage span's attributes, each
 /// key on its own terms.
 pub fn stamp_agreed<'a>(
@@ -107,7 +120,7 @@ pub fn stamp_agreed<'a>(
     launches: impl IntoIterator<Item = &'a TraceAttributes>,
 ) {
     let launches: Vec<&TraceAttributes> = launches.into_iter().collect();
-    for key in [KEY, CODEX_KEY] {
+    for key in [KEY, CODEX_KEY, CACHE_AFFINITY_HIT_KEY] {
         if let Some(name) = agreed_under(launches.iter().copied(), key) {
             attributes.insert(key.into(), name);
         }
@@ -122,11 +135,23 @@ pub fn stamp_agreed<'a>(
 /// launched under is annotated. Best-effort: an untraced launch, a span that
 /// is already closed or an unreadable journal leaves the seat unstamped.
 pub fn record_drawn_seat(root: &Path, runtime: &str, account: &str) {
+    record_drawn_seat_with_affinity(root, runtime, account, None);
+}
+
+/// Same as [`record_drawn_seat`], also stamping `loom.tokens.cache_affinity_hit`
+/// when prompt-cache affinity was active for this draw.
+pub fn record_drawn_seat_with_affinity(
+    root: &Path,
+    runtime: &str,
+    account: &str,
+    cache_affinity_hit: Option<bool>,
+) {
     let Some((journal, _, launch)) = super::lifecycle::inherited_context(root) else {
         return;
     };
     let mut attributes = TraceAttributes::new();
     stamp(&mut attributes, runtime, Some(account));
+    stamp_cache_affinity_hit(&mut attributes, cache_affinity_hit);
     if attributes.is_empty() {
         return;
     }
