@@ -3882,7 +3882,7 @@ for issue in $LINKED_ISSUES; do
     # 13 STALE-MARKER and 1 ERROR do NOT ("could not run" is not "criteria met").
     AC_RC=0
     ./.loom/scripts/classify-ac-verification.sh --issue "$issue" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" >/dev/null || AC_RC=$?
-    case "$AC_RC" in 0|10|11) ;; *) echo "Issue #$issue: out-of-band AC unverified — NOT unblocking dependents (the daemon holds the close)"; continue ;; esac
+    case "$AC_RC" in 0|10|11) ;; *) echo "Issue #$issue: AC gate not cleared (exit $AC_RC) — NOT unblocking dependents (the daemon holds on 12/13; on 1 it defers and retries)"; continue ;; esac
   fi
   # Read the live state for this unblocking decision.
   if [ "$(forge_get_issue_state "$REPO" "$issue")" = "CLOSED" ]; then READY_TO_UNBLOCK="$READY_TO_UNBLOCK $issue"; fi
