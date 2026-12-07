@@ -256,16 +256,46 @@ impl WorkerCommand {
     }
 }
 
-/// The credential helper's own diagnostics (`credential`), the only text from
-/// Git's stderr that is ever surfaced (#14433).
+/// The credential helper can fail before Git receives a response from the forge.
 const HELPER_CAUSES: [&str; 2] = [
     "forge authentication helper failed",
     "forge authentication unavailable",
 ];
 
-fn helper_cause(stderr: &[u8]) -> Option<&'static str> {
+/// Return only static labels. Git and the remote may include credentials or
+/// authenticated URLs anywhere in their diagnostics.
+fn git_failure_cause(operation: &str, stderr: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(stderr);
-    HELPER_CAUSES.into_iter().find(|cause| text.contains(cause))
+    let helper = HELPER_CAUSES.into_iter().find(|cause| text.contains(cause));
+    if helper.is_some() || operation != "push" {
+        return helper;
+    }
+    let mut fallback = "unrecognized push failure";
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("! [rejected]") {
+            if line.ends_with("(non-fast-forward)") || line.ends_with("(fetch first)") {
+                return Some("non-fast-forward");
+            }
+            fallback = "push rejected";
+        } else if line.starts_with("! [remote rejected]") {
+            fallback = "remote rejected push";
+        } else if line.starts_with("remote: error: GH006:") {
+            return Some("protected branch");
+        } else if line.starts_with("remote: error: GH013:") {
+            return Some("repository ruleset declined");
+        } else if line.starts_with("fatal: Authentication failed for ") {
+            return Some("authentication failed");
+        } else if line.starts_with("fatal: unable to access ")
+            && line.ends_with("The requested URL returned error: 403")
+        {
+            return Some("access forbidden (HTTP 403)");
+        } else if line == "remote: Repository not found."
+            || (line.starts_with("fatal: repository ") && line.ends_with(" not found"))
+        {
+            return Some("repository not found");
+        }
+    }
+    Some(fallback)
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -301,18 +331,19 @@ fn git_envs(
     for name in strip {
         command.env_remove(name);
     }
+    let operation = args.first().copied().unwrap_or("operation");
+    if operation == "push" {
+        command.env("LC_ALL", "C");
+    }
     let result = command.output().context("start workspace Git operation")?;
     if !result.status.success() {
         // Neither URLs nor Git's stderr are emitted: a configured helper may
         // include a secret in its own diagnostic. Preserve the clone in place.
-        // The one exception is a fixed allowlist of this binary's own helper
-        // messages (never Git's text), so a failed push names its cause.
-        let cause = helper_cause(&result.stderr)
+        let cause = git_failure_cause(operation, &result.stderr)
             .map(|cause| format!(", cause: {cause}"))
             .unwrap_or_default();
         bail!(
-            "workspace Git {} failed ({}{cause}); work is retained for recovery",
-            args.first().unwrap_or(&"operation"),
+            "workspace Git {operation} failed ({}{cause}); work is retained for recovery",
             result.status
         );
     }
@@ -2033,19 +2064,39 @@ mod temp_probe_tests {
 }
 
 #[cfg(test)]
-mod helper_cause_tests {
+mod git_failure_cause_tests {
     use super::*;
 
-    /// #14433: only this binary's own helper diagnostics are surfaced from
-    /// Git's stderr; anything else (URLs, a secret a helper printed) is not.
     #[test]
-    fn only_the_credential_helpers_own_diagnostics_name_a_push_cause() {
+    fn push_refusals_report_only_fixed_causes() {
+        for (diagnostic, expected) in [
+            (" ! [rejected]        b -> b (non-fast-forward)", "non-fast-forward"),
+            (" ! [rejected]        b -> b (fetch first)", "non-fast-forward"),
+            ("remote: error: GH006: Protected branch update failed for refs/heads/b.", "protected branch"),
+            ("remote: error: GH013: Repository rule violations found for refs/heads/b.", "repository ruleset declined"),
+            ("fatal: Authentication failed for 'https://example.invalid/'", "authentication failed"),
+            ("fatal: unable to access 'https://example.invalid/': The requested URL returned error: 403", "access forbidden (HTTP 403)"),
+            ("fatal: repository 'https://example.invalid/' not found", "repository not found"),
+            (" ! [remote rejected] b -> b (pre-receive hook declined)", "remote rejected push"),
+            (" ! [rejected]        b -> b (already exists)", "push rejected"),
+            ("fatal: could not resolve host example.invalid", "unrecognized push failure"),
+        ] {
+            let stderr = format!("To https://x:ghs_FAKE_TOKEN@example.invalid/r\n{diagnostic}\nerror: failed to push some refs\n");
+            assert_eq!(git_failure_cause("push", stderr.as_bytes()), Some(expected), "{diagnostic}");
+        }
+    }
+
+    #[test]
+    fn helper_failures_take_precedence_and_remain_visible_on_reads() {
         let stderr = b"Error: forge authentication helper failed\nfatal: could not read Username for 'https://github.com'\n";
-        assert_eq!(helper_cause(stderr), Some("forge authentication helper failed"));
+        assert_eq!(git_failure_cause("fetch", stderr), Some("forge authentication helper failed"));
         let missing = b"Error: forge authentication unavailable; provide an external gh profile";
-        assert_eq!(helper_cause(missing), Some("forge authentication unavailable"));
+        assert_eq!(git_failure_cause("push", missing), Some("forge authentication unavailable"));
         assert_eq!(
-            helper_cause(b"fatal: unable to access 'https://x:ghs_SECRET@github.com/a/b/'"),
+            git_failure_cause(
+                "fetch",
+                b"fatal: Authentication failed for 'https://x:ghs_FAKE_TOKEN@example.invalid/'"
+            ),
             None
         );
     }
