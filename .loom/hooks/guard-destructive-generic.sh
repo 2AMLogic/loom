@@ -66,6 +66,25 @@
 #   write-confinement scan (shell_only), so the catastrophic tier keeps
 #   interpreter bodies visible for #5198/#5205.
 # ------------------------------------------------------------------------
+# FORWARD-PORT (Loom #16821, 2026-12-05) -- same route as above: the fix for
+# rjwalters/repo#930 (`<>` read-write redirection is not seen as a write) went
+# upstream first and is forward-ported here so this copy stops carrying the
+# gap while #16470 waits for a pinned release.
+#
+#   Source : rjwalters/repo PR #934, branch feature/issue-930 @
+#            ba33659a5fe44f5b6fc2d52aac8a96144ba95a57 -- UNMERGED upstream at
+#            port time, so there is no release commit to pin; re-check the
+#            upstream state at the #16470 re-vendor.
+#   Ported : rw_redir() / rw_target(), applied at the three scan sites
+#            (emit_redirs(), which here also serves the cd/pushd arm where
+#            upstream has a separate cd_redir_targets(); the
+#            STDIN-REDIRECTION EXCLUSION; and the NUMBERED-FD OUTPUT-REDIRECT
+#            EXCLUSION, this copy's name for upstream's stdout_redir).
+#   Adapted: targets go through resolve_var_q(), this copy's quote-aware
+#            resolver, as every emit_redirs() site does; upstream's
+#            ln/install/touch creator cases are dropped (this copy has no
+#            creator scan) and its mkdir scan is covered instead.
+# ------------------------------------------------------------------------
 # ============================================================================
 #
 # Claude Code PreToolUse hook that intercepts Bash commands before execution.
@@ -11693,6 +11712,10 @@ rm_scope_literal_same_command_resolve() {
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
 #     recognized and EXCLUDED — it never writes a file.
+#   - `<>` read-write redirection (#16821), in the same three spellings
+#     (`<>file`, `<> file`, `3<>file`): bash opens the target for writing and
+#     creates it when missing, so it is a write target exactly like `>`.
+#     Classified by rw_redir() below.
 #   - `tee <file>...`            — every non-flag argument is a target.
 #   - `sed -i ... <script> <file>...` — only when an -i/-i* flag is present;
 #     the FIRST non-flag argument is assumed to be the sed script, the rest
@@ -11710,13 +11733,17 @@ rm_scope_literal_same_command_resolve() {
 #     the attached `-m0755` / `--mode=0755` forms are already excluded by the
 #     leading-`-` flag test itself.
 #
-# In the four idiom scans above (NOT the `>`/`>>` scan, which has its own
+# In the four idiom scans above (NOT the `>`/`>>`/`<>` scan, which has its own
 # operator detection), a `<` stdin redirection is recognized and EXCLUDED
 # (#5369): neither the operator token (`<`, `0<`, `</path`) nor the file a
 # bare `<` reads FROM is a write target. Skipping it fixes both a false DENY
 # (phantom `<repo>/<` targets on `tee f < in`) and, for `cp`/`mv` — whose
 # destination is the LAST non-flag token — a false ALLOW where a trailing
 # `< in` displaced the real destination. See the inline comment at the scan.
+# A `<>` token is NOT filed under this exclusion (#16821): it is an output
+# redirection, excluded from the idiom scans by the numbered-fd exclusion
+# below (bare form and operand included, so it cannot displace a cp/mv
+# destination either) and emitted as a write by the operator scan.
 #
 # Likewise, a same-line NUMBERED-FD output redirect (`2>/dev/null`, `2>&1`,
 # `1>/tmp/x`, ...) is recognized and EXCLUDED from those same three idiom
@@ -11910,6 +11937,42 @@ _extract_write_targets_scan() {
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
 #
+# rw_redir(mt) -- `<>` read-write redirection (#16821, forward-ported from the
+# upstream fix for the same defect, rjwalters/repo#930). bash opens its target
+# for reading AND writing and creates it when missing (`cat <> f` leaves an
+# empty `f`; a descriptor opened this way is written through), so for this
+# scan it is an OUTPUT redirection, not the stdin redirect the
+# STDIN-REDIRECTION EXCLUSION used to file it under. Classifies a
+# quote-MASKED token (mtoks[], so a quoted `>` is never the operator):
+#   1   bare `<>` / `n<>`             -- the target is the NEXT token
+#   2   attached `<>file` / `n<>file` -- the target is the rest of the token
+#   3   `<>` glued to `&`, `(`, `<` or `>` -- bash rejects `<>&x`, `<>(x)`,
+#       `<><x` and `<>>x` outright: an operator token that names no file,
+#       and still never a tee/sed/cp/mv/mkdir operand
+#   0   not a `<>` operator
+# Same token-boundary shape as the `>`/`>>` operator tests in emit_redirs().
+function rw_redir(mt) {
+    if (mt ~ /^[0-9]*<>$/) return 1
+    if (mt ~ /^[0-9]*<>[^ \t&(<>]/) return 2
+    if (mt ~ /^[0-9]*<>/) return 3
+    return 0
+}
+# rw_target() -- text of the file the `<>` token at j writes, given its
+# rw_redir() kind; "" when it names none. The bare form skips an operand that
+# starts with `&`, `<` or `>`: those bytes begin another operator or a process
+# substitution (`<> <(cmd)` opens the substitution /dev/fd path), never a
+# filename -- unquoted they cannot start a word, and a quoted one reaches
+# mtoks[] behind its quote byte.
+function rw_target(j, rw,   op) {
+    if (rw == 1) {
+        if (j + 1 > m || mtoks[j+1] ~ /^[&<>]/) return ""
+        return toks[j+1]
+    }
+    if (rw != 2) return ""
+    op = toks[j]
+    sub(/^[0-9]*<>/, "", op)
+    return op
+}
 # The operator prefix (#16826) is an optional fd number OR the `&` of the
 # combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
 # form of `&>`. #16203 stopped qsplit() from reading that `&` as the
@@ -11925,13 +11988,22 @@ _extract_write_targets_scan() {
 #
 # Group boundaries are split before tokenization. The cwd and variable table
 # therefore come from the shell that opens the redirect.
-function emit_redirs(cwd,   j, k, mt, tk, op, closed) {
+function emit_redirs(cwd,   j, k, mt, tk, op, closed, rw) {
     for (j = 1; j <= m; j++) {
         mt = mtoks[j]
         tk = toks[j]
         # Keep attached redirects visible even behind a closer whose opener
         # the command scanner did not recognize.
         if (sub(/^\)+/, "", mt)) sub(/^\)+/, "", tk)
+        if (mt == "") continue
+        # `<>` (#16821) is a write target in every spelling, except an
+        # operand rw_target() refuses.
+        rw = rw_redir(mt)
+        if (rw) {
+            op = rw_target(j, rw)
+            if (op != "") print cwd SEP resolve_var_q(op)
+            continue
+        }
         if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
@@ -12392,8 +12464,12 @@ function sw_restore(d,   k, n, i, a) {
             # Deliberately NOT matched: `<<`, `<<-`, `<<<`. Those are heredoc
             # /herestring operators handled separately by the pre-tokenization
             # heredoc machinery above (mask_heredoc_bodies_selective) and by
-            # #5232/#5233; the `[^<]` guard below keeps this fix strictly
-            # disjoint from that one.
+            # #5232/#5233; excluding a second `<` in the class below keeps this
+            # fix strictly disjoint from that one. A second `>` is excluded for
+            # the same reason (#16821): `<>` is the read-WRITE operator, an
+            # output redirection -- rw_redir() marks its tokens in the
+            # NUMBERED-FD OUTPUT-REDIRECT EXCLUSION and emit_redirs() emits
+            # its target as a write.
             delete stdin_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -12404,7 +12480,7 @@ function sw_restore(d,   k, n, i, a) {
                         stdin_redir[k] = 1
                         break
                     }
-                } else if (mtoks[j] ~ /^[0-9]*<[^<]/) {
+                } else if (mtoks[j] ~ /^[0-9]*<[^<>]/) {
                     stdin_redir[j] = 1
                 }
             }
@@ -12443,6 +12519,15 @@ function sw_restore(d,   k, n, i, a) {
             # Attached form (`2>/dev/null`, `2>>/tmp/log`): the single token
             # already carries both the operator and its target, so only that
             # one token needs excluding.
+            #
+            # `<>` read-write redirection (#16821, rw_redir()) is excluded here
+            # in EVERY spelling, the bare one included -- unlike a bare
+            # `>`/`>>`, which stays outside as just stated. Its operator token
+            # is never a tee/sed-i/cp/mv/mkdir operand and the bare form owns
+            # the next token as well, so neither can displace the
+            # LAST-operand destination of cp/mv (the #5369 displacement, through
+            # `<>`). Kind 3 (a form bash rejects) names no file and is marked
+            # for the same reason.
             delete numfd_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -12454,6 +12539,9 @@ function sw_restore(d,   k, n, i, a) {
                 } else if (mtoks[j] ~ /^[0-9]+>>?[^ \t&(>]/) {
                     numfd_redir[j] = 1
                 }
+                rw = rw_redir(mtoks[j])
+                if (rw > 0) numfd_redir[j] = 1
+                if (rw == 1 && j + 1 <= m && toks[j+1] != "") numfd_redir[j+1] = 1
             }
 
             if (toks[1] == "tee") {
