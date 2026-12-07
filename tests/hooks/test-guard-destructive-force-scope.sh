@@ -944,6 +944,92 @@ assert_ask_reason_matches "#6077: cd back into the main (protected) root and res
 
 rm -rf "$FORCE_6077_REPO"
 
+# ---- #17168: a leading redirection before the command word hid the force op. ----
+# bash lets redirections precede the command word; parse_force_ops() found the
+# command word in toks[1] after the assignment strip only, so `2>/dev/null`
+# itself sat in that slot and `2>/dev/null git -C <main> reset --hard HEAD`
+# was never dispatched. Probed on origin/main @ 5653583cf with bash 5.2.21,
+# cwd = the linked `.loom-managed` worktree of this fixture: every row of
+# parts 1 through 3 and the resolved-operand row of part 4 ALLOWED (bash
+# really ran the reset), and the two unresolved-operand rows of part 4 already
+# denied, on the operand. The prefix is skipped for the git dispatch only --
+# the cwd tracker still reads the raw segment (#16912, #17139) -- and its
+# operand is never resolved: the op behind it is dispatched whatever the
+# operand names.
+FS_17168_REPO=$(make_wt_repo_linked)
+FS_17168_WT="$FS_17168_REPO/.loom/worktrees/issue-1"
+FS_17168_LOG="/tmp/loom-test-$$-17168-fs.log"
+
+# 1. The two force ops of the issue.
+assert_ask "force-op behind a leading redirection (#17168): 2>/dev/null git -C <main> reset --hard HEAD asks" \
+    "2>/dev/null git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): 2>/dev/null git -C <main> push --force origin HEAD asks" \
+    "2>/dev/null git -C \"$FS_17168_REPO\" push --force origin HEAD" "$FS_17168_WT"
+
+# 2. Every spelling of the operator, and more than one.
+assert_ask "force-op behind a leading redirection (#17168): '>/dev/null 2>&1' git -C <main> reset --hard HEAD asks" \
+    ">/dev/null 2>&1 git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): '</dev/null' git -C <main> push -f origin HEAD asks" \
+    "</dev/null git -C \"$FS_17168_REPO\" push -f origin HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): '&>/dev/null' git -C <main> push --force-with-lease origin feature/x asks" \
+    "&>/dev/null git -C \"$FS_17168_REPO\" push --force-with-lease origin feature/x" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): '2>>log' git -C <main> reset --hard HEAD asks" \
+    "2>>\"$FS_17168_LOG\" git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): '{o}>/dev/null' git -C <main> reset --hard HEAD asks" \
+    "{o}>/dev/null git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): spaced '2> /dev/null' git -C <main> reset --hard HEAD asks" \
+    "2> /dev/null git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): spaced '> /dev/null' git -C <main> push --force origin HEAD asks" \
+    "> /dev/null git -C \"$FS_17168_REPO\" push --force origin HEAD" "$FS_17168_WT"
+
+# 3. The words bash lets interleave with the redirections before the command.
+assert_ask "force-op behind a leading redirection (#17168): 'X=/tmp 2>/dev/null' -- an assignment before the redirection" \
+    "X=/tmp 2>/dev/null git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): '2>/dev/null X=/tmp' -- an assignment behind the redirection" \
+    "2>/dev/null X=/tmp git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): '2>&1 X=/tmp' -- the dup operand, then an assignment" \
+    "2>&1 X=/tmp git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): '2>/dev/null sudo git' -- sudo behind the redirection" \
+    "2>/dev/null sudo git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): in a later segment -- 'echo ok; 2>/dev/null git ...'" \
+    "echo ok; 2>/dev/null git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): after a tracked cd -- 'cd <main> && 2>/dev/null git reset --hard HEAD'" \
+    "cd \"$FS_17168_REPO\" && 2>/dev/null git reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168): the -C argument still resolves through a same-command assignment" \
+    "X=\"$FS_17168_REPO\"; 2>/dev/null git -C \"\$X\" reset --hard HEAD" "$FS_17168_WT"
+
+# 4. An operand that is not a literal path is never resolved by the prefix
+# skip: the op behind it is dispatched whatever the operand names. The operand
+# itself is left to the scans that always judged it -- resolved through a
+# same-command assignment, or failing closed when nothing can resolve it.
+assert_ask "force-op behind a leading redirection (#17168): a variable operand '2>\"\$LOG\"' resolved by a same-command assignment -- the op behind it asks" \
+    "LOG=\"$FS_17168_LOG\"; 2>\"\$LOG\" git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_deny_reason_matches "force-op behind a leading redirection (#17168): an operand no scan can resolve '2>\"\$LOG\"' fails closed on its own (never resolved)" \
+    "2>\"\$LOG\" git -C \"$FS_17168_REPO\" reset --hard HEAD" 'unexpanded shell variable' "$FS_17168_WT"
+assert_deny_reason_matches "force-op behind a leading redirection (#17168): an operand no scan can resolve '2>\$(mktemp)' fails closed on its own (never resolved)" \
+    "2>\$(mktemp) git -C \"$FS_17168_REPO\" reset --hard HEAD" 'unexpanded shell variable' "$FS_17168_WT"
+
+# 5. The controls keep their verdicts, and nothing new asks.
+assert_ask "force-op behind a leading redirection (#17168 control): bare git -C <main> reset --hard HEAD still asks" \
+    "git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+assert_ask "force-op behind a leading redirection (#17168 control): bare git -C <main> push --force origin HEAD still asks" \
+    "git -C \"$FS_17168_REPO\" push --force origin HEAD" "$FS_17168_WT"
+assert_allow "force-op behind a leading redirection (#17168 control): 2>/dev/null git -C <main> reset (no --hard) allows" \
+    "2>/dev/null git -C \"$FS_17168_REPO\" reset" "$FS_17168_WT"
+assert_allow "force-op behind a leading redirection (#17168 control): 2>/dev/null git -C <main> push origin HEAD (no force) allows" \
+    "2>/dev/null git -C \"$FS_17168_REPO\" push origin HEAD" "$FS_17168_WT"
+assert_allow "force-op behind a leading redirection (#17168 control): 2>/dev/null git -C <worktree> status allows" \
+    "2>/dev/null git -C \"$FS_17168_WT\" status" "$FS_17168_WT"
+assert_allow "force-op behind a leading redirection (#17168 control): a QUOTED prefix is data, not an operator" \
+    "echo \"2>/dev/null git -C $FS_17168_REPO reset --hard HEAD\"" "$FS_17168_WT"
+# After a cut dup redirection whose command has already started, the rest of
+# the segment is arguments: nothing there is dispatched.
+assert_allow "force-op behind a leading redirection (#17168 control): 'echo hi 2>&1 git -C <main> reset --hard HEAD' allows -- arguments of echo, nothing but echo runs" \
+    "echo hi 2>&1 git -C \"$FS_17168_REPO\" reset --hard HEAD" "$FS_17168_WT"
+
+rm -rf "$FS_17168_REPO"
+rm -f "$FS_17168_LOG"
+
 # Clean up force-scope temp repos.
 for _force_dir in "$FORCE_ALL_REPO" "$FORCE_PROT_DEFAULT" "$FORCE_PROT_FEATURE" \
     "$FORCE_PROT_DETACHED" "$FORCE_OFF_REPO" "$FORCE_BAD_REPO" "$FORCE_BOGUS_REPO"; do

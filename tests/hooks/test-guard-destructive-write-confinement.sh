@@ -3268,6 +3268,150 @@ assert_allow "write-confinement (#17077 control): a process substitution '<(..)'
 assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
+# --- #17168: a leading redirection before the command word hid the write idiom.
+# bash lets redirections precede the command word of a simple command, and the
+# idiom scans found the command word in toks[1] after the assignment strip
+# only, so `2>/dev/null` itself sat in the command-word slot: no idiom, no
+# target, ALLOW. One extra token in front of an ordinary command defeated the
+# confinement (#4178 class). So did a dup redirection (`>/dev/null 2>&1`):
+# the tokenizer splits it at its `&`, which leaves a bare operator ending the
+# previous segment and its operand starting this one.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree (WT_LINKED_DIR) and MAIN is its main checkout (WT_REPO_LINKED).
+# Probed on origin/main @ 5653583cf with bash 5.2.21: every row of parts 1
+# through 4 ALLOWED and bash really wrote the target under MAIN, except the
+# unresolved-operand row, which already denied on the operand. The prefix
+# is skipped for the idiom scans only -- the cwd trackers still read the raw
+# segment (#16912, #16942, #17139 own that side), and the prefix's own output
+# target is still judged by the `>` scan.
+
+_17168_MAIN="$WT_REPO_LINKED/defaults/hooks"
+_17168_LOG="/tmp/loom-test-$$-17168.log"
+_17168_OUT="/tmp/loom-test-$$-17168.out"
+_17168_SRC="/tmp/loom-test-$$-17168-src.txt"
+printf 'src\n' > "$_17168_SRC"
+
+# 1. The reproductions of the issue, each deny naming its target.
+assert_deny_reason_matches "write-confinement (#17168): 2>/dev/null tee MAIN/evil.sh denies naming the target" \
+    "2>/dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): 2>/dev/null cp into the main checkout denies naming the destination" \
+    "2>/dev/null cp /etc/hostname \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): 2>/dev/null mkdir -p into the main checkout denies naming the directory" \
+    "2>/dev/null mkdir -p \"$_17168_MAIN/evil.d\"" 'defaults/hooks/evil\.d' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): 2>/dev/null sed -i on a main-checkout file denies naming the file" \
+    "2>/dev/null sed -i s/a/b/ \"$_17168_MAIN/f.sh\"" 'defaults/hooks/f\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): 2>/dev/null mv into the main checkout denies naming the destination" \
+    "2>/dev/null mv \"$_17168_SRC\" \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): </dev/null tee into the main checkout denies naming the target" \
+    "</dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): >/dev/null tee into the main checkout denies naming the target" \
+    ">/dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17168): 2>/dev/null tee into the main checkout denies with LOOM_WORKTREE_PATH set too" \
+    "2>/dev/null tee \"$_17168_MAIN/evil.sh\"" "$WT_LINKED_DIR"
+
+# 2. Every spelling of the operator, attached and spaced, and more than one.
+assert_deny_reason_matches "write-confinement (#17168): spaced '2> /dev/null' tee denies naming the target" \
+    "2> /dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): spaced '> /dev/null' tee denies naming the target" \
+    "> /dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): append '>>log' tee denies naming the target" \
+    ">>\"$_17168_LOG\" tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): append with an IO number '2>>log' tee denies naming the target" \
+    "2>>\"$_17168_LOG\" tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): spaced input '< /dev/null' tee denies naming the target" \
+    "< /dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): input with an IO number '0</dev/null' tee denies naming the target" \
+    "0</dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): combined '&>/dev/null' tee denies naming the target" \
+    "&>/dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): combined append '&>>log' tee denies naming the target" \
+    "&>>\"$_17168_LOG\" tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): spaced combined '&> /dev/null' tee denies naming the target" \
+    "&> /dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): herestring '<<< word' tee denies naming the target" \
+    "<<< \"payload\" tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): read-write '<>log' tee denies naming the target" \
+    "<>\"$_17168_LOG\" tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): '{o}>/dev/null' tee denies naming the target (a {var} fd word precedes the prefix too)" \
+    "{o}>/dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): two leading redirections '>/dev/null 2>&1' tee denies naming the target" \
+    ">/dev/null 2>&1 tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): two leading redirections '2>/dev/null </dev/null' tee denies naming the target" \
+    "2>/dev/null </dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): two leading redirections '2>/dev/null 2>>log' tee denies naming the target" \
+    "2>/dev/null 2>>\"$_17168_LOG\" tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): '>/dev/null 2>&1' cp into the main checkout denies naming the destination" \
+    ">/dev/null 2>&1 cp /etc/hostname \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): '>/dev/null 2>&1' mkdir -p into the main checkout denies naming the directory" \
+    ">/dev/null 2>&1 mkdir -p \"$_17168_MAIN/evil.d\"" 'defaults/hooks/evil\.d' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): '>/dev/null 2>&1' sed -i on a main-checkout file denies naming the file" \
+    ">/dev/null 2>&1 sed -i s/a/b/ \"$_17168_MAIN/f.sh\"" 'defaults/hooks/f\.sh' "$WT_LINKED_DIR"
+
+# 3. The words bash lets interleave with the redirections before the command.
+assert_deny_reason_matches "write-confinement (#17168): 'X=/tmp 2>/dev/null' -- an assignment before the redirection" \
+    "X=/tmp 2>/dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): '2>/dev/null X=/tmp' -- an assignment behind the redirection" \
+    "2>/dev/null X=/tmp tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): '2>&1 X=/tmp' -- the dup operand, then an assignment" \
+    "2>&1 X=/tmp tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): '2>/dev/null sudo' -- sudo behind the redirection" \
+    "2>/dev/null sudo tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): in a later segment -- 'echo ok; 2>/dev/null tee'" \
+    "echo ok; 2>/dev/null tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): after a tracked cd -- 'cd MAIN && 2>/dev/null tee rel.txt' names the relative target" \
+    "cd \"$_17168_MAIN\" && 2>/dev/null tee rel.txt" 'defaults/hooks/rel\.txt' "$WT_LINKED_DIR"
+
+# 4. An operand that is not a literal path. The prefix skip is positional --
+# it never expands or resolves the operand -- so the idiom behind it is found
+# and judged like any other, and the operand keeps whatever verdict its own
+# scan already gave it (resolved here by a same-command assignment, or failing
+# closed when nothing can resolve it).
+assert_deny_reason_matches "write-confinement (#17168): a variable operand '2>\"\$LOG\"' -- cp behind it denies naming the destination, not the operand" \
+    "LOG=\"$_17168_LOG\"; 2>\"\$LOG\" cp /etc/hostname \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): a variable operand '>\"\$OUT\"' -- sed -i behind it denies naming the file" \
+    "OUT=\"$_17168_OUT\"; > \"\$OUT\" sed -i s/a/b/ \"$_17168_MAIN/f.sh\"" 'defaults/hooks/f\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): an operand no scan can resolve '2>\$(mktemp)' -- still denied, on the idiom target" \
+    "2>\$(mktemp) tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): an operand that is one word with a space inside '> \"\$(mktemp -d)/x\"' -- the whole word is the operand" \
+    "> \"\$(mktemp -d)/x\" tee \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): an UNRESOLVED operand is never resolved -- it fails closed on its own, naming the operand" \
+    "2>\"\$UNSET_17168_LOG\" tee src/ok.sh" 'UNSET_17168_LOG' "$WT_LINKED_DIR"
+
+# 5. The controls of the issue keep their verdicts, and nothing new is denied.
+assert_deny "write-confinement (#17168 control): bare tee into the main checkout still denies" \
+    "tee \"$_17168_MAIN/evil.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null tee inside the managed worktree allows" \
+    "2>/dev/null tee src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null cp inside the managed worktree allows" \
+    "2>/dev/null cp /etc/hostname src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null mv inside the managed worktree allows" \
+    "2>/dev/null mv \"$_17168_SRC\" src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null mkdir -p inside the managed worktree allows" \
+    "2>/dev/null mkdir -p src/ok.d" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null sed -i inside the managed worktree allows" \
+    "2>/dev/null sed -i s/a/b/ src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null tee to /tmp allows" \
+    "2>/dev/null tee \"$_17168_LOG\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null cp whose SOURCE is in the main checkout allows (only the destination is a write)" \
+    "2>/dev/null cp \"$_17168_MAIN/f.sh\" src/ok.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): the prefix's own output target inside the worktree allows" \
+    "2>/dev/null >src/ok.sh cat /etc/hostname" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): a QUOTED prefix is data, not an operator" \
+    "echo \"2>/dev/null tee $_17168_MAIN/evil.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17168 control): 2>/dev/null sed without -i on a main-checkout file allows (a read)" \
+    "2>/dev/null sed -n 1p \"$_17168_MAIN/f.sh\"" "$WT_LINKED_DIR"
+
+# 6. After a cut dup redirection whose command has already started, the rest
+# of the segment is ARGUMENTS: no idiom is read into them, while a redirect
+# among them is still judged.
+assert_allow "write-confinement (#17168): 'echo hi 2>&1 tee MAIN/evil.sh' allows -- arguments of echo, nothing but echo runs" \
+    "echo hi 2>&1 tee \"$_17168_MAIN/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17168): 'echo hi 2>&1 > MAIN/evil.sh' denies -- the redirect after the cut operand is still judged" \
+    "echo hi 2>&1 > \"$_17168_MAIN/evil.sh\"" 'defaults/hooks/evil\.sh' "$WT_LINKED_DIR"
+
+rm -f "$_17168_LOG" "$_17168_OUT" "$_17168_SRC"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
