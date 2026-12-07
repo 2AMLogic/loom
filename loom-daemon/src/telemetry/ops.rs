@@ -215,6 +215,11 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // `loom.runtime.usage` span per model, scoped `execution` | `attempt`.
     "loom.tokens.cache_write_5m",
     "loom.tokens.cache_write_1h",
+    "loom.tokens.first_turn_cache_read",
+    "loom.tokens.first_turn_cache_write",
+    "loom.tokens.cache_affinity_hit",
+    "loom.usage.turn_count",
+    "loom.usage.prompt_cache_ttl",
     "gen_ai.usage.input_tokens",
     "gen_ai.usage.output_tokens",
     "gen_ai.usage.cache_read_input_tokens",
@@ -477,6 +482,23 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.removal.branch",
     "loom.reaper.removal.tip",
     "loom.reaper.removal.bytes",
+    // #17217: `loom.seat_reclaim` spans — one per seat a seat-reclaim walk
+    // reached or skipped: the seat's account name (never a host path), the
+    // host, the outcome (`reclaimed` / `skip(<class>)` / `error`), the
+    // session image the container runs (the in-container verb's version
+    // proxy; absent when the walk never inspected the container), the bytes
+    // and the scratch / worktree / tree / clone counts it freed, and the
+    // attempt's wall time in milliseconds.
+    "loom.seat_reclaim.seat",
+    "loom.seat_reclaim.host",
+    "loom.seat_reclaim.outcome",
+    "loom.seat_reclaim.image",
+    "loom.seat_reclaim.bytes",
+    "loom.seat_reclaim.scratch_removed",
+    "loom.seat_reclaim.worktrees_removed",
+    "loom.seat_reclaim.trees_removed",
+    "loom.seat_reclaim.clones_removed",
+    "loom.seat_reclaim.duration_ms",
 ];
 
 /// Longest label value kept, in bytes.
