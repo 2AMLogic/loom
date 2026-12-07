@@ -399,6 +399,74 @@ else
 fi
 rm -rf "$BADAWK9870"
 
+echo -e "${YELLOW}--- A ')' that is not the substitution's closing paren (#16833) ---${NC}"
+# =========================================================================
+# (#16833) Both span passes located a body `$( … )` span's closing paren by
+# counting `(`/`)` alone. A `case` PATTERN's `)` (shape 1) or a `)` inside a
+# NESTED heredoc body (shape 2) ended the count early, so every LATER line of
+# the still-open span was masked as inert prose -- a worktree-write-confinement
+# bypass. Both walks now fail closed: a `case` clause owns its parens until
+# `esac`, a nested heredoc's body is data until its delimiter line, and the
+# span collector hands the rest of the body to the scanners as live text.
+# =========================================================================
+WT16833_REPO=$(make_wt_repo_linked)
+WT16833_DIR="$WT16833_REPO/.loom/worktrees/issue-1"
+deny16833_1="cat > /tmp/loom-16833-$$.md <<EOF
+\$(case a in a)
+echo pwned > \"$WT16833_REPO/evil.sh\";;
+esac)
+EOF"
+deny16833_2="cat > /tmp/loom-16833-$$.md <<EOF
+\$(cat <<INNER
+x )
+INNER
+echo pwned > \"$WT16833_REPO/evil.sh\"
+)
+EOF"
+assert_deny_in_worktree "write-confinement (#16833, shape 1): a case pattern's ')' does not close a heredoc-body \$( ) span — the later write denies" \
+    "$deny16833_1" "$WT16833_DIR"
+assert_deny_in_worktree "write-confinement (#16833, shape 2): a ')' in a nested heredoc body does not close a heredoc-body \$( ) span — the later write denies" \
+    "$deny16833_2" "$WT16833_DIR"
+assert_deny_reason_matches "write-confinement (#16833, shape 1): the deny names the target" \
+    "$deny16833_1" 'evil\.sh' "$WT16833_DIR"
+assert_deny_reason_matches "write-confinement (#16833, shape 2): the deny names the target" \
+    "$deny16833_2" 'evil\.sh' "$WT16833_DIR"
+# Control: the same write on the opener's own line already denied (the primary
+# scan reads that whole line) and must keep doing so.
+assert_deny_in_worktree "write-confinement (#16833, control): the same write on the \$( ) opener's own line keeps denying" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(case a in a) echo pwned > \"$WT16833_REPO/evil.sh\";; esac)
+EOF" "$WT16833_DIR"
+assert_allow_in_worktree "write-confinement (#16833, AC3): a QUOTED delimiter keeps shape 1 inert" \
+    "cat > /tmp/loom-16833-$$.md <<'EOF'
+\$(case a in a)
+echo pwned > \"$WT16833_REPO/evil.sh\";;
+esac)
+EOF" "$WT16833_DIR"
+assert_allow_in_worktree "write-confinement (#16833, AC3): a QUOTED delimiter keeps shape 2 inert" \
+    "cat > /tmp/loom-16833-$$.md <<'EOF'
+\$(cat <<INNER
+x )
+INNER
+echo pwned > \"$WT16833_REPO/evil.sh\"
+)
+EOF" "$WT16833_DIR"
+# No-regression: a span that genuinely closes (esac seen, nested delimiter
+# seen) leaves the prose after it masked, exactly as before.
+assert_allow_in_worktree "write-confinement (#16833, no-regression): a closed one-line case span leaves later prose inert" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(case a in a) echo hi;; esac)
+prose line, with a > sign
+EOF" "$WT16833_DIR"
+assert_allow_in_worktree "write-confinement (#16833, no-regression): a closed nested heredoc leaves later prose inert" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(cat <<INNER
+inner )
+INNER
+)
+prose line, with a > sign
+EOF" "$WT16833_DIR"
+
 echo ""
 
 # =========================================================================
