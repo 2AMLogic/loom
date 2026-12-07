@@ -3139,6 +3139,20 @@ assert_deny_reason_matches "write-confinement (#17058): CWD=linked worktree, mv 
     "mv$_17058_MANY $_17058_MAIN/" \
     "write to '$_17058_MAIN_RE' resolves to the main repository checkout" "$WT_LINKED_DIR"
 
+# 5c. A write that is already protected stays protected as the target list
+#     grows: 25 mv sources before a later segment's main-checkout copy
+#     destination must not push that destination out of the check.
+assert_deny "write-confinement (#17058): CWD=linked worktree, a main-checkout cp destination AFTER a 25-source mv still denies" \
+    "mv$_17058_MANY s_dir/ ; cp /tmp/a $_17058_MAIN/f.sh" "$WT_LINKED_DIR"
+
+# 5d. The separate argument of `-S` / `--suffix` is option data, not a source.
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv --backup -S \$BACKUP_SUFFIX draft final allows (suffix is option data)" \
+    "BACKUP_SUFFIX=.old mv --backup -S \"\$BACKUP_SUFFIX\" draft final" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, mv --backup --suffix \$BACKUP_SUFFIX draft final allows (suffix is option data)" \
+    "mv --backup --suffix \"\$BACKUP_SUFFIX\" draft final" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv -S .old with a main-checkout source still denies (real operands stay judged)" \
+    "mv -S .old $_17058_MAIN/g /tmp/x" "$WT_LINKED_DIR"
+
 # 6. The same removal with the session pinned to its worktree.
 assert_deny_in_worktree "write-confinement (#17058): CWD and LOOM_WORKTREE_PATH = linked worktree, mv of a main-checkout file out of tree denies" \
     "mv $_17058_MAIN/g $_17058_OUT/f" "$WT_LINKED_DIR"

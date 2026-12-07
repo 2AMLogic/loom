@@ -12538,6 +12538,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
+                    # `-S SUFFIX` / `--suffix SUFFIX` (separate-argument form,
+                    # also `-bS SUFFIX`) takes the NEXT token as the backup
+                    # suffix: option data, never a file operand (#17058). The
+                    # attached forms (`-S.old`, `--suffix=.old`) carry it in-token.
+                    if (toks[j] == "--suffix" || toks[j] ~ /^-[a-zA-Z]*S$/) {
+                        if (j + 1 <= m) j++
+                        continue
+                    }
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
@@ -12633,9 +12641,6 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 # A source that is only READ must stay unjudged, which is why
                 # this loop is `mv` alone and `cp` keeps the single destination.
                 #
-                # The SEPARATE argument of an option (`-S SUFFIX`) is an
-                # operand here too, as it always was for the destination slot;
-                # judged as a source it can only add a deny.
                 if (toks[1] == "mv") {
                     for (j = 1; j < nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
                 }
@@ -13805,7 +13810,9 @@ if worktree_isolation_guard_enabled && \
 
     # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
+    # No cut here (#17058): every extracted target is judged. A 20-entry cut
+    # let a long `mv` source list displace a later segment's target out of the
+    # confinement check, turning a write that was denied into an allow.
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
