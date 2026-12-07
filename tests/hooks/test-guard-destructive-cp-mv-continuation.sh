@@ -547,49 +547,49 @@ echo -e "${YELLOW}--- qsplit() ANSI-C quoting: \\' inside a \$'…' span does no
 # backtick span (the masks there track a separate quote state).
 DOL='$'    # one literal dollar sign; ${DOL}${SQC} spells an ANSI-C opening $'
 
-# --- SAFETY (ax): the reported shape at the catastrophic tier. The `\'` is
+# --- SAFETY (bl): the reported shape at the catastrophic tier. The `\'` is
 # escaped DATA and the span's real closer is the quote after `b`, so the `;`
 # after it is a LIVE separator and the psql statement is its own -> must
 # DENY. Allowed before #16844.
-assert_deny "cp-mv-continuation (ax) SAFETY: \\' inside a \$'…' span does not end it; ;-joined DROP TABLE still denies" \
+assert_deny "cp-mv-continuation (bl) SAFETY: \\' inside a \$'…' span does not end it; ;-joined DROP TABLE still denies" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
 
-# --- SAFETY (ay): same via mysql / DROP DATABASE, and via the protected-
+# --- SAFETY (bm): same via mysql / DROP DATABASE, and via the protected-
 # system-path rm -- both hard denies that were equally silent before.
-assert_deny "cp-mv-continuation (ay) SAFETY: \\' inside a \$'…' span; ;-joined DROP DATABASE still denies" \
+assert_deny "cp-mv-continuation (bm) SAFETY: \\' inside a \$'…' span; ;-joined DROP DATABASE still denies" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; mysql -e ${SQC}DROP DATABASE d${SQC}" "$TEST_REPO"
-assert_deny "cp-mv-continuation (az) SAFETY: \\' inside a \$'…' span; ;-joined rm on a protected system path still denies" \
+assert_deny "cp-mv-continuation (bn) SAFETY: \\' inside a \$'…' span; ;-joined rm on a protected system path still denies" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; rm -rf ${SQC}/etc${SQC}" "$TEST_REPO"
 
-# --- SAFETY (ba): the force-op tier. parse_force_ops() reads the same
+# --- SAFETY (bo): the force-op tier. parse_force_ops() reads the same
 # segments; with the boundary lost the push was never a command word at all.
-assert_ask "cp-mv-continuation (ba) SAFETY: \\' inside a \$'…' span; ;-joined force push still asks" \
+assert_ask "cp-mv-continuation (bo) SAFETY: \\' inside a \$'…' span; ;-joined force push still asks" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; git push --force ${SQC}origin main${SQC}" "$TEST_REPO"
 
-# --- CONTROL (bb)/(bc): the identical statement with NO escaped quote. Both
+# --- CONTROL (bp)/(bq): the identical statement with NO escaped quote. Both
 # denied/asked before #16844 and must keep doing so -- the rows that prove
-# (ax)-(ba) are about the escaped quote and nothing else. (bc) is the issue's
+# (bl)-(bo) are about the escaped quote and nothing else. (bq) is the issue's
 # own control row: an ANSI-C span with no `\'` in it was already right.
-assert_deny "cp-mv-continuation (bb) CONTROL: no ANSI-C quoting at all -> deny (unchanged baseline)" \
+assert_deny "cp-mv-continuation (bp) CONTROL: no ANSI-C quoting at all -> deny (unchanged baseline)" \
     "echo ab; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
-assert_deny "cp-mv-continuation (bc) CONTROL: an ANSI-C span with NO escaped quote -> deny (unchanged baseline)" \
+assert_deny "cp-mv-continuation (bq) CONTROL: an ANSI-C span with NO escaped quote -> deny (unchanged baseline)" \
     "echo ${DOL}${SQC}ab${SQC}; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
 
-# --- (bd) FALSE POSITIVE REMOVED: here the `;` and the catastrophic phrase
+# --- (br) FALSE POSITIVE REMOVED: here the `;` and the catastrophic phrase
 # really ARE data inside ONE ANSI-C span (every inner quote is escaped), so
 # real bash runs a single echo and nothing else -> allow. Before #16844 the
 # span ended at the first `\'`, the `;` went live and the phrase was denied.
 # Asserting it is what proves the fix did not turn every ANSI-C span into
 # live text.
-assert_allow "cp-mv-continuation (bd) SAFETY: a ; and a catastrophic phrase that are DATA inside one \$'…' span -> allow" \
+assert_allow "cp-mv-continuation (br) SAFETY: a ; and a catastrophic phrase that are DATA inside one \$'…' span -> allow" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b; psql -c ${BS1}${SQC}DROP TABLE t${BS1}${SQC}${SQC}" "$TEST_REPO"
 
-# --- (bg)/(bh) FALSE POSITIVE REMOVED (#16885): a recognised ANSI-C span is
+# --- (bu)/(bv) FALSE POSITIVE REMOVED (#16885): a recognised ANSI-C span is
 # inert to bash, so a `$(...)` or backtick inside it is literal data and must
 # not make the `;` separators inside the span live. Both spellings.
-assert_allow "cp-mv-continuation (bg) SAFETY: literal ; and \$(…) inside one \$'…' span (escaped quote) stay inert -> allow" \
+assert_allow "cp-mv-continuation (bu) SAFETY: literal ; and \$(…) inside one \$'…' span (escaped quote) stay inert -> allow" \
     "printf ${SQC}%s${BS1}n${SQC} ${DOL}${SQC}Docs; psql -c DROP TABLE t; don${BS1}${SQC}t expand ${DOL}(example)${SQC}" "$TEST_REPO"
-assert_allow "cp-mv-continuation (bh) SAFETY: literal ; and backtick text inside one \$'…' span (escaped quote) stay inert -> allow" \
+assert_allow "cp-mv-continuation (bv) SAFETY: literal ; and backtick text inside one \$'…' span (escaped quote) stay inert -> allow" \
     "printf ${SQC}%s${BS1}n${SQC} ${DOL}${SQC}Docs; psql -c DROP TABLE t; don${BS1}${SQC}t expand \`example\`${SQC}" "$TEST_REPO"
 
 # Observe the split itself with harmless text. A plain suffix must keep its
@@ -624,22 +624,110 @@ assert_guard_parse "the third dollar after a PID parameter opens an ANSI-C quote
 assert_guard_parse "an escaped first dollar leaves the second dollar free to open an ANSI-C quote" \
     "printf '%s\\n' \\\$\$'one; two; \$(example) don\\'t'" '0 0'
 
-# --- (be) UNCHANGED-VERDICT PIN, genuinely unterminated: no `'` ever closes
+# --- (bs) UNCHANGED-VERDICT PIN, genuinely unterminated: no `'` ever closes
 # the ANSI-C span (bash reports "unexpected EOF" and runs NOTHING). The
 # closer scan must not borrow a later quote to end the span and then go on to
 # treat the `;` as inert: the whole input falls back to the pre-fix
 # separator-active parse, so this keeps the DENY it had before #16844.
-assert_deny "cp-mv-continuation (be) PIN: unterminated \$'…\\' -- unrunnable by bash, verdict unchanged -> deny" \
+assert_deny "cp-mv-continuation (bs) PIN: unterminated \$'…\\' -- unrunnable by bash, verdict unchanged -> deny" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b; psql -c ${SQC}DROP TABLE t${SQC}" "$TEST_REPO"
 
-# --- (bf) UNCHANGED-VERDICT PIN, the other unterminated shape: the ANSI-C
+# --- (bt) UNCHANGED-VERDICT PIN, the other unterminated shape: the ANSI-C
 # span closes and the `;` is live, but a LATER quote is left open (the psql
 # argument is never closed). bash runs nothing here either. Before #16844 the
 # lost boundary made this an ALLOW; the unterminated fallback keeps exactly
 # that verdict rather than a new one -- the same discipline (ak) and (at)
 # pin for #8166 and #8211.
-assert_allow "cp-mv-continuation (bf) PIN: a later unterminated quote -- unrunnable by bash, verdict unchanged -> allow" \
+assert_allow "cp-mv-continuation (bt) PIN: a later unterminated quote -- unrunnable by bash, verdict unchanged -> allow" \
     "echo ${DOL}${SQC}a${BS1}${SQC}b${SQC}; psql -c ${SQC}DROP TABLE t" "$TEST_REPO"
+
+echo -e "${YELLOW}--- BLOCK PRE-CHECK: cp / mv separated from their operands by a TAB (#16974) ---${NC}"
+# =========================================================================
+#
+# Every row above assumes the command reaches extract_write_targets() at all.
+# It does so only when the worktree-write-confinement pre-check finds one of
+# a few literal substrings in COMMAND_ASK_SCAN, and its cp / mv triggers were
+# spelled `cp ` / `mv ` -- the command word plus a SPACE, because the bare
+# two-letter sequences are common in prose. A tab is the other blank bash
+# lexes between a command word and its operands, so `cp<TAB>src<TAB>dest`
+# failed that pattern and, holding no `>` / `tee` / `sed` / `mkdir` / `<<`
+# either, never entered the block: a copy into the main checkout from a
+# managed worktree ALLOWED -- no deny, no ask, no telemetry -- where the
+# spaced twin denies. Space and tab are the complete set of intra-command
+# blanks: a newline after the command word ends the command instead of
+# introducing an operand.
+#
+# CWD is the linked managed worktree of the issue's fixture (make_wt_repo_linked).
+
+TABC=$'\t'
+WT_TAB_REPO=$(make_wt_repo_linked)
+WT_TAB_DIR="$WT_TAB_REPO/.loom/worktrees/issue-1"
+WT_TAB_DENY_RE="BLOCKED: Bash-tool write to '${WT_TAB_REPO}/defaults/hooks/[^/']+' resolves to the main repository checkout"
+
+# --- CONTROL (ax): the issue's first row. Space-separated; denied before
+# #16974 and must keep denying after.
+assert_deny "cp-mv-continuation (ax) CONTROL: space-separated cp into the main checkout -> deny (unchanged baseline)" \
+    "cp /tmp/a $WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DIR"
+
+# --- SAFETY (ay): the reported shape. cp, a TAB, two operands -> must DENY,
+# and the reason must name the real destination.
+assert_deny_reason_matches "cp-mv-continuation (ay) SAFETY: cp<TAB>src<TAB>main-checkout dest -> deny naming the destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (az): same via mv ------------------------------------------------
+assert_deny_reason_matches "cp-mv-continuation (az) SAFETY: mv<TAB>src<TAB>main-checkout dest -> deny naming the destination" \
+    "mv${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (ba): a flag and several tab-separated sources; the LAST operand
+# is the destination that gets named.
+assert_deny_reason_matches "cp-mv-continuation (ba) SAFETY: cp<TAB>-r<TAB>src<TAB>src<TAB>main-checkout dest -> deny naming the last operand" \
+    "cp${TABC}-r${TABC}/tmp/d1${TABC}/tmp/d2${TABC}$WT_TAB_REPO/defaults/hooks/d" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (bb): the issue's fourth row -- a TAB-separated stdin redirect
+# adds no other trigger, so this allowed before #16974.
+assert_deny_reason_matches "cp-mv-continuation (bb) SAFETY: cp<TAB>...<TAB>< <TAB>/dev/null -> deny naming the destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh${TABC}<${TABC}/dev/null" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- PIN (bc)/(bd): an OUTPUT redirect enters the block through the `>`
+# trigger regardless, so both denied before #16974 too. They pin that the
+# destination judged is the cp destination -- not `/dev/null`, which a
+# tab-separated operator could otherwise displace into the destination slot.
+assert_deny_reason_matches "cp-mv-continuation (bc) PIN: cp<TAB>...<TAB>> <TAB>/dev/null -> deny still names the cp destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh${TABC}>${TABC}/dev/null" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+assert_deny_reason_matches "cp-mv-continuation (bd) PIN: cp<TAB>...<TAB>2><TAB>/dev/null -> deny still names the cp destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh${TABC}2>${TABC}/dev/null" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (be): a second statement behind a `;`, so the TAB after `cp` is
+# the only thing keeping the command out of the block.
+assert_deny "cp-mv-continuation (be) SAFETY: echo; cp<TAB>src<TAB>main-checkout dest -> deny" \
+    "echo x; cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DIR"
+
+# --- SAFETY (bf): the TAB form across a backslash-newline continuation -----
+assert_deny "cp-mv-continuation (bf) SAFETY: cp<TAB>src<TAB>\\ + newline + main-checkout dest -> deny" \
+    "cp${TABC}/tmp/a${TABC}\\
+$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DIR"
+
+# --- PARITY (bg)-(bi): a TAB must widen the trigger only. A destination that
+# is legitimate behind spaces -- the acting worktree, /tmp -- stays legitimate
+# behind tabs.
+assert_allow "cp-mv-continuation (bg) PARITY: cp<TAB>src<TAB>own-worktree dest -> allow" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_DIR/src/p.sh" "$WT_TAB_DIR"
+
+assert_allow "cp-mv-continuation (bh) PARITY: cp<TAB>src<TAB>/tmp dest -> allow" \
+    "cp${TABC}/tmp/a${TABC}/tmp/loom-tab-dest-bh.sh" "$WT_TAB_DIR"
+
+assert_allow "cp-mv-continuation (bi) PARITY: mv<TAB>src<TAB>own-worktree dest -> allow" \
+    "mv${TABC}/tmp/a${TABC}$WT_TAB_DIR/src/p.sh" "$WT_TAB_DIR"
+
+# --- PIN (bj)/(bk): the letters cp / mv in prose with no blank after them
+# engage nothing. Both allowed before #16974; the differential sweep is what
+# proves the pre-check itself stayed quiet on them.
+assert_allow "cp-mv-continuation (bj) PIN: prose holding the letters cp / mv with no blank after them -> allow" \
+    "echo cpr${TABC}mvn${TABC}scpv${TABC}amvax${TABC}are-words" "$WT_TAB_DIR"
+
+assert_allow "cp-mv-continuation (bk) PIN: cp at the very end of the command, no operand -> allow" \
+    "echo about to run: cp" "$WT_TAB_DIR"
 
 echo ""
 

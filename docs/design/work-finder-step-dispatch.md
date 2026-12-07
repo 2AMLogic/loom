@@ -119,7 +119,7 @@ The classifier (`work_finder/step_item.rs`, `classify`) checks these rows in ord
 | the issue's open PR is another item's (`shared_pr`) | none |
 | PR `loom:sequenced` | none |
 | linked PR `loom:pr` + `loom:blocked` + Champion hold marker | Champion hold re-evaluation |
-| linked PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped | Doctor |
+| linked PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
 | linked PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
 | any other blocked PR | none |
 | linked PR `loom:changes-requested` | Doctor |
