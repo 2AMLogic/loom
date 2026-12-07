@@ -1,14 +1,21 @@
-//! Tests for the `--release-hold` decision (#13517) and its stale-check
-//! guard (#16144).
+//! Tests for the `--release-hold` decision (#13517), its stale-check
+//! guard (#16144) and its head checks across a base merge (#16907).
 
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::test_git_helpers::{git_out, run as git_ok, StackFixture};
+use crate::verdict_gate::same_sha;
 use serde_json::json;
+use serial_test::serial;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 
 const H: &str = "abcdef1234567890abcdef1234567890abcdef12";
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const LBL: &str = "loom:pr\nloom:blocked\n";
+/// The head after `gh pr update-branch`: a merge commit the markers do not name.
+const MERGED: &str = "9999999888888877777776666666555555554444";
 
 fn at(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -18,6 +25,29 @@ fn comments(hold: &str, verdict: &str, v: &str) -> String {
     format!(
         "<!-- champion:hold-state head={hold} -->\n<!-- loom:verdict-sha sha={verdict} verdict={v} -->\n"
     )
+}
+
+/// A lineage reader that must never be consulted: every recorded head equals
+/// the current head, so nothing may be read (#16907).
+fn unmoved() -> impl Fn(&str) -> Lineage {
+    |recorded: &str| panic!("lineage asked about {recorded} on an unmoved head")
+}
+
+/// A lineage reader with nothing on record: the ordinary moved head.
+fn moved() -> impl Fn(&str) -> Lineage {
+    |_: &str| Lineage::Other
+}
+
+/// A lineage reader for a head that is `from` plus clean merges of the base,
+/// and carries nothing from any other recorded head.
+fn base_merge_from(from: &'static str) -> impl Fn(&str) -> Lineage {
+    move |recorded: &str| {
+        if same_sha(recorded, from) {
+            Lineage::BaseMerge
+        } else {
+            Lineage::Other
+        }
+    }
 }
 
 fn run(name: &str, conclusion: &str, completed_at: Option<&str>) -> CheckRun {
@@ -59,7 +89,7 @@ fn fresh(check: &str, base: &str) -> Freshness {
 }
 
 fn eval(f: &Freshness, allow: bool) -> Decision {
-    evaluate("5", LBL, &comments(H, H, "approved"), H, "alice", Ok(f), allow)
+    evaluate("5", LBL, &comments(H, H, "approved"), H, "alice", Ok(f), allow, &unmoved())
 }
 
 // --- the #13517 decision, unchanged ---------------------------------------------
@@ -68,12 +98,37 @@ fn eval(f: &Freshness, allow: bool) -> Decision {
 fn releases_at_matching_heads() {
     let d = eval(&fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z"), false);
     assert!(matches!(&d, Decision::Release(b) if b.contains("@alice") && b.contains(H)));
+    // #16907: an unmoved head's audit comment is byte-identical to what it was.
+    let Decision::Release(b) = d else {
+        panic!("expected a release")
+    };
+    assert_eq!(
+        b,
+        format!(
+            "**Champion hold released by operator** @alice released the human-merge hold on this \
+             PR and is merging it at approved head `{H}`.\n\n\
+             `merge-pr.sh --release-hold` verified: labels were only `loom:pr` + `loom:blocked`, \
+             the Champion hold-state head and the Judge-approved head both equal `{H}`.\n\n\
+             **Stale-check guard (#16144):** required check `ci` completed 2026-11-22T10:00:00Z, \
+             after `main` tip {BASE} was committed at 2026-11-22T09:00:00Z.\n\n\
+             <!-- champion:hold-released-by-operator head={H} -->"
+        )
+    );
 }
 
 #[test]
 fn refuses_moved_hold_head() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
-    let d = evaluate("5", LBL, &comments("1234567", H, "approved"), H, "alice", Ok(&f), false);
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments("1234567", H, "approved"),
+        H,
+        "alice",
+        Ok(&f),
+        false,
+        &moved(),
+    );
     assert!(matches!(&d, Decision::Refuse(m) if m.contains("since Champion's hold")));
     // #14833: the stale-marker refusal names both heads and the recovery
     // path — rerun Champion so it records the hold at the current head,
@@ -86,18 +141,36 @@ fn refuses_moved_hold_head() {
 #[test]
 fn refuses_moved_judge_head() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
-    let d = evaluate("5", LBL, &comments(H, "1234567", "approved"), H, "alice", Ok(&f), false);
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, "1234567", "approved"),
+        H,
+        "alice",
+        Ok(&f),
+        false,
+        &moved(),
+    );
     assert!(matches!(d, Decision::Refuse(m) if m.contains("Judge approval")));
 }
 
 #[test]
 fn refuses_rejected_or_missing_verdict() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
-    let d = evaluate("5", LBL, &comments(H, H, "changes-requested"), H, "alice", Ok(&f), false);
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, H, "changes-requested"),
+        H,
+        "alice",
+        Ok(&f),
+        false,
+        &unmoved(),
+    );
     assert!(matches!(d, Decision::Refuse(_)));
     let only_hold = format!("<!-- champion:hold-state head={H} -->");
     assert!(matches!(
-        evaluate("5", LBL, &only_hold, H, "alice", Ok(&f), false),
+        evaluate("5", LBL, &only_hold, H, "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
 }
@@ -106,7 +179,10 @@ fn refuses_rejected_or_missing_verdict() {
 fn refuses_missing_marker() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let c = format!("<!-- loom:verdict-sha sha={H} verdict=approved -->");
-    assert!(matches!(evaluate("5", LBL, &c, H, "alice", Ok(&f), false), Decision::Refuse(_)));
+    assert!(matches!(
+        evaluate("5", LBL, &c, H, "alice", Ok(&f), false, &unmoved()),
+        Decision::Refuse(_)
+    ));
 }
 
 #[test]
@@ -121,16 +197,19 @@ fn refuses_extra_contradicting_label() {
     ] {
         let l = format!("{LBL}{extra}\n");
         assert!(
-            matches!(evaluate("5", &l, &c, H, "alice", Ok(&f), false), Decision::Refuse(_)),
+            matches!(
+                evaluate("5", &l, &c, H, "alice", Ok(&f), false, &unmoved()),
+                Decision::Refuse(_)
+            ),
             "{extra}"
         );
     }
     assert!(matches!(
-        evaluate("5", "loom:pr\n", &c, H, "alice", Ok(&f), false),
+        evaluate("5", "loom:pr\n", &c, H, "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
     assert!(matches!(
-        evaluate("5", "loom:blocked\n", &c, H, "alice", Ok(&f), false),
+        evaluate("5", "loom:blocked\n", &c, H, "alice", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
     ));
 }
@@ -139,10 +218,178 @@ fn refuses_extra_contradicting_label() {
 fn refuses_unknown_operator_or_head() {
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     let c = comments(H, H, "approved");
-    assert!(matches!(evaluate("5", LBL, &c, H, " ", Ok(&f), false), Decision::Refuse(_)));
     assert!(matches!(
-        evaluate("5", LBL, &c, "", "alice", Ok(&f), false),
+        evaluate("5", LBL, &c, H, " ", Ok(&f), false, &unmoved()),
         Decision::Refuse(_)
+    ));
+    assert!(matches!(
+        evaluate("5", LBL, &c, "", "alice", Ok(&f), false, &unmoved()),
+        Decision::Refuse(_)
+    ));
+}
+
+// --- the head checks across a base merge (#16907) --------------------------------
+
+#[test]
+fn a_base_merge_descendant_of_both_heads_releases_and_names_both_heads() {
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    let Decision::Release(b) = evaluate(
+        "5",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &base_merge_from(H),
+    ) else {
+        panic!("expected a release")
+    };
+    assert!(b.contains("@alice"), "{b}");
+    assert!(b.contains(&format!("merging it at current head `{MERGED}`")), "{b}");
+    assert!(b.contains(&format!("which is the Judge-approved head `{H}`")), "{b}");
+    assert!(
+        b.contains(&format!(
+            "Champion's hold-state head `{H}` reaches the current head only through clean \
+             automatic merges of the base branch"
+        )),
+        "{b}"
+    );
+    assert!(
+        b.contains(&format!("the Judge-approved head `{H}` reaches the current head")),
+        "{b}"
+    );
+    assert!(b.contains("never from a marker"), "{b}");
+    assert!(b.contains("git merge-tree --write-tree"), "{b}");
+    assert!(b.contains(&format!("champion:hold-released-by-operator head={MERGED}")), "{b}");
+    assert!(!b.contains("OVERRIDDEN"), "{b}");
+}
+
+#[test]
+fn either_record_may_be_the_one_that_moved() {
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    // Champion re-recorded its hold at the merged head; Judge's approval is
+    // still on the head the merge was made on.
+    let Decision::Release(b) = evaluate(
+        "5",
+        LBL,
+        &comments(MERGED, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &base_merge_from(H),
+    ) else {
+        panic!("expected a release")
+    };
+    assert!(b.contains(&format!("is the Judge-approved head `{H}` plus")), "{b}");
+    assert!(
+        b.contains(&format!("Champion's hold-state head is the current head `{MERGED}`")),
+        "{b}"
+    );
+    // And the reverse.
+    let Decision::Release(b) = evaluate(
+        "5",
+        LBL,
+        &comments(H, MERGED, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &base_merge_from(H),
+    ) else {
+        panic!("expected a release")
+    };
+    assert!(b.contains(&format!("which is Champion's hold-state head `{H}` plus")), "{b}");
+    assert!(
+        b.contains(&format!("the Judge-approved head is the current head `{MERGED}`")),
+        "{b}"
+    );
+}
+
+#[test]
+fn an_abbreviated_verdict_sha_still_names_the_head_on_record() {
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, &H[..7], "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &base_merge_from(H),
+    );
+    assert!(
+        matches!(d, Decision::Release(b) if b.contains(&format!("Judge-approved head `{}`", &H[..7])))
+    );
+}
+
+#[test]
+fn the_lineage_is_asked_only_about_a_recorded_head_that_moved() {
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    // Both moved: asked once about each, in order.
+    let asked = RefCell::new(Vec::new());
+    let reader = |recorded: &str| {
+        asked.borrow_mut().push(recorded.to_string());
+        Lineage::BaseMerge
+    };
+    assert!(matches!(
+        evaluate("5", LBL, &comments(H, H, "approved"), MERGED, "alice", Ok(&f), false, &reader),
+        Decision::Release(_)
+    ));
+    assert_eq!(*asked.borrow(), vec![H.to_string(), H.to_string()]);
+    // The hold check refused: the Judge head is never asked.
+    let asked = RefCell::new(Vec::new());
+    let reader = |recorded: &str| {
+        asked.borrow_mut().push(recorded.to_string());
+        Lineage::Other
+    };
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, "1234567", "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &reader,
+    );
+    assert!(matches!(&d, Decision::Refuse(m) if m.contains("since Champion's hold")));
+    assert_eq!(*asked.borrow(), vec![H.to_string()]);
+    // A verdict that is not an approval refuses before any lineage is read:
+    // the hold is at the merged head, so only the verdict head moved.
+    assert!(matches!(
+        evaluate(
+            "5",
+            LBL,
+            &comments(MERGED, H, "changes-requested"),
+            MERGED,
+            "alice",
+            Ok(&f),
+            false,
+            &unmoved()
+        ),
+        Decision::Refuse(_)
+    ));
+}
+
+#[test]
+fn a_prefix_equal_recorded_head_is_the_same_head() {
+    // The hold-state check compares whole strings; `--head-sha` abbreviated
+    // against a full marker is still the same commit, which the reader says.
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    let short = &H[..12];
+    let reader = |recorded: &str| {
+        if same_sha(recorded, short) {
+            Lineage::Same
+        } else {
+            Lineage::Other
+        }
+    };
+    assert!(matches!(
+        evaluate("5", LBL, &comments(H, H, "approved"), short, "alice", Ok(&f), false, &reader),
+        Decision::Release(_)
     ));
 }
 
@@ -423,6 +670,7 @@ fn unreadable_forge_refuses_unless_overridden() {
         "alice",
         Err("gh api failed (exit 1)"),
         false,
+        &unmoved(),
     );
     let Decision::Refuse(m) = &d else {
         panic!("expected a refusal")
@@ -440,6 +688,7 @@ fn unreadable_forge_refuses_unless_overridden() {
         "alice",
         Err("gh api failed (exit 1)"),
         true,
+        &unmoved(),
     ) else {
         panic!("expected a release")
     };
@@ -450,10 +699,603 @@ fn unreadable_forge_refuses_unless_overridden() {
 #[test]
 fn the_marker_checks_refuse_before_the_guard_is_consulted() {
     // An unreadable forge never masks the actionable refusal.
-    let d = evaluate("5", LBL, &comments("1234567", H, "approved"), H, "alice", Err("down"), false);
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments("1234567", H, "approved"),
+        H,
+        "alice",
+        Err("down"),
+        false,
+        &moved(),
+    );
     assert!(
         matches!(d, Decision::Refuse(m) if m.contains("Rerun Champion") && !m.contains("down"))
     );
+}
+
+// --- a moved head that is not a base merge, or cannot be shown to be ------------
+
+#[test]
+fn a_non_base_merge_head_refuses_with_the_unchanged_head_moved_messages() {
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    let d =
+        evaluate("5", LBL, &comments(H, H, "approved"), MERGED, "alice", Ok(&f), false, &moved());
+    assert_eq!(
+        d,
+        Decision::Refuse(format!(
+            "Merge blocked: --release-hold refused for PR #5: the head moved since Champion's \
+             hold (hold-state head={H}, current head={MERGED}). Rerun Champion on this PR so it \
+             records its hold notice at the current head, then retry `merge-pr.sh 5 \
+             --release-hold`. Nothing was written."
+        ))
+    );
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(MERGED, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &moved(),
+    );
+    assert_eq!(
+        d,
+        Decision::Refuse(format!(
+            "Merge blocked: --release-hold refused for PR #5: the head moved since the Judge \
+             approval (approved head={H}, current head={MERGED}). Nothing was written."
+        ))
+    );
+}
+
+#[test]
+fn a_lineage_that_answers_for_another_head_carries_nothing() {
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    let other = "1234567890abcdef1234567890abcdef12345678";
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &base_merge_from(other),
+    );
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains("the head moved since Champion's hold"))
+    );
+    // And one record carried does not carry the other.
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(MERGED, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &base_merge_from(MERGED),
+    );
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains("the head moved since the Judge approval"))
+    );
+}
+
+#[test]
+fn an_unreadable_lineage_refuses_names_the_cause_and_no_override_reaches_it() {
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    let shallow = |_: &str| Lineage::Unreadable("the clone is shallow".into());
+    let d =
+        evaluate("5", LBL, &comments(H, H, "approved"), MERGED, "alice", Ok(&f), false, &shallow);
+    assert_eq!(
+        d,
+        Decision::Refuse(format!(
+            "Merge blocked: --release-hold refused for PR #5: the head moved since Champion's \
+             hold (hold-state head={H}, current head={MERGED}), and whether the current head is \
+             only the base branch merged into it could not be determined: the clone is shallow. \
+             An unreadable ancestry is not permission to release. Nothing was written."
+        ))
+    );
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(MERGED, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&f),
+        false,
+        &shallow,
+    );
+    assert_eq!(
+        d,
+        Decision::Refuse(format!(
+            "Merge blocked: --release-hold refused for PR #5: the head moved since the Judge \
+             approval (approved head={H}, current head={MERGED}), and whether the current head is \
+             only the base branch merged into the approved head could not be determined: the \
+             clone is shallow. An unreadable ancestry is not permission to release. Nothing was \
+             written."
+        ))
+    );
+    // `--allow-stale-checks` overrides the stale-check guard (#16144) alone:
+    // with the guard stale AND overridden, or unreadable AND overridden, an
+    // unreadable ancestry still refuses.
+    let stale = fresh("2026-11-22T10:00:00Z", "2026-12-01T09:00:00Z");
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&stale),
+        true,
+        &shallow,
+    );
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains("could not be determined: the clone is shallow"))
+    );
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Err("gh api failed (exit 1)"),
+        true,
+        &shallow,
+    );
+    assert!(
+        matches!(d, Decision::Refuse(m) if m.contains("could not be determined: the clone is shallow"))
+    );
+}
+
+#[test]
+fn the_stale_check_guard_still_governs_a_carried_head() {
+    let stale = fresh("2026-11-22T10:00:00Z", "2026-12-01T09:00:00Z");
+    let d = evaluate(
+        "5",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&stale),
+        false,
+        &base_merge_from(H),
+    );
+    let Decision::Refuse(m) = &d else {
+        panic!("expected a refusal")
+    };
+    assert!(m.contains("`ci` completed 2026-11-22T10:00:00Z"), "{m}");
+    assert!(m.contains("`gh pr update-branch 5`"), "{m}");
+    let Decision::Release(b) = evaluate(
+        "5",
+        LBL,
+        &comments(H, H, "approved"),
+        MERGED,
+        "alice",
+        Ok(&stale),
+        true,
+        &base_merge_from(H),
+    ) else {
+        panic!("expected a release")
+    };
+    assert!(b.contains("**OVERRIDDEN with `--allow-stale-checks`**"), "{b}");
+    assert!(b.contains(&format!("Judge-approved head `{H}`")), "{b}");
+}
+
+// --- the lineage reader and the `--from-stdin` row --------------------------------
+
+#[test]
+fn the_stdin_lineage_row_parses_and_defaults_to_the_moved_head() {
+    for doc in [
+        json!({}),
+        json!({"comments": "x"}),
+        json!({"head_lineage": null}),
+    ] {
+        assert_eq!(parse_lineage_doc(&doc).unwrap(), LineageDoc::default(), "{doc}");
+    }
+    assert_eq!(LineageDoc::default().lineage(H), Lineage::Other);
+    assert_eq!(LineageDoc::default().lineage(&H[..7]), Lineage::Other);
+
+    let doc =
+        parse_lineage_doc(&json!({"head_lineage": {"base_merge_from": [H, "1234567"]}})).unwrap();
+    assert_eq!(doc.lineage(H), Lineage::BaseMerge);
+    // An abbreviated marker SHA names the head on record.
+    assert_eq!(doc.lineage(&H[..7]), Lineage::BaseMerge);
+    assert_eq!(doc.lineage(&H[..40]), Lineage::BaseMerge);
+    assert_eq!(doc.lineage(BASE), Lineage::Other);
+    assert_eq!(doc.lineage("abc"), Lineage::Other);
+    assert_eq!(doc.lineage("12345678"), Lineage::BaseMerge);
+
+    let doc = parse_lineage_doc(&json!({"head_lineage": {"unreadable": "gh is down"}})).unwrap();
+    assert_eq!(doc.lineage(H), Lineage::Unreadable("gh is down".into()));
+    assert_eq!(doc.lineage(BASE), Lineage::Unreadable("gh is down".into()));
+}
+
+#[test]
+fn a_malformed_lineage_row_is_an_error() {
+    for bad in [
+        json!({"head_lineage": []}),
+        json!({"head_lineage": "clean-merge"}),
+        json!({"head_lineage": {"base_merge_from": "abcdef1"}}),
+        json!({"head_lineage": {"base_merge_from": [1]}}),
+        json!({"head_lineage": {"base_merge_from": ["not-a-sha"]}}),
+        json!({"head_lineage": {"base_merge_from": ["abcdef"]}}),
+        json!({"head_lineage": {"unreadable": null}}),
+        json!({"head_lineage": {"unreadable": 1}}),
+        json!({"head_lineage": {"base_merge_from": [H], "unreadable": "gh is down"}}),
+        json!({"head_lineage": {"clean_merge_from": [H]}}),
+    ] {
+        assert!(parse_lineage_doc(&bad).is_err(), "{bad}");
+    }
+    // An empty carry list is a well-formed row that carries nothing.
+    assert_eq!(
+        parse_lineage_doc(&json!({"head_lineage": {"base_merge_from": []}})).unwrap(),
+        LineageDoc::default()
+    );
+}
+
+#[test]
+fn a_switched_off_equivalence_is_unreadable_and_reads_nothing() {
+    // Not a git repository, and a `gh` with no answers: had anything been
+    // read, the reason would name that instead of the switch.
+    let dir = tempfile::tempdir().unwrap();
+    let gh = fake_gh(dir.path(), &[]);
+    assert_eq!(
+        lineage_with(false, true, &gh, dir.path(), None, H, BASE, "main"),
+        Lineage::Unreadable(
+            "verdict equivalence is switched off (LOOM_VERDICT_TREE_CARVEOUT)".into()
+        )
+    );
+    assert_eq!(
+        lineage_with(true, false, &gh, dir.path(), None, H, BASE, "main"),
+        Lineage::Unreadable(format!(
+            "the clean-merge equivalence kind is switched off ({VERDICT_EQUIVALENCE_ENABLED_ENV})"
+        ))
+    );
+    assert!(!dir.path().join("calls.log").exists(), "a switched-off switch must ask nothing");
+    // Both on: now the clone is read, and it says so.
+    assert!(matches!(
+        lineage_with(true, true, &gh, dir.path(), None, H, BASE, "main"),
+        Lineage::Unreadable(w) if w.contains("is not a git repository")
+    ));
+}
+
+#[test]
+fn an_unmoved_head_is_the_same_head_without_being_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = fake_gh(dir.path(), &[]);
+    assert_eq!(
+        lineage_with(false, false, &gh, dir.path(), None, H, &H[..12], "main"),
+        Lineage::Same
+    );
+    assert_eq!(
+        lineage_with(false, false, &gh, dir.path(), None, &H[..12], H, "main"),
+        Lineage::Same
+    );
+    assert!(!dir.path().join("calls.log").exists());
+}
+
+#[test]
+#[serial]
+fn head_lineage_honours_the_kill_switches_from_the_environment() {
+    let keys = [
+        VERDICT_EQUIVALENCE_ENABLED_ENV,
+        crate::forge_tree_unchanged::VERDICT_TREE_CARVEOUT_ENABLED_ENV,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let gh = fake_gh(dir.path(), &[]);
+    {
+        let _env = crate::env_test_support::EnvGuard::clear(&keys);
+        assert!(matches!(
+            head_lineage(&gh, dir.path(), None, H, BASE, "main"),
+            Lineage::Unreadable(w) if w.contains("is not a git repository")
+        ));
+    }
+    let _env = crate::env_test_support::EnvGuard::set(VERDICT_EQUIVALENCE_ENABLED_ENV, "0");
+    assert_eq!(
+        head_lineage(&gh, dir.path(), None, H, BASE, "main"),
+        Lineage::Unreadable(format!(
+            "the clean-merge equivalence kind is switched off ({VERDICT_EQUIVALENCE_ENABLED_ENV})"
+        ))
+    );
+    // An unmoved head never reaches a switch.
+    assert_eq!(head_lineage(&gh, dir.path(), None, H, H, "main"), Lineage::Same);
+}
+
+#[test]
+#[serial]
+fn the_verb_reader_touches_the_environment_only_for_a_head_that_moved() {
+    let _env = crate::env_test_support::EnvGuard::clear(&[
+        "LOOM_REPO",
+        VERDICT_EQUIVALENCE_ENABLED_ENV,
+        crate::forge_tree_unchanged::VERDICT_TREE_CARVEOUT_ENABLED_ENV,
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let gh = fake_gh(dir.path(), &[]);
+    let cwd: Result<PathBuf, String> = Ok(dir.path().to_path_buf());
+    let not_a_repo = "is not a git repository";
+
+    // Unmoved head: nothing read, nothing pinned.
+    assert_eq!(lineage_for(&gh, &cwd, "acme/widgets", None, H, H, "main"), Lineage::Same);
+    assert_eq!(std::env::var("LOOM_REPO"), Err(std::env::VarError::NotPresent));
+
+    // A moved head with a `--repo` that is not a plain slug is refused before
+    // the forge can be addressed with it.
+    assert!(matches!(
+        lineage_for(&gh, &cwd, "../../pulls/9", None, H, BASE, "main"),
+        Lineage::Unreadable(w) if w.contains("--repo is not a plain OWNER/REPO")
+    ));
+    assert_eq!(std::env::var("LOOM_REPO"), Err(std::env::VarError::NotPresent));
+
+    // A moved head: the forge half is pointed at `--repo`, then the clone is
+    // read — and here says it is not a clone.
+    assert!(matches!(
+        lineage_for(&gh, &cwd, "acme/widgets", None, H, BASE, "main"),
+        Lineage::Unreadable(w) if w.contains(not_a_repo)
+    ));
+    assert_eq!(std::env::var("LOOM_REPO").as_deref(), Ok("acme/widgets"));
+    assert!(!dir.path().join("calls.log").exists(), "no forge read reached `gh`");
+
+    // A working directory that cannot be read.
+    assert!(matches!(
+        lineage_for(&gh, &Err("gone".into()), "acme/widgets", None, H, BASE, "main"),
+        Lineage::Unreadable(w) if w.contains("the working directory could not be read: gone")
+    ));
+}
+
+/// Skip rather than fail on a git with no `merge-tree --write-tree`, the
+/// floor the clean-merge evidence function imposes.
+fn merge_tree_available(repo: &Path) -> bool {
+    if crate::git_merge_tree::supports_merge_tree(Some(repo)) {
+        return true;
+    }
+    eprintln!("SKIP: git < 2.38 has no `merge-tree --write-tree`");
+    false
+}
+
+/// A bare `origin`, the PR branch `feature` (one commit on `main`, PR #9) and
+/// `main` moved once: the shape a held PR is in when the operator runs
+/// `gh pr update-branch`. `repo` is a clone of `origin` taken BEFORE the head
+/// moves, like a checkout that has not fetched since (#10134).
+struct UpdateBranch {
+    fx: StackFixture,
+    reviewed: String,
+    base: String,
+}
+
+fn update_branch_fixture(
+    pr_file: &str,
+    pr_body: &str,
+    main_file: &str,
+    main_body: &str,
+) -> UpdateBranch {
+    let fx = StackFixture::new();
+    let reviewed = fx.branch("feature", "main", 9, pr_file, pr_body);
+    let base = fx.advance_main(main_file, main_body);
+    fx.clone_repo();
+    UpdateBranch { fx, reviewed, base }
+}
+
+impl UpdateBranch {
+    /// What `gh pr update-branch` mints: `main` merged INTO `feature`, on the
+    /// forge only — the clone never sees it until it fetches.
+    fn update_branch(&self) -> String {
+        let a = &self.fx.author;
+        git_ok(a, &["checkout", "-q", "feature"]);
+        git_ok(
+            a,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "Merge branch 'main' into feature",
+                "main",
+            ],
+        );
+        self.push_head()
+    }
+
+    fn push_head(&self) -> String {
+        let a = &self.fx.author;
+        let head = git_ok(a, &["rev-parse", "HEAD"]);
+        git_ok(a, &["push", "-q", "-f", "origin", "feature:refs/pull/9/head"]);
+        head
+    }
+
+    /// A `gh` that answers only the ancestry compare for the merged parent.
+    fn gh(&self, dir: &Path, second_parent_on_main: bool) -> String {
+        let status = if second_parent_on_main {
+            "identical"
+        } else {
+            "diverged"
+        };
+        fake_gh(
+            dir,
+            &[(
+                &format!("compare/{}...main", self.base),
+                0,
+                &format!(r#"{{"status": "{status}", "files": []}}"#),
+                "",
+            )],
+        )
+    }
+
+    fn has(&self, sha: &str) -> bool {
+        git_out(&self.fx.repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .status
+            .success()
+    }
+}
+
+#[test]
+fn a_clean_update_branch_merge_is_a_base_merge_once_fetched() {
+    let fx = update_branch_fixture("f.txt", "feature-1\n", "m.txt", "main-1\n");
+    if !merge_tree_available(&fx.fx.repo) {
+        return;
+    }
+    let head = fx.update_branch();
+    assert!(fx.has(&fx.reviewed), "the reviewed head is in the clone");
+    assert!(!fx.has(&head), "the merged head is not in the clone yet");
+    let ghdir = tempfile::tempdir().unwrap();
+    let gh = fx.gh(ghdir.path(), true);
+    assert_eq!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, &head, "main"),
+        Lineage::BaseMerge
+    );
+    assert!(fx.has(&head), "the absent head was fetched (objects only)");
+    // An abbreviated marker SHA is the same recorded head.
+    assert_eq!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed[..12], &head, "main"),
+        Lineage::BaseMerge
+    );
+    // And no ref moved in the clone: the fetch wrote objects only.
+    assert_eq!(
+        git_ok(&fx.fx.repo, &["rev-parse", "refs/remotes/origin/main"]),
+        fx.fx.origin_rev("main")
+    );
+}
+
+#[test]
+fn anything_but_a_clean_base_merge_is_other() {
+    // A real commit after the approved head.
+    let fx = update_branch_fixture("f.txt", "feature-1\n", "m.txt", "main-1\n");
+    if !merge_tree_available(&fx.fx.repo) {
+        return;
+    }
+    git_ok(&fx.fx.author, &["checkout", "-q", "feature"]);
+    let head = crate::test_git_helpers::commit_file(
+        &fx.fx.author,
+        "f.txt",
+        "feature-2\n",
+        "a commit nobody approved",
+    );
+    fx.push_head();
+    let ghdir = tempfile::tempdir().unwrap();
+    let gh = fx.gh(ghdir.path(), true);
+    assert_eq!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, &head, "main"),
+        Lineage::Other
+    );
+
+    // A real commit stacked on the update-branch merge.
+    fx.update_branch();
+    let head = crate::test_git_helpers::commit_file(
+        &fx.fx.author,
+        "f.txt",
+        "feature-3\n",
+        "a commit nobody approved",
+    );
+    fx.push_head();
+    assert_eq!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, &head, "main"),
+        Lineage::Other
+    );
+
+    // A merge of a branch that is not the base: the same parent shape, and
+    // the forge says the second parent is not on `main`.
+    let fx = update_branch_fixture("f.txt", "feature-1\n", "m.txt", "main-1\n");
+    let a = &fx.fx.author;
+    git_ok(a, &["checkout", "-q", "-b", "someone-else", "main"]);
+    let stranger = crate::test_git_helpers::commit_file(a, "x.txt", "unreviewed\n", "unreviewed");
+    git_ok(a, &["checkout", "-q", "feature"]);
+    git_ok(
+        a,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge someone else",
+            "someone-else",
+        ],
+    );
+    let head = fx.push_head();
+    let ghdir = tempfile::tempdir().unwrap();
+    let gh = fake_gh(
+        ghdir.path(),
+        &[(
+            &format!("compare/{stranger}...main"),
+            0,
+            r#"{"status": "diverged", "files": [{"filename": "x.txt"}]}"#,
+            "",
+        )],
+    );
+    assert_eq!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, &head, "main"),
+        Lineage::Other
+    );
+}
+
+#[test]
+fn a_hand_resolved_merge_is_other_however_its_parents_look() {
+    // Both sides rewrote the same file, so the merge conflicts; the author
+    // resolved it by hand and pushed. Same two parents as update-branch.
+    let fx = update_branch_fixture("shared.txt", "the PR's line\n", "shared.txt", "main's line\n");
+    if !merge_tree_available(&fx.fx.repo) {
+        return;
+    }
+    let a = &fx.fx.author;
+    git_ok(a, &["checkout", "-q", "feature"]);
+    let conflicted = git_out(a, &["merge", "-q", "--no-ff", "-m", "Merge main", "main"]);
+    assert!(!conflicted.status.success(), "fixture must conflict");
+    std::fs::write(a.join("shared.txt"), "resolved by hand\n").unwrap();
+    git_ok(a, &["add", "-A"]);
+    git_ok(a, &["commit", "-q", "--no-edit"]);
+    let head = fx.push_head();
+    let ghdir = tempfile::tempdir().unwrap();
+    let gh = fx.gh(ghdir.path(), true);
+    assert_eq!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, &head, "main"),
+        Lineage::Other
+    );
+}
+
+#[test]
+fn the_forge_decides_whether_the_merged_parent_is_base_content() {
+    let fx = update_branch_fixture("f.txt", "feature-1\n", "m.txt", "main-1\n");
+    if !merge_tree_available(&fx.fx.repo) {
+        return;
+    }
+    let head = fx.update_branch();
+    let ghdir = tempfile::tempdir().unwrap();
+    // The forge says the second parent is not on `main`: a clean merge of
+    // some other branch, whose content nobody approved.
+    let gh = fx.gh(ghdir.path(), false);
+    assert_eq!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, &head, "main"),
+        Lineage::Other
+    );
+    // The forge is down: no answer, so nothing is proven either way.
+    let gh = fake_gh(ghdir.path(), &[]);
+    assert!(matches!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, &head, "main"),
+        Lineage::Unreadable(w)
+            if w.contains(&format!("could not confirm {} is on base branch `main`", fx.base))
+    ));
+}
+
+#[test]
+fn a_commit_the_clone_cannot_fetch_is_unreadable() {
+    let fx = update_branch_fixture("f.txt", "feature-1\n", "m.txt", "main-1\n");
+    if !merge_tree_available(&fx.fx.repo) {
+        return;
+    }
+    let head = fx.update_branch();
+    let ghdir = tempfile::tempdir().unwrap();
+    let gh = fx.gh(ghdir.path(), true);
+    // A recorded head no ref reaches any more (a force-push orphaned it).
+    assert!(matches!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), BASE, &head, "main"),
+        Lineage::Unreadable(w)
+            if w.contains(&format!("reviewed commit {BASE} is not in the local clone"))
+    ));
+    // A current head the clone cannot fetch.
+    assert!(matches!(
+        lineage_with(true, true, &gh, &fx.fx.repo, Some(9), &fx.reviewed, H, "main"),
+        Lineage::Unreadable(w) if w.contains(H) && w.contains("could not be fetched")
+    ));
 }
 
 // --- `--from-stdin` and the forge reads --------------------------------------------
@@ -688,7 +1530,7 @@ fn accepts_plausible_logins() {
     let c = comments(H, H, "approved");
     let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
     for op in ["alice", "a", "a-human", "rjwalters", "alice_emu", "A1"] {
-        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false);
+        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false, &unmoved());
         assert!(matches!(&d, Decision::Release(b) if b.contains(&format!("@{op} "))), "{op}");
     }
 }
@@ -714,7 +1556,7 @@ fn refuses_implausible_operator_logins() {
         long.as_str(),
     ];
     for op in forbidden {
-        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false);
+        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false, &unmoved());
         assert!(
             matches!(&d, Decision::Refuse(m) if m.contains("forge login could not be read")),
             "{op:?} must be refused"
