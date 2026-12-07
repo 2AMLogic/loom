@@ -1122,6 +1122,10 @@ c17060_deny_names "write-confinement (#17060 review): backtick body comment ends
     "$(c17060 'echo $(echo `echo a|#b`) ; cp /tmp/a @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed backtick span still stripped, cp on next line -> deny" \
     "$(c17060_two "echo \`date\` ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): ]]-prefixed regex operand does not close [[ early; |#b stays visible, then cp -> deny, not truncated" \
+    "$(c17060 '[[ $x =~ ]]a|#b ]] && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): [[-prefixed argument does not open [[; genuine ;# comment still stripped, cp on next line -> deny" \
+    "$(c17060_two "printf %s [[abc ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 rm -rf "$C17060_MAIN"
 
 echo ""
