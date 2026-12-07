@@ -1318,7 +1318,10 @@ fn agy_ancestor_resolution_parses_ps_and_proc_stat_and_walks_bounded_hops() {
         None,
         "shell -c command strings must never be mistaken for an agy host process"
     );
-    assert_eq!(session::parse_proc_cmdline_agy(b"bash\0.loom/scripts/worktree.sh\042\0"), None);
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"bash\0.loom/scripts/worktree.sh\x0042\0"),
+        None
+    );
 
     let tree = |pid: u32| -> Option<ProcInfo> {
         match pid {
