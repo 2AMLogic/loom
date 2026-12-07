@@ -2456,6 +2456,36 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   previous-branch switch even when a file literally named `-` exists in the
   working tree (restoring that file takes `git checkout -- -`, which stays
   allowed).
+- **Denied, #17094** (the cd the shell runs): the resolved cwd follows a `cd`
+  the way bash runs it. The command word goes through the shared static
+  recognizer, so `c''d <primary>`, `"c"d <primary>` and `c\d <primary>` are
+  `cd`. The directory is resolved as a checkout target is — quote removal,
+  then a variable bound by a literal assignment earlier in the same command
+  (`X=<primary>; cd "$X"`) — and nothing else. What the scan cannot resolve
+  is an **unknown cwd**, and the mutation is denied because it may run in a
+  primary checkout: a command word that depends on the shell (`c$()d`,
+  `${C:-c}d`, one built from a variable), a directory named through a
+  variable the command does not bind (`cd "$DIR"`; a quoted or braced `$HOME`
+  is such a variable too — only a bare one is expanded), an option word in a
+  variable (`cd $OPTS <dir>`), and `cd -`, which runs to `$OLDPWD`. So
+  `cd "$WORKTREE_ABS" && git commit` is denied as well: the hook never sees
+  the agent's shell variables, and that is byte-for-byte what
+  `cd "$PRIMARY" && git commit` looks like to it. Name the directory
+  literally (`cd /abs/path && git commit`), bind it in the same command
+  (`D=/abs/path; cd "$D" && git commit`), or use `git -C <literal path>`.
+  An unknown cwd is sticky through a relative `cd` or `-C`, is replaced by an
+  absolute one, and belongs to the shell environment that ran the `cd`
+  (subshell, pipeline element, backgrounded list, substitution body, heredoc
+  body), like any other tracked cwd. Against an unknown cwd only what a
+  primary checkout itself allows is allowed: the return to `main`/`master`,
+  `git checkout -- <path>`, help and read-only git. A bare
+  `git checkout <path>` is denied there — without the checkout it cannot be
+  told from a branch — so spell `--`. Its deny names no checkout (resolving
+  one is what the scan could not do) and names that remedy instead. Not
+  changed by #17094: a cd option word is still read as the directory
+  (`cd -P <dir>`, likewise `OPTS=-P; cd $OPTS <dir>`; #17056 places the
+  operand), a cd with no directory word leaves the tracked cwd unchanged, and
+  the `-C` operand is still read raw, so `git -C "$DIR" commit` is not judged.
 - **Allowed**: everything inside a linked worktree; anything in a repository
   that is neither the workspace's nor a registered root's (an unregistered
   clone is a stranger, as before); checkout/switch whose target
@@ -2614,7 +2644,9 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   `.loom/config.json`. Default on.
 - Tests: `tests/hooks/test-guard-destructive-primary-checkout.sh`, which
   exports `LOOM_WORKSPACES_PATH` to a scratch file so no case ever reads the
-  operator's real registry. Its `#16371` block runs the role-runner shape —
+  operator's real registry. Its `#17094` block runs every disguised, variable,
+  option-word and `cd -` form against a primary and a worktree target. Its
+  `#16371` block runs the role-runner shape —
   `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME`, no `LOOM_SWEEP_ID`, no
   `LOOM_WORKTREE_PATH` — against every denied and allowed shape, and
   `admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone`

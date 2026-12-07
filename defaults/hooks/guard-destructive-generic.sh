@@ -6499,6 +6499,38 @@ primary_checkout_document_only() {
 # (`time cd <dir>`, `command cd <dir>`): behind a process launcher it is an
 # external command and changes nothing.
 #
+# THE CD THE SHELL RUNS (#17094). The cd command word goes through the shared
+# static recognizer (_CDWORD_AWK, #16442), not a byte comparison: bash runs the
+# same builtin for c''d, "c"d and c\d, and those spellings used to leave the
+# tracked cwd where it was -- a mutation after them was judged against the
+# worktree. Its directory is resolved the way a checkout target is (pcm_word,
+# #15003): quote removal, then a variable bound by a literal assignment earlier
+# in the same command (`X=<dir>; cd "$X"`), and nothing else. `cd "$DIR"` used
+# to keep the quoted word as the path -- a directory that does not exist -- so
+# the shell side skipped the mutation at its -d test.
+#
+# What the scan cannot resolve is carried as the UNKNOWN cwd (unknown_cwd(),
+# the sentinel the three other cwd trackers use) and the shell side denies the
+# mutation, because it may run in a primary checkout:
+#   - a command word that depends on the shell's state (c$()d, ${C:-c}d, a
+#     command built from a variable or a glob) where a cd of this shell would
+#     stand -- not behind a process launcher, where it is a child process.
+#     NOT such a word: one whose quote runs on past the end of the line. It is
+#     not finished, the rest of the line is its data, and a newline in a word
+#     can never make it cd, so prose in a heredoc body or the tail of a
+#     multi-line string stays inert; one that ends in a backslash is a line
+#     continuation and does count;
+#   - a directory the scan cannot resolve: a variable the command does not
+#     bind (cd "$DIR"; a quoted or braced $HOME is such a variable too, only
+#     a bare one is expand_cd_arg's), a command substitution, and an option
+#     word in a variable (cd $OPTS <dir>, #17056 for the literal options);
+#   - `cd -`, which runs to the runtime value of $OLDPWD.
+# UNKNOWN is sticky: a relative cd and a relative -C keep it, and only an
+# absolute cd or -C replaces it. Like any other cwd it belongs to the shell
+# environment that ran the cd (the subshell scopes above). A RESOLVED
+# directory that does not exist at hook time is not UNKNOWN: it is judged as
+# before, and not scanned.
+#
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
 # a subshell that has the parent's cwd, wherever they sit: bare, in double
@@ -6590,6 +6622,13 @@ primary_checkout_document_only() {
 #      `for f in a; do git commit` is seen because `do` is a keyword, the arm
 #      of a `case` and the body of a shell function are not; and the string
 #      operand of `env -S` is not split into the command it names.
+#   7. FAIL-OPEN, pre-existing and unchanged by #17094. A cd option word is
+#      read as the directory -- literal (`cd -P <dir> && git commit` is judged
+#      against a fabricated <cwd>/-P) or bound to a variable by the same
+#      command (`OPTS=-P; cd $OPTS <dir>`); #17056 places the operand. A cd
+#      with no directory word runs to $HOME while the cwd is left unchanged.
+#      The -C operand is still read raw: `git -C "$DIR" commit` is judged
+#      against a directory that does not exist, and so not scanned.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -6603,7 +6642,7 @@ resolve_primary_mutations() {
     # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
     printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
         awk -v startcwd="$2" -v home="$HOME" \
-        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
+        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -7040,16 +7079,37 @@ resolve_primary_mutations() {
     # 0 when the words run out, or a word that is none of these comes first.
     # PCM_EXT is set when a launcher was crossed: what follows runs as a
     # child process, not as a builtin of this shell.
-    function pcm_cmdidx(toks, m,    j, b, prevflag, skipopts) {
-        j = 1; skipopts = 0; PCM_EXT = 0
+    # #17094: a cd is found by the shared static recognizer (cmdword_static),
+    # not by its bytes -- c\d / "c"d are the same builtin -- and it is looked
+    # for before the operand a keyword flag would take, so `time -p` and a
+    # disguised cd are a cd of this shell too. PCM_CMDW is the word it
+    # resolved to. A word the recognizer cannot resolve (c$()d, ${C:-c}d, a
+    # command built from a variable or a glob) may be a cd as well:
+    # PCM_CMDUNK is set for it, unless a launcher was crossed -- there it runs
+    # as a child process and moves nothing, and it may be the operand of one
+    # of the launcher options. PCM_UNK (BEGIN) is the unknown-cwd sentinel
+    # such a segment leaves behind.
+    function pcm_cmdidx(toks, m,    j, b, w, prevflag, skipopts) {
+        j = 1; skipopts = 0; PCM_EXT = 0; PCM_CMDUNK = 0; PCM_CMDW = ""
         while (j <= m) {
             b = toks[j]
-            if (b == "git" || b == "gh" || b == "cd") return j
+            if (b == "git" || b == "gh") { PCM_CMDW = b; return j }
             if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
             if (cmd_is_prefix(b)) {
                 if (cmd_is_launcher(b)) PCM_EXT = 1
                 j++; skipopts = 1; prevflag = 0; continue
             }
+            w = cmdword_static(b)
+            if (CMDW_UNKNOWN) {
+                # A word whose quote runs on past the end of the line is not
+                # finished: the rest of the line is its data, and a newline in
+                # a word can never make it cd (prose in a heredoc body, the
+                # tail of a multi-line string). A trailing backslash is a line
+                # continuation, so that word may still finish as anything.
+                if ((index(b, SQ) || index(b, DQ)) && strip_cd_quoting(b) == b && b !~ /\\$/) return 0
+                if (!PCM_EXT) { PCM_CMDUNK = 1; return 0 }
+            }
+            if (w == "cd") { PCM_CMDW = w; return j }
             if (skipopts) {
                 # Only a lone short flag or a long flag without `=` may take
                 # the next word as its operand; `-I{}` and `--signal=TERM`
@@ -7075,18 +7135,28 @@ resolve_primary_mutations() {
         if (m == 0) return cwd
         for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
         ci = pcm_cmdidx(toks, m)
-        if (ci == 0) return cwd
+        if (ci == 0) return (PCM_CMDUNK ? PCM_UNK : cwd)
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
-        if (toks[1] == "cd") {
+        if (PCM_CMDW == "cd") {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
-            if (m >= 2 && toks[2] != "" && toks[2] != "-") {
-                cdarg = expand_cd_arg(toks[2], home)
+            # #17094. `cd -` runs to the runtime value of $OLDPWD: unknown.
+            # The directory is a bare ~ or $HOME (expand_cd_arg), then what
+            # pcm_word makes of it -- quote removal, and a variable bound by a
+            # literal assignment earlier in the same command, as for a
+            # checkout target (#15003). A word that still cannot be resolved
+            # is the UNKNOWN cwd. An empty directory is no cd: bash leaves
+            # the cwd alone. A relative directory joins a known cwd and
+            # leaves an unknown one unknown.
+            if (m >= 2 && toks[2] == "-") return PCM_UNK
+            if (m >= 2 && toks[2] != "") {
+                cdarg = pcm_word(expand_cd_arg(toks[2], home), "argument")
+                if (index(cdarg, UNKNOWN)) return PCM_UNK
                 cdclass = strip_cd_quoting(cdarg)
                 if (cdclass ~ /^\//) cwd = cdarg
-                else if (cwd != "") cwd = cwd "/" cdarg
+                else if (cwd != PCM_UNK && cdarg != "" && cwd != "") cwd = cwd "/" cdarg
             }
             return cwd
         }
@@ -7106,7 +7176,7 @@ resolve_primary_mutations() {
             if (toks[k] == "-C" && k < m) {
                 carg = expand_cd_arg(toks[k+1], home)
                 if (strip_cd_quoting(carg) ~ /^\//) gcwd = carg
-                else if (gcwd != "") gcwd = gcwd "/" carg
+                else if (gcwd != PCM_UNK && gcwd != "") gcwd = gcwd "/" carg
                 k += 2
             } else if ((toks[k] == "-c" || toks[k] == "--git-dir" || toks[k] == "--work-tree" || toks[k] == "--namespace") && k < m) {
                 k += 2
@@ -7286,6 +7356,7 @@ resolve_primary_mutations() {
 
     BEGIN {
         PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        PCM_UNK = unknown_cwd()   # a directory the scan cannot resolve (#17094)
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -15828,6 +15899,16 @@ primary_checkout_registry_protected() {
 # `git commit -m z` is denied again and the worktree-side forms stay allowed.
 # It used to be allowed: resolve_primary_mutations() judged a segment by its
 # first word and threaded one cwd through every line.
+# Also denied (#17094): the same mutation after the cd the shell really runs.
+# pcm_cmdidx() compared the command word with the bytes `cd` and pcm_seg()
+# read the word after it raw, so `c''d <primary> && git commit -m x`,
+# `cd "$PRIMARY" && git commit -m x` (the variable is unbound in this hook's
+# own environment, as a variable of the agent's shell always is), `cd $OPTS
+# <primary> && git commit -m x` and `cd <worktree> && cd - && git commit -m x`
+# were all allowed from a worktree. The command word goes through the shared
+# static recognizer now and the directory is resolved like a checkout target;
+# what cannot be resolved is an UNKNOWN cwd and fails closed
+# (resolve_primary_mutations()'s header). It used to be allowed.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
@@ -15860,18 +15941,28 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
     _pcm_records=$(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD") || _mask_failed resolve_primary_mutations "$?"
     while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
-        if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
-            strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
-        fi
-        [[ -n "$_pcm_cwd" && -d "$_pcm_cwd" ]] || continue
-        _pcm_top=$(cd "$_pcm_cwd" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || continue
-        _pcm_top=$(cd "$_pcm_top" 2>/dev/null && pwd -P) || continue
-        _pcm_common=$(primary_checkout_common_dir "$_pcm_cwd") || continue
-        _pcm_git_dir=$(git -C "$_pcm_cwd" rev-parse --absolute-git-dir 2>/dev/null) || continue
-        [[ "$_pcm_git_dir" -ef "$_pcm_common" ]] || continue   # linked worktree
-        if [[ -n "$_pcm_ws_common" && ! "$_pcm_ws_common" -ef "$_pcm_common" ]] \
-           && ! primary_checkout_registry_protected "$_pcm_common"; then
-            continue   # independent repository: neither the workspace's nor a registered root's
+        # #17094: the tracker carries a directory it cannot resolve as the
+        # unknown-cwd sentinel. The mutation may run in a primary checkout, so
+        # it is judged as one that does: below, only what a primary checkout
+        # itself allows is allowed, and nothing that needs the checkout to
+        # resolve (a ref or a path probe) can be established.
+        if [[ "$_pcm_cwd" == "$_LOOM_UNKNOWN_CWD"* ]]; then
+            _pcm_unknown=true
+        else
+            _pcm_unknown=false
+            if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
+                strip_target_quoting "$_pcm_cwd" && _pcm_cwd="$_UNQUOTED_TARGET"
+            fi
+            [[ -n "$_pcm_cwd" && -d "$_pcm_cwd" ]] || continue
+            _pcm_top=$(cd "$_pcm_cwd" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || continue
+            _pcm_top=$(cd "$_pcm_top" 2>/dev/null && pwd -P) || continue
+            _pcm_common=$(primary_checkout_common_dir "$_pcm_cwd") || continue
+            _pcm_git_dir=$(git -C "$_pcm_cwd" rev-parse --absolute-git-dir 2>/dev/null) || continue
+            [[ "$_pcm_git_dir" -ef "$_pcm_common" ]] || continue   # linked worktree
+            if [[ -n "$_pcm_ws_common" && ! "$_pcm_ws_common" -ef "$_pcm_common" ]] \
+               && ! primary_checkout_registry_protected "$_pcm_common"; then
+                continue   # independent repository: neither the workspace's nor a registered root's
+            fi
         fi
 
         # #15003: args arrive PCMSEP-joined (\036, see
@@ -15932,10 +16023,10 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                     # BEFORE the path probe (restoring such a file takes
                     # `git checkout -- -`, the dashdash early-continue above).
                     _pcm_deny=true
-                elif [[ -n "$_pcm_pos" ]] \
+                elif [[ "$_pcm_unknown" != true && -n "$_pcm_pos" ]] \
                      && (cd "$_pcm_cwd" 2>/dev/null && git rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null 2>&1); then
                     _pcm_deny=true   # a branch / sha, not a path
-                elif [[ -n "$_pcm_pos" ]] && primary_checkout_target_is_path "$_pcm_cwd" "$_pcm_pos"; then
+                elif [[ "$_pcm_unknown" != true && -n "$_pcm_pos" ]] && primary_checkout_target_is_path "$_pcm_cwd" "$_pcm_pos"; then
                     :   # a working-tree or tracked path: a file restore
                 elif [[ -n "$_pcm_pos" ]]; then
                     # Not main/master, not a commit git can name, not a path:
@@ -15948,6 +16039,11 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
                 fi ;;
         esac
         if [[ "$_pcm_deny" == true ]]; then
+            if [[ "$_pcm_unknown" == true ]]; then
+                # #17094: no checkout can be named -- resolving it is what the
+                # scan could not do -- so the remedy is named instead.
+                deny "Blocked: $COMMAND ($_pcm_cmd after a command that may be a cd whose directory this guard cannot resolve statically — a disguised spelling (c\$()d, \${C:-c}d, a command word built from a variable or a glob), a directory named through a variable the command does not bind (cd \"\$DIR\"), an option word in a variable (cd \$OPTS <dir>), or cd - (\$OLDPWD). During an agent step that directory is treated as the PRIMARY checkout, which this would move off the default branch or commits onto, holding fleet sync (wrong-branch). Name the directory literally (cd /abs/path && git commit), bind it in the same command (D=/abs/path; cd \"\$D\" && git commit), or run git from inside the issue worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
+            fi
             deny "Blocked: $COMMAND ($_pcm_cmd in the PRIMARY checkout $_pcm_top during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi
     done <<< "$_pcm_records"
