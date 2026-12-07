@@ -17,6 +17,10 @@
 # substitution -- also one that spans lines -- moves only the commands that
 # really run after it in that same shell environment.
 #
+# #17056: a `cd` that carries options (`cd -P <dir>`, `cd -- <dir>`, `cd -L
+# -P -- <dir>`) moves the tracked cwd like the option-less form, so the same
+# mutation after it is denied and the worktree forms stay allowed.
+#
 # Usage: ./tests/hooks/test-guard-destructive-primary-checkout.sh
 
 set -euo pipefail
@@ -456,6 +460,86 @@ assert_deny_env "env cd <worktree> is not the builtin: the commit stays in the p
     "env FOO=1 cd $PC_WT && git commit -m z" "$PC_REPO"
 assert_deny_env "timeout 5 cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
     "timeout 5 cd $PC_WT && git commit -m z" "$PC_REPO"
+
+# --- #17056: a `cd` with options moves the tracked cwd too ---
+# Bash takes the cd options (-L, -P, -e, -@, --) before the directory operand
+# and never permutes them past it (measured, bash 5.2.21: `cd -P /tmp` lands
+# in /tmp; `cd /tmp -P` is `too many arguments`). The tracker read the word
+# right after `cd` as the directory, so `cd -P <primary> && git commit` was
+# judged against a fabricated <worktree>/-P -- no primary checkout -- and
+# allowed, while the option-less form was denied. Every primary row has a
+# worktree control: the same options before a cd INTO the worktree, from the
+# primary cwd, keep allowing.
+assert_deny_env "cd -P <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "cd -P $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "cd -- <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "cd -- $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "cd -L -P -- <primary> && git checkout -b from a worktree cwd is denied" "$AGENT" \
+    "cd -L -P -- $PC_REPO && git checkout -b x" "$PC_WT"
+assert_deny_env "cd -P <primary> && gh pr checkout from a worktree cwd is denied" "$AGENT" \
+    "cd -P $PC_REPO && gh pr checkout 7" "$PC_WT"
+assert_deny_env "cd -L <primary> && git switch <branch> from a worktree cwd is denied" "$AGENT" \
+    "cd -L $PC_REPO && git switch other" "$PC_WT"
+assert_deny_env "cd -e -P <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "cd -e -P $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "bundled cd options (-LP) before <primary> are stepped over" "$AGENT" \
+    "cd -LP $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "single-quoted cd option before <primary> is stepped over" "$AGENT" \
+    "cd '-P' $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "double-quoted cd option and double-quoted <primary> are read" "$AGENT" \
+    "cd \"-P\" \"$PC_REPO\" && git commit -m x" "$PC_WT"
+assert_deny_env "backslash-escaped cd option before <primary> is stepped over" "$AGENT" \
+    "cd \\-P $PC_REPO && git commit -m x" "$PC_WT"
+# An option letter bash rejects (`-Q`; `-@` only on a build with extended
+# attribute support) leaves the cwd where it was, so `&&` never runs the
+# commit: stepping over it only ever denies a command the shell would not
+# execute. The options are not permuted past the operand either: `cd
+# <primary> -P` is `too many arguments`, and the operand is still the primary.
+assert_deny_env "cd -Q <primary> (an option bash rejects): denied, the commit never runs" "$AGENT" \
+    "cd -Q $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "cd -@ <primary> (build-dependent option): denied, the commit never runs" "$AGENT" \
+    "cd -@ $PC_REPO && git commit -m x" "$PC_WT"
+assert_deny_env "cd <primary> -P (too many arguments in bash): the operand is still the primary" "$AGENT" \
+    "cd $PC_REPO -P && git commit -m x" "$PC_WT"
+# The options ride along in every scope a `cd` is tracked in.
+assert_deny_env "cd -P <primary> then a substitution, from a worktree cwd, is denied" "$AGENT" \
+    "cd -P $PC_REPO && echo \"\$(git commit -m z)\"" "$PC_WT"
+assert_deny_env "cd <worktree> then a substitution whose cd -- names <primary> is denied" "$AGENT" \
+    "cd $PC_WT && echo \"\$(cd -- $PC_REPO && git commit -m z)\"" "$PC_REPO"
+assert_deny_env "time cd -P <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "time cd -P $PC_REPO && git commit -m z" "$PC_WT"
+assert_deny_env "command cd -- <primary> && git commit from a worktree cwd is denied" "$AGENT" \
+    "command cd -- $PC_REPO && git commit -m z" "$PC_WT"
+assert_deny_env "{ } group: cd -P <primary> threads to the next command (worktree)" "$AGENT" \
+    "{ cd -P $PC_REPO; }; git commit -m z" "$PC_WT"
+assert_deny_env "cd -P ../.. from a worktree subdirectory lands inside the primary: denied" "$AGENT" \
+    "cd -P ../.. && git commit -m x" "$PC_WT/src"
+# `--` ends the options: the next word is the directory even when it starts
+# with a dash. The worktree entry named -P leads to the primary here, so the
+# commit is denied; before the fix the tracker read `--` itself as the
+# directory.
+ln -s "$PC_REPO" "$PC_WT/-P"
+assert_deny_env "cd -- -P follows a worktree entry named -P that leads to the primary" "$AGENT" \
+    "cd -- -P && git commit -m x" "$PC_WT"
+assert_deny_env "cd -P -- -P follows a worktree entry named -P that leads to the primary" "$AGENT" \
+    "cd -P -- -P && git commit -m x" "$PC_WT"
+rm "$PC_WT/-P"
+# Worktree controls: the same options before a cd INTO the worktree, from the
+# primary cwd, and a relative operand after an option, inside the worktree.
+assert_allow_env "cd -P <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "cd -P $PC_WT && git commit -m x" "$PC_REPO"
+assert_allow_env "cd -- <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "cd -- $PC_WT && git commit -m x" "$PC_REPO"
+assert_allow_env "cd -L -P -- <worktree> && git checkout -b from the primary cwd is allowed" "$AGENT" \
+    "cd -L -P -- $PC_WT && git checkout -b x" "$PC_REPO"
+assert_allow_env "cd -P <worktree> && gh pr checkout from the primary cwd is allowed" "$AGENT" \
+    "cd -P $PC_WT && gh pr checkout 7" "$PC_REPO"
+assert_allow_env "cd -P <worktree> then a substitution commits in the worktree and is allowed" "$AGENT" \
+    "cd -P $PC_WT && echo \"\$(git commit -m z)\"" "$PC_REPO"
+assert_allow_env "cd -P src && git commit inside a worktree is allowed" "$AGENT" \
+    "cd -P src && git commit -m x" "$PC_WT"
+assert_allow_env "cd -P .. && git commit back in the worktree is allowed" "$AGENT" \
+    "cd -P .. && git commit -m x" "$PC_WT/src"
 
 # --- #16138: the cwd tracker blanks a substitution body exactly, and stays
 # linear on single-line bodies. Pinned through the guard's VERDICT rather than
