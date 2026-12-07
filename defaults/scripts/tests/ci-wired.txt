@@ -398,6 +398,12 @@ test-spawn-claude-oom-policy.sh
 # ram-scope-limit`. Hermetic: daemon/systemd-run/systemctl/claude stubs under
 # mktemp -d; no real daemon, forge or network.
 test-spawn-claude-memory-max.sh
+
+# #17085: headless `-p`/`--print` Claude launches default prompt-cache TTL to
+# 5m (preserving caller overrides) and capability-gate
+# `--exclude-dynamic-system-prompt-sections`. Hermetic: stub `claude` binaries
+# under mktemp -d; no real daemon, forge or network.
+test-spawn-claude-prompt-cache-ttl.sh
 # #11863: prompt-lint that targeted Judge/Curator/Builder invocations repeat
 # discovery gates before the first write. Hermetic: reads files only.
 test-targeted-role-invocation.sh
