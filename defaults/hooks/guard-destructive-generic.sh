@@ -4172,7 +4172,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     # eval/source/.), "structured" (python[0-9.]*/perl/ruby/node/nodejs),
     # "unresolvable" (fail-closed tail: a command word that resolves to no
     # name at all), or "" (not interpreter-fed).
-    n = split(line, segs, /[;&|]+/)
+    n = _interp_segments(line, segs)
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
@@ -4238,6 +4238,93 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     }
     if (seen_structured) return "structured"
     return ""
+}
+# Quote-aware command-segment split for interpreter_opener_kind() (#17225).
+#
+# The walk keys on the COMMAND WORD of each `;`/`&`/`|`-delimited segment, and
+# until #17225 the split itself was the quote-blind `split(line, segs,
+# /[;&|]+/)`: a metacharacter inside a QUOTED word was taken for a segment
+# boundary although the shell treats it as a literal character of that word.
+# That cut the line in front of the interpreter and left the operand tail as
+# the command word of a bogus segment:
+#
+#   F="a;b" bash <<'"'"'EOF'"'"'     ->   `F="a`  |  `b" bash <<'"'"'EOF'"'"'`
+#   > "a | b" bash <<'"'"'EOF'"'"'   ->   `> "a `  |  ` b" bash <<'"'"'EOF'"'"'`
+#
+# The first segment is only an assignment (or a redirect operator) and the
+# second resolves to the unknown-but-resolvable name `b`, so the opener read
+# as not interpreter-fed, the quoted heredoc body was masked as inert data and
+# a write inside it was never scanned. Measured on main: bash runs that body
+# and the guard allowed it -- a worktree-confinement bypass of the #4178
+# class, same family as #17121 / #17143 through a different root cause.
+#
+# This split tracks quote and escape state and ends a segment only at an
+# UNQUOTED, UNESCAPED `;`, `&` or `|`. Inside single quotes everything is
+# literal; inside double quotes a backslash escapes only `"`, `\`, `$` and a
+# backtick (the bash rule), so `"a\;b"` never splits while `"\"; x"` closes
+# before its `;`. Only QUOTING is modelled: a `&`/`|` glued to a `>`/`<` (`>&`,
+# `>|`) still ends a segment exactly as before. That is the boundary #17121
+# pins in its own suite and #17143 owns, and moving it here would flip those
+# pinned rows from under a PR that has not landed.
+#
+# THE QUOTE-BLIND SPLIT IS KEPT AS A SAFETY NET. The quote-aware segments are
+# walked FIRST and, whenever the blind split sees the line differently, those
+# blind segments are appended after them, so the walk still examines every
+# segment it ever did: a verdict this function returned as "shell" /
+# "unresolvable" before cannot widen to "", because the blind segment that
+# produced it is still walked. That matters because a single opener line does
+# not carry the quote state of the command it was cut from (in
+# `echo "a\nb" ; bash <<'"'"'EOF'"'"'` the first `"` of the opener line CLOSES a
+# quote opened on the line above, which no per-line scan can know) and because
+# the shell re-parses inside `$()`/backticks nested in double quotes, which
+# this split does not model. Over-splitting is the safe direction here --
+# every extra segment is one more command word examined -- so the net costs
+# only the false positives the blind split already produced and buys none of
+# the bypasses. Identical views (the common case: no quoted metacharacter)
+# are walked once.
+function _interp_segments(line, segs,   n, bn, b, i, k, same, len, c, nx, q, start, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    BQ = sprintf("%c", 96)    # backtick
+    n = 0; q = ""; start = 1
+    len = length(line)
+    for (k = 1; k <= len; k++) {
+        c = substr(line, k, 1)
+        nx = (k < len) ? substr(line, k + 1, 1) : ""
+        if (q == SQ) {
+            if (c == SQ) q = ""
+        } else if (c == "\\") {
+            # Outside double quotes a backslash escapes whatever follows; inside
+            # them only `"`, `\`, `$` and a backtick. Any other backslash there is
+            # a literal character, and the one after it is examined on its own.
+            if (q != DQ || nx == DQ || nx == "\\" || nx == "$" || nx == BQ) {
+                k++
+                continue
+            }
+        } else if (q == DQ) {
+            if (c == DQ) q = ""
+        } else if (c == SQ || c == DQ) {
+            q = c
+        } else if (c == ";" || c == "&" || c == "|") {
+            if (k > start) segs[++n] = substr(line, start, k - start)
+            start = k + 1
+        }
+    }
+    if (len >= start) segs[++n] = substr(line, start)
+    # Append the quote-blind view whenever it differs from the quote-aware one.
+    bn = split(line, b, /[;&|]+/)
+    same = 1; i = 0
+    for (k = 1; k <= bn; k++) {
+        if (b[k] == "") continue
+        i++
+        if (i > n || segs[i] != b[k]) { same = 0; break }
+    }
+    if (i < n) same = 0
+    if (!same) {
+        for (k = 1; k <= bn; k++) segs[n + k] = b[k]
+        n += bn
+    }
+    return n
 }
 # Boolean wrapper over interpreter_opener_kind(), carrying the shell_only
 # narrowing of this copy (#6353): an OPTIONAL second argument. When truthy, only

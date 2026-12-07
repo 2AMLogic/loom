@@ -311,6 +311,11 @@ tests/hooks/test-guard-destructive-mkdir-confinement.sh
 tests/hooks/test-guard-destructive-mktemp-canon.sh
 tests/hooks/test-guard-destructive-peer-worktree.sh
 tests/hooks/test-guard-destructive-primary-checkout.sh
+# #17225: heredoc openers whose `;`/`&`/`|` segment split was cut short by a
+# QUOTED metacharacter (`F="a;b" bash <<'EOF'`). Same hermetic-fixture pattern
+# as its siblings (a throwaway linked worktree, hook JSON through the shared
+# harness, no forge/network calls).
+tests/hooks/test-guard-destructive-quoted-metachar-opener.sh
 tests/hooks/test-guard-destructive-readonly-fastpath.sh
 tests/hooks/test-guard-destructive-rm-scope.sh
 tests/hooks/test-guard-destructive-rw-redirect.sh
