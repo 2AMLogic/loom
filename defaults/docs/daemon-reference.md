@@ -773,10 +773,12 @@ workspace is unaffected: `main.rs` still owns its one watchdog, and
 
 **No eviction on `workspace remove` (#16643)**: `loom-daemon workspace
 remove` edits `~/.loom/workspaces.json` directly and never reaches the pool,
-so a removed repo's provisioned registry, reaper and watchdog stay in memory —
-and its sweeps stay observable via `list_sweeps` / `get_sweep_status` — until
-the daemon restarts. The pool has no eviction path; the work-finder simply
-stops drawing a repo once it has left `effective_roots`.
+so a removed repo's provisioned registry, reaper and watchdog stay in memory
+until the daemon restarts. The pool has no eviction path. A `list_sweeps` /
+`get_sweep_status` request naming the repo as `workspace_root` still resolves
+its pooled registry, but every `effective_roots` fan-out — the work-finder,
+`list_sweeps` with `all_workspaces`, `DaemonStatus` — no longer includes the
+repo, so it is no longer drawn.
 
 ## Delegated daemon administration (`daemon.delegatedTo`, #5345)
 
