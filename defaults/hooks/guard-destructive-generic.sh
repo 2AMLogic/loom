@@ -5372,9 +5372,13 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
         }
         # ctx is u, c or a: shell code.
         if (c == "\\") { if (C[i + 1] == "\n") ln++; i += 2; continue }
-        # A comment starts at a "#" that begins a word (the mask_comment()
-        # rule) and ends the line -- in code only, so the apostrophes of a
-        # "# dont" note cannot flip the quote state for what follows.
+        # A comment starts at a "#" that begins a word and ends the line --
+        # in code only, so the apostrophes of a "# dont" note cannot flip the
+        # quote state for what follows. The word-start test here is the one
+        # mask_comment() had before #17060 (buffer start, newline, blank,
+        # tab): its input already went through mask_comment(), and the
+        # ";" "|" "&" word starts stay out of it -- this walker has no escape
+        # lookback, so it must not strip an escaped operator.
         if (c == "#" && (i == 1 || C[i - 1] == "\n" || C[i - 1] == " " || C[i - 1] == "\t")) {
             while (i <= n && C[i] != "\n") i++
             continue
@@ -5532,8 +5536,56 @@ dq_subst_span_text() {
 # buffer in that quote state -- never crashes, never mis-indexes, and only
 # ever risks UNDER-stripping (leaving more text visible to the ASK/DDL tier
 # and the write-confinement scan), never over-stripping into a missed DENY.
+#
+# WORD START AFTER AN OPERATOR (#17060). bash begins a comment at any `#`
+# that starts a word, and a word also starts right after `;`, `|` and `&`:
+# `echo hi ;# don't` (and the `|#`, `&#` shapes) carries a comment. Until
+# #17060 the rule above kept it, which is not the harmless under-stripping
+# the last paragraph describes. The apostrophe in that kept comment opened a
+# single-quoted span, the NEXT line was quoted text for every scan that
+# reads this copy, and a cp into the main checkout on it was allowed -- a
+# worktree-write-confinement bypass (#4178) that needed no intent. A kept
+# comment is not free: it hands its quote characters to walkers that know no
+# comments at all (qsplit(), mask_ws(), mask_gt()).
+#
+# comment_starts() is the word-start test, and it reads ONE escape, for the
+# three operator predecessors only. A `;`, `|` or `&` that a backslash made
+# literal is word text, not an operator: the `#` of `a\;#b` is mid-word and
+# nothing is stripped, because a cp later on that line really runs (measured:
+# the bare set extension allowed `echo a\;#b && cp /tmp/a MAIN/b`). An ODD
+# run of backslashes escapes the operator, an even run is itself escaped and
+# leaves it real (`a\\;# x`: a word, an operator, a comment). The whitespace
+# predecessors behave as before, escaped or not (#16892).
+#
+# Left out on purpose: `(` and `)`. A `#` right after `)` is mid-word in an
+# assignment value (`X=$(cmd)#b && cp ...` is a live cp), and `(` opens
+# extglob patterns. Also `<` and `>`: a redirect left without its operand is
+# a syntax error, so nothing after it runs.
+#
+# KNOWN LIMIT. Inside an extglob pattern a `|` or `&` is literal data, so the
+# `#` after it is not a comment start, and this walker strips it anyway:
+# `[[ $x == @(a|#b) ]] && cp /tmp/a MAIN/b` really copies and is allowed
+# (it denied before #17060). Telling that apart needs pattern tracking in
+# this walker, and `!( ...` is a negated subshell unless extglob is on, so
+# that is its own change (#17109).
 # =============================================================================
 _MASKCOMMENT_AWK='
+# comment_starts(s, i, prev) -- is the unquoted "#" at s[i] at the start of a
+# word, where bash begins a comment? (#17060 -- see the header above.)
+# Buffer start, newline, space and tab are the shapes #6252 kept. So are the
+# bytes right after ";", "|" or "&": those end a token, so bash starts a word
+# at the "#". A ";" "|" "&" that a BACKSLASH made literal is word text, not an
+# operator (`a\;#b` is one word), and there the "#" is never a comment start.
+# It is escaped when an ODD run of backslashes precedes it; an even run is
+# itself escaped and leaves the operator real. Only those three predecessors
+# get that lookback; the whitespace ones keep their earlier behavior.
+function comment_starts(s, i, prev,   k, run) {
+    if (prev == "" || prev == "\n" || prev == " " || prev == "\t") return 1
+    if (prev != ";" && prev != "|" && prev != "&") return 0
+    run = 0
+    for (k = i - 2; k >= 1 && substr(s, k, 1) == "\\"; k--) run++
+    return run % 2 == 0
+}
 function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
@@ -5547,7 +5599,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
         if (mode == 0) {
             if (c == SQ) { mode = 1; out = out c; prev = c; i++; continue }
             if (c == DQ) { mode = 2; out = out c; prev = c; i++; continue }
-            if (c == "#" && (prev == "" || prev == "\n" || prev == " " || prev == "\t")) {
+            if (c == "#" && comment_starts(s, i, prev)) {
                 while (i <= n && substr(s, i, 1) != "\n") i++
                 continue
             }
@@ -9437,10 +9489,10 @@ fi
 # of #6252, the input extract_write_targets() scans for the
 # worktree-write-confinement DENY (WRITE_TARGETS, below), via COMMAND_ASK_SCAN.
 #
-# Strips a `#…EOL` shell comment when the `#` is at start-of-line or preceded
-# by whitespace (the common comment shape), so a pattern word that appears only
-# in a trailing comment ("# drop database first", "# git push --force") no
-# longer trips the ASK/DDL gates.
+# Strips a `#…EOL` shell comment when the `#` is at start-of-line, preceded
+# by whitespace (the common comment shape), or right after `;`, `|` or `&`
+# (#17060), so a pattern word that appears only in a trailing comment ("# drop
+# database first", "# git push --force") no longer trips the ASK/DDL gates.
 #
 # QUOTE-AWARE as of #6252 (mask_comment(), defined above with the other
 # quote-state walkers): a `#` found while inside a single- or double-quoted

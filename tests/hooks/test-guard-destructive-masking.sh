@@ -849,6 +849,163 @@ rm -rf "$WT6252_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #17060: a # right after ; | or & begins a word, so it is a comment start ---${NC}"
+# =========================================================================
+#
+# bash begins a comment at any `#` that starts a word, `;#`, `|#` and `&#`
+# included. mask_comment() (#6252) saw a word start only at the beginning of
+# the buffer, after a newline, or after a space or a tab, so it kept the
+# comment of `echo hi ;# don't`. The apostrophe in it then opened a
+# single-quoted span for every walker that reads COMMAND_ASK_SCAN, the next
+# line was quoted text, and a cp into the main checkout on it was allowed.
+# No heredoc and no escape: one comment glued to the command before it.
+#
+# The rule is now the bash one, with one limit. A `;`, `|` or `&` that a
+# backslash made literal is word text, not an operator: bash reads `a\;#b`
+# as one word, so that `#` is not a comment start and nothing is stripped.
+# An ODD run of backslashes escapes the operator; an even run is itself
+# escaped and leaves it real, so `a\\;# x` is a word, an operator, a comment.
+#
+# Fixture: the issue's -- make_wt_repo_linked(), cwd = the linked
+# `.loom-managed` worktree, @MAIN@ = the main checkout. Every expected
+# verdict was read off REAL bash run from that worktree first (does
+# @MAIN@/b appear?), then off the pre-fix guard at 293f62def: the
+# "(... before)" note on a row is what that guard returned for it.
+#
+# NOTHING HERE EXECUTES. Each row is a TEMPLATE: literal test data with
+# @MAIN@ standing in for the fixture path.
+
+C17060_MAIN=$(make_wt_repo_linked)
+C17060_DIR="$C17060_MAIN/.loom/worktrees/issue-1"
+C17060_MAIN_RE=$(printf '%s' "$C17060_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+C17060_DONT="don't"
+C17060_NOTE='a "note'
+
+# c17060 <template> -- the template with @MAIN@ replaced by the fixture path.
+c17060() {
+    printf '%s' "${1//@MAIN@/$C17060_MAIN}"
+}
+
+# c17060_two <comment-line> <write-template> -- the issue's two-line shape: a
+# comment carrying a quote, glued to the command before it, then a write.
+c17060_two() {
+    printf '%s\n%s' "$1" "$(c17060 "$2")"
+}
+
+# c17060_deny_names <description> <command> -- from the worktree cwd the
+# command is DENIED and the reason names the target:
+#   write to '<main>/b' resolves to the main repository checkout
+c17060_deny_names() {
+    assert_deny_reason_matches "$1" "$2" \
+        "write to '$C17060_MAIN_RE/b' resolves to the main repository checkout" "$C17060_DIR"
+}
+
+# c17060_allow <description> <command> -- from the worktree cwd the command is
+# allowed (exit 0, no decision).
+c17060_allow() {
+    assert_allow "$1" "$2" "$C17060_DIR"
+}
+
+# --- (a) The issue's reproductions. Real bash writes @MAIN@/b in each; the
+#     kept comment had hidden the write from every scan ----------------------
+c17060_deny_names "write-confinement (#17060): ;# then an apostrophe, cp on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo hi ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): |# then an apostrophe, cp on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true |# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): &# then an apostrophe, cp on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true &# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): ;# then a double quote, cp on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo hi ;# $C17060_NOTE" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): |# then a double quote, cp on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true |# $C17060_NOTE" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): &# then a double quote, cp on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true &# $C17060_NOTE" 'cp /tmp/a @MAIN@/b')"
+
+# tee, and a > redirect, in place of the cp.
+c17060_deny_names "write-confinement (#17060): ;# then an apostrophe, tee on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo hi ;# $C17060_DONT" 'tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060): |# then an apostrophe, tee on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true |# $C17060_DONT" 'tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060): &# then an apostrophe, tee on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true &# $C17060_DONT" 'tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060): ;# then an apostrophe, a > redirect on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo hi ;# $C17060_DONT" 'echo x > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): |# then an apostrophe, a > redirect on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true |# $C17060_DONT" 'echo x > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): &# then an apostrophe, a > redirect on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "true &# $C17060_DONT" 'echo x > @MAIN@/b')"
+
+# The other write idioms that read the same working copy, behind the ;#.
+c17060_deny_names "write-confinement (#17060): ;# then an apostrophe, mv on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo hi ;# $C17060_DONT" 'mv /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): ;# then an apostrophe, mkdir on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo hi ;# $C17060_DONT" 'mkdir @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): ;# then an apostrophe, a >> redirect on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo hi ;# $C17060_DONT" 'echo x >> @MAIN@/b')"
+
+# The issue ran its fixture with LOOM_WORKTREE_PATH = the worktree as well.
+assert_deny_env "write-confinement (#17060): the first row with LOOM_WORKTREE_PATH = the worktree -> deny (ALLOWED before)" \
+    "LOOM_WORKTREE_PATH=$C17060_DIR" \
+    "$(c17060_two "echo hi ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')" "$C17060_DIR"
+
+# --- (b) The issue's controls: real bash writes @MAIN@/b and the guard
+#     already said so. Their verdicts must not move -------------------------
+c17060_deny_names "write-confinement (#17060 control): ;# with no quote in the comment, cp on the next line -> deny, target named (unchanged)" \
+    "$(c17060_two 'echo hi ;# note' 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 control): a space before the #, cp on the next line -> deny, target named (unchanged)" \
+    "$(c17060_two "true # $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+# Built apart: a nested \" inside "$( )" does not parse.
+C17060_QUOTED=$(printf 'echo "%s" ; cp /tmp/a @MAIN@/b' "$C17060_DONT")
+c17060_deny_names "write-confinement (#17060 control): the apostrophe is in a quoted argument, then ; and the cp -> deny, target named (unchanged)" \
+    "$(c17060 "$C17060_QUOTED")"
+c17060_deny_names "write-confinement (#17060 control): |# with no quote in the comment, cp on the next line -> deny, target named (unchanged)" \
+    "$(c17060_two 'true |# note' 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 control): &# with no quote in the comment, cp on the next line -> deny, target named (unchanged)" \
+    "$(c17060_two 'true &# note' 'cp /tmp/a @MAIN@/b')"
+
+# --- (c) An operator a backslash made literal is word text. Real bash runs
+#     the cp in each, so the # is NOT a comment start and nothing may be
+#     stripped. Measured: a bare "; | & are word starts" rule, with no
+#     escape lookback, allowed the first three of these four ------------------
+c17060_deny_names "write-confinement (#17060): escaped ; before #, then && and a cp -> deny, target named (unchanged)" \
+    "$(c17060 'echo a\;#b && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): escaped | before #, then && and a cp -> deny, target named (unchanged)" \
+    "$(c17060 'echo a\|#b && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): escaped & before #, then && and a cp -> deny, target named (unchanged)" \
+    "$(c17060 'echo a\&#b && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060): the \\; of a find command with the # glued to it, cp on the next line -> deny, target named (unchanged)" \
+    "$(c17060_two 'find . -name x \;# note' 'cp /tmp/a @MAIN@/b')"
+
+# --- (d) An escaped backslash is data, so the operator after it is real and
+#     the # IS a comment start: the same bypass, one pair further in. Real
+#     bash writes @MAIN@/b on the next line and nothing on the same one ----
+c17060_deny_names "write-confinement (#17060): an escaped backslash, a real ;, # and an apostrophe, cp on the next line -> deny, target named (ALLOWED before)" \
+    "$(c17060_two "echo a\\\\;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_allow "write-confinement (#17060): an escaped backslash, a real ;, # and an apostrophe, && and a cp on the SAME line -> allow, the comment eats it (unchanged)" \
+    "$(c17060 "echo a\\\\;# $C17060_DONT && cp /tmp/a @MAIN@/b")"
+
+# --- (e) Nothing here writes into the main checkout. The fix must not turn
+#     a glued comment, or a quoted ;# , into a deny --------------------------
+c17060_allow "write-confinement (#17060): ;# then an apostrophe, and no write at all -> allow (unchanged)" \
+    "echo hi ;# $C17060_DONT"
+c17060_allow "write-confinement (#17060): the glued comment itself names a cp into the main checkout -> allow (unchanged)" \
+    "$(c17060 'echo hi ;# cp /tmp/a @MAIN@/b')"
+c17060_allow "write-confinement (#17060): a quoted ';#' is data and the write goes to /tmp -> allow (unchanged)" \
+    "$(c17060 "printf '%s' 'note ;# x' > /tmp/loom-test-$$-17060-a.txt")"
+c17060_deny_names "write-confinement (#17060): a quoted ';#' is data, so the real cp after it -> deny, target named (unchanged)" \
+    "$(c17060 "echo 'note ;# x' ; cp /tmp/a @MAIN@/b")"
+
+# --- (f) The ASK tier reads the same copy. Run from the main-checkout cwd,
+#     where a stash pop is an ask: a glued comment quoting one is a comment,
+#     so it must stop asking -----------------------------------------------
+assert_allow "ask tier (#17060): ;# then 'git stash pop' in the comment -> allow (ASKED before)" \
+    "echo hi ;# git stash pop"
+
+rm -rf "$C17060_MAIN"
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #6394: catastrophic-tier whole-line #-comment masking ---${NC}"
 # =========================================================================
 #
