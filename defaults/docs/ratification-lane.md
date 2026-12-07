@@ -211,12 +211,14 @@ a host fault that refuses every launch — is re-dispatched every step tick on
 every host. Selection does not change; the bound sits between selection and
 dispatch, and posts nothing to the PR.
 
-- **Counted attempts.** A session that ran and left no usable review —
+- **Counted attempts.** A session that ran and left no posted review —
   `output_missing`, `verdict_invalid`, `verdict_placeholder` or
-  `verdict_too_long`, or an
+  `verdict_too_long`, an
   `invocation_failed` session that launched and failed with a class the PR
   may have caused (`timeout-ceiling`, an `exit-<n>`, `runtime-fatal`,
-  `model-refusal`, `killed-by-signal`, unclassified) — is one counted attempt
+  `model-refusal`, `killed-by-signal`, unclassified), or `post_failed` (a
+  review that parsed and could not be posted,
+  [below](#failed-posts-15329)) — is one counted attempt
   for its `(repo, PR, head, key)`. At most **3** are
   dispatched in any trailing **24 h**. At the cap the key is **capped**: not
   dispatched until the oldest of its last three attempts is 24 h old, or at
@@ -247,14 +249,91 @@ dispatch, and posts nothing to the PR.
     `sandbox-unavailable`, `cwd-deleted`, the daemon's own `launch-failed`
     and `wait-failed`, or a launch-refusal class such as
     `preflight-no-cli-start`), or one the role timeout stopped on a saturated
-    host: that key, for the repo;
-  - a marker post the forge refused (`post_failed`), or a re-read of the
-    comments — right before a candidate's dispatch, or right before the
-    post — that failed or was shed (#16859): that PR, head and key only.
+    host: that key, for the repo.
+
+  A failed post is not on this list: since #15329 every `post_failed` is one
+  counted attempt and starts no backoff
+  ([below](#failed-posts-15329)).
 
   A version roll stopping a session is neither counted nor backed off.
 - `ratification-lane status` prints each key's counted attempts and, when
   capped, the release time ([below](#reading-the-markers-ratification-lane-status)).
+
+### Failed posts (#15329)
+
+`post_failed` is one class with three origins, and every one of them is one
+**counted attempt** toward the [attempt bound](#attempt-bound-15315), in the
+same ledger and the same allowance as `verdict_invalid` or
+`invocation_failed`:
+
+- the forge refused a continuation comment or the final marker comment of a
+  review that parsed ([multipart retries](#marker-format));
+- the post-time re-read of the comments failed or was shed after the session
+  ran, so nothing was posted;
+- the pre-dispatch re-read failed or was shed, so no session ran for the keys
+  about to be dispatched.
+
+The first two spend a full reviewer session and post nothing, and a
+persistent refusal — a locked conversation, a token without comment rights
+on that repo, a body the forge rejects — would spend that session again on
+every retry. The operator ruling of 2026-12-02 (issue #15329) therefore
+counts them, reversing amendment D1 of #15315, which gave them a 15-minute
+per-PR backoff in daemon memory instead. The limit is the existing one: at
+most **3** per `(repo, PR, head, key)` in any trailing **24 h**, then the key
+is **capped** until the oldest attempt ages out or the PR gets a new head,
+and the cap survives a daemon restart because it lives in the ledger. A
+sibling key below its own cap still runs. No backoff starts for a
+`post_failed` key any more: below the cap, the next pass dispatches again at
+once.
+
+The third origin launches no session, and still counts. `post_failed` is one
+class on the tick, in the ledger and in `ratification-lane status`, and
+keeping it one class is what lets the per-failure event below reconcile with
+the tick's own `post_failed` totals. A history that is unreadable at the
+pre-dispatch re-read on three passes inside the window therefore caps its
+keys for up to 24 h without a session having been spent; the status report
+shows the three `post_failed` records, and deleting the ledger file is the
+manual reset.
+
+**A transient failure can delay a retry.** The cap cannot tell a durable
+refusal from one `HTTP 502`: a post that fails once still spends one of the
+three slots, and one that fails when the key already has two counted
+attempts in the window — of any class, so two `verdict_invalid` reviews and
+one refused post — caps the key. The next pass, which would have posted,
+then launches no session until the oldest of the three is 24 h old or the PR
+is pushed. That delay is the accepted price of bounding a stuck post, and it
+is why each counted failure emits its own event: if transient failures turn
+out to consume the last slot often, that is visible in the store and the
+ruling can be revisited.
+
+Each counted post failure is one `ratification_lane.post_failed` span: an
+instant, its own root, through the ops sink, carrying the same five
+attributes as the [per-key span](#per-key-spans-16859) — `loom.repo`,
+`loom.pr_number`, `loom.head_sha`, `loom.ratification.key`, and
+`loom.ratification.outcome`, which is always `post_failed` here. Two keys
+failing in one tick are two spans. A posted key, any other withheld class, a
+capped or deferred key and a reloaded ledger entry emit none, so the spans
+in a window number exactly the tick span's `loom.ratification.ee.post_failed`
+plus `loom.ratification.market.post_failed` for that window. Review text,
+reasons and marker bodies never reach it. To see how often posts fail, and
+for which keys:
+
+```sql
+SELECT attributes_string['loom.ratification.key'] AS key,
+       count() AS post_failures,
+       uniqExact(attributes_string['loom.pr_number']) AS prs
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.post_failed'
+  AND attributes_string['loom.daemon.revision'] = '<deployed-sha>'
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY key
+ORDER BY post_failures DESC
+```
+
+A key with three of these spans at one head inside 24 hours is capped on the
+host that emitted them; add `loom.repo` and `loom.pr_number` to the `SELECT`
+and `GROUP BY` to find the PR, then `ratification-lane status <PR>` on that
+host for the release time.
 
 ### Missing-key retry (#14797)
 
@@ -318,9 +397,9 @@ runs nothing either way. For each key about to run, the outcome is one of:
   the key is complete at the head. A candidate with no key left to run
   counts as held.
 - **The re-read failed or was shed.** The whole dispatch for that PR is
-  withheld: every key about to run is counted `post_failed`, a backoff for
-  that PR, head and key, never a counted attempt. The lane does not review
-  on a history it did not read.
+  withheld: every key about to run is counted `post_failed`, and each is one
+  [counted attempt](#failed-posts-15329) toward the cap — no backoff starts.
+  The lane does not review on a history it did not read.
 
 **Before the post.** Immediately before a key's continuation comments and
 marker go out, the PR's trusted comments are read once more. For the key
@@ -332,8 +411,8 @@ about to be posted, the outcome is one of:
   is counted `superseded`. No attempt is counted and no backoff starts,
   because the key is complete at the head.
 - **The re-read failed or was shed.** The post is withheld as `post_failed`:
-  a backoff for that PR, head and key, never a counted attempt. The lane
-  does not mint on a history it did not read.
+  one [counted attempt](#failed-posts-15329), and no backoff starts. The
+  lane does not mint on a history it did not read.
 
 **This narrows duplicate mints and the seats they waste; it does not
 eliminate them.** The pre-dispatch re-check closes the window between
@@ -365,7 +444,7 @@ including zeroes. Review content and diagnostic details stay off the span.
 | `output_missing` | The invocation succeeded without captured output. |
 | `verdict_invalid` | The captured output did not parse as a review for that key. |
 | `verdict_placeholder` | The review's heading or verdict line is still the instruction template's placeholder (`<…>` or a `a \| b` list): the template was copied, not filled. |
-| `post_failed` | The review parsed and the forge did not accept one of its comments (a continuation or the marker); or a re-read of the comments failed or was shed — right before posting (that key), or right before a candidate's dispatch (every key about to run for that PR; no session). |
+| `post_failed` | The review parsed and the forge did not accept one of its comments (a continuation or the marker); or a re-read of the comments failed or was shed — right before posting (that key), or right before a candidate's dispatch (every key about to run for that PR; no session). One [counted attempt](#failed-posts-15329) each. |
 | `verdict_too_long` | The review needs more than 10 parts of 4000 characters ([below](#marker-format)): it is withheld whole, logged in full, and nothing is posted. |
 | `superseded` | A trusted marker for the key was already at the head when the lane re-read: right before the dispatch, so no session ran, or right before the post, after the session ran and its review parsed. Nothing was posted ([Duplicate mints](#duplicate-mints-16859)). |
 
@@ -507,6 +586,12 @@ a key dropped before its dispatch ran no session, and one held back at post
 time ran one. Set the count beside the lane's session runs for the same
 window to tell them apart.
 
+A counted post failure is one more span beside the key's `post_failed` span
+here: `ratification_lane.post_failed`, with the same five attributes
+([Failed posts](#failed-posts-15329)). The key span is the decision, one per
+key per tick; the post-failure span is the event the operator's `count`
+ruling is measured by, one per failure.
+
 ## Marker format
 
 The first line of the comment is the marker, in the one grammar every reader
@@ -551,11 +636,30 @@ After the marker the comment
 carries a `Verdict:` section: the extracted review text, never the session's
 log. The review is delimited by the reviewer's own heading — `## EE-key
 review:` or `## Market-key review:` — and runs from that heading's **last**
-occurrence in the session output to the first launcher/wrapper line after it
-(a timestamped `[<ISO-8601>] [INFO|WARN|ERROR]` log line or a
-`[claude-wrapper]` diagnostic), so launcher or wrapper noise on either side
-of the review is never read as a verdict or posted — no auth-mode line, no
-wrapper tail.
+occurrence in the session output to the first launcher/wrapper line after
+it, so launcher or wrapper noise on either side of the review is never read
+as a verdict or posted — no auth-mode line, no wrapper tail.
+
+The review starts at the heading itself, not at the start of its line
+(#16949): a captured codex role log is the reviewer's stdout and the CLI's
+stderr written into one file with no line break where they meet, so the
+heading can follow a source citation, a table row or an `ERROR codex_core::…`
+diagnostic on the same line. None of that is posted.
+
+What ends the review depends on the runtime. For the Claude wrapper it is a
+timestamped `[<ISO-8601>] [INFO|WARN|ERROR]` log line or a
+`[claude-wrapper]` diagnostic; a timestamped `spawn-<launcher>:` line — a
+launcher's own diagnostic, its ANSI color codes ignored whether the log holds
+the escape byte or its `^[` caret rendering — ends it too. For the codex
+runner (`spawn-codex.sh`, #16949) that is the first line of its trailer,
+whichever comes first: the standalone `tokens used` line that opens the
+CLI's token summary, its timestamped `spawn-codex:` diagnostics, a bash
+diagnostic that names the launcher script by path
+(`…/spawn-codex.sh: line 1477: warning: …`), or the adapter's
+`# LOOM_TERMINAL_RESULT` record. Each of them ends the review on its own,
+and review prose that only mentions those words is still review text — no
+worker path, account slot, model id or token count is posted.
+
 A marker is posted only when the review also carries an `**Overall verdict:**`
 line whose first token is one of the key's verdicts: `approve` /
 `request-changes` for `ee`; `competitive` / `adequate-for-catalog` /
@@ -597,7 +701,9 @@ ends at the last line break in its second half when there is one, so lines
 stay whole. The review's `<!--` and `-->` are escaped before it is split, so
 no part can form or alter a marker, and the parts concatenated are the
 escaped review exactly. A continuation the forge refuses leaves no marker:
-the key is `post_failed` and the next pass posts the whole review again. One
+the key is `post_failed`, the attempt counts toward the cap
+([Failed posts](#failed-posts-15329)), and the next pass posts the whole
+review again. One
 that needs more than 10 parts is withheld whole as `verdict_too_long`. Every
 review is logged once in full (info level, `ratification_lane: PR #<n> key
 <key> review text`) before anything is posted, so recovering one is a re-read
