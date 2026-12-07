@@ -466,6 +466,42 @@ INNER
 )
 prose line, with a > sign
 EOF" "$WT16833_DIR"
+# Review round 2: a tab-indented decoy delimiter does NOT end a plain <<INNER
+# body (only <<- strips tabs), so the span stays open and the write denies.
+TAB16833=$(printf '\t')
+assert_deny_in_worktree "write-confinement (#16833, tab decoy): a tab-indented delimiter does not end a plain nested heredoc — the later write denies" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(cat <<INNER
+${TAB16833}INNER
+x )
+INNER
+echo pwned > \"$WT16833_REPO/evil.sh\"
+)
+EOF" "$WT16833_DIR"
+# Mirror: with <<-INNER a tab-indented delimiter legitimately ends the body,
+# so the span closes and the later prose stays inert.
+assert_allow_in_worktree "write-confinement (#16833, tab mirror): <<-INNER with a tab-indented delimiter closes the span — later prose stays inert" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(cat <<-INNER
+x )
+${TAB16833}INNER
+)
+prose line, with a > sign
+EOF" "$WT16833_DIR"
+# A ')' inside double quotes does not close the span early (third bypass shape).
+assert_deny_in_worktree "write-confinement (#16833, quoted paren): a ')' inside double quotes does not close the span — the later write denies" \
+    "cat > /tmp/loom-16833-$$.md <<EOF
+\$(echo \"a)b\"
+echo pwned > \"$WT16833_REPO/evil.sh\"
+)
+EOF" "$WT16833_DIR"
+# The English word "case" (no esac, not in command position) must not latch
+# the case state and re-expose benign body prose to the write scanners.
+assert_allow_in_worktree "write-confinement (#16833, prose 'case'): the word case in a span's text does not false-DENY later prose" \
+    "cat > /tmp/side-$$.md <<EOF
+\$(grep -i case notes.txt)
+notes: we then run echo hi > \"$WT16833_REPO/notes.txt\"
+EOF" "$WT16833_DIR"
 
 echo ""
 

@@ -4552,6 +4552,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 _HBEF_BTOPEN = 0
                 _HBEF_CASE = 0
                 _HBEF_NESTD = ""
+                _HBEF_NESTDASH = 0
                 _heredoc_mark_live_lines(lines, i + 1, closeat)
                 for (j = i + 1; j < closeat; j++) {
                     if (_HBEF_LIVE[j]) continue
@@ -4711,6 +4712,28 @@ function _hd_word_at(line, k, w,   ln) {
     if (k + length(w) <= ln && substr(line, k + length(w), 1) ~ /^[A-Za-z0-9_]/) return 0
     return 1
 }
+# (#16833) True when `case` at index k of line sits in command position (line
+# start, after ; | & ( or after then/do/else) -- prose such as `grep -i case`
+# does not open a case clause. Newline counts as a command boundary.
+function _hd_cmdpos(line, k,   p, ch, e, w) {
+    p = k - 1
+    while (p >= 1 && substr(line, p, 1) ~ /^[ \t]/) p--
+    if (p < 1) return 1
+    ch = substr(line, p, 1)
+    if (ch == "\n" || ch ~ /^[;|&(]/) return 1
+    e = p
+    while (p >= 1 && substr(line, p, 1) ~ /^[A-Za-z]/) p--
+    w = substr(line, p + 1, e - p)
+    return (w == "then" || w == "do" || w == "else")
+}
+# (#16833) True when an `esac` still follows the `case` word that ends before
+# index k of lines[j] (rest of that line, then lines j+1 .. to-1). A `case`
+# with no esac ahead cannot own a `)` so it is not latched.
+function _hd_esac_ahead(lines, j, k, to,   m) {
+    if (index(substr(lines[j], k), "esac") > 0) return 1
+    for (m = j + 1; m < to; m++) if (index(lines[m], "esac") > 0) return 1
+    return 0
+}
 function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC, rest, nd) {
     BTC = sprintf("%c", 96)   # backtick
     for (j = from; j < to; j++) {
@@ -4722,7 +4745,10 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC, rest
             # paren or backtick in it may move the depth. Fail closed -- the
             # line stays live either way.
             rest = line
-            sub(/^\t+/, "", rest)
+            # only the dash form (<<-) strips leading tabs from the delimiter
+            # line; a plain <<WORD needs WORD at column 0 (a tab-indented decoy
+            # must NOT end the body -- that would close the span early).
+            if (_HBEF_NESTDASH) sub(/^\t+/, "", rest)
             if (rest == _HBEF_NESTD) _HBEF_NESTD = ""
             continue
         }
@@ -4761,11 +4787,11 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC, rest
                 continue
             }
             if (_HBEF_DEPTH > 0) {
-                if (c == "c" && _hd_word_at(line, k, "case")) _HBEF_CASE = 1
+                if (c == "c" && _hd_word_at(line, k, "case") && _hd_cmdpos(line, k) && _hd_esac_ahead(lines, j, k + 4, to)) _HBEF_CASE = 1
                 else if (c == "e" && _hd_word_at(line, k, "esac")) _HBEF_CASE = 0
                 else if (c == "<" && substr(line, k, 2) == "<<") {
                     nd = heredoc_delim_at(line, k)
-                    if (nd != "") _HBEF_NESTD = nd
+                    if (nd != "") { _HBEF_NESTD = nd; _HBEF_NESTDASH = (substr(line, k, 3) == "<<-") }
                 }
             }
         }
@@ -4976,11 +5002,14 @@ _HDSUBST_AWK='
 # takes the first `)` that balances -- but two constructs inside a span own
 # parens of their own: a `case` clause (its pattern'"'"'s `)` is data until
 # `esac`) and a heredoc opened inside the span (its body is data until the
-# delimiter line). Either one ends the count early and masks every LATER line
-# of the still-open span as inert body prose. Parens stay counted blind, as
-# before; only the two construct detectors are quote-gated, so a quoted
-# `case`/`<<` in the span'"'"'s text cannot send the walk off course.
-function _hd_close_at(s, start,   n, j, c, dep, cs, nestd, nestp, k, t, q, SQ, DQ, w) {
+# delimiter line; only the `<<-` form lets a tab-indented delimiter end it).
+# Either one ends the count early and masks every LATER line of the
+# still-open span as inert body prose. The walk is quote-aware for parens too
+# (a `)` inside quotes does not close the span, which also closes the
+# `$(echo "a)b"` early-close shape). A `case` latches only in command
+# position with an `esac` ahead, so the English word in prose cannot swallow
+# the span'"'"'s real close (false DENY).
+function _hd_close_at(s, start,   n, j, c, dep, cs, nestd, nestp, k, t, q, SQ, DQ, w, nestdash, nestpdash) {
     SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
     n = length(s); dep = 1; cs = 0; nestd = ""; nestp = ""; q = ""
     j = start
@@ -4990,7 +5019,7 @@ function _hd_close_at(s, start,   n, j, c, dep, cs, nestd, nestp, k, t, q, SQ, D
             k = index(substr(s, j), "\n")
             if (k == 0) return 0
             t = substr(s, j, k - 1)
-            sub(/^\t+/, "", t)
+            if (nestdash) sub(/^\t+/, "", t)   # only <<- strips tabs
             j += k
             if (t == nestd) nestd = ""
             continue
@@ -4998,7 +5027,7 @@ function _hd_close_at(s, start,   n, j, c, dep, cs, nestd, nestp, k, t, q, SQ, D
         c = substr(s, j, 1)
         if (c == "\\") { j += 2; continue }
         if (c == "\n") {
-            if (nestp != "") { nestd = nestp; nestp = "" }
+            if (nestp != "") { nestd = nestp; nestdash = nestpdash; nestp = "" }
             j++
             continue
         }
@@ -5008,13 +5037,13 @@ function _hd_close_at(s, start,   n, j, c, dep, cs, nestd, nestp, k, t, q, SQ, D
         else if (c == ")") {
             if (!cs) { dep--; if (dep == 0) return j }
         }
-        else if (c == "c" && _hd_word_at(s, j, "case")) cs = 1
+        else if (c == "c" && _hd_word_at(s, j, "case") && _hd_cmdpos(s, j) && index(substr(s, j + 4), "esac") > 0) cs = 1
         else if (c == "e" && _hd_word_at(s, j, "esac")) cs = 0
         else if (c == "<" && substr(s, j, 2) == "<<") {
             k = index(substr(s, j), "\n")
             t = substr(s, j, k == 0 ? n - j + 1 : k - 1)
             w = heredoc_delim_at(t, 1)
-            if (w != "") nestp = w
+            if (w != "") { nestp = w; nestpdash = (substr(s, j, 3) == "<<-") }
         }
         j++
     }
