@@ -84,18 +84,18 @@ fn no_status_build_accumulates_when_ops_signals_are_not_exported() {
 #[test]
 fn recorded_requests_drain_into_max_sum_and_count_per_kind() {
     let (points, _) = capture(|| {
-        record("ListWorkspaces", Duration::from_millis(100));
-        record("ListWorkspaces", Duration::from_millis(300));
+        record("ListWatches", Duration::from_millis(100));
+        record("ListWatches", Duration::from_millis(300));
         record("DaemonStatus", Duration::from_secs(12));
         drain_points()
     });
     assert_eq!(points.len(), 6, "three points per kind: {points:?}");
 
-    let max = point(&points, MetricName::DaemonIpcLatencyMax, "ListWorkspaces");
+    let max = point(&points, MetricName::DaemonIpcLatencyMax, "ListWatches");
     assert!((secs(max) - 0.3).abs() < 1e-9, "{max:?}");
-    let sum = point(&points, MetricName::DaemonIpcLatency, "ListWorkspaces");
+    let sum = point(&points, MetricName::DaemonIpcLatency, "ListWatches");
     assert!((secs(sum) - 0.4).abs() < 1e-9, "{sum:?}");
-    let count = point(&points, MetricName::DaemonIpcRequests, "ListWorkspaces");
+    let count = point(&points, MetricName::DaemonIpcRequests, "ListWatches");
     assert_eq!(count.value, MetricValue::Int(2));
 
     let status_max = point(&points, MetricName::DaemonIpcLatencyMax, "DaemonStatus");
@@ -142,7 +142,7 @@ fn nothing_accumulates_when_ops_signals_are_not_exported() {
 #[test]
 fn every_label_survives_the_ops_label_policy() {
     let (points, _) = capture(|| {
-        record("ListWorkspaces", Duration::from_millis(1));
+        record("ListWatches", Duration::from_millis(1));
         drain_points()
     });
     let record = crate::telemetry::MetricPointsRecord {
@@ -164,7 +164,7 @@ fn slow_by_design_kinds_do_not_trigger_the_slow_request_warn() {
     ] {
         assert!(!warns_when_slow(kind, slow), "{kind} is slow by design");
     }
-    assert!(warns_when_slow("ListWorkspaces", SLOW_REQUEST_WARN));
+    assert!(warns_when_slow("ListWatches", SLOW_REQUEST_WARN));
     assert!(warns_when_slow(INVALID_KIND, slow));
-    assert!(!warns_when_slow("ListWorkspaces", SLOW_REQUEST_WARN - Duration::from_millis(1)));
+    assert!(!warns_when_slow("ListWatches", SLOW_REQUEST_WARN - Duration::from_millis(1)));
 }

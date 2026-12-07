@@ -489,8 +489,8 @@ fn every_ci_yml_test_timings_upload_pairs_with_its_own_jobs_display_name() {
     }
     assert_eq!(
         uploads.len(),
-        1,
-        "ci.yml has one nextest-partition family (Rust Unit Tests, #10823) uploading its JUnit XML: {uploads:?}"
+        2,
+        "ci.yml has two nextest-partition families (Rust Unit Tests + Rust Integration Tests) uploading their JUnit XML: {uploads:?}"
     );
 
     for (display_name, artifact_suffix) in &uploads {
