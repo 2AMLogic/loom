@@ -273,6 +273,11 @@ pub mod git_tmp_reclaim;
 pub mod git_utils;
 mod gitea_builder;
 pub(crate) mod gitea_read;
+/// `loom-daemon guard bash`: the Rust destructive-command guard, run in shadow
+/// beside the bash guard (epic #17177, ADR 0028).
+pub mod guard_shadow;
+/// `guard.verdict` spans for the generic destructive-command guard (epic #17177).
+pub mod guard_verdict;
 pub mod guard_wiring;
 pub mod guards_status;
 pub mod hard_exclusion;

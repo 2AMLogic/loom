@@ -361,7 +361,7 @@ fn a_real_step_line_wins_over_the_released_lease() {
             None,
         ),
         (None, "outcome=skipped reason=bogus", ("noop", "unspecified"), Some("bogus")),
-        (None, "reason=ci_pending", ("failed", "unclassified"), None),
+        (None, "reason=ci_pending", ("failed", "unclassified"), Some("missing_outcome")),
     ] {
         let Source::Step(mut s) = step(StepRole::ChampionMerge, 9, prior) else {
             unreachable!()
@@ -395,6 +395,8 @@ fn a_release_without_a_usable_outcome_stays_unclassified() {
             t(5),
         );
         assert_eq!(class_reason(&r), ("failed", "unclassified"), "{outcome}");
+        let expected = format!("unknown_outcome:{outcome}");
+        assert_eq!(r.detail.as_deref(), Some(expected.as_str()), "{outcome}");
     }
     let j = journal(vec![JournalEntry::Released {
         at: t(3),
@@ -409,6 +411,43 @@ fn a_release_without_a_usable_outcome_stays_unclassified() {
         t(5),
     );
     assert_eq!(class_reason(&r), ("noop", "unspecified"));
+}
+
+/// #17195: the merge gate's catch-all says why it was reached, in the
+/// record's `detail` — the reason stays `unclassified`, the verdict `failed`
+/// and the reason set unchanged. No `CHAMPION-STEP` line for the item and
+/// no released lease naming an outcome is `no_step_line`; a line that
+/// carries no `outcome=` is `missing_outcome`; a word no row matches is
+/// `unknown_outcome:<word>`, the word in token characters only.
+#[test]
+fn an_unclassified_merge_step_names_why_in_its_detail() {
+    let unclassified = |line: Option<&str>| {
+        let Source::Step(mut s) = step(StepRole::ChampionMerge, 9, None) else {
+            unreachable!()
+        };
+        if let Some(line) = line {
+            s.log_text
+                .as_mut()
+                .unwrap()
+                .push_str(&format!("CHAMPION-STEP mode=pr item=9 {line}\n"));
+        }
+        one(&Source::Step(s), Some(&journal(vec![])), &mut RefusalStore::default(), t(5))
+    };
+    for (line, detail) in [
+        (None, "no_step_line"),
+        (Some("reason=ci_pending"), "missing_outcome"),
+        (Some("outcome="), "missing_outcome"),
+        (Some("outcome=bogus"), "unknown_outcome:bogus"),
+        (Some("outcome=Merged"), "unknown_outcome:Merged"),
+        (Some("outcome=re-queued"), "unknown_outcome:re-queued"),
+        (Some("outcome=crash!"), "unknown_outcome:crash"),
+    ] {
+        let r = unclassified(line);
+        assert_eq!(class_reason(&r), ("failed", "unclassified"), "{line:?}");
+        assert_eq!(r.verdict, "failed", "{line:?}");
+        assert_eq!(r.detail.as_deref(), Some(detail), "{line:?}");
+        assert_eq!(r.step.reason_set.as_deref(), Some(champion::MERGE_REASON_SET), "{line:?}");
+    }
 }
 
 /// #9548, #14639: a release marker read off the forge is untrusted prose.

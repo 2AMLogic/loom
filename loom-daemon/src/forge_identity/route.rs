@@ -295,7 +295,7 @@ impl RoutingConfig {
             None | Some(Value::Null) => {}
             Some(Value::Array(list)) => {
                 for entry in list {
-                    match entry.as_str().map(str::trim).filter(|s| is_owner_repo(s)) {
+                    match entry.as_str().map(str::trim).filter(|s| crate::forge_slug::valid_github_slug(s)) {
                         Some(r) => {
                             let lc = r.to_ascii_lowercase();
                             if !cfg.split_repos.contains(&lc) {
@@ -390,16 +390,6 @@ impl RoutingConfig {
             .iter()
             .any(|r| r.eq_ignore_ascii_case(owner_repo))
     }
-}
-
-fn is_owner_repo(s: &str) -> bool {
-    s.split_once('/').is_some_and(|(o, r)| {
-        forge_bucket_book::valid_owner(o)
-            && !r.is_empty()
-            && !r.contains('/')
-            && r.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    })
 }
 
 /// The `forge.readPool.routing` problems [`super::config_warnings`] reports.
