@@ -565,3 +565,45 @@ async fn a_generation_response_only_marks_or_releases_its_own_model() {
     captain.reported(2);
     assert_eq!(chosen(&b, Some("gemini-3.5-flash")), "alpha");
 }
+
+/// The weigh-in of a successful response may ask the captain, which can hang:
+/// the harness must have its complete response before that call, not after.
+#[tokio::test]
+async fn a_captain_that_never_answers_does_not_delay_a_successful_response() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let held = listener.accept().unwrap();
+        let _ = accepted_tx.send(());
+        std::thread::sleep(Duration::from_secs(6));
+        drop(held);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("api-keys");
+    add(&root, PROVIDER, "alpha", ENV, "fake-key-not-a-real-credential", false).unwrap();
+    let site = Site {
+        workspace: dir.path().to_path_buf(),
+        root,
+        link: Link::Shared(Some(Captain {
+            url,
+            host_id: "host-a".to_string(),
+        })),
+    };
+    let upstream = scripted_upstream(vec![(200, OK)]).await;
+    let (addr, token) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+
+    let started = std::time::Instant::now();
+    let response = send(addr, token.as_str()).await;
+    let elapsed = started.elapsed();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        elapsed < crate::fleet_dispatch::client::CALL_TIMEOUT,
+        "the response waited {elapsed:?} on the captain"
+    );
+    // The weigh-in still ran: it reached the captain after the reply.
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the success was still weighed against the captain");
+}

@@ -489,12 +489,6 @@ async fn forward(
         return replied;
     }
 
-    // Weigh each admission before relaying it: a harness can exit as soon
-    // as it receives this response, and a second success may never arrive.
-    if let Some(model) = model {
-        recover_at_proxy(record.clone(), model, answered_at).await;
-    }
-
     // Passive tee (#11300): fed the same chunks the relay writes, never
     // consulted by it.
     let mut tap = record.observe().map(|_| {
@@ -546,6 +540,14 @@ async fn forward(
     if let (Some(context), Some(tap)) = (record.observe(), tap) {
         let observation = tap.finish(status.as_u16(), None);
         observe::publish(context, &record.provider, &record.launch_id, &observation);
+    }
+    // Reply first, weigh second: the weigh-in may ask the captain (a bounded
+    // but multi-second round trip), which must never sit ahead of the first
+    // byte the harness sees. This runs whether or not the client is still
+    // connected, so a harness that exits on this response still has its
+    // success weighed.
+    if let Some(model) = model {
+        recover_at_proxy(record.clone(), model, answered_at).await;
     }
     streamed
 }
