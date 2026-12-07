@@ -3171,6 +3171,27 @@ done
 assert_allow "write-confinement (#16911): directory assignment after a double-quoted apostrophe resolves" \
     "A=\"it's ready\" D=\"$WT_LINKED_DIR\"; echo ok > \"\$D/ok.txt\"" "$WT_LINKED_DIR"
 
+# A literal `{` inside a braced default does not nest: bash ends
+# `${V:-a{b}` at its first `}`, so the assignment word is 12 characters and
+# `D=` after it still resolves. Both the bare and the double-quoted form.
+assert_allow "write-confinement (#16911): a literal brace in a parameter default, A=\${V:-a{b} D=src, keeps \$D resolvable" \
+    "A=\${V:-a{b} D=\"$WT_LINKED_DIR/src\"; echo ok > \"\$D/report.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16911): the double-quoted form A=\"\${V:-a{b}\" D=src keeps \$D resolvable" \
+    "A=\"\${V:-a{b}\" D=\"$WT_LINKED_DIR/src\"; echo ok > \"\$D/report.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16911 control): a literal brace in a default does not hide a prefixed tee into the main checkout" \
+    "A=\${V:-a{b c} tee \"$WT_REPO_LINKED/evil.sh\" < /dev/null" "$WT_LINKED_DIR"
+
+# The caller keeps the first 20 write records over three texts (the command,
+# its heredoc spans, its double-quoted substitution spans). The span-aware
+# extras of an earlier text must not push a record the guard judged before
+# #16911 past that cap: 19 harmless writes, a swallowed assignment whose tee
+# is one extra record, then a double-quoted substitution holding the
+# record that was the 20th.
+assert_deny_reason_matches "write-confinement (#16911): an extra record from the first text does not push a later text's 20th record past the cap" \
+    "$_C16911_PAD X=\$(basename \$F) tee /tmp/loom-test-$$-16911-h.txt; echo \"\$(tee \"$WT_REPO_LINKED/late.sh\" < /dev/null)\"" \
+    "write to '$_C16911_MAIN_RE/late\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+rm -f /tmp/loom-test-$$-16911-h.txt
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

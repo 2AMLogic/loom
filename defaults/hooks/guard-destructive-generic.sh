@@ -3173,10 +3173,11 @@ function match_assignword(seg,   n, i, c, nx, q, lvl, par, kind, qs, SQ, DQ, BQ,
             i++
             continue
         }
-        if (lvl > 0 && q == "" && kind[lvl] == "C" && (c == "{" || c == "}")) {
-            if (c == "{") par[lvl]++
-            else if (par[lvl] > 0) par[lvl]--
-            else lvl--
+        # A `${ ... }` ends at its first unquoted `}`: a literal `{` inside the
+        # word does not nest (`A=${V:-a{b} cmd` closes at the `}`), only a
+        # nested `${` / `$(` opens a new span, below.
+        if (lvl > 0 && q == "" && kind[lvl] == "C" && c == "}") {
+            lvl--
             i++
             continue
         }
@@ -3382,6 +3383,12 @@ _ASSIGNWORD_LEGACY_VIEW="loom-assignword-legacy-view"
 # already printed. The extra pass only ever ADDS lines. A non-zero exit from
 # either scan is returned unchanged (#16331).
 #
+# A caller with several texts under one line cap sets _AW_DEFER=1: the
+# span-aware extras then accumulate in _AW_EXTRA (newline-terminated) instead
+# of printing, so the caller can print them after EVERY text's pre-#16911 lines
+# and no previously judged record is pushed past the cap by an earlier text's
+# extras (#16987 review).
+#
 # Bash 3.2 (macOS): no associative arrays, hence the newline-delimited set.
 _assignword_two_views() {
     local _scan="$1" _new _legacy _line _seen _rc=0
@@ -3401,7 +3408,11 @@ _assignword_two_views() {
     while IFS= read -r _line; do
         [[ -n "$_line" ]] || continue
         [[ "$_seen" != *$'\n'"$_line"$'\n'* ]] || continue
-        printf '%s\n' "$_line"
+        if [[ -n "${_AW_DEFER:-}" ]]; then
+            _AW_EXTRA="$_AW_EXTRA$_line"$'\n'
+        else
+            printf '%s\n' "$_line"
+        fi
     done <<< "$_new"
     return "$_rc"
 }
@@ -12045,7 +12056,7 @@ extract_write_targets() {
     # extract_rm_targets() just above; a `return 0` here used to hand the
     # caller an empty list with a clean status (silent allow for every
     # worktree-write-confinement deny site).
-    local _wt_rc=0
+    local _wt_rc=0 _AW_DEFER=1 _AW_EXTRA=""
     _assignword_two_views _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
@@ -12057,6 +12068,10 @@ extract_write_targets() {
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _assignword_two_views _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
+    # The span-aware extras of all three texts come last (#16987): the caller
+    # keeps the first 20 lines, which are then the ones the guard judged before
+    # #16911, in their old order.
+    [[ -n "$_AW_EXTRA" ]] && printf '%s' "$_AW_EXTRA"
     return "$_wt_rc"
 }
 
