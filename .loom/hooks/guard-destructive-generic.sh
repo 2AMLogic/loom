@@ -2140,7 +2140,13 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # closing quote (#8166) -- and for nothing else. One consequence remains:
 #   * An escaped separator (`\;`, `\|`, `\&`) is still split on, though the
 #     real shell treats it as a literal character. Over-splitting yields MORE
-#     command words to check -- fail-closed, at worst a false positive.
+#     command words to check -- fail-closed for a scan keyed on a command
+#     word, at worst a false positive. It is NOT fail-closed for a scan that
+#     reads the tail of the cut as OPERANDS: the cp / mv branch of
+#     extract_write_targets() took the lone `\` ending segment 1 for its
+#     destination and never saw the real one in segment 2 (fail-OPEN,
+#     #17140). That scanner repairs it with a further pass over
+#     esc_sep_outer_view(); the cut itself stays.
 # Do not restate this as "harmless": state the direction.
 #
 # Shared as a single awk source string so the three parsers cannot drift.
@@ -5491,6 +5497,152 @@ dq_subst_span_text() {
     _DQ_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }')
+}
+
+
+# =============================================================================
+# OUTER VIEW OF A COMMAND: A BACKSLASH-ESCAPED SEPARATOR (#17140)
+#
+# qsplit() cuts a command at every unquoted `;` / `&` / `|`, including one the
+# backslash in front of it turns into a literal word (`\;`, `\&`, `\|`). That
+# cut is its KNOWN LIMITATION (see its header) and it STAYS: the text after it
+# reaches the scanners only through it -- `echo a\; cp a <main>/f` is no cp to
+# bash, yet the row denies today and must keep denying.
+#
+# MEASURED FAIL-OPEN. With cwd inside a managed worktree and MAIN the main
+# checkout (`main` at af7a48857, Linux, gawk 5.2.1, bash 5.2.21, fixture
+# make_wt_repo_linked):
+#
+#     cp /tmp/a x MAIN/oos/                     -> DENY   (control)
+#     cp /tmp/a \; MAIN/oos/                    -> ALLOW
+#     cp /tmp/a \& MAIN/oos/                    -> ALLOW
+#     cp /tmp/a \| MAIN/oos/                    -> ALLOW
+#     mv /tmp/a \; MAIN/oos/                    -> ALLOW
+#     mkdir -p \; MAIN/oos/new                  -> ALLOW
+#     tee \; MAIN/oos/t < /dev/null             -> ALLOW
+#
+# Real bash runs each ALLOW row as ONE command whose operands are `/tmp/a`,
+# the literal word `;`, and a main-checkout path, and it writes into the main
+# checkout (`cp` / `mv` fail to stat `;` and still copy `a`; `mkdir -p` and
+# `tee` create both operands). qsplit() cut at the `;` regardless. Measured on
+# the helper: segment 1 is `cp /tmp/a \`, segment 2 ` MAIN/oos/`, operator
+# `;`. In segment 1 the cp/mv branch of _extract_write_targets_scan() takes
+# its destination from the LAST non-flag argument -- the lone `\`, relative to
+# the worktree -- so that is the one target it emits. In segment 2 MAIN/oos/
+# is toks[1], the command word, and no write idiom looks at it. mkdir and tee
+# emit every operand, so they lost only the ones after the cut.
+#
+# THE FIX. esc_sep_outer_view() returns the command with each backslash-
+# escaped separator OUTSIDE a quoted span replaced by one inert word byte
+# (`_`; not the separator itself, which qsplit() would cut on again): the
+# command as the outer shell splits it into words, the literal `;` still an
+# operand, only no longer a cut point. In that view the row is
+# `cp /tmp/a _ MAIN/oos/` -- one segment -- and the cp/mv branch judges
+# MAIN/oos/, the real destination, which the deny then names.
+# extract_write_targets() runs the SAME scanner over this view as a further
+# pass, appended after the earlier ones so a command that denies today keeps
+# its reason.
+#
+# WHY ADDITIVE, NOT A SMARTER CUT (the shape of the #8035 pass): the first
+# pass is byte-for-byte unchanged, so (a) the text after the cut still reaches
+# every scanner exactly as before, and (b) a command with no backslash-
+# escaped separator outside quotes gets NO further pass -- esc_sep_outer_view()
+# returns empty and the caller skips the scan -- so every such verdict is
+# unchanged. Taking the cut out of qsplit() itself would instead turn the
+# control `echo a\; cp /tmp/a MAIN/oos/` from DENY into ALLOW: one `echo`
+# segment, no cp at toks[1]. Direction, stated: a target from this pass can
+# only turn an allow into a deny, never the reverse.
+#
+# WHAT THE WALKER MODELS. Backslash parity: a backslash outside single quotes
+# consumes the NEXT byte with it -- an escaped byte is literal and opens no
+# quote -- so `a\\;` is an escaped backslash and a REAL separator, left alone,
+# and `a\\\;` is still an escaped separator. Single quotes: no escape inside,
+# the span is copied as is. Double quotes: a backslash consumes the next byte
+# there too (`"…\"…"` stays one span, #8166), and a `\;` inside is data.
+#
+# NOT MODELLED, each with its direction. A `$( … )` body is not a nesting
+# level of its own: quote state is read flat across the command, although
+# bash restarts it inside the body. Where the two disagree the walker sees
+# MORE quote than bash -- a `\;` left alone, so no further pass and the
+# pre-#17140 verdict -- or LESS, and then it replaces a `\;` that is no
+# boundary for bash either; the view only merges what bash also runs as one
+# command. A legacy backtick span folds one more backslash pair than this
+# count sees, so `\\\;` inside one can be a real separator for its inner
+# shell while this walker replaces it: the outer operands are the same either
+# way, and the one shape that can misfire -- a token of the body landing in an
+# idiom's destination slot, at worst a false deny -- takes a triple backslash
+# inside a backtick body placed after the real destination. ANSI-C `$'…'` is
+# read as qsplit() reads it: `$`, then an ordinary single-quoted span.
+#
+# HOT PATH: the awk fork is gated behind two pure-bash substring tests -- a
+# backslash AND one of `;` `&` `|` in the same command. Both are cheap
+# necessary conditions for a replacement; the walker makes the real decision,
+# and the full scan forks only when something was actually replaced.
+# =============================================================================
+_ESSEPOUTER_AWK="$_HASLIVESUBST_AWK"'
+function esc_sep_outer_view(s,   n, C, i, c, nx, q, hit, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = split(s, C, "")
+    ob_reset()
+    q = ""
+    hit = 0
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        if (q == SQ) {
+            if (c == SQ) q = ""
+            ob_lit(c)
+            continue
+        }
+        if (c == "\\") {
+            # Both bytes of the pair are consumed here, whatever follows:
+            # the parity question is settled by never re-reading the second.
+            nx = C[i + 1]
+            if (q == "" && i < n && (nx == ";" || nx == "&" || nx == "|")) {
+                ob_lit("_")
+                hit = 1
+            } else if (i < n) {
+                ob_lit(c)
+                ob_lit(nx)
+            } else {
+                ob_lit(c)
+            }
+            i++
+            continue
+        }
+        if (c == DQ) q = (q == DQ) ? "" : DQ
+        else if (c == SQ) q = SQ
+        ob_lit(c)
+    }
+    if (!hit) return ""
+    return ob_done()
+}
+'
+
+# esc_sep_outer_view_text <command-text>
+#
+# Set $_ES_OUTER_TEXT to the outer view of <command-text>
+# (esc_sep_outer_view() above), or EMPTY when it holds no backslash-escaped
+# separator outside a quoted span. Global rather than stdout, same convention
+# and reason as heredoc_subst_span_text()/_HD_SPAN_TEXT and
+# dq_subst_span_text()/_DQ_SPAN_TEXT: no command-substitution subshell on the
+# hot path just to learn there is nothing to do. An awk failure leaves it
+# empty and returns the status, which extract_write_targets() turns into the
+# masker-failed deny (#16331).
+_ES_OUTER_TEXT=""
+esc_sep_outer_view_text() {
+    _ES_OUTER_TEXT=""
+    case "$1" in
+        *'\'*) ;;
+        *) return 0 ;;
+    esac
+    case "$1" in
+        *';'*|*'&'*|*'|'*) ;;
+        *) return 0 ;;
+    esac
+    _ES_OUTER_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_ESSEPOUTER_AWK"'
+        { buf = buf (NR > 1 ? "\n" : "") $0 }
+        END { printf "%s", esc_sep_outer_view(buf) }')
 }
 
 
@@ -11849,24 +12001,28 @@ rm_scope_literal_same_command_resolve() {
 # inventing NEW denies; preserving an EXISTING one is the conservative side.)
 # UNQUOTED-HEREDOC-BODY SUBSTITUTION SPANS ARE SCANNED AS A SECOND PASS (#8035)
 #
-# extract_write_targets() is the public entry point and is now THREE scans of
-# the same scanner over three texts: the command itself; the inner text of
+# extract_write_targets() is the public entry point and is now FOUR scans of
+# the same scanner over four texts: the command itself; the inner text of
 # every live `$( … )`/backtick span found in an UNQUOTED-delimiter heredoc
 # body (heredoc_unquoted_subst_spans(), see its full header beside
 # _hd_collect_subst_spans() above for why bash executes that text, why a quoted
 # delimiter is excluded, and why this is a separate pass rather than a buffer
-# append); and, as of #16823, the inner text of every live substitution that
+# append); as of #16823, the inner text of every live substitution that
 # hides behind a double quote (dq_subst_spans(), see the "DOUBLE-QUOTED
-# COMMAND SUBSTITUTION" block comment above). The passes never share awk
-# process state, so the later ones can only ever ADD write targets to the
-# caller's list; every pre-#8035 verdict reachable without such a span is
-# byte-for-byte unchanged.
+# COMMAND SUBSTITUTION" block comment above); and, as of #17140, the OUTER
+# VIEW of the command with every backslash-escaped separator outside quotes
+# made an inert word byte (esc_sep_outer_view(), defined with the pass
+# wrappers beside dq_subst_span_text(), whose header carries the measured
+# fail-OPEN this closes). The passes never share awk process state, so the
+# later ones can only ever ADD write targets to the caller's list; every
+# pre-#8035 verdict reachable without such a span is byte-for-byte unchanged.
 #
 # HOT PATH: each extra awk fork is gated inside its wrapper behind pure-bash
 # substring tests for the constructs it handles — a `<<` AND a `$(`/backtick
 # for heredoc_subst_span_text(), a double quote AND a `$(`/backtick for
-# dq_subst_span_text(); see each wrapper's own header. A command with none of
-# them pays nothing at all.
+# dq_subst_span_text(), a backslash AND a `;`/`&`/`|` for
+# esc_sep_outer_view_text(); see each wrapper's own header. A command with
+# none of them pays nothing at all.
 # =============================================================================
 extract_write_targets() {
     # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
@@ -11884,6 +12040,16 @@ extract_write_targets() {
     dq_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
+    fi
+    # A fourth text over the same scanner (#17140): the OUTER VIEW of the
+    # command, its backslash-escaped separators made inert, so a write idiom's
+    # operand stranded behind one of them by qsplit()'s cut is judged again as
+    # that idiom's operand. Appended after the passes above for the same reason
+    # they follow the first: the caller judges targets in order and stops at
+    # the first deny, so a command that denies today keeps its exact reason.
+    esc_sep_outer_view_text "$1" || _wt_rc=$?
+    if [[ -n "$_ES_OUTER_TEXT" ]]; then
+        _extract_write_targets_scan "$_ES_OUTER_TEXT" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
