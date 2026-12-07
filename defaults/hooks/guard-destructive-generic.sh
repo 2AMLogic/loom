@@ -4085,9 +4085,12 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #   * Inside arithmetic, `$(` reopens shell code (`v=$(( $(cat <<EOF` opens a
 #     real heredoc) and a nested `$((` or `((` opens its own arithmetic.
 #   * A `[` directly after an identifier byte opens a subscript (`${a[`,
-#     `a[1]=`) until its `]` or the end of the line, and only on a line that
-#     also holds a `]`. A bare `[` (the test builtin, a glob bracket) and an
-#     unclosed one (`cp x[ /dst <<EOF`) do not.
+#     `a[1]=`) until its `]` or the end of the line, and only when ITS OWN
+#     `]` follows on the line (_hd_closes(): nested pairs are counted, quoted
+#     spans are skipped). A bare `[` (the test builtin, a glob bracket) and an
+#     unclosed one (`cp x[ /dst <<EOF`, `grep -F "tags[" "arr[0]" <<EOF`) do
+#     not: a spurious opener would hide a real heredoc, leave its body
+#     visible and flip the quote parity of the rest of the line (fail-OPEN).
 #   * An unquoted `#` that begins a word ends the walk of its line.
 # The walk is carried from line to line, because a `$((` may span lines, and
 # it is NOT carried through a heredoc body, which bash never parses. A block
@@ -4140,6 +4143,32 @@ function _hd_store(   k) {
     for (k = 1; k <= HD_N; k++) { HC_K[k] = HD_K[k]; HC_D[k] = HD_D[k]; HC_R[k] = HD_R[k] }
     HC_MODE = HD_MODE
 }
+# 1 when the `[` just before byte `start` of `whole` has ITS OWN `]` on the
+# line: nested `[`/`]` pairs are counted, so a `]` that belongs to another
+# bracket pair does not close it. A subscript opened inside double quotes
+# (mode 2) must close before the quote does; unquoted, a `]` inside a quoted
+# span is a literal and does not close it. An unmatched `[` (`grep -F "tags["
+# "arr[0]" <<EOF`) is a plain word, in both directions (#17214).
+function _hd_closes(whole, start, mode,   n, j, c, d, q, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = length(whole)
+    d = 0
+    for (j = start; j <= n; j++) {
+        c = substr(whole, j, 1)
+        if (c == "\\") { j++; continue }
+        if (mode == 2) {
+            if (c == DQ) return 0
+        } else if (c == SQ || c == DQ) {
+            q = c
+            for (j++; j <= n && substr(whole, j, 1) != q; j++) if (q == DQ && substr(whole, j, 1) == "\\") j++
+            continue
+        }
+        if (c == "[") d++
+        else if (c == "]") { if (d == 0) return 1; d-- }
+    }
+    return 0
+}
 function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -4174,7 +4203,7 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
                 pc = "("
                 continue
             }
-            if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && index(substr(whole, i + 1), "]") > 0) HD_BD++; pc = c; continue }
+            if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && _hd_closes(whole, i + 1, 2)) HD_BD++; pc = c; continue }
             if (c == "]") { if (HD_BD > 0) HD_BD--; pc = c; continue }
             pc = c
             continue
@@ -4191,7 +4220,7 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
             pc = c
             continue
         }
-        if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && index(substr(whole, i + 1), "]") > 0) HD_BD++; pc = c; continue }
+        if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && _hd_closes(whole, i + 1, 0)) HD_BD++; pc = c; continue }
         if (c == "]") { if (HD_BD > 0) HD_BD--; pc = c; continue }
         if (c == "(") {
             # `((` is the arithmetic command, except behind `<` or `>` (a

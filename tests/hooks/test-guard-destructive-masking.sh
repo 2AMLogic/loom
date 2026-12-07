@@ -1332,6 +1332,50 @@ width
 a > $WT17170_REPO/prose.txt
 EOF" "$WT17170_DIR"
 
+# An UNMATCHED '[' must not borrow a ']' that belongs to a different bracket
+# pair (#17214 review): a spurious subscript depth at the '<<' reads a REAL
+# heredoc as a shift, leaves its body visible, and the apostrophe in it flips
+# the quote parity so the cp after it is never seen (fail-OPEN); the same rule
+# denied read-only searches (fail-CLOSED).
+assert_deny "write-confinement (#17170 unmatched '['): a ']' of another pair does not make '\"tags[\"' a subscript -- the cp after a real heredoc denies" \
+    "grep -F \"tags[\" \"arr[0]\" <<EOF
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 unmatched '['): a ']' after the heredoc opener, in quotes, does not close it" \
+    "grep -F \"tags[\" <<EOF \"x]\"
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 unmatched '['): a '\${arr[0]}' later on the line does not close it" \
+    "grep -F \"tags[\" \"\${arr[0]}\" <<EOF
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 unmatched '['): an unquoted trailing '[' before a balanced glob does not open a subscript" \
+    "grep tags[ src[a-z].c <<EOF
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 control): balanced -- no unmatched '[' -- keeps denying" \
+    "grep -F \"tags\" \"arr[0]\" <<EOF
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 control): an unmatched '[' with a body that has no apostrophe keeps denying" \
+    "grep -F \"tags[\" \"arr[0]\" <<EOF
+body line
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): unmatched '[' plus another pair is still a plain word, so a read-only quoted heredoc body is data" \
+    "grep -F \"tags[\" \"arr[0]\" <<'DATA'
+a > $WT17170_REPO/example.txt
+DATA" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): unquoted unmatched '[' plus another pair is still a plain word" \
+    "grep tags[ arr[0] <<'DATA'
+a > $WT17170_REPO/example.txt
+DATA" "$WT17170_DIR"
+
 rm -rf "$WT17170_REPO"
 
 echo ""
