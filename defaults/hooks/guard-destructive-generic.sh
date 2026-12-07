@@ -2966,6 +2966,32 @@ _LOOM_UNKNOWN_CWD=$'\016LOOM_UNKNOWN_CWD'
 #             builtin (`sudo cd <dir>` execs an external cd, where one exists,
 #             and changes nothing), so a cwd-tracking parser must not thread
 #             it; `git` behind one runs exactly as a bare `git` does.
+#
+# cmd_word_toks() (added #17130) serves the parsers that only need to know
+# whether a segment's command word is one of a fixed set -- the system-lifecycle
+# deny and the systemctl / .ssh-cat / printenv asks. Until then those four
+# stripped a bare `sudo` and an `env` wrapper by hand and read toks[1], so
+# `sudo -n halt`, `X=1 halt` and `command halt` were read as the command words
+# `-n`, `X=1` and `command` and allowed. The function walks toks[1..m] and
+# skips, in this order:
+#
+#   - the command word itself. It is tested FIRST, before any option logic,
+#     because a flag that takes no operand (`sudo -n halt`) must not have the
+#     command read as the operand of that flag. The other side of the rule is
+#     deliberate: a matching word that really is an operand (`sudo -u shutdown
+#     true`, `command -v halt`) is read as the command, which for a deny or
+#     ask site is the fail-closed direction.
+#   - a NAME=value assignment the shell resolves past (`X=1 halt`).
+#   - a prefix word cmd_is_prefix() names (`command halt`, `nohup halt`).
+#   - after a prefix word, its options, a numeric operand (`timeout 5 halt`)
+#     and the operand of a lone short option or of a long option without `=`
+#     (`sudo -u root halt`, `env -u NAME halt`). An option that carries its
+#     value (`--signal=TERM`, `-I{}`) takes nothing. This is the rule
+#     pcm_cmdidx() applies, so both read `sudo -u root <cmd>` alike.
+#
+# The first word that is none of these is the command word and ends the walk.
+# `want` is an ERE passed as a STRING: a regexp constant handed to an awk
+# function is a boolean there, and the match then never fires.
 # =============================================================================
 _CMDPREFIX_AWK='
 function cmd_is_keyword(b) {
@@ -2980,6 +3006,32 @@ function cmd_is_launcher(b) {
 }
 function cmd_is_prefix(b) {
     return (cmd_is_keyword(b) || cmd_is_launcher(b))
+}
+# cmd_word_toks(toks, m, want): when the command word of toks[1..m] (rules in
+# the header above) matches the ERE string `want`, drop the words before it
+# (toks[1] is then the command word, toks[2..] its arguments) and return the
+# new count. Otherwise toks is left as it was and 0 is returned.
+function cmd_word_toks(toks, m, want,    j, k, b, prevflag, skipopts) {
+    j = 1; skipopts = 0; prevflag = 0
+    while (j <= m) {
+        b = toks[j]
+        if (b ~ want) {
+            for (k = j; k <= m; k++) toks[k - j + 1] = toks[k]
+            return m - j + 1
+        }
+        if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+        if (cmd_is_prefix(b)) { j++; skipopts = 1; prevflag = 0; continue }
+        if (skipopts) {
+            if (b ~ /^-/) {
+                prevflag = (b ~ /^-[A-Za-z]$/ || (b ~ /^--/ && index(b, "=") == 0))
+                j++; continue
+            }
+            if (b ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
+            if (prevflag) { prevflag = 0; j++; continue }
+        }
+        return 0
+    }
+    return 0
 }
 '
 # =============================================================================
@@ -9682,48 +9734,42 @@ fi
 # because both are "<word> halt".
 #
 # So we segment-parse instead, mirroring extract_rm_targets(): split the command
-# on ; | & && || and newline, strip a leading sudo/env wrapper from each segment,
-# and deny only when a segment's *command word* (first token) is exactly a
-# lifecycle word — or is `az`/`gcloud` with a `delete` subcommand token. This
-# distinguishes `sudo halt` (command word = halt) from `will halt` (command word
-# = echo/other) and from `--instance-initiated-shutdown-behavior` (not a command
-# word at all). The scan runs against COMMAND_NO_COMMENT so a lifecycle/cloud
-# word sitting in a trailing comment is already gone. The catastrophic
+# on ; | & && || and newline, find each segment's *command word* past what may
+# PRECEDE it (cmd_word_toks(), #17130 — a `sudo`/`doas`/`env`/`timeout`/…
+# prefix word with its options, a bare NAME=value assignment, a shell keyword),
+# and deny only when that word is exactly a lifecycle word — or is `az`/`gcloud`
+# with a `delete` subcommand token. This distinguishes `sudo -n halt` (command
+# word = halt) from `will halt` (command word = echo/other) and from
+# `--instance-initiated-shutdown-behavior` (not a command word at all). The
+# scan runs against COMMAND_NO_COMMENT so a lifecycle/cloud word sitting in a
+# trailing comment is already gone. The catastrophic
 # ALWAYS_BLOCK scan above still reads the raw string for the symbolic patterns
 # (rm -rf /, the fork bomb, curl|sh) that are not prose-prone (#3584).
 # =============================================================================
 lifecycle_or_cloud_reason() {
     # Emit a deny reason (one per line) for every segment whose command word is a
     # system-lifecycle command or an az/gcloud delete. Portable awk only.
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    # The program stays an argv string, not _run_awk_prog: it fits the 32 KiB
+    # awk-argv ratchet (#16766), which fails loudly if a shared snippet outgrows
+    # it (the move is then `_run_awk_prog -- `, one word per parser), and `-f`
+    # would cost these four per-command parsers a temp file each.
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
-            # Strip a leading `env` wrapper, then loop-strip the env flags and
-            # NAME=value assignments a shell resolves past before the command
-            # word, so `env FOO=bar halt` resolves to command word `halt` (not
-            # `FOO=bar`) and still denies. `env -i FOO=bar halt` and `env -u
-            # NAME halt` likewise resolve to `halt`. A bare `env halt` (no
-            # assignment) is unaffected — the loop matches nothing and leaves
-            # `halt` as the command word. Portable awk only (no GNU/BSD-specific
-            # escapes), consistent with extract_rm_targets(). (#3586)
-            if (sub(/^env([ \t]+|$)/, "", seg)) {
-                sub(/^[ \t]+/, "", seg)
-                stripped = 1
-                while (stripped) {
-                    stripped = 0
-                    if (sub(/^-u[ \t]+[^ \t]+([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                    if (sub(/^-i([ \t]+|$)/, "", seg))              { stripped = 1; continue }
-                    if (sub(/^--([ \t]+|$)/, "", seg))              { break }
-                    if (sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                }
-            }
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, toks, /[ \t]+/)
+            # The command word past what may PRECEDE it (#17130, cmd_word_toks()):
+            # `sudo`/`doas` with their options, `env` with its flags and its
+            # NAME=value assignments, any other prefix word cmd_is_prefix()
+            # names, and a bare assignment -- so `sudo -n halt`, `X=1 halt`,
+            # `command halt` and `timeout 5 halt` resolve to `halt`, as
+            # `sudo halt` and `env FOO=bar halt` always did (#3586). mask_ws()
+            # runs first, so a word with a quoted blank in it stays ONE word
+            # (`MSG="going down" shutdown`). 0 = no lifecycle/cloud word.
+            m = split(mask_ws(seg), toks, /[ \t]+/)
+            m = cmd_word_toks(toks, m, "^(halt|reboot|poweroff|shutdown|init|az|gcloud)$")
             if (m == 0) continue
             cmd = toks[1]
             if (cmd == "halt" || cmd == "reboot" || cmd == "poweroff" || cmd == "shutdown") {
@@ -14630,8 +14676,9 @@ done
 #
 # Mirrors lifecycle_or_cloud_reason()'s fix for the analogous halt/reboot/
 # az-delete false positive: segment-parse the command with qsplit() (quote-aware,
-# #3755) instead of scanning raw substrings, strip a leading sudo/env wrapper
-# per segment, and ask ONLY when a segment's actual command word is `systemctl`
+# #3755) instead of scanning raw substrings, resolve each segment's command word
+# past what may precede it (cmd_word_toks(), #17130), and ask ONLY when a
+# segment's actual command word is `systemctl`
 # AND its very next token is restart/stop/disable. A quoted `|` inside
 # `grep`/`jq` arguments (no `$(`/backtick) is inert to qsplit(), so both example
 # commands above stay a single `grep`/`jq` segment — command word never
@@ -14646,32 +14693,22 @@ done
 # an attempt at a general-purpose fix for the whole ASK_PATTERNS family.
 # =============================================================================
 systemctl_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
-            # Strip a leading `env` wrapper + its flags/assignments, mirroring
-            # lifecycle_or_cloud_reason() (#3586), so `env FOO=bar systemctl
-            # restart x` still resolves its command word to `systemctl`.
-            if (sub(/^env([ \t]+|$)/, "", seg)) {
-                sub(/^[ \t]+/, "", seg)
-                stripped = 1
-                while (stripped) {
-                    stripped = 0
-                    if (sub(/^-u[ \t]+[^ \t]+([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                    if (sub(/^-i([ \t]+|$)/, "", seg))              { stripped = 1; continue }
-                    if (sub(/^--([ \t]+|$)/, "", seg))              { break }
-                    if (sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                }
-            }
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, toks, /[ \t]+/)
+            # The command word past what may PRECEDE it (#17130, cmd_word_toks()
+            # -- see lifecycle_or_cloud_reason()), so `sudo -n systemctl stop
+            # x` and `X=1 systemctl stop x` resolve to `systemctl`, as
+            # `sudo systemctl stop x` and `env FOO=bar systemctl stop x`
+            # always did (#3586). 0 = not a systemctl segment.
+            m = split(mask_ws(seg), toks, /[ \t]+/)
+            m = cmd_word_toks(toks, m, "^systemctl$")
             if (m < 2) continue
-            if (toks[1] == "systemctl" && (toks[2] == "restart" || toks[2] == "stop" || toks[2] == "disable")) {
+            if (toks[2] == "restart" || toks[2] == "stop" || toks[2] == "disable") {
                 print "systemctl " toks[2]
             }
         }
@@ -14694,8 +14731,9 @@ fi
 # private key. `grep -E` substring matching cannot capture the matched
 # operand to inspect its basename, so — mirroring systemctl_ask_reason()
 # above — this segment-parses the command with qsplit() (quote-aware,
-# #3755), strips a leading sudo/env wrapper per segment, and only inspects
-# segments whose command word is literally `cat`.
+# #3755), resolves each segment's command word past what may precede it
+# (cmd_word_toks(), #17130), and only inspects segments whose command word is
+# literally `cat`.
 #
 # ALLOWLIST, NOT DENYLIST (deliberate, per the issue's acceptance criteria):
 # a `cat` operand under `.ssh/` still asks unless its basename is one of the
@@ -14706,34 +14744,23 @@ fi
 # anything else) always misses the allowlist and keeps asking.
 # =============================================================================
 ssh_cat_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
-            # Strip a leading `env` wrapper + its flags/assignments, mirroring
-            # systemctl_ask_reason() above (#3586), so `env FOO=bar cat
-            # ~/.ssh/id_rsa` still resolves its command word to `cat`.
-            if (sub(/^env([ \t]+|$)/, "", seg)) {
-                sub(/^[ \t]+/, "", seg)
-                stripped = 1
-                while (stripped) {
-                    stripped = 0
-                    if (sub(/^-u[ \t]+[^ \t]+([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                    if (sub(/^-i([ \t]+|$)/, "", seg))              { stripped = 1; continue }
-                    if (sub(/^--([ \t]+|$)/, "", seg))              { break }
-                    if (sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                }
-            }
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, toks, /[ \t]+/)
+            # The command word past what may PRECEDE it (#17130, cmd_word_toks()
+            # -- see lifecycle_or_cloud_reason()), so `sudo -n cat
+            # ~/.ssh/id_rsa` and `X=1 cat ~/.ssh/id_rsa` resolve to `cat`, as
+            # `sudo cat` and `env FOO=bar cat` always did (#3586). 0 = not a
+            # cat segment.
+            m = split(mask_ws(seg), toks, /[ \t]+/)
+            m = cmd_word_toks(toks, m, "^cat$")
             if (m < 2) continue
-            if (toks[1] != "cat") continue
             for (j = 2; j <= m; j++) {
-                tok = toks[j]
+                tok = unmask_ws(toks[j])
                 if (tok !~ /\/\.ssh\//) continue
                 # Operand after the LAST /.ssh/ in this token (greedy .*
                 # backtracks to the rightmost occurrence).
@@ -14777,10 +14804,11 @@ fi
 #
 # DENYLIST substring check, ALLOWLIST override (deliberate): mirroring
 # systemctl_ask_reason()/ssh_cat_ask_reason() above, this segment-parses the
-# command with qsplit() (quote-aware, #3755), strips a leading sudo/env
-# wrapper per segment, and only inspects segments whose command word is
-# literally `printenv`. Each remaining operand (the variable name being
-# read) still asks if its name contains SECRET/TOKEN/KEY as a substring —
+# command with qsplit() (quote-aware, #3755), resolves each segment's command
+# word past what may precede it (cmd_word_toks(), #17130), and only inspects
+# segments whose command word is literally `printenv`. Each remaining operand
+# (the variable name being read) still asks if its name contains the
+# SECRET/TOKEN/KEY substring —
 # the same narrowing the old patterns used — UNLESS the operand is an
 # EXACT match for a documented non-secret var (LOOM_TOKEN_NAME,
 # LOOM_TOKEN_MODE). The allowlist match is exact-string, not substring, so
@@ -14791,35 +14819,23 @@ fi
 # allowed.
 # =============================================================================
 printenv_ask_reason() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
-            # Strip a leading `env` wrapper + its flags/assignments, mirroring
-            # systemctl_ask_reason()/ssh_cat_ask_reason() above (#3586), so
-            # `env FOO=bar printenv LOOM_TOKEN_NAME` still resolves its
-            # command word to `printenv`.
-            if (sub(/^env([ \t]+|$)/, "", seg)) {
-                sub(/^[ \t]+/, "", seg)
-                stripped = 1
-                while (stripped) {
-                    stripped = 0
-                    if (sub(/^-u[ \t]+[^ \t]+([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                    if (sub(/^-i([ \t]+|$)/, "", seg))              { stripped = 1; continue }
-                    if (sub(/^--([ \t]+|$)/, "", seg))              { break }
-                    if (sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*([ \t]+|$)/, "", seg)) { stripped = 1; continue }
-                }
-            }
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, toks, /[ \t]+/)
+            # The command word past what may PRECEDE it (#17130, cmd_word_toks()
+            # -- see lifecycle_or_cloud_reason()), so `sudo -n printenv
+            # GITHUB_TOKEN` and `X=1 printenv GITHUB_TOKEN` resolve to
+            # `printenv`, as `sudo printenv` and `env FOO=bar printenv` always
+            # did (#3586). 0 = not a printenv segment.
+            m = split(mask_ws(seg), toks, /[ \t]+/)
+            m = cmd_word_toks(toks, m, "^printenv$")
             if (m < 2) continue
-            if (toks[1] != "printenv") continue
             for (j = 2; j <= m; j++) {
-                var = toks[j]
+                var = unmask_ws(toks[j])
                 gsub(/[\047\042]/, "", var)
                 if (var ~ /^-/) continue
                 if (var !~ /SECRET|TOKEN|KEY/) continue

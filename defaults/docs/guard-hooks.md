@@ -194,7 +194,7 @@ outside that array for parsing reasons:
 | Pipe-to-shell supply-chain execution | `curl`/`wget … \| [sudo] sh`-family | `ALWAYS_BLOCK_PATTERNS` |
 | Mass cloud destruction | `aws s3 rm … --recursive`, `aws s3 rb`, `aws cloudformation delete-stack` | `ALWAYS_BLOCK_PATTERNS` |
 | Container mass destruction | `docker system prune` | `ALWAYS_BLOCK_PATTERNS` |
-| System lifecycle | `halt` / `reboot` / `poweroff` / `shutdown` / `init 0` / `init 6` as a segment's **command word** | segment-parsed `lifecycle_or_cloud_reason()` — command-word anchored so it does not fire inside prose (#3584) |
+| System lifecycle | `halt` / `reboot` / `poweroff` / `shutdown` / `init 0` / `init 6` as a segment's **command word**, found past `sudo -n` / `sudo -u root`, `X=1`, `command` / `time` / `timeout 5` / `nohup` and the other prefix words (#17130) | segment-parsed `lifecycle_or_cloud_reason()` — command-word anchored so it does not fire inside prose (#3584) |
 | Literal-`@path` comment data loss | `gh pr/issue comment --body @path` or `--body @-` (stdin spelling, #9258; only `gh api -F body=@-` reads stdin), the correlated shell-variable form, and `gh api … -f body=@path`/`=@-` (#4523, #4601) | raw-`$COMMAND` checks below the array |
 | Failed command masker | any non-blank command whose masked copy comes back empty, because the hook's own `awk` failed (tag `loom:masker-failed`) | `guard-loom-workflow.sh`, the other Bash guard — not an `ALWAYS_BLOCK_PATTERNS` entry; see "Failed command masker deny" below |
 
@@ -206,6 +206,32 @@ checks read an empty command and allow. It is listed here for the one property
 it shares with the rest of the floor — no config value and no env var turns it
 off. The full entry is [Failed command masker deny (`loom:masker-failed`)](#failed-command-masker-deny-loommasker-failed-16267),
 below.
+
+**A command word is found past what may precede it (issue #17130).** The
+system-lifecycle row and the three asks built the same way — `systemctl
+restart|stop|disable`, a `cat` of private-key material under `.ssh/`, a
+`printenv` of a credential-shaped name — each judge a segment by its
+**command word**. The word is not always the first one: `sudo -n halt`,
+`sudo -u root halt`, `X=1 halt`, `command halt`, `timeout 5 halt` and
+`nohup halt` all run `halt`, and until #17130 each of the four parsers read
+the first word (`-n`, `X=1`, `command`, …), so every one of them was allowed
+where `sudo halt` denied. The four now resolve the command word with the
+prefix-word list the primary-checkout tier already shares
+(`cmd_is_prefix()`, #15523): a `NAME=value` assignment, the shell keywords
+(`if`, `then`, `do`, `!`, `time`, `command`, …), the launchers (`sudo`,
+`doas`, `env`, `exec`, `nohup`, `timeout`, `nice`, `xargs`, …), and after any
+of them its options and their operands (`sudo -u root`, `timeout 5`,
+`nice -n 10`, `command -v`). Each prefixed form denies or asks with the reason
+its bare form gets, and quoted data keeps its verdict: `echo "sudo -n halt"`
+and a `--body "…"` value that mentions the phrase are arguments of their own
+command and still allow. Two limits are deliberate. A lifecycle word that is
+really an operand (`command -v shutdown`, `sudo -n echo halt`) is read as the
+command and denies — the fail-closed side of looking for the command word
+before the option logic, which is what lets `sudo -n halt` be found at all.
+And a word the bare list does not name is not resolved: `/usr/bin/sudo -n
+halt`, `/sbin/halt`, a quoted command word, a subshell group (`(halt)`) and
+an interpreter's argument (`bash -c 'halt'`) keep the verdicts they had.
+Regression coverage: `tests/hooks/test-guard-destructive-prefix-words.sh`.
 
 **What is deliberately NOT in the floor** — and why that is the right line:
 
