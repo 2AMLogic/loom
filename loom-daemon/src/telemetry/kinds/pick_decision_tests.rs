@@ -359,6 +359,21 @@ fn reassemble(chunks: &[PickDecisionRecord]) -> PickDecisionRecord {
         .iter()
         .find_map(|c| c.item_draw.clone())
         .map(|mut d| {
+            d.repos = sorted
+                .iter()
+                .filter_map(|c| c.item_draw.as_ref())
+                .flat_map(|d| d.repos.iter().cloned())
+                .collect();
+            d.closures = sorted
+                .iter()
+                .filter_map(|c| c.item_draw.as_ref())
+                .flat_map(|d| d.closures.iter().cloned())
+                .collect();
+            d.excluded = sorted
+                .iter()
+                .filter_map(|c| c.item_draw.as_ref())
+                .flat_map(|d| d.excluded.iter().cloned())
+                .collect();
             d.pools = sorted
                 .iter()
                 .filter_map(|c| c.item_draw.as_ref())
@@ -713,4 +728,84 @@ fn an_under_cap_tick_is_one_chunk_and_a_near_cap_entry_stands_alone() {
         assert!(serde_json::to_vec(chunk).unwrap().len() <= CHUNK_BYTES);
     }
     assert_eq!(chunks.iter().map(|c| c.candidates.len()).sum::<usize>(), 2);
+}
+
+/// Regression: a 200-repo fleet produces ~55-68 KB of `item_draw.repos` and
+/// `item_draw.excluded`. Previously both lived in the repeated chunk header,
+/// which collapsed `budget` to 0 and emitted one 60 KB record per single
+/// unit (~235 GB/day uncompressed). Chunking `repos`, `closures` and
+/// `excluded` once keeps every chunk <= CHUNK_BYTES and cuts chunk count by
+/// an order of magnitude while round-tripping losslessly.
+#[test]
+fn item_draw_with_200_repos_stays_within_chunk_bytes_and_round_trips() {
+    let repos: Vec<PickItemRepo> = (0..200usize)
+        .map(|i| PickItemRepo {
+            repo: format!("2amlogic/fleet-service-repository-{i:03}"),
+            weight: 100,
+            in_flight: i % 3,
+            items: 5 + (i % 10),
+            pool_weight: 500,
+        })
+        .collect();
+    let excluded: Vec<PickItemExclusion> = (0..200usize)
+        .map(|i| PickItemExclusion {
+            repo: format!("2amlogic/fleet-service-repository-{i:03}"),
+            reason: "claimed".to_string(),
+            skip_reason: PickSkipReason::InFlight,
+            count: 3,
+        })
+        .collect();
+    let pools: Vec<PickItemPoolEntry> = (0..100u32)
+        .map(|i| PickItemPoolEntry {
+            repo: format!("2amlogic/fleet-service-repository-{:03}", i % 200),
+            index: i,
+            number: 1000 + i,
+            issue: Some(1000 + i),
+            pr: None,
+            step: "builder".to_string(),
+            weight: 100,
+            priority: 1,
+            age_permille: 500,
+            age_source: "events".to_string(),
+        })
+        .collect();
+    let record = PickDecisionRecord::build(tick("work_finder"), Vec::new()).with_item_draw(Some(
+        PickItemDraw {
+            seed_scheme: "loom-draw/v3".to_string(),
+            seed_minute: "29000000".to_string(),
+            seed_host: "host-a".to_string(),
+            tick_counter: "42".to_string(),
+            draws_total: 10,
+            backlog_exponent: "1.0".to_string(),
+            busy_exponent: "1.0".to_string(),
+            repos,
+            closures: vec![PickItemClosure {
+                repo: "2amlogic/fleet-service-repository-000".to_string(),
+                after_draw: 2,
+                steps: Vec::new(),
+            }],
+            excluded,
+            pools,
+            draws: Vec::new(),
+            weight_overflow: Vec::new(),
+        },
+    ));
+    let unchunked_len = serde_json::to_vec(&record).unwrap().len();
+    assert!(unchunked_len > 40_000, "fixture must exceed 40 KB (got {unchunked_len})");
+
+    let chunks = split_into_chunks(record.clone(), CHUNK_BYTES);
+    assert!(
+        chunks.len() <= 12,
+        "200-repo tick should pack into <=12 chunks, got {}",
+        chunks.len()
+    );
+    for chunk in &chunks {
+        let len = serde_json::to_vec(chunk).unwrap().len();
+        assert!(
+            len <= CHUNK_BYTES,
+            "chunk {} is {len} bytes (> {CHUNK_BYTES})",
+            chunk.chunk_index
+        );
+    }
+    assert_eq!(reassemble(&chunks), record, "chunked 200-repo item_draw round-trips losslessly");
 }

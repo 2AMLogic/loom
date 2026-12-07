@@ -392,15 +392,15 @@ pub struct PickItemDraw {
     #[serde(default)]
     pub busy_exponent: String,
     /// Every repo with an item in the pool: its roster weight, its
-    /// `in_flight_repo` and its starting `n_items`. Header: repeats on every
-    /// chunk, so read it from one chunk only.
+    /// `in_flight_repo` and its starting `n_items`. Chunked in order across
+    /// `split_into_chunks` (never repeated on every chunk, so a 200-repo fleet
+    /// cannot push the chunk header above `CHUNK_BYTES`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<PickItemRepo>,
-    /// The repos a per-repo cap took out of the pool mid-tick. Header.
+    /// The repos a per-repo cap took out of the pool mid-tick. Chunked in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closures: Vec<PickItemClosure>,
-    /// Weight-0 items per workspace and reason. Header: repeats on every
-    /// chunk, so read it from one chunk only.
+    /// Weight-0 items per workspace and reason. Chunked in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded: Vec<PickItemExclusion>,
     /// The pool before the first draw, repos in workspace order and each
@@ -985,6 +985,9 @@ enum PickChunkEntry {
     Act(PickAction),
     Draw(PickDraw),
     Demoted(PickViDemotion),
+    ItemRepo(PickItemRepo),
+    ItemClosure(PickItemClosure),
+    ItemExclusion(PickItemExclusion),
     ItemPool(PickItemPoolEntry),
     ItemDraw(PickItemDrawStep),
 }
@@ -1041,6 +1044,33 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
             header
                 .item_draw
                 .as_mut()
+                .map(|d| std::mem::take(&mut d.repos))
+                .unwrap_or_default()
+                .into_iter()
+                .map(PickChunkEntry::ItemRepo),
+        )
+        .chain(
+            header
+                .item_draw
+                .as_mut()
+                .map(|d| std::mem::take(&mut d.closures))
+                .unwrap_or_default()
+                .into_iter()
+                .map(PickChunkEntry::ItemClosure),
+        )
+        .chain(
+            header
+                .item_draw
+                .as_mut()
+                .map(|d| std::mem::take(&mut d.excluded))
+                .unwrap_or_default()
+                .into_iter()
+                .map(PickChunkEntry::ItemExclusion),
+        )
+        .chain(
+            header
+                .item_draw
+                .as_mut()
                 .map(|d| std::mem::take(&mut d.pools))
                 .unwrap_or_default()
                 .into_iter()
@@ -1068,6 +1098,9 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
             PickChunkEntry::Act(a) => json_len(a),
             PickChunkEntry::Draw(d) => json_len(d),
             PickChunkEntry::Demoted(d) => json_len(d),
+            PickChunkEntry::ItemRepo(r) => json_len(r),
+            PickChunkEntry::ItemClosure(c) => json_len(c),
+            PickChunkEntry::ItemExclusion(e) => json_len(e),
             PickChunkEntry::ItemPool(p) => json_len(p),
             PickChunkEntry::ItemDraw(d) => json_len(d),
         } + 1; // the separating comma
@@ -1096,6 +1129,21 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
             PickChunkEntry::Demoted(d) => chunk.very_important_demoted.push(d),
             // The header's `item_draw` (with emptied `draws`) is on every
             // chunk, so the draw lands in it.
+            PickChunkEntry::ItemRepo(r) => {
+                if let Some(item_draw) = chunk.item_draw.as_mut() {
+                    item_draw.repos.push(r);
+                }
+            }
+            PickChunkEntry::ItemClosure(c) => {
+                if let Some(item_draw) = chunk.item_draw.as_mut() {
+                    item_draw.closures.push(c);
+                }
+            }
+            PickChunkEntry::ItemExclusion(e) => {
+                if let Some(item_draw) = chunk.item_draw.as_mut() {
+                    item_draw.excluded.push(e);
+                }
+            }
             PickChunkEntry::ItemPool(p) => {
                 if let Some(item_draw) = chunk.item_draw.as_mut() {
                     item_draw.pools.push(p);
