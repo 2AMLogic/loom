@@ -444,6 +444,23 @@ fn a_hold_with_a_trusted_marker_is_the_passes_to_evaluate() {
     assert_eq!(f.log, ["timeline 86", "comments 86"]);
 }
 
+#[test]
+fn a_released_plan_followed_by_a_fresh_label_is_still_a_bare_hold() {
+    let mut f = Fake::incident();
+    f.comments.insert(
+        86,
+        vec![
+            format!(
+                "<!-- loom:sequence after=83 pred_head={A} follower_head={B} plan=p1 source=pass -->"
+            ),
+            "<!-- loom:sequence released plan=p1 -->".to_string(),
+        ],
+    );
+    let report = f.run();
+    assert_eq!(report.holds.iter().map(|h| h.pr).collect::<Vec<_>>(), [86]);
+    assert!(report.unreadable.is_empty());
+}
+
 // ---- an unknown is never a row ----
 
 #[test]

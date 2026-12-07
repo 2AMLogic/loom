@@ -207,11 +207,13 @@ pub fn hours_between(from: DateTime<Utc>, to: DateTime<Utc>) -> f64 {
     to.signed_duration_since(from).num_milliseconds() as f64 / 3_600_000.0
 }
 
-/// A bare hold: no trusted sequence marker on the PR. The same test the
-/// sequencing pass applies when it logs a hold as a manual one.
+/// A bare hold: no *live* trusted sequence marker on the PR. A plan that a
+/// `released` / `replanned` tombstone ended no longer holds anything, so a
+/// human who reapplied the label afterwards is a bare hold again;
+/// `sequence::parse` would still return the ended plan and hide it.
 #[must_use]
 pub fn is_bare(trusted_bodies: &[String]) -> bool {
-    sequence::parse(trusted_bodies).is_none()
+    sequence::parse_live(trusted_bodies).is_none()
 }
 
 /// Whether the PR `pull` (a REST document) has merged or closed, with the
