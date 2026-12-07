@@ -1029,3 +1029,74 @@ fn an_agy_run_with_no_reason_of_its_own_is_marked_rather_than_silent() {
         }
     }
 }
+
+#[test]
+fn journal_usage_propagates_trace_context_and_lane_onto_usage_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exec = "step-judge-42-1700000000";
+    let store = TraceStore::new(root);
+    let saved = store.load_or_create(root, exec).unwrap();
+    let journal = Journal::for_context(&store.path(root, exec));
+    let t0 = Utc::now() - Duration::minutes(5);
+    let sweep = journal
+        .start(
+            saved.context.clone(),
+            None,
+            SpanName::Sweep,
+            t0,
+            TraceAttributes::from([
+                ("loom.repo".into(), "2amlogic/loom".into()),
+                ("loom.pr_number".into(), "42".into()),
+                ("loom.issue".into(), "101".into()),
+                ("loom.story_points".into(), "5".into()),
+                ("loom.role".into(), "judge".into()),
+            ]),
+        )
+        .unwrap();
+    let run = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RuntimeRun,
+            t0,
+            TraceAttributes::from([
+                ("loom.runtime".into(), "claude".into()),
+                ("loom.model".into(), "sonnet".into()),
+                ("loom.effort".into(), "high".into()),
+            ]),
+        )
+        .unwrap();
+    journal
+        .finish(&run, t0 + Duration::minutes(2), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+    let _ = sweep;
+
+    let mut r = row(100, 50, 200, 10, 0);
+    r.model = "claude-sonnet-5-5".into();
+    let spans =
+        journal_usage(root, exec, (t0, t0 + Duration::minutes(2)), Some(&[r]), Some("claude"))
+            .unwrap();
+    let [usage] = spans.as_slice() else {
+        panic!("expected one usage span: {spans:?}");
+    };
+    assert_eq!(usage.attributes["loom.lane"], "step");
+    assert_eq!(usage.attributes["loom.repo"], "2amlogic/loom");
+    assert_eq!(usage.attributes["loom.pr_number"], "42");
+    assert_eq!(usage.attributes["loom.issue"], "101");
+    assert_eq!(usage.attributes["loom.story_points"], "5");
+    assert_eq!(usage.attributes["loom.effort"], "high");
+    assert_eq!(usage.attributes["loom.role"], "judge");
+    assert_eq!(usage.attributes["loom.configured_model"], "sonnet");
+    assert_eq!(usage.attributes["loom.model"], "claude-sonnet-5-5");
+    assert_eq!(usage.clone().bounded(), *usage, "enriched attributes survive bounded()");
+
+    assert_eq!(lane_for_execution("step-builder-1-0"), "step");
+    assert_eq!(lane_for_execution("role-ratification-1"), "ratification");
+    assert_eq!(lane_for_execution("role-champion-1"), "role_tick");
+    assert_eq!(lane_for_execution("issue-42"), "sweep");
+
+    let collector = include_str!("../../../../defaults/observability/collector/config.yaml");
+    assert!(collector.contains("\"loom.lane\""));
+    assert!(collector.contains("\"loom.step.outcome.effective_class\""));
+}

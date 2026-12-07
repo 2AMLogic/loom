@@ -281,6 +281,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.base_sha"
                     | "loom.head_sha"
                     | "loom.role"
+                    | "loom.lane"
                     | "loom.phase"
                     | "loom.attempt"
                     | "loom.attempt.worked"
@@ -337,6 +338,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // #14168: a step's outcome line, countable per
                     // runtime/model/role from the `loom.sweep` close.
                     | "loom.step.outcome.class"
+                    | "loom.step.outcome.effective_class"
                     | "loom.step.outcome.reason"
                     // #14234: whether the forge post-state agreed with it.
                     | "loom.step.outcome.agrees"
