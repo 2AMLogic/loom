@@ -944,8 +944,7 @@ impl SweepRegistry {
                     }
                     let _ = std::fs::remove_dir_all(&path);
                     if let Some((role, item)) = step {
-                        let started_at = Self::lock_started_at(&owner);
-                        self.restore_dead_step_at_startup(item, role, &owner.sweep_id, started_at);
+                        self.restore_dead_step_at_startup(item, role, &owner);
                     }
                     continue;
                 }

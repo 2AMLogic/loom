@@ -3165,6 +3165,233 @@ assert_allow "write-confinement (#16964 control): CWD=main checkout, a REAL push
 pushd /tmp
 echo x > f.txt" "$WT_REPO_LINKED"
 
+# --- #17077: a subshell `(` that does not START its segment is pushed too ---
+# qsplit() cuts a command on `;`, `&`, `|` and newlines only, so bash opens a
+# subshell in the MIDDLE of a segment whenever a compound command introduces one
+# without such an operator before it: after a case-item closer, after a
+# function header, after a keyword. Until #17077 the #12082 `(` push was
+# segment-start only, so the cd inside was never tracked and the relative
+# write was judged against the hook cwd (the worktree) although it had landed
+# in the main checkout.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree (WT_LINKED_DIR) and P is its main checkout (WT_REPO_LINKED).
+# Probed on origin/main @ 8080014f9 with bash 5.2.21: every `(cd MAIN; echo >
+# rel)` row below really writes its target under MAIN (P/rel.txt, or a
+# subdirectory of P for the relative-cd rows). On main all of part 1 and most
+# of part 3 ALLOWED -- the bypass. The rows that already denied did so through
+# the unknown-cwd fallback (a keyword or a `{` hides the command word) or an
+# outer tracked cd, never through the subshell, and keep their verdict here.
+P17077="$WT_REPO_LINKED"
+OUT17077="/tmp/loom-test-$$-17077"
+_C17077_MAIN_RE=$(printf '%s' "$P17077" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The two reproductions of the issue, from the worktree cwd.
+assert_deny "write-confinement (#17077): case \$y in a) (cd MAIN; echo > rel) ;; esac denies" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): f() { (cd MAIN; echo > rel); }; f denies" \
+    "f() { (cd \"$P17077\" >/dev/null; echo hi > rel.txt); }; f" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17077): case \$y in a) (cd MAIN; echo > rel) ;; esac denies with LOOM_WORKTREE_PATH set too" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" "$WT_LINKED_DIR"
+# Through the TRACKED cd (the target resolves into the main checkout), not the
+# unknown-cwd fallback: the subshell was opened, so its closer will restore.
+assert_deny_reason_matches "write-confinement (#17077): the case-arm deny names the main-checkout target -- the cd inside the subshell was tracked" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" \
+    "write to '$_C17077_MAIN_RE/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17077): the function-body deny names the main-checkout target -- the cd inside the subshell was tracked" \
+    "f() { (cd \"$P17077\" >/dev/null; echo hi > rel.txt); }; f" \
+    "write to '$_C17077_MAIN_RE/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+# Every other write idiom inside the same subshell.
+assert_deny "write-confinement (#17077): case-arm subshell + tee denies" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; echo hi | tee rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case-arm subshell + cp destination denies" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; cp /etc/hostname rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case-arm subshell + sed -i denies" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; sed -i s/a/b/ rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case-arm subshell + mkdir denies" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; mkdir rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case-arm subshell + heredoc redirect denies" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; cat <<EOF > rel.txt
+hi
+EOF
+) ;; esac" "$WT_LINKED_DIR"
+
+# 1b. A real redirection inside a closed substitution in the prefix that the
+# mid-segment subshell push cuts away must still be judged (review of #17151).
+assert_deny "write-confinement (#17077): case \$(echo hi > MAIN/f) in x) (echo ok) ;; esac -- write in the cut prefix" \
+    "case \$(echo hi > \"$P17077\"/outside.txt) in x) (echo ok) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$(echo hi >> MAIN/f) in x) (echo ok) ;; esac -- append in the cut prefix" \
+    "case \$(echo hi >> \"$P17077\"/outside.txt) in x) (echo ok) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$(echo hi > MAIN/f) in (x) (echo ok) ;; esac -- pattern group" \
+    "case \$(echo hi > \"$P17077\"/outside.txt) in (x) (echo ok) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$(echo hi > MAIN/f) in x) { (echo ok); } ;; esac -- brace group" \
+    "case \$(echo hi > \"$P17077\"/outside.txt) in x) { (echo ok); } ;; esac" "$WT_LINKED_DIR"
+
+# 2. The four controls of the issue keep their verdicts.
+assert_deny "write-confinement (#17077 control): f() {<newline>(cd MAIN; echo > rel)<newline>}; f still denies" \
+    "f() {
+(cd \"$P17077\" >/dev/null; echo hi > rel.txt)
+}; f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077 control): (cd MAIN; echo > rel) still denies" \
+    "(cd \"$P17077\" >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+# Already denied (the unprovable command word turned the cwd unknown); with the
+# subshell opened they deny through the tracked cd instead.
+assert_deny "write-confinement (#17077 control): time (cd MAIN; echo > rel) still denies" \
+    "time (cd \"$P17077\" >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077 control): for i in 1; do (cd MAIN; echo > rel); done still denies" \
+    "for i in 1; do (cd \"$P17077\" >/dev/null; echo hi > rel.txt); done" "$WT_LINKED_DIR"
+
+# 3. Every introducer that puts a subshell `(` mid-segment: same defect, same fix.
+assert_deny "write-confinement (#17077): f() (cd MAIN; echo > rel); f -- the function body is the subshell" \
+    "f() (cd \"$P17077\" >/dev/null; echo hi > rel.txt); f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): function f { (cd MAIN; echo > rel); }; f" \
+    "function f { (cd \"$P17077\" >/dev/null; echo hi > rel.txt); }; f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): function f (cd MAIN; echo > rel); f" \
+    "function f (cd \"$P17077\" >/dev/null; echo hi > rel.txt); f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): f(){ (cd MAIN; echo > rel); }; f -- no space after the header" \
+    "f(){ (cd \"$P17077\" >/dev/null; echo hi > rel.txt); }; f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): f(){(cd MAIN; echo > rel); }; f -- no space after the brace" \
+    "f(){(cd \"$P17077\" >/dev/null; echo hi > rel.txt); }; f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): f () { (cd MAIN; echo > rel); }; f -- spaced header parens" \
+    "f () { (cd \"$P17077\" >/dev/null; echo hi > rel.txt); }; f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$y in a)(cd MAIN; echo > rel) ;; esac -- no space after the closer" \
+    "case \$y in a)(cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$y in (a) (cd MAIN; echo > rel) ;; esac -- a pattern group before the arm" \
+    "case \$y in (a) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$y in (a|b) (cd MAIN; echo > rel) ;; esac" \
+    "case \$y in (a|b) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$(cmd) in x) (cd MAIN; echo > rel) ;; esac -- a closed substitution earlier in the segment" \
+    "case \$(git branch --show-current) in x) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \"\$(cmd)\" in x) (cd MAIN; echo > rel) ;; esac" \
+    "case \"\$(git branch --show-current)\" in x) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): a case arm followed by a second, plain arm" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; b) echo q > q.txt ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): if (cd MAIN; echo > rel); then echo ok; fi" \
+    "if (cd \"$P17077\" >/dev/null; echo hi > rel.txt); then echo ok; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): if true; then (cd MAIN; echo > rel); fi" \
+    "if true; then (cd \"$P17077\" >/dev/null; echo hi > rel.txt); fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): elif (cd MAIN; echo > rel)" \
+    "if false; then :; elif (cd \"$P17077\" >/dev/null; echo hi > rel.txt); then :; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): else (cd MAIN; echo > rel)" \
+    "if false; then :; else (cd \"$P17077\" >/dev/null; echo hi > rel.txt); fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): while (cd MAIN; echo > rel); do break; done" \
+    "while (cd \"$P17077\" >/dev/null; echo hi > rel.txt); do break; done" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): until (cd MAIN; echo > rel); do break; done" \
+    "until (cd \"$P17077\" >/dev/null; echo hi > rel.txt); do break; done" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): ! (cd MAIN; echo > rel)" \
+    "! (cd \"$P17077\" >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): !(cd MAIN; echo > rel) -- the negation attached" \
+    "!(cd \"$P17077\" >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): { ! (cd MAIN; echo > rel); }" \
+    "{ ! (cd \"$P17077\" >/dev/null; echo hi > rel.txt); }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): time -p ! (cd MAIN; echo > rel)" \
+    "time -p ! (cd \"$P17077\" >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): time ( (cd MAIN; echo > rel) ) -- nested behind a keyword" \
+    "time ( (cd \"$P17077\" >/dev/null; echo hi > rel.txt) )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): if ! (cd MAIN; echo > rel); then echo ok; fi" \
+    "if ! (cd \"$P17077\" >/dev/null; echo hi > rel.txt); then echo ok; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): coproc (cd MAIN; echo > rel)" \
+    "coproc (cd \"$P17077\" >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): then(cd MAIN; echo > rel) -- the keyword attached" \
+    "if true; then(cd \"$P17077\" >/dev/null; echo hi > rel.txt); fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): time(cd MAIN; echo > rel) -- the keyword attached" \
+    "time(cd \"$P17077\" >/dev/null; echo hi > rel.txt)" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): do(cd MAIN; echo > rel) -- the keyword attached" \
+    "for i in 1; do(cd \"$P17077\" >/dev/null; echo hi > rel.txt); done" "$WT_LINKED_DIR"
+# A relative cd inside the subshell resolves against the tracked cwd.
+assert_deny "write-confinement (#17077): cd MAIN; f() { (cd sub; echo > rel); }; f -- a relative cd inside the subshell" \
+    "cd \"$P17077\"; f() { (cd sub >/dev/null; echo hi > rel.txt); }; f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$y in a) (cd MAIN/sub; echo > ../rel.txt) ;; esac" \
+    "case \$y in a) (cd \"$P17077/sub\" >/dev/null; echo hi > ../rel.txt) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): an outer subshell around the case" \
+    "( cd /tmp/x; case \$y in a) (cd \"$P17077\" >/dev/null; echo hi > rel.txt) ;; esac )" "$WT_LINKED_DIR"
+# A quoted parenthesis inside the subshell neither opens nor closes a group.
+assert_deny "write-confinement (#17077): a quoted ')' inside the case-arm subshell does not close it early" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null; echo \")\" > rel.txt) ;; esac" "$WT_LINKED_DIR"
+
+# 4. The push must also POP: a cd inside the subshell never leaks, and a
+#    subshell cd out of the repository keeps allowing.
+assert_allow "write-confinement (#17077): (cd /tmp; echo > rel) inside a case arm allows -- the write lands outside the repo" \
+    "case \$y in a) (cd $OUT17077 >/dev/null; echo hi > a.txt) ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): f() { (cd /tmp; echo > rel); }; f allows" \
+    "f() { (cd $OUT17077 >/dev/null; echo hi > a.txt); }; f" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): f() (cd /tmp; echo > rel); f allows" \
+    "f() (cd $OUT17077 >/dev/null; echo hi > a.txt); f" "$WT_LINKED_DIR"
+# Had the cd leaked, b.txt would be judged against MAIN and denied: these allow
+# only because the closer restored the worktree cwd.
+assert_allow "write-confinement (#17077): a case-arm subshell cd does not leak past its closer" \
+    "case \$y in a) (cd \"$P17077\" >/dev/null); esac; echo hi > b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): a function-body subshell cd does not leak past its closing paren" \
+    "f() { (cd \"$P17077\" >/dev/null); }; echo hi > b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): f() (cd MAIN); -- the subshell that IS the body does not leak" \
+    "f() (cd \"$P17077\" >/dev/null); echo hi > b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): function f { (cd MAIN); } -- the function keyword does not leak" \
+    "function f { (cd \"$P17077\" >/dev/null); }; echo hi > b.txt" "$WT_LINKED_DIR"
+# A cd tracked BEFORE the introducer is the cwd the subshell starts in.
+assert_allow "write-confinement (#17077): cd /tmp; case-arm subshell with no inner cd -- the write lands outside the repo" \
+    "cd $OUT17077; case \$y in a) (echo hi > a.txt) ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): cd /tmp; f() { (echo > rel); }; f allows" \
+    "cd $OUT17077; f() { (echo hi > a.txt); }; f" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): two case arms, each a subshell, both writes inside the worktree" \
+    "case \$y in a) (echo hi > a.txt) ;; b) (echo hi > b.txt) ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): a case-arm subshell, then a later write judged against the restored cwd" \
+    "case \$y in a) (echo hi > a.txt) ;; esac; echo hi > b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): pushd/popd inside a case-arm subshell" \
+    "case \$y in a) (pushd $OUT17077 >/dev/null; echo hi > a.txt; popd >/dev/null) ;; esac" "$WT_LINKED_DIR"
+# The #12082 control through the new openers, from the main-checkout cwd: a
+# leaked cd would judge b.txt against /tmp and allow it. The reason match
+# pins the route -- on main these denied on a.txt (judged against MAIN because
+# the cd was not tracked at all), not on b.txt.
+assert_deny_reason_matches "write-confinement (#17077 control): from the main-checkout cwd, a case-arm subshell cd does not leak past its closer" \
+    "case \$y in a) (cd $OUT17077 >/dev/null && echo x > a.txt) ;; esac; echo x > b.txt" \
+    "write to '$_C17077_MAIN_RE/b\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17077 control): from the main-checkout cwd, a function-body subshell cd does not leak past its closing paren" \
+    "f() { (cd $OUT17077 >/dev/null && echo x > a.txt); }; echo x > b.txt" \
+    "write to '$_C17077_MAIN_RE/b\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17077 control): from the main-checkout cwd, a keyword-prefixed subshell cd does not leak past its closer" \
+    "time (cd $OUT17077 >/dev/null); echo x > b.txt" \
+    "write to '$_C17077_MAIN_RE/b\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+
+# Keyword-prefixed subshells. On main these DENIED: the keyword hid the cd
+# from the recognizer, the cwd turned unknown and every relative write failed
+# closed -- a false positive, since a subshell cd can never leak and bash
+# writes a.txt under /tmp and b.txt in the worktree. With the subshell opened
+# the cd is tracked and the verdict follows where the write really lands.
+assert_allow "write-confinement (#17077): time (cd /tmp; echo > rel) allows -- the write lands outside the repo" \
+    "time (cd $OUT17077 >/dev/null; echo hi > a.txt)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): for i in 1; do (cd /tmp; echo > rel); done allows" \
+    "for i in 1; do (cd $OUT17077 >/dev/null; echo hi > a.txt); done" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): if (cd /tmp; echo > rel); then echo ok; fi allows" \
+    "if (cd $OUT17077 >/dev/null; echo hi > a.txt); then echo ok; fi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): ! (cd /tmp; echo > rel) allows" \
+    "! (cd $OUT17077 >/dev/null; echo hi > a.txt)" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): time (cd MAIN); echo > rel allows -- the keyword-prefixed subshell cd does not leak" \
+    "time (cd \"$P17077\" >/dev/null); echo hi > b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): for i in 1; do (cd MAIN); done; echo > rel allows -- a loop-body subshell cd does not leak" \
+    "for i in 1; do (cd \"$P17077\" >/dev/null); done; echo hi > b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077): time ( (cd MAIN) ); echo > rel allows -- nested subshells both close" \
+    "time ( (cd \"$P17077\" >/dev/null) ); echo hi > b.txt" "$WT_LINKED_DIR"
+
+# 5. A `(` that is NOT in command position is still not an opener: none of
+#    these shapes may acquire a push (and with it a deny).
+assert_allow "write-confinement (#17077 control): a case pattern group 'case \$x in (a)' is not a subshell opener" \
+    "case \$x in (a) echo hi > src/inside.txt ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077 control): a '[[ ( .. ) ]]' group is not a subshell opener" \
+    "[[ ( -f a || -f b ) ]] && echo hi > src/inside.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077 control): an array assignment 'arr=(..)' is not a subshell opener" \
+    "arr=(1 2 3); echo \${arr[0]} > src/inside.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077 control): '(( .. ))' arithmetic behind time is not a subshell opener" \
+    "time (( x++ )); echo hi > src/inside.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077 control): a quoted '(' is not an opener" \
+    "echo \"time (cd x; y)\" > src/inside.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17077 control): a process substitution '<(..)' is not a subshell opener" \
+    "cat <(cd /tmp; echo hi) > src/inside.txt" "$WT_LINKED_DIR"
+# A command substitution still open where the `(` sits leaves the segment
+# unmodelled: the write after it keeps failing closed on the unknown cwd.
+assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
+    'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
+
+rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
