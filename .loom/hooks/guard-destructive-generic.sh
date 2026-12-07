@@ -5708,10 +5708,13 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
             if (c == "{" && (BR > 0 || prev == "$")) BR++
             else if (c == "}" && BR > 0 && !escaped(s, i)) BR--
             # Track an unquoted [[ ... ]]: "[[" at a word start opens it, a
-            # "]]" at a word end (whitespace before it, so the "]]" of a
-            # [[:class:]] never closes) ends it.
-            if (c == "[" && prev == "[" && CB == 0 && index(" \t\n;|&(", substr(s, i - 2, 1)) + (i < 3) > 0 && (i == n || index(" \t\n", substr(s, i + 1, 1)) > 0)) CB = 1
-            else if (c == "]" && prev == "]" && CB > 0 && !escaped(s, i) && !escaped(s, i - 1) && index(" \t\n", substr(s, i - 2, 1)) > 0 && (i == n || index(" \t\n;|&)", substr(s, i + 1, 1)) > 0)) CB = 0
+            # "]]" at a word end ends it. Each is a delimiter TOKEN, and bash
+            # delimits a token by a metacharacter as well as whitespace: "(" may
+            # follow the "[[" (`[[( a =~ b|#c )]]`) and ")" may precede the "]]".
+            # Other bytes are not metacharacters, so "[[!" / "[[$x" are plain
+            # words and the "]]" of a [[:class:]] (":" before it) never closes.
+            if (c == "[" && prev == "[" && CB == 0 && index(" \t\n;|&(", substr(s, i - 2, 1)) + (i < 3) > 0 && (i == n || index(" \t\n(", substr(s, i + 1, 1)) > 0)) CB = 1
+            else if (c == "]" && prev == "]" && CB > 0 && !escaped(s, i) && !escaped(s, i - 1) && index(" \t\n)", substr(s, i - 2, 1)) > 0 && (i == n || index(" \t\n;|&)", substr(s, i + 1, 1)) > 0)) CB = 0
             out = out c
             prev = c
             i++

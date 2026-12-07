@@ -1126,6 +1126,26 @@ c17060_deny_names "write-confinement (#17060 review): ]]-prefixed regex operand 
     "$(c17060 '[[ $x =~ ]]a|#b ]] && cp /tmp/a @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review control): [[-prefixed argument does not open [[; genuine ;# comment still stripped, cp on next line -> deny" \
     "$(c17060_two "printf %s [[abc ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( spaced, cp -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[( a =~ b|#c )]] || cp /etc/hostname @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( unspaced, cp -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[(a =~ b|#c)]] || cp /etc/hostname @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( closer-spaced, cp -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[( a =~ b|#c ) ]] || cp /etc/hostname @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( tee -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[( a =~ b|#c )]] || tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060 review): [[( echo > -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[( a =~ b|#c )]] || echo z > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( echo >> -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[( a =~ b|#c )]] || echo z >> @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( mkdir -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[( a =~ b|#c )]] || mkdir @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( mv -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[( a =~ b|#c )]] || mv /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[( ; cp -> the paren is a token boundary, |#c stays visible -> deny, not truncated" \
+    "$(c17060 '[[(a =~ b|#c)]] ; cp /etc/hostname @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review control): [[( ... )]] closed, genuine ;# comment after it still stripped, cp on next line -> deny" \
+    "$(c17060_two "[[( a =~ x )]] ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 rm -rf "$C17060_MAIN"
 
 echo ""
