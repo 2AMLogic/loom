@@ -17,6 +17,7 @@ fn row(model: &str, input: i64, output: i64) -> ModelUsageTotals {
         cache_write_5m: 0,
         cache_write_1h: 0,
         output,
+        ..ModelUsageTotals::default()
     }
 }
 
@@ -288,6 +289,7 @@ fn the_token_split_puts_every_cache_counter_on_the_input_axis() {
         cache_write_5m: 5,
         cache_write_1h: 15,
         output: 7,
+        ..ModelUsageTotals::default()
     }];
     assert_eq!(
         TokenUsage::from_models(&rows).split(),

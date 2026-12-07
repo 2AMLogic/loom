@@ -35,14 +35,14 @@ set -o pipefail
 # physical path, a location-derived root would inject the payload's context and
 # log under the payload (#16397, #16420). Best-effort source: with the lib
 # absent the cwd stands in.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 if [[ -f "$SCRIPT_DIR/../scripts/lib/repo-root.sh" ]]; then
     # shellcheck source=/dev/null
     source "$SCRIPT_DIR/../scripts/lib/repo-root.sh" 2>/dev/null || true
 fi
 COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null)" || COMMON_DIR=""
 MAIN_ROOT=""
-[[ -n "$COMMON_DIR" ]] && MAIN_ROOT="$(cd "$COMMON_DIR/.." 2>/dev/null && pwd)"
+[[ -n "$COMMON_DIR" ]] && MAIN_ROOT="$(CDPATH='' cd -- "$COMMON_DIR/.." 2>/dev/null && pwd)"
 [[ -n "$MAIN_ROOT" ]] || MAIN_ROOT="$(_find_repo_root 2>/dev/null || echo ".")"
 
 HOOK_ERROR_LOG="${MAIN_ROOT}/.loom/logs/hook-errors.log"
