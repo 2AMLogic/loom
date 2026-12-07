@@ -267,6 +267,71 @@ fn sequencing_exception_preserves_follower_holds_and_requires_both_labels() {
     }
 }
 
+/// #17037: the Doctor repair of a verified Champion hold is drawn while the
+/// hold is the newest park in the PR body, and passes `blocked` once a newer
+/// reason-only park record (an operator's `by=human` park) supersedes it.
+#[test]
+fn a_park_newer_than_the_champion_hold_passes_the_pr_instead_of_drawing_doctor() {
+    let rec = |by: &str, at: &str, reason: &str| {
+        crate::park_record::render_park(&[], Some(by), Some(at), Some(reason))
+    };
+    let champion = rec(
+        crate::champion_hold::HOLD_BY,
+        "2026-11-30T22:59:34Z",
+        "champion ratification hold",
+    );
+    let human = rec("human", "2026-12-05T04:27:21Z", "parked until after the Run 3 GDS");
+    let superseded = format!("A change.\n\n{champion}\n\n{human}\n");
+    let alone = format!("A change.\n\n{champion}\n");
+    for (body, state, verdict) in [
+        (Some(alone), ItemState::Held, Verdict::Step(Step::Doctor)),
+        // A body that could not be read: the trusted marker alone decides.
+        (None, ItemState::Held, Verdict::Step(Step::Doctor)),
+        (Some(superseded), ItemState::Blocked, Verdict::Pass(PassReason::Blocked)),
+    ] {
+        let items = classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 640,
+                labels: labels(&[CHANGES_REQUESTED, "loom:blocked"]),
+                body,
+                markers: PullMarkers::from_trusted(&trusted(&[MERGE_RISK_HOLD_MARKER]), "o/r", 640),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        });
+        assert_eq!((items[0].state, items[0].verdict), (state, verdict));
+    }
+}
+
+/// #17037: a PR a Judge parked for a cancelled check — `loom:review-requested`
+/// beside `loom:blocked` and the `by=judge` park record — passes `blocked`, so
+/// the evidence that parked it cannot redraw Judge.
+#[test]
+fn a_pr_parked_for_a_cancelled_check_is_not_drawn_for_review() {
+    let record = crate::park_record::render_park(
+        &[],
+        Some("judge"),
+        Some("2026-12-04T10:51:00Z"),
+        Some(
+            "CI check design netlist checks cancelled at head 333333333333; the one rerun \
+             allowed for this head did not replace it",
+        ),
+    );
+    let items = classify(&Inputs {
+        pulls: vec![PullInput {
+            number: 744,
+            labels: labels(&[REVIEW_REQUESTED, "loom:blocked"]),
+            body: Some(format!("A change.\n\n{record}\n")),
+            ..PullInput::default()
+        }],
+        ..Inputs::default()
+    });
+    assert_eq!(
+        (items[0].state, items[0].verdict),
+        (ItemState::Blocked, Verdict::Pass(PassReason::Blocked))
+    );
+}
+
 #[test]
 fn park_kind_reads_each_record_kind_from_the_body() {
     let blocked = labels(&["loom:curated", "loom:blocked"]);

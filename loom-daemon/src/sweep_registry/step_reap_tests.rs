@@ -227,9 +227,10 @@ fn registry_logging_writes(dir: &std::path::Path, lease_rows: &str) -> (SweepReg
 #[test]
 fn a_startup_restore_leaves_a_peer_held_claim_alone() {
     let mine = "step-judge-31-1";
+    let owner = LockOwner::new(31, 1, mine);
     let dir = tempdir().unwrap();
     let (mut reg, log) = registry_logging_writes(dir.path(), &role_lease_row(3, "peer-judge"));
-    reg.restore_dead_step_at_startup(31, StepRole::Judge, mine, Utc::now());
+    reg.restore_dead_step_at_startup(31, StepRole::Judge, &owner);
     assert!(
         std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
         "a live peer lease means nothing is written"
@@ -237,7 +238,7 @@ fn a_startup_restore_leaves_a_peer_held_claim_alone() {
 
     let dir = tempdir().unwrap();
     let (mut reg, log) = registry_logging_writes(dir.path(), &role_lease_row(5, mine));
-    reg.restore_dead_step_at_startup(31, StepRole::Judge, mine, Utc::now());
+    reg.restore_dead_step_at_startup(31, StepRole::Judge, &owner);
     assert!(
         !std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
         "its own lease (or none) lets the restore write"
@@ -345,7 +346,11 @@ fn a_startup_curator_restore_leaves_a_later_label_only_claim_alone() {
     let dir = tempdir().unwrap();
     let (mut reg, log) =
         registry_with_label_time(dir.path(), &rows, Utc::now() - chrono::Duration::minutes(30));
-    reg.restore_dead_step_at_startup(42, StepRole::Curator, mine, start);
+    let owner = LockOwner {
+        acquired_at: start.to_rfc3339(),
+        ..LockOwner::new(42, 1, mine)
+    };
+    reg.restore_dead_step_at_startup(42, StepRole::Curator, &owner);
     assert!(std::fs::read_to_string(&log).unwrap_or_default().is_empty());
 }
 

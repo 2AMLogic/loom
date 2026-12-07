@@ -81,6 +81,13 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.149.1'; exit 0; fi
 for job in "$@"; do :; done
 case "$job" in
 normal) printf 'worker stdout\n'; printf 'session id: 11111111-1111-1111-1111-111111111111\nworker stderr\n' >&2; exit 23;;
+journal)
+  # #17083: journal two lines the way an in-container `forge verdict-gate --sha`
+  # then `forge verdict-labels --sha` does, and name the file it was given.
+  printf '%s\n' '{"kind":"reviewed","at":"2026-12-06T21:00:00Z","number":17083,"head_sha":"aaa111"}' >> "$LOOM_PICK_JOURNAL"
+  printf '%s\n' '{"kind":"applied","at":"2026-12-06T21:00:01Z","number":17083,"is_pr":true,"action":"approved","by":"verdict-labels","head_sha":"aaa111"}' >> "$LOOM_PICK_JOURNAL"
+  printf '%s\n' "$LOOM_PICK_JOURNAL" > /tmp/journal-seen
+  exit 0;;
 *)
   trap '' TERM
   echo $$ > "/tmp/$job-root"
@@ -152,6 +159,12 @@ esac
     }
 
     fn adapter(&self, job: &str, capture: bool) -> Adapter {
+        self.adapter_with_env(job, capture, &[])
+    }
+
+    /// [`Self::adapter`] with further variables in the adapter's environment,
+    /// as a dispatcher's launch would carry them.
+    fn adapter_with_env(&self, job: &str, capture: bool, env: &[(&str, &str)]) -> Adapter {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let root = self.path();
         let mut command = Command::new("bash");
@@ -174,6 +187,7 @@ esac
             .env("LOOM_ROLE", "curator")
             .env("LOOM_SWEEP_NICE", "0")
             .env("HOME", &root)
+            .env_remove("LOOM_PICK_JOURNAL")
             .env_remove("CODEX_HOME")
             .env_remove("LOOM_CODEX_PROFILE")
             .env_remove("LOOM_CODEX_NO_EXEC")
@@ -184,6 +198,9 @@ esac
             .stdout(fs::File::create(root.join(format!("{job}.out"))).unwrap())
             .stderr(fs::File::create(root.join(format!("{job}.err"))).unwrap())
             .process_group(0);
+        for (key, value) in env {
+            command.env(key, value);
+        }
         if capture {
             command.env_remove("LOOM_CODEX_NO_CAPTURE");
         } else {
@@ -380,6 +397,51 @@ fn worker_rejects_missing_expired_cancelled_leases_and_preserves_launch_failure(
             String::from_utf8_lossy(&output.stderr).contains(&format!("loom-session-clean:{id}"))
         );
     }
+}
+
+/// #17083: a session container cannot reach the host's pick journal, so a
+/// verdict journaled inside one was lost at the boundary. The transport hands
+/// the container its own copy; what the run journals there is in the host's
+/// file once the adapter returns, and the copy is gone from the container.
+#[test]
+#[ignore = "disposable real Docker smoke; no credentials or model calls"]
+fn a_pick_journal_written_inside_the_session_lands_in_the_hosts_file() {
+    let fixture = Fixture::new(true);
+    // Outside every directory the fixture's container mounts, so the
+    // container cannot reach it at its own path.
+    let outside = tempfile::tempdir().unwrap();
+    let journal = outside.path().join("step-judge-17083-1.jsonl");
+    let mut child = fixture.adapter_with_env(
+        "journal",
+        true,
+        &[("LOOM_PICK_JOURNAL", journal.to_str().unwrap())],
+    );
+    assert_eq!(
+        fixture.wait(&mut child),
+        0,
+        "{}",
+        fs::read_to_string(fixture.path().join("journal.err")).unwrap()
+    );
+    let relayed = fs::read_to_string(&journal).unwrap();
+    assert_eq!(relayed.lines().count(), 2, "{relayed}");
+    assert!(
+        relayed.contains("\"by\":\"verdict-labels\""),
+        "the verdict write crossed: {relayed}"
+    );
+    // The session was given the container's own copy, never the host's path.
+    let seen = docker(&["exec", &fixture.name, "cat", "/tmp/journal-seen"]);
+    assert!(seen.status.success(), "{}", String::from_utf8_lossy(&seen.stderr));
+    assert_eq!(seen.stdout, b"/tmp/loom-pick-journal/step-judge-17083-1.jsonl\n");
+    // …and the copy is dropped once read.
+    assert!(!docker(&[
+        "exec",
+        &fixture.name,
+        "test",
+        "-e",
+        "/tmp/loom-pick-journal/step-judge-17083-1.jsonl"
+    ])
+    .status
+    .success());
 }
 
 fn epoch_ms() -> u64 {
