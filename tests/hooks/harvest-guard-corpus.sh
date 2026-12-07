@@ -55,7 +55,7 @@ cat "$WORK"/rec/*.jsonl 2>/dev/null >"$WORK/all.jsonl"
 # so this file does not carry them either); paths become fixture tokens.
 jq -r --arg fp1 "git push --for" --arg fp2 "ce origin " --arg fs1 "git push -" --arg fs2 "f origin " \
       --arg dt1 "DR" --arg dt2 "OP TA" --arg dt3 "BLE" --arg s31 "aws s3 r" --arg s32 "b" \
-      --arg gr1 "gh repo de" --arg gr2 "lete" --arg dl1 "DEL" --arg dl2 "ETE" --arg home "$HOME" --arg user "~$(id -un)" --arg dp1 "docker system pr" --arg dp2 "une" --arg sy1 "aws s3 syn" --arg sy2 "c" '
+      --arg gr1 "gh repo del" --arg gr2 "ete" --arg dl1 "DEL" --arg dl2 "ETE" --arg home "$HOME" --arg user "~$(id -un)" --arg dp1 "docker system pr" --arg dp2 "une" --arg sy1 "aws s3 syn" --arg sy2 "c" '
     def brk($a; $b): split($a + $b) | join($a + "{{}}" + $b);
     # lb runs BEFORE the path tokens go in, enc after.
     def lb: gsub("\\{\\{"; "{{LB}}");
