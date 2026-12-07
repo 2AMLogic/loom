@@ -3032,6 +3032,12 @@ export_headless_session_marker() {
         case "$arg" in
             -p | --print | --print=*)
                 export LOOM_HEADLESS_SESSION=1
+                # Default headless print-mode sessions to 5m prompt-cache TTL
+                # (1.25x vs 2.0x 1h; issue #17085), preserving explicit caller
+                # overrides. Mirrors spawn-claude.sh for direct wrapper launches.
+                : "${CLAUDE_CODE_PROMPT_CACHE_TTL:=5m}"
+                : "${CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL:=5m}"
+                export CLAUDE_CODE_PROMPT_CACHE_TTL CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL
                 log_info "Session mode: headless print mode -- LOOM_HEADLESS_SESSION=1 (#6645)"
                 return 0
                 ;;
