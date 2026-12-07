@@ -739,6 +739,12 @@ fn settings_json_wiring_a_pinned_hook_is_eligible_only_because_of_the_pin() {
     let mut f = pinned_hook_pr();
     pin(&mut f, "hooks/post-worktree.sh");
     holds(&f, SETTINGS);
+    // A pin for a different directory (`loom/hooks/x.sh`) is not the
+    // installer's pin for `.loom/hooks/x.sh`: it must hold in both modes.
+    let mut f = pinned_hook_pr();
+    pin(&mut f, &format!("loom/hooks/{PINNED}"));
+    holds(&f, SETTINGS);
+    assert_ne!(land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(), "landed-by-daemon");
     // The pin file decides which scripts the replay wires: unreadable holds.
     let mut f = pinned_hook_pr();
     f.fail_reads

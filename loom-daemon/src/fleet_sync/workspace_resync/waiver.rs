@@ -435,6 +435,16 @@ fn pinned(entries: &[String], path: &str) -> bool {
     })
 }
 
+/// The installer's exact pin semantics (`resync_pin::canonical_label`), used
+/// where a pin *admits* a differing file: unlike `pinned`, no alias widening,
+/// so `loom/hooks/x.sh` does not pin `.loom/hooks/x.sh`.
+fn pinned_exact(entries: &[String], path: &str) -> bool {
+    let want = crate::resync_pin::canonical_label(path);
+    entries
+        .iter()
+        .any(|raw| !raw.trim().is_empty() && crate::resync_pin::canonical_label(raw) == want)
+}
+
 fn no(why: impl Into<String>) -> Verdict {
     Verdict::NotEligible(why.into())
 }
@@ -572,7 +582,7 @@ fn verified_scripts(
             Ok(Some(up)) if !up.is_empty() && up == sha => {
                 verified.insert(name);
             }
-            Ok(_) if pinned(pins, &path) => match src.repo_mode(&path, head) {
+            Ok(_) if pinned_exact(pins, &path) => match src.repo_mode(&path, head) {
                 Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {
                     verified.insert(name);
                 }
