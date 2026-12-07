@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compare the cwd emitted by each production scanner. The marker commands are
-# parser input only. None of the fixture paths needs to exist.
+# parser input only. An operand-less cd follows HOME only when it is a real
+# directory (#16990), so every HOME fixture below lives under one temp tree.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 guard=${LOOM_GUARD_OVERRIDE:-"$root/defaults/hooks/guard-destructive-generic.sh"}
@@ -18,8 +19,11 @@ source <(awk '
     scanner { print; if ($0 == "}" && prev == "    }\047") scanner = 0; prev = $0 }
 ' "$guard")
 
-start=/fixture/start
-fixture_home=/fixture/home
+fx=$(mktemp -d)
+trap 'rm -rf "$fx"' EXIT
+mkdir -p "$fx/home" "$fx/local" "$fx/first" "$fx/last" "$fx/saved" "$fx/a/b"
+start=$fx/start
+fixture_home=$fx/home
 unknown=$'\016LOOM_UNKNOWN_CWD'
 sep=$'\037'
 passed=0
@@ -27,6 +31,8 @@ failed=0
 
 check_cwd() {
     local command=$1 expected=$2 write force stash
+    command=${command//@FX@/$fx}
+    expected=${expected//@FX@/$fx}
     write=$(HOME="$fixture_home" _extract_write_targets_scan "$command; : >/dev/null" "$start")
     force=$(HOME="$fixture_home" parse_force_ops "$command; git push --dry-run --force-with-lease" "$start")
     stash=$(HOME="$fixture_home" resolve_stash_cwd "$command; pwd" "$start")
@@ -45,21 +51,21 @@ for word in '-' '"-"' "'-'" '\-' "-''"; do
     check_cwd "cd -- $word" "$unknown"
 done
 check_cwd 'cd "-"' "$unknown"
-check_cwd 'HOME=/fixture/local true; cd' "$fixture_home"
-check_cwd 'HOME=/fixture/local cd' /fixture/local
-check_cwd 'HOME=/fixture/first HOME=/fixture/last cd' /fixture/last
-check_cwd 'HOME=/fixture/local cd $HOME' "$fixture_home"
+check_cwd 'HOME=@FX@/local true; cd' "$fixture_home"
+check_cwd 'HOME=@FX@/local cd' @FX@/local
+check_cwd 'HOME=@FX@/first HOME=@FX@/last cd' @FX@/last
+check_cwd 'HOME=@FX@/local cd $HOME' "$fixture_home"
 check_cwd 'HOME=$(pwd) true && cd' "$fixture_home"
-check_cwd 'HOME=/fixture/local cd; cd' "$fixture_home"
-check_cwd 'HOME=/fixture/saved; HOME=/fixture/local true; cd' /fixture/saved
-check_cwd 'export HOME=/fixture/saved; HOME=/fixture/local cd; cd' /fixture/saved
-check_cwd 'HOME=/fixture/saved >/dev/null; cd' /fixture/saved
-check_cwd 'HOME=/fixture/saved >/dev/null OTHER=ok; cd' /fixture/saved
-check_cwd 'cd -Q /fixture/other' "$start"
-check_cwd 'cd "-LPQ" /fixture/other' "$start"
-check_cwd 'cd -LP /fixture/other' /fixture/other
-check_cwd 'cd -Pe /fixture/other' "$unknown"
-check_cwd 'cd -@ /fixture/other' "$unknown"
+check_cwd 'HOME=@FX@/local cd; cd' "$fixture_home"
+check_cwd 'HOME=@FX@/saved; HOME=@FX@/local true; cd' @FX@/saved
+check_cwd 'export HOME=@FX@/saved; HOME=@FX@/local cd; cd' @FX@/saved
+check_cwd 'HOME=@FX@/saved >/dev/null; cd' @FX@/saved
+check_cwd 'HOME=@FX@/saved >/dev/null OTHER=ok; cd' @FX@/saved
+check_cwd 'cd -Q @FX@/other' "$start"
+check_cwd 'cd "-LPQ" @FX@/other' "$start"
+check_cwd 'cd -LP @FX@/other' @FX@/other
+check_cwd 'cd -Pe @FX@/other' "$unknown"
+check_cwd 'cd -@ @FX@/other' "$unknown"
 check_cwd 'cd -- -Q' "$start/-Q"
 check_cwd 'cd "$options" -Q' "$unknown"
 # An unquoted redirection operator ends the word without whitespace (#16990).
@@ -72,10 +78,10 @@ check_cwd 'cd -P>/dev/null' "$fixture_home"
 check_cwd 'cd 2>/dev/null' "$fixture_home"
 check_cwd 'cd -</dev/null' "$unknown"
 check_cwd 'cd -- -</dev/null' "$unknown"
-check_cwd 'cd /fixture/other</dev/null' /fixture/other
-check_cwd 'cd /fixture/other>/dev/null' /fixture/other
-check_cwd 'cd /fixture/other 2>&1' /fixture/other
-check_cwd 'cd</dev/null /fixture/other' /fixture/other
+check_cwd 'cd @FX@/other</dev/null' @FX@/other
+check_cwd 'cd @FX@/other>/dev/null' @FX@/other
+check_cwd 'cd @FX@/other 2>&1' @FX@/other
+check_cwd 'cd</dev/null @FX@/other' @FX@/other
 # A quoted or escaped operator is data, not a redirection.
 # The tracker keeps an operand's quotes and escapes as written, so the expected
 # cwd is the relative operand text appended verbatim to the start directory.
@@ -85,21 +91,21 @@ check_cwd 'cd a\>b' "$start/a\\>b"
 
 # The effective home changes with the shell variable (#16990): an append is
 # followed, an unset or unprovable one is UNKNOWN.
-check_cwd 'HOME=/fixture/a; HOME+=/b; cd' /fixture/a/b
-check_cwd 'HOME=/fixture/a HOME+=/b cd' "$unknown"
+check_cwd 'HOME=@FX@/a; HOME+=/b; cd' @FX@/a/b
+check_cwd 'HOME=@FX@/a HOME+=/b cd' "$unknown"
 check_cwd 'HOME+=/b; cd' "$unknown"
 check_cwd 'unset HOME; cd' "$unknown"
 check_cwd 'unset -v HOME; cd' "$unknown"
 # An assignment word ends at an unquoted redirection, glued or not.
-check_cwd 'HOME=/fixture/saved</dev/null; cd' /fixture/saved
-check_cwd 'HOME=/fixture/saved>/dev/null; cd' /fixture/saved
-check_cwd 'HOME=/fixture/saved </dev/null; cd' /fixture/saved
-check_cwd 'X=$(cat</dev/null); HOME=/fixture/saved; cd' /fixture/saved
+check_cwd 'HOME=@FX@/saved</dev/null; cd' @FX@/saved
+check_cwd 'HOME=@FX@/saved>/dev/null; cd' @FX@/saved
+check_cwd 'HOME=@FX@/saved </dev/null; cd' @FX@/saved
+check_cwd 'X=$(cat</dev/null); HOME=@FX@/saved; cd' @FX@/saved
 # A bare cd to a HOME that exists but is not a directory fails and leaves the
 # working directory where it was, so the commands after it run there. Real
-# files and directories: the fixtures above never touch the filesystem.
-fs=$(mktemp -d)
-trap 'rm -rf "$fs"' EXIT
+# files and directories. A HOME that does not exist is unproven: the cd fails,
+# unless an earlier command of the line creates it, so the cwd is UNKNOWN.
+fs=$fx
 mkdir "$fs/dir"
 : >"$fs/file"
 : >"$fs/it's"
@@ -110,10 +116,20 @@ fixture_home=$fs/it\'s
 check_cwd 'cd' "$start"
 fixture_home=$fs/dir
 check_cwd 'cd' "$fs/dir"
-fixture_home=/fixture/home
+fixture_home=$fx/home
 check_cwd "HOME=$fs/file; cd" "$start"
 check_cwd "HOME=$fs/dir; cd" "$fs/dir"
 check_cwd "HOME=$fs/file cd" "$start"
+check_cwd "HOME=$fs/missing; cd" "$unknown"
+check_cwd "HOME=$fs/missing cd" "$unknown"
+fixture_home=$fs/missing
+check_cwd 'cd' "$unknown"
+fixture_home=$fs/home
+# Every spelling of the HOME variable name unsets it, so the bare cd is unproven.
+for spelling in HOME '"HOME"' "'HOME'" '\HOME' 'H""OME'; do
+    check_cwd "unset $spelling; cd" "$unknown"
+    check_cwd "unset -v $spelling; cd" "$unknown"
+done
 
 printf 'Passed: %d  Failed: %d\n' "$passed" "$failed"
 (( failed == 0 ))

@@ -3058,7 +3058,7 @@ function scope_command_home(seg,   off, words, n, j, r) {
     # be established, so it is UNPROVEN (a leading dollar sign) from here on.
     if (seg ~ /^unset[ \t]/) {
         n = split(seg, words, /[ \t]+/)
-        for (j = 2; j <= n; j++) if (words[j] == "HOME") varmap["HOME"] = "$"
+        for (j = 2; j <= n; j++) if (cmdword_static(words[j]) == "HOME") varmap["HOME"] = "$"   # "HOME", \HOME: the same variable
         return
     }
     if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !(index(seg, "HOME=") || index(seg, "HOME+="))) return
@@ -3091,11 +3091,15 @@ function cd_home_arg(home,   h) {
     if (h == "" || h == AMBIG || substr(h, 1, 1) == "$") return ""
     return h
 }
-# bare_cd_fails(path) -- 1 when path EXISTS and is not a directory (#16990).
-# An operand-less cd to such a HOME fails with status 1 and leaves the working
-# directory where it was, whether or not a later command runs after it. The
-# one case this proves is an existing non-directory; a missing path stays
-# followed, like every other cd target this scan tracks. The path is passed to
+# bare_cd_fails(path) -- how an operand-less cd to HOME=path ends (#16990).
+#   1: path EXISTS and is not a directory. The cd fails with status 1 and
+#      leaves the working directory where it was, whether or not a later
+#      command runs after it.
+#   2: path does not exist now. The cd fails and stays put -- unless an
+#      earlier command of the same line creates it -- so the cwd is UNKNOWN.
+#   0: path is a directory (or relative, which this scan does not judge).
+# $HOME is runtime state, so unlike an explicit cd operand it is never
+# followed without proof that it is a directory. The path is passed to
 # test(1) single-quoted with embedded single quotes closed and escaped.
 function bare_cd_fails(path,   q, sq, k, rest) {
     if (path !~ /^\//) return 0
@@ -3107,7 +3111,8 @@ function bare_cd_fails(path,   q, sq, k, rest) {
         rest = substr(rest, k + 1)
     }
     q = sq q rest sq
-    return (system("test -e " q " && ! test -d " q) == 0)
+    if (system("test -d " q) == 0) return 0
+    return (system("test -e " q) == 0) ? 1 : 2
 }
 # cd_split_redirs(s) -- s with one space put before every UNQUOTED redirection
 # operator that bash reads as the start of a new word although no whitespace
@@ -6532,7 +6537,11 @@ parse_force_ops() {
                 cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
                 if (cdtok == "") {
                     cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
-                    if (cdtok != "" && bare_cd_fails(cdtok)) continue   # HOME is not a directory: the cd fails, cwd unchanged
+                    if (cdtok != "") {
+                        bcf = bare_cd_fails(cdtok)
+                        if (bcf == 1) continue   # HOME is a file: the cd fails, cwd unchanged
+                        if (bcf == 2) { curcwd = UNK; continue }   # HOME is missing: unproven (#16990)
+                    }
                 }
                 if (cdtok == "") curcwd = UNK
                 else {
@@ -6757,7 +6766,11 @@ resolve_stash_cwd() {
                 cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
                 if (cdtok == "") {
                     cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
-                    if (cdtok != "" && bare_cd_fails(cdtok)) continue   # HOME is not a directory: the cd fails, cwd unchanged
+                    if (cdtok != "") {
+                        bcf = bare_cd_fails(cdtok)
+                        if (bcf == 1) continue   # HOME is a file: the cd fails, cwd unchanged
+                        if (bcf == 2) { curcwd = UNK; continue }   # HOME is missing: unproven (#16990)
+                    }
                 }
                 if (cdtok == "") curcwd = UNK
                 else {
@@ -12717,7 +12730,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     cdhomefail = 0
                     if (cdtok == "") {
                         cdtok = cd_home_arg(home)
-                        if (cdtok != "" && bare_cd_fails(cdtok)) { cdtok = ""; cdhomefail = 1 }   # HOME is not a directory: the cd fails, cwd unchanged
+                        if (cdtok != "") {
+                            bcf = bare_cd_fails(cdtok)
+                            if (bcf == 1) { cdtok = ""; cdhomefail = 1 }   # HOME is a file: the cd fails, cwd unchanged
+                            else if (bcf == 2) cdtok = ""   # HOME is missing: unproven, cwd UNKNOWN (#16990)
+                        }
                     }
                     if (cdtok == "" && !cdhomefail) curcwd = UNK
                 }
