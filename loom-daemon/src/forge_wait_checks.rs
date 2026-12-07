@@ -656,17 +656,16 @@ fn permission_refused(why: &str) -> bool {
 /// stderr before the sentinel.
 fn drop_superseded_twins(reads: &mut GhReads, sha: &str, runs: &mut serde_json::Value) {
     use crate::merge_pr::superseded_runs as twins;
-    let suspect = runs
-        .get("check_runs")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|rows| twins::needs_runs(rows));
-    if !suspect {
+    let Some(rows) = runs.get("check_runs").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    if !twins::needs_runs(rows) {
         return;
     }
     if let Ok(superseded) = reads
         .workflow_runs(sha)
         .map_err(|e| e.reason().to_string())
-        .and_then(|p| twins::superseded_suites(&p, sha))
+        .and_then(|p| twins::superseded_suites(&p, sha, rows))
     {
         twins::drop_superseded(runs, &superseded);
     }
@@ -683,7 +682,10 @@ fn drop_superseded_twins(reads: &mut GhReads, sha: &str, runs: &mut serde_json::
 /// hide the newer authority run that superseded a visible failed one; and
 /// the superseded suites of
 /// [`crate::merge_pr::superseded_runs::superseded_suites`] are excluded —
-/// a run a newer verdict replaced is not this commit's verdict either.
+/// a run a newer verdict replaced is not this commit's verdict either, nor
+/// is a failed run that started no job while a twin in its group ran to
+/// completion (#17279): a re-run keeps `created_at`, so age alone let a
+/// newer zero-job `startup_failure` outrank the live run for good.
 fn vanished_failed_workflows(
     payload: &serde_json::Value,
     rows: &[serde_json::Value],
@@ -695,7 +697,7 @@ fn vanished_failed_workflows(
     {
         return Vec::new();
     }
-    check_runs_rollup::failed_runs(payload, sha)
+    check_runs_rollup::failed_runs(payload, sha, rows)
         .into_iter()
         .filter_map(|(suite, run)| {
             if rows

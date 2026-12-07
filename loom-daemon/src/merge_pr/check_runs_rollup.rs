@@ -188,9 +188,11 @@ pub fn check_suite_id(row: &Value) -> Option<u64> {
 /// newer authority run that superseded a visible failed one, and the
 /// superseded suites of [`super::superseded_runs::superseded_suites`] are
 /// excluded — a run a newer verdict replaced is not this commit's verdict
-/// either.
+/// either, nor is a failed run that started no job while a twin in its group
+/// ran to completion (#17279). `rows`, the head's check-run rows, tell the
+/// two apart.
 #[must_use]
-pub fn failed_runs<'a>(payload: &'a Value, sha: &str) -> Vec<(u64, &'a Value)> {
+pub fn failed_runs<'a>(payload: &'a Value, sha: &str, rows: &[Value]) -> Vec<(u64, &'a Value)> {
     let Some(runs) = payload.get("workflow_runs").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -198,7 +200,7 @@ pub fn failed_runs<'a>(payload: &'a Value, sha: &str) -> Vec<(u64, &'a Value)> {
         Some(n) if n as usize <= runs.len() => {}
         _ => return Vec::new(),
     }
-    let Ok(superseded) = super::superseded_runs::superseded_suites(payload, sha) else {
+    let Ok(superseded) = super::superseded_runs::superseded_suites(payload, sha, rows) else {
         return Vec::new();
     };
     runs.iter()
@@ -237,7 +239,10 @@ pub fn is_stranded_candidate(row: &Value) -> bool {
 /// failed jobs), a superseded twin, and an unreadable or truncated runs
 /// payload leave the row pending as before.
 pub fn fail_stranded_rows(runs: &mut Value, workflow_runs: &Value, sha: &str) -> usize {
-    let failed = failed_runs(workflow_runs, sha);
+    let Some(rows) = runs.get("check_runs").and_then(Value::as_array) else {
+        return 0;
+    };
+    let failed = failed_runs(workflow_runs, sha, rows);
     if failed.is_empty() {
         return 0;
     }
