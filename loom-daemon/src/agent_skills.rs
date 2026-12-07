@@ -273,6 +273,55 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
     Ok(out)
 }
 
+/// The reverse direction of the per-skill comparison: every committed
+/// `<defaults_dir>/.agents/skills/loom-<name>/SKILL.md` with no matching entry
+/// in `skills` — a mirror left behind by a retired role doc (#17202).
+///
+/// [`generate_all`] enumerates `roles/*.md` and nothing else, so a caller
+/// comparing only that list cannot see an orphan; `--check` and its test both
+/// stayed green with one committed. Sorted for deterministic output.
+///
+/// Only the shape the generator writes is audited: a directory outside the
+/// `loom-` namespace is a consumer's own skill, and a `loom-<name>/` directory
+/// with no `SKILL.md` is not a discoverable one — neither is reported. A
+/// missing `.agents/skills/` directory is not an error here; the forward pass
+/// already reports every expected file `MISSING`.
+pub fn find_orphans(
+    defaults_dir: &Path,
+    skills: &[GeneratedSkill],
+) -> std::io::Result<Vec<PathBuf>> {
+    let out_root = defaults_dir.join(".agents").join("skills");
+    let entries = match fs::read_dir(&out_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut orphans = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(name) = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("loom-"))
+        else {
+            continue;
+        };
+        if skills.iter().any(|skill| skill.name == name) {
+            continue;
+        }
+        let skill_md = dir.join("SKILL.md");
+        if skill_md.is_file() {
+            orphans.push(skill_md);
+        }
+    }
+    orphans.sort();
+    Ok(orphans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,7 +583,9 @@ mod tests {
     /// The committed `defaults/.agents/skills/` copies must equal what the
     /// generator renders from the role docs. When they lag, a fresh install
     /// (which regenerates) looks "edited in place" to the resync local-fix
-    /// guard. Fails on a stale file and on a missing one.
+    /// guard. Fails on a stale file, on a missing one, and on an orphan — a
+    /// committed `loom-<name>/SKILL.md` whose role doc no longer exists
+    /// (#17202).
     #[test]
     fn committed_agent_skills_match_generator_output() {
         let defaults = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -552,11 +603,70 @@ mod tests {
                 Err(_) => problems.push(format!("MISSING: {}", skill.out_path.display())),
             }
         }
+        for orphan in find_orphans(&defaults, &skills).unwrap() {
+            problems.push(format!("ORPHAN:  {}", orphan.display()));
+        }
         assert!(
             problems.is_empty(),
             "committed defaults/.agents/skills are out of sync with defaults/roles:\n{}\n\
-             Regenerate with: loom-daemon generate-agent-skills --defaults defaults",
+             Regenerate with: loom-daemon generate-agent-skills --defaults defaults\n\
+             `git rm` any ORPHAN whose role doc was retired",
             problems.join("\n")
         );
+    }
+
+    /// A `defaults/` tree holding exactly one role (`builder`), rendered to
+    /// the shape [`generate_all`] returns.
+    fn one_generated_skill(defaults: &Path) -> Vec<GeneratedSkill> {
+        write(&defaults.join("roles/builder.md"), "symlink-placeholder");
+        write(
+            &defaults.join(".claude/commands/loom/builder.md"),
+            "# Development Worker\n\nYou are a skilled software engineer.\n",
+        );
+        generate_all(defaults).unwrap()
+    }
+
+    /// #17202: a committed `loom-<name>/SKILL.md` whose role doc was retired
+    /// is an orphan; a directory matching a generated skill is not.
+    #[test]
+    fn find_orphans_reports_a_retired_role_and_spares_the_generated_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = tmp.path();
+        let skills = one_generated_skill(defaults);
+
+        // No `.agents/skills/` tree at all is not an error.
+        assert!(find_orphans(defaults, &skills).unwrap().is_empty());
+
+        write(&skills[0].out_path, &skills[0].content);
+        assert!(find_orphans(defaults, &skills).unwrap().is_empty());
+
+        let gone = defaults.join(".agents/skills/loom-gone/SKILL.md");
+        write(&gone, "a mirror whose role doc was retired");
+        assert_eq!(find_orphans(defaults, &skills).unwrap(), vec![gone]);
+    }
+
+    /// Only the generator's own `loom-<name>/SKILL.md` shape is audited, and
+    /// several orphans come back sorted.
+    #[test]
+    fn find_orphans_ignores_other_shapes_and_sorts_its_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = tmp.path();
+        let skills = one_generated_skill(defaults);
+        write(&skills[0].out_path, &skills[0].content);
+        write(
+            &defaults.join(".agents/skills/consumer-skill/SKILL.md"),
+            "the repo's own skill, not a Loom mirror",
+        );
+        write(
+            &defaults.join(".agents/skills/loom-hollow/reference.md"),
+            "a loom- directory with no SKILL.md",
+        );
+        assert!(find_orphans(defaults, &skills).unwrap().is_empty());
+
+        let zeta = defaults.join(".agents/skills/loom-zeta/SKILL.md");
+        let alpha = defaults.join(".agents/skills/loom-alpha/SKILL.md");
+        write(&zeta, "stale");
+        write(&alpha, "stale");
+        assert_eq!(find_orphans(defaults, &skills).unwrap(), vec![alpha, zeta]);
     }
 }
