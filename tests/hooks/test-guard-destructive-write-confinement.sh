@@ -3156,6 +3156,8 @@ assert_allow "write-confinement (#17012 control): CWD=linked worktree, a nested 
 # it was (Judge, PR #17030): the child's depth and entries die with it.
 assert_allow "write-confinement (#17012 control): CWD=linked worktree, a balanced pushd/popd inside a closed subshell leaves the parent stack intact" \
     "pushd \"$WT_LINKED_DIR/src\" >/dev/null; (pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd >/dev/null); popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17012 control): CWD=linked worktree, an unknown command word then a balanced pushd/popd inside a closed subshell leaves the parent stack intact" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; (\${X}true; pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd >/dev/null); popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#17012 control): CWD=linked worktree, a closed subshell that pops then pushes cannot overwrite the parent's saved entry" \
     "pushd \"$WT_LINKED_DIR/src\" >/dev/null; pushd \"$_C17012_MAIN\" >/dev/null; (popd >/dev/null; pushd \"$_C17012_OUT\" >/dev/null); popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#17012 control): isolation opted out -- the repro adds no deny" \
