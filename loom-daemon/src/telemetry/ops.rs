@@ -388,6 +388,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.guard.category",
     "loom.guard.rule",
     "loom.guard.command_sha",
+    // `guard.shadow` spans (epic #17177): the Rust guard's shadow verdict
+    // beside the bash guard's (`loom.guard.verdict`/`rule`/`category`/
+    // `command_sha` above carry the Rust side): what a log-mode rule would
+    // have done, the parse status and unresolved construct classes (closed
+    // sets), the bash verdict and rule id, whether the two agree, and the
+    // evaluation time. Never the command or a path.
+    "loom.guard.would",
+    "loom.guard.parse",
+    "loom.guard.unresolved",
+    "loom.guard.bash_verdict",
+    "loom.guard.bash_rule",
+    "loom.guard.agree",
+    "loom.guard.eval_us",
     // `build_gate.run` spans (#11690): one host-side run of
     // `buildGate.command` — stage, tier, outcome, duration and attempt.
     "loom.build_gate.stage",

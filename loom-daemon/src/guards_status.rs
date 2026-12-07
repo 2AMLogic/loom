@@ -139,6 +139,20 @@ const CATEGORIES: &[Category] = &[
         tags: &[],
     },
     Category {
+        // The Rust guard's shadow run beside the bash guard (epic #17177):
+        // the hook checks the env var, `loom-daemon guard bash --shadow`
+        // reads the config (project tier, else legacy). Records only.
+        key: "rustShadow",
+        env: "LOOM_GUARD_RUST_SHADOW",
+        kind: Kind::Bool {
+            default: true,
+            env_on_off: true,
+            config_str: true,
+        },
+        tiers: Tiers::ProjectThenLegacy,
+        tags: &[],
+    },
+    Category {
         key: "worktreeIsolation",
         env: "LOOM_GUARD_WORKTREE_ISOLATION",
         // Two readers: the Bash path (loom_config_get, string "false" counts)
