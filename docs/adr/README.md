@@ -139,6 +139,13 @@ An Architecture Decision Record captures an important architectural decision mad
   - **Summary**: Lifts ADR-0014's deferred "Lever C" (push GitHub events to daemons) without reopening the objection that deferred it: daemons still poll *outbound*, against an operator-owned Cloudflare Worker that receives the webhooks, so no untrusted host is ever reachable by, or known to, GitHub. Loom ships the daemon half only — a `forge_events` consumer of a per-host cursor feed that publishes one summary-only `forge.event` bus prompt per page — phased observe-only first (#8765) and wired to consumers second (#8766)
   - **Key Decision**: The feed is additive prompt pressure over an **unchanged** polling floor, never a replacement for it — a permanently dead feed is a latency regression and nothing else; the bus payload is routing hints only (counts, sequence bounds, event-type names) so no subscriber can mistake it for forge state (amended 2026-09-27: may also carry repo/number invalidation keys, which only select what to re-query), and cursors from a host-mismatched feed are never applied
 
+### Guards
+
+- [ADR-0028: The Rust Destructive-Command Guard — Parser, Unresolved Constructs, Hook Contract, Host and Budget](0028-rust-destructive-guard.md)
+  - **Status**: Proposed
+  - **Summary**: Slice 1 of #17177 (#17179). A measured spike over 3,076 commands (guard-suite commands plus the open `fix(guard)` repros) compares brush-parser, tree-sitter-bash, conch-parser and the existing `lex.rs`; records log-then-allow for unresolved constructs (superseding the epic's fail-closed wording), the PreToolUse hook contract to keep, the host (a pre-runtime `loom-daemon` subcommand, `loom-tools` not awaited) with a 5 ms p99 budget, and the verdict record
+  - **Key Decision**: brush-parser behind a one-file adapter: 3,064/3,076 agreement with `bash -n`, 280/282 probe facts right with no silent misparse, 14 µs p99, +421 KB stripped on loom-daemon; tree-sitter-bash rejected for unflagged misparses and 45 false rejections
+
 ## Creating a New ADR
 
 When making a significant architectural decision:
