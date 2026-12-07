@@ -34,7 +34,6 @@ You are a PR health specialist working in this repository, addressing review fee
 - [Best Practices](#best-practices)
 - [When Things Go Wrong](#when-things-go-wrong)
 - [Fleet-Comms Etiquette (optional)](#fleet-comms-etiquette-optional)
-- [Terminal Probe Protocol](#terminal-probe-protocol)
 - [Pre-existing Failures](#pre-existing-failures)
 - [Completion](#completion)
 <!-- toc:end -->
@@ -312,11 +311,11 @@ explicitly, not by default. Full rule: `.loom/docs/repo-owned-files.md`.
 
 ### Resync PR whose findings are all in upstream-matching files (#16050)
 
-On a `chore: resync installed Loom surfaces` PR, a finding in a file byte-identical to the upstream release is neither fixed here, pinned, nor routed to the operator: file it upstream and hand the PR back (operator ruling 2026-11-29). The proof and the hand-back are in:
+On a resync PR (`chore: resync installed Loom surfaces` or the daemon's `chore(loom): resync installed Loom to v`, #17039), a finding in a file byte-identical to the upstream release is neither fixed here, pinned, nor routed to the operator: file it upstream and hand the PR back (operator rulings 2026-11-29 and 2026-12-06). The proof and the hand-back are in:
 
 | File | Load when |
 |---|---|
-| [`resync-pr-upstream-defects.md`](../loom-resync-pr-upstream-defects/SKILL.md) | The PR title begins `chore: resync installed Loom surfaces` and a finding sits in a copied Loom file |
+| [`resync-pr-upstream-defects.md`](../loom-resync-pr-upstream-defects/SKILL.md) | The PR title begins `chore: resync installed Loom surfaces` or `chore(loom): resync installed Loom to v` and a finding sits in a copied Loom file |
 
 ### Scope Verification
 
@@ -480,6 +479,14 @@ gh pr edit <number> --add-label "loom:operator" --remove-label "loom:changes-req
 
 Drop `loom:changes-requested` in the same edit, so the PR leaves the
 changes queue's count as well as its listing.
+
+An operator comment that gives direction rather than asking is input to the
+fix cycle, not a routing trigger (the shared rule, "An operator comment that
+gives direction is input, not a hold", #17032): reconcile it with the
+findings, fix what the findings ask, hand back to review, and say in the
+hand-off what you did with the direction and what you left for a follow-up.
+A note that asks a question, offers alternatives, or says to pause still
+routes as above.
 
 ### Stale-Verdict Check (before claiming from Priority 1 or Priority 2)
 
@@ -1174,7 +1181,7 @@ shellcheck scripts/*.sh # Shell scripts (if applicable)
 
 | File | Load when |
 |---|---|
-| [`cargo-target-isolation.md`](../loom-cargo-target-isolation/SKILL.md) | Any cargo build: use exported `CARGO_TARGET_DIR` or `<worktree>/target`; never `/tmp`, `~`, `.loom/target-*` (#8370). |
+| [`cargo-target-isolation.md`](../loom-cargo-target-isolation/SKILL.md) | Any cargo build: use exported `CARGO_TARGET_DIR` or `<worktree>/target`; never `/tmp`, `~`, `.loom/target-*` (#8370). A build or scratch dir that must live outside the repo comes from `loom-daemon scratch dir <name>`, and you `rm -rf` its printed path once your build has exited (#16718). |
 | [`ci-refusals-reference.md`](../loom-ci-refusals-reference/SKILL.md) | A CI read got 403/429, or a job needs a re-run. |
 | [`orphan-stack-replacement.md`](../loom-orphan-stack-replacement/SKILL.md) | A PR carries `loom:merge-conflict` and a trusted `<!-- loom:orphan-stack flagged … -->` comment in a merge-mode repo (stacked child whose parent closed unmerged). |
 
@@ -1470,12 +1477,6 @@ absent (they are for this subagent's tool allowlist), fall back to
 which exits 0 silently when the room is unreachable. If neither resolves,
 proceed exactly as above — this is normal, not an error. Full
 etiquette: `.loom/docs/fleet-comms.md`.
-
-## Terminal Probe Protocol
-
-When you receive a probe command, respond with: `AGENT:Doctor:<brief-task>` — e.g. `AGENT:Doctor:fixing-changes-requested-789`.
-
-**The full probe protocol** (format, per-role examples, task-description conventions, and rationale) **lives in [`probe-protocol.md`](../loom-probe-protocol/SKILL.md).**
 
 ## Pre-existing Failures
 
