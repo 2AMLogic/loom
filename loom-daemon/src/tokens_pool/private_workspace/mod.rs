@@ -73,6 +73,10 @@ pub const WORK_ROOT: &str = "/workspace/work";
 /// alternate. Lives on the container's read-only rootfs, so a worker cannot
 /// create or alter a mount point there.
 pub const MIRRORS: &str = "/mirrors";
+/// Root of the seat volume's cache tree, `/workspace/cache`: where every
+/// long-lived cache is pinned at container create (#14929), and where a step's
+/// own scratch directory lives (#17174) so the in-volume pass can reach it.
+pub const CACHE: &str = "/workspace/cache";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
 
