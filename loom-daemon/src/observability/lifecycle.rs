@@ -505,11 +505,22 @@ pub(crate) fn inherited_context(root: &Path) -> Option<(Journal, TraceContext, T
     Some((journal, saved.context, parent))
 }
 
+/// Whether `role` is one the step engine dispatches a worker under: every
+/// [`StepRole`]'s launch role, read from that enum rather than a hand-kept
+/// literal (#17194). The literal spelled the merge step `"merge"`, which no
+/// launcher sets — `StepRole::ChampionMerge` launches as `champion` — so a
+/// Champion merge step's worker ran with no `loom.role_attempt`, and
+/// `forge_output::record_ambient` (which only folds into an active
+/// `RoleAttempt` ancestor) dropped its `loom.output.merges`.
+fn step_launch_role(role: &str) -> bool {
+    crate::step_role::StepRole::ALL
+        .iter()
+        .any(|step| step.role_name() == role)
+}
+
 /// Semantic phase parenting is separate from the launcher tool's causal link.
 pub fn worker_attempt(root: &Path, role: &str) -> Option<Span> {
-    if !super::tracing::enabled(root)
-        || !matches!(role, "curator" | "builder" | "judge" | "doctor" | "merge")
-    {
+    if !super::tracing::enabled(root) || !step_launch_role(role) {
         return None;
     }
     let (journal, root_context, launcher) = inherited_context(root)?;
@@ -1282,15 +1293,20 @@ fn finish_owned_runtime(
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
-            if opencode && status == SpanStatus::Error {
+            if status == SpanStatus::Error {
                 let class = match result {
                     "timeout" => "timeout-ceiling",
                     "signal" => "killed-by-signal",
-                    _ => log
+                    _ if opencode => log
                         .and_then(|path| opencode::terminal_class(&span.record.context, path))
                         .unwrap_or(UNCLASSIFIED),
+                    _ => UNCLASSIFIED,
                 };
                 finish.insert(FAILURE_CLASS.into(), class.into());
+                finish.insert(
+                    crate::telemetry::trace::STATUS_MESSAGE.into(),
+                    format!("runtime run ended with {result} ({class})"),
+                );
             }
             finish.extend(host.clone());
             if let Some(bound) = bound.as_ref().filter(|b| b.target == span.record.context) {

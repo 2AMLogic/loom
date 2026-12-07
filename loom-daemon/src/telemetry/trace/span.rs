@@ -118,6 +118,12 @@ pub enum SpanName {
     /// from — never the command or the path.
     #[serde(rename = "guard.cargo_target_dir.denied")]
     GuardCargoTargetDirDenied,
+    /// One ask or deny from the generic destructive-command guard (epic
+    /// #17177): an instant span naming the verdict, the rule category, a
+    /// stable rule id and a short hash of the command — never the command,
+    /// its paths or the guard's reason text.
+    #[serde(rename = "guard.verdict")]
+    GuardVerdict,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -145,6 +151,13 @@ pub enum SpanName {
     /// scratch entry's byte count.
     #[serde(rename = "reaper.removal")]
     ReaperRemoval,
+    /// One seat's attempt in a private-workspace seat-reclaim walk (Issue
+    /// #17217): an instant span, its own root, naming the seat, the host,
+    /// the session image, the outcome, what it freed and how long it took —
+    /// for a seat that ran and for one that was skipped alike. Never a host
+    /// path or a skip's free-text reason.
+    #[serde(rename = "loom.seat_reclaim")]
+    SeatReclaim,
     /// One EC2 spot interruption or rebalance notice (#12876): an instant
     /// span, its own root, naming the kind, the host and the sweeps it ended.
     #[serde(rename = "loom.host.interruption_notice")]
@@ -209,11 +222,13 @@ impl SpanName {
             Self::SafehouseForgeLookupFailed => "safehouse.forge_lookup.failed",
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
+            Self::GuardVerdict => "guard.verdict",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
             Self::ReaperPass => "reaper.pass",
             Self::ReaperRemoval => "reaper.removal",
+            Self::SeatReclaim => "loom.seat_reclaim",
             Self::HostInterruptionNotice => "loom.host.interruption_notice",
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
@@ -287,6 +302,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.base_sha"
                     | "loom.head_sha"
                     | "loom.role"
+                    | "loom.lane"
                     | "loom.phase"
                     | "loom.attempt"
                     | "loom.attempt.worked"
@@ -343,6 +359,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // #14168: a step's outcome line, countable per
                     // runtime/model/role from the `loom.sweep` close.
                     | "loom.step.outcome.class"
+                    | "loom.step.outcome.effective_class"
                     | "loom.step.outcome.reason"
                     // #14234: whether the forge post-state agreed with it.
                     | "loom.step.outcome.agrees"
