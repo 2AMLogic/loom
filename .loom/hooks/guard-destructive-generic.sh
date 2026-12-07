@@ -2981,9 +2981,10 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
 # itself runs `shopt` or `set` ahead of such an element leaves the directory
 # UNRESOLVED instead. A group that opens in the command (`true | (cd /; pwd)`)
 # is the child shell itself: its own cd is tracked until the group closes. A
-# brace group as a pipeline element is NOT modelled, and neither is a cd that
-# fails ahead of `||` (repo#601) nor a cd behind an ESCAPED separator, which
-# is no command at all yet is still threaded (#17064).
+# brace group as a pipeline element leaves the directory UNRESOLVED (not
+# modelled, so it asks rather than allows). Neither is a cd that fails ahead
+# of `||` (repo#601) nor a cd behind an ESCAPED separator, which is no
+# command at all yet is still threaded (#17064).
 function cwd_boundary_real(i, segs,   op) {
     op = qsplit_op[i]
     if (op == "quoted-newline") return 0
@@ -3027,6 +3028,10 @@ function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
         while (k > 1 && !cwd_boundary_real(k - 1, segs)) k--
         if (!cwd_run_blank(segs, k, e)) {
             if (qsplit_op[e] != "|") return 0
+            # A brace group that is itself the pipeline element: its cd
+            # moves the child shell for the whole group, and the close of
+            # the group is not tracked here, so leave the directory UNRESOLVED.
+            if (segs[f] ~ /^[ \t]*\{[ \t]/) return 2
             return cwd_lastpipe(i, segs)
         }
         e = k - 1

@@ -2665,6 +2665,15 @@ assert_deny "write-confinement (#17011): git -C <dir> status | cat; cd <dir> | c
 assert_deny_reason_matches "write-confinement (#17011): the deny names the relative target resolved into the main checkout" \
     "cd $X17011 | cat; echo x > rel.txt" "write to '.*/rel\\.txt' resolves to the main repository checkout" "$WT_REPO"
 
+# A brace group that is itself the pipeline element: the cd runs in the child
+# shell for the whole group, so the directory is unresolved and the write asks.
+assert_deny "write-confinement (#17011): cat | { cd <main>; echo > rel; } from the linked worktree denies (lands in the main checkout)" \
+    "cat /etc/hostname | { cd $WT_REPO_LINKED/defaults/hooks; echo x > f.sh; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17011): true | { cd <main>; echo > rel; } from the linked worktree denies" \
+    "true | { cd $WT_REPO_LINKED; echo x > rel.txt; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17011): cat | { cd <dir>; echo > rel; } from the main checkout does not allow (unresolved)" \
+    "cat | { cd $X17011; echo x > rel.txt; }" "$WT_REPO"
+
 # The two controls from the issue keep the verdict they had before #17011.
 assert_deny "write-confinement (#17011 control): (cd <dir> | cat); echo > relative target still denies (the subshell group restores the tracked cwd)" \
     "(cd $X17011 | cat); echo x > rel.txt" "$WT_REPO"
