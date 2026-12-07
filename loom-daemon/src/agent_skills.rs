@@ -157,7 +157,7 @@ pub fn strip_leading_frontmatter(source: &str) -> &str {
 /// Rewrite flat sibling-skill links for the one-dir-per-skill output layout.
 ///
 /// Every source file lives together in `defaults/.claude/commands/loom/`, so a
-/// link like ``[`probe-protocol.md`](probe-protocol.md)`` resolves there as a
+/// link like ``[`judge-reference.md`](judge-reference.md)`` resolves there as a
 /// plain sibling. The generated surface gives each skill its own directory
 /// (`.agents/skills/loom-<name>/SKILL.md`), where that same target does not
 /// exist — so embedding the source verbatim shipped 23 dead links into every
@@ -273,6 +273,55 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
     Ok(out)
 }
 
+/// The reverse direction of the per-skill comparison: every committed
+/// `<defaults_dir>/.agents/skills/loom-<name>/SKILL.md` with no matching entry
+/// in `skills` — a mirror left behind by a retired role doc (#17202).
+///
+/// [`generate_all`] enumerates `roles/*.md` and nothing else, so a caller
+/// comparing only that list cannot see an orphan; `--check` and its test both
+/// stayed green with one committed. Sorted for deterministic output.
+///
+/// Only the shape the generator writes is audited: a directory outside the
+/// `loom-` namespace is a consumer's own skill, and a `loom-<name>/` directory
+/// with no `SKILL.md` is not a discoverable one — neither is reported. A
+/// missing `.agents/skills/` directory is not an error here; the forward pass
+/// already reports every expected file `MISSING`.
+pub fn find_orphans(
+    defaults_dir: &Path,
+    skills: &[GeneratedSkill],
+) -> std::io::Result<Vec<PathBuf>> {
+    let out_root = defaults_dir.join(".agents").join("skills");
+    let entries = match fs::read_dir(&out_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut orphans = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(name) = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("loom-"))
+        else {
+            continue;
+        };
+        if skills.iter().any(|skill| skill.name == name) {
+            continue;
+        }
+        let skill_md = dir.join("SKILL.md");
+        if skill_md.is_file() {
+            orphans.push(skill_md);
+        }
+    }
+    orphans.sort();
+    Ok(orphans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,10 +403,10 @@ mod tests {
         // same source without the block.
         let tmp = tempfile::tempdir().unwrap();
         let defaults = tmp.path();
-        write(&defaults.join("roles/probe-protocol.md"), "symlink-placeholder");
-        let plain = "# Terminal Probe Protocol\n\nRespond to probes.\n";
+        write(&defaults.join("roles/reference-notes.md"), "symlink-placeholder");
+        let plain = "# Reference Notes\n\nRead this when a role prompt points here.\n";
         write(
-            &defaults.join(".claude/commands/loom/probe-protocol.md"),
+            &defaults.join(".claude/commands/loom/reference-notes.md"),
             &format!("---\ndisable-model-invocation: true\n---\n{plain}"),
         );
 
@@ -365,15 +414,15 @@ mod tests {
 
         let tmp2 = tempfile::tempdir().unwrap();
         let defaults2 = tmp2.path();
-        write(&defaults2.join("roles/probe-protocol.md"), "symlink-placeholder");
-        write(&defaults2.join(".claude/commands/loom/probe-protocol.md"), plain);
+        write(&defaults2.join("roles/reference-notes.md"), "symlink-placeholder");
+        write(&defaults2.join(".claude/commands/loom/reference-notes.md"), plain);
         let unflagged = generate_all(defaults2).unwrap().remove(0);
 
         assert_eq!(flagged.content, unflagged.content);
         assert!(!flagged.content[40..].starts_with("---"));
         assert!(flagged
             .content
-            .contains("description: \"Respond to probes.\""));
+            .contains("description: \"Read this when a role prompt points here.\""));
     }
 
     #[test]
@@ -393,11 +442,11 @@ mod tests {
 
     #[test]
     fn rewrite_points_sibling_skill_links_at_their_generated_path() {
-        let names = vec!["probe-protocol".to_string(), "driver".to_string()];
-        let src = "lives in [`probe-protocol.md`](probe-protocol.md).\n";
+        let names = vec!["reference-notes".to_string(), "driver".to_string()];
+        let src = "lives in [`reference-notes.md`](reference-notes.md).\n";
         assert_eq!(
             rewrite_sibling_skill_links(src, &names),
-            "lives in [`probe-protocol.md`](../loom-probe-protocol/SKILL.md).\n"
+            "lives in [`reference-notes.md`](../loom-reference-notes/SKILL.md).\n"
         );
     }
 
@@ -436,8 +485,8 @@ mod tests {
 
     #[test]
     fn rewrite_leaves_absolute_and_external_targets_alone() {
-        let names = vec!["probe-protocol".to_string()];
-        let src = "[a](https://example.com/probe-protocol.md) [b](../../../.loom/docs/x.md)\n";
+        let names = vec!["reference-notes".to_string()];
+        let src = "[a](https://example.com/reference-notes.md) [b](../../../.loom/docs/x.md)\n";
         assert_eq!(rewrite_sibling_skill_links(src, &names), src);
     }
 
@@ -445,38 +494,38 @@ mod tests {
     fn generated_body_has_sibling_links_rewritten_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
         let defaults = tmp.path();
-        write(&defaults.join("roles/driver.md"), "symlink-placeholder");
-        // Mirrors the real shape of driver.md: prose first paragraph (which is
-        // what the `description:` frontmatter is derived from), with the sibling
+        write(&defaults.join("roles/builder.md"), "symlink-placeholder");
+        // The real shape of a role prompt: a prose first paragraph (which is
+        // what the `description:` frontmatter is derived from), with a sibling
         // link further down in the body.
         write(
-            &defaults.join(".claude/commands/loom/driver.md"),
-            "# Default Shell\n\nYou are working in a standard shell environment.\n\n\
-             ## Terminal Probe Protocol\n\nThe full protocol lives in \
-             [`probe-protocol.md`](probe-protocol.md).\n",
+            &defaults.join(".claude/commands/loom/builder.md"),
+            "# Development Worker\n\nYou are a skilled software engineer.\n\n\
+             ## Reference Notes\n\nThe full notes live in \
+             [`reference-notes.md`](reference-notes.md).\n",
         );
-        write(&defaults.join("roles/probe-protocol.md"), "symlink-placeholder");
+        write(&defaults.join("roles/reference-notes.md"), "symlink-placeholder");
         write(
-            &defaults.join(".claude/commands/loom/probe-protocol.md"),
-            "# Terminal Probe Protocol\n\nRespond to probes.\n",
+            &defaults.join(".claude/commands/loom/reference-notes.md"),
+            "# Reference Notes\n\nRead this when a role prompt points here.\n",
         );
 
         let skills = generate_all(defaults).unwrap();
-        let driver = skills.iter().find(|s| s.name == "driver").unwrap();
-        assert!(driver
+        let builder = skills.iter().find(|s| s.name == "builder").unwrap();
+        assert!(builder
             .content
-            .contains("](../loom-probe-protocol/SKILL.md)"));
-        assert!(!driver.content.contains("](probe-protocol.md)"));
+            .contains("](../loom-reference-notes/SKILL.md)"));
+        assert!(!builder.content.contains("](reference-notes.md)"));
         // The provenance header still cites the flat source path it came from.
-        assert!(driver
+        assert!(builder
             .content
-            .contains("defaults/.claude/commands/loom/driver.md"));
+            .contains("defaults/.claude/commands/loom/builder.md"));
         // The description is derived from the unrewritten source on purpose: it
         // is a one-line metadata summary, not a link resolved from any
         // directory, so a rewritten path there would be meaningless.
-        assert!(driver
+        assert!(builder
             .content
-            .contains("description: \"You are working in a standard shell environment.\""));
+            .contains("description: \"You are a skilled software engineer.\""));
     }
 
     #[test]
@@ -490,15 +539,15 @@ mod tests {
             &defaults.join(".claude/commands/loom/builder.md"),
             "# Development Worker\n\nYou are a skilled software engineer.\n",
         );
-        write(&defaults.join("roles/probe-protocol.md"), "symlink-placeholder");
+        write(&defaults.join("roles/reference-notes.md"), "symlink-placeholder");
         write(
-            &defaults.join(".claude/commands/loom/probe-protocol.md"),
-            "# Terminal Probe Protocol\n\nRespond to probes.\n",
+            &defaults.join(".claude/commands/loom/reference-notes.md"),
+            "# Reference Notes\n\nRead this when a role prompt points here.\n",
         );
 
         let skills = generate_all(defaults).unwrap();
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["builder", "probe-protocol"]);
+        assert_eq!(names, vec!["builder", "reference-notes"]);
 
         let builder = skills.iter().find(|s| s.name == "builder").unwrap();
         assert!(builder.content.contains("name: loom-builder"));
@@ -507,10 +556,10 @@ mod tests {
             .contains("description: \"Implements issues\""));
         assert_eq!(builder.out_path, defaults.join(".agents/skills/loom-builder/SKILL.md"));
 
-        let probe = skills.iter().find(|s| s.name == "probe-protocol").unwrap();
-        assert!(probe
+        let notes = skills.iter().find(|s| s.name == "reference-notes").unwrap();
+        assert!(notes
             .content
-            .contains("description: \"Respond to probes.\""));
+            .contains("description: \"Read this when a role prompt points here.\""));
     }
 
     #[test]
@@ -534,7 +583,9 @@ mod tests {
     /// The committed `defaults/.agents/skills/` copies must equal what the
     /// generator renders from the role docs. When they lag, a fresh install
     /// (which regenerates) looks "edited in place" to the resync local-fix
-    /// guard. Fails on a stale file and on a missing one.
+    /// guard. Fails on a stale file, on a missing one, and on an orphan — a
+    /// committed `loom-<name>/SKILL.md` whose role doc no longer exists
+    /// (#17202).
     #[test]
     fn committed_agent_skills_match_generator_output() {
         let defaults = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -552,11 +603,70 @@ mod tests {
                 Err(_) => problems.push(format!("MISSING: {}", skill.out_path.display())),
             }
         }
+        for orphan in find_orphans(&defaults, &skills).unwrap() {
+            problems.push(format!("ORPHAN:  {}", orphan.display()));
+        }
         assert!(
             problems.is_empty(),
             "committed defaults/.agents/skills are out of sync with defaults/roles:\n{}\n\
-             Regenerate with: loom-daemon generate-agent-skills --defaults defaults",
+             Regenerate with: loom-daemon generate-agent-skills --defaults defaults\n\
+             `git rm` any ORPHAN whose role doc was retired",
             problems.join("\n")
         );
+    }
+
+    /// A `defaults/` tree holding exactly one role (`builder`), rendered to
+    /// the shape [`generate_all`] returns.
+    fn one_generated_skill(defaults: &Path) -> Vec<GeneratedSkill> {
+        write(&defaults.join("roles/builder.md"), "symlink-placeholder");
+        write(
+            &defaults.join(".claude/commands/loom/builder.md"),
+            "# Development Worker\n\nYou are a skilled software engineer.\n",
+        );
+        generate_all(defaults).unwrap()
+    }
+
+    /// #17202: a committed `loom-<name>/SKILL.md` whose role doc was retired
+    /// is an orphan; a directory matching a generated skill is not.
+    #[test]
+    fn find_orphans_reports_a_retired_role_and_spares_the_generated_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = tmp.path();
+        let skills = one_generated_skill(defaults);
+
+        // No `.agents/skills/` tree at all is not an error.
+        assert!(find_orphans(defaults, &skills).unwrap().is_empty());
+
+        write(&skills[0].out_path, &skills[0].content);
+        assert!(find_orphans(defaults, &skills).unwrap().is_empty());
+
+        let gone = defaults.join(".agents/skills/loom-gone/SKILL.md");
+        write(&gone, "a mirror whose role doc was retired");
+        assert_eq!(find_orphans(defaults, &skills).unwrap(), vec![gone]);
+    }
+
+    /// Only the generator's own `loom-<name>/SKILL.md` shape is audited, and
+    /// several orphans come back sorted.
+    #[test]
+    fn find_orphans_ignores_other_shapes_and_sorts_its_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = tmp.path();
+        let skills = one_generated_skill(defaults);
+        write(&skills[0].out_path, &skills[0].content);
+        write(
+            &defaults.join(".agents/skills/consumer-skill/SKILL.md"),
+            "the repo's own skill, not a Loom mirror",
+        );
+        write(
+            &defaults.join(".agents/skills/loom-hollow/reference.md"),
+            "a loom- directory with no SKILL.md",
+        );
+        assert!(find_orphans(defaults, &skills).unwrap().is_empty());
+
+        let zeta = defaults.join(".agents/skills/loom-zeta/SKILL.md");
+        let alpha = defaults.join(".agents/skills/loom-alpha/SKILL.md");
+        write(&zeta, "stale");
+        write(&alpha, "stale");
+        assert_eq!(find_orphans(defaults, &skills).unwrap(), vec![alpha, zeta]);
     }
 }
