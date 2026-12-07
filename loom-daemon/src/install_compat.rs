@@ -86,9 +86,11 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// (#17032). The value covers it; `requires_daemon_covers_the_ratification_handoff`
 /// keeps it there.
 /// The Champion merge-digest prompt calls `merge-pr aged-holds` (#17035).
-/// Its provisional floor is 0.20.106 (`VERSION` + 1, #14985). Releases
-/// 0.20.101 through 0.20.105 were all cut before #17086 merged and lack the
-/// verb.
+/// Its floor is 0.20.107: releases 0.20.101 through 0.20.106 were all cut
+/// before #17086 merged and lack the verb. It was set provisionally to
+/// 0.20.106 (`VERSION` + 1, #14985), but that release was cut before the
+/// merge (#17252). Corrected once the verb was on `main` under `VERSION`
+/// 0.20.107, so every release from 0.20.107 on carries it.
 ///
 /// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
 /// (#16396). Daemon 0.20.93 is the first that reads the prompt and its
@@ -99,7 +101,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.106";
+pub const REQUIRES_DAEMON: &str = "0.20.107";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

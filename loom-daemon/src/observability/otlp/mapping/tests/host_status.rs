@@ -13,6 +13,7 @@ fn record() -> HostStatusRecord {
         filtered: BTreeMap::new(),
         volumes: Vec::new(),
         daemon_rss_bytes: None,
+        cpu_package_energy_joules: None,
     };
     r.raw.insert("cpu_utilisation".into(), 0.25);
     r.filtered.insert("cpu_utilisation".into(), 0.2);
@@ -212,4 +213,122 @@ fn a_record_without_an_rss_reading_exports_no_rss_gauge() {
     let metrics = metrics_of(record());
     let names: Vec<&str> = metrics.iter().map(|m| m.name.as_str()).collect();
     assert!(!names.contains(&"loom.daemon.rss_bytes"), "{names:?}");
+}
+
+// ---- #17238: CPU package energy ----
+
+fn with_energy(record: HostStatusRecord, joules: f64) -> HostStatusRecord {
+    HostStatusRecord {
+        cpu_package_energy_joules: Some(joules),
+        ..record
+    }
+}
+
+/// The `loom.host.cpu_package_energy_joules_total` gauge of a single-host
+/// request: its unit and its data point values in batch order.
+fn energy_gauge(request: &ExportMetricsServiceRequest) -> (String, Vec<f64>) {
+    let [host] = request.resource_metrics.as_slice() else {
+        panic!("one host per request under test: {}", request.resource_metrics.len())
+    };
+    let metric = host.scope_metrics[0]
+        .metrics
+        .iter()
+        .find(|m| m.name == "loom.host.cpu_package_energy_joules_total")
+        .expect("the package energy gauge is exported");
+    let Some(metric::Data::Gauge(g)) = &metric.data else {
+        panic!("a cumulative counter is a gauge here, like the other cumulative host counters")
+    };
+    for point in &g.data_points {
+        assert!(
+            point.attributes.is_empty(),
+            "the series carries no label: one per host, not one per package"
+        );
+        assert_eq!(point.time_unix_nano, nanos(ts()));
+    }
+    let values = g
+        .data_points
+        .iter()
+        .map(|p| match &p.value {
+            Some(number_data_point::Value::AsDouble(v)) => *v,
+            other => panic!("a double joule count expected, got {other:?}"),
+        })
+        .collect();
+    (metric.unit.clone(), values)
+}
+
+fn metric_names(request: &ExportMetricsServiceRequest) -> Vec<&str> {
+    request.resource_metrics[0].scope_metrics[0]
+        .metrics
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect()
+}
+
+#[test]
+fn cpu_package_energy_is_a_cumulative_joule_gauge_under_the_host_identity() {
+    let batch = vec![envelope(
+        "host-energy",
+        TelemetryRecord::HostStatus(with_energy(record(), 40_000.5)),
+    )];
+    let request = build_metrics_request(&batch).expect("host.status is a gauge kind");
+    // One series per host, keyed by the host identity every other host gauge
+    // rides: the packages are summed, not labelled.
+    let resource = request.resource_metrics[0].resource.as_ref();
+    for key in ["host.id", "host.name", "service.instance.id"] {
+        assert_eq!(resource_string(resource, key).as_deref(), Some("host-energy"), "{key}");
+    }
+    let (unit, values) = energy_gauge(&request);
+    assert_eq!(unit, "J");
+    assert_eq!(values, vec![40_000.5]);
+    // Cumulative, so instantaneous: no filtered twin, one series, and the
+    // table signals are intact.
+    let names = metric_names(&request);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("loom.host.cpu_package_energy_joules_total_")),
+        "no `_ewma_` twin: {names:?}"
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| **n == "loom.host.cpu_package_energy_joules_total")
+            .count(),
+        1
+    );
+    for expected in ["system.cpu.utilization", "system.filesystem.usage"] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+}
+
+#[test]
+fn an_unreadable_energy_tick_leaves_a_gap_and_never_a_zero_point() {
+    let batch = vec![
+        envelope("host-energy", TelemetryRecord::HostStatus(with_energy(record(), 40_000.0))),
+        envelope("host-energy", TelemetryRecord::HostStatus(record())),
+        envelope("host-energy", TelemetryRecord::HostStatus(with_energy(record(), 40_075.0))),
+    ];
+    let request = build_metrics_request(&batch).expect("host.status is a gauge kind");
+    // Exactly the two readable ticks, in order: the middle tick has no point
+    // (absent, never zero), so a rate across the gap sees no 40 kJ drop or spike.
+    let (unit, values) = energy_gauge(&request);
+    assert_eq!(unit, "J");
+    assert_eq!(values, vec![40_000.0, 40_075.0]);
+    let cpu = request.resource_metrics[0].scope_metrics[0]
+        .metrics
+        .iter()
+        .find(|m| m.name == "system.cpu.utilization")
+        .expect("the host signals are exported on every record");
+    let Some(metric::Data::Gauge(g)) = &cpu.data else {
+        panic!("gauge expected")
+    };
+    assert_eq!(g.data_points.len(), 3);
+
+    // A value that is not a number is not a reading either.
+    let nan = vec![envelope(
+        "host-energy",
+        TelemetryRecord::HostStatus(with_energy(record(), f64::NAN)),
+    )];
+    let request = build_metrics_request(&nan).expect("host.status is a gauge kind");
+    assert!(!metric_names(&request).contains(&"loom.host.cpu_package_energy_joules_total"));
 }

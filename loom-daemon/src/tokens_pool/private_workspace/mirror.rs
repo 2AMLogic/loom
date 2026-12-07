@@ -158,6 +158,28 @@ impl MirrorStore {
         &self.dir
     }
 
+    /// Test support (#17218): write what a proof once established for this
+    /// repository — the marker and the pinned grant — with no live proof,
+    /// for a test that scripts the prove leg and needs the store a later
+    /// failing refresh leaves behind.
+    #[cfg(test)]
+    pub(super) fn seed_proved(&self, grant: &ReadGrant) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        save(
+            &self.dir.join(MARKER),
+            &Marker {
+                protocol: PROTOCOL.to_owned(),
+                key: self.id.key.clone(),
+            },
+        )?;
+        save(
+            &self.dir.join(GRANT),
+            &PinnedGrant {
+                grant: grant.clone(),
+            },
+        )
+    }
+
     pub(super) fn git_dir(&self) -> PathBuf {
         self.dir.join(GIT_DIR)
     }
@@ -882,12 +904,40 @@ fn plan_one(workspace: &Path, root: &Path, id: &RepoId, account: &str) -> Result
     Ok(())
 }
 
+/// Whether `objects` can be bound to a seat as it stands: a real directory —
+/// never a link, which `docker::create`'s `is_dir()` follows — that borrows
+/// from nothing itself. These are the refusals `repository::borrow_published`
+/// makes of the bind from inside the seat; a store failing them here is not
+/// bound, so that refusal never strands a clone.
+fn bindable_objects_dir(objects: &Path) -> bool {
+    std::fs::symlink_metadata(objects).is_ok_and(|meta| meta.is_dir())
+        && !objects.join("info/alternates").exists()
+}
+
+/// The objects directory a repository whose prove, refresh or attach just
+/// failed can still be bound to (#17218): that of a store this repository
+/// was PROVED for once — it pins a grant, so only its own origin ever
+/// populated it — which still holds a bindable objects directory. Objects
+/// are immutable and a refresh is additive, so the retained set serves every
+/// object a clone already shed into it; only newer objects are missing until
+/// a refresh succeeds. A store never proved, unreadable, or without a usable
+/// objects directory answers `None`, and that repository is not bound.
+fn retained_objects(root: &Path, id: &RepoId) -> Option<PathBuf> {
+    let store = MirrorStore::open(root, id).ok()?;
+    store.pinned_grant().ok()??;
+    let objects = store.objects_dir();
+    bindable_objects_dir(&objects).then_some(objects)
+}
+
 /// The mirror binds a NEW container of this account is created with (#14680):
 /// the slugs of every registered repository whose store could be proved,
-/// refreshed and attached. Any failure skips that repository — its clone
-/// stays fully private — and is never fatal to the session. The returned
-/// [`RefreshCounts`] is what this planning pass really fetched, so a new
-/// seat's registration cost log reports it instead of zero (#16550).
+/// refreshed and attached — plus, when that failed, every repository whose
+/// proved store the host still holds (#17218): its clone may already borrow
+/// through it, and a recreation without the bind would refuse to prepare.
+/// Any other failure skips that repository — its clone stays fully private
+/// — and none is ever fatal to the session. The returned [`RefreshCounts`]
+/// is what this planning pass really fetched, so a new seat's registration
+/// cost log reports it instead of zero (#16550).
 pub(super) fn plan_binds(
     workspace: &Path,
     config: &Config,
@@ -937,12 +987,33 @@ pub(super) fn plan_binds(
                 }
                 binds.push(id.slug.clone());
             }
-            Err(error) => log::warn!(
-                "private session {}: mirror bind for {} not established; that clone stays \
-                 fully private ({error})",
-                config.account,
-                id.key
-            ),
+            // The prove, refresh or attach failed, but a store this
+            // repository was proved for once still holds every object a
+            // clone shed into it (#17218): bound read-only, a seat that
+            // already borrows keeps preparing instead of being refused over
+            // a stale mirror. The seat is not recorded as a borrower — that
+            // admission needs the proof which just failed; the next
+            // successful plan records it.
+            Err(error) => match retained_objects(&root, &id) {
+                Some(objects) => {
+                    log::warn!(
+                        "private session {}: mirror bind for {} kept on the retained store {}; \
+                         re-establishing it failed ({error}), so the store serves the objects it \
+                         already holds and stays stale until a refresh succeeds",
+                        config.account,
+                        id.key,
+                        objects.display()
+                    );
+                    binds.push(id.slug.clone());
+                }
+                None => log::warn!(
+                    "private session {}: mirror bind for {} not established and no proved store \
+                     is retained; that clone stays fully private unless it already borrows, in \
+                     which case preparation is refused until the mirror is restored ({error})",
+                    config.account,
+                    id.key
+                ),
+            },
         }
     }
     (binds, counts)
