@@ -56,6 +56,11 @@ pub enum SpanName {
     /// `loom.usage.missing_reason`, so the gap is countable.
     #[serde(rename = "loom.runtime.usage_missing")]
     RuntimeUsageMissing,
+    /// One OpenCode session's final assistant message in a step (Issue
+    /// #16938): its finish reason and reasoning tokens, one span per session
+    /// the launch named, a late child of the step's `loom.sweep` root.
+    #[serde(rename = "loom.runtime.finish")]
+    RuntimeFinish,
     /// One pool dispatch hold, from arming to clearing (Issue #8931) — its own
     /// root trace.
     #[serde(rename = "loom.pool.hold")]
@@ -186,6 +191,7 @@ impl SpanName {
             Self::DispatchTick => "loom.dispatch.tick",
             Self::RuntimeUsage => "loom.runtime.usage",
             Self::RuntimeUsageMissing => "loom.runtime.usage_missing",
+            Self::RuntimeFinish => "loom.runtime.finish",
             Self::PoolHold => "loom.pool.hold",
             Self::DispatchAdmission => "loom.dispatch.admission",
             Self::DispatchDisposition => "loom.dispatch.disposition",
@@ -352,6 +358,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 || crate::host_loss::KEYS.contains(&key.as_str())
                 || crate::observability::lifecycle::role_runtime::KEYS.contains(&key.as_str())
                 || crate::observability::lifecycle::role_draw::KEYS.contains(&key.as_str())
+                || crate::telemetry::trace::journal::role_session::KEYS.contains(&key.as_str())
                 || crate::role_runner::ratification_lane::KEYS.contains(&key.as_str())
                 // #16859: which key and outcome on a `ratification_lane.key`
                 // span; its repo, PR and head ride the generic keys above.

@@ -27,14 +27,16 @@
 //! tested against a recording fake. The real implementation is
 //! `operator_decision`'s REST `GhForge` (#5047: GraphQL exhausts first).
 
-use crate::telemetry::trace::journal::forge_output::record_labels;
 use std::io::Write;
 
 use super::{
     blockers, parse, render, render_park, transient_delay_secs, BlockerRef, ParkRecord, Transient,
     TRANSIENT_CHAIN_RESET_SECS,
 };
-use crate::operator_decision::cli::{Forge as DecisionForge, GhForge, IssueState};
+use crate::operator_decision::cli::{
+    apply_in_steps, AppliedEdit, Edit, EditError, EditStep, Forge as DecisionForge, GhForge,
+    IssueState, StepWrite,
+};
 
 /// The label this command exists to apply.
 pub const BLOCKED_LABEL: &str = "loom:blocked";
@@ -59,9 +61,26 @@ pub trait ParkForge {
     fn set_body(&mut self, number: u64, body: &str) -> Result<(), String>;
     fn add_labels(&mut self, number: u64, labels: &[String]) -> Result<(), String>;
     fn remove_label(&mut self, number: u64, label: &str) -> Result<(), String>;
+    /// Apply `edit` in contract order — the body, then the label adds, then
+    /// the label removals. The default is the step-by-step route over the
+    /// three writes above; [`GhForge`] adds the fleet route.
+    fn apply_edit(&mut self, number: u64, edit: &Edit) -> Result<AppliedEdit, EditError> {
+        apply_in_steps(
+            |write| match write {
+                StepWrite::Body(body) => self.set_body(number, body),
+                StepWrite::Add(labels) => self.add_labels(number, labels),
+                StepWrite::Remove(label) => self.remove_label(number, label),
+            },
+            number,
+            edit,
+        )
+    }
 }
 
 impl ParkForge for GhForge {
+    fn apply_edit(&mut self, number: u64, edit: &Edit) -> Result<AppliedEdit, EditError> {
+        self.edit(number, edit)
+    }
     fn view(&mut self, number: u64) -> Result<IssueState, String> {
         DecisionForge::view(self, number)
     }
@@ -427,11 +446,14 @@ pub fn retract(
         return exit::OK;
     }
 
-    if let Some(b) = &new_body {
-        if let Err(e) = forge.set_body(n, b) {
-            let _ = writeln!(err, "park-record retract: body write to #{n} failed: {e}");
-            return exit::FORGE;
-        }
+    let edit = Edit {
+        body: new_body,
+        add: Vec::new(),
+        remove: Vec::new(),
+    };
+    if let Err(f) = forge.apply_edit(n, &edit) {
+        let _ = writeln!(err, "park-record retract: body write to #{n} failed: {}", f.message());
+        return exit::FORGE;
     }
     let _ = writeln!(out, "APPLIED=true");
     report(out);
@@ -515,57 +537,99 @@ pub fn apply(
     }
     let body_changed = new_body.is_some();
 
-    let report = |out: &mut dyn Write| {
+    let report = |out: &mut dyn Write, applied: &AppliedEdit| {
         let _ = writeln!(out, "NUMBER={n}");
-        let _ = writeln!(out, "BODY_CHANGED={body_changed}");
-        let _ = writeln!(out, "LABELS_ADD={}", add.join(","));
-        let _ = writeln!(out, "LABELS_REMOVE={}", remove.join(","));
+        let _ = writeln!(out, "BODY_CHANGED={}", applied.body_changed);
+        let _ = writeln!(out, "LABELS_ADD={}", applied.labels_added.join(","));
+        let _ = writeln!(out, "LABELS_REMOVE={}", applied.labels_removed.join(","));
     };
 
     if req.dry_run {
         let _ = writeln!(out, "DRY_RUN=true");
-        report(out);
+        report(
+            out,
+            &AppliedEdit {
+                body_changed,
+                labels_added: add.clone(),
+                labels_removed: remove.clone(),
+            },
+        );
         if let Some(b) = &new_body {
             let _ = writeln!(out, "BODY<<EOF\n{b}EOF");
         }
         return exit::OK;
     }
 
-    if let Some(b) = &new_body {
-        if let Err(e) = forge.set_body(n, b) {
-            let _ = writeln!(
-                err,
-                "park-record apply: body write to #{n} failed, no label applied: {e}"
-            );
+    let edit = Edit {
+        body: new_body,
+        add,
+        remove,
+    };
+    // #12665: the hold transition, only when the label was not already on.
+    let hold = !edit.add.is_empty();
+    let applied = match forge.apply_edit(n, &edit) {
+        Ok(applied) => {
+            if hold {
+                journal_hold_add(req, true);
+            }
+            applied
+        }
+        Err(f) => {
+            // The label write's outcome for the same journal: landed before a
+            // later step failed, attempted and failed, or never reached.
+            if hold {
+                match &f {
+                    EditError::Step {
+                        step: EditStep::Body,
+                        ..
+                    } => {}
+                    EditError::Step {
+                        step: EditStep::RemoveLabel(_),
+                        ..
+                    } => journal_hold_add(req, true),
+                    EditError::Step {
+                        step: EditStep::AddLabels,
+                        ..
+                    }
+                    | EditError::Scoped(_) => journal_hold_add(req, false),
+                }
+            }
+            let _ = writeln!(err, "{}", park_write_failure(n, f));
             return exit::FORGE;
         }
-    }
-    if !add.is_empty() {
-        let added = forge.add_labels(n, &add);
-        // #12665: the hold transition, only when the label was not already on.
-        journal_hold_add(req, added.is_ok());
-        if let Err(e) = added {
-            let _ = writeln!(
-                err,
-                "park-record apply: labeling #{n} failed: {e}\n\
+    };
+    let _ = writeln!(out, "APPLIED=true");
+    report(out, &applied);
+    exit::OK
+}
+
+/// The stderr report of a park write that did not complete: the step that
+/// failed on the step-by-step route, or the scoped fleet operation's reason.
+fn park_write_failure(n: u64, failure: EditError) -> String {
+    match failure {
+        EditError::Step {
+            step: EditStep::Body,
+            message,
+        } => format!("park-record apply: body write to #{n} failed, no label applied: {message}"),
+        EditError::Step {
+            step: EditStep::AddLabels,
+            message,
+        } => {
+            format!(
+                "park-record apply: labeling #{n} failed: {message}\n\
                  park-record apply: the park record is in the body but the hold label is not on \
                  the issue; if the label is missing on the forge, run \
                  ./.loom/scripts/sync-labels.sh --check (then without --check) and re-apply"
-            );
-            return exit::FORGE;
+            )
         }
-        record_labels(n, add.clone(), vec![]);
-    }
-    for l in &remove {
-        if let Err(e) = forge.remove_label(n, l) {
-            let _ = writeln!(err, "park-record apply: removing {l} from #{n} failed: {e}");
-            return exit::FORGE;
+        EditError::Step {
+            step: EditStep::RemoveLabel(label),
+            message,
+        } => format!("park-record apply: removing {label} from #{n} failed: {message}"),
+        EditError::Scoped(message) => {
+            format!("park-record apply: the fleet write to #{n} failed: {message}")
         }
-        record_labels(n, vec![], vec![l.clone()]);
     }
-    let _ = writeln!(out, "APPLIED=true");
-    report(out);
-    exit::OK
 }
 
 /// The `hold.transition` reason code for a Champion park's `--reason`.

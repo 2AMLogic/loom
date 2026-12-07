@@ -347,6 +347,7 @@ pub mod observability;
 /// `VACUUM INTO` an archive, verify it, and replace the live file only in a
 /// moment no process holds it. Rides the scheduled `worktree_reaper` tick.
 pub mod opencode_db_rotation;
+pub mod opencode_finish;
 pub mod opencode_usage;
 pub mod operator_decision;
 pub mod operator_stop;
@@ -364,6 +365,7 @@ pub mod points_marker;
 pub mod pr_latency;
 // #11931: a terminated role run's PR leases are released on its behalf.
 pub mod agent_scopes;
+pub mod codex_session_reaper;
 pub mod pr_lease_reap;
 pub mod pr_planning;
 pub mod preflight;

@@ -201,6 +201,14 @@ impl OperatorDecisionCli {
             }
         )
     }
+
+    /// Whether this invocation edits an existing issue's marker record — the
+    /// one write the fleet route carries through the scoped broker (#14464).
+    /// A preview, a nested filing and a resolution are not it.
+    #[must_use]
+    pub fn edits_marker(&self) -> bool {
+        self.command.edits_marker()
+    }
 }
 
 /// Run the operator-decision action through the one shared handler.
@@ -208,7 +216,7 @@ impl OperatorDecisionCli {
 /// # Errors
 /// Whatever the handler returns; it exits the process with its own code.
 pub fn handle_operator_decision_command(cli: OperatorDecisionCli) -> Result<()> {
-    let writer = WorkflowWriter::for_tools(cli.reaches_forge())?;
+    let writer = WorkflowWriter::for_tools(cli.reaches_forge(), cli.edits_marker())?;
     cli.command.run(writer)
 }
 
@@ -240,6 +248,16 @@ impl OperatorDecisionCommand {
                         || confirmation.is_some()
                         || *attended_session
                         || crate::operator_decision::resolve::require_attended().is_ok())
+            }
+        }
+    }
+
+    /// See [`OperatorDecisionCli::edits_marker`].
+    pub(crate) fn edits_marker(&self) -> bool {
+        match self {
+            OperatorDecisionCommand::Apply { new, dry_run, .. } => !new && !dry_run,
+            OperatorDecisionCommand::Validate { .. } | OperatorDecisionCommand::Resolve { .. } => {
+                false
             }
         }
     }
@@ -490,6 +508,7 @@ fn run_resolve_batch(
     let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
         Box::new(
             writer
+                .clone()
                 .forge(root.clone(), Some(repo.to_string()))
                 .with_call_site("operator_decision.resolve"),
         )
@@ -529,7 +548,7 @@ fn run_prepare(
         }
     };
     let root = default_repo_root();
-    let repo = match writer.forge(root.clone(), repo).repo() {
+    let repo = match writer.clone().forge(root.clone(), repo).repo() {
         Ok(r) => r.to_ascii_lowercase(),
         Err(e) => {
             let _ = writeln!(err, "operator-decision: could not determine the repository: {e}");
@@ -610,6 +629,7 @@ fn run_prepare_items(
     let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
         Box::new(
             writer
+                .clone()
                 .forge(root.to_path_buf(), Some(repo.to_string()))
                 .with_call_site("operator_decision.resolve"),
         )
@@ -679,6 +699,7 @@ fn run_resolve_attested(
     let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
         Box::new(
             writer
+                .clone()
                 .forge(root.clone(), Some(repo.to_string()))
                 .with_call_site("operator_decision.resolve"),
         )
@@ -748,7 +769,11 @@ fn run_resolve_session(
             option,
             repo,
         } => {
-            let repo = match writer.forge(root.clone(), repo.map(str::to_string)).repo() {
+            let repo = match writer
+                .clone()
+                .forge(root.clone(), repo.map(str::to_string))
+                .repo()
+            {
                 Ok(r) => r.to_ascii_lowercase(),
                 Err(e) => {
                     let _ =
@@ -783,6 +808,7 @@ fn run_resolve_session(
     let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
         Box::new(
             writer
+                .clone()
                 .forge(root.clone(), Some(repo.to_string()))
                 .with_call_site("operator_decision.resolve"),
         )
