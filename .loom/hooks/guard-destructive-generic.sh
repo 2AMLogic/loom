@@ -3796,6 +3796,244 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 '
 
 # =============================================================================
+# LEADING REDIRECTION PREFIX BEFORE THE COMMAND WORD (#17168) -- redir_cmd_offset()
+# / redir_word_end() / redir_fd_word() / seg_tail_redir_op() / seg_has_cmdword()
+#
+# bash lets redirections precede the command word of a simple command, in any
+# order and intermixed with its assignment words:
+#
+#     2>/dev/null tee "$MAIN/evil.sh"
+#     >/dev/null 2>&1 git -C "$MAIN" reset --hard HEAD
+#
+# extract_write_targets() and parse_force_ops() found the command word in
+# toks[1] after stripping the declaration keyword and the assignment words
+# only, so `2>/dev/null` itself sat in the command-word slot: no write idiom
+# (tee / sed -i / cp / mv / mkdir) was classified and no force op was
+# dispatched. Measured from a `.loom-managed` worktree with the suites' own
+# linked-worktree fixture (make_wt_repo_linked), target = the main checkout:
+# all eight rows of the issue ALLOWED while their bare twins DENIED / ASKED,
+# and bash 5.2.21 really ran every one of them. A worktree-write-confinement
+# bypass (#4178 class) and a force-op ASK bypass, each one extra token away
+# from an ordinary command.
+#
+# This is the redirection analogue of that assignment-word strip
+# (match_assignword() / next_assignword_len()). It is strictly POSITIONAL: an
+# operator consumes exactly ONE operand word, delimited the way bash delimits a
+# word, and the operand is never expanded, resolved or judged here. What the
+# operand NAMES stays the business of the scans that always handled it -- the
+# write scan still emits it through emit_redirs() -- so an operand no scan can
+# resolve keeps failing closed exactly as before, on its own.
+#
+# DIRECTION: the command-word slot can only move FORWARD past tokens that were
+# never a command word, so a scan either finds an idiom it had been missing (a
+# new deny / ask) or finds nothing, exactly as before. Nothing here can turn a
+# deny or an ask into an allow.
+#
+# Deliberately NOT modelled here:
+#   * the cwd trackers. Both scans keep classifying the RAW segment for cd, so
+#     a cd behind a leading redirection stays untracked (#16912, #16942) and so
+#     does a cd that follows a cut dup redirection (#17139). Folding the prefix
+#     into those trackers belongs to each of those issues.
+#   * a dup redirection as ONE unit. qsplit() cuts at the `&` of `2>&1`, so the
+#     operator ends the PREVIOUS segment and its operand STARTS this one:
+#     `>/dev/null 2>&1 tee f` arrives as `>/dev/null 2>` + `1 tee f`.
+#     seg_tail_redir_op() recognises that cut; the two call sites decide what
+#     follows the operand.
+#   * a process substitution as the operand (`> >(tee f)`, `< <(cmd)`): the
+#     walk stops in front of it and the segment keeps its previous reading
+#     (the write scan already judges a `>(tee ...)` operand wherever it sits).
+#   * a launcher or reserved word other than `sudo` behind the prefix
+#     (#16848). `sudo` is skipped because both callers already strip a leading
+#     one, and it may equally sit behind a redirection.
+#
+# Shared as a single awk source string (the _QSPLIT_AWK pattern) so the two
+# consumers cannot drift. It needs skip_assign_words() (_CDWORD_AWK).
+#
+# Per-character access is by split(s, C, "") arrays, never substr(s, i, 1)
+# (#16267), and the common case -- a segment that does not start with a
+# redirection -- is answered by one anchored regex, without that split.
+#
+# NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
+# =============================================================================
+_REDIRWORD_AWK='
+# redir_word_end(s, i, n, C) -- index just past the shell word that starts at
+# byte i of s (C is split(s, C, ""), n is length(s)); n + 1 when the word runs
+# to the end of s, an unterminated construct included. The walk
+# skip_assign_words() applies to an assignment value: quotes, backslash
+# escapes, $(..), ${..} and backticks delimit the word the way bash does, so a
+# space inside any of them does not end it.
+function redir_word_end(s, i, n, C,   c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    lvl = 0
+    split("", qs)
+    split("", par)
+    split("", kind)
+    qs[0] = ""
+    while (i <= n) {
+        c = C[i]
+        nx = (i < n) ? C[i + 1] : ""
+        q = qs[lvl]
+        if (lvl == 0 && q == "" && (c == " " || c == "\t")) break
+        if (q == SQ) { if (c == SQ) qs[lvl] = ""; i++; continue }
+        if (c == "\\") { i += 2; continue }
+        if (c == BQ && lvl > 0 && kind[lvl] == "B") { lvl--; i++; continue }
+        if (q == DQ) {
+            if (c == DQ) { qs[lvl] = ""; i++; continue }
+        } else {
+            if (c == SQ) { qs[lvl] = SQ; i++; continue }
+            if (c == DQ) { qs[lvl] = DQ; i++; continue }
+            if (lvl > 0 && kind[lvl] == "P") {
+                if (c == "(") { par[lvl]++; i++; continue }
+                if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
+            }
+            if (lvl > 0 && kind[lvl] == "C") {
+                if (c == "{") { par[lvl]++; i++; continue }
+                if (c == "}") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
+            }
+        }
+        if (c == "$" && (nx == "(" || nx == "{")) {
+            lvl++
+            qs[lvl] = ""
+            par[lvl] = 0
+            kind[lvl] = (nx == "(") ? "P" : "C"
+            i += 2
+            continue
+        }
+        if (c == BQ) {
+            lvl++
+            qs[lvl] = ""
+            par[lvl] = 0
+            kind[lvl] = "B"
+            i++
+            continue
+        }
+        i++
+    }
+    if (i > n + 1) i = n + 1
+    return i
+}
+# redir_cmd_offset(s, skipped) -- byte offset in s of the first word that is
+# not a leading redirection (an operator and its ONE operand word), or
+# length(s) + 1 when nothing follows them. `skipped` is 1 when a redirection
+# of the same command was consumed already, by an earlier round of this walk
+# or by the caller for a cut dup redirection; only then may the word `sudo` be
+# skipped too. Without a redirection at the first word the answer is that
+# word: one anchored regex and no per-character walk, so a segment that does
+# not start with a redirection is read exactly as before this existed.
+#
+# Operators recognised, each bare (operand = next word) or attached: > >> <<
+# <<- <<< <> &> &>> and the fd-prefixed spellings (2>/dev/null, {var}>file).
+# NOT recognised -- the walk stops in front of it and the segment keeps its
+# previous reading: an operand that starts with & < > ( (a dup redirection, a
+# process substitution, another operator).
+function redir_cmd_offset(s, skipped,   n, C, i, j, c) {
+    match(s, /^[ \t]*/)
+    i = RLENGTH + 1
+    if (!skipped && s !~ /^[ \t]*(&>|([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?[<>])/) return i
+    n = split(s, C, "")
+    while (1) {
+        while (i <= n && (C[i] == " " || C[i] == "\t")) i++
+        if (i > n) return n + 1
+        if (skipped && substr(s, i, 4) == "sudo" && (i + 4 > n || C[i + 4] == " " || C[i + 4] == "\t")) { i += 4; continue }
+        j = i
+        if (C[j] == "&") {
+            j++
+            if (j > n || C[j] != ">") return i
+        } else {
+            if (C[j] == "{") {
+                j++
+                while (j <= n && C[j] != "}") j++
+                if (j > n) return i
+                j++
+            } else {
+                while (j <= n && C[j] ~ /^[0-9]$/) j++
+            }
+            if (j > n) return i
+            if (C[j] != "<" && C[j] != ">") return i
+        }
+        c = C[j]
+        j++
+        if (c == "<" && j <= n && C[j] == ">") j++
+        else if (j <= n && C[j] == c) {
+            j++
+            if (c == "<") {
+                if (j <= n && C[j] == c) j++
+                else if (j <= n && C[j] == "-") j++
+            }
+        }
+        while (j <= n && (C[j] == " " || C[j] == "\t")) j++
+        if (j > n) return n + 1
+        if (C[j] == "&" || C[j] == "<" || C[j] == ">" || C[j] == "(") return i
+        skipped = 1
+        i = redir_word_end(s, j, n, C)
+    }
+}
+# redir_fd_word(w) -- whether the word w, quote-stripped, can be the operand
+# of a dup redirection: a file-descriptor number, `-`, a {varname}, or
+# anything that might expand to one ($, a backtick, a quote). Any other word
+# bash rejects outright as an ambiguous redirect, so nothing runs and the
+# segment is left unstripped, as before.
+function redir_fd_word(w) {
+    gsub(/[\042\047]/, "", w)
+    if (w == "-" || w ~ /^[0-9]+$/) return 1
+    if (w ~ /^\{[A-Za-z_][A-Za-z0-9_]*\}$/) return 1
+    return (index(w, "$") > 0 || index(w, sprintf("%c", 96)) > 0)
+}
+# seg_tail_redir_op(p) -- 1 when segment p ends with a redirection OPERATOR
+# whose operand qsplit() cut off at the `&` of a dup redirection: an unquoted,
+# unescaped `>` or `<` is its last byte. bash has no valid command in which
+# such a segment is followed by the background `&` -- a redirection operator
+# is always followed by its word -- so the FIRST word of the next segment is
+# that operand.
+#
+# The quote state is walked from the start of p, so the callers ask this only
+# when p begins OUTSIDE a quoted span (not a continuation segment): there the
+# walk is exact. qsplit() never cuts an inert quoted span, so a segment that
+# begins inside one and still ends in a cut is the interior of a live
+# substitution, a context these scans already read as code and this rule
+# leaves alone.
+function seg_tail_redir_op(p,   n, C, i, q, bs, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = split(p, C, "")
+    while (n > 0 && (C[n] == " " || C[n] == "\t")) n--
+    if (n == 0) return 0
+    if (C[n] != ">" && C[n] != "<") return 0
+    bs = 0
+    for (i = n - 1; i >= 1 && C[i] == "\\"; i--) bs++
+    if (bs % 2 == 1) return 0
+    # Quote state at that last byte. Inside single quotes a backslash escapes
+    # nothing, inside double quotes it escapes the next byte only.
+    q = ""
+    for (i = 1; i < n; i++) {
+        if (q == SQ) { if (C[i] == SQ) q = ""; continue }
+        if (q == DQ) {
+            if (C[i] == "\\") { i++; continue }
+            if (C[i] == DQ) q = ""
+            continue
+        }
+        if (C[i] == "\\") { i++; continue }
+        if (C[i] == SQ || C[i] == DQ) q = C[i]
+    }
+    return (q == "")
+}
+# seg_has_cmdword(p) -- whether a command word precedes the operator
+# seg_tail_redir_op() found at the end of segment p, after the head strips the
+# per-segment loops apply (whitespace, sudo) and the leading assignment words.
+# When nothing is left, the cut operand opens a command that has not started
+# yet, which therefore starts in the NEXT segment.
+function seg_has_cmdword(p,   rest) {
+    sub(/^[ \t]+/, "", p)
+    sub(/^sudo[ \t]+/, "", p)
+    sub(/^[ \t]+/, "", p)
+    rest = substr(p, skip_assign_words(p))
+    return redir_cmd_offset(rest, 0) <= length(rest)
+}
+'
+
+# =============================================================================
 # HEREDOC-BODY MASKING (#5000)
 #
 # extract_write_targets() (below) is fed the RAW, un-redacted value of a
@@ -5847,7 +6085,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
 parse_force_ops() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK""$_REDIRWORD_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -6099,6 +6337,84 @@ parse_force_ops() {
         if (l == 0) l = match_assignword(seg)
         return l
     }
+    # #17168: the per-segment assignment scan, as a function -- consume every
+    # leading `NAME=value` word of `seg` into varmap exactly as the loop it
+    # replaces did, and return the remainder, which starts at the first word
+    # that is not an assignment. It is a function because the same scan has
+    # to run a second time further down the per-segment loop: an assignment
+    # word may sit BEHIND a leading redirection (`2>/dev/null X=1 git ...`),
+    # since bash lets the two interleave in any order before the command word.
+    function consume_assignments(seg,   alen, assignword, pwdeq, pwdname, pwdval, catfile, cdpwdpath, cdpwdresolved) {
+        while ((alen = next_assignword_len(seg)) > 0) {
+            assignword = substr(seg, 1, alen)
+            seg = substr(seg, alen + 1)
+            sub(/[ \t]+$/, "", assignword)
+            # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
+            # NAME="`pwd`" -- trust curcwd instead of letting
+            # record_assign() store the un-evaluable substitution text
+            # (see the header comment above for the full rationale and
+            # the narrow scope: pwd only, never for a single-quoted
+            # literal). curcwd is ALWAYS correct here whether or not a
+            # same-command `cd` actually ran: it is seeded from startcwd
+            # (the hook'"'"'s own already-trusted invocation cwd, #9885) and
+            # only ever advanced by a real `cd` segment in the per-segment
+            # loop, so
+            # a bare, argument-less `pwd` evaluated before any such `cd`
+            # is -- by definition, not a guess -- startcwd itself; no
+            # cd_proven gate is needed (unlike #7532'"'"'s cat-file carve-out
+            # below, which trusts separately-written file CONTENT rather
+            # than curcwd itself, and so keeps requiring a proven `cd`).
+            pwdeq = index(assignword, "=")
+            pwdname = substr(assignword, 1, pwdeq - 1)
+            pwdval = substr(assignword, pwdeq + 1)
+            if (curcwd != "" && (pwdval == "$(pwd)" || pwdval == "\"$(pwd)\"" || pwdval == "`pwd`" || pwdval == "\"`pwd`\"")) {
+                varmap[pwdname] = curcwd
+            } else if (cd_proven && curcwd != "" && (catfile = extract_cat_file(pwdval)) != "" && catfile ~ /^\// && read_cwd_capture_file(catfile) == curcwd) {
+                # #7532: NAME=$(cat <file>) / NAME=`cat <file>` -- <file>
+                # is read off disk RIGHT NOW and its (first-line) content
+                # compared verbatim against the same-command proven
+                # curcwd; only an EXACT match resolves varmap[NAME] =
+                # curcwd, see the header comment above parse_force_ops()
+                # for the full rationale and narrow scope.
+                varmap[pwdname] = curcwd
+            } else if ((cdpwdpath = extract_realpath_path(pwdval)) != "") {
+                # #9312: NAME=$(realpath <literal-path>) -- SELF-CONTAINED
+                # cwd capture (no internal shell separator, so qsplit()
+                # never splits it -- unlike the `cd <path> && pwd` shape
+                # just below), no cd_proven gate needed (see the header
+                # comment above parse_force_ops() for the full rationale).
+                # Resolve the extracted literal against curcwd exactly
+                # like a literal `cd <literal-path>` argument does a few
+                # hundred lines below; an unresolvable join (relative
+                # literal, no curcwd yet) falls through to record_assign()
+                # unresolved, same fail-toward-asking default as
+                # everywhere else in this scan.
+                cdpwdresolved = resolve_cdpwd_literal(cdpwdpath, curcwd, home)
+                if (cdpwdresolved != "") {
+                    varmap[pwdname] = cdpwdresolved
+                } else {
+                    record_assign(assignword)
+                }
+            } else if ((cdpwdpath = extract_cdpwd_open(pwdval)) != "") {
+                # #9312: NAME=$(cd <literal-path> && pwd) / `` `cd
+                # <literal-path> && pwd` `` -- this is the OPEN half only
+                # (qsplit() has already split this segment right before
+                # the live `&&`, see extract_cdpwd_open()'"'"'s header
+                # comment); do not resolve yet -- thread it to the very
+                # next segment via pending_cdpwd_name/pending_cdpwd_path,
+                # where the matching `pwd)`/`` pwd` `` close (checked at
+                # the top of this per-segment loop, above) actually
+                # resolves it into varmap. If that close never arrives
+                # (any other shape), the pending capture is simply
+                # abandoned there -- fail closed, never guessed.
+                pending_cdpwd_name = pwdname
+                pending_cdpwd_path = cdpwdpath
+            } else {
+                record_assign(assignword)
+            }
+        }
+        return seg
+    }
     BEGIN { SEP = sprintf("%c", 31); curcwd = startcwd; cd_proven = 0; pending_cdpwd_name = ""; UNK = unknown_cwd() }
                                        # SEP is non-whitespace so bash read
                                        # does not trim an empty cpath.
@@ -6187,76 +6503,8 @@ parse_force_ops() {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = next_assignword_len(seg)) > 0) {
-                assignword = substr(seg, 1, _alen)
-                seg = substr(seg, _alen + 1)
-                sub(/[ \t]+$/, "", assignword)
-                # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
-                # NAME="`pwd`" -- trust curcwd instead of letting
-                # record_assign() store the un-evaluable substitution text
-                # (see the header comment above for the full rationale and
-                # the narrow scope: pwd only, never for a single-quoted
-                # literal). curcwd is ALWAYS correct here whether or not a
-                # same-command `cd` actually ran: it is seeded from startcwd
-                # (the hook'"'"'s own already-trusted invocation cwd, #9885) and
-                # only ever advanced by a real `cd` segment in THIS loop, so
-                # a bare, argument-less `pwd` evaluated before any such `cd`
-                # is -- by definition, not a guess -- startcwd itself; no
-                # cd_proven gate is needed (unlike #7532'"'"'s cat-file carve-out
-                # below, which trusts separately-written file CONTENT rather
-                # than curcwd itself, and so keeps requiring a proven `cd`).
-                pwdeq = index(assignword, "=")
-                pwdname = substr(assignword, 1, pwdeq - 1)
-                pwdval = substr(assignword, pwdeq + 1)
-                if (curcwd != "" && (pwdval == "$(pwd)" || pwdval == "\"$(pwd)\"" || pwdval == "`pwd`" || pwdval == "\"`pwd`\"")) {
-                    varmap[pwdname] = curcwd
-                } else if (cd_proven && curcwd != "" && (catfile = extract_cat_file(pwdval)) != "" && catfile ~ /^\// && read_cwd_capture_file(catfile) == curcwd) {
-                    # #7532: NAME=$(cat <file>) / NAME=`cat <file>` -- <file>
-                    # is read off disk RIGHT NOW and its (first-line) content
-                    # compared verbatim against the same-command proven
-                    # curcwd; only an EXACT match resolves varmap[NAME] =
-                    # curcwd, see the header comment above parse_force_ops()
-                    # for the full rationale and narrow scope.
-                    varmap[pwdname] = curcwd
-                } else if ((cdpwdpath = extract_realpath_path(pwdval)) != "") {
-                    # #9312: NAME=$(realpath <literal-path>) -- SELF-CONTAINED
-                    # cwd capture (no internal shell separator, so qsplit()
-                    # never splits it -- unlike the `cd <path> && pwd` shape
-                    # just below), no cd_proven gate needed (see the header
-                    # comment above parse_force_ops() for the full rationale).
-                    # Resolve the extracted literal against curcwd exactly
-                    # like a literal `cd <literal-path>` argument does a few
-                    # hundred lines below; an unresolvable join (relative
-                    # literal, no curcwd yet) falls through to record_assign()
-                    # unresolved, same fail-toward-asking default as
-                    # everywhere else in this scan.
-                    cdpwdresolved = resolve_cdpwd_literal(cdpwdpath, curcwd, home)
-                    if (cdpwdresolved != "") {
-                        varmap[pwdname] = cdpwdresolved
-                    } else {
-                        record_assign(assignword)
-                    }
-                } else if ((cdpwdpath = extract_cdpwd_open(pwdval)) != "") {
-                    # #9312: NAME=$(cd <literal-path> && pwd) / `` `cd
-                    # <literal-path> && pwd` `` -- this is the OPEN half only
-                    # (qsplit() has already split this segment right before
-                    # the live `&&`, see extract_cdpwd_open()'"'"'s header
-                    # comment); do not resolve yet -- thread it to the very
-                    # next segment via pending_cdpwd_name/pending_cdpwd_path,
-                    # where the matching `pwd)`/`` pwd` `` close (checked at
-                    # the top of this per-segment loop, above) actually
-                    # resolves it into varmap. If that close never arrives
-                    # (any other shape), the pending capture is simply
-                    # abandoned there -- fail closed, never guessed.
-                    pending_cdpwd_name = pwdname
-                    pending_cdpwd_path = cdpwdpath
-                } else {
-                    record_assign(assignword)
-                }
-            }
+            seg = consume_assignments(seg)
             if (seg == "") continue
-            m = split(seg, toks, /[ \t]+/)
-            if (m == 0) continue
             # Thread a `cd <dir>` prefix through LATER segments of this same
             # compound command (mirrors extract_write_targets, #4933/#4881).
             # `cd -` and a bare `cd` are left unresolved (matches the same
@@ -6274,7 +6522,14 @@ parse_force_ops() {
             # group or conditional) makes the cwd UNKNOWN, which the caller
             # turns into an ask instead of judging a stale cwd.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(mask_ws(seg))
-            if (cdk == "unknown") { curcwd = UNK; continue }
+            # An unresolvable command word makes the cwd UNKNOWN but does not
+            # skip the segment: the word it was read from may be a leading
+            # REDIRECTION the recognizer cannot resolve either (`{o}>/dev/null
+            # git ...` -- its `{` is a brace character to cmdword_static()),
+            # and the git dispatch below has a command-word test of its own
+            # (#17168). Without a redirection prefix the dispatch reads the
+            # very word that was flagged, and skips the segment as before.
+            if (cdk == "unknown") curcwd = UNK
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
                 if (cdtok != "" && cdtok != "-") {
@@ -6296,6 +6551,45 @@ parse_force_ops() {
                 }
                 continue
             }
+            # LEADING REDIRECTION PREFIX BEFORE THE COMMAND WORD (#17168; the
+            # shared _REDIRWORD_AWK helpers). bash lets redirections precede
+            # the command word, so `2>/dev/null git -C <main> reset --hard
+            # HEAD` reached this dispatch with `2>/dev/null` in toks[1] and
+            # was never a force op. The prefix is skipped HERE, for the git
+            # dispatch only: the assignment scan and the cd tracker above
+            # have already read the segment unstripped, so a cd behind a
+            # leading redirection, or behind a cut dup redirection, stays
+            # exactly as untracked as before (#16912, #17139).
+            #
+            # A dup redirection arrives cut in two, because qsplit() splits at
+            # the `&` of `2>&1`: the previous segment ends with the bare
+            # operator and THIS segment starts with its operand. When that
+            # command has already started (`echo x 2>&1 git ...`), what
+            # follows the operand is ARGUMENTS -- nothing here is a command,
+            # so the segment is skipped. Otherwise the operand is dropped and
+            # the command, if any, starts right after it.
+            _rsk = 0
+            if (i > 1 && !contseg[i - 1] && qsplit_op[i - 1] == "&" && seg_tail_redir_op(segs[i - 1])) {
+                _rn = split(seg, _rC, "")
+                _rwe = redir_word_end(seg, 1, _rn, _rC)
+                if (redir_fd_word(substr(seg, 1, _rwe - 1))) {
+                    if (seg_has_cmdword(segs[i - 1])) continue
+                    seg = substr(seg, _rwe)
+                    sub(/^[ \t]+/, "", seg)
+                    _rsk = 1
+                }
+            }
+            while (seg != "") {
+                seg = consume_assignments(seg)
+                _rro = redir_cmd_offset(seg, _rsk)
+                if (_rro > length(seg)) { seg = ""; break }
+                if (_rro <= 1) break
+                seg = substr(seg, _rro)
+                _rsk = 1
+            }
+            if (seg == "") continue
+            m = split(seg, toks, /[ \t]+/)
+            if (m == 0) continue
             if (toks[1] != "git") continue
             # Walk global options between `git` and the subcommand.
             cpath = ""
@@ -11774,6 +12068,17 @@ rm_scope_literal_same_command_resolve() {
 # operand as the destination, so a trailing `cp src <main>/f > /dev/null` had
 # `/dev/null` judged in place of the real destination and the copy was ALLOWED.
 #
+# LEADING REDIRECTION PREFIX (#17168). bash lets redirections precede the
+# command word, so the command word of the four idiom scans is toks[cw], not
+# toks[1]: cw is computed by the shared _REDIRWORD_AWK helpers, which skip
+# every redirection (operator + its ONE operand word) ahead of the command,
+# along with an assignment word or `sudo` sitting among them. `2>/dev/null
+# tee <main>/evil.sh` therefore scans as `tee <main>/evil.sh`. The skip is
+# positional -- an operand is never expanded or resolved by it -- and confined
+# to the idiom scans: toks[] is not re-based, so the `>`/`>>`/`<>` scan still
+# walks the prefix's own target; and the cwd tracker keeps reading the raw
+# segment (a cd behind a prefix stays #16912's). See the scan site.
+#
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
 # relative target against the worktree, not the hook's cwd) — global awk
@@ -11934,7 +12239,7 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_REDIRWORD_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12660,8 +12965,70 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (rw == 1 && j + 1 <= m && toks[j+1] != "") numfd_redir[j+1] = 1
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
+            # LEADING REDIRECTION PREFIX BEFORE THE COMMAND WORD (#17168; the
+            # shared _REDIRWORD_AWK helpers). bash lets redirections precede
+            # the command word, so `2>/dev/null tee <main>/evil.sh` reached the
+            # idiom scans below with `2>/dev/null` in toks[1]: no idiom, no
+            # target, ALLOW. cw is the index of the real command word -- 1
+            # unless the segment opens with redirections -- and the four idiom
+            # scans below read toks[cw] and start their operands at cw + 1.
+            # toks[] itself is NOT re-based: emit_redirs() still walks every
+            # token, so the prefix own output target (`> <main>/evil.sh tee
+            # f`) keeps being judged, exactly as before.
+            #
+            # Skipped for the idiom scans ONLY. The cwd tracker above (cdk)
+            # and the popd / pushd arms keep reading the RAW segment, so a cd
+            # behind a leading redirection, or behind a cut dup redirection,
+            # stays exactly as untracked as before (#16912, #16942, #17139).
+            #
+            # An assignment word may sit BEHIND a redirection (`2>/dev/null
+            # X=/tmp tee "$X/f"`): it is recorded here, by the same
+            # match_assignword()/record_assign() scan that ran above.
+            #
+            # A dup redirection arrives cut in two, because qsplit() splits at
+            # the `&` of `2>&1`: the previous segment ends with the bare
+            # operator and THIS segment starts with its operand. When that
+            # command has already started (`echo x 2>&1 tee ...`), what
+            # follows the operand is ARGUMENTS -- nothing here is a command
+            # word. Otherwise the operand is dropped and the command, if any,
+            # starts right after it.
+            _rsk = 0
+            _rco = 1
+            if (i > 1 && !contseg[i - 1] && qsplit_op[i - 1] == "&" && seg_tail_redir_op(segs[i - 1])) {
+                _rn = split(seg, _rC, "")
+                _rwe = redir_word_end(seg, 1, _rn, _rC)
+                if (redir_fd_word(substr(seg, 1, _rwe - 1))) {
+                    if (seg_has_cmdword(segs[i - 1])) _rco = length(seg) + 1
+                    else { _rco = _rwe; _rsk = 1 }
+                }
+            }
+            while (_rco <= length(seg)) {
+                _rrest = substr(seg, _rco)
+                match(_rrest, /^[ \t]*/)
+                _rco += RLENGTH
+                _rrest = substr(_rrest, RLENGTH + 1)
+                if (_rrest == "") break
+                if ((_ralen = match_assignword(_rrest)) > 0) {
+                    _raw = substr(_rrest, 1, _ralen)
+                    sub(/[ \t]+$/, "", _raw)
+                    record_assign(_raw)
+                    _rco += _ralen
+                    continue
+                }
+                _rro = redir_cmd_offset(_rrest, _rsk)
+                if (_rro <= 1) break
+                _rco += _rro - 1
+                _rsk = 1
+            }
+            # The prefix ends in whitespace, and split() with a regex separator
+            # yields an empty trailing field for that, so only its non-empty
+            # tokens count (toks[] itself never has a leading empty field: seg
+            # starts at a word).
+            _rn = split(substr(wseg, 1, _rco - 1), _rPT, /[ \t]+/)
+            cw = 1
+            for (_rj = 1; _rj <= _rn; _rj++) if (_rPT[_rj] != "") cw++
+            if (toks[cw] == "tee") {
+                for (j = cw + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     if (toks[j] == "" || toks[j] ~ /^-/) continue
@@ -12689,7 +13056,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     }
                     print curcwd SEP resolve_var_q(toks[j])
                 }
-            } else if (toks[1] == "sed") {
+            } else if (toks[cw] == "sed") {
                 has_i = 0
                 # BSD `-i` SEPARATE-ARGUMENT FORM (#5674): unlike GNU sed
                 # (where the -i option optional backup suffix is always
@@ -12726,7 +13093,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 sed_skip = 1
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = cw + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     # `--` ends options (#11074): every later token -- even one
@@ -12783,10 +13150,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (has_i && nf > sed_skip) {
                     for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
                 }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
+            } else if (toks[cw] == "cp" || toks[cw] == "mv") {
                 nf = 0
                 delete nfargs
-                for (j = 2; j <= m; j++) {
+                for (j = cw + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     if (toks[j] ~ /^-/) continue
@@ -12859,7 +13226,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     nfargs[nf] = toks[j]
                 }
                 if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
-            } else if (toks[1] == "mkdir") {
+            } else if (toks[cw] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
                 # was never recognized here at all (ported from sky130-modexp
@@ -12877,7 +13244,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 # idiom uses, then the same worktree-write-confinement check
                 # downstream.
                 delete mkdir_skip
-                for (j = 2; j <= m; j++) {
+                for (j = cw + 1; j <= m; j++) {
                     if (j in stdin_redir) continue
                     if (j in numfd_redir) continue
                     if (toks[j] == "") continue
