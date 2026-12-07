@@ -33,6 +33,8 @@
 #     flags, and a LOOM_PRESERVE_WORKTREE=1 in the script's own environment,
 #     apply on GitHub's default path when no running loom-daemon watches the
 #     workspace.
+#   * #17273: documented --allow-missing-required <context> beside
+#     --allow-red-required <context>.
 #
 # DO NOT "fix" anything here. If the Rust should diverge from this, that is a
 # deliberate behaviour change that belongs in its own issue: land it by
@@ -104,6 +106,14 @@ Options:
                          with a token that could bypass branch protection
                          (#10688). Warns and, on a real merge, records an
                          audit PR comment.
+  --allow-missing-required <context>
+                         Repeatable. Merge over a missing (not reported) or
+                         pending REQUIRED status-check context, for exactly the
+                         named context(s) — e.g. during a GitHub Actions outage
+                         when required workflows never start (#17273). Does NOT
+                         override red/failing contexts; any other missing or
+                         pending context still holds (exit 5). Warns and, on a
+                         real merge, records an audit PR comment.
   --allow-unapproved     Bypass the pre-merge loom:pr review-signal guard.
                          By default the script refuses to merge (exit 1) a
                          PR whose current head does not carry the loom:pr
