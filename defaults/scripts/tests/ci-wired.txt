@@ -298,6 +298,10 @@ tests/hooks/test-guard-destructive-dispatcher.sh
 tests/hooks/test-guard-install-matrix.sh
 tests/hooks/test-guard-destructive-cargo-and-perf.sh
 tests/hooks/test-guard-destructive-category-opt-ins.sh
+# #17098: coprocess / output-process-substitution heredoc openers. Same
+# hermetic-fixture pattern as its siblings (a throwaway linked worktree, hook
+# JSON through the shared harness, no forge/network calls).
+tests/hooks/test-guard-destructive-coproc-procsub-opener.sh
 tests/hooks/test-guard-destructive-core.sh
 tests/hooks/test-guard-destructive-cp-mv-continuation.sh
 tests/hooks/test-guard-destructive-decision-log.sh

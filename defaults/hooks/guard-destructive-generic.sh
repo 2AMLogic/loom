@@ -4107,6 +4107,28 @@ function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, del
 # exists to fix (that bug was found when an agent could not file the report
 # about it). So the default for a resolvable-but-unknown command word stays
 # "mask", and only unresolvable words fail closed.
+#
+# TWO MORE SHELL-FED SHAPES (#17098), neither of which puts the interpreter
+# at the command word of its segment -- both read "not interpreter-fed", so a
+# quoted body carrying a write into the main checkout was blanked as inert
+# data and never reached the worktree-write-confinement scan:
+#   * `coproc bash <<EOF` -- the shell runs bash as a coprocess with the
+#     heredoc as its stdin; the command word read as `coproc`. The word after
+#     `coproc` is a coprocess NAME only in front of a compound command
+#     (`coproc NAME { ...; }`, the grouping-punctuation shape #17067 owns);
+#     everywhere else it IS the command that consumes the body, so it is
+#     skipped only there. `coproc` must be the bare reserved word: bash
+#     runs `"coproc" bash` as a command lookup, not a coprocess. It is
+#     skipped behind the wrappers as well (`time coproc bash <<EOF`).
+#   * `cat <<EOF > >(bash)` -- cat hands its stdout, the body, to the stdin
+#     of bash through a process substitution. The operand sits in no fixed
+#     segment and can carry the pipes, wrappers and assignments the walks
+#     below already resolve (`>(tee log | sudo bash)`), so the operand text
+#     goes through a recursive call on itself rather than through the
+#     segment walk, which splits on those same `|`/`;`/`&` bytes. An operand
+#     that names an ordinary sink (`>(cat)`) keeps the body inert.
+# Grouping punctuation, other reserved-word and function headers (#17090)
+# and consumers after the delimiter line (#17061) are separate issues.
 function _interp_basename(tok,   base, SQ, DQ) {
     # Reduce a (possibly quoted, backslash-escaped, path-qualified) command
     # word to its basename: quotes and backslashes removed, then the text
@@ -4125,7 +4147,179 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
+# True when tok, the word AFTER a candidate coprocess NAME, opens the
+# compound command that makes bash read the word before it as a NAME
+# (`coproc NAME { ...; }`, `coproc NAME ( ... )`, `coproc NAME [[ ... ]]`, the
+# reserved-word compound commands). `(` is read as an operator even glued to
+# the next word, so any token beginning with one qualifies.
+function _coproc_name_follower(tok) {
+    if (tok == "{") return 1
+    if (substr(tok, 1, 1) == "(") return 1
+    if (tok ~ /^(\[\[|if|for|while|until|case|select|function)$/) return 1
+    return 0
+}
+# Offset just past the backquote that closes the backtick substitution opened
+# at offset k (C[k] is the opening backquote). Inside the substitution a
+# backslash escapes the next byte, which is how bash reads it; a substitution
+# still open at the end of the line ends past it.
+function _backtick_end(n, C, k,   BT) {
+    BT = sprintf("%c", 96)    # backtick
+    k++
+    while (k <= n && C[k] != BT) {
+        if (C[k] == "\\") k++
+        k++
+    }
+    return k + 1
+}
+# Text between the `(` that ends at offset p - 1 of s (n = length(s), C =
+# split(s, C, "")) and the `)` bash pairs with it, leaving the offset of that
+# `)` in the global _PAREN_END. Where bash puts that `)` -- each rule
+# measured on bash 5.2, with the body of the heredoc reaching a bash behind
+# the paren that a plain paren count would have taken for the end:
+#   * parens nest;
+#   * a single- or double-quoted span is skipped, with the escapes bash
+#     allows inside it, and so are an ANSI-C quoted word and a backtick
+#     substitution, either of which can hold that paren
+#     (`>(cat - $'"'"'a\'"'"'b)'"'"' | bash)`, and the same shape with
+#     an `echo a)` backtick substitution in place of the ANSI-C word);
+#   * inside a `${...}` expansion a paren is text, not an operator
+#     (`>(cat - ${v:-)} | bash)`);
+#   * inside double quotes a `$(...)`, and a backtick substitution, are
+#     skipped whole, since either can carry quotes of its own
+#     (`>(cat "$(echo '"'"'a"b'"'"')" | bash)`).
+# A `)` still unmatched at the end of the line leaves every byte to that end
+# inside the text, so the caller resolves a command word from partial text
+# rather than from nothing -- the fail-closed direction. NOT modelled: the
+# `)` of a `case` pattern inside a nested `$(...)` ends that substitution
+# here, where the parser of the shell keeps it open.
+function _paren_inner(s, n, C, p,   depth, bd, k, c, q, ansi, pd, SQ, DQ, BT) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    BT = sprintf("%c", 96)    # backtick
+    depth = 1
+    bd = 0        # ${...} nesting: parens are literal while it is open
+    q = ""
+    ansi = 0
+    pd = 0        # the previous unquoted byte was an unescaped `$`
+    k = p
+    while (k <= n) {
+        c = C[k]
+        if (q == DQ) {
+            if (c == "\\" && k < n) { k += 2; continue }
+            if (c == DQ) { q = ""; k++; continue }
+            if (c == BT) { k = _backtick_end(n, C, k); continue }
+            if (c == "$" && C[k + 1] == "(") { _paren_inner(s, n, C, k + 2); k = _PAREN_END + 1; continue }
+            k++
+            continue
+        }
+        if (q == SQ) {
+            if (ansi && c == "\\" && k < n) { k += 2; continue }
+            if (c == SQ) q = ""
+            k++
+            continue
+        }
+        if (c == "\\") { k += 2; pd = 0; continue }
+        if (c == BT) { k = _backtick_end(n, C, k); pd = 0; continue }
+        if (c == SQ) { q = SQ; ansi = pd; k++; pd = 0; continue }
+        if (c == DQ) { q = DQ; k++; pd = 0; continue }
+        if (c == "$" && C[k + 1] == "{") { bd++; k += 2; pd = 0; continue }
+        if (c == "$") { pd = 1; k++; continue }
+        pd = 0
+        if (bd > 0) {
+            if (c == "}") bd--
+            k++
+            continue
+        }
+        if (c == "(") { depth++; k++; continue }
+        if (c == ")") {
+            depth--
+            if (depth == 0) { _PAREN_END = k; return substr(s, p, k - p) }
+        }
+        k++
+    }
+    _PAREN_END = n
+    return substr(s, p)
+}
+# Kind of the command word inside each process-substitution operand
+# (`>(cmd)`, `<(cmd)`) on a heredoc OPENER line (#17098): "shell",
+# "unresolvable", "structured" or "" -- the same vocabulary and the same
+# resolution walks as interpreter_opener_kind(), which is called on the
+# operand text so a pipe, a wrapper or an assignment in front of the shell
+# resolves exactly as it does at the command word.
+#
+# WHAT COUNTS AS AN OPERATOR. An unquoted `>(` or `<(` whose redirect byte is
+# not itself glued to another redirect byte: `>>(`, `<<(`, `<<<(` and `&>(`
+# are syntax errors in bash, and in `&<(` the `&` backgrounds this opener
+# and the operand opens the NEXT command. A mention inside single or double
+# quotes is text (`echo "cat > >(bash)"`); so is one inside a backtick
+# substitution, or inside a `$(...)` within double quotes, which belongs to
+# that substitution; and so is anything after an unquoted `#` that starts a
+# word -- bash reads `cat <<EOF # >(bash)` as cat and a comment, and a `#`
+# inside a backtick substitution as part of the substitution, not a comment.
+# A word opened as ANSI-C quoting (a `$` directly in front of the opening
+# single quote) is tracked with its own rule, since in it a backslash
+# escapes the quote; in a plain single-quoted span a backslash escapes
+# nothing.
+#
+# DIRECTION. Every answer this adds is a body left VISIBLE to a scan, so it
+# can only turn a masked (ALLOWed) body into a scanned one. It over-asks by
+# design: an operand that never actually reads the body (`cat <<EOF <(bash)`,
+# where bash inherits the stdin of the shell, not the heredoc) still counts,
+# the same way `cat <<EOF | sh -c true` already does, and an operator inside
+# an UNQUOTED `$(...)` is read as flat text and counted too. The quote model
+# is the one mask_comment() and qsplit() use (single and double quotes, the
+# backslash escape), plus the three constructs of an opener line that carry
+# quotes of their own: the backtick substitution, the ANSI-C quoted word
+# and, inside double quotes, the `$(...)`.
+function _procsub_opener_kind(line,   n, C, k, c, pc, q, ansi, pd, inner, kind, seen, SQ, DQ, BT) {
+    if (line !~ /[<>][(]/) return ""
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    BT = sprintf("%c", 96)    # backtick
+    n = split(line, C, "")
+    q = ""
+    ansi = 0
+    pd = 0        # the previous unquoted byte was an unescaped `$`
+    seen = 0
+    k = 1
+    while (k <= n) {
+        c = C[k]
+        pc = (k > 1 ? C[k - 1] : "")
+        if (q == DQ) {
+            if (c == "\\" && k < n) { k += 2; continue }
+            if (c == DQ) { q = ""; k++; continue }
+            if (c == BT) { k = _backtick_end(n, C, k); continue }
+            if (c == "$" && C[k + 1] == "(") { _paren_inner(line, n, C, k + 2); k = _PAREN_END + 1; continue }
+            k++
+            continue
+        }
+        if (q == SQ) {
+            if (ansi && c == "\\" && k < n) { k += 2; continue }
+            if (c == SQ) q = ""
+            k++
+            continue
+        }
+        if (c == "\\") { k += 2; pd = 0; continue }
+        if (c == BT) { k = _backtick_end(n, C, k); pd = 0; continue }
+        if (c == DQ) { q = DQ; k++; pd = 0; continue }
+        if (c == SQ) { q = SQ; ansi = pd; k++; pd = 0; continue }
+        if (c == "#" && (pc == "" || pc == " " || pc == "\t")) break
+        if (c == "$") { pd = 1; k++; continue }
+        if ((c == ">" || c == "<") && C[k + 1] == "(" && pc !~ /[<>&]/) {
+            inner = _paren_inner(line, n, C, k + 2)
+            kind = interpreter_opener_kind(inner)
+            if (kind == "shell" || kind == "unresolvable") return kind
+            if (kind == "structured") seen = 1
+            k = _PAREN_END + 1
+            pd = 0
+            continue
+        }
+        pd = 0
+        k++
+    }
+    return (seen ? "structured" : "")
+}
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured, pkind) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4135,6 +4329,13 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
     # eval/source/.), "structured" (python[0-9.]*/perl/ruby/node/nodejs),
     # "unresolvable" (fail-closed tail: a command word that resolves to no
     # name at all), or "" (not interpreter-fed).
+    #
+    # Process-substitution operands first (#17098): the shell consuming the
+    # body may sit inside one instead of at the command word of a segment,
+    # and the operand text does not survive the split below intact.
+    pkind = _procsub_opener_kind(line)
+    if (pkind == "shell" || pkind == "unresolvable") return pkind
+    seen_structured = (pkind == "structured")
     n = split(line, segs, /[;&|]+/)
     for (i = 1; i <= n; i++) {
         seg = segs[i]
@@ -4155,6 +4356,19 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # The wrapper word goes through _interp_basename() too, so
         # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
         while (j <= m) {
+            # `coproc` (#17098) is skipped wherever it sits among these:
+            # `coproc bash <<EOF` is bash reading the heredoc, run as a
+            # coprocess, and `time coproc bash <<EOF` is the same behind a
+            # wrapper. Bare word only -- bash runs `"coproc" bash` as a
+            # command lookup, not a coprocess. The word after it is a
+            # coprocess NAME only in front of a compound command
+            # (`coproc NAME { ...; }`, the shape #17067 owns); everywhere
+            # else it IS the command that consumes the body.
+            if (toks[j] == "coproc") {
+                j++
+                if (j < m && _coproc_name_follower(toks[j + 1])) j++
+                continue
+            }
             base = _interp_basename(toks[j])
             if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
                 j++
