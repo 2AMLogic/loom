@@ -232,6 +232,14 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.usage.scope",
     // `loom.runtime.usage_missing` (#14566): why a run's usage was unreadable.
     "loom.usage.missing_reason",
+    // `loom.runtime.finish` (#16938): an OpenCode session's final assistant
+    // message in a step — its finish reason and reasoning tokens, and what
+    // the session's text said about the step's outcome line. Counters and
+    // closed vocabularies only; never a message's text.
+    "loom.finish.reason",
+    "loom.finish.reasoning_tokens",
+    "loom.finish.outcome_line",
+    "loom.finish.outcome_line_reject",
     // `loom.pool.hold` (#8931): one pool dispatch hold, armed to cleared.
     "loom.pool.hold.pool",
     "loom.pool.hold.post_mortem",
