@@ -77,6 +77,12 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
 /// floor (0.20.92) the same constant already covers.
 ///
+/// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
+/// (#16396). Daemon 0.20.93 is the first that reads the prompt and its
+/// `suggestedModel` there. The direction B check runs the real migration
+/// and verifies both lookups with the floor daemon before and after the
+/// move (#16935).
+///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
