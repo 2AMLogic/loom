@@ -1100,6 +1100,75 @@ printf '"'"'%s\n'"'"' '"'"'first line
 width
 last line'"'"' # ; git push --force origin feature/example'
 
+# Judge round 2. Each shape below was measured against real bash 5.2.21: the
+# deny rows write the main checkout, the allow rows write nothing. A refused
+# opener must mean "no reset", never an early one.
+# 1. Arithmetic / subscript context: nested parens, a quoted "))", multi-line.
+c16910_deny_names "write-confinement (#16910 r2): nested parens inside \$(( )) keep '<<' a shift -> deny, target named" \
+    'width=1
+sh -c : $(( (1 + (2)) << width ))
+printf '"'"'%s\n'"'"' "first line
+width
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_deny_names "write-confinement (#16910 r2): a quoted \"))\" does not cancel an open \$(( -> deny, target named" \
+    'width=1
+sh -c : "))" $((1 << width))
+printf '"'"'%s\n'"'"' "first line
+width
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_deny_names "write-confinement (#16910 r2): '<<' inside an array subscript is a shift -> deny, target named" \
+    'arr=(a b c); width=1
+sh -c : ${arr[1 << width ]}
+printf '"'"'%s\n'"'"' "first line
+width
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_allow "write-confinement (#16910 r2): nested parens in value=\$(( )) -> allow (DENIED by round 1)" \
+    'width=1
+value=$(( (1 + (2)) << width ))
+printf '"'"'%s\n'"'"' '"'"'first line
+width
+last line'"'"' # ; cp /tmp/src @MAIN@/b4'
+c16910_allow "write-confinement (#16910 r2): multi-line \$(( ... << ... )) -> allow (DENIED by round 1)" \
+    'width=1
+value=$((
+1 << width
+))
+printf '"'"'%s\n'"'"' '"'"'first line
+width
+last line'"'"' # ; cp /tmp/src @MAIN@/b5'
+# 2. A backslash-escaped `\<<` is a literal `<` plus a redirect, not an opener.
+c16910_deny_names "write-confinement (#16910 r2): backslash-escaped '<<' is no heredoc -> deny, target named" \
+    'touch EOF
+sh -c : \<<EOF
+printf '"'"'%s\n'"'"' "first line
+EOF
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_allow "write-confinement (#16910 r2): echo with backslash-escaped '<<' is no heredoc -> allow (DENIED by round 1)" \
+    'touch EOF
+echo \<<EOF
+printf '"'"'%s\n'"'"' '"'"'first line
+EOF
+last line'"'"' # ; cp /tmp/src @MAIN@/b6'
+# 3. Two heredocs on one opener line where the first has an unparsed delimiter.
+c16910_deny_names "write-confinement (#16910 r2): <<'END-DOC' <<EOF on one line -> deny, target named" \
+    'sh -c : <<'"'"'END-DOC'"'"' <<EOF
+first "body
+EOF
+still in END-DOC
+END-DOC
+second "body
+EOF
+echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_allow "ask-tier (#16910 r2): <<'END-DOC' <<EOF, force op only in a trailing comment -> allow" \
+    'cat <<'"'"'END-DOC'"'"' <<EOF
+first "body
+EOF
+still in END-DOC
+END-DOC
+second "body
+EOF
+printf '"'"'done\n'"'"' # ; git push --force origin feature/example'
+
 rm -rf "$C16910_MAIN"
 
 echo ""

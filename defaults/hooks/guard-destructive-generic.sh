@@ -5609,9 +5609,9 @@ function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdn,   k, j, trimmed, 
 # returns only the leading [A-Za-z0-9_] run, so `<<'"'"'END-DOC'"'"'` yields `END`;
 # a body line `END` would then close the body early. Require the COMPLETE
 # delimiter word (the closing quote when quoted, then a blank, end of line or a
-# shell metacharacter) and a redirection context: a `<<` after an unclosed
-# `((` on its line is an arithmetic shift (`$((1 << width))`), not an opener.
-function heredoc_opener_ok(line, p, hd,   start, c, q, e, pre, t, SQ, DQ) {
+# shell metacharacter). The arithmetic / escape / unparsed-opener contexts are
+# tracked by mask_comment() itself (adepth, bdepth, bs_odd(), poison).
+function heredoc_opener_ok(line, p, hd,   start, c, q, e, SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     start = p + 2
@@ -5628,13 +5628,19 @@ function heredoc_opener_ok(line, p, hd,   start, c, q, e, pre, t, SQ, DQ) {
         c = substr(line, e, 1)
     }
     if (c != "" && c !~ /[ \t;&|<>()]/) return 0
-    pre = substr(line, 1, p - 1)
-    t = pre
-    if (gsub(/\(\(/, "", t) > gsub(/\)\)/, "", pre)) return 0
     return 1
 }
+# True when the byte at s[i] is preceded by an ODD run of backslashes, i.e.
+# bash treats it as escaped (`\<<EOF` is a literal `<` and a redirection from a
+# file named EOF; a backslash-newline is a continuation, `\\` + newline is not).
+function bs_odd(s, i,   k) {
+    k = 0
+    while (i - 1 - k >= 1 && substr(s, i - 1 - k, 1) == "\\") k++
+    return k % 2
+}
 function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
-                      lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, inbody, bend) {
+                      lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, inbody, bend,
+                      adepth, bdepth, poison) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
@@ -5652,6 +5658,17 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
     ln = 1
     hdn = 0
     inbody = 0
+    # Arithmetic and subscript context (Judge round 2): adepth is the unquoted
+    # paren depth inside an open `((` / `$((` (0 = not in arithmetic); bdepth
+    # the unquoted `[` depth. A `<<` met inside either is a shift, not an
+    # opener. poison is set by a `<<` on the current line that looks like a
+    # redirection but was NOT recorded (unparsed delimiter word): this line
+    # is not given a body search at all, since a later opener on the same line
+    # would be scanned from the wrong place. Every refusal means "no reset" =
+    # the pre-#16910 walk, never an early reset.
+    adepth = 0
+    bdepth = 0
+    poison = 0
     while (i <= n) {
         if (ln < nl && i == lstart[ln + 1]) {
             # A new physical line starts here. Openers belong to one line
@@ -5659,7 +5676,9 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
             # dropped, and the walker leaves a body at the last delimiter.
             ln++
             hdn = 0
-            if (inbody && ln == bend) { mode = 0; inbody = 0 }
+            poison = 0
+            bdepth = 0
+            if (inbody && ln == bend) { mode = 0; inbody = 0; adepth = 0 }
         }
         c = substr(s, i, 1)
         if (mode == 0) {
@@ -5670,11 +5689,16 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
                 # a body, and shaped like a heredoc (`<<<` and a digit
                 # operand are not: heredoc_delim_at()), it is remembered
                 # until the end of its line.
-                if (!inbody && (hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "" &&
-                    heredoc_opener_ok(lines[ln], i - lstart[ln] + 1, hd)) {
-                    hdn++
-                    hdd[hdn] = hd
-                    hddash[hdn] = (substr(lines[ln], i - lstart[ln] + 3, 1) == "-")
+                if (!inbody && !bs_odd(s, i) && substr(s, i + 2, 1) != "<" &&
+                    adepth == 0 && bdepth == 0) {
+                    if ((hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "" &&
+                        heredoc_opener_ok(lines[ln], i - lstart[ln] + 1, hd)) {
+                        hdn++
+                        hdd[hdn] = hd
+                        hddash[hdn] = (substr(lines[ln], i - lstart[ln] + 3, 1) == "-")
+                    } else {
+                        poison = 1
+                    }
                 }
                 out = out c "<"
                 prev = "<"
@@ -5685,7 +5709,17 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ,
                 while (i <= n && substr(s, i, 1) != "\n") i++
                 continue
             }
-            if (c == "\n" && hdn > 0 && prev != "\\") {
+            if (c == "(") {
+                if (adepth > 0) adepth++
+                else if (prev == "(") adepth = 2
+            } else if (c == ")") {
+                if (adepth > 0) adepth--
+            } else if (c == "[") {
+                bdepth++
+            } else if (c == "]") {
+                if (bdepth > 0) bdepth--
+            }
+            if (c == "\n" && hdn > 0 && !poison && !bs_odd(s, i)) {
                 # The line ends unquoted and not continued, so the heredocs it
                 # opened take the next line as their body. Once all of them
                 # are known to close, whatever their quotes do to the quote
