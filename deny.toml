@@ -75,4 +75,8 @@ deny = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# loom-guard (epic #17177, ADR 0028): the destructive-command guard's own
+# repository, pinned by release tag (v0.1.0) in loom-daemon/Cargo.toml, with
+# the resolved commit held in Cargo.lock. Only this one repository, never the
+# whole org.
+allow-git = ["https://github.com/2AMLogic/loom-guard"]
