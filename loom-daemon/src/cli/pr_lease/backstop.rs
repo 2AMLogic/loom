@@ -116,16 +116,23 @@ impl Gh {
 
     fn ci_state_required(&self, sha: &str, required: &[String]) -> CiState {
         backstop::ci_state_required(sha, Utc::now(), required, |kind, path| {
-            let (name, op) = match kind {
-                CiRead::CheckRuns => ("pr_lease.checks_pending", ops::CI_CHECK_RUNS_FOR_SHA),
-                CiRead::CommitStatus => ("pr_lease.commit_status", ops::CI_COMMIT_STATUS),
-            };
-            let out = self
-                .inv(name, AccessIntent::Read, op)
-                .args(["api", &format!("repos/{{owner}}/{{repo}}/{path}")])
-                .run();
-            serde_json::from_slice(&out.ok_output()?.stdout).ok()
+            self.read_ci(kind, path)
         })
+    }
+
+    /// One page of a head's CI (`path` relative to `repos/{o}/{r}/`): a
+    /// check-run page or the legacy commit status, as [`Self::ci_state`]
+    /// reads it; `None` when unreadable.
+    pub(crate) fn read_ci(&self, kind: CiRead, path: &str) -> Option<serde_json::Value> {
+        let (name, op) = match kind {
+            CiRead::CheckRuns => ("pr_lease.checks_pending", ops::CI_CHECK_RUNS_FOR_SHA),
+            CiRead::CommitStatus => ("pr_lease.commit_status", ops::CI_COMMIT_STATUS),
+        };
+        let out = self
+            .inv(name, AccessIntent::Read, op)
+            .args(["api", &format!("repos/{{owner}}/{{repo}}/{path}")])
+            .run();
+        serde_json::from_slice(&out.ok_output()?.stdout).ok()
     }
 
     /// `sha`'s CI fingerprint as the per-head bound records it
