@@ -3093,6 +3093,17 @@ hi
 EOF
 ) ;; esac" "$WT_LINKED_DIR"
 
+# 1b. A real redirection inside a closed substitution in the prefix that the
+# mid-segment subshell push cuts away must still be judged (review of #17151).
+assert_deny "write-confinement (#17077): case \$(echo hi > MAIN/f) in x) (echo ok) ;; esac -- write in the cut prefix" \
+    "case \$(echo hi > \"$P17077\"/outside.txt) in x) (echo ok) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$(echo hi >> MAIN/f) in x) (echo ok) ;; esac -- append in the cut prefix" \
+    "case \$(echo hi >> \"$P17077\"/outside.txt) in x) (echo ok) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$(echo hi > MAIN/f) in (x) (echo ok) ;; esac -- pattern group" \
+    "case \$(echo hi > \"$P17077\"/outside.txt) in (x) (echo ok) ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17077): case \$(echo hi > MAIN/f) in x) { (echo ok); } ;; esac -- brace group" \
+    "case \$(echo hi > \"$P17077\"/outside.txt) in x) { (echo ok); } ;; esac" "$WT_LINKED_DIR"
+
 # 2. The four controls of the issue keep their verdicts.
 assert_deny "write-confinement (#17077 control): f() {<newline>(cd MAIN; echo > rel)<newline>}; f still denies" \
     "f() {
