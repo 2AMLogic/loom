@@ -860,6 +860,35 @@ mod verdict {
     }
 
     #[test]
+    fn effective_class_recovers_verdict_when_outcome_line_was_omitted() {
+        let p = projection("approved", "judge_v1", Some("bbb222"));
+        let outcome = crate::sweep_registry::step_spawn::capture::tick_outcome(
+            StepRole::Judge,
+            StepEnd::Exited(Some(0)),
+            None,
+        );
+        let (_, c) = sweep_close(
+            StepEnd::Exited(Some(0)),
+            None,
+            &outcome,
+            StepRole::Judge,
+            Some("claude"),
+            Some("claude-opus-5"),
+            None,
+            None,
+            Some(99),
+            None,
+            None,
+            Some(&p),
+            None,
+            None,
+        );
+        assert_eq!(c["loom.step.outcome.class"], "none", "raw line class stays none");
+        assert_eq!(c["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(c["loom.lane"], "step");
+    }
+
+    #[test]
     fn without_a_projection_no_verdict_attribute_is_fabricated() {
         let c = close_attrs(None);
         for key in [VERDICT, REASON_SET, HEAD] {
