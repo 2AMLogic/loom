@@ -374,6 +374,7 @@ mod tests {
             cache_write_5m: 10,
             cache_write_1h: 20,
             output: 300,
+            ..Default::default()
         }];
         let outcome = telemetry::SweepOutcomeRecord {
             story_points: None,

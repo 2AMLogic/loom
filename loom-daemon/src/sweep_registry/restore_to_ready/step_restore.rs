@@ -19,9 +19,10 @@
 //! Otherwise a Builder step's claim is the sweep's claim, so its release is
 //! the sweep's:
 //! [`SweepRegistry::restore_label_to_ready_checked`], with every carve-out
-//! (frozen, park veto, PR, closed, never-ready, the #11438 no-op release) and
-//! the #11852 open-PR hold: an issue whose linked PR is open keeps
-//! `loom:building` and nothing is written ([`ClaimRelease::HeldByOpenPr`]).
+//! (frozen, park veto, PR, closed, never-ready, the tracker marker, a
+//! finished split tracker, the #11438 no-op release) and the #11852 open-PR
+//! hold: an issue whose linked PR is open keeps `loom:building` and nothing
+//! is written ([`ClaimRelease::HeldByOpenPr`]).
 //! That hold has an operator off-switch (`LOOM_RELEASE_OPEN_PR_VETO=0`) for
 //! the sweep path. A step does not honour it: the step engine draws by item
 //! state, and an issue back in `loom:issue` beside its own open PR would be
