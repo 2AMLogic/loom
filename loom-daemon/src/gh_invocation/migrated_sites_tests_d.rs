@@ -121,6 +121,10 @@ fn every_mapped_claim_name_is_an_inventoried_op() {
         "merged_stack.issue_labels",
         "merged_stack.retarget",
         "merged_stack.comment",
+        "aged_hold.label_timeline",
+        "aged_hold.trusted_bodies",
+        "aged_hold.pull",
+        "aged_hold.compare",
     ];
     for name in mapped {
         let op = gh_call::forge_op_for(name).unwrap_or_else(|| panic!("{name} is unmapped"));
@@ -137,11 +141,20 @@ fn every_mapped_claim_name_is_an_inventoried_op() {
         ("ratification.pr_head", ops::PR_VIEW_STATE),
         ("ratification.pin_commit", ops::GIT_READ_OBJECTS),
         ("ratification.repo_private", ops::REPO_VIEW),
+        ("aged_hold.label_timeline", ops::TIMELINE_READ),
+        ("aged_hold.trusted_bodies", ops::COMMENT_LIST),
+        ("aged_hold.pull", ops::PR_VIEW_STATE),
+        ("aged_hold.compare", ops::PR_COMMITS_AND_COMPARE),
     ];
     for (name, expected) in exact {
         assert_eq!(gh_call::forge_op_for(name), Some(expected), "{name}");
     }
-    for deliberate in ["claim.issue_state", "claim.issue_labels", "star.api"] {
+    for deliberate in [
+        "claim.issue_state",
+        "claim.issue_labels",
+        "star.api",
+        "aged_hold.activity",
+    ] {
         assert_eq!(gh_call::forge_op_for(deliberate), None, "{deliberate}");
     }
 }
