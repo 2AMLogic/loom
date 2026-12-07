@@ -1363,6 +1363,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                 cache_write_5m: 0,
                 cache_write_1h: 0,
                 output: 237,
+                ..Default::default()
             }])
         );
 
