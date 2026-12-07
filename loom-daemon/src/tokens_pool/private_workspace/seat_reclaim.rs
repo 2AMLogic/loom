@@ -84,6 +84,18 @@
 //! which used to claim every tier had run out of candidates — for any root
 //! whose pass asks, not only the one whose trigger started the walk.
 //!
+//! # An older image is driven with the flags it knows (#17166)
+//!
+//! The host passes the verb its clone-eviction windows (#16005, #16145), and
+//! an image older than either flag refuses the whole command line: every
+//! seat on one stale image was skipped `image` each walk while its volume
+//! filled. A rejected exec is therefore followed by one probe of the
+//! container's own daemon and one more exec with the flags that release
+//! knows ([`super::docker::seat_reclaim`]). Scratch and merged worktrees are
+//! still reclaimed; only clone eviction waits for the image. A skip that
+//! survives names the in-container daemon, and the warning and the alert say
+//! which release the seat pass is written against.
+//!
 //! # Ownership vs per-job preparation (#14483)
 //!
 //! Job preparation (merged #14483) owns the **target clone at admission
@@ -926,7 +938,8 @@ pub enum SeatSkip {
     /// The in-container `private-workspace seat-reclaim` verb could not be
     /// driven to a usable report: the session image predates the verb,
     /// answers in another protocol, or the exec failed. Carries the
-    /// endpoint's own reason, naming the image the container runs.
+    /// endpoint's own reason, naming the image the container runs and —
+    /// after a rejected exec — the daemon the probe read inside it (#17166).
     EndpointUnusable(String),
     /// Any other failure on the way to the verb — containment validation,
     /// lease recovery, a state-dir or container-identity error.
@@ -965,8 +978,19 @@ impl std::fmt::Display for SeatSkip {
     }
 }
 
-/// What an endpoint the host could not drive asks of an operator (#15968).
-const IMAGE_CURE: &str = " — the session image may predate the in-container `private-workspace seat-reclaim` verb or answer in another protocol: update the session image";
+/// The releases the seat pass is written against (#17166): the oldest
+/// in-container daemon it drives at all, and the newest whose flag an older
+/// image is driven without. What an operator compares the in-container
+/// version a skip names against before rebuilding the image.
+fn required_releases() -> String {
+    format!(
+        "the seat pass needs in-container loom-daemon {} or newer, {}+ for clone eviction",
+        super::docker::SEAT_RECLAIM_SINCE,
+        super::docker::CLONE_FLAG_SINCE
+            .last()
+            .map_or("", |(_, since)| *since)
+    )
+}
 
 /// The in-container verb's result as a skip class (#15968). Any failure to
 /// drive `private-workspace seat-reclaim` to a usable report is one
@@ -975,7 +999,9 @@ const IMAGE_CURE: &str = " — the session image may predate the in-container `p
 /// forwards ([`super::docker::command_env`]), so "no such verb", a protocol
 /// mismatch and a failed exec all reach the host as the same failed call —
 /// and the host says so, with the endpoint's reason and the `image` the
-/// container runs. Pure.
+/// container runs. An image older than the clone-eviction flags but not the
+/// verb never gets here: it is driven once more with the flags its daemon
+/// knows ([`super::docker::seat_reclaim`], #17166). Pure.
 pub(super) fn endpoint_skip(
     result: anyhow::Result<SeatReclaimOutcome>,
     image: Option<&str>,
@@ -1148,15 +1174,20 @@ impl SeatReclaimReport {
     #[must_use]
     pub fn unusable_warning(&self) -> Option<String> {
         let line = self.unusable_line()?;
+        let cure = if self.has_unusable_endpoint() {
+            format!(
+                " — the session image may predate the in-container `private-workspace \
+                 seat-reclaim` verb or answer in another protocol ({}): update the session \
+                 image",
+                required_releases()
+            )
+        } else {
+            String::new()
+        };
         Some(format!(
-            "private_workspace seat_reclaim: the seat pass could not reach {} seat(s) (#15968){}: \
+            "private_workspace seat_reclaim: the seat pass could not reach {} seat(s) (#15968){cure}: \
              {line}",
             self.unusable_seats().len(),
-            if self.has_unusable_endpoint() {
-                IMAGE_CURE
-            } else {
-                ""
-            },
         ))
     }
 
@@ -1173,15 +1204,15 @@ impl SeatReclaimReport {
             return None;
         }
         let line = self.unusable_line()?;
+        let cure = if self.has_unusable_endpoint() {
+            format!("; {}: update the session image", required_releases())
+        } else {
+            String::new()
+        };
         Some(format!(
-            "{} of {} seat(s) could not be reached: {line}{}",
+            "{} of {} seat(s) could not be reached: {line}{cure}",
             self.unusable_seats().len(),
             self.seats.len(),
-            if self.has_unusable_endpoint() {
-                "; update the session image"
-            } else {
-                ""
-            },
         ))
     }
 }
@@ -2799,17 +2830,10 @@ mod tests {
             .collect()
     }
 
-    /// The two ways an image that predates the verb reach the host: `docker
-    /// exec` exits non-zero — the in-container binary's rejection is on
-    /// stderr, which the host never forwards — or the verb answers in
-    /// another protocol. Both come back as the one skip class whose cure is
-    /// a newer image, naming the image the container runs; each costs
-    /// exactly the one exec of the verb.
-    #[test]
-    fn an_endpoint_that_rejects_the_verb_or_answers_in_another_protocol_is_one_image_skip() {
-        use super::super::{docker, forge_auth, Config};
-        let workspace = tempfile::tempdir().unwrap();
-        let config = Config {
+    /// A seat whose `seat-reclaim` execs the fake Docker answers (#17166).
+    fn seat_config() -> super::super::Config {
+        use super::super::Config;
+        Config {
             schema_version: 1,
             account: "alice".into(),
             container: "loom-codex-workspace-alice".into(),
@@ -2824,7 +2848,84 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
-        };
+        }
+    }
+
+    /// A fake Docker for one seat's execs (#17166): every argv it is asked
+    /// for, in order, in the returned log. The in-container version probe
+    /// (`loom-daemon --version`) answers `version` — `None` fails it too, a
+    /// container that is gone — and every other exec is `verb`'s.
+    fn seat_engine(
+        version: Option<&str>,
+        verb: impl Fn(&[String]) -> (bool, String) + 'static,
+    ) -> (
+        super::super::docker::fake::Guard,
+        std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>,
+    ) {
+        use super::super::docker;
+        let argv = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&argv);
+        let version = version.map(str::to_owned);
+        let guard = docker::fake::install_timed(Box::new(move |args, _| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            seen.borrow_mut().push(args.clone());
+            if args.iter().any(|arg| arg == "--version") {
+                return Ok(version
+                    .as_deref()
+                    .map_or((false, String::new()), |version| (true, version.to_owned())));
+            }
+            Ok(verb(&args))
+        }));
+        (guard, argv)
+    }
+
+    /// What an image that knows the verb answers a `seat-reclaim` exec with:
+    /// the protocol envelope reporting one scratch entry removed — or clap's
+    /// non-zero exit with nothing on stdout, when the command line carries a
+    /// clone-eviction flag it predates (`accepts` names the ones it knows).
+    fn an_image_accepting(
+        accepts: &'static [&'static str],
+    ) -> impl Fn(&[String]) -> (bool, String) + 'static {
+        move |args| {
+            let predates = ["--clone-max-age-secs", "--clone-remove-after-secs"]
+                .into_iter()
+                .any(|flag| args.iter().any(|arg| arg == flag) && !accepts.contains(&flag));
+            if predates {
+                return (false, String::new());
+            }
+            (
+                true,
+                serde_json::json!({
+                    "protocol": super::super::PROTOCOL,
+                    "outcome": {
+                        "worktrees_scanned": 0,
+                        "worktrees_removed": 0,
+                        "worktrees_failed": 0,
+                        "preserved": [],
+                        "bytes": 512,
+                        "scratch_removed": 1,
+                        "scratch_scanned": 1,
+                        "scratch_bytes": 512,
+                    },
+                })
+                .to_string(),
+            )
+        }
+    }
+
+    /// The ways an image the seat pass cannot drive reach the host. An image
+    /// that predates the verb: `docker exec` exits non-zero — the rejection
+    /// is on stderr, which the host never forwards — and the version probe
+    /// that follows (#17166) reads a daemon too old for the verb, so nothing
+    /// is retried and the verb itself ran exactly once. An image that knows
+    /// the verb, not this protocol, answers and is not probed at all. Both
+    /// come back as the one skip class whose cure is a newer image, naming
+    /// the image the container runs.
+    #[test]
+    fn an_endpoint_that_rejects_the_verb_or_answers_in_another_protocol_is_one_image_skip() {
+        use super::super::{docker, forge_auth};
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
         let auth = forge_auth::ExecAuth::resolve_with(
             workspace.path(),
             &config.repository,
@@ -2835,13 +2936,16 @@ mod tests {
 
         // The image predates the verb: clap rejects `seat-reclaim` and the
         // exec exits non-zero with nothing on stdout.
-        let execs = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counter = std::rc::Rc::clone(&execs);
-        let _stale = docker::fake::install_timed(Box::new(move |args, _| {
-            assert!(args.contains(&"seat-reclaim"), "{args:?}");
-            counter.set(counter.get() + 1);
-            Ok((false, String::new()))
-        }));
+        let (_stale, argv) = seat_engine(
+            Some(
+                "loom-daemon 0.19.1313 (commit 2d5fe17, built 2026-04-01T00:00:00Z, source \
+                  2d5fe17 clean)",
+            ),
+            |args| {
+                assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
+                (false, String::new())
+            },
+        );
         let skip = endpoint_skip(
             docker::seat_reclaim(
                 &config,
@@ -2854,7 +2958,18 @@ mod tests {
             image,
         )
         .unwrap_err();
-        assert_eq!(execs.get(), 1, "one exec: the verb's, no probe before it");
+        let argv = argv.borrow();
+        assert_eq!(
+            argv.len(),
+            2,
+            "the verb's exec, then the probe — never a probe first: {argv:?}"
+        );
+        assert!(
+            argv[0].iter().any(|arg| arg == "seat-reclaim")
+                && argv[1].iter().any(|arg| arg == "--version"),
+            "{argv:?}"
+        );
+        drop(argv);
         assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
         assert_eq!(skip.token(), "image");
         assert!(!skip.is_benign());
@@ -2862,6 +2977,7 @@ mod tests {
         assert!(
             reason.contains("private workspace endpoint failed")
                 && reason.contains("Docker exec failed")
+                && reason.contains("in-container loom-daemon 0.19.1313")
                 && reason.ends_with("(session image example/private-session:0.19.1313)"),
             "{reason}"
         );
@@ -2903,6 +3019,271 @@ mod tests {
         assert_eq!(SeatSkip::Other("x".into()).token(), "error");
         assert!(SeatSkip::Busy.is_benign());
         assert!(!SeatSkip::Other("x".into()).is_benign());
+    }
+
+    /// #17166: an image older than the clone-eviction flags refuses the whole
+    /// command line, so every such seat skipped `image` for good and its
+    /// scratch and merged worktrees were never reclaimed. A rejected exec is
+    /// now followed by one version probe and, when the container's daemon
+    /// predates a flag, exactly one more exec without the flags it cannot
+    /// take: the seat is reclaimed — only clone eviction is lost — and the
+    /// walk reports it as a seat that ran.
+    #[test]
+    fn an_image_that_rejects_a_clone_flag_is_driven_once_more_with_the_flags_it_knows() {
+        use super::super::{docker, forge_auth, ROOT};
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
+        let auth = forge_auth::ExecAuth::resolve_with(
+            workspace.path(),
+            &config.repository,
+            &|_| None,
+            &|_| None,
+        );
+        let image = Some("example/private-session:0.20.59");
+        let drive = || {
+            endpoint_skip(docker::seat_reclaim(&config, 3600, 604_800, 2_592_000, 60, &auth), image)
+        };
+
+        // 0.20.59, the incident's image: the verb, and neither clone flag
+        // (#16005 landed in 0.20.62).
+        let mut reclaimed = None;
+        let (_stale, argv) = seat_engine(
+            Some(
+                "loom-daemon 0.20.59 (commit 9f1c2aa, built 2026-11-29T00:00:00Z, source \
+                  9f1c2aa clean)",
+            ),
+            an_image_accepting(&[]),
+        );
+        let logs = crate::test_log_capture::capture_logs(|| reclaimed = Some(drive()));
+        let outcome = reclaimed
+            .expect("the seat was driven")
+            .expect("the seat is reclaimed, not skipped for its image");
+        assert_eq!(outcome.scratch_removed, 1);
+        assert_eq!(
+            (outcome.trees_removed, outcome.clones_removed),
+            (0, 0),
+            "clone eviction is skipped, not an error"
+        );
+        let argv = argv.borrow();
+        assert_eq!(argv.len(), 3, "the verb, the probe, the verb once more: {argv:?}");
+        let line = |n: usize| argv[n].join(" ");
+        assert!(
+            line(0).contains(
+                "seat-reclaim --account alice --max-age-secs 3600 --clone-max-age-secs 604800 \
+                 --clone-remove-after-secs 2592000 --grace-secs 60"
+            ),
+            "{}",
+            line(0)
+        );
+        assert_eq!(
+            argv[1],
+            [
+                "exec",
+                "--workdir",
+                ROOT,
+                config.container.as_str(),
+                "loom-daemon",
+                "--version"
+            ],
+            "the probe reads the container's own daemon, under no credential"
+        );
+        assert!(
+            line(2).contains("seat-reclaim --account alice --max-age-secs 3600 --grace-secs 60"),
+            "base flags only: {}",
+            line(2)
+        );
+        assert!(!line(2).contains("--clone-"), "{}", line(2));
+        let envs = |n: usize| argv[n].iter().filter(|arg| *arg == "--env").count();
+        assert_eq!(envs(2), envs(0), "the retry runs under the verb's own credential scope");
+        let fallback = lines_at(&logs, log::Level::Info);
+        assert_eq!(fallback.len(), 1, "{logs:?}");
+        assert!(
+            fallback[0].contains("in-container loom-daemon 0.20.59")
+                && fallback[0].contains("--clone-max-age-secs")
+                && fallback[0].contains("--clone-remove-after-secs"),
+            "{}",
+            fallback[0]
+        );
+        drop(argv);
+
+        // The walk reports the seat as reclaimed, not `skip(image)`.
+        let report = walk(vec![SeatWalkResult {
+            account: "agent-1".into(),
+            result: Ok(outcome),
+            elapsed: std::time::Duration::from_millis(300),
+        }]);
+        assert!(report.unusable_cause().is_none() && report.unusable_warning().is_none());
+        let logs = crate::test_log_capture::capture_logs(|| {
+            report_walk(Path::new("/origin"), &report, std::time::Duration::from_secs(1));
+        });
+        assert!(lines_at(&logs, log::Level::Warn).is_empty(), "{logs:?}");
+        let line = lines_at(&logs, log::Level::Info)[0];
+        assert!(
+            line.contains("1 seat(s): 0 worktree(s), 1 scratch entries, 0 tree(s), 0 clone(s)")
+                && line.contains("[agent-1=0.3s:ran]"),
+            "{line}"
+        );
+
+        // An image between the two flags (0.20.62–0.20.66) keeps the one it
+        // knows: the retry carries `--clone-max-age-secs` alone.
+        let (_middle, argv) = seat_engine(
+            Some("loom-daemon 0.20.64 (commit 4d5fe17, built 2026-11-30T00:00:00Z)"),
+            an_image_accepting(&["--clone-max-age-secs"]),
+        );
+        drive().expect("reclaimed without the flag it predates");
+        let argv = argv.borrow();
+        assert_eq!(argv.len(), 3, "{argv:?}");
+        let retry = argv[2].join(" ");
+        assert!(
+            retry.contains("--clone-max-age-secs 604800")
+                && !retry.contains("--clone-remove-after-secs"),
+            "{retry}"
+        );
+    }
+
+    /// #17166: only a flag the container's daemon predates is retried. A
+    /// verb that answers (in another protocol) is not probed; a probe that
+    /// reads nothing (the container is gone), a daemon that already accepts
+    /// every flag, and one older than the verb itself each get no second
+    /// exec; and a Docker that cannot be asked at all is neither. Every one
+    /// is still the `image` skip, naming the daemon the probe read.
+    #[test]
+    fn a_failure_that_is_not_a_rejected_flag_is_never_retried() {
+        use super::super::{docker, forge_auth};
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
+        let auth = forge_auth::ExecAuth::resolve_with(
+            workspace.path(),
+            &config.repository,
+            &|_| None,
+            &|_| None,
+        );
+        let image = Some("example/private-session:0.20.70");
+        let drive = || {
+            endpoint_skip(docker::seat_reclaim(&config, 3600, 604_800, 2_592_000, 60, &auth), image)
+        };
+        let rejects = |args: &[String]| {
+            assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
+            (false, String::new())
+        };
+
+        // Another protocol: the verb ran, so there is nothing to probe.
+        let (_fake, argv) = seat_engine(
+            Some("loom-daemon 0.20.70 (commit 4d5fe17, built 2026-12-01T00:00:00Z)"),
+            |_| (true, r#"{"protocol":"loom-private-workspace-v0","outcome":{}}"#.to_string()),
+        );
+        let skip = drive().unwrap_err();
+        assert_eq!(argv.borrow().len(), 1, "no probe, no retry: {:?}", argv.borrow());
+        assert!(
+            matches!(skip, SeatSkip::EndpointUnusable(_))
+                && skip.to_string().contains("protocol mismatch"),
+            "{skip}"
+        );
+
+        // A probe that names nothing to fall back to: no version at all, a
+        // current daemon, one that predates the verb.
+        for (version, named) in [
+            (None, "in-container loom-daemon version unknown".to_string()),
+            (
+                Some("loom-daemon 0.20.103 (commit 93013fd, built 2026-12-07T04:39:34Z)"),
+                "in-container loom-daemon 0.20.103".to_string(),
+            ),
+            (
+                Some("loom-daemon 0.20.3 (commit 8c1d2aa, built 2026-11-20T00:00:00Z)"),
+                "in-container loom-daemon 0.20.3".to_string(),
+            ),
+        ] {
+            let (_fake, argv) = seat_engine(version, rejects);
+            let skip = drive().unwrap_err();
+            assert_eq!(
+                argv.borrow().len(),
+                2,
+                "the verb and the probe, never a second verb: {:?}",
+                argv.borrow()
+            );
+            assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip}");
+            assert!(skip.to_string().contains(&named), "{}", skip.to_string());
+        }
+
+        // Docker itself is not answering: neither probed nor retried.
+        let execs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&execs);
+        let _gone = docker::fake::install_timed(Box::new(move |args, _| {
+            counter.set(counter.get() + 1);
+            assert!(args.contains(&"seat-reclaim"), "{args:?}");
+            Err(anyhow::anyhow!("fake Docker: engine offline"))
+        }));
+        let skip = drive().unwrap_err();
+        assert_eq!(execs.get(), 1, "no probe of an engine that is not answering");
+        assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip}");
+    }
+
+    /// #17166: a walk no seat of which could be driven is one operator-facing
+    /// failure naming the daemon inside the containers and the release the
+    /// seat pass is written against — the two versions an operator compares
+    /// before rebuilding the image — in its warning and in the cause the
+    /// eager-reclaim alert reads.
+    #[serial_test::serial]
+    #[test]
+    fn a_walk_that_could_drive_no_seat_names_the_in_container_and_the_required_versions() {
+        use super::super::{docker, forge_auth};
+        reset_state_for_test();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
+        let auth = forge_auth::ExecAuth::resolve_with(
+            workspace.path(),
+            &config.repository,
+            &|_| None,
+            &|_| None,
+        );
+        // An image older than the verb itself (#14678).
+        let (_fake, _argv) = seat_engine(
+            Some("loom-daemon 0.20.9 (commit 2d5fe17, built 2026-11-19T00:00:00Z)"),
+            |args| {
+                assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
+                (false, String::new())
+            },
+        );
+        let skip = endpoint_skip(
+            docker::seat_reclaim(
+                &config,
+                3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                60,
+                &auth,
+            ),
+            Some("example/private-session:0.20.9"),
+        )
+        .unwrap_err();
+        assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
+        let report = walk(
+            (1..=2)
+                .map(|i| skipped(&format!("agent-{i}"), 300, skip.clone()))
+                .collect(),
+        );
+
+        // The versions an operator compares, pinned here on purpose: the
+        // incident's in-container daemon, the verb's first release and the
+        // newest flag's.
+        let versions = ["in-container loom-daemon 0.20.9", "0.20.14", "0.20.67"];
+        let warning = report.unusable_warning().expect("the walk warns");
+        for needle in versions
+            .into_iter()
+            .chain(["example/private-session:0.20.9", "update the session image"])
+        {
+            assert!(warning.contains(needle), "warning missing {needle:?}: {warning}");
+        }
+        let cause = report.unusable_cause().expect("no seat ran");
+        for needle in versions {
+            assert!(cause.contains(needle), "cause missing {needle:?}: {cause}");
+        }
+        let logs = crate::test_log_capture::capture_logs(|| {
+            report_walk(Path::new("/origin"), &report, std::time::Duration::from_secs(1));
+        });
+        assert_eq!(lines_at(&logs, log::Level::Warn).len(), 1, "{logs:?}");
+        record_walk_cause(&report);
+        assert!(last_walk_cause().is_some_and(|kept| kept == cause), "{:?}", last_walk_cause());
     }
 
     /// AC: a non-benign skip is a `warn` naming the account, the verb and
