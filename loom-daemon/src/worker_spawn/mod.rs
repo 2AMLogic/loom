@@ -1590,19 +1590,7 @@ fn run_preflight(
                         command.env("LOOM_MODEL", model);
                     }
                 }
-                let tap = crate::runtime_preference::Tap::runtime(&runtime).to_string();
-                let launch = serde_json::json!({
-                    "schema": 1,
-                    "runtime": runtime,
-                    "tap": tap,
-                    "model": model,
-                    "credentialSource": "pool",
-                    "credentialProvider": selected.provider,
-                    "credentialAccount": selected.name,
-                    "usage": "none",
-                    "billing": "not-measured",
-                })
-                .to_string();
+                let launch = credential::tier3_launch_record(&runtime, model.as_deref(), &selected);
                 writeln!(log, "# LOOM_LAUNCH {launch}").map_err(|e| {
                     LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
                 })?;

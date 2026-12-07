@@ -311,6 +311,32 @@ pub(super) fn resolve_tier3(
     Ok(selected)
 }
 
+/// The `# LOOM_LAUNCH` JSON for a tier-3 pooled launch (#14945). It names the
+/// pool the account was selected from (`credentialPool`, #16597), exactly as
+/// the main emitter does, so a later failure of this launch is attributed to
+/// that pool and never to whichever pool holds the account name when the
+/// record is ingested. Names the account, never the key.
+pub(super) fn tier3_launch_record(
+    runtime: &str,
+    model: Option<&str>,
+    selected: &api_keys_pool::select::SelectedApiKey,
+) -> String {
+    let tap = crate::runtime_preference::Tap::runtime(runtime).to_string();
+    serde_json::json!({
+        "schema": 1,
+        "runtime": runtime,
+        "tap": tap,
+        "model": model,
+        "credentialSource": "pool",
+        "credentialProvider": selected.provider,
+        "credentialAccount": selected.name,
+        "credentialPool": selected.site.origin(),
+        "usage": "none",
+        "billing": "not-measured",
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +574,38 @@ mod tests {
         let resolved = resolve(tmp.path(), &mapped(&pairs, None)).unwrap();
         assert_eq!(resolved.source, Source::None);
         assert!(child_env(&resolved).is_empty());
+    }
+
+    /// #16597: a tier-3 pooled launch record names the pool its account was
+    /// selected from, so a later failure is attributed to that pool.
+    #[test]
+    fn a_tier3_pooled_launch_record_names_its_pool() {
+        use crate::api_keys_pool::fleet::{Link, Site, ORIGIN_SHARED, ORIGIN_WORKSPACE};
+        let selected = |link: Link| api_keys_pool::select::SelectedApiKey {
+            provider: "gemini".into(),
+            name: "alpha".into(),
+            credential: api_keys_pool::registry::Credential {
+                env_name: "GEMINI_API_KEY".into(),
+                value: "secret-value".into(),
+            },
+            path: std::path::PathBuf::from("/nonexistent/alpha"),
+            site: Site {
+                workspace: std::path::PathBuf::from("/nonexistent/ws"),
+                root: std::path::PathBuf::from("/nonexistent/pool"),
+                link,
+            },
+            lease: None,
+        };
+        for (link, origin) in [
+            (Link::Shared(None), ORIGIN_SHARED),
+            (Link::Local, ORIGIN_WORKSPACE),
+        ] {
+            let text = tier3_launch_record("agy", Some("m"), &selected(link));
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["credentialPool"], origin);
+            assert_eq!(value["credentialSource"], "pool");
+            assert_eq!(value["credentialAccount"], "alpha");
+            assert!(!text.contains("secret-value"), "the key never reaches the record");
+        }
     }
 }
