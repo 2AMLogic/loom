@@ -1954,6 +1954,274 @@ fn opencode_step_close_preserves_launch_runtime_and_writes_newly_available_token
     assert_eq!(spans[0].attributes["loom.tokens.input"], "10");
 }
 
+/// #16938: the three `no-outcome-line` endings of an OpenCode Builder step,
+/// in the stream shape a fleet worker's OpenCode install writes — a tool
+/// call, then a final message that is a length cut, ordinary prose, or the
+/// refused `target=none` line.
+fn opencode_step_stream(final_text: Option<&str>, reason: &str) -> String {
+    fn event(kind: &str, part_type: &str, fields: serde_json::Value) -> String {
+        let mut part = serde_json::json!({
+            "id": "prt_fixture", "messageID": "msg_fixture", "sessionID": "ses_step",
+            "type": part_type,
+        });
+        part.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::json!({
+            "type": kind, "timestamp": 1_796_550_751_000_u64, "sessionID": "ses_step",
+            "part": part,
+        })
+        .to_string()
+    }
+    let mut lines = vec![
+        event("step_start", "step-start", serde_json::json!({})),
+        event(
+            "tool_use",
+            "tool",
+            serde_json::json!({"tool": "loom_read", "callID": "call_1", "state": {"status": "completed"}}),
+        ),
+        event(
+            "step_finish",
+            "step-finish",
+            serde_json::json!({"reason": "tool-calls", "tokens": {"input": 1000, "output": 40, "reasoning": 500}}),
+        ),
+        event("step_start", "step-start", serde_json::json!({})),
+    ];
+    if let Some(text) = final_text {
+        lines.push(event("text", "text", serde_json::json!({"text": text})));
+    }
+    lines.push(event(
+        "step_finish",
+        "step-finish",
+        serde_json::json!({"reason": reason, "tokens": {"input": 1000, "output": 1, "reasoning": 31_999}}),
+    ));
+    lines.join("\n")
+}
+
+/// Drive an OpenCode Builder step's close with `stream` in its own dispatch
+/// region, and return the spans journalled under its root. The store holds
+/// the session's row: the whole session's counters, its reasoning a column
+/// of its own.
+fn close_opencode_step(sweep_id: &str, stream: &str) -> Vec<crate::telemetry::trace::SpanRecord> {
+    use crate::telemetry::trace::store::TraceStore;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let db = dir.path().join("opencode.db");
+    let _db = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+    let _tick_journal = crate::env_test_support::EnvGuard::set(
+        crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV,
+        dir.path().join("ticks.jsonl"),
+    );
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, model TEXT, tokens_input INTEGER,
+             tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+             tokens_cache_write INTEGER, directory TEXT NOT NULL, time_created INTEGER NOT NULL);
+             INSERT INTO session VALUES ('ses_step', '{\"id\":\"glm-fixture\",\"providerID\":\"fixture\"}',
+             2000, 41, 32499, 0, 0, '/repo', 1);",
+        )
+        .unwrap();
+    let log = write_step_log(
+        dir.path(),
+        sweep_id,
+        &format!("{}\n{stream}", launch_line("opencode", "friendli", "glm-flash")),
+    );
+    let store = TraceStore::new(&root);
+    let saved = store.load_or_create(&root, sweep_id).unwrap();
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    emit_for_step(
+        &root,
+        "builder",
+        started,
+        &RoleTickOutcome::Failure("step exited without an outcome line".to_string()),
+        Some(ResolvedLaunch::new("zai-org/GLM-5.3", "high")),
+        StepTelemetry {
+            runtime: Some("opencode"),
+            trace_context: Some(&saved.context),
+            failure: None,
+            sweep_id,
+            // The registry's own projection of a step whose line does not
+            // parse: `none`, an empty reason.
+            step_outcome: Some(("none".to_string(), String::new())),
+            item: (42, false),
+            stage: "builder",
+            log_path: &log,
+        },
+    );
+    crate::telemetry::trace::journal::Journal::for_context(&store.path(&root, sweep_id))
+        .completed()
+        .unwrap()
+        .into_iter()
+        .filter(|span| span.context.trace_id == saved.context.trace_id)
+        .collect()
+}
+
+/// #16938: an OpenCode step's close journals one `loom.runtime.finish` span
+/// per session its own dispatch region names, under the step's root. From
+/// the three `no-outcome-line` endings — which the step's usage span shows
+/// identically — the finish span alone tells them apart, and the usage span
+/// keeps its meaning: the session's totals, reasoning folded into output.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn an_opencode_step_close_journals_a_finish_span_telling_the_no_outcome_line_endings_apart() {
+    use crate::observability::runtime_usage::spans::UsageScope;
+    use crate::sweep_registry::step_spawn::capture::read_outcome_line;
+    use crate::telemetry::trace::{SpanName, SpanRecord};
+
+    let refused = "No eligible issue was found.\n\nLOOM_STEP_OUTCOME role=builder target=none \
+                   class=refused reason=no_eligible_issue";
+    let endings = [
+        ("step-builder-42-length", None, "length", Some("length"), Some("none"), None),
+        (
+            "step-builder-42-prose",
+            Some("I could not finish: the worktree needs a rebase first."),
+            "stop",
+            Some("stop"),
+            Some("none"),
+            None,
+        ),
+        (
+            "step-builder-42-refused",
+            Some(refused),
+            "stop",
+            Some("stop"),
+            Some("rejected"),
+            Some("target_not_number"),
+        ),
+    ];
+    for (sweep_id, text, reason, want_reason, want_line, want_reject) in endings {
+        let spans = close_opencode_step(sweep_id, &opencode_step_stream(text, reason));
+        let (usage, finish): (Vec<&SpanRecord>, Vec<&SpanRecord>) = (
+            spans
+                .iter()
+                .filter(|span| span.name == SpanName::RuntimeUsage)
+                .collect(),
+            spans
+                .iter()
+                .filter(|span| span.name == SpanName::RuntimeFinish)
+                .collect(),
+        );
+        let [usage] = usage.as_slice() else {
+            panic!("one model, one usage span: {usage:?}")
+        };
+        let [finish] = finish.as_slice() else {
+            panic!("one session, one finish span: {finish:?}")
+        };
+        let parent = usage.parent_span_id.clone();
+        fn attr<'a>(span: &'a SpanRecord, key: &str) -> Option<&'a str> {
+            span.attributes.get(key).map(String::as_str)
+        }
+
+        // The store as it was: the same usage span for every ending — the
+        // session's totals, its 32,499 reasoning tokens folded into output,
+        // no reasoning count and no finish reason.
+        assert_eq!(attr(usage, "loom.usage.scope"), Some(UsageScope::Execution.as_str()));
+        assert_eq!(attr(usage, "loom.tokens.input"), Some("2000"));
+        assert_eq!(attr(usage, "loom.tokens.output"), Some("32540"));
+        assert!(usage.attributes.keys().all(|key| !key.contains("finish")));
+
+        // The finish span: the final message alone, under the same root.
+        assert_eq!(finish.parent_span_id, parent);
+        assert_eq!(attr(finish, "loom.attempt"), Some("1"));
+        assert_eq!(attr(finish, "loom.sweep_id"), Some(sweep_id));
+        assert_eq!(attr(finish, "loom.runtime"), Some("opencode"));
+        assert_eq!(attr(finish, "loom.role"), Some("builder"));
+        assert_eq!(attr(finish, "loom.finish.reason"), want_reason, "{sweep_id}");
+        assert_eq!(attr(finish, "loom.finish.reasoning_tokens"), Some("31999"), "{sweep_id}");
+        assert_eq!(attr(finish, "loom.finish.outcome_line"), want_line, "{sweep_id}");
+        assert_eq!(attr(finish, "loom.finish.outcome_line_reject"), want_reject, "{sweep_id}");
+        // Not one byte of the session's text is on either span.
+        for span in [usage, finish] {
+            assert!(
+                span.attributes
+                    .values()
+                    .all(|value| !value.contains("rebase") && !value.contains("No eligible")),
+                "{}",
+                span.name.as_str()
+            );
+        }
+    }
+
+    // The step's own outcome classification is unchanged: no ending's line
+    // parses, exactly as before.
+    let dir = tempdir().unwrap();
+    let log = write_step_log(
+        dir.path(),
+        "step-builder-42-parser",
+        &format!(
+            "{}\n{}\n",
+            launch_line("opencode", "friendli", "glm-flash"),
+            opencode_step_stream(Some(refused), "stop")
+        ),
+    );
+    assert!(read_outcome_line(
+        &log,
+        "step-builder-42-parser",
+        crate::step_role::StepRole::Builder,
+        42
+    )
+    .is_none());
+}
+
+/// #16938: the finish spans are an OpenCode step's alone. A step whose launch
+/// names no runtime journals none, whatever its log carries.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_step_on_another_runtime_journals_no_finish_span() {
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let (_journal, _env) = stage_tick_env(dir.path(), &root, "builder", "");
+    let log = write_step_log(
+        dir.path(),
+        "step-builder-42-claude",
+        &opencode_step_stream(
+            Some("LOOM_STEP_OUTCOME role=builder target=none class=refused"),
+            "stop",
+        ),
+    );
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "step-builder-42-claude")
+        .unwrap();
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    emit_for_step(
+        &root,
+        "builder",
+        started,
+        &RoleTickOutcome::Failure("fixture".to_string()),
+        None,
+        StepTelemetry {
+            runtime: None,
+            trace_context: Some(&saved.context),
+            failure: None,
+            sweep_id: "step-builder-42-claude",
+            step_outcome: Some(("none".to_string(), String::new())),
+            item: (42, false),
+            stage: "builder",
+            log_path: &log,
+        },
+    );
+    let spans = Journal::for_context(&store.path(&root, "step-builder-42-claude"))
+        .completed()
+        .unwrap();
+    assert!(
+        spans
+            .iter()
+            .all(|span| span.name != SpanName::RuntimeFinish),
+        "{spans:?}"
+    );
+}
+
 /// #15911 AC4(a, b): a spawned Claude tick whose transcript has no token rows
 /// (`no_usage_tokens`, while keeping observed `actions`) or has no attributable
 /// transcripts at all (`no_attributable_usage`) journals a `usage_missing` span
