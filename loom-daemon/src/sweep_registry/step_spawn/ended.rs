@@ -91,6 +91,74 @@ pub struct AttemptEvidence {
     /// which route the attempt ran on. `None` when none was reported, so a
     /// launch that never started is attributed to no route (#16802).
     pub runtime: Option<String>,
+    /// What the claim release did with a clean-exit Builder step's pushed
+    /// branch that had no PR (#17036); `None` for every other step.
+    pub pr_recovery: Option<PrRecovery>,
+}
+
+/// What became of a clean-exit Builder step's pushed, PR-less branch
+/// (#17036), as its claim release decided it. One value, and every token the
+/// ledger, the captain release and the role attempt record for it comes from
+/// here ([`ProviderRefusal`]'s shape), so no two of them can disagree about
+/// one step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrRecovery {
+    /// The branch had no PR; the daemon opened `pr` from it before the
+    /// claim was released.
+    Opened(u32),
+    /// The branch had no PR and the adopt path refused or failed: the work
+    /// stays on the branch, out of review.
+    Refused,
+}
+
+impl PrRecovery {
+    /// The PR the daemon opened.
+    #[must_use]
+    pub fn opened_pr(self) -> Option<u32> {
+        match self {
+            Self::Opened(pr) => Some(pr),
+            Self::Refused => None,
+        }
+    }
+
+    /// The ledger's outcome ([`crate::step_dispatch::outcome_ledger`]): an
+    /// opened PR is the Builder's verdict, under its own token; a recovery
+    /// that was refused is a failure whose reason names the branch.
+    #[must_use]
+    pub fn ledger_outcome(self) -> crate::step_dispatch::outcome_ledger::StepOutcome {
+        use crate::step_dispatch::outcome_ledger::{self, OutcomeClass, StepOutcome};
+        match self {
+            Self::Opened(_) => {
+                StepOutcome::new(OutcomeClass::Verdict, outcome_ledger::PR_RECOVERED)
+            }
+            Self::Refused => StepOutcome::new(OutcomeClass::Failed, outcome_ledger::PUSHED_NO_PR),
+        }
+    }
+
+    /// The captain release outcome and reason (#12450): a PR the daemon
+    /// opened is progress, never a no-progress release. A refused recovery
+    /// changes nothing there, so `None`.
+    #[must_use]
+    pub fn release_outcome(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Opened(_) => Some((
+                super::capture::StepOutcomeClass::Verdict.as_str(),
+                crate::step_dispatch::outcome_ledger::PR_RECOVERED,
+            )),
+            Self::Refused => None,
+        }
+    }
+
+    /// The role attempt's failure site
+    /// ([`crate::observability::lifecycle::step`]).
+    #[must_use]
+    pub fn step_site(self) -> crate::observability::lifecycle::step::StepSite {
+        use crate::observability::lifecycle::step;
+        match self {
+            Self::Opened(_) => step::PR_RECOVERED,
+            Self::Refused => step::NO_PR_PUSHED_BRANCH,
+        }
+    }
 }
 
 /// Why a step's launch was refused by its provider, as its exit-time

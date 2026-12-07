@@ -1347,6 +1347,233 @@ fn trailing_stop_review_posts_marker_with_raw_text() {
     assert!(ee[0].1.contains("**Overall verdict:** request-changes."), "{}", ee[0].1);
 }
 
+// ---- #16949: the Codex runner's trailer is not review text -------------------
+
+/// The trailer `spawn-codex.sh` writes after the model's final message — the
+/// shape measured on 2026-12-03 (2AMLogic/2am#9312): the CLI's `tokens used`
+/// summary, the launcher's colorized `spawn-codex:` diagnostics (ANSI escapes
+/// in caret notation, as that capture held them), a bash diagnostic from the
+/// launcher script, and the adapter's terminal record.
+const CODEX_TRAILER: &str = "tokens used\n\
+     37,443\n\
+     ^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: session=01a23d51-f5f2-7fa0-bf13-f2021babe003\n\
+     ^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: transcript=/home/ubuntu/.loom/codex-profiles/agent-8/sessions/2026/12/03/rollout-2026-12-03T19-11-51-01a23d51-f5f2-7fa0-bf13-f2021babe003.jsonl\n\
+     ^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: tokens_used=37443\n\
+     /home/ubuntu/GitHub/sg13g2-pll/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n\
+     # LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none\n";
+
+/// The launcher lines that end a codex session, one kind at a time: each is
+/// the first trailer line in some log, so each ends the review alone. The
+/// timestamped diagnostics come in both forms a captured log holds — the
+/// escape byte, and its `^[` caret rendering.
+const CODEX_TRAILER_LINES: [&str; 11] = [
+    "tokens used",
+    "^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: session=01a23d51-f5f2-7fa0-bf13-f2021babe003",
+    "\u{1b}[0;34m[2026-12-03T19:14:28Z]\u{1b}[0m spawn-codex: tokens_used=37443",
+    "^[[1;33m[2026-12-03T19:14:28Z]^[[0m WARN spawn-codex: exited 0 but the sandbox refused every shell command",
+    "\u{1b}[0;31m[2026-12-03T19:14:28Z]\u{1b}[0m ERROR spawn-codex: classifier returned an invalid category",
+    "/home/ubuntu/GitHub/sg13g2-pll/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "/home/ubuntu/customer worktree/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "/home/ubuntu/Pat's workspace/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "# LOOM_TERMINAL_RESULT v=1 provider=aider account=unknown category=SUCCESS exit_code=0",
+    "# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none",
+];
+
+#[test]
+fn parse_review_ends_at_the_codex_trailer() {
+    for key in [Key::Ee, Key::Market] {
+        let review = valid_review(key);
+        let r = parse_review(key, &format!("{LAUNCHER_NOISE}{review}{CODEX_TRAILER}"))
+            .expect("the verdict still parses");
+        assert_eq!(r.token, key.approving_tokens()[0], "{key:?}");
+        assert_eq!(r.text, review.trim_end(), "{key:?}");
+    }
+}
+
+#[test]
+fn each_codex_trailer_line_ends_the_review_on_its_own() {
+    for key in [Key::Ee, Key::Market] {
+        for line in CODEX_TRAILER_LINES {
+            let out = format!("{}{line}\nwritten after the trailer\n", valid_review(key));
+            let r = parse_review(key, &out).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+            assert_eq!(r.token, key.approving_tokens()[0], "{line:?}");
+            assert_eq!(r.text, valid_review(key).trim_end(), "{line:?}");
+        }
+    }
+}
+
+#[test]
+fn review_prose_that_mentions_the_trailer_words_is_review_text() {
+    // Only a line that is the trailer's shape ends the review; a real
+    // terminal record appended after the final finding still ends extraction.
+    const REAL_TERMINAL_RECORD: &str = "# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 \
+         category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none";
+    for key in [Key::Ee, Key::Market] {
+        for line in [
+            "The runner's `tokens used` count was 50,756.",
+            "tokens used by the session are not a finding.",
+            "- tokens used: 50,756",
+            "`spawn-codex: session=01a23d51-f5f2-7fa0-bf13-f2021babe003` was the launcher's last line.",
+            "spawn-codex: tokens_used=37443 is launcher output, not a finding.",
+            "At [2026-12-03T19:14:28Z] the session ended with no further spawn-codex: line.",
+            "spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input, quoted without its path.",
+            "`customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input`",
+            "- /home/ubuntu/customer worktree/.loom/scripts/spawn-codex.sh: line 1477: warning: ignored null byte",
+            "1. Investigate scripts/spawn-codex.sh: line 1477: warning: ignored null byte in input.",
+            "`# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8` closes the session.",
+            "# LOOM_TERMINAL_RESULT is the record to read",
+            "# LOOM_TERMINAL_RESULT v=4 compatibility",
+            "# LOOM_TERMINAL_RESULT v=4",
+            "# LOOM_TERMINAL_RESULT v=4 provider=codex notes",
+            "# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 extra",
+        ] {
+            let out = format!(
+                "{}{line}\nlast line of the review\n{REAL_TERMINAL_RECORD}\nwritten after the trailer\n",
+                valid_review(key)
+            );
+            let r = parse_review(key, &out).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+            assert!(r.text.contains(line), "{line:?} is prose: {:?}", r.text);
+            assert!(r.text.ends_with("last line of the review"), "{line:?}: {:?}", r.text);
+            assert!(!r.text.contains("written after the trailer"), "{line:?}: {:?}", r.text);
+        }
+    }
+}
+
+#[test]
+fn parse_review_starts_at_the_heading_however_its_line_begins() {
+    // The measured gluing (2AMLogic/2am#9312): a codex role log is the
+    // reviewer's stdout and the CLI's stderr written into one file, with no
+    // line break where they meet — so the heading follows a source citation,
+    // a table row or a `codex_core` diagnostic on the same line.
+    for (key, token) in [(Key::Ee, "approve"), (Key::Market, "competitive")] {
+        let review = format!(
+            "{} sg13g2-pll\n\n**Overall verdict:** {token}, small and sane.\n\n\
+             ### Sources\n\n\
+             - sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md\n",
+            key.review_heading()
+        );
+        for before in [
+            "- sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md",
+            "| [Design evidence tiers](https://github.com/2AMLogic/klayout-tools/blob/main/docs/design-evidence-tiers.md) | Block kind, verification rules and T1 items 5, 6 and 9 | Corner coverage and reproducibili",
+            "2026-11-30T20:39:49.583479Z ERROR codex_core::session: failed to record rollout items: thread 01a22e2d-3",
+        ] {
+            let out = format!("{LAUNCHER_NOISE}{before}{review}{CODEX_TRAILER}");
+            let r = parse_review(key, &out).unwrap_or_else(|e| panic!("{before:?}: {e}"));
+            assert_eq!(r.token, token, "{key:?}: {before:?}");
+            assert_eq!(r.text, review.trim_end(), "{key:?}: {before:?}");
+        }
+    }
+}
+
+/// A review for `key` of exactly `len` characters: the heading, the verdict
+/// line, a findings paragraph and a `### Sources` section whose last line is
+/// a citation.
+fn sized_review(key: Key, token: &str, len: usize) -> String {
+    let head = format!(
+        "{} sg13g2-pll\n\n**Overall verdict:** {token}, small and sane.\n\n### Findings\n\n",
+        key.review_heading()
+    );
+    let sources = "\n### Sources\n\n\
+                   - sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md\n";
+    let review = format!("{head}{}{sources}", "x".repeat(len - head.len() - sources.len()));
+    assert_eq!(review.chars().count(), len);
+    review
+}
+
+#[test]
+fn a_review_that_fits_posts_one_marker_though_the_log_carries_the_codex_trailer() {
+    // The reproduction from the issue: 3,990 characters fit one part. With
+    // the citation glued onto the heading line and the runner's trailer
+    // after the last source line counted in, the review was posted as two
+    // comments, the second nothing but trailer.
+    const CITATION: &str =
+        "- sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md";
+    const SPACED_PATH_TRAILER: &str =
+        "customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n\
+         # LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none\n";
+    const APOSTROPHE_PATH_TRAILER: &str =
+        "/home/ubuntu/Pat's workspace/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n";
+    let raw_ansi_trailer = CODEX_TRAILER.replace("^[", "\u{1b}");
+    assert!(raw_ansi_trailer.contains("\u{1b}[0;34m") && !raw_ansi_trailer.contains("\u{1b}[["));
+    for trailer in [
+        CODEX_TRAILER.to_string(),
+        raw_ansi_trailer,
+        SPACED_PATH_TRAILER.to_string(),
+        APOSTROPHE_PATH_TRAILER.to_string(),
+    ] {
+        for (key, token, role) in [
+            (Key::Ee, "approve", "ratification-ee"),
+            (Key::Market, "competitive", "ratification-market"),
+        ] {
+            let review = sized_review(key, token, 3_990);
+            let log = format!("{LAUNCHER_NOISE}{CITATION}{review}{trailer}");
+            let (ee, market) = if key == Key::Ee {
+                (log, valid_review(Key::Market))
+            } else {
+                (valid_review(Key::Ee), log)
+            };
+            let mut r = KeyedRunner {
+                ee,
+                market,
+                calls: Vec::new(),
+            };
+            let sink = Sink::default();
+            run_lane(
+                &cfg(),
+                None,
+                "o/r",
+                &Prs {
+                    author: "alice",
+                    listed: 0.into(),
+                },
+                &Instr { fail_market: false },
+                &sink,
+                &mut r,
+            );
+            let posted = sink.posted.borrow().clone();
+            let (marker, continuations) = posted_parts(&posted, role);
+            assert!(continuations.is_empty(), "the review fits one comment: {continuations:?}");
+            assert!(!marker.contains("Review part"), "{marker}");
+            assert_eq!(review_text_of(&marker), review.trim_end(), "{marker}");
+            assert_eq!(scan_markers(&marker)[0].verdict.as_deref(), Some(token));
+            assert_eq!(posted.len(), 2, "one comment per key: {posted:?}");
+            for session_log in [
+                "spawn-codex",
+                "customer worktree",
+                "codex-profiles",
+                "tokens used",
+                "LOOM_TERMINAL_RESULT",
+            ] {
+                assert!(!marker.contains(session_log), "the session's log is posted: {marker}");
+            }
+            let keys = keys_marked(&comments(&sink), HEAD, BLOCK);
+            assert!(keys.contains(&Key::Ee) && keys.contains(&Key::Market), "{keys:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_review_with_the_codex_trailer_still_splits_and_loses_only_the_trailer() {
+    // Genuinely long: it still posts in parts that reassemble the review
+    // exactly, and no part is the trailer.
+    let body = format!("{}\n{CODEX_TRAILER}", "x".repeat(MAX_VERDICT_CHARS + 500));
+    let sink = Sink::default();
+    let results = post_ee_review(&sink, &body);
+    assert_eq!(results[0].1, vec![(Key::Ee, KeyPost::Posted)]);
+    let posted = sink.posted.borrow().clone();
+    let (marker, continuations) =
+        assert_posted_whole(&posted, &ee_review_text(&"x".repeat(MAX_VERDICT_CHARS + 500)));
+    assert_eq!(continuations.len(), 1, "the review alone needs a second part");
+    assert!(marker.contains("Review part 1/2"), "{marker}");
+    assert!(continuations[0].contains("Review part 2/2"), "{}", continuations[0]);
+    for (_, b) in &posted {
+        assert!(!b.contains("spawn-codex"), "trailer posted: {b}");
+        assert!(!b.contains("tokens used"), "trailer posted: {b}");
+        assert!(!b.contains("LOOM_TERMINAL_RESULT"), "trailer posted: {b}");
+    }
+}
+
 fn page(range: std::ops::Range<u32>) -> String {
     serde_json::to_string(&range.map(|n| json!({"number": n})).collect::<Vec<_>>()).unwrap()
 }
@@ -2643,7 +2870,7 @@ fn a_reread_that_cannot_be_read_withholds_the_post_instead_of_minting_blind() {
     let sink = Sink::default();
     let prs = GoesUnreadable {
         inner: feed,
-        readable: 1.into(),
+        readable: 2.into(),
         reads: 0.into(),
     };
     let mut r = KeyedRunner {
@@ -2653,8 +2880,9 @@ fn a_reread_that_cannot_be_read_withholds_the_post_instead_of_minting_blind() {
     };
     let results = run_lane(&cfg(), None, "o/r", &prs, &CountingInstr::default(), &sink, &mut r);
     assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
-    // One read for selection, one before each key's post.
-    assert_eq!(prs.reads.get(), 3);
+    // One read for selection, one before the dispatch, one before each
+    // key's post.
+    assert_eq!(prs.reads.get(), 4);
     for (key, post) in &results[0].1 {
         match post {
             KeyPost::Withheld(WithheldClass::PostFailed, reason) => {
@@ -4318,13 +4546,15 @@ mod bound {
         assert_eq!(rows, expected);
     }
 
+    /// `key_spans_of`'s rows, spelled as literals.
+    fn spelled<const N: usize>(rows: [[&str; 5]; N]) -> Vec<[String; 5]> {
+        rows.into_iter()
+            .map(|row| row.map(str::to_string))
+            .collect()
+    }
+
     #[test]
     fn superseded_post_failed_and_deferred_keys_are_spans_too() {
-        let spelled = |rows: [[&str; 5]; 2]| -> Vec<[String; 5]> {
-            rows.into_iter()
-                .map(|row| row.map(str::to_string))
-                .collect()
-        };
         // A peer's market marker lands during the market session.
         let feed = super::Feed::new();
         let sink = Sink::default();
@@ -4376,6 +4606,300 @@ mod bound {
                 ["o/r", "7", HEAD, "market", "deferred"],
             ])
         );
+    }
+
+    // ---- #16859: a key already marked before the dispatch runs no session ---------
+
+    /// A forge whose comment history changes between selection's read and
+    /// the next one: `seed` runs right before the second read is served.
+    /// Another host's lane, or a hand-run apply, marks a key at this head
+    /// while the candidate waits for its turn in the pass.
+    struct LandsBetween<'a> {
+        inner: super::Feed,
+        seed: &'a dyn Fn(&super::Feed),
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl<'a> LandsBetween<'a> {
+        fn new(seed: &'a dyn Fn(&super::Feed)) -> Self {
+            Self {
+                inner: super::Feed::new(),
+                seed,
+                reads: 0.into(),
+            }
+        }
+    }
+
+    impl PrSource for LandsBetween<'_> {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            self.inner.open_prs()
+        }
+        fn files(
+            &self,
+            pr: u64,
+            hold: &crate::champion_hold::ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            self.inner.files(pr, hold)
+        }
+        fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
+            let read = self.reads.get() + 1;
+            self.reads.set(read);
+            if read == 2 {
+                (self.seed)(&self.inner);
+            }
+            self.inner.trusted_comments(pr)
+        }
+        fn nwo(&self) -> Option<&str> {
+            self.inner.nwo()
+        }
+    }
+
+    /// A trusted marker for `key` at this PR's head, in the canonical grammar.
+    fn seeded(f: &super::Feed, key: Key, verdict: &str) {
+        f.seed_marker(
+            ("fleet-bot[bot]", "NONE"),
+            key.wire(),
+            verdict,
+            HEAD,
+            "o/r#7",
+            crate::role_runner::ratification_dispatch::role_name(key),
+        );
+    }
+
+    #[test]
+    fn a_key_marked_after_selection_runs_no_session() {
+        let bench = Bench::new();
+        let prs = LandsBetween::new(&|f: &super::Feed| {
+            seeded(f, Key::Ee, "approve");
+            seeded(f, Key::Market, "competitive");
+        });
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut first = None;
+        let rows = key_spans_of(|| first = Some(bench.pass(&prs, &mut r, mins(0))));
+        let first = first.unwrap();
+        // Selection's read, then one right before the dispatch would go out.
+        assert_eq!(prs.reads.get(), 2);
+        assert!(r.take().is_empty(), "no session for a key already marked at the head");
+        assert!(bench.instr.fetches.borrow().is_empty(), "no instruction is read");
+        assert_eq!(*bench.instr.visibility.borrow(), 0, "no visibility read");
+        assert!(bench.sink.posted.borrow().is_empty(), "nothing is posted");
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "superseded"],
+                ["o/r", "7", HEAD, "market", "superseded"],
+            ])
+        );
+        assert_eq!((first.held, first.results.len()), (1, 0));
+        let o = TickOutcome::from_pass(&first);
+        assert_eq!(
+            (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
+            ("held", 1, 0, 0, 0, 2)
+        );
+        assert_buckets(&o, &[("ee", "superseded"), ("market", "superseded")]);
+        assert!(bench.records().is_empty(), "nothing ran, so nothing is counted");
+
+        // Both keys now read back marked, so the PR is complete: the next
+        // pass neither reads it nor dispatches for it.
+        prs.inner.head.set(HEAD.into());
+        let second = bench.pass(&prs, &mut r, mins(5));
+        assert!(r.take().is_empty());
+        assert_eq!(prs.reads.get(), 2, "no further comment read");
+        assert_eq!((second.settled, second.held, second.results.len()), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_still_missing_sibling_key_runs_while_the_marked_one_does_not() {
+        let bench = Bench::new();
+        let prs = LandsBetween::new(&|f: &super::Feed| seeded(f, Key::Ee, "request-changes"));
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut pass = None;
+        let rows = key_spans_of(|| pass = Some(bench.pass(&prs, &mut r, mins(0))));
+        let pass = pass.unwrap();
+        assert_eq!(r.take(), [MARKET], "only the still-missing key runs");
+        assert_eq!(*bench.instr.fetches.borrow(), ["market.md"], "only its instructions are read");
+        // Selection's read, the one before the dispatch, and the market
+        // post's own re-read.
+        assert_eq!(prs.reads.get(), 3);
+        match pass.results.as_slice() {
+            [(7, outcomes)] => match outcomes.as_slice() {
+                [(Key::Ee, KeyPost::Superseded(reason)), (Key::Market, KeyPost::Posted)] => {
+                    assert!(reason.contains("verdict=request-changes"), "{reason}");
+                    assert!(reason.contains("reviewer=ratification-ee"), "{reason}");
+                    assert!(reason.contains("no session ran"), "{reason}");
+                }
+                other => panic!("expected ee superseded then market posted, got {other:?}"),
+            },
+            other => panic!("one dispatched candidate, got {other:?}"),
+        }
+        assert_eq!((pass.held, pass.results.len()), (0, 1));
+        let posted = bench.sink.posted.borrow();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].1.starts_with(&format!(
+            "<!-- RATIFY-KEY: market verdict=competitive block=o/r#7 sha={HEAD} "
+        )));
+        drop(posted);
+        let o = TickOutcome::from_pass(&pass);
+        assert_eq!(
+            (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
+            ("ran", 1, 1, 1, 0, 1)
+        );
+        assert_buckets(&o, &[("ee", "superseded"), ("market", "posted")]);
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "superseded"],
+                ["o/r", "7", HEAD, "market", "posted"],
+            ])
+        );
+        assert!(bench.records().is_empty());
+    }
+
+    /// The pre-dispatch check reads what selection reads (#14797): only a
+    /// trusted marker for this key at this head on this PR keeps a session
+    /// back. Anything else is prose or another head's, and ee is reviewed.
+    #[test]
+    fn the_pre_dispatch_check_reads_exactly_what_selection_reads() {
+        let other_head = "f".repeat(40);
+        type Landing<'a> = (&'static str, &'a dyn Fn(&super::Feed), bool);
+        let cases: [Landing; 4] = [
+            (
+                "a legacy marker",
+                &|f: &super::Feed| f.seed_legacy_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None),
+                true,
+            ),
+            (
+                "a marker for a pushed-past head",
+                &|f: &super::Feed| {
+                    f.seed_marker(
+                        ("fleet-bot[bot]", "NONE"),
+                        "ee",
+                        "approve",
+                        &other_head,
+                        "o/r#7",
+                        "ratification-ee",
+                    )
+                },
+                false,
+            ),
+            (
+                "a marker copied from another PR",
+                &|f: &super::Feed| {
+                    f.seed_marker(
+                        ("fleet-bot[bot]", "NONE"),
+                        "ee",
+                        "approve",
+                        HEAD,
+                        "o/r#8",
+                        "ratification-ee",
+                    )
+                },
+                false,
+            ),
+            (
+                "a marker from an untrusted author",
+                &|f: &super::Feed| {
+                    f.seed_marker(
+                        ("stranger[bot]", "NONE"),
+                        "ee",
+                        "approve",
+                        HEAD,
+                        "o/r#7",
+                        "ratification-ee",
+                    )
+                },
+                false,
+            ),
+        ];
+        for (name, seed, dropped) in cases {
+            let prs = LandsBetween::new(seed);
+            let sink = Sink::default();
+            let instr = CountingInstr::default();
+            let mut r = super::MintedMeanwhile {
+                feed: &prs.inner,
+                during: "",
+                seed: &|_: &super::Feed| {},
+                calls: Vec::new(),
+            };
+            let results = run_lane(&cfg(), None, "o/r", &prs, &instr, &sink, &mut r);
+            // Selection's read; the one before the dispatch, which drops ee
+            // or not; then one re-read before each key that ran is posted.
+            let reads = if dropped { 3 } else { 4 };
+            assert_eq!(prs.reads.get(), reads, "{name}");
+            let calls: Vec<&str> = if dropped {
+                vec![MARKET]
+            } else {
+                vec![EE, MARKET]
+            };
+            assert_eq!(r.calls, calls, "{name}");
+            let fetches: Vec<&str> = if dropped {
+                vec!["market.md"]
+            } else {
+                vec!["ee.md", "market.md"]
+            };
+            assert_eq!(*instr.fetches.borrow(), fetches, "{name}: no instruction for a marked key");
+            match (dropped, results[0].1.as_slice()) {
+                (true, [(Key::Ee, KeyPost::Superseded(_)), (Key::Market, KeyPost::Posted)]) => {}
+                (false, [(Key::Ee, KeyPost::Posted), (Key::Market, KeyPost::Posted)]) => {}
+                other => panic!("{name}: {other:?}"),
+            }
+            let posted = sink.posted.borrow();
+            let ee_posts = posted
+                .iter()
+                .filter(|(_, b)| b.starts_with("<!-- RATIFY-KEY: ee "))
+                .count();
+            assert_eq!(ee_posts, usize::from(!dropped), "{name}: {posted:?}");
+        }
+    }
+
+    #[test]
+    fn a_pre_dispatch_reread_that_cannot_be_read_withholds_the_dispatch_without_counting() {
+        let bench = Bench::new();
+        let prs = super::GoesUnreadable {
+            inner: super::Feed::new(),
+            readable: 1.into(),
+            reads: 0.into(),
+        };
+        // Selection's read answers; the one before the dispatch does not.
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut first = None;
+        let rows = key_spans_of(|| first = Some(bench.pass(&prs, &mut r, mins(0))));
+        let first = first.unwrap();
+        assert_eq!(prs.reads.get(), 2);
+        assert!(r.take().is_empty(), "no session on a history it did not read");
+        assert!(bench.instr.fetches.borrow().is_empty(), "no instruction read");
+        assert!(bench.sink.posted.borrow().is_empty(), "nothing posted");
+        assert_eq!((first.held, first.results.len()), (1, 0));
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "post_failed"],
+                ["o/r", "7", HEAD, "market", "post_failed"],
+            ])
+        );
+        let o = TickOutcome::from_pass(&first);
+        assert_eq!(
+            (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
+            ("held", 1, 0, 0, 2, 0)
+        );
+        assert_buckets(&o, &[("ee", "post_failed"), ("market", "post_failed")]);
+        // Like a refused post: the PR backs off, and nothing is counted.
+        assert!(bench.records().is_empty());
+        prs.readable.set(u32::MAX);
+        prs.inner.head.set(HEAD.into());
+        let second = bench.pass(&prs, &mut r, mins(1));
+        assert!(r.take().is_empty(), "backed off: no re-read, no session");
+        assert_eq!(prs.reads.get(), 3, "only selection's read");
+        assert_eq!((second.deferred, second.held), (2, 1));
+        assert_eq!(TickOutcome::from_pass(&second).reason, "held");
+
+        // After the backoff the history reads again, and both keys post.
+        prs.inner.head.set(HEAD.into());
+        let third = bench.pass(&prs, &mut r, mins(16));
+        assert_eq!(r.take(), [EE, MARKET]);
+        assert_eq!(TickOutcome::from_pass(&third).posted, 2);
+        assert_eq!(bench.sink.posted.borrow().len(), 2);
+        assert!(bench.records().is_empty(), "a failed re-read is never counted");
     }
 
     #[test]
