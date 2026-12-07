@@ -14,6 +14,7 @@ use super::file_ops::{
     merge_dir_with_report_filtered,
 };
 use super::git::extract_repo_info;
+use super::repo_owned::OwnershipBoundary;
 use super::templates::{assert_no_placeholders, render_dotloom_guide, LoomMetadata};
 use super::{first_symlink_under, is_linked_out, record_linked, InitReport};
 
@@ -767,6 +768,34 @@ fn merge_permissions(
     result
 }
 
+/// Write a full guide and report pinned bytes replaced by the rendered content.
+fn write_dotloom_guide(
+    workspace: &Path,
+    guide_path: &str,
+    rendered: &str,
+    ownership: &OwnershipBoundary,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    let loom_dir = workspace.join(".loom");
+    if !loom_dir.exists() {
+        fs::create_dir_all(&loom_dir)
+            .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
+    }
+    let dst = workspace.join(guide_path);
+    let existed = dst.exists();
+    let discarded_pin_edit = ownership.discarded_rendered_pin_edit(guide_path, &dst, rendered);
+    fs::write(&dst, rendered).map_err(|e| format!("Failed to write {guide_path}: {e}"))?;
+    if discarded_pin_edit {
+        report.discarded_pin_edits.push(guide_path.to_string());
+    }
+    if existed {
+        report.updated.push(guide_path.to_string());
+    } else {
+        report.added.push(guide_path.to_string());
+    }
+    Ok(())
+}
+
 /// Setup repository scaffolding files
 ///
 /// Copies CLAUDE.md, AGENTS.md, .claude/, .codex/, and .github/ to the workspace.
@@ -809,6 +838,7 @@ pub fn setup_repository_scaffolding(
 
     // Get Loom installation metadata from environment variables
     let loom_metadata = LoomMetadata::from_env();
+    let ownership = OwnershipBoundary::load(workspace_path);
 
     // Helper to copy directory with force logic and reporting
     // - Fresh install (dst doesn't exist): copy all
@@ -870,22 +900,13 @@ pub fn setup_repository_scaffolding(
             &loom_metadata,
         );
 
-        let loom_dir = workspace_path.join(".loom");
-        // .loom/ should already exist (created earlier in initialize_workspace),
-        // but create it if it doesn't to be safe.
-        if !loom_dir.exists() {
-            fs::create_dir_all(&loom_dir)
-                .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
-        }
-        let loom_claude_md_dst = loom_dir.join("CLAUDE.md");
-        let loom_claude_md_existed = loom_claude_md_dst.exists();
-        fs::write(&loom_claude_md_dst, &loom_claude_md_rendered)
-            .map_err(|e| format!("Failed to write .loom/CLAUDE.md: {e}"))?;
-        if loom_claude_md_existed {
-            report.updated.push(".loom/CLAUDE.md".to_string());
-        } else {
-            report.added.push(".loom/CLAUDE.md".to_string());
-        }
+        write_dotloom_guide(
+            workspace_path,
+            ".loom/CLAUDE.md",
+            &loom_claude_md_rendered,
+            &ownership,
+            report,
+        )?;
 
         // --- Step 2: Inject short pointer into root CLAUDE.md ---
         let claude_md_dst = workspace_path.join("CLAUDE.md");
@@ -1057,20 +1078,13 @@ pub fn setup_repository_scaffolding(
         );
 
         // --- Step 1: Write full guide to .loom/AGENTS.md ---
-        let loom_dir = workspace_path.join(".loom");
-        if !loom_dir.exists() {
-            fs::create_dir_all(&loom_dir)
-                .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
-        }
-        let loom_agents_md_dst = loom_dir.join("AGENTS.md");
-        let loom_agents_md_existed = loom_agents_md_dst.exists();
-        fs::write(&loom_agents_md_dst, &loom_agents_md_rendered)
-            .map_err(|e| format!("Failed to write .loom/AGENTS.md: {e}"))?;
-        if loom_agents_md_existed {
-            report.updated.push(".loom/AGENTS.md".to_string());
-        } else {
-            report.added.push(".loom/AGENTS.md".to_string());
-        }
+        write_dotloom_guide(
+            workspace_path,
+            ".loom/AGENTS.md",
+            &loom_agents_md_rendered,
+            &ownership,
+            report,
+        )?;
 
         // --- Step 2: Inject short pointer into root AGENTS.md ---
         let agents_md_dst = workspace_path.join("AGENTS.md");
