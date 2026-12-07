@@ -126,6 +126,14 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     CargoTargetDir(super::cargo_target_dir::CargoTargetDirCommand),
 
+    /// `loom-daemon scratch dir <name>` (#16718): create this session's
+    /// private directory under the session-scratch root, with the ownership
+    /// marker the rm-scope carve-out (#8460) requires, and print its path.
+    ///
+    /// Creates only; removal stays the guard's decision. New logic, not a shell port.
+    #[command(subcommand)]
+    Scratch(super::scratch::ScratchCommand),
+
     /// `worktree.sh`'s WIP-shelving verbs (#8195, slice 2): `snapshot`,
     /// `stash-push`, `stash-pop`. The part of that script whose entire purpose
     /// is not losing somebody's uncommitted work — and whose `stash-push` runs
@@ -439,7 +447,8 @@ pub(crate) enum ScriptPortCommand {
     /// Guard configuration diagnostics (#10434): `guards status` shows each
     /// guard category's effective value and source, hook wiring, a decision-log
     /// summary, and misconfiguration warnings. Read-only; always exits 0.
-    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568).
+    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568);
+    /// `guards verdict` journals the generic guard's ask/deny span (#17177).
     #[command(subcommand)]
     Guards(super::guards_status::GuardsCommand),
 
@@ -621,6 +630,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::MergePrRefs(cmd) => cmd.run(),
             ScriptPortCommand::Worktree(cmd) => cmd.run(),
             ScriptPortCommand::CargoTargetDir(cmd) => cmd.run(),
+            ScriptPortCommand::Scratch(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeWip(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeReset(args) => args.run(),
             ScriptPortCommand::WorktreeUpstream(args) => args.run(),
@@ -671,7 +681,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
             ScriptPortCommand::SecretScan(args) => args.run(),
-            ScriptPortCommand::NotifyClearedBlockers(args) => args.run(),
+            ScriptPortCommand::NotifyClearedBlockers(args) => {
+                args.run_gated(crate::tools_mode::Entry::Daemon)
+            }
             ScriptPortCommand::LabelDuplicates(args) => args.run(),
             ScriptPortCommand::ForgeInventory(cmd) => cmd.run(),
             ScriptPortCommand::CiDocsOnly(args) => args.run(),
@@ -749,6 +761,11 @@ pub(crate) enum MergePrCommand {
     /// nothing (#9686) — the read-only replay surface: groups, chain edges,
     /// and what the sequencing pass would apply this tick.
     SequencePlan(super::merge_pr_sequence::SequencePlanArgs),
+
+    /// List, as JSON, the aged bare `loom:sequenced` holds that outlived
+    /// their subject (#17035) — what Champion's operator digest renders.
+    /// Read-only; exit 1 when the open-PR listing fails.
+    AgedHolds(super::merge_pr_sequence::AgedHoldsArgs),
 
     /// Prepare a combined candidate PR from an eligible group of component
     /// PRs (#9688, contract ADR-0023): verify eligibility fresh, construct
@@ -1017,6 +1034,7 @@ impl MergePrCommand {
             MergePrCommand::HoldState(args) => args.run(),
             MergePrCommand::SequenceEval(args) => args.run(),
             MergePrCommand::SequencePlan(args) => args.run(),
+            MergePrCommand::AgedHolds(args) => args.run(),
             MergePrCommand::ConsolidatePrepare(args) => args.run(),
             MergePrCommand::ConsolidateAbort(args) => args.run(),
             MergePrCommand::ConsolidateReconcile(args) => args.run(),

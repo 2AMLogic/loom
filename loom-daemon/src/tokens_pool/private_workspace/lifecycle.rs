@@ -1,10 +1,49 @@
+use super::super::account_registry::AccountDescriptor;
 use super::super::session_hold::{self, OperatorHeld};
 use super::super::session_lifecycle::{
     container_name, image_reference, is_release_image, mark_session_managed, release_session_image,
     DAEMON_RELEASE_TAG,
 };
 use super::*;
+use crate::git_utils::checkout_facts::{stamp, FileStamp};
 use crate::session_reconcile::skew::{refuse_downgrade, DaemonVersion};
+use anyhow::anyhow;
+
+const FIRST_START: &str = "first-start.json";
+
+/// An unlocked read can serve the leased start only while the atomically
+/// replaced workspace file still has the identity observed before the read.
+struct WorkspaceSnapshot {
+    config: Option<Config>,
+    stamp: Option<FileStamp>,
+    starting: bool,
+}
+
+impl WorkspaceSnapshot {
+    fn read(dir: &Path) -> Result<Self> {
+        let path = dir.join("workspace.json");
+        let stamp = stamp(&path);
+        let config = if path.try_exists()? {
+            Some(load(dir)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            config,
+            stamp,
+            starting: dir.join(FIRST_START).try_exists()?,
+        })
+    }
+
+    fn unchanged(&self, lease: &lease::Lease) -> Result<bool> {
+        let dir = &lease.dir;
+        let path = dir.join("workspace.json");
+        Ok(self.stamp.is_some() == self.config.is_some()
+            && self.stamp == stamp(&path)
+            && self.config.is_some() == path.try_exists()?
+            && self.starting == dir.join(FIRST_START).try_exists()?)
+    }
+}
 
 /// An unattended registration found the recorded seat absent. Only a fresh
 /// observation of that same seat can make its binding retry early.
@@ -117,11 +156,23 @@ pub(super) fn resolve(workspace: &Path, name: &str) -> Result<(Config, PathBuf)>
 /// (lazily cloned by its first job). Runs under the idle account lease, so a
 /// pre-#10795 single-repository account is migrated only while no worker can
 /// be using it, and its volume, primary clone and unfinished work are untouched.
+#[cfg(test)]
 pub(super) fn register(
     workspace: &Path,
     config: &mut Config,
     repository: &str,
     base: &str,
+) -> Result<()> {
+    register_with(config, repository, base, &|id| check_firewall(workspace, id))
+}
+
+/// [`register`] over an injected firewall check, so a batch consults one roster
+/// snapshot for every repository it adds (#16550).
+fn register_with(
+    config: &mut Config,
+    repository: &str,
+    base: &str,
+    firewall: &dyn Fn(&RepoId) -> Result<()>,
 ) -> Result<()> {
     if let Ok(known) = config.target(Some(repository)) {
         if known.base != base {
@@ -130,7 +181,7 @@ pub(super) fn register(
         return Ok(());
     }
     let id = identify(repository)?;
-    check_firewall(workspace, &id)?;
+    firewall(&id)?;
     if config.repositories.iter().any(|r| r.slug == id.slug) {
         bail!("private repository directory name collides with another configured repository");
     }
@@ -146,13 +197,39 @@ pub(super) fn register(
 /// Refuse a repository the fleet roster marks `firewall: true` (notebook,
 /// corporate) before any clone: a cached roster that cannot be read fails closed.
 pub(super) fn check_firewall(workspace: &Path, id: &RepoId) -> Result<()> {
-    let records: Vec<(String, Option<String>)> =
-        super::super::session_lifecycle::firewalled_records(workspace)
-            .context("cannot read the firewall roster; refusing to clone")?
-            .into_iter()
-            .map(|(_, record)| (record.name, record.remote))
-            .collect();
-    if repository::firewalled(id, &records) {
+    check_firewall_with(&firewall_records(workspace)?, id)
+}
+
+/// The roster's firewalled `(name, remote)` pairs; one read serves a whole
+/// batch of bindings (#16550).
+type Roster = Result<Vec<(String, Option<String>)>>;
+
+fn firewall_records(workspace: &Path) -> Roster {
+    #[cfg(test)]
+    ROSTER_LOADS.with(|n| n.set(n.get() + 1));
+    Ok(super::super::session_lifecycle::firewalled_records(workspace)
+        .context("cannot read the firewall roster; refusing to clone")?
+        .into_iter()
+        .map(|(_, record)| (record.name, record.remote))
+        .collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Firewall roster reads on this thread (test-only read-count assertions).
+    pub(super) static ROSTER_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One check against a roster snapshot; an unreadable roster fails closed.
+fn check_roster(roster: &Roster, id: &RepoId) -> Result<()> {
+    match roster {
+        Ok(records) => check_firewall_with(records, id),
+        Err(error) => Err(anyhow!("{error:#}")),
+    }
+}
+
+fn check_firewall_with(records: &[(String, Option<String>)], id: &RepoId) -> Result<()> {
+    if repository::firewalled(id, records) {
         bail!("refusing to clone {}: the fleet roster marks it firewall: true", id.key);
     }
     Ok(())
@@ -219,25 +296,209 @@ pub fn converge(
     base: &str,
     check_hold: &dyn Fn() -> Result<()>,
 ) -> Result<Converged> {
-    let repository = repository_url(repository)?;
-    valid_base(base)?;
-    let id = identify(&repository)?;
-    let account = account(workspace, name)?;
-    check_firewall(workspace, &id)?;
+    converge_batch(workspace, name, &[(repository, base)], check_hold, None)
+        .pop()
+        .unwrap_or_else(|| Err(anyhow!("no convergence result")))
+}
+
+/// An error a batch hands to several bindings: typed errors the reconciler
+/// matches on survive the copy, anything else keeps its full message.
+fn replicate(error: &anyhow::Error) -> anyhow::Error {
+    if let Some(absent) = error.downcast_ref::<AccountAbsent>() {
+        return (*absent).into();
+    }
+    if let Some(busy) = error.downcast_ref::<lease::AccountBusy>() {
+        return busy.clone().into();
+    }
+    if error.is::<OperatorHeld>() {
+        return OperatorHeld.into();
+    }
+    if let Some(missing) = error.downcast_ref::<ConfiguredSeatMissing>() {
+        return missing.clone().into();
+    }
+    anyhow!("{error:#}")
+}
+
+struct StartSeat<'a> {
+    account: &'a AccountDescriptor,
+    lease: lease::Lease,
+    existing: Option<Config>,
+    roster: Option<&'a Roster>,
+}
+
+/// [`converge`] for every due binding of one account at once (#16550): the
+/// account is resolved, the firewall roster and `workspace.json` are read
+/// once, and every missing valid binding is registered under ONE lease with
+/// one container start, one primary `prepare`/`setup`/`control` and one
+/// `workspace.json` write. One result per binding, in input order. A binding
+/// that is invalid, firewalled, conflicting or colliding fails alone; an
+/// account-level refusal (absent, busy, held, seat missing) fails only the
+/// bindings that still needed registering — already-registered ones report
+/// [`Converged::Present`] without a single Docker, lease or mirror call.
+///
+/// `refreshed_mirrors` is the reconcile pass's set of host mirrors already
+/// refreshed, so several seats of one pass do not refetch a shared store.
+pub fn converge_batch(
+    workspace: &Path,
+    name: &str,
+    bindings: &[(&str, &str)],
+    check_hold: &dyn Fn() -> Result<()>,
+    refreshed_mirrors: Option<&mut std::collections::HashSet<(PathBuf, String)>>,
+) -> Vec<Result<Converged>> {
+    converge_batch_on_profile(workspace, name, None, bindings, check_hold, refreshed_mirrors)
+}
+
+/// Keep the reconciler's batch bound to its selected seat even when an
+/// inventory changes between the pass snapshot and this registration.
+pub(crate) fn converge_batch_on_profile(
+    workspace: &Path,
+    name: &str,
+    selected: Option<&AccountDescriptor>,
+    bindings: &[(&str, &str)],
+    check_hold: &dyn Fn() -> Result<()>,
+    refreshed_mirrors: Option<&mut mirror::RefreshedMirrors>,
+) -> Vec<Result<Converged>> {
+    let mut out: Vec<Option<Result<Converged>>> = bindings.iter().map(|_| None).collect();
+    // (index, url, base, identity) of every binding that passed input checks.
+    let mut checked: Vec<(usize, String, &str, RepoId)> = Vec::new();
+    for (i, (repository, base)) in bindings.iter().enumerate() {
+        let verdict = repository_url(repository).and_then(|url| {
+            valid_base(base)?;
+            let id = identify(&url)?;
+            Ok((url, id))
+        });
+        match verdict {
+            Ok((url, id)) => checked.push((i, url, base, id)),
+            Err(error) => out[i] = Some(Err(error)),
+        }
+    }
+    if !checked.is_empty() {
+        let result = account(workspace, name).and_then(|account| {
+            if selected.is_some_and(|seat| {
+                seat.id != account.id || seat.credential_reference != account.credential_reference
+            }) {
+                return Err(AccountAbsent::SelectedRoot.into());
+            }
+            classify_and_start(
+                workspace,
+                &account,
+                &mut out,
+                &checked,
+                check_hold,
+                refreshed_mirrors,
+                lease::Lease::acquire,
+            )
+        });
+        if let Err(error) = result {
+            for (i, ..) in checked {
+                out[i] = Some(Err(replicate(&error)));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|result| result.unwrap_or_else(|| Err(anyhow!("binding was not converged"))))
+        .collect()
+}
+
+pub(super) fn classify_and_start(
+    workspace: &Path,
+    account: &AccountDescriptor,
+    out: &mut [Option<Result<Converged>>],
+    checked: &[CheckedBinding<'_>],
+    check_hold: &dyn Fn() -> Result<()>,
+    refreshed_mirrors: Option<&mut mirror::RefreshedMirrors>,
+    acquire: impl FnOnce(&Path) -> Result<lease::Lease>,
+) -> Result<()> {
+    let records = firewall_records(workspace);
     let profile = account.credential_reference.canonicalize()?;
     let dir = state_dir(&profile)?;
-    if dir.join("workspace.json").exists() {
-        if let Ok(known) = load(&dir)?.target(Some(&repository)) {
-            if known.base != base {
-                bail!("private repository {} is already configured with base {}; retain its clone and resolve unfinished work before changing the base", known.repository, known.base);
-            }
-            return Ok(Converged::Present);
-        }
-    } else if super::super::session_lifecycle::is_session_managed(&profile) {
-        bail!("account runs a host-mounted session; a binding does not convert it (stop it, recover its work, then run session start --private-clone once)");
+    let mut snapshot = WorkspaceSnapshot::read(&dir)?;
+    let mut missing = classify(checked, out, &records, &profile, &snapshot);
+    if missing.is_empty() {
+        return Ok(());
     }
-    start_with(workspace, name, &repository, base, None, Some(check_hold))?;
-    Ok(Converged::Registered)
+    let lease = match acquire(&dir) {
+        Ok(lease) => lease,
+        Err(error) => {
+            for entry in missing {
+                out[entry.0] = Some(Err(replicate(&error)));
+            }
+            return Ok(());
+        }
+    };
+    if !snapshot.unchanged(&lease)? {
+        snapshot = WorkspaceSnapshot::read(&dir)?;
+        missing = classify(checked, out, &records, &profile, &snapshot);
+        if missing.is_empty() {
+            return Ok(());
+        }
+    }
+    let requested: Vec<(&str, &str)> = missing
+        .iter()
+        .map(|(_, url, base, _)| (url.as_str(), *base))
+        .collect();
+    let mut refusals: Vec<Option<anyhow::Error>> = missing.iter().map(|_| None).collect();
+    let started = start_batch(
+        workspace,
+        StartSeat {
+            account,
+            lease,
+            existing: snapshot.config,
+            roster: Some(&records),
+        },
+        &requested,
+        None,
+        Some(check_hold),
+        refreshed_mirrors,
+        &mut refusals,
+    );
+    for (entry, refusal) in missing.iter().zip(refusals) {
+        out[entry.0] = Some(match (refusal, &started) {
+            (Some(error), _) => Err(error),
+            (None, Ok(_)) => Ok(Converged::Registered),
+            (None, Err(error)) => Err(replicate(error)),
+        });
+    }
+    Ok(())
+}
+
+type CheckedBinding<'a> = (usize, String, &'a str, RepoId);
+
+fn classify<'a>(
+    checked: &'a [CheckedBinding<'a>],
+    out: &mut [Option<Result<Converged>>],
+    records: &Roster,
+    profile: &Path,
+    snapshot: &WorkspaceSnapshot,
+) -> Vec<&'a CheckedBinding<'a>> {
+    let host_mounted =
+        snapshot.config.is_none() && super::super::session_lifecycle::is_session_managed(profile);
+    let mut missing = Vec::new();
+    for entry in checked {
+        let (i, url, base, id) = entry;
+        if let Err(error) = check_roster(records, id) {
+            out[*i] = Some(Err(error));
+        } else if let Some(known) = snapshot
+            .config
+            .as_ref()
+            .and_then(|config| config.target(Some(url)).ok())
+        {
+            if known.base == *base && snapshot.starting {
+                missing.push(entry);
+                continue;
+            }
+            out[*i] = Some(if known.base == *base {
+                Ok(Converged::Present)
+            } else {
+                Err(anyhow!("private repository {} is already configured with base {}; retain its clone and resolve unfinished work before changing the base", known.repository, known.base))
+            });
+        } else if host_mounted {
+            out[*i] = Some(Err(anyhow!("account runs a host-mounted session; a binding does not convert it (stop it, recover its work, then run session start --private-clone once)")));
+        } else {
+            missing.push(entry);
+        }
+    }
+    missing
 }
 
 pub fn start(
@@ -247,51 +508,126 @@ pub fn start(
     base: &str,
     image: Option<&str>,
 ) -> Result<Status> {
-    start_with(workspace, name, repository, base, image, None)
-}
-
-/// `start`, optionally unattended: `unattended` is the caller's hold probe. An
-/// operator start (`None`) lifts the hold an operator `stop` left and, once
-/// the session is up, releases the seat's sandbox hold (#14500); an
-/// unattended one honours the operator hold, checked under the lease before
-/// the first mutation, leaves the sandbox hold to age out, and recreates
-/// nothing the recorded identity says is gone.
-fn start_with(
-    workspace: &Path,
-    name: &str,
-    repository: &str,
-    base: &str,
-    image: Option<&str>,
-    unattended: Option<&dyn Fn() -> Result<()>>,
-) -> Result<Status> {
-    let repository = repository_url(repository)?;
+    repository_url(repository)?;
     valid_base(base)?;
     let account = account(workspace, name)?;
-    let profile = account.credential_reference.canonicalize()?;
-    let dir = state_dir(&profile)?;
+    let dir = state_dir(&account.credential_reference)?;
     let lease = lease::Lease::acquire(&dir)?;
+    let existing = if dir.join("workspace.json").try_exists()? {
+        Some(load(&dir)?)
+    } else {
+        None
+    };
+    let mut refusals = [None];
+    let started = start_batch(
+        workspace,
+        StartSeat {
+            account: &account,
+            lease,
+            existing,
+            roster: None,
+        },
+        &[(repository, base)],
+        image,
+        None,
+        None,
+        &mut refusals,
+    );
+    match refusals {
+        [Some(error)] => Err(error),
+        [None] => started,
+    }
+}
+
+/// [`start`] for several repositories at once (#16550): they are
+/// registered on one in-memory config, persisted by one `workspace.json`
+/// write, and the container start / primary `prepare` / `setup` / `control`
+/// leg runs once. A repository that cannot be registered (bad URL or base,
+/// conflicting base, slug collision) is reported in `refusals[i]` and does not
+/// stop its siblings; an `Err` return is account-level and applies to every
+/// binding without a refusal. Nothing is cloned inside the seat for an added
+/// repository: its first job clones it lazily.
+fn start_batch(
+    workspace: &Path,
+    seat: StartSeat<'_>,
+    bindings: &[(&str, &str)],
+    image: Option<&str>,
+    unattended: Option<&dyn Fn() -> Result<()>>,
+    mut refreshed_mirrors: Option<&mut mirror::RefreshedMirrors>,
+    refusals: &mut [Option<anyhow::Error>],
+) -> Result<Status> {
+    let mut valid: Vec<(usize, String, &str)> = Vec::new();
+    for (i, (repository, base)) in bindings.iter().enumerate() {
+        match repository_url(repository).and_then(|url| valid_base(base).map(|()| url)) {
+            Ok(url) => valid.push((i, url, base)),
+            Err(error) => refusals[i] = Some(error),
+        }
+    }
+    if valid.is_empty() {
+        bail!("no valid repository to register");
+    }
+    let StartSeat {
+        account,
+        lease,
+        existing,
+        roster: supplied,
+    } = seat;
+    let own_roster = std::cell::OnceCell::new();
+    let roster =
+        || supplied.unwrap_or_else(|| own_roster.get_or_init(|| firewall_records(workspace)));
+    let profile = account.credential_reference.canonicalize()?;
+    let dir = &lease.dir;
     let engine = docker::engine()?;
-    let existed = dir.join("workspace.json").exists();
-    let mut config = if existed {
-        let mut existing = load(&dir)?;
+    let existed = existing.is_some();
+    if unattended.is_some()
+        && !existed
+        && super::super::session_lifecycle::is_session_managed(&profile)
+    {
+        bail!("account runs a host-mounted session; refusing to convert it");
+    }
+    let pending_path = dir.join(FIRST_START);
+    let continuing = existed && pending_path.try_exists()?;
+    // Repositories this call adds; a first-ever registration adds the primary too.
+    let mut added: Vec<String> = Vec::new();
+    let mut config = if let Some(mut existing) = existing {
         if existing.account != account.id.name
             || existing.profile != profile
             || existing.engine != engine
         {
             bail!("private workspace identity differs (account/profile/engine); retain its volume and resolve unfinished work before configuring a new session");
         }
-        register(workspace, &mut existing, &repository, base)?;
+        if continuing {
+            check_roster(roster(), &identify(&existing.repository)?)?;
+            // These registrations were written for recovery, before the first
+            // prepare/control and host mirror work had finished.
+            added.push(existing.repository.clone());
+            added.extend(
+                existing
+                    .repositories
+                    .iter()
+                    .map(|repo| repo.repository.clone()),
+            );
+        }
+        for (i, url, base) in &valid {
+            let before = existing.repositories.len();
+            match register_with(&mut existing, url, base, &|id| check_roster(roster(), id)) {
+                Ok(()) if existing.repositories.len() > before => added.push(url.clone()),
+                Ok(()) => {}
+                Err(error) => refusals[*i] = Some(error),
+            }
+        }
         existing
     } else {
         let gh_config = resolve_gh_config(workspace)?;
-        Config {
+        let (_, primary, primary_base) = &valid[0];
+        let mut fresh = Config {
             schema_version: 1,
             account: account.id.name.clone(),
             container: container_name(&account.id.name),
             engine,
             docker_desktop: docker::desktop()?,
-            repository,
-            base: base.to_owned(),
+            repository: primary.clone(),
+            base: (*primary_base).to_owned(),
             repositories: Vec::new(),
             volume: workspace_volume_name(&account.id.name),
             profile,
@@ -299,9 +635,30 @@ fn start_with(
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+        };
+        added.push(primary.clone());
+        for (i, url, base) in &valid[1..] {
+            let before = fresh.repositories.len();
+            match register_with(&mut fresh, url, base, &|id| check_roster(roster(), id)) {
+                Ok(()) if fresh.repositories.len() > before => added.push(url.clone()),
+                Ok(()) => {}
+                Err(error) => refusals[*i] = Some(error),
+            }
         }
+        fresh
     };
+    if valid.iter().all(|(i, ..)| refusals[*i].is_some()) {
+        bail!("no repository could be registered");
+    }
     let state = docker::inspect(&config.container)?;
+    let state_was_none = state.is_none();
+    // Whether `plan_binds` already proved, refreshed and attached this
+    // container's mirrors, which makes a second host refresh redundant.
+    let mut mirrors_planned = false;
+    // What `plan_binds` fetched and how long that took, for the registration
+    // cost log: it runs before the container timer, so neither would
+    // otherwise see it (#16550).
+    let mut planned = (mirror::RefreshCounts::default(), std::time::Duration::ZERO);
     if let Some(state) = &state {
         if image.is_some_and(|requested| state["Config"]["Image"] != requested) {
             bail!("session image differs from --image; stop the idle container before recreating it with the requested image");
@@ -320,7 +677,10 @@ fn start_with(
             return Err(OperatorHeld.into());
         }
         check_hold()?;
-        if existed && state.is_none() {
+        if existed
+            && state.is_none()
+            && (!continuing || super::super::session_lifecycle::is_session_managed(&config.profile))
+        {
             return Err(ConfiguredSeatMissing::of(&config).into());
         }
     }
@@ -333,7 +693,16 @@ fn start_with(
     // for a seat serving several repositories — `workspace` is the same root
     // the reconciler reads the keys from.
     let mut start_image = image.map(str::to_owned);
-    if state.is_none() {
+    if state.is_none() && continuing && unattended.is_some() {
+        // Resume the interrupted creation with its chosen image and binds,
+        // even if the daemon version or live session settings have changed.
+        start_image = Some(serde_json::from_slice(&std::fs::read(&pending_path)?)?);
+        check_extra_mounts(workspace, &config)?;
+        if let Some(configured) = &config.session_image {
+            docker::verify_image(configured)?;
+        }
+        mirror::ensure_bound(workspace, &config)?;
+    } else if state.is_none() {
         let configured = super::super::session_image::read_session_image_config(workspace)?;
         let configured_image = configured.image.clone();
         if start_image.is_none() {
@@ -355,15 +724,35 @@ fn start_with(
         // directories. A repository whose mirror cannot be established keeps
         // a fully private clone (no bind, no alternate); the session is
         // never refused for a mirror's sake.
+        mirrors_planned = configured.object_mirrors;
         config.mirror_binds = if configured.object_mirrors {
-            mirror::plan_binds(workspace, &config)
+            let plan_started = std::time::Instant::now();
+            let (binds, counts) =
+                mirror::plan_binds(workspace, &config, refreshed_mirrors.as_deref_mut());
+            planned = (counts, plan_started.elapsed());
+            binds
         } else {
             Vec::new()
         };
     } else if image.is_none() {
         warn_if_config_drifted(workspace, &config);
     }
-    save(&dir.join("workspace.json"), &config)?;
+    // An existing container already serves the recorded repositories, so the
+    // added registrations are persisted only after preparation and the control
+    // check succeed: a transient Docker failure then leaves the batch
+    // unregistered, and the next pass retries it — and its mirror refresh —
+    // instead of reading the persisted entries as complete. A container that
+    // must be created is recorded first, as recovery reads the record.
+    let defer_save = existed && state.is_some();
+    if !existed || (continuing && state.is_none() && unattended.is_none()) {
+        // Publish the intent first, so the recovery identity below can never
+        // be mistaken for a completed batch after a crash.
+        let release = release_session_image(DAEMON_RELEASE_TAG);
+        save(&pending_path, &start_image.as_deref().unwrap_or(&release))?;
+    }
+    if !defer_save {
+        save(&dir.join("workspace.json"), &config)?;
+    }
     if unattended.is_none() {
         // An operator start lifts the hold an operator `stop` left, before the
         // first mutation, so a failure past this point leaves the session down
@@ -371,6 +760,7 @@ fn start_with(
         // operator's stated intent — never running and held (#10453, #12772).
         session_hold::lift_holds(std::slice::from_ref(&config.profile))?;
     }
+    let container_started = std::time::Instant::now();
     match state {
         None => {
             // Without an explicit or configured image the seat starts from
@@ -405,6 +795,10 @@ fn start_with(
     // session whose guard code lives in worker-writable paths (issue #8839).
     docker::setup(&config)?;
     docker::control(&config, id)?;
+    if defer_save {
+        save(&dir.join("workspace.json"), &config)?;
+    }
+    let container_elapsed = container_started.elapsed();
     // #14500: an operator start is a state change the seat's sandbox hold
     // cannot outlive, as on the host-mounted path. Only an operator's: an
     // unattended start says nothing about the sandbox, and leaves the hold
@@ -422,9 +816,48 @@ fn start_with(
     // Host mirrors (#14680): populate and refresh the per-repository object
     // stores from origin under a proved read authority. Deliberately last
     // and never a gate — a mirror that cannot be proved or fetched leaves
-    // the session and its private clones exactly as they were.
-    mirror::refresh_session_mirrors(workspace, &config);
-    snapshot(config, &dir)
+    // the session and its private clones exactly as they were. An unattended
+    // registration refreshes only what it added (#16550): the stores of the
+    // repositories registered before it are as fresh as their own
+    // registration left them, and sweeping them again per binding is the
+    // quadratic cost this batch removes. An operator start keeps the full sweep.
+    let mirror_started = std::time::Instant::now();
+    let mirror_planned_elapsed = if state_was_none && mirrors_planned {
+        planned.1
+    } else {
+        std::time::Duration::ZERO
+    };
+    let counts = if state_was_none && mirrors_planned {
+        planned.0
+    } else if unattended.is_some() {
+        let targets: Vec<Target> = added
+            .iter()
+            .filter(|url| {
+                !continuing || !identify(url).is_ok_and(|id| config.mirror_binds.contains(&id.slug))
+            })
+            .filter_map(|url| config.target(Some(url)).ok())
+            .collect();
+        mirror::refresh_targets(workspace, &config.account, &targets, refreshed_mirrors)
+    } else {
+        mirror::refresh_session_mirrors(workspace, &config)
+    };
+    if !existed || continuing {
+        std::fs::remove_file(&pending_path).context("complete private workspace first start")?;
+    }
+    if !added.is_empty() {
+        log::info!(
+            "private session {}: registered {} repositor{} in one batch: container/primary \
+             prepare {} ms, host mirror refresh {} ms ({} refreshed, {} already refreshed this pass)",
+            config.account,
+            added.len(),
+            if added.len() == 1 { "y" } else { "ies" },
+            container_elapsed.as_millis(),
+            (mirror_started.elapsed() + mirror_planned_elapsed).as_millis(),
+            counts.refreshed,
+            counts.deduplicated
+        );
+    }
+    snapshot(config, dir)
 }
 
 /// The forge configuration directory a NEW private workspace records and
@@ -1294,6 +1727,11 @@ pub fn seat_reclaim(
         // 600s-bounded exec — where the `reaper.pass` spans alone publish
         // only point-in-time results.
         let started = std::time::Instant::now();
+        // The image the container runs, for the seat's `loom.seat_reclaim`
+        // span (#17217): filled once the attempt inspects the container, so
+        // it is known for a seat that ran as well as for one the verb
+        // refused, and `None` for an attempt that returned before that.
+        let mut image = None;
         let result = seat_reclaim_one(
             workspace,
             &config,
@@ -1301,11 +1739,13 @@ pub fn seat_reclaim(
             clone_max_age_secs,
             clone_remove_after_secs,
             grace_secs,
+            &mut image,
         );
         out.push(super::seat_reclaim::SeatWalkResult {
             account: name,
             result,
             elapsed: started.elapsed(),
+            image,
         });
     }
     out
@@ -1315,6 +1755,9 @@ pub fn seat_reclaim(
 /// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
 /// working as designed; every other step's failure is a seat the pass should
 /// have reached and could not, and the walk reports it at `warn` (#15968).
+/// `image` receives the session image reference the container runs, set as
+/// soon as the container is inspected (#17217), so a skip before that point
+/// leaves it `None`.
 fn seat_reclaim_one(
     workspace: &Path,
     config: &Config,
@@ -1322,6 +1765,7 @@ fn seat_reclaim_one(
     clone_max_age_secs: i64,
     clone_remove_after_secs: i64,
     grace_secs: i64,
+    image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
     use super::seat_reclaim::SeatSkip;
     let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
@@ -1335,6 +1779,7 @@ fn seat_reclaim_one(
     let state = docker::inspect(&config.container)
         .map_err(|e| SeatSkip::Other(e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
+    *image = state["Config"]["Image"].as_str().map(str::to_owned);
     docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
     lease
         .recover(config, Some(&state))
