@@ -154,3 +154,33 @@ impl SequencePlanArgs {
         Ok(())
     }
 }
+
+/// `loom-daemon merge-pr aged-holds` (#17035) — list, as JSON, every open PR
+/// whose bare `loom:sequenced` hold is older than the sequencing stall window
+/// and has outlived its subject. Champion's operator digest renders it.
+/// Read-only: every forge call is a `GET`, so the label and the review state
+/// are never touched. Exit 1 (an error on stderr, nothing on stdout) when the
+/// open-PR listing fails — a failed read is never "none".
+#[derive(clap::Args)]
+pub(crate) struct AgedHoldsArgs {
+    /// OWNER/REPO to scan. Omit to let `gh` resolve the repository from the
+    /// working directory.
+    #[arg(long, value_name = "OWNER/REPO")]
+    repo: Option<String>,
+}
+
+impl AgedHoldsArgs {
+    pub(crate) fn run(self) -> Result<()> {
+        if let Some(nwo) = self.repo.as_deref() {
+            std::env::set_var("LOOM_REPO", nwo);
+        }
+        let root = std::env::current_dir()?;
+        let gh = std::env::var("LOOM_GH_BIN").unwrap_or_else(|_| "gh".into());
+        let report = crate::claim_reconciliation::merge_sequence::aged::scan(
+            std::path::Path::new(&gh),
+            &root,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        Ok(())
+    }
+}
