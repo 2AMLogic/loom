@@ -137,7 +137,9 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
             let number = row["number"].as_u64().context("PR number missing")?;
             let trusted = trusted_comment_bodies(root, gh, number, &policy)?;
             row[super::CHAMPION_HOLD_FIELD] = Value::Bool(match role {
-                PrRole::Doctor => crate::champion_hold::doctor_may_work(&labels, &trusted),
+                PrRole::Doctor => {
+                    crate::champion_hold::doctor_may_work(&labels, &trusted, row["body"].as_str())
+                }
                 _ => crate::champion_hold::judge_may_review(&labels, &trusted),
             });
         }

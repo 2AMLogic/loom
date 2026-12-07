@@ -566,7 +566,7 @@ collect_tracked_links_nul() {
 # Loom-installed markdown files link to other Loom-installed files (role
 # siblings, `.loom/docs/*`, etc.). A packaging gap — a target referenced by a
 # shipped file but never itself shipped (e.g. `defaults/roles/` missing
-# `probe-protocol.md`) — is invisible to the checksum manifest above, which
+# `judge-reference.md`) — is invisible to the checksum manifest above, which
 # only verifies files that WERE installed against themselves. This check
 # resolves every intra-repo link found in every installed `.md` file against
 # the install root and fails if any target is missing, so a packaging gap
@@ -1285,29 +1285,30 @@ cmd_verify() {
                 links_json=$(printf '%s\n' "${items[@]}" | jq -s '.')
             fi
 
-            jq -n \
-                --arg status "$status" \
-                --arg manifest_generated_at "$manifest_generated_at" \
-                --arg loom_version "$manifest_loom_version" \
-                --argjson total_tracked "$total_tracked" \
-                --argjson ok "$ok_count" \
-                --argjson modified "$modified_json" \
-                --argjson missing "$missing_json" \
-                --argjson marker_integrity "$marker_json" \
-                --argjson uninstalled "$uninstalled_json" \
-                --argjson links "$links_json" \
-                '{
-                    status: $status,
-                    manifest_generated_at: $manifest_generated_at,
-                    loom_version: $loom_version,
-                    total_tracked: $total_tracked,
-                    ok: $ok,
-                    modified: $modified,
-                    missing: $missing,
-                    marker_integrity: $marker_integrity,
-                    uninstalled: $uninstalled,
-                    links: $links
-                }'
+            # A findings array can outgrow the 128 KiB Linux allows one execve
+            # argument (MAX_ARG_STRLEN), so none of them may ride in as
+            # `--argjson`: a large report died with "Argument list too long"
+            # and nothing on stdout (#16903). Feed them to jq on stdin, in
+            # field order; `printf` is a builtin, so no exec limit applies.
+            printf '%s\n' "$modified_json" "$missing_json" "$marker_json" "$uninstalled_json" "$links_json" \
+                | jq -s \
+                    --arg status "$status" \
+                    --arg manifest_generated_at "$manifest_generated_at" \
+                    --arg loom_version "$manifest_loom_version" \
+                    --argjson total_tracked "$total_tracked" \
+                    --argjson ok "$ok_count" \
+                    '{
+                        status: $status,
+                        manifest_generated_at: $manifest_generated_at,
+                        loom_version: $loom_version,
+                        total_tracked: $total_tracked,
+                        ok: $ok,
+                        modified: .[0],
+                        missing: .[1],
+                        marker_integrity: .[2],
+                        uninstalled: .[3],
+                        links: .[4]
+                    }'
             ;;
 
         human)

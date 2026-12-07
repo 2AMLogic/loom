@@ -157,7 +157,7 @@ pub fn strip_leading_frontmatter(source: &str) -> &str {
 /// Rewrite flat sibling-skill links for the one-dir-per-skill output layout.
 ///
 /// Every source file lives together in `defaults/.claude/commands/loom/`, so a
-/// link like ``[`probe-protocol.md`](probe-protocol.md)`` resolves there as a
+/// link like ``[`judge-reference.md`](judge-reference.md)`` resolves there as a
 /// plain sibling. The generated surface gives each skill its own directory
 /// (`.agents/skills/loom-<name>/SKILL.md`), where that same target does not
 /// exist — so embedding the source verbatim shipped 23 dead links into every
@@ -354,10 +354,10 @@ mod tests {
         // same source without the block.
         let tmp = tempfile::tempdir().unwrap();
         let defaults = tmp.path();
-        write(&defaults.join("roles/probe-protocol.md"), "symlink-placeholder");
-        let plain = "# Terminal Probe Protocol\n\nRespond to probes.\n";
+        write(&defaults.join("roles/reference-notes.md"), "symlink-placeholder");
+        let plain = "# Reference Notes\n\nRead this when a role prompt points here.\n";
         write(
-            &defaults.join(".claude/commands/loom/probe-protocol.md"),
+            &defaults.join(".claude/commands/loom/reference-notes.md"),
             &format!("---\ndisable-model-invocation: true\n---\n{plain}"),
         );
 
@@ -365,15 +365,15 @@ mod tests {
 
         let tmp2 = tempfile::tempdir().unwrap();
         let defaults2 = tmp2.path();
-        write(&defaults2.join("roles/probe-protocol.md"), "symlink-placeholder");
-        write(&defaults2.join(".claude/commands/loom/probe-protocol.md"), plain);
+        write(&defaults2.join("roles/reference-notes.md"), "symlink-placeholder");
+        write(&defaults2.join(".claude/commands/loom/reference-notes.md"), plain);
         let unflagged = generate_all(defaults2).unwrap().remove(0);
 
         assert_eq!(flagged.content, unflagged.content);
         assert!(!flagged.content[40..].starts_with("---"));
         assert!(flagged
             .content
-            .contains("description: \"Respond to probes.\""));
+            .contains("description: \"Read this when a role prompt points here.\""));
     }
 
     #[test]
@@ -393,11 +393,11 @@ mod tests {
 
     #[test]
     fn rewrite_points_sibling_skill_links_at_their_generated_path() {
-        let names = vec!["probe-protocol".to_string(), "driver".to_string()];
-        let src = "lives in [`probe-protocol.md`](probe-protocol.md).\n";
+        let names = vec!["reference-notes".to_string(), "driver".to_string()];
+        let src = "lives in [`reference-notes.md`](reference-notes.md).\n";
         assert_eq!(
             rewrite_sibling_skill_links(src, &names),
-            "lives in [`probe-protocol.md`](../loom-probe-protocol/SKILL.md).\n"
+            "lives in [`reference-notes.md`](../loom-reference-notes/SKILL.md).\n"
         );
     }
 
@@ -436,8 +436,8 @@ mod tests {
 
     #[test]
     fn rewrite_leaves_absolute_and_external_targets_alone() {
-        let names = vec!["probe-protocol".to_string()];
-        let src = "[a](https://example.com/probe-protocol.md) [b](../../../.loom/docs/x.md)\n";
+        let names = vec!["reference-notes".to_string()];
+        let src = "[a](https://example.com/reference-notes.md) [b](../../../.loom/docs/x.md)\n";
         assert_eq!(rewrite_sibling_skill_links(src, &names), src);
     }
 
@@ -445,38 +445,38 @@ mod tests {
     fn generated_body_has_sibling_links_rewritten_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
         let defaults = tmp.path();
-        write(&defaults.join("roles/driver.md"), "symlink-placeholder");
-        // Mirrors the real shape of driver.md: prose first paragraph (which is
-        // what the `description:` frontmatter is derived from), with the sibling
+        write(&defaults.join("roles/builder.md"), "symlink-placeholder");
+        // The real shape of a role prompt: a prose first paragraph (which is
+        // what the `description:` frontmatter is derived from), with a sibling
         // link further down in the body.
         write(
-            &defaults.join(".claude/commands/loom/driver.md"),
-            "# Default Shell\n\nYou are working in a standard shell environment.\n\n\
-             ## Terminal Probe Protocol\n\nThe full protocol lives in \
-             [`probe-protocol.md`](probe-protocol.md).\n",
+            &defaults.join(".claude/commands/loom/builder.md"),
+            "# Development Worker\n\nYou are a skilled software engineer.\n\n\
+             ## Reference Notes\n\nThe full notes live in \
+             [`reference-notes.md`](reference-notes.md).\n",
         );
-        write(&defaults.join("roles/probe-protocol.md"), "symlink-placeholder");
+        write(&defaults.join("roles/reference-notes.md"), "symlink-placeholder");
         write(
-            &defaults.join(".claude/commands/loom/probe-protocol.md"),
-            "# Terminal Probe Protocol\n\nRespond to probes.\n",
+            &defaults.join(".claude/commands/loom/reference-notes.md"),
+            "# Reference Notes\n\nRead this when a role prompt points here.\n",
         );
 
         let skills = generate_all(defaults).unwrap();
-        let driver = skills.iter().find(|s| s.name == "driver").unwrap();
-        assert!(driver
+        let builder = skills.iter().find(|s| s.name == "builder").unwrap();
+        assert!(builder
             .content
-            .contains("](../loom-probe-protocol/SKILL.md)"));
-        assert!(!driver.content.contains("](probe-protocol.md)"));
+            .contains("](../loom-reference-notes/SKILL.md)"));
+        assert!(!builder.content.contains("](reference-notes.md)"));
         // The provenance header still cites the flat source path it came from.
-        assert!(driver
+        assert!(builder
             .content
-            .contains("defaults/.claude/commands/loom/driver.md"));
+            .contains("defaults/.claude/commands/loom/builder.md"));
         // The description is derived from the unrewritten source on purpose: it
         // is a one-line metadata summary, not a link resolved from any
         // directory, so a rewritten path there would be meaningless.
-        assert!(driver
+        assert!(builder
             .content
-            .contains("description: \"You are working in a standard shell environment.\""));
+            .contains("description: \"You are a skilled software engineer.\""));
     }
 
     #[test]
@@ -490,15 +490,15 @@ mod tests {
             &defaults.join(".claude/commands/loom/builder.md"),
             "# Development Worker\n\nYou are a skilled software engineer.\n",
         );
-        write(&defaults.join("roles/probe-protocol.md"), "symlink-placeholder");
+        write(&defaults.join("roles/reference-notes.md"), "symlink-placeholder");
         write(
-            &defaults.join(".claude/commands/loom/probe-protocol.md"),
-            "# Terminal Probe Protocol\n\nRespond to probes.\n",
+            &defaults.join(".claude/commands/loom/reference-notes.md"),
+            "# Reference Notes\n\nRead this when a role prompt points here.\n",
         );
 
         let skills = generate_all(defaults).unwrap();
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["builder", "probe-protocol"]);
+        assert_eq!(names, vec!["builder", "reference-notes"]);
 
         let builder = skills.iter().find(|s| s.name == "builder").unwrap();
         assert!(builder.content.contains("name: loom-builder"));
@@ -507,10 +507,10 @@ mod tests {
             .contains("description: \"Implements issues\""));
         assert_eq!(builder.out_path, defaults.join(".agents/skills/loom-builder/SKILL.md"));
 
-        let probe = skills.iter().find(|s| s.name == "probe-protocol").unwrap();
-        assert!(probe
+        let notes = skills.iter().find(|s| s.name == "reference-notes").unwrap();
+        assert!(notes
             .content
-            .contains("description: \"Respond to probes.\""));
+            .contains("description: \"Read this when a role prompt points here.\""));
     }
 
     #[test]
