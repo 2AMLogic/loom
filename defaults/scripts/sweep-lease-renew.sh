@@ -157,6 +157,17 @@
 #     The loop remembers its lease comment between cycles (Issue #10021): only
 #     the first cycle -- or one following a deleted comment -- lists every
 #     comment on the issue; see `renew-once --cached-lease` below.
+#     Issue #16947: EVERY way out of the loop also writes ONE line to the
+#     caller's stderr (the saved fd 9 the FAILED line goes to):
+#     `sweep-lease-renew: renewal loop for issue #N exiting: reason=<token>
+#     watched_pid=<pid> ...`. Tokens: `watch-ended` (either watched-PID leg
+#     above), `age-cap`, `yielded` (the own-yield guard), `no-lease` (below),
+#     `gate-stop` (`lease renewer check` said stop for good -- closed,
+#     released or superseded -- with its exit code and receipt token) and
+#     `aborted` (a command failed under `set -e`, with its exit status). A
+#     loop that has ended without one of these lines did not leave by its own
+#     exits: it was signalled (a release, a stop, a kill), or could not write
+#     to fd 9.
 #     If --host/--sweep-id are NOT given explicitly, `start` first tries to
 #     resolve them itself -- `--sweep-id` from `$LOOM_TERMINAL_ID` (set by
 #     `loom-daemon` to `daemon-<sweep-id>` for every child it spawns, Issue
@@ -1223,7 +1234,7 @@ cmd_start() {
     # bounds the loop, so skip the read and assert "open" to `check` (it still
     # enforces release / supersede). In-session starts keep the read.
     local have_renewer=1; "${LOOM_DAEMON_BIN:-loom-daemon}" lease renewer --help > /dev/null 2>&1 || have_renewer=0
-    local cap_msg="sweep-lease-renew: renewal loop for issue #${issue} exiting: reached the ${max_age}s absolute lifetime cap (SWEEP_LEASE_RENEW_MAX_AGE_SECS / --max-age, #7825). The lease now ages out and the claim becomes reclaimable; set the cap to 0 to disable it."
+    local cap_detail="reached the ${max_age}s absolute lifetime cap (SWEEP_LEASE_RENEW_MAX_AGE_SECS / --max-age, #7825). The lease now ages out and the claim becomes reclaimable; set the cap to 0 to disable it."
     local report_receipt=0 receipt_help
     if ((have_renewer)) && [[ -n "$sweep_id" && "${LOOM_SWEEP_LEASE_RENEW_SOURCE:-}" != "dispatch" ]]; then
         receipt_help="$("${LOOM_DAEMON_BIN:-loom-daemon}" lease renewer terminal-receipt --help 2>/dev/null)" || receipt_help=""
@@ -1253,15 +1264,30 @@ cmd_start() {
         [[ ! -d "$LEASE_HEARTBEAT_DIR" ]] ||
             find "$LEASE_HEARTBEAT_DIR" -type f -name '*.heartbeat*' -mmin +"$heartbeat_prune_min" -delete 2> /dev/null || true
     fi
+    # Issue #16947: one `exiting: reason=<token>` line on fd 9 for every way out
+    # of the loop, written once below the `done` so that no exit can skip it. A
+    # loop that ended on a live builder step right after three rate-limited
+    # cycles left no such line, and why it ended could not be established
+    # afterwards. `exit_reason` is that line's token -- watch-ended, age-cap,
+    # yielded, no-lease, gate-stop, aborted -- and `exit_detail` the exit's own
+    # explanation. `terminal_reason` stays the receipt's: at a gate stop it is
+    # the gate's token (closed / released / superseded) where there is one, and
+    # empty for a dispatched start.
+    # A command failing under `set -e` never reaches a `break`, so the loop's
+    # ERR trap names that exit too: ERR fires exactly where `set -e` would
+    # exit, never in a guarded (`||`, `if`, `while`) context.
     (
         if ((!owner_notice)); then exec 7<&-; fi
+        # Only the command's name: an expanded command line can carry identities.
+        trap 'echo "sweep-lease-renew: renewal loop for issue #${issue} exiting: reason=aborted watched_pid=${watch_pid} exit_status=$? after=${BASH_COMMAND%% *}" >&9' ERR
         cached_lease="" misses=0 heartbeat_warned=0
         terminal_reason=watch-ended observed_owner=0 last_success="" renewal_failed=0
+        exit_reason=watch-ended exit_detail=""
         while pid_is_live "$watch_pid" "$watch_ident"; do
-            ! max_age_exceeded "$loop_started_at" "$max_age" || { terminal_reason=age-cap; echo "$cap_msg" >&9; break; }
+            ! max_age_exceeded "$loop_started_at" "$max_age" || { terminal_reason=age-cap exit_reason=age-cap exit_detail="$cap_detail"; break; }
             sleep "$interval"
             pid_is_live "$watch_pid" "$watch_ident" || break
-            ! max_age_exceeded "$loop_started_at" "$max_age" || { terminal_reason=age-cap; echo "$cap_msg" >&9; break; }
+            ! max_age_exceeded "$loop_started_at" "$max_age" || { terminal_reason=age-cap exit_reason=age-cap exit_detail="$cap_detail"; break; }
             gate_rc=0; issue_state="$( ((have_renewer)) && [[ "${LOOM_SWEEP_LEASE_RENEW_SOURCE:-}" != "dispatch" ]] || { echo open; exit 0; }; export LOOM_ROLE=sweep-lease-renew; [[ -z "$sweep_id" ]] || export LOOM_SWEEP_ID="$sweep_id"; if ((LEASE_GITEA)); then forge_gitea_issue_state "$(gh_repo_path)" "$issue" 2>&9; else lease_gh read api "repos/$(gh_repo_path)/issues/${issue}" --jq .state 2>&9; fi)" || issue_state=""
             gate_receipt=""
             if ((report_receipt)); then
@@ -1275,6 +1301,8 @@ cmd_start() {
             fi
             if ((gate_rc == 3)); then
                 terminal_reason="$gate_receipt"
+                exit_reason=gate-stop
+                exit_detail="lease renewer check exit ${gate_rc} gate_receipt=${gate_receipt:-none}"
                 break
             fi
             # Issue #16969: a cycle that never reached its PATCH because the
@@ -1314,10 +1342,11 @@ cmd_start() {
             elif [[ "$renew_rc" -ne 4 ]]; then
                 lease_heartbeat_write failed "renew-once-exit-${renew_rc}" || true
             fi
-            [[ "$renew_rc" -ne 4 ]] || { terminal_reason=yielded; break; }
+            [[ "$renew_rc" -ne 4 ]] || { terminal_reason=yielded exit_reason=yielded exit_detail="renew-once reported the own-yield guard (exit 4, #6485)"; break; }
             case "$renew_rc" in 0) misses=0 ;; 2) misses=$((misses + 1)) ;; esac
-            ((misses < 2)) || { terminal_reason=no-lease; echo "sweep-lease-renew: renewal loop for issue #${issue} exiting: no lease comment to renew on two consecutive cycles (#10229)" >&9; break; }
+            ((misses < 2)) || { terminal_reason=no-lease exit_reason=no-lease exit_detail="no lease comment to renew on two consecutive cycles (#10229)"; break; }
         done
+        echo "sweep-lease-renew: renewal loop for issue #${issue} exiting: reason=${exit_reason} watched_pid=${watch_pid}${exit_detail:+ $exit_detail}" >&9
         # Issue #16969: no loop, no live-owner evidence.
         lease_heartbeat_forget
         if ((report_receipt)) && [[ -n "$terminal_reason" ]]; then

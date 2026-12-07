@@ -27,9 +27,10 @@
 //! #15912): the open-PR listing as `pr.list-open` (`ratification.pr_list`),
 //! each changed files page as `pr.diff-and-files` (`ratification.pr_files`)
 //! and each comment page as `comment.list` (`ratification.pr_comments`) — at
-//! selection and again right before a marker is posted (#16859) — both
-//! through the shared conditional reader, so an unchanged page answers
-//! `304` — the formal review history as `review.list-formal`
+//! selection, again right before a candidate's dispatch and again right
+//! before a marker is posted (#16859) — both through the shared conditional
+//! reader, so an unchanged page answers `304` — the formal review history as
+//! `review.list-formal`
 //! (`ratification.pr_reviews`), each head-content read as `git.read-objects`
 //! (`ratification.raw`), the PR's own record as `pr.view-state`
 //! (`ratification.pr_head`), an instruction pin's commit resolution as
@@ -77,14 +78,26 @@
 //!
 //! Selection's read of the comments and the post are minutes apart — a key's
 //! session runs in between — and every host that manages a repo runs the lane
-//! over it. So [`post_markers`] looks again right before it posts a key's
-//! marker (and its continuations), through [`PrSource::trusted_comments`]
-//! under selection's own eligibility rule ([`keys_marked`]): a trusted marker
-//! for the key already at the head makes the outcome [`KeyPost::Superseded`]
-//! and nothing is posted; a re-read that fails or is shed withholds the post
-//! as [`WithheldClass::PostFailed`], never minting blind. That narrows a
-//! duplicate mint to the window between the re-read and the post. It does not
-//! eliminate it, and no cross-host lock is claimed.
+//! over it. So the lane re-reads the PR's trusted comments at both ends of
+//! that session, through [`PrSource::trusted_comments`] under selection's own
+//! eligibility rule ([`keys_marked`]):
+//!
+//! - **Before the dispatch** ([`run_lane_stats_with`]). A pass computes every
+//!   selection up front and then runs its sessions one after another, so a
+//!   candidate's missing keys can be a whole pass old by its turn. Right
+//!   before [`super::ratification_dispatch::dispatch`] each key about to run
+//!   is checked again: one already marked at the head is dropped, recorded
+//!   [`KeyPost::Superseded`], and consumes no instruction read, session or
+//!   post. A re-read that fails or is shed withholds the whole dispatch for
+//!   that PR as [`WithheldClass::PostFailed`].
+//! - **Before the post** ([`post_markers`]). A marker that lands while the
+//!   session runs still makes the outcome [`KeyPost::Superseded`] and nothing
+//!   is posted; a re-read that fails or is shed withholds the post as
+//!   [`WithheldClass::PostFailed`], never minting blind.
+//!
+//! Together they narrow a duplicate mint to the window between the post-time
+//! re-read and the post. They do not eliminate it, and no cross-host lock is
+//! claimed.
 
 use super::ratification_attempts::{self, LaneMemory};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
@@ -352,7 +365,7 @@ pub fn missing_keys(comments: &[Comment], head_sha: &str, block_id: &str) -> Vec
 
 /// The `owner/name#<pr>` a marker's `block=` must name to count for `pr`
 /// through the source that reads it. Selection reads this identity, and so
-/// does the post-time re-check (#16859), so a marker the next selection
+/// do both of the lane's re-checks (#16859), so a marker the next selection
 /// would find complete is the marker that keeps the lane from posting.
 #[must_use]
 fn pr_block(nwo: Option<&str>, pr: u64) -> String {
@@ -977,12 +990,13 @@ fn cut_after(rest: &str) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyPost {
     Posted,
-    /// Not posted: when the lane re-read the PR right before posting
-    /// (#16859), a trusted marker for this key at this head was already
-    /// there — another host's or tick's mint, or a hand-run apply, landed
-    /// while this key's session ran. The key is complete at the head, so this
-    /// review would have been a second marker beside the first. Neither
-    /// posted nor withheld: no attempt is counted and no backoff starts.
+    /// Not posted: a trusted marker for this key at this head was already
+    /// there when the lane re-read the PR (#16859) — before the dispatch,
+    /// so no session ran, or after the session, when another host's or
+    /// tick's mint, or a hand-run apply, landed while it ran. The key is
+    /// complete at the head, so this review would have been a second marker
+    /// beside the first. Neither posted nor withheld: no attempt is counted
+    /// and no backoff starts.
     Superseded(String),
     /// No marker posted. Only the fixed class goes to telemetry.
     Withheld(WithheldClass, String),
@@ -1011,8 +1025,9 @@ pub enum WithheldClass {
     VerdictInvalid,
     /// The output was the instruction template echoed back (#15315).
     VerdictPlaceholder,
-    /// The forge did not accept a comment, or the re-read of the PR's
-    /// comments right before posting failed or was shed (#16859).
+    /// The forge did not accept a comment, or a re-read of the PR's comments
+    /// right before the dispatch or right before posting failed or was shed
+    /// (#16859).
     PostFailed,
     /// The review needs more than [`MAX_VERDICT_PARTS`] parts (#16143): it
     /// is withheld whole, never posted in part.
@@ -1094,21 +1109,62 @@ pub fn post_markers(
                     KeyPost::Withheld(PreLaunchFailed, reason.clone())
                 }
             };
-            if let KeyPost::Superseded(reason) = &result {
-                log::info!("ratification_lane: PR #{pr} key {} not posted: {reason}", key.wire());
-            }
-            if let KeyPost::Withheld(_, reason) = &result {
-                let kind = match key {
-                    Key::Ee => "withheld:ee",
-                    Key::Market => "withheld:market",
-                };
-                if warn_once(pr, head_sha, kind, reason) {
-                    log::warn!("ratification_lane: PR #{pr} key {} withheld: {reason}", key.wire());
-                }
-            }
+            log_key_outcome(pr, head_sha, key, &result);
             Some((key, result))
         })
         .collect()
+}
+
+/// Log one key's outcome: a review kept off the PR because the key was
+/// already marked at the head, and — once per reason — a withheld key.
+fn log_key_outcome(pr: u64, head_sha: &str, key: Key, result: &KeyPost) {
+    if let KeyPost::Superseded(reason) = result {
+        log::info!("ratification_lane: PR #{pr} key {} not posted: {reason}", key.wire());
+    }
+    if let KeyPost::Withheld(_, reason) = result {
+        let kind = match key {
+            Key::Ee => "withheld:ee",
+            Key::Market => "withheld:market",
+        };
+        if warn_once(pr, head_sha, kind, reason) {
+            log::warn!("ratification_lane: PR #{pr} key {} withheld: {reason}", key.wire());
+        }
+    }
+}
+
+/// The trusted marker for `key` at `head_sha` on the PR `block_id` names,
+/// in `comments`: [`marker_for`], the rule [`keys_marked`] and so selection
+/// are built on. Both of the lane's re-checks read through it, so neither
+/// can find a key complete that the next selection would not.
+fn marked_in(
+    comments: &[Comment],
+    key: Key,
+    head_sha: &str,
+    block_id: &str,
+) -> Option<MarkerFound> {
+    comments
+        .iter()
+        .find_map(|c| marker_for(&c.body, key, head_sha, block_id))
+}
+
+/// [`KeyPost::Superseded`]'s account of the marker already at the head.
+fn superseded_by(found: &MarkerFound) -> String {
+    format!(
+        "a trusted marker for this key is already at this head (verdict={}, reviewer={})",
+        found.verdict.as_deref().unwrap_or("none"),
+        found.reviewer.as_deref().unwrap_or("none")
+    )
+}
+
+/// A key the pre-dispatch re-read found no longer missing
+/// ([`missing_keys`]): another writer marked it at the head after
+/// selection's read, so this pass runs no session for it.
+fn superseded_meanwhile(comments: &[Comment], key: Key, head_sha: &str, block_id: &str) -> KeyPost {
+    let marked = match marked_in(comments, key, head_sha, block_id) {
+        Some(found) => superseded_by(&found),
+        None => format!("{} is marked at this head", key.wire()),
+    };
+    KeyPost::Superseded(format!("{marked}; it landed after selection's read, so no session ran"))
 }
 
 /// Post one key's parsed review whole (#16143): its continuations first
@@ -1121,9 +1177,9 @@ pub fn post_markers(
 /// withheld whole as [`WithheldClass::VerdictTooLong`].
 ///
 /// Right before the first comment goes out, the PR's trusted comments are
-/// read again through `prs` (#16859): selection's last look is a session
+/// read again through `prs` (#16859): the last look before it is a session
 /// old, and another writer may have marked this key at this head since. A
-/// marker already there — by [`keys_marked`], the rule selection reads —
+/// marker already there — by [`marked_in`], the rule selection reads —
 /// posts nothing ([`KeyPost::Superseded`]). A re-read that fails or is shed
 /// withholds the post as [`WithheldClass::PostFailed`] (a backoff for this
 /// PR, never a counted attempt) rather than mint on an unread history.
@@ -1169,15 +1225,8 @@ fn post_review(
             )
         }
     };
-    if let Some(found) = comments
-        .iter()
-        .find_map(|c| marker_for(&c.body, key, head_sha, &block_id))
-    {
-        return KeyPost::Superseded(format!(
-            "a trusted marker for this key is already at this head (verdict={}, reviewer={})",
-            found.verdict.as_deref().unwrap_or("none"),
-            found.reviewer.as_deref().unwrap_or("none")
-        ));
+    if let Some(found) = marked_in(&comments, key, head_sha, &block_id) {
+        return KeyPost::Superseded(superseded_by(&found));
     }
     for (i, part) in parts.iter().enumerate().skip(1) {
         let body = continuation_body(reviewer, head_sha, i + 1, parts.len(), part);
@@ -1277,7 +1326,9 @@ pub struct LaneState<'a> {
 /// What one bounded lane pass did.
 #[derive(Debug, Default)]
 pub struct LanePass {
-    /// Per-PR key results of the candidates that dispatched a key.
+    /// Per-PR key results of the candidates that dispatched a key: the keys
+    /// the pre-dispatch re-check found already marked (`superseded`), then
+    /// each dispatched key's outcome.
     pub results: LaneResults,
     /// PRs selection refused.
     pub refused: usize,
@@ -1285,8 +1336,13 @@ pub struct LanePass {
     /// unreadable.
     pub unreadable: usize,
     /// Candidates with no key dispatched: every missing key capped or
-    /// deferred.
+    /// deferred, or kept back whole by the pre-dispatch re-check (#16859).
     pub held: usize,
+    /// The per-key outcomes of the held candidates the pre-dispatch re-check
+    /// decided (#16859): a key it found already marked at the head
+    /// (`superseded`) or withheld on an unread history (`post_failed`).
+    /// Nothing ran for them; they count on the tick like a dispatched key's.
+    pub held_keys: Vec<(Key, KeyPost)>,
     /// Missing keys not dispatched because they reached the attempt cap.
     pub capped: usize,
     /// Missing keys not dispatched because of a backoff.
@@ -1320,6 +1376,15 @@ pub struct LanePass {
 /// pass positively learned about a PR at its head is kept in `state.memory`,
 /// so a later pass reads the forge only for a PR that is new, has a new
 /// head, has a key still missing, or whose verdict has aged out.
+///
+/// Right before a candidate's keys are dispatched its trusted comments are
+/// read again (#16859): a pass computes every selection up front and then
+/// runs its sessions one after another, so a key marked at the head since
+/// selection's read is dropped and records [`KeyPost::Superseded`] with no
+/// instruction read, session or post. A re-read that fails or is shed
+/// withholds the whole dispatch for that PR as [`WithheldClass::PostFailed`].
+/// A candidate left with no key to run counts as held, its outcomes on
+/// [`LanePass::held_keys`].
 ///
 /// Every decision the pass makes for a key of a PR is one
 /// `ratification_lane.key` span ([`key_span`], #16859): repo, PR, head, key
@@ -1400,20 +1465,69 @@ pub fn run_lane_stats_with(
                     pass.held += 1;
                     continue;
                 }
-                let pr_ref = format!("{target_repo}#{pr}@{head_sha}");
+                // The pre-dispatch re-check (#16859). This candidate's
+                // `missing` is as old as the pass, and a pass can run for
+                // hours: a key another writer marked at the head since must
+                // not be reviewed again. Only a key about to be dispatched
+                // is re-read for — a capped or deferred one runs nothing
+                // either way.
+                let mut decided = Vec::new();
+                match prs.trusted_comments(pr) {
+                    Ok(comments) => {
+                        // Selection's own rule, on what the forge has now.
+                        let block_id = pr_block(prs.nwo(), pr);
+                        let still_missing = missing_keys(&comments, &head_sha, &block_id);
+                        run.retain(|key| {
+                            if still_missing.contains(key) {
+                                true
+                            } else {
+                                decided.push((
+                                    *key,
+                                    superseded_meanwhile(&comments, *key, &head_sha, &block_id),
+                                ));
+                                false
+                            }
+                        });
+                    }
+                    Err(reason) => {
+                        // Fail closed: an unread history says nothing about
+                        // the head, so nothing is reviewed on it.
+                        decided.extend(run.drain(..).map(|key| {
+                            (
+                                key,
+                                KeyPost::Withheld(
+                                    WithheldClass::PostFailed,
+                                    format!(
+                                        "pre-dispatch re-read failed, so no session was dispatched: {reason}"
+                                    ),
+                                ),
+                            )
+                        }));
+                    }
+                }
+                for (key, post) in &decided {
+                    log_key_outcome(pr, &head_sha, *key, post);
+                }
                 // Only the keys still missing a marker, and neither capped
                 // nor deferred, are dispatched and posted (#14797, #15315);
                 // any other key consumes no instruction read, visibility
-                // read, session or post.
-                let dispatched = super::ratification_dispatch::dispatch(
-                    run.contains(&Key::Ee).then_some(ee),
-                    run.contains(&Key::Market).then_some(market),
-                    target_repo,
-                    &pr_ref,
-                    &instructions,
-                    runner,
-                );
-                let posts = post_markers(pr, target_repo, &head_sha, &dispatched, &prs, sink);
+                // read, session or post. A candidate with none left is held.
+                let (dispatched, posts) = if run.is_empty() {
+                    (super::ratification_dispatch::Dispatched::default(), decided)
+                } else {
+                    let pr_ref = format!("{target_repo}#{pr}@{head_sha}");
+                    let dispatched = super::ratification_dispatch::dispatch(
+                        run.contains(&Key::Ee).then_some(ee),
+                        run.contains(&Key::Market).then_some(market),
+                        target_repo,
+                        &pr_ref,
+                        &instructions,
+                        runner,
+                    );
+                    let mut posts = decided;
+                    posts.extend(post_markers(pr, target_repo, &head_sha, &dispatched, &prs, sink));
+                    (dispatched, posts)
+                };
                 let ended = (state.clock)();
                 for (key, post) in &posts {
                     record_key(target_repo, pr, &head_sha, *key, post.wire());
@@ -1442,7 +1556,12 @@ pub fn run_lane_stats_with(
                     save_ledger(state, &ledger);
                     dirty = false;
                 }
-                pass.results.push((pr, posts));
+                if run.is_empty() {
+                    pass.held += 1;
+                    pass.held_keys.extend(posts);
+                } else {
+                    pass.results.push((pr, posts));
+                }
             }
         }
     }
@@ -1514,8 +1633,9 @@ pub struct TickOutcome {
     /// | `degraded` | `ran`, in increasing precedence among the last four.
     /// `degraded`: nothing was dispatched but some PRs were unreadable, so
     /// "no ratification PRs here" would be false. `held`: candidates were
-    /// selected, all readable, but every missing key was capped or deferred
-    /// (#15315), so nothing was dispatched.
+    /// selected, none unreadable, but nothing was dispatched — every missing
+    /// key capped or deferred (#15315), or kept back by the pre-dispatch
+    /// re-check (#16859).
     pub reason: &'static str,
     /// Candidates selected for key review, dispatched or held.
     pub selected: usize,
@@ -1532,8 +1652,9 @@ pub struct TickOutcome {
     /// ([`WithheldClass`]).
     pub withheld: usize,
     /// Keys not posted because a trusted marker for the key was already at
-    /// the head when the lane re-read right before posting (#16859): the
-    /// session ran, and its review would have been a duplicate mint.
+    /// the head when the lane re-read (#16859): before the dispatch, so no
+    /// session ran, or right before the post, after the session ran. Either
+    /// way the review would have been a duplicate mint.
     pub superseded: usize,
     /// Missing keys not dispatched because they reached the attempt cap.
     pub capped: usize,
@@ -1572,10 +1693,19 @@ impl TickOutcome {
         }
     }
 
-    /// Summarize a [`run_lane_stats_with`] pass, holds included.
+    /// Summarize a [`run_lane_stats_with`] pass, holds included: a held
+    /// candidate's pre-dispatch outcomes count like a dispatched key's.
     #[must_use]
     pub fn from_pass(pass: &LanePass) -> Self {
-        let mut o = Self::from_run_stats(&pass.results, pass.refused, pass.unreadable);
+        let mut o = Self::from_keys(
+            pass.results
+                .iter()
+                .flat_map(|(_, keys)| keys.iter())
+                .chain(pass.held_keys.iter()),
+            pass.refused,
+            pass.unreadable,
+        )
+        .ran_over(&pass.results);
         o.selected += pass.held;
         o.capped = pass.capped;
         o.deferred = pass.deferred;
@@ -1600,8 +1730,31 @@ impl TickOutcome {
         skipped: usize,
         unreadable: usize,
     ) -> Self {
+        Self::from_keys(results.iter().flat_map(|(_, keys)| keys.iter()), skipped, unreadable)
+            .ran_over(results)
+    }
+
+    /// `results` as the candidates the pass dispatched: each one selected
+    /// and ran, and the tick's reason `ran` when there is one.
+    fn ran_over(mut self, results: &[(u64, Vec<(Key, KeyPost)>)]) -> Self {
+        self.selected = results.len();
+        self.ran = results.len();
+        if !results.is_empty() {
+            self.reason = "ran";
+        }
+        self
+    }
+
+    /// Summarize one pass's key outcomes `keys` with `skipped` and
+    /// `unreadable` as [`Self::from_run_stats`] takes them: every per-key
+    /// count, and a reason for a pass that dispatched nothing.
+    fn from_keys<'a>(
+        keys: impl Iterator<Item = &'a (Key, KeyPost)>,
+        skipped: usize,
+        unreadable: usize,
+    ) -> Self {
         let mut key_counts = [[0; CLASSES_PER_KEY]; 2];
-        for (key, post) in results.iter().flat_map(|(_, keys)| keys) {
+        for (key, post) in keys {
             let key_index = match key {
                 Key::Ee => 0,
                 Key::Market => 1,
@@ -1620,16 +1773,14 @@ impl TickOutcome {
             .sum();
         let withheld = key_counts.iter().flatten().sum::<usize>() - posted - superseded;
         Self {
-            reason: if !results.is_empty() {
-                "ran"
-            } else if unreadable > 0 {
+            reason: if unreadable > 0 {
                 "degraded"
             } else {
                 "nothing_to_do"
             },
-            selected: results.len(),
+            selected: 0,
             skipped,
-            ran: results.len(),
+            ran: 0,
             posted,
             unreadable,
             withheld,
@@ -3793,6 +3944,49 @@ cat "${{0%/*}}/$body"
         }
     }
 
+    /// A session that ends in a valid review for its key; `shed` is set as
+    /// soon as a session starts, so from then on the router sheds the
+    /// comment page.
+    struct Reviewing<'a> {
+        last: std::cell::Cell<Option<Key>>,
+        calls: Vec<String>,
+        shed: Option<&'a std::cell::Cell<bool>>,
+    }
+    impl crate::role_runner::RoleInvocationRunner for Reviewing<'_> {
+        fn invoke(&mut self, role: &str, _prompt: &str) -> crate::role_runner::RoleTickOutcome {
+            self.calls.push(role.to_string());
+            self.last.set(Some(if role == "ratification-market" {
+                Key::Market
+            } else {
+                Key::Ee
+            }));
+            if let Some(shed) = self.shed {
+                shed.set(true);
+            }
+            crate::role_runner::RoleTickOutcome::Success
+        }
+        fn last_output(&self) -> Option<String> {
+            Some(
+                match self.last.get() {
+                    Some(Key::Market) => {
+                        "## Market-key review: fixture\n\n**Overall verdict:** competitive, priced below.\n"
+                    }
+                    _ => "## EE-key review: fixture\n\n**Overall verdict:** approve, small and sane.\n",
+                }
+                .to_string(),
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct Posted(std::cell::RefCell<Vec<String>>);
+    impl CommentSink for Posted {
+        fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
+            self.0.borrow_mut().push(body.to_string());
+            Ok(())
+        }
+    }
+
     /// #16859: the re-read right before a marker is posted is one more
     /// Hygiene read of the comment history. When the router sheds it, the
     /// pass withholds the marker as `post_failed` — never minting on an
@@ -3807,51 +4001,8 @@ cat "${{0%/*}}/$body"
         use crate::gh_invocation::test_routing::{self, TestRouting};
         use crate::role_runner::ratification_attempts::LaneMemory;
         use crate::role_runner::ratification_dispatch::GhInstructionSource;
-        use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
-        use std::cell::{Cell, RefCell};
+        use std::cell::Cell;
         use std::rc::Rc;
-
-        /// A session that ends in a valid review for its key; `shed` is set
-        /// as soon as a session starts, so from then on the router sheds
-        /// the comment page.
-        struct Reviewing<'a> {
-            last: Cell<Option<Key>>,
-            calls: Vec<String>,
-            shed: Option<&'a Cell<bool>>,
-        }
-        impl RoleInvocationRunner for Reviewing<'_> {
-            fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
-                self.calls.push(role.to_string());
-                self.last.set(Some(if role == "ratification-market" {
-                    Key::Market
-                } else {
-                    Key::Ee
-                }));
-                if let Some(shed) = self.shed {
-                    shed.set(true);
-                }
-                RoleTickOutcome::Success
-            }
-            fn last_output(&self) -> Option<String> {
-                Some(
-                    match self.last.get() {
-                        Some(Key::Market) => {
-                            "## Market-key review: fixture\n\n**Overall verdict:** competitive, priced below.\n"
-                        }
-                        _ => "## EE-key review: fixture\n\n**Overall verdict:** approve, small and sane.\n",
-                    }
-                    .to_string(),
-                )
-            }
-        }
-        #[derive(Default)]
-        struct Posted(RefCell<Vec<String>>);
-        impl CommentSink for Posted {
-            fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
-                self.0.borrow_mut().push(body.to_string());
-                Ok(())
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let program = write_pass_gh(dir.path(), "[]");
@@ -3898,8 +4049,9 @@ cat "${{0%/*}}/$body"
         };
 
         // Pass 1: selection reads the history and finds both keys missing;
-        // both sessions run; the router sheds the comment page for each
-        // re-read, so neither marker is posted.
+        // the re-read before the dispatch is served and both sessions run;
+        // the router sheds the comment page for each post-time re-read, so
+        // neither marker is posted.
         let mut r = Reviewing {
             last: Cell::new(None),
             calls: Vec::new(),
@@ -3908,7 +4060,11 @@ cat "${{0%/*}}/$body"
         let pass =
             run_lane_stats_with(&cfg, None, "o/r", &source, &instructions, &sink, &mut r, &state);
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
-        assert_eq!(comment_routes.get(), 3, "selection's read and two shed re-reads");
+        assert_eq!(
+            comment_routes.get(),
+            4,
+            "selection's read, the re-read before the dispatch and two shed re-reads"
+        );
         assert!(sink.0.borrow().is_empty(), "nothing was minted: {:?}", sink.0.borrow());
         assert_eq!((pass.results.len(), pass.deferred), (1, 0));
         for (key, post) in &pass.results[0].1 {
@@ -3957,7 +4113,156 @@ cat "${{0%/*}}/$body"
         let pass =
             run_lane_stats_with(&cfg, None, "o/r", &source, &instructions, &sink, &mut r, &state);
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
-        assert_eq!(comment_routes.get(), routes + 4, "selection and two re-reads");
+        assert_eq!(
+            comment_routes.get(),
+            routes + 5,
+            "selection, the re-read before the dispatch and two before the posts"
+        );
+        assert!(
+            pass.results[0].1.iter().all(|(_, p)| *p == KeyPost::Posted),
+            "{:?}",
+            pass.results
+        );
+        assert_eq!(TickOutcome::from_pass(&pass).posted, 2);
+        let posted = sink.0.borrow();
+        assert!(posted[0].starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
+        assert!(posted[1].starts_with("<!-- RATIFY-KEY: market "), "{posted:?}");
+    }
+
+    /// #16859: the re-read right before a candidate's dispatch is one more
+    /// Hygiene read. When the router sheds it, the pass dispatches nothing
+    /// for that PR — no session, no instruction read — and withholds its
+    /// keys as `post_failed`, never reviewing on a history it did not read;
+    /// the PR backs off, and once the page is served again both keys run
+    /// and post.
+    #[cfg(unix)]
+    #[test]
+    fn a_shed_reread_before_the_dispatch_withholds_the_sessions() {
+        use crate::forge_etag_store as store;
+        use crate::forge_identity::{ReadClass, RouteRequest};
+        use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+        use crate::gh_invocation::test_routing::{self, TestRouting};
+        use crate::role_runner::ratification_attempts::LaneMemory;
+        use crate::role_runner::ratification_dispatch::GhInstructionSource;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_pass_gh(dir.path(), "[]");
+        let fixture = fixture_reader(dir.path());
+        // How many comment routes are served before the page turns unreadable.
+        let served = Rc::new(Cell::new(1u32));
+        let comment_routes = Rc::new(Cell::new(0u32));
+        let (route_served, route_routes) = (served.clone(), comment_routes.clone());
+        let _store = store::install_test_route(move |req: &RouteRequest<'_>| {
+            if req
+                .affinity_key
+                .is_some_and(|url| url.contains("/issues/7/comments?"))
+            {
+                let route = route_routes.get() + 1;
+                route_routes.set(route);
+                if route > route_served.get() {
+                    return readers_at_reserve();
+                }
+            }
+            fixture.clone()
+        });
+        let _facade = test_routing::install_with_program(
+            TestRouting {
+                decision: fixture_reader(dir.path()),
+                env: DeriveEnv::default(),
+                checkout: CwdAnswer::Sole("o/r".into()),
+            },
+            program,
+        );
+        let cfg = Config::from_effective(&json!({"ratificationLane": {
+            "enabled": true,
+            "ee": {"repo": "o/ee", "path": "i.md", "commit": SHA},
+            "market": {"repo": "o/mk", "path": "i.md", "commit": SHA}
+        }}));
+        let policy = lane_policy();
+        let source =
+            GhPrSource::new(dir.path(), "o/r", &policy).with_read_class(ReadClass::Hygiene);
+        let instructions = GhInstructionSource { root: dir.path() };
+        let sink = Posted::default();
+        let memory = std::sync::Mutex::new(LaneMemory::default());
+        let now = Cell::new(chrono::Utc::now());
+        let state = LaneState {
+            memory: &memory,
+            ledger: None,
+            clock: &|| now.get(),
+        };
+
+        // Pass 1: selection reads the history and finds both keys missing;
+        // the router sheds the re-read before the dispatch, so no session
+        // runs and nothing is minted on the unread history.
+        let mut r = Reviewing {
+            last: Cell::new(None),
+            calls: Vec::new(),
+            shed: None,
+        };
+        let pass =
+            run_lane_stats_with(&cfg, None, "o/r", &source, &instructions, &sink, &mut r, &state);
+        assert!(r.calls.is_empty(), "no session was dispatched: {:?}", r.calls);
+        assert_eq!(comment_routes.get(), 2, "selection's read and the shed re-read");
+        assert!(sink.0.borrow().is_empty(), "nothing was minted: {:?}", sink.0.borrow());
+        assert_eq!((pass.held, pass.results.len(), pass.deferred), (1, 0, 0));
+        assert_eq!(pass.held_keys.len(), 2, "both keys were decided before any session");
+        for (key, post) in &pass.held_keys {
+            match post {
+                KeyPost::Withheld(WithheldClass::PostFailed, reason) => {
+                    assert!(reason.contains("re-read failed"), "{key:?}: {reason}");
+                    assert!(reason.contains("could not be read"), "{key:?}: {reason}");
+                }
+                other => panic!("expected a withheld dispatch for {key:?}, got {other:?}"),
+            }
+        }
+        let o = TickOutcome::from_pass(&pass);
+        assert_eq!(
+            (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
+            ("held", 1, 0, 0, 2, 0)
+        );
+
+        // Pass 2: the PR is backed off, so no session runs and no re-read
+        // is made — only selection's read, served again.
+        served.set(comment_routes.get() + 1);
+        let mut idle = Reviewing {
+            last: Cell::new(None),
+            calls: Vec::new(),
+            shed: None,
+        };
+        let routes = comment_routes.get();
+        let pass = run_lane_stats_with(
+            &cfg,
+            None,
+            "o/r",
+            &source,
+            &instructions,
+            &sink,
+            &mut idle,
+            &state,
+        );
+        assert!(idle.calls.is_empty());
+        assert_eq!((pass.deferred, pass.held), (2, 1));
+        assert_eq!(comment_routes.get(), routes + 1);
+
+        // Pass 3: after the backoff the re-read is served again (the
+        // conditional reader's `304`), both sessions run, and both keys post.
+        served.set(u32::MAX);
+        now.set(now.get() + chrono::TimeDelta::minutes(16));
+        let mut r = Reviewing {
+            last: Cell::new(None),
+            calls: Vec::new(),
+            shed: None,
+        };
+        let pass =
+            run_lane_stats_with(&cfg, None, "o/r", &source, &instructions, &sink, &mut r, &state);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+        assert_eq!(
+            comment_routes.get(),
+            routes + 5,
+            "selection, the re-read before the dispatch and two before the posts"
+        );
         assert!(
             pass.results[0].1.iter().all(|(_, p)| *p == KeyPost::Posted),
             "{:?}",

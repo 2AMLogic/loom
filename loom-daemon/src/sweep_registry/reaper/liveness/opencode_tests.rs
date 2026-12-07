@@ -203,6 +203,10 @@ fn opencode_role_ceiling_closes_the_owned_runtime() {
             Path::new("sleep"),
             &root.join("judge.log"),
             Some(0.0),
+            |observed| {
+                assert!(observed);
+                lifecycle::role_child_exited("timeout");
+            },
         );
         assert!(matches!(outcome, RoleTickOutcome::Failure(_)));
         outcome

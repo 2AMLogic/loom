@@ -1034,6 +1034,32 @@ only when an App-authored record like this names its session and runtime.
   `ci=-` and released by a new head only), and `LOOM_JUDGE_BACKSTOP=0` turns the hold off
   with the rest of the backstop. Rules: `loom-daemon/src/judge_backstop.rs`,
   `cli/pr_lease.rs`, `step_dispatch/hold_release.rs`.
+- **Unreplaced cancellations (#17037).** A job that hits its time limit ends
+  its check run `completed`/`cancelled`: nothing is running, yet
+  `forge wait-checks` has no verdict to settle on, so a Judge pass reads
+  `LOOM-CHECKS-TIMEOUT` and hands back `--skip-reason ci-pending` — on a head
+  that reads **Settled**, so exempt above — and was re-drawn until one pass
+  parked the PR by hand (gf180-antifuse#744: ten passes in six hours). A
+  Judge `release` with that skip reason now reads the head once more. When
+  only unreplaced cancellations hold it — every check run and legacy status
+  settled, none failing, a `cancelled` row that no passing row of the same
+  name replaced — the pass spends the head's **one rerun**: it posts the
+  record `<!-- loom:judge-ci-rerun sha=<head> runs=<ids> -->` (trusted
+  authors only, like every record here) and then requests
+  `forge rerun <id> --failed` per run. The next pass that finds the record
+  and the same cancellations, with nothing queued or running, **parks the
+  PR**: a `by=judge` reason-only park record in the body, `loom:blocked`
+  (`loom:review-requested` stays, so the PR returns to review once a person
+  lifts the park), and one note (`<!-- loom:judge-ci-park sha=<head> -->`).
+  A queued or running check — a replacement for the cancellation included —
+  is the pending-CI handback as before; a `timed_out` conclusion is red, not
+  cancelled. A cancellation no run can address (a third-party check with no
+  Actions URL) parks at once, and a rerun GitHub refused spends the allowance
+  all the same and parks too. The allowance is per head: a push starts a new
+  one. Nothing here changes the release's exit code, a reap never spends, and
+  an unreadable rerun record spends nothing. Rules:
+  `loom-daemon/src/judge_backstop.rs` (`cancelled_only`); actor:
+  `cli/pr_lease/cancelled_ci.rs`.
 - **A Judge the timeout kills is still counted (#11931).** The role runner
   ends a role run at its fixed 1800 s ceiling (`DEFAULT_ROLE_TIMEOUT` in
   `loom-daemon/src/role_runner.rs`; there is no per-role or config knob),
