@@ -373,7 +373,7 @@ fn a_held_pr_out_at_doctor_is_parked_and_stays_doctor_work() {
     );
     let labels: Vec<String> = fake.labels(9).into_iter().collect();
     assert!(labels.iter().any(|l| l == "loom:changes-requested"));
-    assert!(crate::champion_hold::doctor_may_work(&labels, &[hold]));
+    assert!(crate::champion_hold::doctor_may_work(&labels, &[hold], None));
 }
 
 /// The Judge's other live shape: `loom:operator-only` and
