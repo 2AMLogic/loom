@@ -355,6 +355,7 @@ defaults/hooks/tests/test-hook-wiring.sh
 defaults/hooks/tests/test-methodology-inject.sh
 defaults/hooks/tests/test-skill-router.sh
 defaults/hooks/tests/test-guard-cdpath-root-resolution.sh
+defaults/hooks/tests/test-guard-agy-bridge.sh
 
 # tests/install/ — installer/uninstaller unit suites, wired since #5275 (were
 # previously orphaned entirely — appeared in ci.yml only as a paths-filter
