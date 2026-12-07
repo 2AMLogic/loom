@@ -145,7 +145,7 @@ list.
 | `cloud-delete-ask` | `COMMAND_ASK_SCAN` |
 | `force-op:all`, `force-op:detached`, `force-op:protected` | `COMMAND_ASK_SCAN` |
 | `ask:<pattern>` (ASK_PATTERNS loop) | `COMMAND_ASK_SCAN` |
-| `ask:<systemctl reason>` | `COMMAND_NO_COMMENT` |
+| `ask:<systemctl reason>` | `COMMAND_ASK_SCAN` |
 | `ask:<ssh-cat reason>` | `COMMAND_ASK_SCAN` |
 | `ask:<printenv reason>` | `COMMAND_ASK_SCAN` |
 | `cargo-clean-scope-outside-repo` (a **deny** since #7795) | `COMMAND_ASK_SCAN` |

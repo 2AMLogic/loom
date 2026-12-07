@@ -249,6 +249,67 @@ EOF
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #17135: systemctl ask reads the heredoc-masked ask scan ---${NC}"
+# =========================================================================
+#
+# systemctl_ask_reason() was the one segment-parsed ask site still called on
+# COMMAND_NO_COMMENT, so it never saw the heredoc-body masking (#5779, #6056)
+# that COMMAND_ASK_SCAN carries and that the lifecycle / ssh-cat / printenv
+# sites already read. A quoted-delimiter heredoc body is inert, yet a body LINE
+# starting with `systemctl restart|stop|disable` came out of qsplit() as its
+# own segment and asked exactly like a live invocation -- an unanswerable
+# stall in a headless run, the same false positive #5779/#6056 closed for
+# force-op and stash-scope. The site now reads COMMAND_ASK_SCAN, so the change
+# is a pure narrowing: every pass that builds that copy masks only provably
+# non-executing text, and it is a superset of what COMMAND_NO_COMMENT masks.
+
+# --- False positive fixed: the two rows from the issue, plus the spellings
+#     the same masking passes already cover for the neighbouring sites -------
+assert_allow "#17135: Allow a --body quoted-delimiter heredoc whose body line is 'systemctl restart nginx' (inert prose)" \
+    'gh pr comment 1 --body "$(cat <<'"'"'EOF'"'"'
+systemctl restart nginx
+EOF
+)"'
+
+assert_allow "#17135: Allow a file-sink quoted-delimiter heredoc whose body line is 'systemctl restart nginx' (inert prose)" \
+    'cat > /tmp/report-17135-a.md <<'"'"'EOF'"'"'
+systemctl restart nginx
+EOF'
+
+assert_allow "#17135: Allow the unquoted-delimiter --body heredoc with 'systemctl stop apache2' as prose (#6056 masking now reaches this site)" \
+    'gh pr comment 1 --body "$(cat <<EOF
+systemctl stop apache2
+EOF
+)"'
+
+assert_allow "#17135: Allow the <<- tab-stripping quoted-delimiter variant with 'systemctl disable sshd' as prose" \
+    'cat > /tmp/report-17135-b.md <<-'"'"'EOF'"'"'
+systemctl disable sshd
+EOF'
+
+# --- Narrows, never widens: a REAL invocation must keep asking, standalone
+#     after an unrelated heredoc and inside an interpreter-fed heredoc ------
+assert_ask "#17135: A real systemctl restart invocation AFTER an unrelated quoted heredoc in the same command still asks" \
+    'cat > /tmp/report-17135-c.md <<'"'"'EOF'"'"'
+just some unrelated prose
+EOF
+systemctl restart nginx'
+
+assert_ask "#17135: A live systemctl restart fed to bash through a quoted-delimiter heredoc still asks (interpreter-fed heredoc)" \
+    'bash <<'"'"'EOF'"'"'
+systemctl restart nginx
+EOF'
+
+# An UNQUOTED cat-heredoc redirected to a file sits outside the #6056 capture
+# allowlist, so its body stays visible by design (mirrors the #6056 pin above).
+assert_ask "#17135: An unquoted cat-heredoc redirected to a file still asks (no text-data-flag capture)" \
+    'cat > /tmp/report-17135-d.md <<EOF
+systemctl restart nginx
+EOF'
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #7355: printenv.*SECRET/TOKEN/KEY ask-tier false positives ---${NC}"
 # =========================================================================
 #

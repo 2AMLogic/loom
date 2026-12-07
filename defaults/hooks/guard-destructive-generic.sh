@@ -14590,10 +14590,10 @@ systemctl_ask_reason() {
         }
     }'
 }
-_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_NO_COMMENT") || _mask_failed systemctl_ask_reason "$?"
+_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_ASK_SCAN") || _mask_failed systemctl_ask_reason "$?"
 _SYSTEMCTL_ASK="${_SYSTEMCTL_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_SYSTEMCTL_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_NO_COMMENT
+    ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_ASK_SCAN
 fi
 
 # =============================================================================
