@@ -82,6 +82,41 @@ fixture_fail() {
   summary
 }
 
+# BSD sed(1) takes `-i` with a MANDATORY suffix argument, so `sed -i "s/a/b/" f`
+# reads the script as the suffix and f's NAME as the script: it fails and the
+# file is left alone. On the macOS runner that kept a marker whole (#16817).
+# Defined for the whole suite so a GNU-only in-place edit fails on every
+# runner, with the reason on stderr. An edit goes through a copy instead.
+sed() {
+  if [[ "${1:-}" == -i ]]; then
+    printf 'sed: -i needs its suffix attached (`sed -i.bak`): %s\n' "$*" >&2
+    return 1
+  fi
+  command sed "$@"
+}
+
+# file_mtime <path> — epoch mtime. GNU `stat -c` first (it is an illegal
+# option on BSD/macOS, so it fails cleanly there), then BSD `stat -f %m`. The
+# reverse order MISFIRES on GNU: `stat -f %m <path>` there means
+# --file-system (a bare mode flag), which prints a multi-line filesystem
+# report to STDOUT while exiting non-zero.
+file_mtime() {
+  local v
+  v="$(stat -c %Y "$1" 2>/dev/null || true)"
+  [[ "$v" =~ ^[0-9]+$ ]] || v="$(stat -f %m "$1" 2>/dev/null || true)"
+  printf '%s\n' "$v"
+}
+
+# file_sha256 <path> — the SHA-256 of the file's bytes by sha256sum, or by the
+# shasum that macOS ships in its place.
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
 # host_readonly / host_writable — the version trees are immutable once
 # written; the `loom/` directory above them stays writable, since a channel
 # pointer is created beside them.
@@ -139,14 +174,16 @@ make_version() {
   chmod -R a-w "$tree"
 }
 
-# fingerprint <dir> — every entry (files, dirs, links) with file contents.
+# fingerprint <dir> — every entry (files, dirs, links) with file contents and
+# mtimes, each read in a form both userlands have: a read that fails on both
+# sides leaves an empty field, and the comparison below passes on nothing.
 fingerprint() {
   local dir="$1" f
   (cd "$dir" && find . | sort | while IFS= read -r f; do
     if [[ -f "$f" && ! -L "$f" ]]; then
-      printf '%s %s %s\n' "$f" "$(sha256sum "$f" | awk '{print $1}')" "$(stat -c '%Y' "$f")"
+      printf '%s %s %s\n' "$f" "$(file_sha256 "$f")" "$(file_mtime "$f")"
     else
-      printf '%s %s\n' "$f" "$(stat -c '%Y' "$f")"
+      printf '%s %s\n' "$f" "$(file_mtime "$f")"
     fi
   done)
 }
@@ -296,10 +333,12 @@ README.md" \
   "$(printf '%s\n' "$MODES" | grep -v '^120000 ' | awk '{print $2}' | sort)"
 assert_eq "the eight links are the layout's" "$(link_paths | sort)" \
   "$(printf '%s\n' "$MODES" | awk '$1 == "120000" {print $2}' | sort)"
+# BSD wc(1) pads its count with leading spaces, so a count is trimmed before
+# it is compared (`       0` is macOS's zero, #16817).
 assert_eq "no payload directory is a real directory" "0" \
   "$(find "$C1" -maxdepth 4 -type d \
       \( -name scripts -o -name roles -o -name docs -o -name runtimes -o -name bin -o -name hooks -o -name loom \) \
-      -not -path '*/.git/*' | wc -l)"
+      -not -path '*/.git/*' | wc -l | tr -d ' ')"
 for field in loom_version loom_commit install_date last_resync requires_daemon installed_files; do
   assert_eq "linked marker carries no copy-mode stamp: $field" "false" \
     "$(jq "has(\"$field\")" "$C1/.loom/install-metadata.json")"
@@ -339,7 +378,7 @@ assert_eq "a recorded guard decision goes to the consumer's .loom/logs" "yes" \
   "$([[ -f "$C1/.loom/logs/guard-decisions.log" ]] && grep -q deny "$C1/.loom/logs/guard-decisions.log" && echo yes || echo no)"
 assert_eq "the consumer's tree is exactly as committed (the logs are runtime state)" "" \
   "$(git -C "$C1" status --porcelain)"
-assert_eq "no logs directory appeared under the link root" "0" "$(find "$LINK_ROOT" -name logs | wc -l)"
+assert_eq "no logs directory appeared under the link root" "0" "$(find "$LINK_ROOT" -name logs | wc -l | tr -d ' ')"
 assert_eq "the decision record wrote nothing under the link root" "" "$(newer_than "$MARKER" "$LINK_ROOT")"
 
 echo ""
@@ -347,8 +386,11 @@ echo "=== 3. activating a newer version: no diff, no commit, nothing to refresh 
 host_readonly
 HEAD_BEFORE="$(git -C "$C1" rev-parse HEAD)"
 TREE_BEFORE="$(git -C "$C1" rev-parse 'HEAD^{tree}')"
-# One rename(2) onto the pointer, as `loom-daemon linked-install activate` does it.
-ln -s versions/1.0.1 "$HOST/.stable.tmp.$$" && mv -T "$HOST/.stable.tmp.$$" "$HOST/stable"
+# The pointer moves to the newer version, as `loom-daemon linked-install
+# activate` does it with one rename(2). In two steps here: no mv(1) flag that
+# keeps mv(1) from descending into a symlinked directory is portable (`-T` is
+# GNU, `-h` BSD), and without one `mv` files the link away inside the version.
+rm -f "$HOST/stable" && ln -s versions/1.0.1 "$HOST/stable"
 assert_eq "the channel points at the newer version" "versions/1.0.1" "$(readlink "$HOST/stable")"
 assert_eq "the consumer now serves the newer release through its links" "0" \
   "$([[ -f "$C1/.loom/docs/new-in-1.0.1.md" ]] && echo 0 || echo 1)"
@@ -381,7 +423,7 @@ assert_eq "layout mismatch: the marker is not re-stamped" "yes" \
   "$([[ -f "$C2/.loom/install-metadata.json" ]] && ! grep -q loom_version "$C2/.loom/install-metadata.json" && echo yes || echo no)"
 host_writable; printf '1\n' > "$HOST/versions/1.0.1/layout_version"; host_readonly
 assert_eq "a refused resync writes nothing in the consumer" "0" \
-  "$(cd "$C2" && git status --porcelain | wc -l)"
+  "$(cd "$C2" && git status --porcelain | wc -l | tr -d ' ')"
 # A link replaced by a real directory is the partially linked consumer.
 rm "$C2/.loom/docs" && mkdir -p "$C2/.loom/docs" && printf 'copy\n' > "$C2/.loom/docs/copy.md"
 OUT="$(cd "$C2" && "$C2/.loom/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
@@ -402,7 +444,11 @@ assert_eq "missing channel: says so" "yes" \
 # A marker that records no links proves nothing: it is a refusal, not a pass.
 C5="$WORK/c5"
 make_consumer "$C5" stable
-sed -i '/^  "links": \[/,/^  \],/d' "$C5/.loom/install-metadata.json"
+# Through a copy: the `sed` above refuses the GNU-only in-place form.
+marker="$C5/.loom/install-metadata.json"
+sed '/^  "links": \[/,/^  \],/d' "$marker" >"$marker.tmp" ||
+  fixture_fail "c5: remove the links block from the marker"
+mv "$marker.tmp" "$marker" || fixture_fail "c5: put the marker back"
 OUT="$(cd "$C5" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" 2>&1)"; RC=$?
 assert_eq "marker without links: exit 2" "2" "$RC"
 assert_eq "marker without links: says so" "yes" \
