@@ -108,17 +108,57 @@ pub(super) fn canonical_program(program: &str) -> Option<PathBuf> {
     std::fs::canonicalize(found).ok()
 }
 
-/// Whether `base`'s marker names `gh` (canonicalized). The front calls this.
+/// Probe `gh --version` directly with no forge credentials and a bounded
+/// deadline. Used by container workers (and cross-OS container mounts where
+/// the host's recorded `gh` path does not exist inside the Linux container)
+/// to prove `gh >= MIN_GH_VERSION` before routing through the gateway.
+#[must_use]
+pub(crate) fn probe_gh_version(gh: &Path, config_dir: Option<&Path>) -> Option<GhVersion> {
+    let mut cmd = std::process::Command::new(gh);
+    cmd.arg("--version")
+        .env(super::NO_UPDATE_NOTIFIER_ENV, "1")
+        .stdin(std::process::Stdio::null());
+    if let Some(dir) = config_dir {
+        cmd.env("GH_CONFIG_DIR", dir);
+    }
+    for key in crate::gh_invocation::TOKEN_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    match crate::proc_exec::run_bounded(cmd, GH_VERSION_TIMEOUT) {
+        Ok(crate::proc_exec::Completion::Exited(out)) if out.status.success() => {
+            parse_gh_version(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `base`'s marker names `gh` (canonicalized), or — when the host's
+/// recorded path does not exist in this filesystem (e.g. a macOS host's
+/// `/opt/homebrew/bin/gh` mounted into a Linux session container whose `gh`
+/// is `/usr/bin/gh`) — `gh` itself reports at least [`MIN_GH_VERSION`].
+/// When the recorded path *does* exist, only an exact canonical match passes,
+/// so a second, unverified `gh` on the same host is still rejected.
 #[must_use]
 pub fn gh_marker_matches(base: &Path, gh: &Path) -> bool {
     let Ok(recorded) = std::fs::read_to_string(base.join(GH_MARKER)) else {
         return false;
     };
-    std::fs::canonicalize(gh).is_ok_and(|c| c.to_string_lossy() == recorded.trim())
+    let recorded = recorded.trim();
+    if recorded.is_empty() {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(gh) else {
+        return false;
+    };
+    if canon.to_string_lossy() == recorded {
+        return true;
+    }
+    !Path::new(recorded).exists()
+        && probe_gh_version(&canon, Some(base)).is_some_and(|v| v >= MIN_GH_VERSION)
 }
 
-/// Whether `path` is a real (non-symlink) directory owned by this uid that
-/// no other user can write to: what the daemon publishes (0700).
+/// Whether `path` is a real (non-symlink) directory owned by a trusted uid
+/// that no other user can write to: what the daemon publishes (0700).
 fn private_dir(path: &Path) -> bool {
     owned_and_closed(path, true)
 }
@@ -128,6 +168,14 @@ fn private_file(path: &Path) -> bool {
     owned_and_closed(path, false)
 }
 
+/// Outside a container, only the effective uid is trusted. Inside a Docker
+/// container (`/.dockerenv`), Docker Desktop on macOS presents host bind
+/// mounts as uid 0 while the worker runs as uid 1000 (`loom`), so uid 0 is
+/// accepted there alongside `euid` (still requiring `mode & 0o022 == 0`).
+pub(super) const fn uid_trusted(uid: u32, euid: u32, in_container: bool) -> bool {
+    uid == euid || (in_container && uid == 0)
+}
+
 fn owned_and_closed(path: &Path, dir: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::symlink_metadata(path) else {
@@ -135,7 +183,8 @@ fn owned_and_closed(path: &Path, dir: bool) -> bool {
     };
     let kind = if dir { m.is_dir() } else { m.is_file() };
     // SAFETY: geteuid only reads the caller's effective user id.
-    kind && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
+    let euid = unsafe { libc::geteuid() };
+    kind && uid_trusted(m.uid(), euid, Path::new("/.dockerenv").exists()) && m.mode() & 0o022 == 0
 }
 
 /// Whether a consumer other than the daemon may trust `base` (the value of

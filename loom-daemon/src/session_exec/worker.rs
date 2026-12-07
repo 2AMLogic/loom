@@ -291,6 +291,7 @@ fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
     if let Some(scratch) = scratch {
         command.env("TMPDIR", &scratch.dir);
     }
+    super::worker_env::apply(&mut command);
     command
 }
 
