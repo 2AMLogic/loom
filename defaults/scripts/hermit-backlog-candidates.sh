@@ -293,7 +293,8 @@ jq -n \
             "loom:operator",
             "loom:operator-only",
             "loom:evaluating",
-            "loom:curating"
+            "loom:curating",
+            "loom:blocked"
         ];
 
     def issue_label_names:

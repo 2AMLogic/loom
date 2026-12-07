@@ -144,7 +144,7 @@ assert_eq "Oldest on page 2" "$(jq -r '.candidates[0].title' <<<"$LAST_STDOUT")"
 
 # =============================================================================
 echo ""
-echo "Test group 3: All 10 protected labels excluded"
+echo "Test group 3: All 11 protected labels excluded"
 # =============================================================================
 
 cat >"$TMP_DIR/protected-labels.json" <<'EOF'
@@ -159,6 +159,7 @@ cat >"$TMP_DIR/protected-labels.json" <<'EOF'
   {"number": 108, "title": "operator-only",  "updated_at": "2026-01-01T00:00:00Z", "labels": [{"name": "loom:operator-only"}]},
   {"number": 109, "title": "evaluating",     "updated_at": "2026-01-01T00:00:00Z", "labels": [{"name": "loom:evaluating"}]},
   {"number": 110, "title": "curating",       "updated_at": "2026-01-01T00:00:00Z", "labels": [{"name": "loom:curating"}]},
+  {"number": 113, "title": "blocked",        "updated_at": "2026-01-01T00:00:00Z", "labels": [{"name": "loom:blocked"}]},
   {"number": 111, "title": "eligible-1",     "updated_at": "2026-01-02T00:00:00Z", "labels": [{"name": "loom:triage"}]},
   {"number": 112, "title": "eligible-2",     "updated_at": "2026-01-01T00:00:00Z", "labels": []}
 ]
@@ -169,8 +170,8 @@ HERMIT_BACKLOG_PRUNE_MAX_PER_PASS=5 \
 HERMIT_BACKLOG_PRUNE_MODE=propose \
     run_helper --issues-file "$TMP_DIR/protected-labels.json" --prs-file "$TMP_DIR/empty-prs.json"
 assert_eq "0" "$LAST_RC" "protected labels fixture exits 0"
-assert_eq "12" "$(jq -r '.open_count' <<<"$LAST_STDOUT")" "open_count=12"
-assert_eq "10" "$(jq -r '.protected_count' <<<"$LAST_STDOUT")" "all 10 protected labels counted in protected_count"
+assert_eq "13" "$(jq -r '.open_count' <<<"$LAST_STDOUT")" "open_count=13"
+assert_eq "11" "$(jq -r '.protected_count' <<<"$LAST_STDOUT")" "all 11 protected labels counted in protected_count"
 assert_eq "2" "$(jq -r '.eligible_count' <<<"$LAST_STDOUT")" "only 2 unprotected issues remain eligible"
 assert_eq "[112,111]" "$(jq -c '[.candidates[].number]' <<<"$LAST_STDOUT")" "candidates contain only unprotected #112 and #111 sorted by updated_at"
 
@@ -444,7 +445,7 @@ if [[ -f "$HERMIT_MD" ]]; then
     assert_doc_contains "$HERMIT_MD" '"propose"' "hermit.md defaults to propose mode"
     assert_doc_contains "$HERMIT_MD" "<!-- loom:hermit-prune-candidate -->" "hermit.md documents idempotency marker"
     assert_doc_contains "$HERMIT_MD" 'gh issue close' "hermit.md documents opt-in close command"
-    for prot_label in loom:building loom:important loom:very-important loom:epic loom:epic-phase loom:frozen loom:operator loom:evaluating loom:curating; do
+    for prot_label in loom:building loom:important loom:very-important loom:epic loom:epic-phase loom:frozen loom:operator loom:evaluating loom:curating loom:blocked; do
         assert_doc_contains "$HERMIT_MD" "$prot_label" "hermit.md names protected label $prot_label"
     done
     # Ensure retired alias is never placed on a --label / --add-label / --remove-label line

@@ -1166,7 +1166,7 @@ esac
 
 On exit `0`, the JSON payload includes `open_count`, `protected_count`, `eligible_count`, `threshold`, `mode`, `max_per_pass`, and `candidates` sorted oldest-`updated_at` first. The helper deterministically excludes:
 
-- Any issue carrying a protected label: `loom:building`, `loom:important`, `loom:very-important`, `loom:epic`, `loom:epic-phase`, `loom:frozen`, `loom:operator`, `loom:evaluating`, `loom:curating` (plus retired alias `loom:operator-only`, kept defensively in the script for unmigrated consumer repos).
+- Any issue carrying a protected label: `loom:building`, `loom:important`, `loom:very-important`, `loom:epic`, `loom:epic-phase`, `loom:frozen`, `loom:operator`, `loom:evaluating`, `loom:curating`, `loom:blocked` (plus retired alias `loom:operator-only`, kept defensively in the script for unmigrated consumer repos).
 - Any issue referenced by an open PR (`Closes`/`Fixes`/`Resolves #N` in PR title/body, `feature/issue-N` head branch, or linked PR references). If open PRs cannot be fetched, the helper fails closed with exit `2`.
 - Any issue cited as `Blocked by #N`, `Depends on #N`, or `Requires #N` in the body of a protected open issue.
 
@@ -1226,7 +1226,7 @@ Only when the helper's `mode` field is `"close"` (explicit repository opt-in), p
           | any(. == "loom:building" or . == "loom:important" or . == "loom:very-important"
              or . == "loom:epic" or . == "loom:epic-phase" or . == "loom:frozen"
              or . == "loom:operator" or . == "loom:operator-only"
-             or . == "loom:evaluating" or . == "loom:curating")
+             or . == "loom:evaluating" or . == "loom:curating" or . == "loom:blocked")
           | not)
    ' <<<"$LIVE" >/dev/null || continue
    ```
