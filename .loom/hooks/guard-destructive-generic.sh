@@ -3414,7 +3414,7 @@ BEGIN {
 # (a masked-away `>` can only DROP a write target, never invent a new deny).
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
+function mask_gt(s, pushd,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted/arith-context ">"/"<" (never a real char)
@@ -3445,7 +3445,11 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
             # every ">" is already masked regardless of escaping, so that
             # half of the ternary is a no-op there, not a behavior change.
             esc = 0
-            if ((mode == 2 || bq == 2) && c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
+            # The pushd lexer also splits within words. Hide escaped
+            # metacharacters and whitespace from that lexer.
+            if (((mode == 2 || bq == 2) && c == ">") || (pushd && c ~ /[<>& \t]/)) {
+                ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue
+            }
             i++
             continue
         }
@@ -3526,13 +3530,13 @@ function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, b
                 }
                 mode = 0; i++; continue
             }
-            if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
+            if (c == ">" || (pushd && c == "<")) { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
             i++
             continue
         }
         # mode == 2 (double-quoted): only the matching quote ends the span.
         if (c == DQ) { mode = 0; i++; continue }
-        if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
+        if (c == ">" || (pushd && c == "<")) { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
         i++
     }
     ob_run(s, C, run, n + 1); return ob_done()
@@ -12040,6 +12044,38 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         }
     }
 }
+# Split live redirections even when they touch a word. Keep the original
+# text and the quote mask in parallel so emit_redirs() and pushd_parse()
+# see the same boundaries. An all-digit prefix belongs to the redirection
+# as an fd number, except before the combined stdout/stderr operator.
+function pushd_tokens(raw, masked, T, MT,   words, count, k, pos, len, word, first, scan, op, prefix, n) {
+    delete T
+    delete MT
+    count = split(masked, words, /[ \t]+/)
+    pos = 1
+    for (k = 1; k <= count; k++) {
+        word = words[k]
+        if (word == "") continue
+        while (substr(masked, pos, 1) ~ /[ \t]/) pos++
+        len = length(word)
+        first = 1
+        scan = 1
+        while (match(substr(word, scan), /&>>?|>>?|<<<|<<-?|<>|</)) {
+            op = scan + RSTART - 1
+            scan = op + RLENGTH
+            if (op == first) continue
+            prefix = substr(word, first, op - first)
+            if (prefix ~ /^[0-9]+$/ && substr(word, op, 1) != "&") continue
+            T[++n] = unmask_ws(substr(raw, pos + first - 1, op - first))
+            MT[n] = prefix
+            first = op
+        }
+        T[++n] = unmask_ws(substr(raw, pos + first - 1, len - first + 1))
+        MT[n] = substr(word, first)
+        pos += len
+    }
+    return n
+}
 # pushd_parse(T, MT, cnt, k, st) -- walk the argument list of a `pushd` whose
 # word is T[k-1], gathering what bash would read into PD_* (#17013). T[] is
 # the token text, MT[] the same tokens with every quoted `>` / `<` masked
@@ -12089,7 +12125,7 @@ function pushd_parse(T, MT, cnt, k, st,   w, mw, pw) {
         }
         if (w == ")" || w == "}") return 0
         if (mw ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)$/) {
-            if (k == cnt) return 2
+            if (k == cnt) { PD_CUT_OP = mw; return 2 }
             st = 1; k++; continue
         }
         if (mw ~ /^[0-9]*(&>>?|>>?|<<<|<<-?|<>|<)[^ \t(]/) {
@@ -12636,10 +12672,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (pd_from) {
                 cstrip = 0
                 if (match(segs[i], /^[ \t]+/)) cstrip = RLENGTH
-                m = split(substr(wsegs[i], cstrip + 1), toks, /[ \t]+/)
+                wseg = substr(wsegs[i], cstrip + 1)
+                m = split(wseg, toks, /[ \t]+/)
                 for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
                 mm = split(substr(gsegs[i], cstrip + 1), mtoks, /[ \t]+/)
-                emit_redirs(curcwd)
             }
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
@@ -12661,10 +12697,25 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # after the word. An unprovable command word sets pend_unknown,
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
-            ispd = pd_from
-            if (!pd_from && !testseg[i] && toks[1] == "pushd") ispd = 1
+            ispd = pd_from || (!testseg[i] && toks[1] == "pushd")
+            if ((ispd || (!testseg[i] && mtoks[1] ~ /^pushd([<>]|&>)/)) &&
+                (pd_from || wseg ~ /[<>]/) && !has_live_subst(wseg)) {
+                # Keep the existing tokenization for nested substitutions.
+                pd_mask = mask_gt(wseg, 1)
+                if (pd_mask !~ /[<>]\(/) {
+                    m = pushd_tokens(wseg, pd_mask, toks, mtoks)
+                    if (!pd_from && toks[1] == "pushd") { ispd = 1; pend_unknown = 0 }
+                }
+            }
             if (cdk == "cd" || ispd) {
-                if (!pd_from) emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                # qsplit() separated the operand of >| and >&. Clobber
+                # opens a file, as does unnumbered >& with a non-fd word.
+                if ((pd_from == "|" && PD_CUT_OP ~ /^[0-9]*>$/) ||
+                    (pd_from == "&" && PD_CUT_OP == ">" &&
+                     strip_cd_quoting(toks[1]) !~ /^([0-9]+-?|-)[ \t]*$/)) {
+                    print curcwd SEP resolve_var_q(toks[1])
+                }
+                emit_redirs(curcwd)   # redirections open in the incoming cwd (repo#600 review)
                 if (ispd) {
                     # A fresh pushd starts an empty list; a continuation keeps
                     # what the cut segment already gathered.
@@ -12677,7 +12728,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                         # still has one entry per boundary). Any other cut
                         # (a `&&`, `;`, a newline) leaves the list unreadable,
                         # which fails closed like an unmodelled pushd.
-                        if (i < n && qsplit_nops == n - 1 && qsplit_op[i] ~ /^[&|]$/) pd_cont = 1
+                        if (i < n && qsplit_nops == n - 1 && qsplit_op[i] ~ /^[&|]$/) pd_cont = qsplit_op[i]
                         else { pd_poisoned = 1; pend_unknown = 1 }
                         continue
                     }

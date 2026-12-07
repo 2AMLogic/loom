@@ -3202,6 +3202,26 @@ assert_allow "write-confinement (#17013): pushd src > build\\ log (separate esca
     "pushd src > build\\ log && echo ok > result.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#17013): pushd >build\\ log src (operand before the directory) then a relative write allows" \
     "pushd >build\\ log src && echo ok > result.txt" "$WT_LINKED_DIR"
+# Bash opens the log in the incoming cwd and writes result.txt in the new cwd.
+for _pushd_args in 'src >build.log' 'src>build.log' 'src>>build.log' '"src">build.log' \
+                   'src> build.log' 'src>build\ log' 'src>build.log>>append.log' \
+                   'src&>build.log' 'src>|build.log' 'src<input.txt' 'src<>build.log' \
+                   'build\ artifacts>build.log' '..2>build.log'; do
+    assert_allow "write-confinement (#17013): pushd $_pushd_args then a relative write allows" \
+        "pushd $_pushd_args && printf ok > result.txt" "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#17013): a redirect can touch the pushd command word" \
+    "pushd>build.log src && printf ok > result.txt" "$WT_LINKED_DIR"
+# If a literal angle bracket were split off, the guard would cd to '..'.
+for _pushd_dir in '"..>src"' "'..<src'" '..\>src' '..\<src'; do
+    assert_allow "write-confinement (#17013): pushd $_pushd_dir preserves a literal angle bracket" \
+        "pushd $_pushd_dir>build.log && printf ok > result.txt" "$WT_LINKED_DIR"
+done
+for _pushd_redirect in '>' '>>' '>|' '>&' '>first.log>'; do
+    assert_deny_reason_matches "write-confinement (#17013): pushd opens the log for ${_pushd_redirect} before changing cwd" \
+        "pushd src${_pushd_redirect}../build.log && printf ok > result.txt" \
+        "write to '$_C17013_MAIN_RE/\.loom/worktrees/build\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
 # Escaped punctuation is one literal directory name (Judge, #17040).
 assert_allow "write-confinement (#17013): pushd src\\[1\\] (escaped brackets) then a relative write allows" \
     "pushd src\\[1\\] && echo ok > result.txt" "$WT_LINKED_DIR"
