@@ -2244,7 +2244,7 @@ IPC request latency (Issue #10765, `observability/ops/ipc_latency.rs`).
 Each IPC request is timed from its line being read to its response being
 written, and exported every 60 s on its own ticker. `kind` is the request's
 wire `type` tag (a `Request` variant name such as `DaemonStatus`,
-`QuarantineList`, `ListWorkspaces`), or `invalid` for a frame that did not
+`QuarantineList`, `ListWatches`), or `invalid` for a frame that did not
 parse. A kind with no requests in the interval emits no point. Event
 subscriptions are not counted.
 
@@ -2592,6 +2592,7 @@ Guard denies (Issue #11582) and generic-guard verdicts (epic #17177):
 | `guard.verdict` span | instant; one per ask or deny from `guard-destructive-generic.sh`, a child of the agent's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`) by `loom-daemon guards verdict`, so only a session inside a traced execution exports one (epic #17177) | `loom.guard.verdict` (`ask`, `deny`), `loom.guard.category` (the rule family, a closed set), `loom.guard.rule` (the stable rule tag, a command-derived or pattern suffix replaced by a 12-hex sha256), `loom.guard.command_sha` (12-hex sha256 prefix of the command), `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` | which generic-guard rule refused or questioned a command ([`guard-hooks.md`](guard-hooks.md#verdict-telemetry-guardverdict-epic-17177)). Never the command, a path or the reason text |
 | `build_gate.run` span | one per host-side run of `buildGate.command`; pre-flight's is a child of the sweep's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`; an attended session with no `LOOM_TRACEPARENT` emits none), the main-health gate's is its own root through the ops sink | `loom.build_gate.stage` (`preflight` / `main_health`), `loom.build_gate.tier` (`fast` / `full`), `loom.build_gate.outcome` (`pass` / `pass_flaky` / `fail` / `unresolved` / `timeout` / `unevaluated`), `loom.build_gate.duration_ms`, `loom.build_gate.attempt` (1-based within the pre-flight episode; `1` for main-health) | what host-side gating costs and how often it fails, per stage and tier (#11690: CI is the test gate, pre-flight is the fast tier). Status `error` unless `pass` / `pass_flaky`. Never the command, a path or the output |
 | `reaper.pass` span | one per worktree-reaper pass over one repo and worktree class, through the ops sink: an instant span, its own root (#12461) | `loom.repo` (workspace directory name, never a path), `loom.reaper.class` (`issue` / `pr` / `seat` — the last the private-workspace seat pass, whose `loom.repo` is the seat's account name, #14678), `loom.reaper.phase` (`reap` removes worktrees; `reclaim` removes build-artifact directories from kept ones), `loom.reaper.scanned` / `removed` / `failed` / `preserved` (worktrees for `reap`; artifact directories removed and worktrees left whole for `reclaim`), `loom.reaper.bytes` (bytes freed; `reap` measures only while an ops sink is registered), `loom.reaper.preserved.<reason>` with `<reason>` one of `in_use` / `unmanaged` / `editable_install` / `issue_open` / `pr_open` / `pr_unknown` / `not_merged` / `grace` / `uncommitted` / `private_workspace` / `backup_failed` / `other` (the gate's fixed category, never its wording; absent when 0), `loom.reaper.backed_up` (open-item worktrees whose whole state was pushed to a remote backup ref before removal, #12458; always `0` for `reclaim`), `loom.reaper.backup_refs` (those refs, space-separated — `refs/loom/backup/<issue-N or pr-N>/<branch or detached>/<UTC stamp>` on `origin`, the restore handle; absent when none) | what the reaper scanned, removed, kept and freed per pass, where #12453 had only host logs and `du`. Status `error` when a removal failed. Carries the daemon version and full SHA like every span |
+| `loom.seat_reclaim` span | instant, its own root, through the ops sink; one per **seat** a private-workspace seat-reclaim walk reached or skipped — ran and skipped alike (Issue #17217) | `loom.seat_reclaim.seat` (the seat's account name, never a host path), `loom.seat_reclaim.host` (this host's id, the same value as the resource's `host.name`), `loom.seat_reclaim.outcome` (`reclaimed` — the in-container verb ran to a usable report, whether or not it freed anything, so "ran and found nothing" stays distinct from "never ran"; `skip(image)` — the session image predates the verb, answers in another protocol, or the exec failed; `skip(busy)` / `skip(stopped)` / `skip(not-idle)` — the pass working as designed, nothing for an operator to fix; `error` — any other failure on the way to the verb), `loom.seat_reclaim.image` (the session image reference the container runs, `Config.Image` — the in-container verb's version proxy, since a stock release image is tagged with the `loom-daemon` version it ships; compare it with the host daemon's `loom.daemon.version` to spot a stale seat. Absent when the attempt returned before the container was inspected, a busy seat for instance), `loom.seat_reclaim.bytes` (bytes freed; `0` for a skipped seat), `loom.seat_reclaim.scratch_removed` / `.worktrees_removed` / `.trees_removed` / `.clones_removed` (step-scratch entries, linked worktrees, idle clone working trees and idle clones removed; `0` each for a skipped seat, never absent), `loom.seat_reclaim.duration_ms` (the attempt's wall time, a skip's or a run's) | is reclaim running on a host, and what does it free per seat — the store's copy of the walk's completion line, which before #17217 existed only in the host log, so days of `skip(image)` walks went unseen while seat volumes filled to `ENOSPC` (the incident behind #17217). Status `error` on every seat span of a walk that reached **no** seat and had at least one skip an operator must act on (the same predicate as the eager-reclaim alert, `SeatReclaimReport::unusable_cause`), with a fixed status message naming the counts — the shape an alert rule matches; `ok` when any seat ran or every skip was benign. Never the skip's free-text reason, a host path, or the walk's origin. Carries the daemon version and full SHA like every span |
 | `main_red.autofile` span | instant, its own root, through the ops sink; one per change the daemon makes to a red `main`'s auto-filed fix issue (Issue #11766) | `loom.repo`, `loom.issue`, `loom.main_red.sha` (the failing or green SHA, `unknown` when not known), `loom.main_red.action` (`created` / `reused` / `closed` / `closed_duplicate`; `reused` once per issue per daemon process), `loom.main_red.source` (`gate` / `ci`) | when a red `main` got its fix issue, and when it was closed again. Status `ok` |
 | `review_lane.park` span | instant, its own root, through the ops sink; one per change to a repo's parked review lane (Issue #15971: once K of a red repo's PRs are held for one cause, its Judge and Doctor steps leave the draw) | `loom.repo`, `loom.review_lane_park.ci` (the cause's `ci=` token: `p0:<16 hex>`, a digest of the held heads' failing checks), `loom.review_lane_park.holds` (the PRs held on it, on a `parked` action), `loom.review_lane_park.action` (`parked` / `unparked` / `filed` / `closed` / `closed_duplicate`), `loom.issue` (the repo-level item, on the item actions) | when a repo's review lane parked and unparked, and the one `loom:operator` item that names the cause. Status `ok` |
 | `loom.fleet_dispatch.call` span | its own root, through the ops sink; one per call on each side, `loom.fleet_dispatch.side` says which: `captain`, one per request the fleet-dispatch captain (`loom-daemon fleet-dispatch serve`, #12449) answered; `worker`, one per call a worker makes to it (#12450). Spec `docs/design/fleet-captain-dispatch.md` | `loom.fleet_dispatch.side` (`captain` / `worker`), `loom.fleet_dispatch.host` (on the captain the caller's roster host id, `-` before it is identified; on a worker its own), `loom.fleet_dispatch.endpoint` (`/v1/heartbeat` / `/v1/claim` / `/v1/refuse` / `/v1/release`, `other` for a path the captain does not serve), `loom.fleet_dispatch.latency_ms`, `loom.fleet_dispatch.status` (HTTP status; on a worker `0` with no answer), `loom.fleet_dispatch.result` (`granted` / `refused` / `ok` / `error`, the same set on both sides), `loom.fleet_dispatch.reason` (the refusal reason, `refuse` token, release outcome, or the error class: on a worker `transport` / `status_5xx` / `status_4xx` / `malformed`), `loom.fleet_dispatch.server_epoch`, `loom.assignment.id`, `loom.fleet_dispatch.step` (the step's wire name, when the call names an item), and on a refused claim (#12707) `loom.fleet_dispatch.retry_after_s` (integer seconds), `loom.fleet_dispatch.held_by` (the holding host, only when the captain names one: absent on a no-progress hold), `loom.fleet_dispatch.holder_assignment_id` (#12740: the holder's assignment id, on the captain's span only, only on a `held` refusal from a live row, so absent on a no-progress hold; the wire response does not carry it) and, when the refusal is a no-progress hold (`reason` `no_progress_cooldown` on the captain, `cooldown` on a worker), `loom.fleet_dispatch.hold_until` (RFC 3339 UTC wall clock: the span's time plus `retry_after_s`; no monotonic value is exported). The captain's span also carries that hold's `loom.fleet_dispatch.hold_rung` (consecutive no-progress releases), `loom.fleet_dispatch.hold_set_by_outcome` and `loom.fleet_dispatch.hold_set_by_assignment_id` (the release that set it), and `loom.fleet_dispatch.hold_kind` (the step kind, e.g. `champion_hold_reevaluate`, whose inputs the hold stored; absent on a time-only hold, #16722). A claim refused because its inputs are unchanged has `reason` `unchanged_inputs` on the captain and `unchanged` on a worker, with the same hold keys; its `hold_rung` is the rung it re-armed. On a `champion_merge` claim, release or expiry (#13009) the captain's span also carries `loom.fleet_dispatch.merge_slot_holder`: the repo's `champion_merge` holder (an assignment id) after the call, or `none`, so a holder that outlives its release is visible without joining refusals. Key ETA queries on `reason`, not on `held_by`. Each key is emitted only when known. And `loom.repo` with `loom.issue` or `loom.pr_number` (by whether the step acts on a PR) when the call names an item; a worker's span also carries `loom.role` (the step's role name, as on `loom.dispatch.step`) | which host asked for what and what the captain answered, and when a worker could not reach it (design §12). Both sides use the same keys and values, so one query joins them. Status `error` on a captain's non-200 answer and on a worker's call with no usable answer. `loom.dispatch.step` carries the same `loom.assignment.id` on a granted step, and on a step a captain refused `loom.dispatch.held_by`, `loom.dispatch.retry_after_s` and (for `captain_cooldown`, and for `skipped_unchanged`: a claim the captain refused because its inputs equal those of the last no-progress run of its kind, #16722) `loom.dispatch.hold_until` (#12707), and (#12875) on a step the captain granted after an earlier assignment of the same repo, item and step ended: `loom.dispatch.attempt` (how many earlier assignments ended), `loom.dispatch.prev_assignment_id` (join it to the earlier step's `loom.assignment.id`) and `loom.dispatch.prev_end` (`released` / `expired` / `host_lost`, the last when the worker released it because its host was lost to a spot interruption, #12876). A first grant, and a renewed one, carries none of the three. The captain's lineage record is bounded (4096 steps, 24 h) and in memory only: a captain restart resets `attempt`. Each assignment that expires also gets a captain span with `loom.fleet_dispatch.endpoint` `expire`, `loom.fleet_dispatch.result` `expired` and `loom.fleet_dispatch.reason` `lease_expired`, carrying the host, `loom.repo`, `loom.issue` or `loom.pr_number`, `loom.fleet_dispatch.step` and `loom.assignment.id` of the row (a held row's expiry emits none). The captain also hosts the fleet issue-filing lock (#13918): `/v1/filing-lock` (`result` `granted` / `refused`; `reason` `granted`, `refreshed` or `held`, with `held_by` and `retry_after_s` on a refusal) and `/v1/filing-unlock` (`reason` `released`, `not_holder` or `empty`, and `loom.fleet_dispatch.hold_ms`: how long the slot was held, on `released` only), and a hold whose holder never unlocked ends in a captain span with `loom.fleet_dispatch.endpoint` `filing-expire`, `result` `expired`, `reason` `lease_expired` and `hold_ms`. A worker's filing span is one per acquire, whose `latency_ms` is the whole wait: `result` `granted`, `refused` with `reason` `deferred` (the slot stayed held past the bounded wait; the burst did not file), or `error` with `reason` `fallback` or the failed call's token (the burst filed under the host lock alone: the fallback count). The worker side runs in the one-shot `fleet-dispatch filing-lock` subcommand, which registers the standalone ops sink at startup and flushes its queue once at exit (#14129); what a flush could not export within its bound stays queued, retried by the next filing's flush |
@@ -3817,15 +3818,85 @@ than a `0`; the next successful read is exported as it is, lower or higher.
 Additive optional field: no `schema_version` bump, and a record written
 without it decodes with the field absent.
 
+**CPU package energy (Issue #17238).** On Linux each record also carries the
+optional `cpu_package_energy_joules`: the energy the host's CPU packages have
+drawn, cumulative, in joules. It comes from the kernel's powercap interface:
+every top-level `intel-rapl:<n>` zone under `/sys/class/powercap`, read through
+its `energy_uj` (microjoules) and `max_energy_range_uj`, each package once. The
+`core`, `uncore` and `dram` zones (`intel-rapl:<n>:<m>`) are parts of a package
+and are not read, so a package is never counted twice. It is exported raw as
+one gauge-typed series per host, `loom.host.cpu_package_energy_joules_total`
+(unit `J`), the way `host.health` exports its own cumulative counters
+(`loom.host.swap_in_bytes_total`): no `_ewma_` twin and not a `SIGNALS` entry.
+Additive optional field: no `schema_version` bump, and a record written without
+it decodes with the field absent.
+
+**Counter semantics.** The value never decreases while one daemon runs.
+
+- *First read*: the counters as read, summed over the packages. A reading, not a
+  zero baseline.
+- *Every later tick* adds what each package consumed since the previous tick. A
+  package's counter wraps within its own `max_energy_range_uj` (65,532,610,987
+  µJ, about 65.5 kJ, on the host this was built on: every few minutes at server
+  power); the wrap is undone with the reported range, so the total passes the
+  range without a jump.
+- *Reset*: the counter restarts from a lower value, falling by more than a wrap
+  explains. That interval adds nothing: the total holds, and the new reading is
+  the baseline. The test is a ceiling: a decrease counts as a wrap only when the
+  energy it implies is at most 1 kW sustained over the interval between the two
+  reads (`MAX_PACKAGE_WATTS`), well above any shipping server socket's rating. A
+  reset that begins with the counter in the last few kilojoules of its range is
+  indistinguishable from a wrap and is counted as one; the ceiling bounds that
+  mistake to one interval of at most 1 kW per package.
+- *Gap*: a tick that could not read every package has no point, never `0`. When
+  the counters return they are a fresh baseline: what they gained in between is
+  not added, because nothing proves they ran on. A package that appears or
+  disappears mid-run likewise adds or subtracts nothing by itself.
+- *Daemon restart*: the total starts again from the kernel's counters, which
+  are lower by every wrap the last daemon undid, so the series steps down there
+  and a consumer treats it as a reset.
+
+**Absent when unreadable.** The reading is all of the host's packages or none:
+a host with one unreadable package zone exports no point rather than a sum that
+quietly leaves a package out. That is the usual state for a daemon running as
+an ordinary user: on the host this was built on the package zones' `energy_uj`
+is mode `0400` (root only), so the daemon has no reading until an operator
+grants its user read access to those files. No powercap class, no `intel-rapl`
+driver (most VMs, every non-Linux host), or a zone file that is missing or
+malformed is absent the same way.
+
+**From energy to watts.** Watts are a difference of the cumulative value over
+an interval; the absolute value matters only within one daemon run. For points
+`(t_i, E_i)` in seconds and joules over a stated window:
+
+- average watts: `(E_last - E_first) / (t_last - t_first)`
+- peak interval-average watts: the largest `(E_i - E_j) / (t_i - t_j)` over
+  each pair of consecutive points `j`, `i`
+
+Example: one socket sampled every 5 s over a 60 s window, 13 points. The
+counter's gain per interval, in joules, is 750 eight times, then 1200, 600, 900
+and 300; it wrapped once between the 6th and 7th point, which the total does not
+show. The series runs from `41000.0` to `50000.0`. Average watts over the window
+are `(50000 - 41000) / (60 - 0) = 150`; the peak interval-average is
+`1200 / 5 = 240` W, between the 9th and 10th point. An interval that spans a
+reset or a gap reads as low power, never as a spike. (These numbers are the unit
+test `the_documented_window_example_yields_its_mean_and_peak_watts`.)
+
+**Scope.** This is CPU package energy: what the processor packages report
+drawing, not the machine's wall draw. Fans, drives, add-in cards, the power
+supply's own losses and anything on another rail are outside it, and RAPL itself
+is an estimate. Whole-machine power needs an external meter.
+
 **Absent is never zero.** A reading that failed, a counter that went backwards
 (reboot or reset) and the first tick of any rate have no data point, and the
-filter keeps its state instead of taking a fake zero. A volume that is not
-filling has no fill rate above zero and no time-to-full. A filter that has gone
-unread for more than five time constants re-seeds. Linux reads every signal;
-macOS reads load, memory pressure, swap and volume space, and leaves CPU
-utilisation, disk I/O and network absent (no cheap non-blocking source). The
-`volume` label is a closed value, never a path, and is on the collector's
-datapoint allowlist.
+filter keeps its state instead of taking a fake zero. The cumulative package
+energy is the one counter that stays through a reset: it holds its value, as
+above. A volume that is not filling has no fill rate above zero and no
+time-to-full. A filter that has gone unread for more than five time constants
+re-seeds. Linux reads every signal; macOS reads load, memory pressure, swap and
+volume space, and leaves CPU utilisation, disk I/O and network absent (no cheap
+non-blocking source). The `volume` label is a closed value, never a path, and is
+on the collector's datapoint allowlist.
 
 ### `host.export`
 

@@ -461,6 +461,15 @@ fn github_remotes_parse_and_everything_else_does_not() {
         github_slug("git@github.com:Acme-1/w.i_k-i.git").as_deref(),
         Some("Acme-1/w.i_k-i")
     );
+    // The forms the hand-rolled prefix list used to reject: the default port
+    // spelled out, a mixed-case host and a repository named `.github`.
+    for ok in [
+        "https://GitHub.com:443/team/.github.git",
+        "ssh://git@GitHub.com:22/team/.github",
+        "git@GitHub.com:team/.github",
+    ] {
+        assert_eq!(github_slug(ok).as_deref(), Some("team/.github"), "{ok}");
+    }
     for bad in [
         "",
         "garbage",
@@ -469,13 +478,26 @@ fn github_remotes_parse_and_everything_else_does_not() {
         "https://github.com/acme",
         "https://github.com/acme/wiki/tree/main",
         "https://github.com/acme/../etc",
+        // Folds to the valid `team/project`, so it is checked as written.
+        "https://github.com/team/./project",
+        "https://github.com/team/project/.",
+        "ssh://git@github.com/team/./project",
+        // WHATWG special schemes also end the authority at `\`.
+        r"https://github.com\@evil.example/o/r",
         "https://github.com/acme/-upload-pack",
         "https://github.com/acme/wi ki",
         "http://github.com/acme/wiki.git",
         "file:///srv/acme/wiki.git",
+        // An empty authority: the URL parser skips the slash run and reads the
+        // host from the next component, leaving one real path component.
+        "https:///github.com/team/project",
+        "https:////github.com/team/project",
+        "ssh:///github.com/team/project",
     ] {
         assert_eq!(github_slug(bad), None, "{bad}");
     }
+    assert_eq!(github_slug("https://github.com/team/project").as_deref(), Some("team/project"));
+    assert_eq!(github_slug("HTTPS://github.com/team/project").as_deref(), Some("team/project"));
     assert_eq!(https_url("acme/wiki"), "https://github.com/acme/wiki.git");
 }
 
