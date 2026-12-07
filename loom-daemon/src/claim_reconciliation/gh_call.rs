@@ -79,6 +79,8 @@ fn build(
 /// PR-by-label listings (`claim.pr_list_claimed`, `verdict.pr_list`,
 /// `*.pr_list`, `snapshot.*`) — the inventory has no single-issue-view or
 /// PR-list-by-label row — plus `star.api` (a generic `gh api` passthrough).
+/// `aged_hold.activity` reads base-branch force pushes from the repository
+/// activity endpoint, which also has no inventory row.
 /// `heal.issue_view` is absent because it is an ETag'd REST read that names
 /// its own `issue.view-state` op (#10507); the `*.pr_view` dispatch arms are
 /// gone (#10507).

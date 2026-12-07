@@ -3447,17 +3447,22 @@ ordinary fast-forward of the base never qualify. A failed run is `unreadable`,
 never zero.
 
 ```bash
-AGED_COUNT_LINE="Aged bare sequencing holds: unreadable (loom-daemon merge-pr aged-holds failed)"
 AGED_EVAL_NOTE=""
 AGED_TABLE="| _none_ | _none_ | _none_ | _none_ |"
-if AGED_JSON=$(loom-daemon merge-pr aged-holds </dev/null 2>/dev/null) && [ -n "$AGED_JSON" ]; then
-  AGED_COUNT_LINE="Aged bare sequencing holds: $(printf '%s\n' "$AGED_JSON" | jq -r '.holds | length') open PR(s)"
+if ! AGED_JSON=$(loom-daemon merge-pr aged-holds </dev/null 2>/dev/null); then
+  AGED_COUNT_LINE="Aged bare sequencing holds: unreadable (loom-daemon merge-pr aged-holds failed)"
+elif AGED_COUNT=$(jq -es 'select(length == 1) | .[0]
+    | select(all(.holds, .unreadable, .evidence_unreadable; type == "array"))
+    | .holds | length' <<<"$AGED_JSON" 2>/dev/null); then
+  AGED_COUNT_LINE="Aged bare sequencing holds: $AGED_COUNT open PR(s)"
   AGED_EVAL_NOTE=$(printf '%s\n' "$AGED_JSON" | jq -r '
     ([.unreadable[], .evidence_unreadable[]] | unique) as $n
     | if ($n | length) == 0 then "" else "Not fully evaluated — a read failed, so this list may be short: " + ($n | map("#\(.)") | join(", ")) end')
   AGED_ROWS=$(printf '%s\n' "$AGED_JSON" | jq -r '
     .holds[] | "| #\(.pr) | bare `loom:sequenced` for \(.age_hours)h, since \(.since) — \([.reasons[].evidence] | join("; ")) | \(.labels | if length == 0 then "no stage label" else join(", ") end) | `\(.base)` |"')
   if [ -n "$AGED_ROWS" ]; then AGED_TABLE="$AGED_ROWS"; fi
+else
+  AGED_COUNT_LINE="Aged bare sequencing holds: unreadable (invalid scan report)"
 fi
 echo "$AGED_COUNT_LINE"
 ```

@@ -195,6 +195,15 @@ assert_contains "$OUT" "COUNT=Aged bare sequencing holds: unreadable (loom-daemo
 assert_contains "$OUT" "TABLE=| _none_ | _none_ | _none_ | _none_ |" "a failed run renders no invented row"
 echo
 
+echo "Test 3b: the scan exits successfully with an unreadable report"
+SCAN_RC=0
+for SCAN_JSON in 'truncated {' '{}' '{"holds":{},"unreadable":[],"evidence_unreadable":[]}'; do
+    OUT=$(run_step1c)
+    assert_contains "$OUT" "COUNT=Aged bare sequencing holds: unreadable (invalid scan report)" "an invalid report is identified"
+    assert_lacks "$OUT" "open PR(s)" "an invalid report supplies no count"
+done
+echo
+
 echo "Test 4: a scan that could not fully evaluate -> the holds are named, once each"
 SCAN_JSON='{"stall_hours": 12, "checked": 4, "holds": [], "unreadable": [192, 186], "evidence_unreadable": [186]}'
 SCAN_RC=0

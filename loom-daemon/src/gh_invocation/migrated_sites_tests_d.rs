@@ -149,7 +149,12 @@ fn every_mapped_claim_name_is_an_inventoried_op() {
     for (name, expected) in exact {
         assert_eq!(gh_call::forge_op_for(name), Some(expected), "{name}");
     }
-    for deliberate in ["claim.issue_state", "claim.issue_labels", "star.api"] {
+    for deliberate in [
+        "claim.issue_state",
+        "claim.issue_labels",
+        "star.api",
+        "aged_hold.activity",
+    ] {
         assert_eq!(gh_call::forge_op_for(deliberate), None, "{deliberate}");
     }
 }
