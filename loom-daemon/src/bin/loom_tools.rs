@@ -63,7 +63,7 @@ use loom_daemon::cli::{
 };
 use loom_daemon::install_compat;
 use loom_daemon::script_helpers;
-use loom_daemon::tools_mode::{self, Route};
+use loom_daemon::tools_mode::{self, Entry};
 
 #[derive(Parser)]
 #[command(
@@ -397,45 +397,6 @@ fn mode_gate() -> Result<()> {
     tools_mode::configure_forge_reads(&cwd).map_err(anyhow::Error::msg)
 }
 
-/// Resolve mode and adopt the read routing for a workflow command. `writes`
-/// names whether the invocation mutates: only then is a conflicting mode
-/// tier a refusal. Returns whether the fleet route was chosen — the caller
-/// then routes its writes to the scoped curation broker (#14465) instead of
-/// an ambient `gh` credential.
-fn workflow_gate(root: &std::path::Path, writes: bool) -> Result<bool> {
-    let checkout = loom_daemon::repo_root::find_repo_root(root);
-    check_workflow_route(checkout.as_deref().unwrap_or(root), writes)
-}
-
-fn check_workflow_route(root: &std::path::Path, writes: bool) -> Result<bool> {
-    if writes
-        && loom_daemon::config_resolver::tier_conflicts(root)
-            .iter()
-            .any(|c| c.key == "mode")
-    {
-        anyhow::bail!(
-            "conflicting fleet and workspace mode settings; reconcile them before a workflow write"
-        );
-    }
-    if tools_mode::configure_forge_reads_with_route(root).map_err(anyhow::Error::msg)?
-        == Route::Fleet
-    {
-        anyhow::ensure!(
-            loom_daemon::forge_gateway::cli_reads_reader_only(),
-            "no usable fleet read route"
-        );
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// The fleet curation-write broker handle (#14465): resolved before any
-/// forge read, so a missing caller key is the actionable error and nothing
-/// else runs.
-fn curation_broker() -> Result<loom_daemon::fleet_curation_broker::Broker> {
-    loom_daemon::fleet_curation_broker::Broker::resolve_from_env().map_err(anyhow::Error::msg)
-}
-
 /// `apply --new` files through `create-issue.sh`, which calls `$LOOM_DAEMON_BIN
 /// forge create-issue` (default `loom-daemon`). A tools-only host has no daemon
 /// binary, so unless the caller named one, the nested call resolves to this
@@ -450,7 +411,6 @@ fn use_this_binary_for_nested_filing() {
 }
 
 fn run() -> Result<()> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     match ToolsCli::parse().command {
         ToolsCommands::StripAnsi { file } => handle_strip_ansi_command(file.as_deref()),
         ToolsCommands::Checkpoint { action } => {
@@ -485,27 +445,13 @@ fn run() -> Result<()> {
             }
             handle_forge_read_command(cli)
         }
-        ToolsCommands::ChampionHold(cmd) => {
-            cmd.run_with_gate(|root| check_workflow_route(root, false).map(|_| ()))
-        }
-        ToolsCommands::CurationComplete(args) => {
-            if workflow_gate(&args.workspace_root, true)? {
-                args.run_fleet(&curation_broker()?)
-            } else {
-                args.run()
-            }
-        }
-        ToolsCommands::NotifyClearedBlockers(args) => {
-            let root = args.repo_root.clone().unwrap_or_else(|| cwd.clone());
-            // One gate call: its notes and env side effects happen once. A
-            // dry run evaluates it with `writes = false`, so a preview is
-            // never refused, and never takes the broker route (#15260).
-            if workflow_gate(&root, !args.dry_run)? && !args.dry_run {
-                args.run_fleet(&curation_broker()?)
-            } else {
-                args.run()
-            }
-        }
+        ToolsCommands::ChampionHold(cmd) => cmd.run_with_gate(|root| {
+            tools_mode::check_workflow_route(root, false, Entry::Tools).map(|_| ())
+        }),
+        // The workflow gate is the handlers' own (#15254): `loom-daemon` runs
+        // the same one for these two writes.
+        ToolsCommands::CurationComplete(args) => args.run_gated(Entry::Tools),
+        ToolsCommands::NotifyClearedBlockers(args) => args.run_gated(Entry::Tools),
         ToolsCommands::ParkRecord(cli) => handle_park_record_command(cli),
         ToolsCommands::OperatorDecision(cli) => {
             if cli.files_new_issue() {

@@ -195,6 +195,64 @@ fn comment_states_the_unpark_transition_only_when_it_happened() {
     assert!(yes.contains(&marker_for(7)), "idempotency marker must survive");
 }
 
+/// #17222: an unpark of a finished split tracker also drops the `loom:issue`
+/// it carries — the children carry the code, so it must not stay dispatchable
+/// — and the comment states it. Every other unpark is the #13331 edit,
+/// unchanged.
+#[test]
+fn a_finished_split_tracker_is_unparked_without_the_queue_label() {
+    assert_eq!(
+        unpark_args("12", true),
+        vec![
+            "issue",
+            "edit",
+            "12",
+            "--remove-label",
+            "loom:blocked",
+            "--remove-label",
+            "loom:issue",
+            "--add-label",
+            "loom:curated",
+        ]
+    );
+    assert_eq!(
+        unpark_args("12", false),
+        vec![
+            "issue",
+            "edit",
+            "12",
+            "--remove-label",
+            "loom:blocked",
+            "--add-label",
+            "loom:curated"
+        ]
+    );
+
+    let split = comment_body_for(Artifact::Issue, &[7], &[], true, false, &[8, 9]);
+    assert!(split.contains("**Unparked**") && split.contains("`loom:curated`"), "{split}");
+    assert!(split.contains("split tracker whose children are all closed (#8 #9)"), "{split}");
+    assert!(split.contains("`loom:issue` was removed"), "{split}");
+    assert!(!split.contains("Promotion to `loom:issue` is unchanged"), "{split}");
+
+    let plain = comment_body_for(Artifact::Issue, &[7], &[], true, false, &[]);
+    assert!(plain.contains("Promotion to `loom:issue` is unchanged"), "{plain}");
+    assert!(!plain.contains("split tracker"), "{plain}");
+}
+
+/// #17222: the split state is read only where there is a queue label to drop,
+/// and only for an issue whose repository resolved.
+#[test]
+fn the_split_state_is_read_only_for_a_queued_issue_in_a_resolved_repository() {
+    let root = Path::new("/nonexistent");
+    let parked = labels(&["loom:blocked", "loom:curated"]);
+    assert!(finished_split_children(root, Some("o/r"), 12, &parked).is_empty());
+    let queued = labels(&["loom:blocked", "loom:issue"]);
+    assert!(
+        finished_split_children(root, None, 12, &queued).is_empty(),
+        "no resolved repository: no read"
+    );
+}
+
 #[test]
 fn resweep_cited_is_local_sorted_and_deduplicated() {
     use crate::dep_recheck::{named::Dep, premise::Ref};
@@ -251,14 +309,14 @@ fn resweep_comments_only_where_the_unpark_happened() {
 
 #[test]
 fn resweep_comment_does_not_say_just_closed() {
-    let b = comment_body_for(Artifact::Issue, &[7], &[], true, true);
+    let b = comment_body_for(Artifact::Issue, &[7], &[], true, true, &[]);
     assert!(b.contains("#7 closed,") && !b.contains("just closed"));
 }
 
 #[test]
 fn unrepresentable_dependent_number_cannot_write() {
     assert!(!post_comment(Artifact::Pr, -1, "body", "acme/repo", Path::new(".")));
-    assert!(!unpark(i64::MAX, "acme/repo", Path::new(".")));
+    assert!(!unpark(i64::MAX, "acme/repo", Path::new("."), false));
 }
 
 /// #14465: a fleet resweep may only hand the broker numbers the evidence
