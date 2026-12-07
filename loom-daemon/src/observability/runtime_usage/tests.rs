@@ -1100,3 +1100,310 @@ fn journal_usage_propagates_trace_context_and_lane_onto_usage_span() {
     assert!(collector.contains("\"loom.lane\""));
     assert!(collector.contains("\"loom.step.outcome.effective_class\""));
 }
+
+#[test]
+fn journal_phase_usage_scopes_effort_and_model_per_attempt_without_borrowing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exec = "issue-777";
+    let store = TraceStore::new(root);
+    let saved = store.load_or_create(root, exec).unwrap();
+    let journal = Journal::for_context(&store.path(root, exec));
+    let t0 = Utc::now() - Duration::minutes(10);
+
+    let _sweep = journal
+        .start(
+            saved.context.clone(),
+            None,
+            SpanName::Sweep,
+            t0,
+            TraceAttributes::from([
+                ("loom.repo".into(), "2amlogic/loom".into()),
+                ("loom.issue".into(), "777".into()),
+                ("loom.pr_number".into(), "888".into()),
+                ("loom.story_points".into(), "3".into()),
+            ]),
+        )
+        .unwrap();
+
+    // Phase 1 (builder): sonnet / high.
+    let builder_attempt = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RoleAttempt,
+            t0,
+            TraceAttributes::from([
+                ("loom.role".into(), "builder".into()),
+                ("loom.attempt".into(), "1".into()),
+            ]),
+        )
+        .unwrap();
+    let builder_run = journal
+        .start(
+            builder_attempt.record.context.child(),
+            Some(&builder_attempt.record.context),
+            SpanName::RuntimeRun,
+            t0,
+            TraceAttributes::from([
+                ("loom.runtime".into(), "claude".into()),
+                ("loom.model".into(), "sonnet".into()),
+                ("loom.effort".into(), "high".into()),
+            ]),
+        )
+        .unwrap();
+    journal
+        .finish(&builder_run, t0 + Duration::minutes(2), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+    journal
+        .finish(
+            &builder_attempt,
+            t0 + Duration::minutes(2),
+            SpanStatus::Ok,
+            TraceAttributes::new(),
+        )
+        .unwrap();
+
+    // Phase 2 (judge): opus / medium.
+    let judge_attempt = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RoleAttempt,
+            t0 + Duration::minutes(3),
+            TraceAttributes::from([
+                ("loom.role".into(), "judge".into()),
+                ("loom.attempt".into(), "1".into()),
+            ]),
+        )
+        .unwrap();
+    let judge_run = journal
+        .start(
+            judge_attempt.record.context.child(),
+            Some(&judge_attempt.record.context),
+            SpanName::RuntimeRun,
+            t0 + Duration::minutes(3),
+            TraceAttributes::from([
+                ("loom.runtime".into(), "claude".into()),
+                ("loom.model".into(), "opus".into()),
+                ("loom.effort".into(), "medium".into()),
+            ]),
+        )
+        .unwrap();
+    journal
+        .finish(&judge_run, t0 + Duration::minutes(5), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+    journal
+        .finish(
+            &judge_attempt,
+            t0 + Duration::minutes(5),
+            SpanStatus::Ok,
+            TraceAttributes::new(),
+        )
+        .unwrap();
+
+    // Phase 3 (doctor): unmatched attempt (no RuntimeRun under it).
+    let doctor_attempt = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RoleAttempt,
+            t0 + Duration::minutes(6),
+            TraceAttributes::from([
+                ("loom.role".into(), "doctor".into()),
+                ("loom.attempt".into(), "1".into()),
+            ]),
+        )
+        .unwrap();
+    journal
+        .finish(
+            &doctor_attempt,
+            t0 + Duration::minutes(7),
+            SpanStatus::Ok,
+            TraceAttributes::new(),
+        )
+        .unwrap();
+
+    let b_row = row(100, 50, 0, 0, 0);
+    let j_row = row(200, 60, 0, 0, 0);
+    let d_row = row(50, 10, 0, 0, 0);
+    let spans = journal_phase_usage(
+        root,
+        exec,
+        &[
+            PhaseUsage {
+                role: "builder",
+                attempt: 1,
+                window: (t0, t0 + Duration::minutes(2)),
+                rows: std::slice::from_ref(&b_row),
+            },
+            PhaseUsage {
+                role: "judge",
+                attempt: 1,
+                window: (t0 + Duration::minutes(3), t0 + Duration::minutes(5)),
+                rows: std::slice::from_ref(&j_row),
+            },
+            PhaseUsage {
+                role: "doctor",
+                attempt: 1,
+                window: (t0 + Duration::minutes(6), t0 + Duration::minutes(7)),
+                rows: std::slice::from_ref(&d_row),
+            },
+        ],
+        Some("claude"),
+    )
+    .unwrap();
+    assert_eq!(spans.len(), 3);
+
+    let by_role = |role: &str| {
+        spans
+            .iter()
+            .find(|s| s.attributes.get("loom.role").map(String::as_str) == Some(role))
+            .unwrap_or_else(|| panic!("missing span for role {role}"))
+    };
+    let builder_span = by_role("builder");
+    assert_eq!(builder_span.attributes["loom.repo"], "2amlogic/loom");
+    assert_eq!(builder_span.attributes["loom.issue"], "777");
+    assert_eq!(builder_span.attributes["loom.pr_number"], "888");
+    assert_eq!(builder_span.attributes["loom.story_points"], "3");
+    assert_eq!(builder_span.attributes["loom.effort"], "high");
+    assert_eq!(builder_span.attributes["loom.configured_model"], "sonnet");
+
+    let judge_span = by_role("judge");
+    assert_eq!(judge_span.attributes["loom.repo"], "2amlogic/loom");
+    assert_eq!(judge_span.attributes["loom.effort"], "medium");
+    assert_eq!(judge_span.attributes["loom.configured_model"], "opus");
+
+    let doctor_span = by_role("doctor");
+    assert_eq!(doctor_span.attributes["loom.repo"], "2amlogic/loom");
+    assert!(
+        !doctor_span.attributes.contains_key("loom.effort"),
+        "unmatched attempt must not borrow another phase's effort: {:?}",
+        doctor_span.attributes
+    );
+    assert!(
+        !doctor_span.attributes.contains_key("loom.configured_model"),
+        "unmatched attempt must not borrow another phase's model: {:?}",
+        doctor_span.attributes
+    );
+}
+
+#[test]
+fn journal_usage_multi_run_requires_universal_agreement_for_launch_scoped_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exec = "issue-778";
+    let store = TraceStore::new(root);
+    let saved = store.load_or_create(root, exec).unwrap();
+    let journal = Journal::for_context(&store.path(root, exec));
+    let t0 = Utc::now() - Duration::minutes(5);
+
+    let _sweep = journal
+        .start(
+            saved.context.clone(),
+            None,
+            SpanName::Sweep,
+            t0,
+            TraceAttributes::from([
+                ("loom.repo".into(), "2amlogic/loom".into()),
+                ("loom.issue".into(), "778".into()),
+            ]),
+        )
+        .unwrap();
+
+    // Run 1 carries effort/role/model; Run 2 omits effort/role/model.
+    let run1 = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RuntimeRun,
+            t0,
+            TraceAttributes::from([
+                ("loom.runtime".into(), "claude".into()),
+                ("loom.role".into(), "builder".into()),
+                ("loom.effort".into(), "high".into()),
+                ("loom.model".into(), "opus".into()),
+            ]),
+        )
+        .unwrap();
+    journal
+        .finish(&run1, t0 + Duration::minutes(1), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+    let run2 = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RuntimeRun,
+            t0 + Duration::minutes(2),
+            TraceAttributes::from([("loom.runtime".into(), "codex".into())]),
+        )
+        .unwrap();
+    journal
+        .finish(&run2, t0 + Duration::minutes(3), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+
+    let r = row(100, 50, 0, 0, 0);
+    let spans =
+        journal_usage(root, exec, (t0, t0 + Duration::minutes(3)), Some(&[r]), None).unwrap();
+    let [usage] = spans.as_slice() else {
+        panic!("expected one usage span: {spans:?}");
+    };
+    assert_eq!(usage.attributes["loom.repo"], "2amlogic/loom");
+    assert_eq!(usage.attributes["loom.issue"], "778");
+    for key in ["loom.effort", "loom.role", "loom.configured_model"] {
+        assert!(
+            !usage.attributes.contains_key(key),
+            "1-of-2 run must not stamp {key} onto aggregate usage: {:?}",
+            usage.attributes
+        );
+    }
+}
+
+#[test]
+fn journal_usage_omits_role_when_sibling_attempt_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exec = "issue-779";
+    let store = TraceStore::new(root);
+    let saved = store.load_or_create(root, exec).unwrap();
+    let journal = Journal::for_context(&store.path(root, exec));
+    let t0 = Utc::now() - Duration::minutes(5);
+
+    let run = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RuntimeRun,
+            t0,
+            TraceAttributes::from([("loom.role".into(), "builder".into())]),
+        )
+        .unwrap();
+    journal
+        .finish(&run, t0 + Duration::minutes(1), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+    let sibling_attempt = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RoleAttempt,
+            t0 + Duration::minutes(2),
+            TraceAttributes::from([("loom.role".into(), "judge".into())]),
+        )
+        .unwrap();
+    journal
+        .finish(
+            &sibling_attempt,
+            t0 + Duration::minutes(2),
+            SpanStatus::Ok,
+            TraceAttributes::new(),
+        )
+        .unwrap();
+
+    let r = row(100, 50, 0, 0, 0);
+    let spans =
+        journal_usage(root, exec, (t0, t0 + Duration::minutes(2)), Some(&[r]), None).unwrap();
+    assert!(
+        !spans[0].attributes.contains_key("loom.role"),
+        "conflicting RoleAttempt must prevent aggregate span from claiming one role"
+    );
+}
