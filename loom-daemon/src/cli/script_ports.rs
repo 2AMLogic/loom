@@ -718,8 +718,10 @@ pub(crate) enum MergePrCommand {
 
     /// Refuse a plain merge whose head has a required context that concluded
     /// red (#10688); hold (exit 3) on a missing/pending one.
-    /// `--allow-red-required <ctx>` overrides named contexts with an audit
-    /// comment. Exit 0 = clean/bypassed, 1 = refuse, 2 = forge unreadable.
+    /// `--allow-red-required <ctx>` overrides named red contexts and
+    /// `--allow-missing-required <ctx>` (#17273) overrides named missing/pending
+    /// contexts, each with an audit comment. Exit 0 = clean/bypassed, 1 = refuse,
+    /// 2 = forge unreadable.
     RequiredChecks(super::merge_pr_required_checks::RequiredChecksArgs),
 
     /// The pre-merge `loom:pr` review-signal guard (#7419): refuse a merge
