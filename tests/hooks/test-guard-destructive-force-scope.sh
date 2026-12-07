@@ -406,6 +406,12 @@ assert_ask "#17021: plain command-local prefix does not bind a later git -C targ
     "W=\"$FORCE_DETACHED_WT\" true; git -C \"\$W\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
 assert_allow "#17021: standalone mixed assignment preserves the later literal binding" \
     "TAG+=z W=\"$FORCE_DETACHED_WT\"; git -C \"\$W\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
+assert_allow "#17021: a standalone assignment with stderr redirected binds the detached checkout" \
+    "RESULTS=\"$FORCE_DETACHED_WT\" 2>/dev/null; git -C \"\$RESULTS\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
+assert_allow "#17021: a standalone assignment establishes a checkout after a temporary prefix" \
+    "RESULTS=\"$FORCE_DETACHED_WT\" true; RESULTS=\"$FORCE_DETACHED_WT\"; git -C \"\$RESULTS\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
+assert_ask "#17021: a skipped assignment cannot establish a checkout after a temporary prefix" \
+    "RESULTS=\"$FORCE_DETACHED_WT\" true; false && RESULTS=\"$FORCE_DETACHED_WT\"; git -C \"\$RESULTS\" reset --hard HEAD" "$FORCE_DETACHED_WT_REPO"
 
 # Control: an UNRESOLVABLE variable (no matching same-command assignment at
 # all) must NOT be guessed -- stays exactly the pre-#6152 literal-unexpanded-

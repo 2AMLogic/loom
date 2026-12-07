@@ -525,6 +525,12 @@ assert_allow "#17021: standalone mixed assignment preserves the later literal bi
     "TAG+=z DIR=/tmp; cd \"\$DIR\" && tee loom-test-$$-17021.txt" "$WT_LINKED_DIR"
 assert_deny_reason_matches "#17021: standalone mixed assignment keeps the appended name unresolved" \
     "TAG+=z DIR=/tmp; tee \"\$TAG/file\"" '[$]TAG/file' "$WT_LINKED_DIR"
+assert_allow "#17021: a standalone assignment with stderr redirected binds the worktree path" \
+    "RESULTS=\"$WT_LINKED_DIR\" 2>/dev/null; tee \"\$RESULTS/file\"" "$WT_LINKED_DIR"
+assert_allow "#17021: a standalone assignment establishes a path after a temporary prefix" \
+    "RESULTS=\"$WT_LINKED_DIR\" true; RESULTS=\"$WT_LINKED_DIR\"; tee \"\$RESULTS/file\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "#17021: a skipped assignment cannot establish a path after a temporary prefix" \
+    "RESULTS=\"$WT_LINKED_DIR\" true; false && RESULTS=\"$WT_LINKED_DIR\"; tee \"\$RESULTS/file\"" '[$]RESULTS/file' "$WT_LINKED_DIR"
 
 # Sibling-allow checks from the same worktree CWD: writing inside the worktree
 # and to /tmp must still be permitted (no over-blocking from the new main root).

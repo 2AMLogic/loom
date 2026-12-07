@@ -3006,7 +3006,7 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
             # `$(...)`, `${VAR:-x}`, `$1`, … — not a bare variable reference.
             return tok
         }
-        if (!(vname in varmap)) return tok
+        if (vname in local_prefix || !(vname in varmap)) return tok
         vv = varmap[vname]
         # A value that itself still starts with an unresolved "$" (chained
         # assignment this single-pass resolver does not follow) stays
@@ -3056,7 +3056,7 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
         # variable reference. Leave unresolved (fail closed).
         return tok
     }
-    if (!(vname in varmap)) return tok
+    if (vname in local_prefix || !(vname in varmap)) return tok
     vv = varmap[vname]
     if (vv == "" || substr(vv, 1, 1) == "$") return tok
     # `rest` is returned verbatim (unchanged substring of the original
@@ -3069,25 +3069,54 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     # a single substitution pass runs.
     return prefix vv rest
 }
-# An append depends on the prior shell value. Invalidate even a known
-# binding before either scanner can treat the suffix as a literal or cwd.
-function record_append(word,   eqpos) {
-    eqpos = index(word, "=")
-    if (eqpos < 3 || substr(word, eqpos - 1, 1) != "+") return 0
-    varmap[substr(word, 1, eqpos - 2)] = AMBIG
-    return 1
+# Only literal file redirections can be trusted here. The write scanner
+# still inspects their targets. Leave dynamic operands to that scan without
+# resolving a redirect against an assignment from the same segment.
+function persistent_assignments(tail, declared) {
+    if (declared || tail == "" || tail ~ /^#/) return 1
+    return tail ~ /^(([0-9]*>>?|[0-9]*<|&>>?)[ \t]*([[:alnum:]_.\/:,+@%-]+|"[^"$`\\]*"|\047[^\047]*\047)[ \t]*)+$/ && unconditional_assignment()
 }
-# Mark a command-local prefix assignment (NAME=val or NAME+=val) ambiguous so
-# its temporary value cannot leak to later commands and an earlier binding
-# cannot survive a redirection-only or POSIX-builtin mutation.
-function poison_assign(word,   eqpos, vname) {
-    eqpos = index(word, "=")
-    if (eqpos < 2) return
-    vname = substr(word, 1, eqpos - 1)
-    if (substr(vname, length(vname), 1) == "+") {
-        vname = substr(vname, 1, length(vname) - 1)
+# qsplit also emits segments from conditional lists, child shells and
+# substitutions. Only restore a newly provable binding in a straight-line
+# sequence. Check the list once, on the first assignment that needs it.
+function unconditional_assignment(   j, syntax, op, after_operator) {
+    # Check the original segment: both callers strip wrappers such as sudo.
+    if (segs[i] !~ /^[ \t]*[A-Za-z_][A-Za-z0-9_]*\+?=/) return 0
+    if (!checked_assignment_list) {
+        checked_assignment_list = 1
+        # An & can background a whole AND/OR list across line continuations.
+        for (j = 1; j <= qsplit_nops; j++) if (qsplit_op[j] == "&") return 0
+        for (j = 1; j <= n; j++) {
+            syntax = cwd_boundary_text(segs[j])
+            if (syntax !~ /^[[:alnum:] \t_.\/:,+@%=$<>&-]*$/ ||
+                syntax ~ /(^|[ \t])(if|for|select|while|until|case|function|coproc|readonly|declare|typeset|local)([ \t]|$)/) break
+            op = j <= qsplit_nops ? qsplit_op[j] : ""
+            if (op == "quoted-newline") break
+            if (syntax ~ /^[ \t]*$/ && op == "\n") continue
+            if (!after_operator && op != "|") unconditional_segment[j] = 1
+            after_operator = (op == "&&" || op == "||" || op == "|")
+        }
     }
-    if (vname != "") varmap[vname] = AMBIG
+    return i in unconditional_segment
+}
+# Temporary assignments mask any earlier value without entering the
+# persistent assignment history used to detect conflicting literals.
+function mask_prefix_assign(word,   name) {
+    name = substr(word, 1, index(word, "=") - 1)
+    sub(/\+$/, "", name)
+    local_prefix[name] = 1
+}
+# A standalone scalar can establish a binding again. Conflicting persistent
+# assignments and appends still leave the name unresolved.
+function begin_persistent_assign(word,   name, append) {
+    name = substr(word, 1, index(word, "=") - 1)
+    append = sub(/\+$/, "", name)
+    if (name in local_prefix) {
+        if (!unconditional_assignment()) return 0
+        delete local_prefix[name]
+    }
+    if (append) varmap[name] = AMBIG
+    return !append
 }
 function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
     eqpos = index(word, "=")
@@ -6181,12 +6210,12 @@ parse_force_ops() {
                 _n_aw++
                 _aw[_n_aw] = assignword
             }
-            if (!_has_decl_kw && seg != "" && seg !~ /^#/) {
-                for (_ai = 1; _ai <= _n_aw; _ai++) poison_assign(_aw[_ai])
+            if (_n_aw && !persistent_assignments(seg, _has_decl_kw)) {
+                for (_ai = 1; _ai <= _n_aw; _ai++) mask_prefix_assign(_aw[_ai])
             } else {
                 for (_ai = 1; _ai <= _n_aw; _ai++) {
                     assignword = _aw[_ai]
-                    if (record_append(assignword)) continue
+                    if (!begin_persistent_assign(assignword)) continue
                     # #6724/#9885: NAME=$(pwd) / NAME="$(pwd)" / NAME=`pwd` /
                     # NAME="`pwd`" -- trust curcwd instead of letting
                     # record_assign() store the un-evaluable substitution text
@@ -11856,9 +11885,8 @@ rm_scope_literal_same_command_resolve() {
 #   NAME=value                       (bare)
 #   export/readonly/declare/typeset/local [-flags] NAME=value [NAME2=value2]
 #   A=1 B=2                          (several assignments in one segment)
-#   A=1 some-command args…           (env-var prefix — A recorded, then the
-#                                     REST of the segment is still scanned as
-#                                     a command for write idioms)
+#   A=1 some-command args…           (command-local prefix; its value does
+#                                     not bind A for later commands)
 #
 # CONFLICTING ASSIGNMENTS ARE UNRESOLVABLE (#4914 review): the scan is not
 # control-flow aware — qsplit() flattens `||`/`&&`/`;` into plain segments — so
@@ -12156,12 +12184,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 _n_aw++
                 _aw[_n_aw] = assignword
             }
-            if (!_has_decl_kw && seg != "" && seg !~ /^#/) {
-                for (_ai = 1; _ai <= _n_aw; _ai++) poison_assign(_aw[_ai])
+            if (_n_aw && !persistent_assignments(seg, _has_decl_kw)) {
+                for (_ai = 1; _ai <= _n_aw; _ai++) mask_prefix_assign(_aw[_ai])
             } else {
                 for (_ai = 1; _ai <= _n_aw; _ai++) {
                     assignword = _aw[_ai]
-                    if (record_append(assignword)) continue
+                    if (!begin_persistent_assign(assignword)) continue
                     record_assign(assignword)
                 }
             }
