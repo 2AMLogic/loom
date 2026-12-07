@@ -1061,6 +1061,78 @@ fn a_write_that_named_no_head_takes_the_evaluated_one() {
     assert!(r.applied);
 }
 
+/// #17083: a Judge's `forge verdict-gate --sha` and `forge verdict-labels
+/// --sha` running inside a session container journal into the container's
+/// own copy of the step's file — the session transport hands the container
+/// that copy, because it cannot reach the host's. With nothing crossing the
+/// boundary the host's file stayed missing and the step ended as the
+/// line-only `judge_step_v1 / reviewed` (0 of 4,014 Codex Judge verdicts
+/// reached `judge_v1` in the week to 2026-12-06). Drained by the transport
+/// (`pick_journal::append_relayed` is its host half), the step ends as the
+/// write it was, on both outputs: `judge_v1`, with the reviewed head.
+#[test]
+fn a_verdict_journaled_inside_a_session_container_projects_judge_v1_on_the_host() {
+    use crate::observability::pick_journal;
+    let dir = tempfile::tempdir().unwrap();
+    let name = "step-9f2c-17083.jsonl";
+    let host = dir.path().join("host-journal").join(name);
+    let in_container = dir
+        .path()
+        .join("container/tmp/loom-pick-journal")
+        .join(name);
+    std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(in_container.parent().unwrap()).unwrap();
+    let head = "aaa111";
+    let line = "LOOM_STEP_OUTCOME role=judge target=31 class=verdict reason=x";
+
+    // Inside the container: the two subcommands' own journal writes.
+    pick_journal::set_test_journal(Some(in_container.clone()));
+    pick_journal::record_review(31, head);
+    pick_journal::record_verdict(31, "approved", Some(head));
+    pick_journal::set_test_journal(None);
+    assert_eq!(
+        std::fs::read_to_string(&in_container)
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "the container's copy holds both writes"
+    );
+
+    // The host's step end with nothing relayed: the reported fallback.
+    let before = one_judge(&judge_step(31, Some(line)), None, &mut RefusalStore::default());
+    assert_eq!(class_reason(&before), ("verdict", "reviewed"));
+    assert_eq!(before.step.reason_set.as_deref(), Some(judge::REASON_SET));
+
+    // The transport drains the container's copy into the host's file.
+    assert_eq!(pick_journal::append_relayed(&host, &std::fs::read(&in_container).unwrap()), 2);
+    let j = journal(pick_journal::parse(&std::fs::read_to_string(&host).unwrap()));
+    assert_eq!(j.entries.len(), 2);
+
+    // The drain's `pass.verdict` record.
+    let r = one_judge(&judge_step(31, Some(line)), Some(&j), &mut RefusalStore::default());
+    assert_eq!(class_reason(&r), ("verdict", "approved"));
+    assert_eq!(r.step.reason_set.as_deref(), Some(judge::VERDICT_REASON_SET));
+    assert_eq!(r.step.head_sha.as_deref(), Some(head));
+    assert!(r.applied);
+
+    // The root close's verdict of record, from the same evidence.
+    let of_record = judge_verdict_of_record(
+        StagedStep {
+            sweep_id: "step-judge-31-1".into(),
+            step: StepRole::Judge,
+            item: 31,
+            log: dir.path().join("missing.log"),
+            hold_auth_before: None,
+        },
+        Some(&j),
+    )
+    .unwrap();
+    assert_eq!(of_record.reason, "approved");
+    assert_eq!(of_record.reason_set, judge::VERDICT_REASON_SET);
+    assert_eq!(of_record.head_sha.as_deref(), Some(head));
+}
+
 /// #14898: both outputs of one judge step — the root close's verdict of
 /// record ([`judge_verdict_of_record`]) and the drain's `pass.verdict`
 /// record — carry the same verdict, reason set and evaluated head, including
