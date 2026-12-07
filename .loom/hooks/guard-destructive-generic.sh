@@ -4171,6 +4171,27 @@ function _is_redir(tok) { return tok ~ /^[0-9]*[<>]/ }
 # A BARE operator (`>`, `2>>`, `<<`, `&>`-less forms): its operand is the NEXT
 # token, which is a file/delimiter, never a command word.
 function _redir_bare(tok) { return tok ~ /^[0-9]*(>>?|>&|<&|<>|>\||<<<|<<-?|<)$/ }
+# Index of the LAST whitespace-split token of the shell word that begins at
+# token j. interpreter_opener_kind() splits on blanks, so a quoted or
+# backslash-escaped blank inside a redirect operand (`> "notes bash" cat`,
+# `>"notes bash" cat`, `> notes\ bash cat`) spans several tokens; the word
+# ends at the first token that leaves no quote open and no dangling escape.
+function _word_end(toks, j, m,   k, t, n, q, c, p, esc, SQ, DQ) {
+    SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
+    q = ""
+    for (k = j; k <= m; k++) {
+        t = toks[k]; n = length(t); esc = 0
+        for (p = 1; p <= n; p++) {
+            c = substr(t, p, 1)
+            if (q == SQ) { if (c == SQ) q = "" }
+            else if (c == "\\") { if (p == n) esc = 1; else p++ }
+            else if (q == DQ) { if (c == DQ) q = "" }
+            else if (c == SQ || c == DQ) q = c
+        }
+        if (q == "" && !esc) return k
+    }
+    return m
+}
 function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
@@ -4198,7 +4219,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # in (2) below (#17121): it cuts to no word (_interp_basename()), and
         # the command word is the one after it -- `>x bash <<EOF` is bash.
         while (j <= m) {
-            if (_is_redir(toks[j])) { j += _redir_bare(toks[j]) ? 2 : 1; continue }
+            if (_is_redir(toks[j])) { j = _word_end(toks, _redir_bare(toks[j]) ? j + 1 : j, m) + 1; continue }
             if (toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
             break
         }
@@ -4211,7 +4232,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
         # A redirection between a wrapper and its command (`sudo >x bash`)
         # is stepped over here as in (1).
         while (j <= m) {
-            if (_is_redir(toks[j])) { j += _redir_bare(toks[j]) ? 2 : 1; continue }
+            if (_is_redir(toks[j])) { j = _word_end(toks, _redir_bare(toks[j]) ? j + 1 : j, m) + 1; continue }
             base = _interp_basename(toks[j])
             if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
                 j++

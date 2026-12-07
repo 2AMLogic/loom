@@ -359,6 +359,38 @@ deny_confined "write-confinement (#17121): 'sudo > x bash <<EOF' (spaced redirec
 cp /tmp/a $GLUE_MAIN_FILE
 EOF"
 
+# (4d) A quoted/escaped operand with a blank is ONE word (judge finding, #17145):
+#      `> "notes bash" cat` writes a file named `notes bash`; the command is cat.
+assert_allow "write-confinement (#17121): '> \"notes bash\" cat <<EOF' (spaced quoted operand) -> allow" \
+    "> \"notes bash\" cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): '>\"notes bash\" cat <<EOF' (attached quoted operand) -> allow" \
+    ">\"notes bash\" cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): 'env > \"notes bash\" cat <<EOF' (wrapper path) -> allow" \
+    "env > \"notes bash\" cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+assert_allow "write-confinement (#17121): '> notes\\ bash cat <<EOF' (escaped blank) -> allow" \
+    "> notes\\ bash cat <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF" "$GLUE_DIR"
+
+deny_confined "write-confinement (#17121): '> \"notes x\" bash <<EOF' (quoted operand consumed, then the shell) denies" \
+    "> \"notes x\" bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
+deny_confined "write-confinement (#17121): 'env >\"notes x\" bash <<EOF' (wrapper, attached, then the shell) denies" \
+    "env >\"notes x\" bash <<'EOF'
+cp /tmp/a $GLUE_MAIN_FILE
+EOF"
+
 # -------------------------------------------------------------------------
 # (5) A STRUCTURED interpreter's word is cut the same way. `python3>/dev/null`
 #     read as `null` before -- an ordinary inert sink -- so its body skipped
