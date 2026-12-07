@@ -29,7 +29,7 @@ use crate::ram_peaks::ScopeMemory;
 use crate::role_runner::RoleTickOutcome;
 use crate::telemetry::trace::TraceContext;
 
-use super::ended::ProviderRefusal;
+use super::ended::{PrRecovery, ProviderRefusal};
 
 /// The four outcome classes of a targeted step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -535,6 +535,31 @@ pub(crate) fn no_outcome_line_with_pr(failure: RoleFailure) -> RoleFailure {
     }
 }
 
+/// #17036: the failure of a Builder step whose pushed, PR-less branch its
+/// claim release tried to put in a PR. A PR the daemon opened is the step's
+/// result whatever the session wrote (`lifecycle::step::PR_RECOVERED`); a
+/// recovery that was refused only renames the no-PR classes the end already
+/// gave the exit (`lifecycle::step::NO_PR_PUSHED_BRANCH`) — a cause on
+/// record that says more, a provider refusal or the session's own `failed`,
+/// stays. The exit code rides along. Pure.
+#[must_use]
+pub(crate) fn recovered_pr_failure(failure: RoleFailure, recovery: PrRecovery) -> RoleFailure {
+    use crate::observability::lifecycle::step;
+    let code = failure.exit_code();
+    match recovery {
+        PrRecovery::Opened(_) => recovery.step_site().failure(code),
+        PrRecovery::Refused
+            if matches!(
+                failure.class(),
+                c if c == step::NO_PR.class || c == step::NO_OUTCOME_LINE.class
+            ) =>
+        {
+            recovery.step_site().failure(code)
+        }
+        PrRecovery::Refused => failure,
+    }
+}
+
 /// The closed-vocabulary failure behind a failed [`tick_outcome`] (#12480):
 /// `Some` exactly when `tick_outcome` is a `Failure`, one class per branch.
 /// The exit code rides `exit_code`, never the class. A step whose provider
@@ -715,6 +740,7 @@ impl SweepRegistry {
         role: StepRole,
         started_at: DateTime<Utc>,
         end: StepEnd,
+        handle: Option<&crate::sweep_registry::resume_handle::ResumeHandle>,
     ) -> Option<StepOutcomeLine> {
         let end = if super::timeout::take_timed_out(sweep_id) {
             StepEnd::TimedOut
@@ -725,6 +751,9 @@ impl SweepRegistry {
             .launch_rejections
             .remove(sweep_id)
             .and_then(crate::worker_spawn::rejection::Receiver::reason);
+        // #17036: what the claim release did with a Builder's pushed, PR-less
+        // branch. Taken here, so the step's every record reads one answer.
+        let recovery = self.builder_pr_recoveries.remove(sweep_id);
         let info = self.entries.get(sweep_id);
         let log_path =
             info.map_or_else(|| self.compute_step_log_path(item, role), |i| i.log_path.clone());
@@ -840,7 +869,7 @@ impl SweepRegistry {
             ran_for,
             fast_fail_window(self.quarantine_config.insta_crash_secs),
         );
-        let release_class = fast_fail_release_class(
+        let mut release_class = fast_fail_release_class(
             role,
             release_class,
             line.as_ref().map(|l| l.reason.as_str()),
@@ -850,13 +879,20 @@ impl SweepRegistry {
         // #16722: the outcome line's reason (or its section's fold), which
         // decides whether a no-progress release sends the claim's inputs. A
         // seat or provider refusal has its own token and sends none.
-        let release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
+        let mut release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
             None
         } else {
             line.as_ref()
                 .map(|l| l.reason.as_str())
                 .or_else(|| unlined.as_ref().map(|o| o.outcome.reason.as_str()))
         };
+        // #17036: a PR the daemon opened from the session's pushed branch is
+        // the step's verdict, so the captain reads progress (#12450), never a
+        // no-progress release for an item that moved.
+        if let Some((class, reason)) = recovery.and_then(PrRecovery::release_outcome) {
+            release_class = class;
+            release_reason = Some(reason);
+        }
         crate::fleet_dispatch::worker::release(sweep_id, release_class, release_reason);
         if !self.config.skip_label_flip {
             let reason = seat_busy.or(never_started).unwrap_or(match end {
@@ -902,6 +938,7 @@ impl SweepRegistry {
                         runtime: info
                             .map(|i| i.runtime.clone())
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
+                        pr_recovery: recovery,
                     },
                 },
             );
@@ -910,16 +947,22 @@ impl SweepRegistry {
         // #13521: so does a clean-exit Builder step that wrote no line, to
         // tell "PR opened, no line" from "no PR, no line". An unreadable PR
         // stays unknown, so that case keeps the `no-outcome-line` class.
-        let pr_number = (role == StepRole::Builder
-            && match line.as_ref() {
-                Some(l) => l.class == StepOutcomeClass::Verdict,
-                None => matches!(end, StepEnd::Exited(Some(0))),
-            })
-        .then(|| self.builder_pr(item))
-        .flatten();
+        // #17036: a PR the claim release opened is known without a read.
+        let pr_number = recovery.and_then(PrRecovery::opened_pr).or_else(|| {
+            (role == StepRole::Builder
+                && match line.as_ref() {
+                    Some(l) => l.class == StepOutcomeClass::Verdict,
+                    None => matches!(end, StepEnd::Exited(Some(0))),
+                })
+            .then(|| self.builder_pr(item))
+            .flatten()
+        });
         let mut failure = step_failure(role, end, line.as_ref(), provider_refusal);
         if pr_number.is_some() {
             failure = failure.map(no_outcome_line_with_pr);
+        }
+        if let Some(recovery) = recovery {
+            failure = failure.map(|f| recovered_pr_failure(f, recovery));
         }
         // #16273: a death at the scope's memory ceiling is `memory-ceiling`
         // on both vocabularies — `role_tick.outcome` here and the `loom.sweep`
@@ -986,7 +1029,9 @@ impl SweepRegistry {
         if let Some(at_ceiling) = &ceiling_failure {
             close.extend(at_ceiling.attributes());
         }
-        let trace_context = self.close_step_span(sweep_id, info.map(|i| i.pid), result, close);
+        let evidence = self.session_evidence(sweep_id, Some(&log_path), handle);
+        let trace_context =
+            self.close_step_span(sweep_id, info.map(|i| i.pid), result, close, &evidence.as_ref());
         // Hermetic fixtures (no forge) keep their tests free of the detached
         // transcript scan; the capture itself is tested directly.
         if !self.config.skip_label_flip {
