@@ -46,13 +46,17 @@ set -euo pipefail
 # LOOM_WORKSPACE (#15483): a dispatched agent's session exports it, and the
 # primary-checkout mutation guard scopes itself to the repository it names —
 # left ambient, it would silently narrow that guard for every suite.
+# LOOM_TRACE_CONTEXT_FILE / LOOM_TRACEPARENT / LOOM_DAEMON_SELF_BIN (#17177):
+# a traced session exports them, and every deny/ask a suite provokes would
+# then journal a guard.verdict span into the REAL execution's trace. The
+# verdict-telemetry suite sets them per invocation instead.
 unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
       LOOM_GUARD_REVERSIBLE_GH LOOM_RM_SCOPE LOOM_GUARD_READONLY_FASTPATH \
       LOOM_GUARD_WORKTREE_ISOLATION LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT \
       LOOM_WORKSPACE \
       LOOM_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG_FILE LOOM_GUARD_STASH_SCOPE \
       LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
-      LOOM_SWEEP_ID
+      LOOM_SWEEP_ID LOOM_TRACE_CONTEXT_FILE LOOM_TRACEPARENT LOOM_DAEMON_SELF_BIN
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -750,3 +754,71 @@ print_summary() {
         exit 0
     fi
 }
+
+# ---------------------------------------------------------------------------
+# Corpus recording (#17181). Off unless GUARD_CORPUS_RECORD names a file: then
+# every harness assert_* call also appends one JSON line (verdict asserted,
+# command, cwd, env, fixture kind, .loom/config.json) for
+# tests/hooks/harvest-guard-corpus.sh, which turns them into parity-corpus rows.
+# The wrappers call the original assertion unchanged, so verdicts and counters
+# are exactly those of an ordinary run.
+# ---------------------------------------------------------------------------
+if [[ -n "${GUARD_CORPUS_RECORD:-}" ]]; then
+    _gc_rec() { # <expect> <description> <command> <cwd> [env KEY=VALUE...]
+        local expect="$1" desc="$2" cmd="$3" cwd="$4" top="" cfg="" kind base="" n
+        shift 4
+        local -a envs=("$@")
+        top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || top=""
+        if [[ "$cwd" == */.loom/worktrees/issue-[12] || "$cwd" == */.loom/worktrees/issue-[12]/* ]]; then
+            base="${cwd%%/.loom/worktrees/*}"
+            case "$cwd" in */issue-1|*/issue-1/*) kind=worktree ;; *) kind=peer-worktree ;; esac
+        elif [[ -n "$top" && -d "$top/.loom/worktrees/issue-1" ]]; then
+            base="$top"; kind=main-checkout
+        elif [[ "$cwd" == "$TEST_REPO" ]]; then
+            kind=plain; base="$TEST_REPO"
+        elif [[ -z "$top" ]]; then
+            kind=outside; base="$cwd"
+        else
+            kind=plain; base="$top"
+        fi
+        if [[ -n "$top" && -f "$top/.loom/config.json" ]]; then cfg="$(cat "$top/.loom/config.json")"; fi
+        for n in $(compgen -e); do
+            case "$n" in LOOM_*|REPO_GUARD_*|CARGO_TARGET_DIR) envs+=("$n=${!n}") ;; esac
+        done
+        jq -nc --arg suite "${0##*/}" --arg desc "$desc" --arg expect "$expect" \
+            --arg cmd "$cmd" --arg cwd "$cwd" --arg kind "$kind" --arg base "$base" \
+            --arg cfg "$cfg" --arg sid "${GUARD_TEST_SESSION_ID:-}" \
+            --arg plain "$TEST_REPO" --arg pass "$_gc_pass" \
+            '{suite:$suite, desc:$desc, expect:$expect, cmd:$cmd, cwd:$cwd, kind:$kind,
+              base:$base, config:$cfg, sid:$sid, plain:$plain, passed:($pass == "1"),
+              env:$ARGS.positional}' --args ${envs[@]+"${envs[@]}"} >>"$GUARD_CORPUS_RECORD"
+    }
+    for _gc_fn in assert_deny_env assert_allow_env assert_ask_env assert_deny_in_worktree \
+                  assert_allow_in_worktree assert_deny assert_ask assert_ask_reason_matches \
+                  assert_deny_reason_matches assert_allow assert_deny_permissive \
+                  assert_allow_permissive assert_allow_silent; do
+        eval "$(declare -f "$_gc_fn" | sed "1s/^$_gc_fn /_gc_orig_$_gc_fn /")"
+    done
+    _gc_run() { # <orig fn> <expect> <desc> <cmd> <cwd> [env...] -- <orig args...>
+        local fn="$1" f0="$FAIL" _gc_pass=1; shift
+        local -a rec=()
+        while [[ "$1" != -- ]]; do rec+=("$1"); shift; done
+        shift
+        "$fn" "$@"
+        [[ "$FAIL" -eq "$f0" ]] || _gc_pass=0
+        _gc_rec "${rec[@]}"
+    }
+    assert_deny() { _gc_run _gc_orig_assert_deny deny "$1" "$2" "${3:-$TEST_REPO}" -- "$@"; }
+    assert_ask() { _gc_run _gc_orig_assert_ask ask "$1" "$2" "${3:-$TEST_REPO}" -- "$@"; }
+    assert_allow() { _gc_run _gc_orig_assert_allow allow "$1" "$2" "${3:-$TEST_REPO}" -- "$@"; }
+    assert_allow_silent() { _gc_run _gc_orig_assert_allow_silent allow "$1" "$2" "${3:-$TEST_REPO}" -- "$@"; }
+    assert_ask_reason_matches() { _gc_run _gc_orig_assert_ask_reason_matches ask "$1" "$2" "${4:-$TEST_REPO}" -- "$@"; }
+    assert_deny_reason_matches() { _gc_run _gc_orig_assert_deny_reason_matches deny "$1" "$2" "${4:-$TEST_REPO}" -- "$@"; }
+    assert_deny_env() { _gc_run _gc_orig_assert_deny_env deny "$1" "$3" "${4:-$TEST_REPO}" ${2:+"$2"} -- "$@"; }
+    assert_allow_env() { _gc_run _gc_orig_assert_allow_env allow "$1" "$3" "${4:-$TEST_REPO}" ${2:+"$2"} -- "$@"; }
+    assert_ask_env() { _gc_run _gc_orig_assert_ask_env ask "$1" "$3" "${4:-$TEST_REPO}" ${2:+"$2"} -- "$@"; }
+    assert_deny_in_worktree() { _gc_run _gc_orig_assert_deny_in_worktree deny "$1" "$2" "${3:-$TEST_REPO}" "LOOM_WORKTREE_PATH=${3:-$TEST_REPO}" -- "$@"; }
+    assert_allow_in_worktree() { _gc_run _gc_orig_assert_allow_in_worktree allow "$1" "$2" "${3:-$TEST_REPO}" "LOOM_WORKTREE_PATH=${3:-$TEST_REPO}" -- "$@"; }
+    assert_deny_permissive() { _gc_run _gc_orig_assert_deny_permissive deny "$1" "$2" "$3" ${PERMISSIVE_GUARD_ENV[@]+"${PERMISSIVE_GUARD_ENV[@]}"} -- "$@"; }
+    assert_allow_permissive() { _gc_run _gc_orig_assert_allow_permissive allow "$1" "$2" "$3" ${PERMISSIVE_GUARD_ENV[@]+"${PERMISSIVE_GUARD_ENV[@]}"} -- "$@"; }
+fi
