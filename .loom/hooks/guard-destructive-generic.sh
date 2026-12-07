@@ -12098,18 +12098,35 @@ function dp_cpos_kw(C, i, n, c,   l) {
 # next word would be the command word. cdep / cpat / cwait / cpp: the case
 # constructs open in the body, whether a pattern list is being read, whether
 # the `in` of a `case` is awaited, and the parens open inside a pattern.
-function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind, cpos, cdep, cpat, cwait, cpp, esc, masked, k, SQ, DQ, BQ, run, stmt_m, snap, have_snap) {
+# dp_end_stmt(masked_before, stmt_m, SQ, DQ) -- close the outer statement just
+# emitted into the view. After a statement that held a masked separator, a
+# later statement with no masked separator is judged in full by the first pass
+# (with the assignments of any eval body resolved); here its body has been
+# collapsed, so keeping it only re-judges it with less context (#16890). Roll
+# it back, but keep a pure assignment statement: a later masked statement may
+# need it to resolve a variable.
+function dp_end_stmt(masked_before, stmt_m, SQ, DQ,   t, re) {
+    ob_flush()
+    if (!stmt_m && masked_before) {
+        t = substr(_oo, _smark + 1)
+        re = "^[ \t\n;&|]*([A-Za-z_][A-Za-z0-9_]*=([^ \t\n<>" DQ SQ "]|" DQ "[^" DQ "]*" DQ "|" SQ "[^" SQ "]*" SQ ")*[ \t]*)+[ \t\n]*$"
+        if (t !~ re) _oo = substr(_oo, 1, _smark)
+    }
+    _smark = length(_oo)
+}
+function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind, cpos, cdep, cpat, cwait, cpp, esc, masked, k, SQ, DQ, BQ, run, stmt_m) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     n = split(s, C, "")
     ob_reset()
+    _smark = 0
     run = 1
     i = 1
     lvl = 0
     esc = 0
     masked = 0
-    stmt_m = 0; snap = ""; have_snap = 0
+    stmt_m = 0
     q[0] = ""; par[0] = 0; kind[0] = ""
     while (i <= n) {
         c = C[i]
@@ -12219,11 +12236,9 @@ function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind
             # statement the first pass already judges in its own segment, and
             # collapsing a body there only hides the assignments that resolve it
             # (`eval "$(cat <<EOF` ... `EOF` `)"` NL `cat > "$X/y"`, #16890).
-            if (stmt_m) {
-                ob_run(s, C, run, i); run = i
-                ob_flush(); snap = _oo; have_snap = 1
-                stmt_m = 0
-            }
+            ob_run(s, C, run, i); run = i
+            dp_end_stmt(masked, stmt_m, SQ, DQ)
+            stmt_m = 0
             i++
             continue
         }
@@ -12252,11 +12267,9 @@ function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind
         ob_run(s, C, run, n + 1)
         return ob_done()
     }
-    if (stmt_m) {
-        ob_run(s, C, run, n + 1)
-        return ob_done()
-    }
-    return have_snap ? snap : ""
+    ob_run(s, C, run, n + 1)
+    dp_end_stmt(masked, stmt_m, SQ, DQ)
+    return ob_done()
 }
 '
 
@@ -13246,6 +13259,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                         # already part of this word and consumes no next word.
                         opt = toks[j]
                         if (opt ~ /[\\"\047]/) opt = cmdword_static(opt)
+                        # Classification word for the ATTACHED target-directory
+                        # forms: the shell-unquoted word. When the static
+                        # unquote refuses (an expansion inside the quotes) keep
+                        # the expansion text and drop only the quote bytes, so a
+                        # quoted `"--target-directory=$X/o"` is still the option.
+                        ostr = opt
+                        if (ostr == "" && toks[j] != "") { ostr = toks[j]; gsub(/[\\"\047]/, "", ostr) }
                         if (opt ~ /^-[^-St]*S$/ || (opt ~ /^--su/ && index("--suffix", opt) == 1) ||
                             (toks[1] == "cp" && ((opt ~ /^--sp/ && index("--sparse", opt) == 1) ||
                                                  (opt ~ /^--no-p/ && index("--no-preserve", opt) == 1)))) {
@@ -13253,21 +13273,22 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                             continue
                         }
                         if (opt == "--") { end_opts = 1; continue }
-                        if (opt == "--target-directory" || opt ~ /^-[^-St]*t$/) {
+                        if ((ostr ~ /^--t/ && index("--target-directory", ostr) == 1) || ostr ~ /^-[^-St]*t$/) {
                             has_tdir = 1
                             pending_arg = "directory"
                             continue
                         }
-                        if (toks[j] ~ /^--target-directory=/) {
+                        tdname = ostr; sub(/=.*/, "", tdname)
+                        if (ostr ~ /^--t[a-z-]*=/ && index("--target-directory", tdname) == 1) {
                             has_tdir = 1
-                            tdir = toks[j]
-                            sub(/^--target-directory=/, "", tdir)
+                            tdir = ostr
+                            sub(/^[^=]*=/, "", tdir)
                             if (tdir != "") print cp_mv_cwd SEP resolve_var_q(tdir)
                             continue
                         }
-                        if (toks[j] ~ /^-[^-St]*t./) {
+                        if (ostr ~ /^-[^-St]*t./) {
                             has_tdir = 1
-                            tdir = toks[j]
+                            tdir = ostr
                             sub(/^-[^-St]*t/, "", tdir)
                             if (tdir != "") print cp_mv_cwd SEP resolve_var_q(tdir)
                             continue

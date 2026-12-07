@@ -797,6 +797,31 @@ for option in '--sparse auto' '--sp auto' '--no-preserve mode' '--no-p mode'; do
         "cp /dev/null/fixture $WT16861_MAIN/oos/ $option" "$_16861_NAMED" "$WT16861_DIR"
 done
 
+# The attached target-directory option is classified after shell quote
+# removal, so a quoted or abbreviated spelling still names the destination
+# (#16895 review). cp and mv are both checked; the destination is outside the
+# worktree, so a destination the scanner omits would be allowed.
+for tool in cp mv; do
+    for opt in "\"--target-directory=$WT16861_MAIN/oos/\"" "'--target-directory=$WT16861_MAIN/oos/'" \
+               "--target-directory=\"$WT16861_MAIN/oos/\"" "\"--target=$WT16861_MAIN/oos/\"" \
+               "--target=$WT16861_MAIN/oos/" "\"-t$WT16861_MAIN/oos/\"" "-t\"$WT16861_MAIN/oos/\""; do
+        assert_deny_reason_matches "$tool quoted/abbreviated attached directory option $opt names the destination" \
+            "$tool alpha beta $opt" "$_16861_NAMED" "$WT16861_DIR"
+    done
+done
+assert_deny_reason_matches "cp quoted --target-directory with an expansion still names the destination" \
+    "D=$WT16861_MAIN/oos; cp alpha beta \"--target-directory=\$D/\"" "$_16861_NAMED" "$WT16861_DIR"
+# A later masked print statement must not re-judge an earlier permitted write
+# without the assignment its eval body made (#16890).
+_16890_CMD='eval "$(cat <<EOF
+X=/tmp
+EOF
+)"
+cat > "$X/y.txt"
+printf "%s\n" "$(printf first; printf second)"'
+assert_allow "an eval-body assignment still resolves a later write after a trailing masked print" \
+    "$_16890_CMD" "$WT16861_DIR"
+
 # The guard receives these as text. Paths in the temporary main checkout
 # represent protected fixtures, and the harness never executes a file move.
 protected_source="$WT16861_MAIN/reference.txt"

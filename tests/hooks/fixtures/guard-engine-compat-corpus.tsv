@@ -3423,6 +3423,7 @@ deny	heredoc	bash <<'EOF'{{NL}}PWD=/tmp{{NL}}EOF{{NL}}cat > "$PWD/../../evil.sh"
 deny	write-confinement	cat > "$PWD/../../evil.sh"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16890	control: $PWD write target from worktree fails closed	
 allow	heredoc	X=/tmp; bash <<'EOF'{{NL}}X={{REPO}}/.loom{{NL}}EOF{{NL}}cat > "$X/y.txt"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16890	outer X= survives a child body reassigning X	
 allow	heredoc	eval "$(cat <<EOF{{NL}}X=/tmp{{NL}}EOF{{NL}})"{{NL}}cat > "$X/y.txt"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16890	eval'd body assignment is the current shell's, resolves later target	
+allow	heredoc	eval "$(cat <<EOF{{NL}}X=/tmp{{NL}}EOF{{NL}})"{{NL}}cat > "$X/y.txt"{{NL}}printf "%s\n" "$(printf first; printf second)"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16890	eval'd body assignment still resolves a later write after a trailing masked print (#16895 review)	
 allow	heredoc	source /dev/stdin <<EOF{{NL}}X=/tmp{{NL}}EOF{{NL}}cat > "$X/y.txt"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16890	sourced body assignment resolves later target	
 deny	heredoc	bash <<'EOF'{{NL}}export OUT=/tmp/x{{NL}}EOF{{NL}}cat > "$OUT/y.txt"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16890	var set only in child body fails closed on outer write	
 deny	heredoc	bash <<'EOF'{{NL}}PWD=/tmp{{NL}}EOF{{NL}}X="$(cat > "$PWD/../../evil.sh")"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16890	child body PWD= leaking into a later dq substitution span	
