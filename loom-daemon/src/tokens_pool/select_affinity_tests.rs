@@ -87,12 +87,18 @@ fn affinity_reuses_the_account_that_last_warmed_this_repo_role() {
     rank_all(tmp.path(), &["a", "b", "c", "d"], 0.10);
     let mut rng = Rng::seeded(7);
     let first = select_token_for_role(tmp.path(), Some(&mut rng), Some("judge")).unwrap();
+    assert_eq!(
+        first.cache_affinity_hit,
+        Some(false),
+        "cold affinity state records a miss (false) while enabled"
+    );
     for _ in 0..10 {
         let sel = select_token_for_role(tmp.path(), Some(&mut rng), Some("judge")).unwrap();
         assert_eq!(
             sel.name, first.name,
             "every subsequent judge spawn must land on the account that warmed the cache"
         );
+        assert_eq!(sel.cache_affinity_hit, Some(true), "warm affinity match reports hit (true)");
     }
     // The key is (workspace, role): a second role gets its own record and is
     // likewise stable, rather than inheriting judge's.

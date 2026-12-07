@@ -15,6 +15,7 @@ fn rows() -> Vec<ModelUsageTotals> {
         cache_write_5m: n,
         cache_write_1h: n,
         output: n * 2,
+        ..ModelUsageTotals::default()
     };
     vec![row("claude-opus-5", 100), row("claude-haiku-4-5", 7)]
 }
@@ -324,6 +325,7 @@ fn journal_execution_propagates_tick_context_and_lane() {
         cache_read: 400,
         cache_write_5m: 20,
         cache_write_1h: 0,
+        ..ModelUsageTotals::default()
     }];
     journal_execution(
         root,
