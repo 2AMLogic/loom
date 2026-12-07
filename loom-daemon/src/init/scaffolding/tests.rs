@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 #[test]
@@ -2366,7 +2367,7 @@ fn test_install_labels_block_fresh_install_is_verbatim_copy() {
     fs::write(&src, SHIPPED_LABELS).unwrap();
 
     let mut report = InitReport::default();
-    install_labels_block(&src, &dst, None, &mut report).unwrap();
+    install_labels_block(&src, &dst, &mut report).unwrap();
 
     // Fresh install ships the file byte-for-byte (keeps registry parity).
     assert_eq!(fs::read_to_string(&dst).unwrap(), SHIPPED_LABELS);
@@ -2374,36 +2375,249 @@ fn test_install_labels_block_fresh_install_is_verbatim_copy() {
     assert!(!report.preserved.contains(&LABELS_YML_REL.to_string()));
 }
 
-#[test]
-fn test_install_labels_block_force_restores_consumer_content() {
-    // Simulate a --force directory copy having clobbered the dst with the
-    // shipped file, while pre_existing captured the consumer's real content.
+// ── .github/labels.yml through the scaffolding caller (issue #17241) ──
+//
+// The label registry has exactly one writer: `install_labels_block`. The
+// generic `.github` directory copy steps over it in every copy mode, so a
+// failure anywhere in that copy can no longer leave a consumer registry
+// holding only the shipped labels.
+
+/// A consumer-owned registry: one label above a stale Loom block and one
+/// below it.
+const CONSUMER_LABELS: &str = "- name: team:above\n  color: \"111111\"\n\n# BEGIN LOOM LABELS\n- name: loom:issue\n  color: \"000000\"\n# END LOOM LABELS\n\n- name: team:below\n  color: \"222222\"\n";
+
+/// What [`merge_labels_block`] makes of [`CONSUMER_LABELS`] and
+/// [`SHIPPED_LABELS`]: the consumer entries byte-for-byte, the block
+/// refreshed.
+const MERGED_LABELS: &str = "- name: team:above\n  color: \"111111\"\n\n# BEGIN LOOM LABELS\n# managed by Loom\n- name: loom:issue\n  color: \"3B82F6\"\n- name: loom:building\n  color: \"F59E0B\"\n# END LOOM LABELS\n\n- name: team:below\n  color: \"222222\"\n";
+
+const WORKFLOW_REL: &str = ".github/workflows/ci.yml";
+
+fn count(paths: &[String], rel: &str) -> usize {
+    paths.iter().filter(|p| p == &rel).count()
+}
+
+/// A workspace with a `.git` directory, plus a `defaults/` tree shipping
+/// `.github/labels.yml` and one sibling workflow.
+fn github_workspace() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().to_path_buf();
+    let defaults = temp.path().join("defaults");
+    fs::create_dir(workspace.join(".git")).unwrap();
+    fs::create_dir_all(defaults.join(".github").join("workflows")).unwrap();
+    fs::write(defaults.join(LABELS_YML_REL), SHIPPED_LABELS).unwrap();
+    fs::write(defaults.join(WORKFLOW_REL), "v2 workflow").unwrap();
+    (temp, workspace, defaults)
+}
+
+fn labels_pair(content: &str) -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
     let temp = TempDir::new().unwrap();
     let src = temp.path().join("labels.src.yml");
     let dst = temp.path().join("labels.yml");
     fs::write(&src, SHIPPED_LABELS).unwrap();
-    // Post-clobber on-disk state.
-    fs::write(&dst, SHIPPED_LABELS).unwrap();
+    fs::write(&dst, content).unwrap();
+    (temp, src, dst)
+}
 
-    let pre_existing = "# BEGIN LOOM LABELS\n- name: loom:issue\n  color: \"000000\"\n# END LOOM LABELS\n\n- name: team:below\n  color: \"222222\"\n";
+#[test]
+fn test_install_labels_block_refreshes_block_keeping_consumer_labels() {
+    let (_temp, src, dst) = labels_pair(CONSUMER_LABELS);
+    let mut report = InitReport::default();
+    install_labels_block(&src, &dst, &mut report).unwrap();
+
+    assert_eq!(fs::read_to_string(&dst).unwrap(), MERGED_LABELS);
+    assert_eq!(count(&report.preserved, LABELS_YML_REL), 1);
+    assert_eq!(count(&report.added, LABELS_YML_REL), 0);
+    assert_eq!(count(&report.updated, LABELS_YML_REL), 0);
+}
+
+#[test]
+fn test_install_labels_block_appends_block_to_markerless_registry() {
+    // The pre-#4187 upgrade path: a registry Loom has never marked keeps every
+    // consumer entry and gains the block at the end.
+    let (_temp, src, dst) =
+        labels_pair("- name: team:frontend\n  color: \"00ff00\"\n  description: consumer label\n");
+    let mut report = InitReport::default();
+    install_labels_block(&src, &dst, &mut report).unwrap();
+
+    let installed = fs::read_to_string(&dst).unwrap();
+    assert_eq!(
+        installed,
+        format!(
+            "- name: team:frontend\n  color: \"00ff00\"\n  description: consumer label\n\n{SHIPPED_LABELS}"
+        )
+    );
+    assert_eq!(count(&report.preserved, LABELS_YML_REL), 1);
+}
+
+#[test]
+fn test_install_labels_block_absorbs_legacy_duplicate_outside_block() {
+    let (_temp, src, dst) =
+        labels_pair(&format!("- name: loom:issue\n  color: \"000000\"\n{CONSUMER_LABELS}"));
+    let mut report = InitReport::default();
+    install_labels_block(&src, &dst, &mut report).unwrap();
+
+    let installed = fs::read_to_string(&dst).unwrap();
+    assert_eq!(installed.matches("- name: loom:issue").count(), 1);
+    assert!(installed.contains("- name: team:above") && installed.contains("- name: team:below"));
+    assert_eq!(count(&report.preserved, LABELS_YML_REL), 1);
+}
+
+#[test]
+fn test_install_labels_block_current_registry_is_not_rewritten() {
+    let (_temp, src, dst) = labels_pair(MERGED_LABELS);
+    // A timestamp no rewrite could leave in place.
+    let untouched_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let file = fs::OpenOptions::new().write(true).open(&dst).unwrap();
+    file.set_modified(untouched_at).unwrap();
+    drop(file);
 
     let mut report = InitReport::default();
-    install_labels_block(&src, &dst, Some(pre_existing), &mut report).unwrap();
+    install_labels_block(&src, &dst, &mut report).unwrap();
 
-    let result = fs::read_to_string(&dst).unwrap();
-    // Consumer label survives the force reinstall.
-    assert!(result.contains("- name: team:below"));
-    // Loom block refreshed.
-    assert!(result.contains("color: \"3B82F6\""));
-    // Recorded as preserved (consumer-owned) — dropped any copy-side entry.
-    assert!(report.preserved.contains(&LABELS_YML_REL.to_string()));
-    assert_eq!(report.added.iter().filter(|f| *f == LABELS_YML_REL).count(), 0);
     assert_eq!(
-        report
-            .updated
-            .iter()
-            .filter(|f| *f == LABELS_YML_REL)
-            .count(),
-        0
+        fs::metadata(&dst).unwrap().modified().unwrap(),
+        untouched_at,
+        "an already-current registry must not be rewritten"
     );
+    assert_eq!(fs::read_to_string(&dst).unwrap(), MERGED_LABELS);
+    assert_eq!(count(&report.preserved, LABELS_YML_REL), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_install_labels_block_fresh_copy_keeps_shipped_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let src = temp.path().join("labels.src.yml");
+    let dst = temp.path().join("labels.yml");
+    fs::write(&src, SHIPPED_LABELS).unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let mut report = InitReport::default();
+    install_labels_block(&src, &dst, &mut report).unwrap();
+
+    assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_install_labels_block_rewrite_keeps_consumer_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, src, dst) = labels_pair(CONSUMER_LABELS);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut report = InitReport::default();
+    install_labels_block(&src, &dst, &mut report).unwrap();
+
+    assert_eq!(fs::read_to_string(&dst).unwrap(), MERGED_LABELS);
+    assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn test_scaffolding_labels_fresh_install_ships_registry_verbatim() {
+    let (_temp, workspace, defaults) = github_workspace();
+
+    let mut report = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, false, &mut report).unwrap();
+
+    assert_eq!(fs::read_to_string(workspace.join(LABELS_YML_REL)).unwrap(), SHIPPED_LABELS);
+    assert_eq!(count(&report.added, LABELS_YML_REL), 1);
+    assert_eq!(count(&report.updated, LABELS_YML_REL), 0);
+    assert_eq!(count(&report.preserved, LABELS_YML_REL), 0);
+    assert_eq!(count(&report.added, WORKFLOW_REL), 1);
+}
+
+#[test]
+fn test_scaffolding_labels_merge_reinstall_keeps_consumer_labels() {
+    let (_temp, workspace, defaults) = github_workspace();
+    fs::create_dir_all(workspace.join(".github").join("workflows")).unwrap();
+    fs::write(workspace.join(LABELS_YML_REL), CONSUMER_LABELS).unwrap();
+    fs::write(workspace.join(WORKFLOW_REL), "v1 workflow").unwrap();
+
+    let mut report = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, false, &mut report).unwrap();
+
+    assert_eq!(fs::read_to_string(workspace.join(LABELS_YML_REL)).unwrap(), MERGED_LABELS);
+    assert_eq!(count(&report.preserved, LABELS_YML_REL), 1);
+    assert_eq!(count(&report.added, LABELS_YML_REL), 0);
+    assert_eq!(count(&report.updated, LABELS_YML_REL), 0);
+    // The sibling workflow keeps the normal merge rule: an existing file is
+    // left alone.
+    assert_eq!(fs::read_to_string(workspace.join(WORKFLOW_REL)).unwrap(), "v1 workflow");
+    assert_eq!(count(&report.preserved, WORKFLOW_REL), 1);
+}
+
+#[test]
+fn test_scaffolding_labels_force_reinstall_keeps_consumer_labels() {
+    let (_temp, workspace, defaults) = github_workspace();
+    fs::create_dir_all(workspace.join(".github").join("workflows")).unwrap();
+    fs::write(workspace.join(LABELS_YML_REL), CONSUMER_LABELS).unwrap();
+    fs::write(workspace.join(WORKFLOW_REL), "v1 workflow").unwrap();
+
+    let mut report = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, true, &mut report).unwrap();
+
+    assert_eq!(fs::read_to_string(workspace.join(LABELS_YML_REL)).unwrap(), MERGED_LABELS);
+    assert_eq!(count(&report.preserved, LABELS_YML_REL), 1);
+    assert_eq!(count(&report.added, LABELS_YML_REL), 0);
+    assert_eq!(count(&report.updated, LABELS_YML_REL), 0);
+    // The sibling workflow keeps the normal force rule: overwritten from
+    // defaults and reported as updated.
+    assert_eq!(fs::read_to_string(workspace.join(WORKFLOW_REL)).unwrap(), "v2 workflow");
+    assert_eq!(count(&report.updated, WORKFLOW_REL), 1);
+}
+
+#[test]
+fn test_scaffolding_labels_untouched_when_github_copy_fails() {
+    for force in [true, false] {
+        let (_temp, workspace, defaults) = github_workspace();
+        fs::create_dir_all(workspace.join(".github")).unwrap();
+        fs::write(workspace.join(LABELS_YML_REL), CONSUMER_LABELS).unwrap();
+        // A file where the copy expects a directory: the `.github` copy
+        // fails on this sibling, wherever `read_dir` happens to order it.
+        fs::write(workspace.join(".github").join("workflows"), "not a directory").unwrap();
+
+        let mut report = InitReport::default();
+        let err = setup_repository_scaffolding(&workspace, &defaults, force, &mut report)
+            .expect_err("the .github copy must fail");
+
+        assert!(err.contains(".github"), "force={force}: {err}");
+        // The registry was never written: byte-identical to the consumer's.
+        assert_eq!(
+            fs::read_to_string(workspace.join(LABELS_YML_REL)).unwrap(),
+            CONSUMER_LABELS,
+            "force={force}: the failed copy must leave the registry intact"
+        );
+        assert_eq!(count(&report.added, LABELS_YML_REL), 0, "force={force}");
+        assert_eq!(count(&report.updated, LABELS_YML_REL), 0, "force={force}");
+        assert_eq!(count(&report.preserved, LABELS_YML_REL), 0, "force={force}");
+    }
+}
+
+#[test]
+fn test_scaffolding_labels_unreadable_registry_surfaces_error_intact() {
+    let (_temp, workspace, defaults) = github_workspace();
+    fs::create_dir_all(workspace.join(".github")).unwrap();
+    // Valid to `gh label`, but not UTF-8 text: a registry the writer cannot
+    // parse must never be mistaken for a missing one and overwritten.
+    let original = b"- name: team:latin1\n  description: caf\xe9\n";
+    fs::write(workspace.join(LABELS_YML_REL), original).unwrap();
+
+    for force in [false, true] {
+        let mut report = InitReport::default();
+        let err = setup_repository_scaffolding(&workspace, &defaults, force, &mut report)
+            .expect_err("an unreadable registry must fail the install");
+
+        assert!(err.contains(LABELS_YML_REL), "force={force}: {err}");
+        assert_eq!(
+            fs::read(workspace.join(LABELS_YML_REL)).unwrap(),
+            original,
+            "force={force}: the registry must be left intact"
+        );
+        assert_eq!(count(&report.added, LABELS_YML_REL), 0, "force={force}");
+        assert_eq!(count(&report.preserved, LABELS_YML_REL), 0, "force={force}");
+    }
 }

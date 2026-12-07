@@ -158,6 +158,28 @@ impl MirrorStore {
         &self.dir
     }
 
+    /// Test support (#17218): write what a proof once established for this
+    /// repository — the marker and the pinned grant — with no live proof,
+    /// for a test that scripts the prove leg and needs the store a later
+    /// failing refresh leaves behind.
+    #[cfg(test)]
+    pub(super) fn seed_proved(&self, grant: &ReadGrant) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        save(
+            &self.dir.join(MARKER),
+            &Marker {
+                protocol: PROTOCOL.to_owned(),
+                key: self.id.key.clone(),
+            },
+        )?;
+        save(
+            &self.dir.join(GRANT),
+            &PinnedGrant {
+                grant: grant.clone(),
+            },
+        )
+    }
+
     pub(super) fn git_dir(&self) -> PathBuf {
         self.dir.join(GIT_DIR)
     }
@@ -724,53 +746,104 @@ pub(super) fn prove_for_mirror(workspace: &Path, id: &RepoId) -> Option<ReadProo
     }
 }
 
+/// Host mirrors already refreshed in one reconcile pass, keyed by
+/// `(workspace root, repository key)`. A later seat of the same pass skips a
+/// repository whose shared host store a sibling seat just refreshed (#16550).
+pub(crate) type RefreshedMirrors = std::collections::HashSet<(PathBuf, String)>;
+
+/// What one [`refresh_targets`] call did, for the registration cost log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RefreshCounts {
+    /// Host stores refreshed from origin by this call.
+    pub(super) refreshed: usize,
+    /// Targets skipped because this pass already refreshed their store.
+    pub(super) deduplicated: usize,
+}
+
 /// Refresh every registered repository's mirror for one account's session
 /// (#14680). Runs on the host under the caller's account lease. A mirror
 /// that cannot be proved, converged or fetched is skipped with a log line:
 /// the session and its private clones are never refused for a mirror's sake.
-pub(super) fn refresh_session_mirrors(workspace: &Path, config: &Config) {
-    let root = match mirror_root() {
-        Ok(root) => root,
-        Err(error) => {
-            log::debug!(
-                "private session {}: no mirror root configured; mirrors not refreshed ({error})",
-                config.account
-            );
-            return;
-        }
-    };
+pub(super) fn refresh_session_mirrors(workspace: &Path, config: &Config) -> RefreshCounts {
     let mut targets = vec![config.primary()];
     for registered in &config.repositories {
         if let Ok(target) = config.target(Some(&registered.repository)) {
             targets.push(target);
         }
     }
+    refresh_targets(workspace, &config.account, &targets, None)
+}
+
+/// [`refresh_session_mirrors`] over an explicit target list (#16550): an
+/// unattended registration refreshes only the repositories it just added, so
+/// the sweep over every previously registered repository is not repeated per
+/// registration. `refreshed_in_pass` dedups a repository across the seats of
+/// one reconcile pass; only a refresh that succeeded is recorded.
+pub(super) fn refresh_targets(
+    workspace: &Path,
+    account: &str,
+    targets: &[Target],
+    mut refreshed_in_pass: Option<&mut RefreshedMirrors>,
+) -> RefreshCounts {
+    let mut counts = RefreshCounts::default();
+    let root = match mirror_root() {
+        Ok(root) => root,
+        Err(error) => {
+            log::debug!(
+                "private session {account}: no mirror root configured; mirrors not refreshed \
+                 ({error})"
+            );
+            return counts;
+        }
+    };
     for target in targets {
         let id = match identify(&target.repository) {
             Ok(id) => id,
             Err(error) => {
                 log::warn!(
-                    "private session {}: mirror skipped for an unidentifiable repository \
-                     ({error})",
-                    config.account
+                    "private session {account}: mirror skipped for an unidentifiable repository \
+                     ({error})"
                 );
                 continue;
             }
         };
         if let Err(error) = super::lifecycle::check_firewall(workspace, &id) {
-            log::debug!(
-                "private session {}: mirror skipped for {} ({error})",
-                config.account,
-                id.key
-            );
+            log::debug!("private session {account}: mirror skipped for {} ({error})", id.key);
+            continue;
+        }
+        let pass_key = (workspace.to_path_buf(), id.key.clone());
+        if refreshed_in_pass
+            .as_deref()
+            .is_some_and(|done| done.contains(&pass_key))
+        {
+            counts.deduplicated += 1;
+            continue;
+        }
+        // A fake installed on this thread (`fake`, tests only) stands in for
+        // the whole prove+refresh leg, so call counts are hermetic.
+        #[cfg(test)]
+        if let Some(scripted) = fake::dispatch(&id) {
+            match scripted {
+                Ok(()) => {
+                    counts.refreshed += 1;
+                    if let Some(done) = refreshed_in_pass.as_deref_mut() {
+                        done.insert(pass_key);
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "private session {account}: mirror refresh for {} failed: {error}",
+                        id.key
+                    );
+                }
+            }
             continue;
         }
         let store = match MirrorStore::open(&root, &id) {
             Ok(store) => store,
             Err(error) => {
                 log::warn!(
-                    "private session {}: mirror for {} is unusable ({error})",
-                    config.account,
+                    "private session {account}: mirror for {} is unusable ({error})",
                     id.key
                 );
                 continue;
@@ -781,15 +854,19 @@ pub(super) fn refresh_session_mirrors(workspace: &Path, config: &Config) {
         };
         match store.refresh(&proof, SystemTime::now()) {
             Ok(outcome) => {
-                log::debug!("private session {}: mirror {} ({:?})", config.account, id.key, outcome)
+                log::debug!("private session {account}: mirror {} ({outcome:?})", id.key);
+                counts.refreshed += 1;
+                if let Some(done) = refreshed_in_pass.as_deref_mut() {
+                    done.insert(pass_key);
+                }
             }
             Err(error) => log::warn!(
-                "private session {}: mirror refresh for {} failed: {error}",
-                config.account,
+                "private session {account}: mirror refresh for {} failed: {error}",
                 id.key
             ),
         }
     }
+    counts
 }
 
 // ---------------------------------------------------------------------------
@@ -827,11 +904,46 @@ fn plan_one(workspace: &Path, root: &Path, id: &RepoId, account: &str) -> Result
     Ok(())
 }
 
+/// Whether `objects` can be bound to a seat as it stands: a real directory —
+/// never a link, which `docker::create`'s `is_dir()` follows — that borrows
+/// from nothing itself. These are the refusals `repository::borrow_published`
+/// makes of the bind from inside the seat; a store failing them here is not
+/// bound, so that refusal never strands a clone.
+fn bindable_objects_dir(objects: &Path) -> bool {
+    std::fs::symlink_metadata(objects).is_ok_and(|meta| meta.is_dir())
+        && !objects.join("info/alternates").exists()
+}
+
+/// The objects directory a repository whose prove, refresh or attach just
+/// failed can still be bound to (#17218): that of a store this repository
+/// was PROVED for once — it pins a grant, so only its own origin ever
+/// populated it — which still holds a bindable objects directory. Objects
+/// are immutable and a refresh is additive, so the retained set serves every
+/// object a clone already shed into it; only newer objects are missing until
+/// a refresh succeeds. A store never proved, unreadable, or without a usable
+/// objects directory answers `None`, and that repository is not bound.
+fn retained_objects(root: &Path, id: &RepoId) -> Option<PathBuf> {
+    let store = MirrorStore::open(root, id).ok()?;
+    store.pinned_grant().ok()??;
+    let objects = store.objects_dir();
+    bindable_objects_dir(&objects).then_some(objects)
+}
+
 /// The mirror binds a NEW container of this account is created with (#14680):
 /// the slugs of every registered repository whose store could be proved,
-/// refreshed and attached. Any failure skips that repository — its clone
-/// stays fully private — and is never fatal to the session.
-pub(super) fn plan_binds(workspace: &Path, config: &Config) -> Vec<String> {
+/// refreshed and attached — plus, when that failed, every repository whose
+/// proved store the host still holds (#17218): its clone may already borrow
+/// through it, and a recreation without the bind would refuse to prepare.
+/// Any other failure skips that repository — its clone stays fully private
+/// — and none is ever fatal to the session. The returned [`RefreshCounts`]
+/// is what this planning pass really fetched, so a new seat's registration
+/// cost log reports it instead of zero (#16550).
+pub(super) fn plan_binds(
+    workspace: &Path,
+    config: &Config,
+    mut refreshed_in_pass: Option<&mut RefreshedMirrors>,
+) -> (Vec<String>, RefreshCounts) {
+    let mut counts = RefreshCounts::default();
     let root = match mirror_root() {
         Ok(root) => root,
         Err(error) => {
@@ -840,7 +952,7 @@ pub(super) fn plan_binds(workspace: &Path, config: &Config) -> Vec<String> {
                  ({error})",
                 config.account
             );
-            return Vec::new();
+            return (Vec::new(), counts);
         }
     };
     let mut targets = vec![config.primary()];
@@ -866,16 +978,45 @@ pub(super) fn plan_binds(workspace: &Path, config: &Config) -> Vec<String> {
             continue;
         }
         match plan_one(workspace, &root, &id, &config.account) {
-            Ok(()) => binds.push(id.slug.clone()),
-            Err(error) => log::warn!(
-                "private session {}: mirror bind for {} not established; that clone stays \
-                 fully private ({error})",
-                config.account,
-                id.key
-            ),
+            Ok(()) => {
+                // plan_one refreshed this store: a later seat of the pass
+                // need not fetch it again (it still proves and attaches).
+                counts.refreshed += 1;
+                if let Some(done) = refreshed_in_pass.as_deref_mut() {
+                    done.insert((workspace.to_path_buf(), id.key.clone()));
+                }
+                binds.push(id.slug.clone());
+            }
+            // The prove, refresh or attach failed, but a store this
+            // repository was proved for once still holds every object a
+            // clone shed into it (#17218): bound read-only, a seat that
+            // already borrows keeps preparing instead of being refused over
+            // a stale mirror. The seat is not recorded as a borrower — that
+            // admission needs the proof which just failed; the next
+            // successful plan records it.
+            Err(error) => match retained_objects(&root, &id) {
+                Some(objects) => {
+                    log::warn!(
+                        "private session {}: mirror bind for {} kept on the retained store {}; \
+                         re-establishing it failed ({error}), so the store serves the objects it \
+                         already holds and stays stale until a refresh succeeds",
+                        config.account,
+                        id.key,
+                        objects.display()
+                    );
+                    binds.push(id.slug.clone());
+                }
+                None => log::warn!(
+                    "private session {}: mirror bind for {} not established and no proved store \
+                     is retained; that clone stays fully private unless it already borrows, in \
+                     which case preparation is refused until the mirror is restored ({error})",
+                    config.account,
+                    id.key
+                ),
+            },
         }
     }
-    binds
+    (binds, counts)
 }
 
 /// The in-container objects path preparation of `target` borrows through:

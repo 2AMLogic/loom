@@ -1154,6 +1154,7 @@ mod tests {
             cache_write_5m: 0,
             cache_write_1h: 0,
             output: 237,
+            ..ModelUsageTotals::default()
         };
         let tmp = tempfile::tempdir().unwrap();
         let logs = tmp.path().join(".loom").join("logs");
