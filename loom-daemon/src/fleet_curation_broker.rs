@@ -1,15 +1,16 @@
 //! The fleet curation-write broker client (loom#14465; 2am#8390 / 2am#8397).
 //!
-//! In fleet mode `loom-tools curation-complete` and
-//! `loom-tools notify-cleared-blockers` must not run their label edits and
-//! comments on an ambient `gh` credential: the fleet writer Apps hold no
-//! label or conversation scope, and the write-scope probe would consult a
-//! reader that cannot answer for them. The operator ruling of 2026-11-23
-//! (`/fleet:decide` round 20261121-r19, r19-q339) authorized exactly two
-//! purpose-built broker operations for these workflows —
-//! `POST /v1/complete_curation` and `POST /v1/notify_cleared_blocker` on the
-//! `github-write` broker, callable by the `fleet-roles` caller profile only
-//! — and nothing else: no generic label or comment grant.
+//! In fleet mode `curation-complete` and `notify-cleared-blockers` — from
+//! `loom-tools`, and from `loom-daemon` as well (#15254) — must not run
+//! their label edits and comments on an ambient `gh` credential: the fleet
+//! writer Apps hold no label or conversation scope, and the write-scope
+//! probe would consult a reader that cannot answer for them. The operator
+//! ruling of 2026-11-23 (`/fleet:decide` round 20261121-r19, r19-q339)
+//! authorized exactly two purpose-built broker operations for these
+//! workflows — `POST /v1/complete_curation` and
+//! `POST /v1/notify_cleared_blocker` on the `github-write` broker, callable
+//! by the `fleet-roles` caller profile only — and nothing else: no generic
+//! label or comment grant.
 //!
 //! The operator ruling of 2026-12-06 (loom#14464, `/fleet:decide` round
 //! 20261206-r27) adds one more purpose-built operation for the park and
