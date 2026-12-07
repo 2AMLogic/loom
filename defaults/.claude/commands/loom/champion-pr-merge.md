@@ -2579,7 +2579,7 @@ A FAIL skips Steps 2-3 for this PR this pass in **every** one of those states, i
 ### `ratification`: Ratification Hold (#12992)
 - [ ] No spec/decision file in the PR declares that merging it ratifies it
 
-Run [`champion-ratification-hold.md`](champion-ratification-hold.md)'s tick on every PR that reaches this point, whatever `merge-risk` and `critical-files` returned. It asks `loom-daemon champion-hold ratification --pr <N>` (a mechanical detector over the PR's head contents, never merge-risk judgment) and owns a **hard hold**: `loom:blocked` + a reason-only park record + its own markers, with an “Awaiting ratification” notice. It is **never waived**: `standing_auth_eval` is not consulted for it, no `champion.standingAuthorizations` class clears it, `loom:auto-merge-ok` and `merge-risk`'s release phrases do not release it, and a hand-removed `loom:blocked` is put back. Only both trusted reviewer keys approving the current head (`action=keys`, #16711; no operator sign-off, 24 h post-merge veto) or a trusted non-bot comment opening `clear the hold —` releases it. When the tick sets `SKIP_REMAINING=true` (`hold`, `stands`, `defer`) skip Steps 2-3 for this PR this pass.
+Run [`champion-ratification-hold.md`](champion-ratification-hold.md)'s tick on every PR that reaches this point, whatever `merge-risk` and `critical-files` returned. It asks `loom-daemon champion-hold ratification --pr <N>` (a mechanical detector over the PR's head contents, never merge-risk judgment) and owns a **hard hold**: `loom:blocked` + a reason-only park record + its own markers, with an “Awaiting ratification” notice. It is **never waived**: `standing_auth_eval` is not consulted for it, no `champion.standingAuthorizations` class clears it, `loom:auto-merge-ok` and `merge-risk`'s release phrases do not release it, and a hand-removed `loom:blocked` is put back. Only both trusted reviewer keys approving the current head (`action=keys`, #16711; no operator sign-off, 24 h post-merge veto) or a trusted non-bot comment opening `clear the hold —` releases it. When the tick sets `SKIP_REMAINING=true` (`hold`, `stands`, `defer`, `doctor`, `routed`, `stale`) skip Steps 2-3 for this PR this pass.
 
 ### `mergeable`: Merge Conflict Check
 - [ ] PR is mergeable (no conflicts with base branch)
@@ -3943,7 +3943,7 @@ for issue in $LINKED_ISSUES; do
     # 13 STALE-MARKER and 1 ERROR do NOT ("could not run" is not "criteria met").
     AC_RC=0
     ./.loom/scripts/classify-ac-verification.sh --issue "$issue" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" >/dev/null || AC_RC=$?
-    case "$AC_RC" in 0|10|11) ;; *) echo "Issue #$issue: out-of-band AC unverified — NOT unblocking dependents (the daemon holds the close)"; continue ;; esac
+    case "$AC_RC" in 0|10|11) ;; *) echo "Issue #$issue: AC gate not cleared (exit $AC_RC) — NOT unblocking dependents (the daemon holds on 12/13; on 1 it defers and retries)"; continue ;; esac
   fi
   # Read the live state for this unblocking decision.
   if [ "$(forge_get_issue_state "$REPO" "$issue")" = "CLOSED" ]; then READY_TO_UNBLOCK="$READY_TO_UNBLOCK $issue"; fi
@@ -4105,34 +4105,61 @@ the out-of-band step actually performed, and against which tree"**.
   marker at all — evidence about another tree is not evidence about this one,
   the same fail-safe the verdict-SHA convention applies.
 
-**4. Hold behavior when a criterion is unverified.** On exit `12`, `13`, or `1`,
-the issue must **not** be left closed. The PR stays merged — this gate is about
-the issue's state, never about reversing a merge. Since #14905 the **daemon**
-performs the hold (`hold_for_unverified_ac` in `merge_observation.rs`); Champion
-does not. The hold is, in order:
+**4. Hold behavior when a criterion is unverified.** On exit `12` or `13` —
+and only on those two — the issue must **not** be left closed. The PR stays
+merged — this gate is about the issue's state, never about reversing a merge.
+Since #14905 the **daemon** performs the hold (`hold_for_unverified_ac` in
+`merge_observation.rs`); Champion does not. The hold is, in order (#17154):
 
-1. reopen the issue if GitHub's own `Closes #N` linkage already closed it — the
-   load-bearing half, since by the time anything runs the silent close has
-   usually already happened;
-2. post one notice per `(PR, head SHA)` hold episode, idempotent on the marker
+1. post one notice per `(PR, head SHA)` hold episode, idempotent on the marker
    `<!-- champion:ac-hold pr=<N> sha=<head> -->`. It names the unmet criteria
    verbatim and shows the `loom:ac-verified` marker **shape** with a `<head>`
    placeholder — never a live `sha=<head>` literal, which the classifier would
-   read as evidence and self-satisfy the hold it just posted (#13900);
+   read as evidence and self-satisfy the hold it just posted (#13900). The
+   notice comes **first and gates the rest**: a hold whose reason is not on the
+   issue is a silent `loom:operator` label that neither the operator nor any
+   role can act on;
+2. reopen the issue if GitHub's own `Closes #N` linkage already closed it —
+   the load-bearing half, since by the time anything runs the silent close has
+   usually already happened;
 3. add `loom:operator` (the engine has stopped until a human performs or attests
    one step). Idempotent.
+
+**No notice, no hold.** If the notice cannot be posted, nothing is reopened or
+labeled: the issue stays exactly as found, the close check is left unmarked, and
+a later pass retries (#17154 — the order used to be reopen → notice → label, and
+240 of the 336 issues one host held carried no notice at all).
 
 **To clear a hold**: perform the step, comment what you ran and observed, end
 with `<!-- loom:ac-verified sha=<head> -->` (full 40-char SHA or a 7+-char
 abbreviation of the merged head), and close the issue. If the criterion was never
 actually out-of-band, reword it so it no longer reads as live/scheduled/over-time.
 
-**5. Fail closed on `1` (ERROR), never open.** An unreadable issue, a missing
-script, or an unparseable body means the gate **could not be evaluated** — which
-is not the same as "the criteria are met". Group it with `12`/`13` and hold, the
-same posture the `ci-green` criterion takes on an ambiguous CI read (#6211). The asymmetry
-is the design: a false hold is cleared in seconds by a one-line marker; a false
-close is exactly the incident above, and nobody ever learns it happened.
+**5. Exit `1` (ERROR) is no verdict — leave the issue as found and retry.**
+A missing classifier script, one that could not spawn, or a usage /
+precondition failure is a **host fault, not evidence about the issue**, so the
+daemon neither holds nor closes on it: the issue stays exactly as found (not
+reopened, not labeled, not closed), a WARNING naming the issue and PR is
+recorded, and the close check is left unmarked so a later tick retries it,
+bounded by the record TTL like any other unestablished fact (`close_check` in
+`merge_observation.rs`, #17154). Never group `1` with `12`/`13`: those are
+verdicts that an out-of-band criterion is unmet, and only a verdict earns a
+hold — which reopens the issue and routes it to the operator. Until #17154 the
+daemon did group them, and one host reopened 336 closed, merged issues and
+held every one for the operator, 240 with no notice at all (the likely
+path: its classifier could not run). The cost of the new direction is
+accepted: while the classifier is broken no hold is applied, and one broken
+past the record TTL leaves an unverified issue closed — the pre-#6883
+outcome for that one issue, recoverable by hand, against a fleet of silent
+holds for the old direction.
+
+**Withholding is not holding.** The `ci-green` criterion fails closed on an
+ambiguous CI read (#6211) by *refusing to merge*; this gate's hold is an
+*action on the issue*, and the safe direction for `1` is the one that acts on
+nothing. The dependent-unblock gate in Step 4's script above still withholds
+on `1`, and should: it only declines to unblock dependents and never reopens
+or labels anything, so being conservative there costs a delayed unblock and
+nothing more. Leave that `case` as it is, and do not copy it into the hold.
 
 **6. What this gate does NOT catch — a clear result is not an all-clear.** The
 signal is a fixed phrase vocabulary over an AC checklist, so it cannot see: an
