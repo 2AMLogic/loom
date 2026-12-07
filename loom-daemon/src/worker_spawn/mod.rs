@@ -1834,8 +1834,11 @@ fn run_preflight(
     // #15139: a shared `sccache` server started lazily by this worker's own
     // `cargo` would inherit the per-run TMPDIR the reaper later removes, then
     // fail every compile on the host. Start (or probe) it now under a stable
-    // root instead; a failure is one log line, never a failed launch.
-    let _ = sccache_server::ensure(&mut log);
+    // root instead, and point the worker's `RUSTC_WRAPPER` at a shim that
+    // keeps every later start on that root too (#17211: the server exits on
+    // its idle timeout, long before most workers' first `cargo`). A failure
+    // is one log line, never a failed launch.
+    let _ = sccache_server::ensure(&mut command, &mut log);
     // The other half of #8453, on the same seam and for the same reason
     // (#8458): when the repo opts in (`cargo.perWorktreeTargetDir`), a spawn
     // that OWNS a sweep's claim runs under that issue worktree's own

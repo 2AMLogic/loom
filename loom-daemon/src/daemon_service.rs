@@ -94,6 +94,10 @@ mod gh_token_guard_tests;
 /// in the IPC accept loop (which only returns on a startup failure — a running
 /// daemon leaves via one of the `std::process::exit` paths instead).
 pub(crate) async fn run_daemon() -> Result<()> {
+    // #17211: started as `sccache` (a dispatched worker's `RUSTC_WRAPPER`
+    // shim) — before anything else, since it is on every `rustc` the worker
+    // runs; it execs the real `sccache` and never returns.
+    loom_daemon::worker_spawn::sccache_server::dispatch_if_shim();
     // #10331: started as `gh`, or `loom-daemon gh|gh-shim …` — before clap.
     loom_daemon::agent_gh::dispatch_if_front();
     let cli = Cli::parse();
