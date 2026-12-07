@@ -86,14 +86,16 @@ else
     SKILLS_DIR="$(cd "$SCRIPTS_DIR/../.agents/skills" && pwd)"
 fi
 DOCTOR_MD="$PROMPT_DIR/doctor.md"
+DOCTOR_GATE_MD="$PROMPT_DIR/doctor-resync-gate.md"
 DOCTOR_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
-JUDGE_MD="$PROMPT_DIR/judge.md"
-JUDGE_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
+DOCTOR_GATE_SKILL="$SKILLS_DIR/loom-doctor/references/doctor-resync-gate.md"
+JUDGE_MD="$PROMPT_DIR/judge-rebase.md"
+JUDGE_SKILL="$SKILLS_DIR/loom-judge/references/judge-rebase.md"
 RESYNC="$SCRIPTS_DIR/resync-installed.sh"
 
 source "$TEST_DIR/lib/assert.sh"
 
-for f in "$DOCTOR_MD" "$DOCTOR_SKILL" "$JUDGE_MD" "$JUDGE_SKILL" "$RESYNC"; do
+for f in "$DOCTOR_MD" "$DOCTOR_GATE_MD" "$DOCTOR_SKILL" "$DOCTOR_GATE_SKILL" "$JUDGE_MD" "$JUDGE_SKILL" "$RESYNC"; do
     [[ -f "$f" ]] || { echo "FATAL: subject not found: $f" >&2; exit 1; }
 done
 command -v jq >/dev/null 2>&1 || { echo "SKIP: jq not available"; exit 0; }
@@ -131,13 +133,12 @@ line_of() { grep -nF -- "$2" <<<"$1" | head -n1 | cut -d: -f1; }
 # 1. The shipped gate: twice, identical, placed, parseable, mirrored
 # =====================================================================
 echo "the shipped gate"
-assert_eq 2 "$(grep -cF -- "$GATE_MARK" "$DOCTOR_MD")" "doctor.md carries the gate exactly twice (one per push path)"
-assert_eq 2 "$(grep -cF -- "$GATE_END" "$DOCTOR_MD")" "and closes each with its end marker"
-GATE="$(nth_gate "$DOCTOR_MD" 1)"
-GATE2="$(nth_gate "$DOCTOR_MD" 2)"
-[[ -n "$GATE" && -n "$GATE2" ]] || { echo "FATAL: could not extract the resync drift gate from doctor.md" >&2; exit 1; }
-pass "extracted both gate blocks from doctor.md"
-assert_eq "$GATE" "$GATE2" "the two push paths carry the identical gate"
+assert_eq 2 "$(grep -cF -- "$GATE_MARK" "$DOCTOR_MD")" "doctor.md references the gate in both push paths"
+assert_eq 1 "$(grep -cF -- "$GATE_MARK" "$DOCTOR_GATE_MD")" "doctor-resync-gate.md carries the gate block once"
+assert_eq 1 "$(grep -cF -- "$GATE_END" "$DOCTOR_GATE_MD")" "and closes it with its end marker"
+GATE="$(nth_gate "$DOCTOR_GATE_MD" 1)"
+[[ -n "$GATE" ]] || { echo "FATAL: could not extract the resync drift gate from doctor-resync-gate.md" >&2; exit 1; }
+pass "extracted gate block from doctor-resync-gate.md"
 assert_contains "$GATE" "$GATE_END" "the block runs marker to end marker"
 if ! bash -n <(printf '%s\n' "$GATE"); then
     echo "FATAL: the shipped gate is not valid bash" >&2
@@ -181,9 +182,9 @@ assert_not_contains "$GATE" ' --force' "the gate never applies a resync (--force
 assert_not_contains "$GATE" '"$(mktemp -d)' "every scratch directory the gate creates is named (RS_TMP), so each can be removed"
 
 echo "the generated skill twin"
-assert_eq "$GATE" "$(nth_gate "$DOCTOR_SKILL" 1)" "loom-doctor/SKILL.md carries the same gate"
-assert_eq "$GATE" "$(nth_gate "$DOCTOR_SKILL" 2)" "in both push paths"
-assert_eq 2 "$(grep -cF -- "$GATE_MARK" "$DOCTOR_SKILL")" "and exactly twice"
+assert_eq "$GATE" "$(nth_gate "$DOCTOR_GATE_SKILL" 1)" "loom-doctor/references/doctor-resync-gate.md carries the same gate"
+assert_eq 1 "$(grep -cF -- "$GATE_MARK" "$DOCTOR_GATE_SKILL")" "exactly once in the reference skill"
+assert_eq 2 "$(grep -cF -- "$GATE_MARK" "$DOCTOR_SKILL")" "and loom-doctor/SKILL.md calls out both push paths"
 
 # =====================================================================
 # 2. The REAL gate, run with gh stubbed on a hermetic consumer repo

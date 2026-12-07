@@ -97,7 +97,7 @@ Therefore, at **every** dispatch site where this skill sequences one phase after
 
 **Do NOT, under any circumstances, dispatch a nested orchestrator skill (`/loom:sweep`) as a subagent from `/loom:sweep`.** That would be two levels deep (parent Claude → `/loom:sweep` Task → builder/judge Task) and triggers the nested-dispatch stall hazard tracked in #3289 (stream-pump dies on parallel grandchildren). The wave loop in this skill is the architectural answer to that race — preserve it.
 
-Concretely, when this skill says "dispatch builders for the wave", that means: in a single tool-call block, invoke `loom-builder` once per issue in the wave (e.g., three parallel `Task` calls if `N=3`). It does **not** mean invoke `/loom:sweep` three times.
+Concretely, when this skill says "dispatch builders for the wave", that means: in a single tool-call block, invoke `loom-builder` once per issue in the wave (e.g., three parallel `Task` calls if `N=3`). On Antigravity CLI (`agy`), use the unified `invoke_subagent(TypeName="self", Role="Loom <Role>", Prompt="Read .agents/skills/loom-<role>/SKILL.md and execute for #<N> ...")` pattern — `self` inherits full tools and skills, and reactive wakeup delivers its `send_message` completion automatically when you end your turn without polling. It does **not** mean invoke `/loom:sweep` three times.
 
 If a future maintainer is tempted to "simplify" by replacing the wave-loop with parallel `/loom:sweep` calls: don't. Read #3289, then read this section again.
 

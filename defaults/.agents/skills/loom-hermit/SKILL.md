@@ -8,8 +8,8 @@ description: "Identifies and proposes removal of unnecessary complexity, bloat, 
      defaults/.claude/commands/loom/hermit.md (the same source Claude Code
      reads as /loom:hermit via .claude/commands/loom/). This is the
      cross-vendor skill-discovery surface (.agents/skills/<name>/SKILL.md)
-     read natively by Codex, Kimi Code, Mistral Vibe, and Grok — see
-     runtime-adapters.md §5. To change this file, edit the source above
+     read natively by Codex, Antigravity, Kimi Code, Mistral Vibe, and Grok —
+     see runtime-adapters.md §5. To change this file, edit the source above
      and re-run the generator; CI (`loom-daemon generate-agent-skills
      --check`) fails if this file is stale. -->
 
@@ -23,7 +23,8 @@ Follow explicit operator direction for the pass. For a named request, inspect th
 
 | Reference | When to load |
 |-----------|--------------|
-| [Hermit patterns](../loom-hermit-patterns/SKILL.md) | When comparing implementations or selecting a runner, dependency, discovery or sampling check. |
+| [Hermit patterns](./references/hermit-patterns.md) | Code smell examples and dependency/dead-code analysis scripts. |
+| [Hermit templates](./references/hermit-templates.md) | Random file review workflow, goal discovery scripts, and full removal proposal templates. |
 
 ## Verify the simplification
 

@@ -109,8 +109,15 @@ call_site_count() {
 echo "Testing version-check-gate.sh call-site wiring across every direct rebase+push recipe (#7168, #7171, #7341)..."
 echo ""
 
-DOCTOR_MD="$DEFAULTS_DIR/.claude/commands/loom/doctor.md"
-JUDGE_MD="$DEFAULTS_DIR/.claude/commands/loom/judge.md"
+GATE_BUNDLES="$(mktemp -d)"
+trap 'rm -rf "$GATE_BUNDLES"' EXIT
+cat "$DEFAULTS_DIR/.claude/commands/loom/doctor.md" \
+    "$DEFAULTS_DIR/.claude/commands/loom/doctor-finding-work.md" \
+    "$DEFAULTS_DIR/.claude/commands/loom/doctor-reference.md" > "$GATE_BUNDLES/doctor.md"
+cat "$DEFAULTS_DIR/.claude/commands/loom/judge.md" \
+    "$DEFAULTS_DIR/.claude/commands/loom/judge-rebase.md" > "$GATE_BUNDLES/judge.md"
+DOCTOR_MD="$GATE_BUNDLES/doctor.md"
+JUDGE_MD="$GATE_BUNDLES/judge.md"
 BUILDER_WORKTREE_MD="$DEFAULTS_DIR/.claude/commands/loom/builder-worktree.md"
 CREATE_PR_SH="$DEFAULTS_DIR/scripts/create-pr.sh"
 REBASE_STACKED_CHILDREN_SH="$DEFAULTS_DIR/scripts/rebase-stacked-children.sh"

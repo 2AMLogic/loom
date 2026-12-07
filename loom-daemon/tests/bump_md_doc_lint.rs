@@ -101,12 +101,13 @@ fn read_bump_md() -> String {
 #[test]
 fn bump_md_exists_and_has_title() {
     let content = read_bump_md();
+    let body = loom_daemon::agent_skills::strip_leading_frontmatter(&content);
     // PROSE (structural prefix): the H1 title text can gain a parenthetical
     // suffix (it is currently `# Version Bump + Tag (generic)`), so we assert
-    // the stable `# Version Bump + Tag` PREFIX at the top of the file, not the
+    // the stable `# Version Bump + Tag` PREFIX at the top of the body, not the
     // full title. Fails if the H1 is removed or renamed away from the skill.
     assert!(
-        content.starts_with("# Version Bump + Tag"),
+        body.starts_with("# Version Bump + Tag"),
         "expected `# Version Bump + Tag` title at top of bump.md — \
          the skill must self-identify as the generic version-bump skill"
     );
