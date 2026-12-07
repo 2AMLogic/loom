@@ -157,6 +157,13 @@ pub enum SpanName {
     /// scratch entry's byte count.
     #[serde(rename = "reaper.removal")]
     ReaperRemoval,
+    /// One seat's attempt in a private-workspace seat-reclaim walk (Issue
+    /// #17217): an instant span, its own root, naming the seat, the host,
+    /// the session image, the outcome, what it freed and how long it took —
+    /// for a seat that ran and for one that was skipped alike. Never a host
+    /// path or a skip's free-text reason.
+    #[serde(rename = "loom.seat_reclaim")]
+    SeatReclaim,
     /// One EC2 spot interruption or rebalance notice (#12876): an instant
     /// span, its own root, naming the kind, the host and the sweeps it ended.
     #[serde(rename = "loom.host.interruption_notice")]
@@ -228,6 +235,7 @@ impl SpanName {
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
             Self::ReaperPass => "reaper.pass",
             Self::ReaperRemoval => "reaper.removal",
+            Self::SeatReclaim => "loom.seat_reclaim",
             Self::HostInterruptionNotice => "loom.host.interruption_notice",
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
