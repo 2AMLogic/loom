@@ -81,6 +81,7 @@ impl SweepRegistry {
         // made for this step's sweep: stamp their `invoke github` spans
         // (#13171). The guard is thread-local and this fn is synchronous.
         let _sweep = crate::gh_invocation::telemetry::enter_sweep(sweep_id, Some(role.role_name()));
+        let handle = self.session_handle(sweep_id, &SweepKind::Step { item, role });
         let retained = if role.acts_on_pr() {
             self.release_pr_lock_owned(item, sweep_id).retained()
         } else {
@@ -93,7 +94,7 @@ impl SweepRegistry {
                 "sweep_registry: {role} step {sweep_id} on #{item} ended, but its claim is held \
                  elsewhere now — leaving the labels alone (#11898)"
             );
-            self.end_step(sweep_id, item, role, started_at, end);
+            self.end_step(sweep_id, item, role, started_at, end, handle.as_ref());
             return true;
         }
         if !self.config.skip_label_flip {
@@ -109,7 +110,7 @@ impl SweepRegistry {
             }
             self.note_label_flip(item);
         }
-        self.end_step(sweep_id, item, role, started_at, end);
+        self.end_step(sweep_id, item, role, started_at, end, handle.as_ref());
         false
     }
 
