@@ -2795,6 +2795,35 @@ assert_allow "write-confinement (#16942 control): a pushd behind a command cut t
 assert_allow "write-confinement (#16942 control): a pushd behind 'echo hi >|/dev/null' is an argument, not a directory change" \
     "echo hi >|/dev/null pushd \"$WT_REPO_LINKED\" >/dev/null; cp /tmp/a.sh arg16942d.txt" "$WT_LINKED_DIR"
 
+# 9. A pushd / popd behind a redirection that runs in a PIPELINE or as a
+#    BACKGROUND job changes the stack and cwd of a subshell only, so the
+#    parent shell stays put (Judge finding on #17015; each was ALLOW on the
+#    merge base). Controls: the same words as plain `;` commands still track.
+assert_allow "write-confinement (#16942): '> /dev/null pushd P | cat' runs in a subshell, the relative write stays in the worktree and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" | cat; echo hi > sub16942a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P &' runs in a background job, the relative write stays in the worktree and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" & echo hi > sub16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): 'cat | > /dev/null pushd P' runs in a pipeline subshell and allows" \
+    "cat /dev/null | > /dev/null pushd \"$WT_REPO_LINKED\"; echo hi > sub16942c.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null popd | cat' does not pop the parent stack, the write stays in /tmp and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd | cat; echo hi > sub16942d.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): '> /dev/null popd &' does not pop the parent stack, the write stays in /tmp and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd & echo hi > sub16942e.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pushd P && ...' is a plain command and still tracks" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pushd P 2>&1 && ...' (cut inside a redirection) still tracks" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" 2>&1 && echo hi > evil.sh" "$_C16942_EVIL" "$WT_LINKED_DIR"
+
+# 10. A declaration keyword is the command word: `pushd` / `popd` after it is an
+#     operand naming a variable, never a directory change. The shell stays in
+#     /tmp after the real pushd, so the relative write allows.
+for _decl16942 in export readonly declare typeset local; do
+    assert_allow "write-confinement (#16942): '$_decl16942 >/dev/null popd' declares a variable and does not pop, the write stays in /tmp and allows" \
+        "pushd /tmp >/dev/null; $_decl16942 >/dev/null popd; echo hi > decl16942-$_decl16942.txt" "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): 'export >/dev/null pushd P' declares a variable and does not push, the write stays in the worktree and allows" \
+    "export >/dev/null pushd \"$WT_REPO_LINKED\"; echo hi > decl16942-push.txt" "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`

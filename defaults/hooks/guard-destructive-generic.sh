@@ -12155,7 +12155,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
+            decl_stripped = 0
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+                decl_stripped = 1   # #16942: the command word is the keyword; what follows are its operands
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
@@ -12225,7 +12227,30 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             glued = (qsplit_nops == n - 1 && glue_prev)
             cwi = cmd_word_index(glued ? 2 : 1)
             if (glued && glue_cmd) cwi = m + 1
-            cmd_seen = (glued && glue_cmd) || (cwi <= m)
+            # A declaration keyword was stripped above (`export >/dev/null
+            # popd`): the command word is the keyword, so a pushd / popd word
+            # after it is an operand naming a variable, never a directory
+            # change (#16942).
+            if (decl_stripped) cwi = m + 1
+            cmd_seen = decl_stripped || (glued && glue_cmd) || (cwi <= m)
+
+            # A pushd / popd found past token 1 that runs in a pipeline or as a
+            # background job changes the directory stack and cwd of a subshell,
+            # never of this shell (#16942). f = first segment of this command
+            # (walking back over the cuts qsplit() made inside a `2>&1`-style
+            # redirection); the operator before f and the one after this
+            # segment tell a pipe or `&` from `;`, `&&`, `||`. A trailing
+            # operator head (`pushd D 2>&1`) means the next cut is a redirection.
+            sub_scope = 0
+            if (cwi > 1 && cwi <= m && qsplit_nops == n - 1) {
+                f = i
+                while (f > 1 && qsplit_op[f - 1] ~ /^[&|]$/) {
+                    gpn = split(gsegs[f - 1], gptoks, /[ \t]+/)
+                    if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) f--; else break
+                }
+                if (f > 1 && qsplit_op[f - 1] ~ /^[&|]$/) sub_scope = 1
+                if (i < n && qsplit_op[i] ~ /^[&|]$/ && toks[m] !~ /^[0-9]*[<>]$/) sub_scope = 1
+            }
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             # The word is read at cwi, not at toks[1]: it may stand behind a
@@ -12236,6 +12261,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 # the command starts in: they were judged by the ordinary scan
                 # before the popd was recognised here, so they still are.
                 if (cwi > 1) emit_redirs(curcwd)
+                if (sub_scope) continue
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
@@ -12248,6 +12274,10 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # command word sets pend_unknown, which turns curcwd into the
             # UNKNOWN sentinel for LATER segments (this segment own
             # redirections open in the old cwd).
+            if (!testseg[i] && toks[cwi] == "pushd" && sub_scope) {
+                emit_redirs(curcwd)   # #16942: pipeline / background pushd leaves this shell alone
+                continue
+            }
             if (cdk == "cd" || (!testseg[i] && toks[cwi] == "pushd" && cwi < m && toks[cwi + 1] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[cwi] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[cwi + 1] }
