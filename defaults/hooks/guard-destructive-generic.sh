@@ -12098,7 +12098,7 @@ function dp_cpos_kw(C, i, n, c,   l) {
 # next word would be the command word. cdep / cpat / cwait / cpp: the case
 # constructs open in the body, whether a pattern list is being read, whether
 # the `in` of a `case` is awaited, and the parens open inside a pattern.
-function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind, cpos, cdep, cpat, cwait, cpp, esc, masked, k, SQ, DQ, BQ, run) {
+function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind, cpos, cdep, cpat, cwait, cpp, esc, masked, k, SQ, DQ, BQ, run, stmt_m, snap, have_snap) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -12109,6 +12109,7 @@ function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind
     lvl = 0
     esc = 0
     masked = 0
+    stmt_m = 0; snap = ""; have_snap = 0
     q[0] = ""; par[0] = 0; kind[0] = ""
     while (i <= n) {
         c = C[i]
@@ -12212,6 +12213,20 @@ function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind
         }
         # A statement separator inside a level is not a boundary of the outer
         # command. `&` before `>` is the `&>` / `&>>` redirection: left alone.
+        if (lvl == 0 && q[0] == "" && (c == ";" || c == "\n" || c == "|" || (c == "&" && nx != ">"))) {
+            # An outer statement boundary. Snapshot the view through a statement
+            # that held a masked separator: whatever follows is a separate
+            # statement the first pass already judges in its own segment, and
+            # collapsing a body there only hides the assignments that resolve it
+            # (`eval "$(cat <<EOF` ... `EOF` `)"` NL `cat > "$X/y"`, #16890).
+            if (stmt_m) {
+                ob_run(s, C, run, i); run = i
+                ob_flush(); snap = _oo; have_snap = 1
+                stmt_m = 0
+            }
+            i++
+            continue
+        }
         if (lvl > 0 && (c == ";" || c == "\n" || c == "|" || (c == "&" && nx != ">"))) {
             if (kind[lvl] == "P" && cdep[lvl] > 0 && !cpat[lvl] && c == ";" && (nx == ";" || nx == "&")) {
                 # Consume the entire arm terminator (;;, ;& or ;;&) before
@@ -12221,7 +12236,7 @@ function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind
             } else if ((c == "&" || c == "|") && nx == c) i += 2
             else i++
             if (kind[lvl] == "P") cpos[lvl] = 1
-            masked = 1
+            masked = 1; stmt_m = 1
             continue
         }
         # Any other byte of a word: the command word, if it was next, is read.
@@ -12233,8 +12248,15 @@ function dollarparen_outer_view(s, operands,   n, C, i, c, nx, lvl, q, par, kind
     # command has been scanned.
     dp_incomplete = (lvl > 0)
     if (!masked && !operands) return ""
-    ob_run(s, C, run, n + 1)
-    return ob_done()
+    if (operands) {
+        ob_run(s, C, run, n + 1)
+        return ob_done()
+    }
+    if (stmt_m) {
+        ob_run(s, C, run, n + 1)
+        return ob_done()
+    }
+    return have_snap ? snap : ""
 }
 '
 
