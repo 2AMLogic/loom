@@ -681,7 +681,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
             ScriptPortCommand::SecretScan(args) => args.run(),
-            ScriptPortCommand::NotifyClearedBlockers(args) => args.run(),
+            ScriptPortCommand::NotifyClearedBlockers(args) => {
+                args.run_gated(crate::tools_mode::Entry::Daemon)
+            }
             ScriptPortCommand::LabelDuplicates(args) => args.run(),
             ScriptPortCommand::ForgeInventory(cmd) => cmd.run(),
             ScriptPortCommand::CiDocsOnly(args) => args.run(),
@@ -759,6 +761,11 @@ pub(crate) enum MergePrCommand {
     /// nothing (#9686) — the read-only replay surface: groups, chain edges,
     /// and what the sequencing pass would apply this tick.
     SequencePlan(super::merge_pr_sequence::SequencePlanArgs),
+
+    /// List, as JSON, the aged bare `loom:sequenced` holds that outlived
+    /// their subject (#17035) — what Champion's operator digest renders.
+    /// Read-only; exit 1 when the open-PR listing fails.
+    AgedHolds(super::merge_pr_sequence::AgedHoldsArgs),
 
     /// Prepare a combined candidate PR from an eligible group of component
     /// PRs (#9688, contract ADR-0023): verify eligibility fresh, construct
@@ -1027,6 +1034,7 @@ impl MergePrCommand {
             MergePrCommand::HoldState(args) => args.run(),
             MergePrCommand::SequenceEval(args) => args.run(),
             MergePrCommand::SequencePlan(args) => args.run(),
+            MergePrCommand::AgedHolds(args) => args.run(),
             MergePrCommand::ConsolidatePrepare(args) => args.run(),
             MergePrCommand::ConsolidateAbort(args) => args.run(),
             MergePrCommand::ConsolidateReconcile(args) => args.run(),
