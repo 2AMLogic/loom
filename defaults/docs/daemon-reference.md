@@ -2366,9 +2366,11 @@ naming the path. The four paths with no counterpart to
 byte-compare are proved in `waiver.rs::prove` instead, each failing closed
 (a removal or rename of one holds): `.claude/settings.json` is proved to be
 exactly the installer's hook wiring recomputed from the base — with the wiring
-the tag declares in its `hook_wiring.rs` (read as data and never run; this
-daemon's own wiring is not consulted) — and compared
-as JSON (`settings_wiring`, #16142, #16951); `.github/labels.yml` to be the base
+the tag declares in its `hook_wiring.rs` — and compared as JSON. The reader
+requires the tag's `hook_wiring/rules.rs` to match the rules compiled into
+the reader byte for byte before it renders the tag's commands or applies them
+to the base. Missing, unreadable or unfamiliar rules hold the PR. The daemon
+reads both files as data (`settings_wiring`, #16142, #16951); `.github/labels.yml` to be the base
 with only its managed labels block replaced by the tag's own block
 (`labels_block`, #16325); `.gitignore` to be the base plus added lines only,
 each a member of the daemon's `EPHEMERAL_PATTERNS` (`gitignore_additions`,

@@ -10,7 +10,7 @@
 //! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
 //! `.claude/settings.json`, which has no counterpart and is proved instead to
 //! be exactly the installer's hook wiring (#16142) as the tag itself declares it
-//! in its `hook_wiring.rs` (#16951; this daemon's own wiring is not consulted),
+//! in its `hook_wiring.rs`, with verified rendering and update rules (#16951),
 //! and the two co-owned files
 //! the resync rewrites through a managed block, `.github/labels.yml` and
 //! `.gitignore`, proved instead to be exactly that rewrite: the tag's label
@@ -501,13 +501,11 @@ fn defaults_hook(name: &str) -> String {
 /// The daemon that lands a resync is the one the resync updates, so it can
 /// be older than the release the PR installs, and a release that changed the
 /// launcher writes commands this daemon's copy does not produce (#16951).
-/// The proof therefore recomputes the head
-/// from the base with the wiring the release declares — its own
-/// `hook_wiring.rs` at the tag, read as data and never run — and admits the
-/// head only when it is exactly that. This daemon's own wiring is not
-/// consulted, so a match against the running daemon cannot stand in for the
-/// release. A tag whose declaration is absent, unreadable or not a
-/// declaration is `Err`: the caller holds the PR.
+/// The proof reads the tag's declaration and checks that its rules for
+/// rendering commands and updating existing settings match this reader's
+/// implementation byte for byte. It then applies those rules to the base using
+/// the tag's table and launchers. Unknown rules, an invalid declaration or an
+/// unreadable input holds the PR.
 fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
     if base.is_empty() {
         return Err(format!("{SETTINGS} unreadable at base"));
@@ -575,17 +573,22 @@ fn same_wiring(head: &str, expected: &str) -> Result<bool, String> {
 /// The hook wiring the release at `tag` declares (`hook_wiring::SOURCE`),
 /// read as data.
 fn declared_wiring(src: &dyn Source, tag: &str) -> Result<Wiring, String> {
-    use crate::init::hook_wiring::SOURCE;
+    use crate::init::hook_wiring::{KNOWN_RULES, RULES_PATH, SOURCE};
+
     let not = |why: String| {
         format!("{SETTINGS} cannot be proved against the release's hook wiring: {why}")
     };
-    match src.upstream_text(Kind::Loom, SOURCE, tag) {
-        Ok(Some(text)) => Wiring::parse(&text).map_err(|why| {
-            not(format!("{SOURCE} at {tag} does not declare the hook wiring: {why}"))
-        }),
-        Ok(None) => Err(not(format!("{tag} has no {SOURCE}"))),
-        Err(e) => Err(not(format!("{SOURCE} unreadable at {tag}: {e}"))),
+    let read = |path: &str| {
+        src.upstream_text(Kind::Loom, path, tag)
+            .map_err(|e| not(format!("{path} unreadable at {tag}: {e}")))?
+            .ok_or_else(|| not(format!("{tag} has no {path}")))
+    };
+    let declaration = read(SOURCE)?;
+    if read(RULES_PATH)? != KNOWN_RULES {
+        return Err(not(format!("{tag} has unsupported installer rules in {RULES_PATH}")));
     }
+    Wiring::parse(&declaration)
+        .map_err(|why| not(format!("{SOURCE} at {tag} does not declare the hook wiring: {why}")))
 }
 
 /// The hook scripts of `wiring`'s table present at the head whose blob is

@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::init::hook_wiring::{KNOWN_RULES, RULES_PATH, SOURCE as DECLARATION};
 
 const HEAD: &str = "aaaa";
 const BASE: &str = "b000";
@@ -80,10 +81,10 @@ impl Fake {
             // The tag's wiring declaration: the named release is authoritative
             // for settings.json, and this daemon's own source declares the
             // wiring it writes (#16951).
-            upstream_texts: vec![(
-                "loom-daemon/src/init/hook_wiring.rs".to_string(),
-                include_str!("../../init/hook_wiring.rs").to_string(),
-            )],
+            upstream_texts: vec![
+                (DECLARATION.to_string(), include_str!("../../init/hook_wiring.rs").to_string()),
+                (RULES_PATH.to_string(), KNOWN_RULES.to_string()),
+            ],
             modes: Vec::new(),
             symlinks: Vec::new(),
         }
@@ -779,10 +780,6 @@ fn settings_json_that_upgrades_a_stale_loom_entry_in_place_is_eligible() {
     holds(&f, SETTINGS);
 }
 
-/// Where a release declares the project hook wiring its installer writes:
-/// the daemon-side twin of `ensure_project_hook_wiring`, read at the tag.
-const DECLARATION: &str = "loom-daemon/src/init/hook_wiring.rs";
-
 /// The `hook_wiring.rs` of a release that changed the launcher after this
 /// daemon was built (#16951): the same body and deny document with a marker
 /// added to the body, and this daemon's launcher kept as the prior generation
@@ -811,39 +808,49 @@ pub(crate) const HOOKS: &[(&str, &str, &str, Option<u64>)] = &[
     )
 }
 
-/// What that release's installer writes over `base`: every Loom command this
-/// daemon writes there, with the release's marker right after the launcher
-/// prefix.
-fn release_output(base: &str) -> String {
-    use crate::init::hook_wiring::{wire, Wired};
-    let present = |n: &str| INSTALLED.iter().any(|(s, _)| *s == n);
-    let wired = match wire(base, present) {
-        Wired::Changed(text) => text,
-        Wired::Unchanged => base.to_string(),
-        Wired::Unusable(why) => panic!("usable base: {why}"),
-    };
-    let mut v: Value = serde_json::from_str(&wired).expect("json");
-    for hook in v["hooks"]
-        .as_object_mut()
-        .expect("object")
-        .values_mut()
-        .flat_map(|e| e.as_array_mut().expect("array"))
-        .flat_map(|e| e["hooks"].as_array_mut().expect("array"))
-    {
-        let command = hook["command"].as_str().expect("command");
-        let Some(rest) = command
-            .strip_prefix("bash -c '")
-            .filter(|_| command.contains(".loom/hooks/"))
-        else {
-            continue;
-        };
-        let (pre, body) = match rest.strip_prefix("export LOOM_GUARD_WIRING_FAILOPEN=1; ") {
-            Some(body) => ("export LOOM_GUARD_WIRING_FAILOPEN=1; ", body),
-            None => ("", rest),
-        };
-        hook["command"] = json!(format!("bash -c '{pre}: release marker; {body}"));
+const INSTALLER: &str = include_str!("../../../../scripts/install/provision-hooks.sh");
+
+/// Run the shell producer against a stand-in consumer. The release changes its
+/// launcher body and recognizes the preceding launcher for in-place upgrades.
+/// Only this test runs the installer, from the checkout's trusted fixture.
+fn producer_output(base: &str, installer: &str) -> String {
+    use std::{fs, process::Command};
+
+    let dir = tempfile::tempdir().expect("consumer");
+    let hooks = dir.path().join(".loom/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for (name, _) in INSTALLED {
+        fs::write(hooks.join(name), "").unwrap();
     }
-    v.to_string()
+    fs::create_dir(dir.path().join(".claude")).unwrap();
+    let settings = dir.path().join(SETTINGS);
+    fs::write(&settings, base).unwrap();
+    let script = dir.path().join("provision-hooks.sh");
+    fs::write(&script, installer).unwrap();
+    let output = Command::new("bash")
+        .args([
+            "-ec",
+            r#"
+            source "$1"
+            previous=$_PHOOK_RESOLVE
+            _phook_prior_project_cmd() {
+                _phook_project_cmd_with_resolve "$previous" "$_PHOOK_GATE" "$1" "$2"
+            }
+            _PHOOK_RESOLVE=": release marker; $_PHOOK_RESOLVE"
+            ensure_project_hook_wiring "$2"
+        "#,
+            "producer",
+        ])
+        .arg(script)
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::read_to_string(settings).unwrap()
+}
+
+fn release_output(base: &str) -> String {
+    producer_output(base, INSTALLER)
 }
 
 /// A resync to a release whose launcher this daemon does not write: the head
@@ -853,7 +860,7 @@ fn newer_release_pr(base: &str, head: String) -> Fake {
     let mut f = settings_pr();
     f.texts[0].2 = Some(base.to_string());
     f.texts[1].2 = Some(head);
-    f.upstream_texts = vec![(DECLARATION.to_string(), release_declaration())];
+    f.upstream_texts[0].1 = release_declaration();
     f
 }
 
@@ -883,6 +890,39 @@ fn settings_json_that_is_the_wiring_the_tag_declares_is_eligible_for_an_older_da
     let mut f = settings_pr();
     f.upstream_texts.clear();
     holds(&f, &format!("v1.2.3 has no {DECLARATION}"));
+}
+
+#[test]
+fn settings_json_holds_when_the_producer_uses_other_rendering_or_update_rules() {
+    // Both releases declare the same data. Change one rule at a time in
+    // the Rust writer and the independent shell producer.
+    let older = release_output(BASE_SETTINGS);
+    for (rules, installer) in [
+        (
+            KNOWN_RULES.replace("format!(\"bash -c '", "format!(\"bash  -c '"),
+            INSTALLER
+                .replace("printf \"bash -c '%s'\" \"$body\"", "printf \"bash  -c '%s'\" \"$body\""),
+        ),
+        (
+            KNOWN_RULES.replace("list.push(new_hook)", "list.insert(0, new_hook)"),
+            INSTALLER.replace(".hooks += [new_entry]", ".hooks |= [new_entry] + ."),
+        ),
+    ] {
+        assert_ne!(rules, KNOWN_RULES);
+        let newer = producer_output(BASE_SETTINGS, &installer);
+        assert_ne!(newer, older);
+        for head in [&older, &newer] {
+            let mut f = newer_release_pr(BASE_SETTINGS, head.clone());
+            f.upstream_texts[1].1 = rules.clone();
+            holds(&f, "unsupported installer rules");
+        }
+    }
+    let mut f = settings_pr();
+    f.upstream_fail.push(RULES_PATH.to_string());
+    holds(&f, &format!("{RULES_PATH} unreadable at v1.2.3"));
+    f.upstream_fail.clear();
+    f.upstream_texts.retain(|(path, _)| path != RULES_PATH);
+    holds(&f, &format!("v1.2.3 has no {RULES_PATH}"));
 }
 
 #[test]
@@ -920,7 +960,7 @@ fn settings_json_the_tag_declares_holds_when_its_declaration_is_unreadable() {
         release_declaration().replace("guard-destructive.sh", "../guard-destructive.sh"),
     ] {
         let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
-        f.upstream_texts = vec![(DECLARATION.to_string(), text)];
+        f.upstream_texts[0].1 = text;
         holds(&f, &format!("{DECLARATION} at v1.2.3 does not declare the hook wiring"));
     }
 }
