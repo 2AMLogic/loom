@@ -3187,6 +3187,18 @@ done
 assert_deny_reason_matches "write-confinement (#17013): CWD=linked worktree, pushd \"\$D x\" (expandable quoted word) still denies as unknown-cwd" \
     "pushd \"\$D x\" && echo ok > result.txt" \
     'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
+# Single-argument literal spellings keep the directory known (review of #17040):
+# a quoted reference to a literal assignment, an escaped space, a partial quote.
+assert_allow "write-confinement (#17013): builddir=\"build artifacts\"; pushd \"\$builddir\" then a relative write allows" \
+    "builddir=\"build artifacts\"; pushd \"\$builddir\" && echo ok > variable.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): pushd build\\ artifacts (escaped space) then a relative write allows" \
+    "pushd build\\ artifacts && echo ok > escaped.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17013): pushd build\" artifacts\" (partial quote) then a relative write allows" \
+    "pushd build\" artifacts\" && echo ok > partial.txt" "$WT_LINKED_DIR"
+# Ambiguous expansion stays unknown: an unquoted reference splits on the space.
+assert_deny_reason_matches "write-confinement (#17013): builddir=\"build artifacts\"; pushd \$builddir (unquoted, splits) still denies as unknown-cwd" \
+    "builddir=\"build artifacts\"; pushd \$builddir && echo ok > split.txt" \
+    'pushd whose resulting directory cannot be read here' "$WT_LINKED_DIR"
 
 # 6. A list this guard cannot read fails closed: an option it does not know
 #    (bash: usage error; another shell may cd), a second positional word

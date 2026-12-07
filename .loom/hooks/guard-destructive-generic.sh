@@ -12004,6 +12004,9 @@ function pushd_parse(T, MT, cnt, k, st,   w, mw, pw) {
         # `--` given through a variable, and a quoted `"+1"` classify like
         # their bare spellings. The RAW word is kept as PD_WORD: the cd
         # block below threads it into the cwd exactly like a cd argument.
+        # The tokenizer cuts at every space, so an escaped space (`build\ artifacts`)
+        # arrives as `build\` + `artifacts`: rejoin them into the one word bash reads.
+        while (k < cnt && w ~ /[^\\]\\$/ && T[k + 1] != "") { k++; w = w " " T[k] }
         pw = pushd_word_class(w)
         if (PD_POS) PD_EXTRA = 1
         else if (PD_DASHDASH) { PD_POS = 1; PD_WORD = w }
@@ -12026,21 +12029,38 @@ function pushd_word_class(tok,   u, r) {
     r = resolve_var(u)
     return (r != u) ? strip_cd_quoting(r) : u
 }
-# pushd_quoted_literal(tok) -- 1 when the RAW word is ONE fully quoted span
-# whose content the shell cannot expand or split: a single-quoted span, or a
-# double-quoted one with no `$`, backtick or backslash. `pushd "build
-# artifacts"` enters one literal directory name whatever characters it holds,
-# so it is as provable as a plain word (#17013 review).
-function pushd_quoted_literal(tok,   q, n, body, sq, dq) {
+# pushd_literal_word(tok, pdw) -- 1 when the RAW word is provably ONE literal
+# argument whatever characters it holds: any mix of single-quoted spans,
+# double-quoted spans with no `$`, backtick or backslash, backslash-escaped
+# spaces and unquoted ordinary characters (`build\ artifacts`,
+# `build" artifacts"`), or a double-quoted reference to a same-command literal
+# assignment (`"$builddir"`, pdw = its resolved value, which must be free of
+# `$`, backtick, backslash and newline). Anything ambiguous returns 0 (#17013).
+function pushd_literal_word(tok, pdw,   i, n, c, st, sq, dq, body) {
     sq = sprintf("%c", 39); dq = sprintf("%c", 34)
     n = length(tok)
-    if (n < 3) return 0
-    q = substr(tok, 1, 1)
-    if ((q != sq && q != dq) || substr(tok, n, 1) != q) return 0
-    body = substr(tok, 2, n - 2)
-    if (index(body, q) > 0 || index(body, "\n") > 0) return 0
-    if (q == dq && (index(body, "$") > 0 || index(body, "`") > 0 || index(body, "\\") > 0)) return 0
-    return 1
+    if (n == 0) return 0
+    if (n >= 4 && substr(tok, 1, 1) == dq && substr(tok, n, 1) == dq) {
+        body = substr(tok, 2, n - 2)
+        if ((body ~ /^\$[A-Za-z_][A-Za-z0-9_]*$/ || body ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/) && \
+            pdw != "" && pdw !~ /[$`\\]/ && index(pdw, "\n") == 0 && index(pdw, dq) == 0 && index(pdw, sq) == 0) return 1
+    }
+    st = 0
+    for (i = 1; i <= n; i++) {
+        c = substr(tok, i, 1)
+        if (c == "\n") return 0
+        if (st == 1) { if (c == sq) st = 0; continue }
+        if (st == 2) {
+            if (c == dq) st = 0
+            else if (c == "$" || c == "`" || c == "\\") return 0
+            continue
+        }
+        if (c == sq) st = 1
+        else if (c == dq) st = 2
+        else if (c == "\\") { if (substr(tok, i + 1, 1) == " ") i++; else return 0 }
+        else if (c ~ /[][[:space:][:cntrl:]$`*?{}()<>|;&!]/) return 0
+    }
+    return (st == 0)
 }
 # pushd_apply() -- fold the list pushd_parse() gathered into the cwd / stack
 # model. Returns 1 when bash changes directory to PD_WORD (the ordinary
@@ -12088,7 +12108,14 @@ function pushd_apply(   pdw, pdplain) {
     # and an embedded #. Exclude shell syntax and a word-initial comment.
     pdplain = (pdw != "" && pdw != "-" && \
                (index(pdw, "/") > 0 || pdw !~ /^#|[][[:space:][:cntrl:]$\047"`\\*?{}()<>|;&!]/ || \
-                pushd_quoted_literal(PD_WORD)))
+                pushd_literal_word(PD_WORD, pdw)))
+    # An escaped space is one literal argument (`build\ artifacts`); hand the cd
+    # block the same word spelled in single quotes, which it can classify.
+    if (pdplain && index(PD_WORD, "\\") > 0 && pushd_literal_word(PD_WORD, pdw)) {
+        pdw = PD_WORD; gsub(/\\ /, " ", pdw); pdw = strip_cd_quoting(pdw)
+        if (index(pdw, sprintf("%c", 39)) == 0) PD_WORD = sprintf("%c", 39) pdw sprintf("%c", 39)
+        else pdplain = 0
+    }
     # `-n` never changes directory, whatever the word is.
     if (PD_NOCD) {
         if (pdplain && !PD_EXTRA) return 2
