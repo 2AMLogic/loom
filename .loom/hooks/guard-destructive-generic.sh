@@ -2146,8 +2146,9 @@ function has_live_subst(str,    i, c, bs, n, C) {
 #     and reading its first word as a command tracked a cd that never ran and
 #     judged the next write against a directory the shell never entered
 #     (fail-OPEN, #17064). The cwd trackers mark that boundary as a
-#     continuation instead (esc_sep_flags(), _CDWORD_AWK); every qsplit_op
-#     reader keeps the plain operator and its fail-closed read.
+#     continuation instead (esc_sep_flags(), _CDWORD_AWK). In cwd mode a cut
+#     at an escaped byte consumes only that byte, leaving the next operator
+#     available to the normal scanner.
 # Do not restate this as "harmless": state the direction.
 #
 # Shared as a single awk source string so the three parsers cannot drift.
@@ -2176,6 +2177,16 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
+# In the cwd pass, keep the cut at a literal ampersand or pipe separate from
+# a following operator. This also lets the next two bytes form their own
+# operator when three identical characters are adjacent (#17064).
+function qsplit_pair(C, i, multiline_ops,   j) {
+    if (C[i + 1] != C[i]) return 0
+    if (!multiline_ops) return 1
+    j = i - 1
+    while (C[j] == "\\") j--
+    return (i - 1 - j) % 2 == 0
+}
 function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
@@ -2314,12 +2325,12 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
                 if (multiline_ops && ch == "\n") qsplit_op[++qsplit_nops] = "\n"
                 if (ch == ";") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; k++; run = k; continue }
                 if (ch == "&") {
-                    if (C[k + 1] == "&") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
+                    if (qsplit_pair(C, k, multiline_ops)) { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
                     if (C[k + 1] == ">") { k++; continue }   # &> / &>> redirection (#16203, see header)
                     ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; k++; run = k; continue
                 }
                 if (ch == "|") {
-                    if (C[k + 1] == "|") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; k += 2; run = k; continue }
+                    if (qsplit_pair(C, k, multiline_ops)) { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; k += 2; run = k; continue }
                     ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; k++; run = k; continue
                 }
                 k++
@@ -2406,12 +2417,12 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
         if (multiline_ops && c == "\n") qsplit_op[++qsplit_nops] = "\n"
         if (c == ";") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; i++; run = i; continue }
         if (c == "&") {
-            if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
+            if (qsplit_pair(C, i, multiline_ops)) { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
             if (i < n && C[i + 1] == ">") { i++; continue }   # &> / &>> redirection (#16203, see header)
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
         }
         if (c == "|") {
-            if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
+            if (qsplit_pair(C, i, multiline_ops)) { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
         }
         i++
@@ -2850,8 +2861,8 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
 # backtick span bash folds the run once more, so the count can read
 # differently there; that span is a child shell either way, so an odd run is
 # still safe to leave untracked.
-# Skipped unless a backslash directly precedes a newline, so the common
-# command pays one index().
+# The rm scanner checks the same trailing-backslash parity on its already
+# split segments. Here the common command only pays for one index().
 function esc_sep_flags(buf, contseg,   n, C, i, k, bs) {
     if (index(buf, "\\\n") == 0) return
     n = split(buf, C, "")

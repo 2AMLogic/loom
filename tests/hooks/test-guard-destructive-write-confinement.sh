@@ -3110,6 +3110,18 @@ assert_allow "write-confinement (#17064 control): a real cd before a phantom cd 
 assert_deny "write-confinement (#17064): three backslashes ('echo a<BS><BS><BS>; cd OUT') are an escaped backslash and an escaped ';'" \
     'echo a\\\; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
 
+# Only the first character is escaped. The next operator starts a real command.
+assert_allow "write-confinement (#17064): a background separator after a literal ampersand starts a cd" \
+    ': a\&& cd '"$WT_DIR"' && echo ok > marker.txt' "$WT_REPO"
+assert_allow "write-confinement (#17064): a logical AND after a literal ampersand starts a cd" \
+    ': a\&&& cd '"$WT_DIR"' && echo ok > marker.txt' "$WT_REPO"
+assert_allow "write-confinement (#17064): a pipeline after a literal pipe runs the group in its own directory" \
+    ': a\|| { cd '"$WT_DIR"' && echo ok > marker.txt; }' "$WT_REPO"
+assert_allow "write-confinement (#17064): a background separator inside a quoted substitution starts a cd" \
+    'echo "$(: a\&& cd '"$WT_DIR"' && echo ok > marker.txt)"' "$WT_REPO"
+assert_allow "write-confinement (#17064): a pipe inside a quoted substitution starts the group" \
+    'echo "$(: a\|| { cd '"$WT_DIR"' && echo ok > marker.txt; })"' "$WT_REPO"
+
 # 5. The same cut elsewhere in the command text: the tail is still scanned for
 #    the writes the running command really makes, and a phantom cd behind any
 #    of these cuts is not tracked either. The last four rows ALLOWED on
