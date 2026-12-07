@@ -1007,6 +1007,12 @@ c17060_deny_names "write-confinement (#17060 review): [[ == @(a|#b) ]] then cp -
     "$(c17060 '[[ $x == @(a|#b) ]] && cp /tmp/a @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review): [[ == +(a&#b) ]] then cp -> deny, pattern not truncated" \
     "$(c17060 '[[ $x == +(a&#b) ]] && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[ == !(a|#b) ]] then cp -> deny, pattern not truncated" \
+    "$(c17060 '[[ $x == !(a|#b) ]] && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[ == !(a&#b) ]] then cp -> deny, pattern not truncated" \
+    "$(c17060 '[[ $x == !(a&#b) ]] && cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): [[ == !(a;#b) ]] then cp -> deny, pattern not truncated" \
+    "$(c17060 '[[ $x == !(a;#b) ]] && cp /tmp/a @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review): nested extglob then cp -> deny" \
     "$(c17060 '[[ $x == @(a|?(b|#c)) ]] && cp /tmp/a @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed extglob still stripped, cp on next line -> deny" \

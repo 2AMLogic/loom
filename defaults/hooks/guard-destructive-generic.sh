@@ -5565,9 +5565,10 @@ dq_subst_span_text() {
 # EXTGLOB PATTERNS. Inside an extglob pattern a `|` or `&` is literal data,
 # so the `#` after it is not a comment start: `[[ $x == @(a|#b) ]] && cp
 # /tmp/a MAIN/b` really copies and must stay visible. The walker tracks the
-# paren depth of an unquoted `@(`, `?(`, `*(` or `+(` and keeps the `#` there.
-# KNOWN LIMIT: `!(` is not tracked, since it is a negated subshell unless
-# extglob is on (#17109).
+# paren depth of an unquoted `@(`, `?(`, `*(`, `+(` or `!(` and keeps the `#`
+# there. `!(` is tracked too: on the right of `[[ == ]]` it is pattern text
+# with extglob on or off, so `[[ $x == !(a|#b) ]] && cp ...` really copies.
+# Tracking only ever KEEPS text, so it cannot turn a deny into an allow.
 # =============================================================================
 _MASKCOMMENT_AWK='
 # comment_starts(s, i, prev) -- is the unquoted "#" at s[i] at the start of a
@@ -5582,7 +5583,7 @@ _MASKCOMMENT_AWK='
 function comment_starts(s, i, prev,   k, run) {
     if (prev == "" || prev == "\n" || prev == " " || prev == "\t") return 1
     if (prev != ";" && prev != "|" && prev != "&") return 0
-    # Inside an extglob pattern (@( ?( *( +() a ";" "|" "&" is literal data,
+    # Inside an extglob pattern (@( ?( *( +( !() a ";" "|" "&" is literal data,
     # so the "#" after it is pattern text, not a comment (#17060 review).
     if (XG > 0) return 0
     run = 0
@@ -5609,7 +5610,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
             }
             # Track an unquoted extglob pattern: "(" right after @ ? * + opens
             # one; nested "(" and the closing ")" keep the depth balanced.
-            if (c == "(" && (XG > 0 || prev == "@" || prev == "?" || prev == "*" || prev == "+")) XG++
+            if (c == "(" && (XG > 0 || prev == "@" || prev == "?" || prev == "*" || prev == "+" || prev == "!")) XG++
             else if (c == ")" && XG > 0) XG--
             out = out c
             prev = c
