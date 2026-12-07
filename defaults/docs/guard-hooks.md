@@ -1397,6 +1397,34 @@ original cwd, so a *relative* target behind an outer `cd`
 (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
 
+**A `cd` into a directory bash cannot enter is not applied (issue #17103).**
+`cd /nonexistent-dir` fails (`No such file or directory`) and leaves the cwd
+where it was, but the write-target scan joined the directory onto its tracked
+cwd regardless. From a main-checkout cwd, `cd /nonexistent-dir; echo pwned >
+README.md` was therefore judged an out-of-tree write — `/nonexistent-dir/
+README.md`, ALLOW — while the write landed in the checkout, exactly where the
+bare `echo pwned > README.md` denies. The `||` twin, `pushd`, a cd inside a
+subshell or brace group, and every write idiom (`cp`, `tee`, `sed -i`,
+`mkdir`) behaved the same way; a relative `cd nosuchdir` denied only by
+accident. The scan now tracks a second cwd, the directory the shell is
+*certain* to stand in: a `cd`/`pushd` into a literal directory that is not
+enterable (not a directory, or not searchable by this user) is not applied. A
+failing `pushd` pushes nothing, so a later `popd` has nothing of that command
+to pop. Every write target is judged against that cwd first and, once the two
+have diverged, against the always-applied tracking too, so no earlier verdict
+flips from deny to allow: a missing directory that is created before the `cd`
+runs is still covered. From a linked-worktree cwd the same failed `cd` leaves
+the shell in the worktree, so `cd /nonexistent-dir; echo ok > src/f.txt` still
+allows. Two deliberate limits. A directory the *same command* creates with
+`mkdir` counts as enterable (`mkdir -p d && cd d && echo > f`), which is the
+common idiom; a directory created by anything else is not recognized, so from
+a main-checkout cwd `git clone <url> /tmp/new && cd /tmp/new && echo > f`
+denies until the directory exists — write to an absolute path instead. And an
+argument that is not a plain literal (`cd "$tmp/repo"` after
+`tmp=$(mktemp -d)`, a glob, `~user`) cannot be tested and keeps its
+pre-#17103 treatment, i.e. it is applied. Regression coverage:
+`tests/hooks/test-guard-destructive-write-confinement.sh` (#17103 block).
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.

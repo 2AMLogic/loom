@@ -11874,22 +11874,65 @@ extract_write_targets() {
     # caller an empty list with a clean status (silent allow for every
     # worktree-write-confinement deny site).
     local _wt_rc=0
-    _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
     heredoc_subst_span_text "$1" || _wt_rc=$?
-    if [[ -n "$_HD_SPAN_TEXT" ]]; then
-        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
-    fi
     # A third text over the same scanner (#16823): the live substitutions that
     # hide behind a double quote, which the first scan cannot see through.
     dq_subst_span_text "$1" || _wt_rc=$?
-    if [[ -n "$_DQ_SPAN_TEXT" ]]; then
-        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
-    fi
+
+    # ENTERABILITY FIXED POINT (#17103). The scan follows a `cd` only into a
+    # directory bash can enter and cannot test that itself (see the header at
+    # _extract_write_targets_scan()). So: run the scanner; it reports every
+    # literal directory it followed on a `$'\036'<key>SEP<path>` line; test
+    # each <path> here, as a quoted non-eval'd word; and re-run with the
+    # missing keys in `nodirlist` until no new one turns up. A cd that is not
+    # applied leaves a different base for the cds after it, hence the loop
+    # rather than a single pass. A command whose every cd lands on an existing
+    # directory -- the ordinary case -- stops after the first pass, and no
+    # pre-#17103 verdict can flip from deny to allow: every target still gets
+    # its always-applied line. The round cap only bounds a pathological
+    # command; a pass that hits it keeps the previous pass's targets, whose
+    # untested directories are followed exactly as before #17103.
+    local _nodir="" _out="" _new _text _line _raw _round
+    local _wt_cdm=$'\036' _wt_sep=$'\037'
+    for ((_round = 0; _round < 12; _round++)); do
+        _text=$(
+            _scan_rc=0
+            _extract_write_targets_scan "$1" "$2" "$_nodir" || _scan_rc=$?
+            if [[ -n "$_HD_SPAN_TEXT" ]]; then
+                _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" "$_nodir" || _scan_rc=$?
+            fi
+            if [[ -n "$_DQ_SPAN_TEXT" ]]; then
+                _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" "$_nodir" || _scan_rc=$?
+            fi
+            exit "$_scan_rc"
+        ) || _wt_rc=$?
+        _out=""; _new=""
+        while IFS= read -r _line; do
+            [[ -n "$_line" ]] || continue
+            if [[ "$_line" == "$_wt_cdm"/* ]]; then
+                # A directory the scan followed. bash enters it only when it
+                # is a directory this user can search (`cd` fails otherwise
+                # and leaves the cwd where it was).
+                _line="${_line:1}"
+                _raw="${_line#*"$_wt_sep"}"
+                if ! [[ -d "$_raw" && -x "$_raw" ]]; then
+                    _new+="${_line%%"$_wt_sep"*}"$'\n'
+                fi
+            else
+                _out+="$_line"$'\n'
+            fi
+        done <<< "$_text"
+        [[ -z "$_new" ]] && break
+        _nodir+="$_new"
+    done
+    printf '%s' "$_out"
     return "$_wt_rc"
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    # $3 (optional, #17103): newline-separated keys of literal directories the
+    # caller proved bash cannot enter (see extract_write_targets()).
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -v nodirlist="${3:-}" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -11898,6 +11941,116 @@ _extract_write_targets_scan() {
     # when it lands in the main checkout). Fail-closed by construction: this
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
+    # ---------------------------------------------------------------------
+    # A `cd` INTO A DIRECTORY BASH CANNOT ENTER (#17103).
+    #
+    # bash answers `cd: No such file or directory` and leaves the cwd where it
+    # was. This scan used to thread the directory onto curcwd regardless, so
+    # `cd /nonexistent-dir; echo pwned > README.md` from the main checkout was
+    # judged against /nonexistent-dir/README.md -- outside every protected
+    # area, ALLOW -- while the write really landed in the checkout.
+    #
+    # Two cwds are tracked from here on:
+    #   curcwd  -- exactly the pre-#17103 tracking (every cd applied).
+    #   surecwd -- the directory the shell is CERTAIN to stand in: a cd or
+    #              pushd into a literal directory that is not enterable is not
+    #              applied, because bash cannot run it.
+    # Every write target is emitted against surecwd first and, once the two
+    # have diverged, again against curcwd: a directory that is missing at scan
+    # time can be created before the cd runs, so both places the write can
+    # land are judged and a deny from either wins. No pre-#17103 verdict can
+    # flip from deny to allow -- the curcwd line is the old output, unchanged.
+    #
+    # awk cannot stat, and must not build a shell command around
+    # attacker-influenced text (the #5315 decision above). So enterability is
+    # resolved by the CALLER, between passes: each literal directory this scan
+    # needs is reported on a line "<0x1E><key>SEP<path>", the caller tests
+    # <path> with -d/-x as a quoted, non-evaluated argv element
+    # (extract_write_targets(), below) and re-runs the scan with the
+    # non-enterable keys in `nodirlist` until no new one turns up. Within one
+    # pass an unlisted key is assumed enterable. A directory an earlier
+    # `mkdir` of the SAME command creates counts as enterable
+    # (`mkdir -p d && cd d && ...`), which the #13608
+    # characterization in the suite pins from the main-checkout cwd.
+    #
+    # Anything but a plain absolute literal (a `$`, a glob, a quote, an
+    # escape, whitespace, an unresolvable `~user`) cannot be tested: there
+    # surecwd simply follows curcwd, i.e. the pre-#17103 tracking, which the
+    # unresolved-`$` rules in the shell layer already fail closed.
+    # ---------------------------------------------------------------------
+    # Lexical normal form of an absolute path (the awk twin of the shell-side
+    # normalize_abs_path()): the identity of a directory key.
+    function wt_lexnorm(p,    n, parts, st, k, top, seg, out) {
+        n = split(p, parts, "/")
+        top = 0; out = ""
+        for (k = 1; k <= n; k++) {
+            seg = parts[k]
+            if (seg == "" || seg == ".") continue
+            if (seg == "..") { if (top > 0) top--; continue }
+            st[++top] = seg
+        }
+        for (k = 1; k <= top; k++) out = out "/" st[k]
+        return (top == 0) ? "/" : out
+    }
+    # True when `s` has a byte that keeps a path from being a plain literal.
+    function wt_nonliteral(s,    bad, C, n, k) {
+        if (s == "" || s ~ /[[:space:][:cntrl:]]/) return 1
+        bad = "$`*?[]{}()<>|;&;#~!" sprintf("%c", 39) sprintf("%c", 34) sprintf("%c", 92)
+        n = split(s, C, "")
+        for (k = 1; k <= n; k++)
+            if (index(bad, C[k]) > 0) return 1
+        return 0
+    }
+    # Enterability of the literal directory `path` (key = wt_lexnorm(path)):
+    # created by a same-command mkdir, proven missing by the caller, or
+    # reported to the caller for a test and assumed enterable for the rest of
+    # THIS pass.
+    function wt_dir_enterable(key, path) {
+        if (key in mkd) return 1
+        if (key in nodir) return 0
+        if (!(key in cand)) { cand[key] = 1; print CDM key SEP path }
+        return 1
+    }
+    # A directory created by a `mkdir` earlier in this command is enterable
+    # for a later cd.
+    # A relative operand resolves against the certain cwd, as bash does.
+    function wt_note_mkdir(t,    lit, base) {
+        lit = strip_cd_quoting(t)
+        if (wt_nonliteral(lit)) return
+        if (lit ~ /^\//) base = lit
+        else {
+            if (surecwd == "" || surecwd == UNK) return
+            base = strip_cd_quoting(surecwd) "/" lit
+            if (base !~ /^\// || wt_nonliteral(base)) return
+        }
+        mkd[wt_lexnorm(base)] = 1
+    }
+    # The certain cwd is not provable from here on: track it exactly like
+    # curcwd (the pre-#17103 tracking), pushd stack included.
+    function sure_sync(    k) {
+        surecwd = curcwd
+        pd_sdepth = pd_depth
+        for (k = 1; k <= pd_depth; k++) pd_sure[k] = pd_stack[k]
+    }
+    # Advance surecwd over `cd cdarg` (cdclass = its quote-stripped form).
+    # Returns 1 when applied, 0 when bash cannot enter the directory (the cwd
+    # does not change), -1 when the argument is not a testable literal.
+    function sure_cd(cdarg, cdclass,    cand, lit) {
+        if (cdclass ~ /^\//) cand = cdarg
+        else if (surecwd != "" && surecwd != UNK) cand = surecwd "/" cdarg
+        else { sure_sync(); return -1 }
+        lit = strip_cd_quoting(cand)
+        if (lit !~ /^\// || wt_nonliteral(lit)) { sure_sync(); return -1 }
+        if (!wt_dir_enterable(wt_lexnorm(lit), lit)) return 0
+        surecwd = cand
+        return 1
+    }
+    # One write target, against the certain cwd first and then -- only once
+    # the two have diverged -- against the always-applied tracking.
+    function emit_target(t) {
+        print surecwd SEP t
+        if (curcwd != surecwd) print curcwd SEP t
+    }
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
 # the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
@@ -11951,11 +12104,22 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         }
     }
 }
+# emit_redirs_both() -- the redirections of the current segment against both
+# tracked cwds (#17103): the certain one first, then the always-applied one.
+function emit_redirs_both() {
+    emit_redirs(surecwd)
+    if (curcwd != surecwd) emit_redirs(curcwd)
+}
     BEGIN {
         SEP = sprintf("%c", 31)
+        CDM = sprintf("%c", 30)                      # #17103 directory-probe line mark
         curcwd = startcwd
+        surecwd = startcwd                           # #17103 the certain cwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        pd_sdepth = 0                                # #17103 pushd stack of the certain cwd
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
+        _nn = split(nodirlist, _nd, "\n")            # #17103 directories the caller proved missing
+        for (_k = 1; _k <= _nn; _k++) if (_nd[_k] != "") nodir[_nd[_k]] = 1
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -12049,7 +12213,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # the previous segment own writes were already emitted against
             # the cwd they really ran in. An unmatched `)` restore below can
             # still replace it with the pre-group cwd (a real restore).
-            if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
+            if (pend_unknown) { curcwd = UNK; surecwd = UNK; pend_unknown = 0 }
 
             # GROUPING OPENERS AND CLOSERS AROUND A `cd` (#12082). The cd
             # tracker below only fires when the segment WORD is `cd`, so
@@ -12065,13 +12229,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; surecwd = sw_sstack[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
+                sw_sstack[sw_depth] = surecwd
                 sub(/^\([ \t]*/, "", seg)
             }
             if (!testseg[i] && sw_depth > 0) {
@@ -12163,6 +12328,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
             if (!testseg[i] && toks[1] == "popd") {
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                # A pushd bash could not run pushed nothing (#17103), so the
+                # certain cwd pops only what it really pushed.
+                if (pd_sdepth > 0) { surecwd = pd_sure[pd_sdepth]; pd_sdepth-- }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -12174,7 +12342,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
-                emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                emit_redirs_both()   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
@@ -12285,6 +12453,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         curcwd = cdarg
                     } else if (curcwd != "" && curcwd != UNK) {
                         curcwd = curcwd "/" cdarg
+                    }
+                    # The certain cwd (#17103): applied only when bash can
+                    # enter the directory, so a failed cd leaves it in place.
+                    _sprev = surecwd
+                    if (sure_cd(cdarg, cdclass) == 1 && toks[1] == "pushd") {
+                        pd_sdepth++; pd_sure[pd_sdepth] = _sprev
                     }
                 }
                 continue
@@ -12436,7 +12610,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                         continue
                     }
-                    print curcwd SEP resolve_var_q(toks[j])
+                    emit_target(resolve_var_q(toks[j]))
                 }
             } else if (toks[1] == "sed") {
                 has_i = 0
@@ -12530,7 +12704,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 # suffix token (sed_skip == 2 -> 1) is left to skip.
                 if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
                 if (has_i && nf > sed_skip) {
-                    for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
+                    for (j = sed_skip + 1; j <= nf; j++) emit_target(resolve_var_q(nfargs[j]))
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
                 nf = 0
@@ -12607,7 +12781,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     nf++
                     nfargs[nf] = toks[j]
                 }
-                if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+                if (nf >= 2) emit_target(resolve_var_q(nfargs[nf]))
             } else if (toks[1] == "mkdir") {
                 # `mkdir` (with or without `-p`, and other common flags such
                 # as `-m`) is a write idiom -- it creates a directory -- but
@@ -12653,7 +12827,9 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                         }
                         continue
                     }
-                    print curcwd SEP resolve_var_q(toks[j])
+                    _mt = resolve_var_q(toks[j])
+                    wt_note_mkdir(_mt)   # #17103: enterable for a later cd in this command
+                    emit_target(_mt)
                 }
             }
 
@@ -12666,7 +12842,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # can never match as an operator; the actual target text is still
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
             # confirmed.
-            emit_redirs(curcwd)
+            emit_redirs_both()
         }
     }'
 }

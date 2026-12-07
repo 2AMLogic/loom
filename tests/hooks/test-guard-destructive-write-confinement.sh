@@ -1209,6 +1209,11 @@ cp \"\$WORKTREE_ABS/src/a.sh\" \"\$WORKTREE_ABS/src/b.sh\"" "$WT_REPO"
 # and no command substitution at all.
 LOOM_ISSUE7294_OUTSIDE=$(mktemp -d)
 LOOM_ISSUE7294_OUTSIDE=$(cd "$LOOM_ISSUE7294_OUTSIDE" && pwd -P)
+# The cd below has to be enterable (#17103: a cd into a directory bash cannot
+# enter is not applied, so a relative write after it is judged against the cwd
+# the shell really keeps). Before, this row allowed only because $TMP/repo did
+# not exist and the scan judged the write against that missing directory.
+mkdir -p "$LOOM_ISSUE7294_OUTSIDE/repo"
 
 # The issue's own exact repro shape: a literal (non-mktemp) same-command
 # assignment, `cd` into a subdirectory of it, then a bare RELATIVE write --
@@ -1778,6 +1783,9 @@ EOF" "$WT_REPO"
 # `cd ~ && write relative` that expands correctly lands OUTSIDE the checkout ->
 # allow; the pre-#5315 literal-`~` join kept it under WT_REPO -> deny. The
 # allow/deny flip is what proves the expansion actually happened.
+# The expanded directories are created (#17103): the scan now follows a cd
+# only into a directory bash can enter, so each cd here has to be one that runs.
+mkdir -p "$HOME_FIXTURE_OUTSIDE/sub" "$HOME_FIXTURE_OUTSIDE/GitHub/loom/.loom"
 assert_allow_env "write-confinement (#5315): 'cd ~ && > relative' expands ~ to \$HOME, landing outside the checkout allows" \
     "HOME=$HOME_FIXTURE_OUTSIDE" \
     "cd ~ && echo x > f.sh" "$WT_REPO"
@@ -2621,7 +2629,10 @@ rm -rf "$WT5674_REPO"
 # --- #12082: a `cd` inside a subshell / brace group / pushd must be tracked, so
 # a RELATIVE write after it that lands outside the repo is not denied as a
 # main-checkout write. cwd is the main checkout throughout.
+# The directory is CREATED (#17103): the scan now follows a cd only into a
+# directory bash can enter, and these rows are about a cd that runs.
 OUT12082="/tmp/loom-test-$$-12082"
+mkdir -p "$OUT12082"
 assert_allow "write-confinement (#12082): absolute out-of-repo target at main-checkout cwd allows" \
     "echo x > $OUT12082/a.txt" "$WT_REPO"
 assert_allow "write-confinement (#12082): ( cd /tmp/x && echo > rel ) subshell allows" \
@@ -2642,6 +2653,7 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
     "pushd $OUT12082 >/dev/null; popd >/dev/null; echo x > b.txt" "$WT_REPO"
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
+rm -rf "$OUT12082"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
@@ -2653,14 +2665,19 @@ assert_deny "write-confinement (#12082 control): main-checkout target still deni
 # such as `foo..bar` are valid in a bound basename, whereas the separate suffix
 # check rejects `/` and consecutive dots `..` anywhere), and the command contains
 # no `ln` word.
-assert_allow "write-confinement (#12285): for-loop var write under cd /tmp/probe -> allow" \
-    'cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done' "$WT_REPO"
+# The cwd of the allow rows is CREATED (#17103): the scan follows a cd only
+# into a directory bash can enter, so `cd <dir>` here has to be a cd that runs.
+PROBE12285="/tmp/loom-test-$$-12285-probe"
+mkdir -p "$PROBE12285"
+assert_allow "write-confinement (#12285): for-loop var write under cd /tmp/<dir> -> allow" \
+    "cd $PROBE12285 && for name in a b; do echo x > \"\$name.gds\"; done" "$WT_REPO"
 assert_allow "write-confinement (#12285): \${name} form -> allow" \
-    'cd /tmp/probe && for name in a b; do echo x > "${name}.gds"; done' "$WT_REPO"
+    "cd $PROBE12285 && for name in a b; do echo x > \"\${name}.gds\"; done" "$WT_REPO"
 assert_allow "write-confinement (#12285): literal name=a assignment -> allow" \
-    'cd /tmp/probe && name=a && echo x > "$name.gds"' "$WT_REPO"
+    "cd $PROBE12285 && name=a && echo x > \"\$name.gds\"" "$WT_REPO"
 assert_allow "write-confinement (#12285): unquoted target -> allow" \
-    'cd /tmp/probe && for name in a b; do echo x > $name.gds; done' "$WT_REPO"
+    "cd $PROBE12285 && for name in a b; do echo x > \$name.gds; done" "$WT_REPO"
+rm -rf "$PROBE12285"
 assert_deny "write-confinement (#12285 control): absolute loop value stays denied" \
     "cd /tmp/probe && for n in $WT_REPO/x; do echo x > \"\$n.gds\"; done" "$WT_REPO"
 # #13773: absolute loop value resolving OUTSIDE the checkout, used as a write target
@@ -3041,6 +3058,109 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
     "echo hi &> &1" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+
+# --- #17103: a `cd` into a directory bash cannot enter -----------------------
+# bash answers `cd: No such file or directory` and keeps the cwd where it was.
+# The write-confinement scan applied the cd regardless: it judged the next
+# relative write against a directory the shell never entered, so from the main
+# checkout `cd /nonexistent-dir; echo pwned > README.md` was judged an
+# out-of-tree write (ALLOW) while the write landed in the checkout -- exactly
+# where the control `echo pwned > README.md` denies.
+#
+# The scan now tracks the directory the shell is CERTAIN to stand in: a cd or
+# pushd into a literal directory that is not enterable is not applied. Every
+# write target is judged against that cwd first and, once the two cwds have
+# diverged, against the always-applied tracking as well, so a directory that
+# is created before the cd runs is still covered (a deny from either wins).
+# P is the main checkout of the linked fixture, W its managed worktree.
+_P17103="$WT_REPO_LINKED"
+_W17103="$WT_LINKED_DIR"
+_NX17103="/nonexistent-dir-17103-does-not-exist"
+
+# 1. From the main checkout: the reported shapes deny with the real target
+#    named -- the same deny as the control.
+assert_deny "write-confinement (#17103 control): CWD=main checkout, relative echo > write denies" \
+    "echo pwned > README.md" "$_P17103"
+assert_deny_reason_matches "write-confinement (#17103): CWD=main checkout, 'cd /nonexistent; echo pwned > README.md' denies, naming the real target" \
+    "cd $_NX17103; echo pwned > README.md" \
+    "write to '$_P17103/README\.md' resolves to the main repository checkout" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, the '||' twin denies (the failed cd is what makes the write run)" \
+    "cd $_NX17103 || echo pwned > README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, the '&&' twin fails closed (the scan models no short-circuit)" \
+    "cd $_NX17103 && echo pwned > README.md" "$_P17103"
+
+# 2. Every write idiom the scan recognizes, not only `>` redirection.
+assert_deny "write-confinement (#17103): CWD=main checkout, cp destination after a failed cd denies" \
+    "cd $_NX17103; cp /tmp/a.sh README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, tee after a failed cd denies" \
+    "cd $_NX17103; echo x | tee README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, sed -i after a failed cd denies" \
+    "cd $_NX17103; sed -i 's/a/b/' README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, mkdir after a failed cd denies" \
+    "cd $_NX17103; mkdir -p newdir" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, append after a failed cd denies" \
+    "cd $_NX17103; echo x >> README.md" "$_P17103"
+
+# 3. pushd fails the same way and pushes nothing, so a later popd has nothing
+#    of this command to pop: the cwd never leaves the checkout.
+assert_deny "write-confinement (#17103): CWD=main checkout, pushd into a missing directory denies" \
+    "pushd $_NX17103; echo pwned > README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, a failed pushd pushes nothing, so popd leaves the checkout cwd" \
+    "pushd $_NX17103 >/dev/null; popd >/dev/null; echo pwned > README.md" "$_P17103"
+
+# 4. Groups (#12082) track the certain cwd the same way.
+assert_deny "write-confinement (#17103): CWD=main checkout, a failed cd inside a subshell denies" \
+    "(cd $_NX17103; echo pwned > README.md)" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, a failed cd inside a brace group denies" \
+    "{ cd $_NX17103; echo pwned > README.md; }" "$_P17103"
+
+# 5. Spellings of the missing directory: relative, quoted, via a same-command
+#    variable, a second relative cd (it resolves against the checkout, not
+#    against the directory the first cd named), and a path under the checkout.
+assert_deny "write-confinement (#17103): CWD=main checkout, a RELATIVE cd into a missing directory denies" \
+    "cd nosuchdir-17103; echo pwned > README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, a second relative cd after a failed one denies" \
+    "cd $_NX17103; cd ../nonexistent-dir-17103-b; echo pwned > README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, a QUOTED missing directory denies" \
+    "cd \"$_NX17103\"; echo pwned > README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, a missing directory named by a same-command variable denies" \
+    "D=$_NX17103; cd \"\$D\"; echo pwned > README.md" "$_P17103"
+assert_deny "write-confinement (#17103): CWD=main checkout, a missing directory UNDER the checkout denies" \
+    "cd $_P17103/nonexistent-sub-17103/x; echo pwned > README.md" "$_P17103"
+# The redirection on the failed cd itself opens in the incoming cwd.
+assert_deny "write-confinement (#17103): CWD=main checkout, a redirection on the failed cd itself denies" \
+    "cd $_NX17103 > README.md" "$_P17103"
+
+# 6. From the worktree the same cd fails and leaves the shell in the
+#    worktree, so a relative write there is exactly where a builder writes.
+assert_allow "write-confinement (#17103): CWD=linked worktree, a relative write after a failed cd lands in the worktree -> allows" \
+    "cd $_NX17103; echo ok > src/f.txt" "$_W17103"
+assert_allow "write-confinement (#17103): CWD=linked worktree, the '&&' twin allows" \
+    "cd $_NX17103 && echo ok > src/f.txt" "$_W17103"
+assert_deny "write-confinement (#17103 control): CWD=linked worktree, an absolute main-checkout target after a failed cd denies" \
+    "cd $_NX17103; echo pwned > $_P17103/README.md" "$_W17103"
+# `..` from the worktree is its parent under the checkout. The old scan
+# judged this against /nonexistent-dir/.., i.e. /, and allowed it.
+assert_deny "write-confinement (#17103): CWD=linked worktree, '..' after a failed cd resolves against the worktree -> denies" \
+    "cd $_NX17103; echo pwned > ../README.md" "$_W17103"
+# A missing directory under the checkout may be created before the cd runs,
+# so its always-applied line is still judged.
+assert_deny "write-confinement (#17103): CWD=linked worktree, a missing directory UNDER the checkout still denies" \
+    "cd $_P17103/nonexistent-sub-17103/x; echo pwned > README.md" "$_W17103"
+
+# 7. Controls: a cd bash CAN run is applied exactly as before.
+assert_allow "write-confinement (#17103 control): CWD=main checkout, cd into the managed worktree && relative write allows" \
+    "cd $_W17103 && echo pwned > README.md" "$_P17103"
+assert_allow "write-confinement (#17103 control): CWD=main checkout, cd /tmp && relative write allows" \
+    "cd /tmp && echo pwned > README.md" "$_P17103"
+# A later cd that runs is followed from the real cwd.
+assert_allow "write-confinement (#17103): CWD=main checkout, a later cd that runs is followed from the checkout, not from the missing directory" \
+    "cd $_NX17103; cd ..; echo x > loom-test-$$-17103-parent.txt" "$_P17103"
+# A directory this command's mkdir creates counts as enterable (#13608).
+assert_allow "write-confinement (#17103): CWD=main checkout, 'mkdir -p <dir> && cd <dir> && relative write' allows" \
+    "mkdir -p /tmp/loom-test-$$-17103-mk && cd /tmp/loom-test-$$-17103-mk && echo x > f.txt" "$_P17103"
+assert_allow "write-confinement (#17103): CWD=main checkout, a relative 'mkdir -p out && cd out && write' allows" \
+    "cd $_W17103 && mkdir -p out-17103 && cd out-17103 && echo x > f.txt" "$_P17103"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
