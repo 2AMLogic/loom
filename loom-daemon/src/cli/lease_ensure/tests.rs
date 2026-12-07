@@ -1297,6 +1297,29 @@ fn agy_ancestor_resolution_parses_ps_and_proc_stat_and_walks_bounded_hops() {
         })
     );
 
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"agy\0--dangerously-skip-permissions\0"),
+        Some("agy".to_string())
+    );
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"bash\0/tmp/agy-sim/agy\0/tmp/agy-sim/child.pid\0"),
+        Some("agy".to_string()),
+        "#!/usr/bin/env bash agy wrapper on Linux must resolve as agy"
+    );
+    assert_eq!(
+        session::parse_proc_cmdline_agy(
+            b"/usr/bin/node\0--no-warnings\0/opt/bin/antigravity-cli\0"
+        ),
+        Some("agy".to_string()),
+        "#!/usr/bin/env node antigravity-cli wrapper must resolve as agy"
+    );
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"/bin/zsh\0-c\0/tmp/agy-sim/agy\0"),
+        None,
+        "shell -c command strings must never be mistaken for an agy host process"
+    );
+    assert_eq!(session::parse_proc_cmdline_agy(b"bash\0.loom/scripts/worktree.sh\042\0"), None);
+
     let tree = |pid: u32| -> Option<ProcInfo> {
         match pid {
             900 => Some(ProcInfo {

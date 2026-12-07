@@ -33,6 +33,54 @@ pub(crate) fn is_agy_comm(comm: &str) -> bool {
     matches!(base.to_ascii_lowercase().as_str(), "agy" | "antigravity" | "antigravity-cli")
 }
 
+/// Whether `comm` is a shell/script runtime whose first non-flag argv token
+/// (when not `-c`/`-e`/`--eval`) names the executed script path (e.g. a
+/// `#!/usr/bin/env bash` or `#!/usr/bin/env node` `agy` launcher on Linux,
+/// where `/proc/<pid>/stat` records the interpreter name instead of `agy`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_interpreter_comm(comm: &str) -> bool {
+    let base = comm
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(comm)
+        .trim_start_matches('-');
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "node" | "nodejs" | "python" | "python3"
+    )
+}
+
+/// Inspect a Linux `/proc/<pid>/cmdline` NUL-delimited byte slice and return
+/// `Some("agy")` when `argv[0]` names `agy` (e.g. `exec -a agy ...`) or when
+/// `argv[0]` is a script interpreter executing an `agy` script path (stopping
+/// before `-c`/`-e`/`--eval` so command strings are never mistaken for scripts).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_cmdline_agy(cmdline: &[u8]) -> Option<String> {
+    let tokens: Vec<String> = cmdline
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let first = tokens.first()?;
+    if is_agy_comm(first) {
+        return Some("agy".to_string());
+    }
+    if !is_interpreter_comm(first) {
+        return None;
+    }
+    for arg in &tokens[1..] {
+        if matches!(arg.as_str(), "-c" | "-e" | "--eval" | "--") {
+            return None;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return is_agy_comm(arg).then(|| "agy".to_string());
+    }
+    None
+}
+
 /// Parse `ps -o ppid=,comm= -p <pid>` stdout into [`ProcInfo`]. Pure.
 pub(crate) fn parse_ps_ppid_comm(raw: &str) -> Option<ProcInfo> {
     let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
@@ -65,10 +113,19 @@ pub(crate) fn parse_proc_stat_ppid_comm(stat: &str) -> Option<ProcInfo> {
 fn proc_linux_info(pid: u32) -> Option<ProcInfo> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut info = parse_proc_stat_ppid_comm(&stat)?;
-    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-        if let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) {
-            if is_agy_comm(&name) {
-                info.comm = name;
+    if !is_agy_comm(&info.comm) {
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if is_agy_comm(&name) {
+                    info.comm = name;
+                }
+            }
+        }
+    }
+    if !is_agy_comm(&info.comm) {
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if let Some(agy) = parse_proc_cmdline_agy(&cmdline) {
+                info.comm = agy;
             }
         }
     }
