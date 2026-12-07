@@ -3063,22 +3063,48 @@ migration_source_complete() {
     [[ "$found" == 1 ]]
 }
 
+# Print every absolute directory Git may run hooks from for a checkout: the
+# one its commands resolve from the checkout root, plus, for a relative
+# core.hooksPath, the same value resolved from the Git directories that
+# receive hooks (pre-receive and friends) run in.
+migration_hooks_paths() {
+    local root="$1" configured gitdir commondir
+    git -C "$root" rev-parse --path-format=absolute --git-path hooks || return 1
+    configured="$(git -C "$root" config --get core.hooksPath 2>/dev/null)" || return 0
+    [[ -n "$configured" && "$configured" != /* && "$configured" != "~"* ]] || return 0
+    gitdir="$(git -C "$root" rev-parse --absolute-git-dir)" || return 1
+    commondir="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)" || return 1
+    printf '%s\n' "$gitdir/$configured"
+    [[ "$commondir" == "$gitdir" ]] || printf '%s\n' "$commondir/$configured"
+}
+
 # Find repo-owned layout that won't be moved with the regular files. A staged
 # resync must also preserve helpers present only in a checkout receiving it.
 migration_layout_hold() {
-    local dir="$1" inventory="$2" root path name reason hooks_path legacy="$WRITE_ROOT/.loom/$1"
+    local dir="$1" inventory="$2" root other path name reason hooks_path hooks_paths legacy="$WRITE_ROOT/.loom/$1"
     shift 2
-    for root in "$@"; do
-        if [[ "$dir" == hooks ]]; then
-            if ! hooks_path="$(git -C "$root" rev-parse --path-format=absolute --git-path hooks)"; then
+    if [[ "$dir" == hooks ]]; then
+        # Every effective hooks directory of every checkout is compared with the
+        # legacy directory of every checkout: a worktree-specific setting can
+        # name another checkout's .loom/hooks, and Git runs receive hooks from
+        # the Git directory, so a relative core.hooksPath resolves there too.
+        for root in "$@"; do
+            if ! hooks_paths="$(migration_hooks_paths "$root")"; then
                 printf 'could not resolve the Git hooks directory in %s' "$root"
                 return
             fi
-            if [[ "$hooks_path" -ef "$root/.loom/hooks" ]]; then
-                printf 'Git uses .loom/hooks as its hooks directory in %s' "$root"
-                return
-            fi
-        fi
+            while IFS= read -r hooks_path; do
+                [[ -n "$hooks_path" ]] || continue
+                for other in "$@"; do
+                    if [[ "$hooks_path" -ef "$other/.loom/hooks" ]]; then
+                        printf 'Git uses .loom/hooks as its hooks directory in %s' "$other"
+                        return
+                    fi
+                done
+            done <<<"$hooks_paths"
+        done
+    fi
+    for root in "$@"; do
         while IFS= read -r -d '' path; do
             name="${path##*/}"
             if [[ -L "$path" ]]; then

@@ -870,6 +870,53 @@ for mode in in-place output; do
     fi
 done
 
+echo "Test group 25: receive hooks and hooks shared between worktrees survive resync"
+# A relative core.hooksPath resolves from the Git directory for receive hooks.
+REPO="$(make_fixture)"
+printf '#!/bin/sh\n. "$(dirname "$0")/helper.sh"\n' > "$REPO/.loom/hooks/pre-receive"
+printf 'echo pre-receive-ran >&2\n' > "$REPO/.loom/hooks/helper.sh"
+chmod +x "$REPO/.loom/hooks/pre-receive"
+git -C "$REPO" add .loom/hooks
+git -C "$REPO" commit -qm 'Install a receive hook with a helper'
+git -C "$REPO" config receive.denyCurrentBranch updateInstead
+git -C "$REPO" config core.hooksPath ../.loom/hooks
+clone="$WORKDIR/receive-clone"
+rm -rf "$clone"
+git clone -q "$REPO" "$clone"
+push_out() {
+    git -C "$clone" commit -q --allow-empty -m "push $1" &&
+        git -C "$clone" push -q origin HEAD:refs/heads/receive-"$1" 2>&1
+}
+if [[ "$(push_out before)" == *pre-receive-ran* ]] && run_resync "$REPO" >/dev/null &&
+   [[ "$(push_out after)" == *pre-receive-ran* ]]; then
+    pass "in-place: a relative core.hooksPath keeps its receive hook and helper"
+else
+    fail "in-place: the receive hook stopped running after resync"
+fi
+
+# One checkout's worktree-specific hooks path names another checkout's directory.
+REPO="$(make_fixture)"
+printf '#!/bin/sh\n. "$(dirname "$0")/helper.sh"\n' > "$REPO/.loom/hooks/post-commit"
+printf 'echo post-commit-ran\n' > "$REPO/.loom/hooks/helper.sh"
+chmod +x "$REPO/.loom/hooks/post-commit"
+git -C "$REPO" add .loom/hooks
+git -C "$REPO" commit -qm 'Install a Git hook with a sibling helper'
+linked="$WORKDIR/shared-hook-linked"
+rm -rf "$linked" "$WORKDIR/shared-hook-stage"
+git -C "$REPO" worktree add -qb shared-hook-test "$linked"
+git -C "$REPO" config extensions.worktreeConfig true
+git -C "$REPO" config --worktree core.hooksPath "$linked/.loom/hooks"
+if [[ "$(git -C "$REPO" hook run post-commit 2>&1)" == post-commit-ran ]] &&
+   (cd "$linked" && bash "$SCRIPT" --output "$WORKDIR/shared-hook-stage") >/dev/null &&
+   git -C "$WORKDIR/shared-hook-stage" add -A &&
+   git -C "$WORKDIR/shared-hook-stage" commit -qm 'Apply staged resync' &&
+   git -C "$linked" merge --ff-only "$(git -C "$WORKDIR/shared-hook-stage" rev-parse HEAD)" >/dev/null &&
+   [[ "$(git -C "$REPO" hook run post-commit 2>&1)" == post-commit-ran ]]; then
+    pass "staged: a hooks directory named by another checkout keeps its files"
+else
+    fail "staged: the hook shared between worktrees stopped running"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"
