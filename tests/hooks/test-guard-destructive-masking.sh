@@ -909,6 +909,83 @@ assert_deny "#6394 case 4: real 'aws s3 rb' invocation with a trailing same-line
 assert_deny "#6394 case 5: '#'-looking line still inside an open quote from a prior line still denies" \
     "$(printf 'echo "line one\n# aws s3 rb looks like a comment but is quoted data\nline three"')"
 
+# 5b-5l. #16928: the same floor when the open span carries a backslash-ESCAPED
+#    quote. mask_catastrophic_comment_lines() used to end a `"…"` span at `\"`
+#    and a `$'…'` span at `\'` although bash keeps both open, so a `#`-led
+#    physical line that was still quoted DATA looked like a whole-line comment
+#    once the real closing quote was reached, and the pass dropped it together
+#    with whatever live text followed that quote. Every shape below runs the
+#    command in real bash 5.2.21 (checked with `echo` in place of the command);
+#    cwd is the issue's own fixture, a `.loom-managed` worktree. Each printf
+#    renders a two-line command: `\n` is the newline that opens the `#`-led
+#    line, `\\` one backslash, and each %s one of the arguments after the
+#    format, in order (a single quote, $_6394_SQ, or the phrase).
+WT6394_REPO=$(make_wt_repo_linked)
+WT6394_DIR="$WT6394_REPO/.loom/worktrees/issue-1"
+_6394_SQ="'"
+
+# The escaped double quote: the span stays open across the newline, the
+# `#x` is data and the command after the real closing quote is live.
+assert_deny_reason_matches "#6394 case 5b: an escaped double quote does not end a double-quoted span; a '#'-led line still inside it stays visible and denies" \
+    "$(printf 'echo "a\\" \n#x"; %s foo-bucket' "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+
+# The issue's three shapes: the escaped quote, a blank, then a line
+# continuation. 5c is plain `"…"`, 5d the locale-quoted `$"…"` form, 5e
+# ANSI-C `$'…'`, where `\'` is the escaped quote.
+assert_deny_reason_matches "#6394 case 5c: the issue's first shape (escaped double quote, blank, line continuation) denies" \
+    "$(printf 'echo "a\\" \\\n#x"; %s foo-bucket' "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+assert_deny_reason_matches "#6394 case 5d: the issue's second shape, the same inside a locale-quoted \$\"…\" span, denies" \
+    "$(printf 'echo $"a\\" \\\n#x"; %s foo-bucket' "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+assert_deny_reason_matches "#6394 case 5e: the issue's third shape (escaped quote, blank, line continuation inside \$'…') denies" \
+    "$(printf 'echo $%sa\\%s \\\n#x%s; %s foo-bucket' "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+
+# Control from the issue: no escaped quote, so the continuation sits inside a
+# span that was open all along -- unchanged behaviour, it must keep denying.
+assert_deny "#6394 case 5f (control): a line continuation inside a still-open double-quoted span keeps denying" \
+    "$(printf 'echo "a\\\n#x"; %s foo-bucket' "$_S3RB")" "$WT6394_DIR"
+
+# A PLAIN single-quoted span gives a backslash no meaning in bash, so here the
+# span really does end at `\'` and the `#`-led line is a real comment.
+# Modelling the escape there would keep the span open and deny this: the pass
+# must treat `'…'` as it always did. (`true` rather than `echo`: with `echo`
+# another masking pass already covers the line, so the row could not tell
+# the two readings apart.)
+assert_allow "#6394 case 5g: a backslash means nothing inside a PLAIN single-quoted span, so the '#'-led line is a real comment and allows" \
+    "$(printf 'true %sa\\%s \n#x%s; %s foo-bucket' "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_S3RB")" "$WT6394_DIR"
+
+# `$'` opens an ANSI-C span only when that `$` starts an expansion of its own.
+# Where bash reads a PLAIN span instead, the pass must too, or it would again
+# end the span early (at the `\'`) and drop the live `#`-led line.
+assert_deny_reason_matches "#6394 case 5h: a backslash-escaped dollar opens a PLAIN span, not an ANSI-C one; the '#'-led line stays visible and denies" \
+    "$(printf 'echo \\$%sa\\%sb%s\n#x%s; %s foo-bucket' "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+assert_deny_reason_matches "#6394 case 5i: two dollars is the PID, so the quote after them opens a PLAIN span; the '#'-led line stays visible and denies" \
+    "$(printf 'echo $$%sa\\%sb%s\n#x%s; %s foo-bucket' "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+# ...and where bash DOES read an ANSI-C span, so must the pass.
+assert_deny_reason_matches "#6394 case 5j: the PID followed by \$' opens an ANSI-C span; the escaped quote keeps it open and the '#'-led line denies" \
+    "$(printf 'echo $$$%sa\\%s \\\n#x%s; %s foo-bucket' "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+assert_deny_reason_matches "#6394 case 5k: an escaped backslash leaves the next dollar unescaped, so \$' opens an ANSI-C span and the '#'-led line denies" \
+    "$(printf 'echo \\\\$%sa\\%s \\\n#x%s; %s foo-bucket' "$_6394_SQ" "$_6394_SQ" "$_6394_SQ" "$_S3RB")" \
+    "dangerous pattern: $_S3RB" "$WT6394_DIR"
+
+# The other direction of the same fix: once `\"` no longer ends the span
+# early, the real closing quote no longer REopens it, and a whole-line
+# comment on the next line is masked again as in case 2 -- it denied before.
+# The argument hangs on `:` (with `echo` the line was allowed before the fix
+# as well) and the phrase is a catastrophic-tier-only one: the ASK tier's
+# mask_comment() still opens a span at `\"` and would ask on an aws phrase
+# (that function is tracked separately, #16892).
+assert_allow "#6394 case 5l: a real whole-line comment after a double-quoted span that closed despite an escaped quote allows" \
+    "$(printf ': "a\\" b"\n# %s mentioned here only, single line comment' "$_DPRUNE")" "$WT6394_DIR"
+
+rm -rf "$WT6394_REPO"
+
 # 6. SAFETY FLOOR (AC2 heredoc-conservative): a '#'-prefixed line inside a
 #    heredoc body must stay visible to the scan and still deny — this pass
 #    fails closed (does nothing) for the WHOLE buffer whenever '<<' appears
