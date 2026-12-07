@@ -722,8 +722,10 @@ fn start_batch(
         // proved, refreshed and attached here, under this account's lease, so
         // the binds are in place before Docker exposes the objects
         // directories. A repository whose mirror cannot be established keeps
-        // a fully private clone (no bind, no alternate); the session is
-        // never refused for a mirror's sake.
+        // a fully private clone (no bind, no alternate) — unless the host
+        // still holds a store that repository was proved for once, which is
+        // bound as-is so a clone that already borrows keeps preparing
+        // (#17218); the session is never refused for a mirror's sake.
         mirrors_planned = configured.object_mirrors;
         config.mirror_binds = if configured.object_mirrors {
             let plan_started = std::time::Instant::now();
