@@ -5554,7 +5554,8 @@ dq_subst_span_text() {
 # detailed rationale). An unterminated quote just runs to the end of the
 # buffer in that quote state -- never crashes, never mis-indexes, and only
 # ever risks UNDER-stripping (leaving more text visible to the ASK/DDL tier
-# and the write-confinement scan), never over-stripping into a missed DENY.
+# and the write-confinement scan). Under-stripping is not harmless: a kept
+# quote-bearing comment caused the missed DENY of #17060 (see below).
 #
 # WORD START AFTER AN OPERATOR (#17060). bash begins a comment at any `#`
 # that starts a word, and a word also starts right after `;`, `|` and `&`:
@@ -5587,7 +5588,9 @@ dq_subst_span_text() {
 # paren depth of an unquoted `@(`, `?(`, `*(`, `+(` or `!(` and keeps the `#`
 # there. `!(` is tracked too: on the right of `[[ == ]]` it is pattern text
 # with extglob on or off, so `[[ $x == !(a|#b) ]] && cp ...` really copies.
-# Tracking only ever KEEPS text, so it cannot turn a deny into an allow.
+# Tracking only KEEPS text; against `main` that never turns a deny into an
+# allow. Each tracker reads one escape: a backslash-escaped `)`, `}` or `]`
+# is word data, not a closer, so `${x:-\}a|#b}` stays tracked (#17060 review).
 #
 # ARITHMETIC COMMAND `(( ... ))`. There `;`, `|` and `&` are arithmetic
 # operators, and a bad expression (`(( 1|#2 ))`) prints an error, returns
@@ -5595,7 +5598,8 @@ dq_subst_span_text() {
 # really copies. The walker tracks the paren depth of an unquoted `((` and
 # keeps the `#` there. The `$(( ))` expansion, the `let`/`declare -i`/`$[ ]`
 # shapes and subscripts are left alone: bash aborts at their error, so
-# nothing after them runs. Only the arithmetic `((` is tracked; a blanket
+# nothing after them runs (those shapes are deliberately left stripped: `let`,
+# `declare -i`, `$[ ]`, subscripts, `case` patterns, `$(( ))`). Only the arithmetic `((` is tracked; a blanket
 # "any open paren" rule would keep real comments (`( echo x ;# don't`), and
 # a kept comment is exactly the #17060 mechanism, so it is not free.
 #
@@ -5619,7 +5623,14 @@ _MASKCOMMENT_AWK='
 # It is escaped when an ODD run of backslashes precedes it; an even run is
 # itself escaped and leaves the operator real. Only those three predecessors
 # get that lookback; the whitespace ones keep their earlier behavior.
-function comment_starts(s, i, prev,   k, run) {
+# escaped(s, i) -- is the byte at s[i] made literal by a backslash? An ODD run
+# of backslashes right before it escapes it; an even run is itself escaped.
+function escaped(s, i,   k, run) {
+    run = 0
+    for (k = i - 1; k >= 1 && substr(s, k, 1) == "\\"; k--) run++
+    return run % 2 == 1
+}
+function comment_starts(s, i, prev) {
     if (prev == "" || prev == "\n" || prev == " " || prev == "\t") return 1
     if (prev != ";" && prev != "|" && prev != "&") return 0
     # Inside an extglob pattern (@( ?( *( +( !() a ";" "|" "&" is literal data,
@@ -5633,9 +5644,7 @@ function comment_starts(s, i, prev,   k, run) {
     # conditional (its =~ regex operand) the same bytes are word data, so the
     # "#" after one is not a comment (#17060 review).
     if (BR > 0 || CB > 0) return 0
-    run = 0
-    for (k = i - 2; k >= 1 && substr(s, k, 1) == "\\"; k--) run++
-    return run % 2 == 0
+    return !escaped(s, i - 1)
 }
 function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
     SQ = sprintf("%c", 39)    # single quote
@@ -5661,21 +5670,21 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
             # Track an unquoted extglob pattern: "(" right after @ ? * + opens
             # one; nested "(" and the closing ")" keep the depth balanced.
             if (c == "(" && (XG > 0 || prev == "@" || prev == "?" || prev == "*" || prev == "+" || prev == "!")) XG++
-            else if (c == ")" && XG > 0) XG--
+            else if (c == ")" && XG > 0 && !escaped(s, i)) XG--
             # Track an unquoted arithmetic "((" (the second paren opens it,
             # counting both); nested parens and the closing "))" balance it.
             if (c == "(" && AR > 0) AR++
             else if (c == "(" && prev == "(" && XG == 0) AR = 2
-            else if (c == ")" && AR > 0) AR--
+            else if (c == ")" && AR > 0 && !escaped(s, i)) AR--
             # Track an unquoted ${ ... } (a "{" right after "$"; nested "{"
             # and the closing "}" balance it).
             if (c == "{" && (BR > 0 || prev == "$")) BR++
-            else if (c == "}" && BR > 0) BR--
+            else if (c == "}" && BR > 0 && !escaped(s, i)) BR--
             # Track an unquoted [[ ... ]]: "[[" at a word start opens it, a
             # "]]" at a word end (whitespace before it, so the "]]" of a
             # [[:class:]] never closes) ends it.
             if (c == "[" && prev == "[" && CB == 0 && index(" \t\n;|&(", substr(s, i - 2, 1)) + (i < 3) > 0) CB = 1
-            else if (c == "]" && prev == "]" && CB > 0 && index(" \t\n", substr(s, i - 2, 1)) > 0) CB = 0
+            else if (c == "]" && prev == "]" && CB > 0 && !escaped(s, i) && !escaped(s, i - 1) && index(" \t\n", substr(s, i - 2, 1)) > 0) CB = 0
             out = out c
             prev = c
             i++

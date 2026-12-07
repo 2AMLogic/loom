@@ -1070,10 +1070,30 @@ c17060_deny_names "write-confinement (#17060 review): [[ =~ b|#c ]] || tee -> de
 c17060_deny_names "write-confinement (#17060 review): [[ =~ b|#c ]] || echo > -> deny, not truncated" \
     "$(c17060 '[[ a =~ b|#c ]] || echo z > @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed \${ } still stripped, cp on next line -> deny" \
-    "$(c17060_two "echo ${x:-a} ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
+    "$(c17060_two "echo \${x:-a} ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 c17060_deny_names "write-confinement (#17060 review control): genuine ;# comment after a closed [[ ]] still stripped, cp on next line -> deny" \
     "$(c17060_two "[[ a == b ]] ;# $C17060_DONT" 'cp /tmp/a @MAIN@/b')"
 
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${x:-\}a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'echo ${x:-\}a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${x:-\}a|#b} ; tee -> deny, not truncated" \
+    "$(c17060 'echo ${x:-\}a|#b} ; tee @MAIN@/b < /dev/null')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${x:-\}a|#b} ; echo > -> deny, not truncated" \
+    "$(c17060 'echo ${x:-\}a|#b} ; echo z > @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${x:-\}a|#b} ; mkdir -> deny, not truncated" \
+    "$(c17060 'echo ${x:-\}a|#b} ; mkdir @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${v/\}/a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v/\}/a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${v/\}/a&#b} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v/\}/a&#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${v/\}/a;#b} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v/\}/a;#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${v#\}a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v#\}a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer \${v%\}a|#b} ; cp -> deny, not truncated" \
+    "$(c17060 'v=q; echo ${v%\}a|#b} ; cp /tmp/a @MAIN@/b')"
+c17060_deny_names "write-confinement (#17060 review): escaped closer (( 1 \)\)|#2 )) ; cp -> deny, not truncated" \
+    "$(c17060 '(( 1 \)\)|#2 )) ; cp /tmp/a @MAIN@/b')"
 rm -rf "$C17060_MAIN"
 
 echo ""
