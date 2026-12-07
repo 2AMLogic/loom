@@ -182,8 +182,9 @@ record, not to this table. `ask` stays rare: a headless run cannot answer it.
 
 ### 3. Hook contract to keep
 
-From `defaults/hooks/guard-destructive-generic.sh` (lines 72, 83–95, 241,
-252–253, 8851–8895) and `defaults/scripts/tests/test-guard-hook-schema.sh`:
+From `defaults/hooks/guard-destructive-generic.sh` (line numbers here are at
+`e40c00e3f` and drift; the `deny()`, `trap … ERR` and `_MASKER_FAILED`
+markers do not) and `defaults/scripts/tests/test-guard-hook-schema.sh`:
 
 - **Input**: one JSON object on stdin; the guard reads `.tool_input.command`
   and `.cwd` (and `.session_id`, as `guard-loom-workflow.sh` does for the
@@ -222,9 +223,17 @@ From `defaults/hooks/guard-destructive-generic.sh` (lines 72, 83–95, 241,
   caller records the verdict (§5).
 - **Entry point in Loom**: a `loom-daemon guard bash` subcommand that is
   dispatched **before** the tokio runtime starts, and that writes the
-  `guard.verdict` span. `loom-tools` (#12708) is not in the tree; the guard
-  does not wait for it. When it exists it links the same crate, so the host
-  binary can change without touching the guard.
+  `guard.verdict` span. `loom-tools` (#12708, landed under #12938) exists
+  today, but as a second `[[bin]]` of the `loom-daemon` crate
+  (`loom-daemon/src/bin/loom_tools.rs`), not as a separate crate. Its entry
+  point is a plain `fn main()` with no tokio runtime and no jemalloc reader, so
+  it has the property this section's latency analysis is built around. It is
+  a tools-only install (`scripts/install/provision-tools.sh`), whereas
+  `loom-daemon` is installed on every host, so `loom-daemon guard bash` stays
+  the entry point. The guard links the same crate from either binary, so the
+  host can change without touching the guard. Slice 3 should measure
+  `loom-tools` under the same harness before deciding whether the
+  `loom-guard` binary fallback below is needed on Loom hosts at all.
 - **Budget**: hook wall time, fresh process with stdin JSON included, p99
   **≤ 5 ms on a Linux fleet host**, over the parity corpus (#17181), measured
   the way the spike's `cold` mode does it. Parsing is not the constraint: 14 µs

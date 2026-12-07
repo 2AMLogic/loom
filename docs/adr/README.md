@@ -143,7 +143,7 @@ An Architecture Decision Record captures an important architectural decision mad
 
 - [ADR-0028: The Rust Destructive-Command Guard — Parser, Unresolved Constructs, Hook Contract, Host and Budget](0028-rust-destructive-guard.md)
   - **Status**: Proposed
-  - **Summary**: Slice 1 of #17177 (#17179). A measured spike over 3,076 commands (guard-suite commands plus the open `fix(guard)` repros) compares brush-parser, tree-sitter-bash, conch-parser and the existing `lex.rs`; records log-then-allow for unresolved constructs (superseding the epic's fail-closed wording), the PreToolUse hook contract to keep, the host (a pre-runtime `loom-daemon` subcommand, `loom-tools` not awaited) with a 5 ms p99 budget, and the verdict record
+  - **Summary**: Slice 1 of #17177 (#17179). A measured spike over 3,076 commands (guard-suite commands plus the open `fix(guard)` repros) compares brush-parser, tree-sitter-bash, conch-parser and the existing `lex.rs`; records log-then-allow for unresolved constructs (superseding the epic's fail-closed wording), the PreToolUse hook contract to keep, the host (a pre-runtime `loom-daemon` subcommand, `loom-tools` exists as a runtime-free sibling `[[bin]]` but is a tools-only install, so `loom-daemon` stays the host) with a 5 ms p99 budget, and the verdict record
   - **Key Decision**: brush-parser behind a one-file adapter: 3,064/3,076 agreement with `bash -n`, 280/282 probe facts right with no silent misparse, 14 µs p99, +421 KB stripped on loom-daemon; tree-sitter-bash rejected for unflagged misparses and 45 false rejections
 
 ## Creating a New ADR
