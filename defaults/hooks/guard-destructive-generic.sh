@@ -198,9 +198,27 @@ log_hook_error() {
 # One-liner to summarize fires by pattern (AC — full tooling is #3772):
 #   jq -r '.pattern' .loom/logs/guard-decisions.log | sort | uniq -c | sort -rn
 # =============================================================================
+
+# guard.verdict telemetry (epic #17177): every deny/ask, independent of the
+# decision-log toggle, becomes one `guard.verdict` span in the execution's trace
+# journal, written by `loom-daemon guards verdict` (loom-daemon/src/
+# guard_verdict.rs: verdict, rule family, stable rule id, a 12-hex hash of the
+# command; never the command itself, which goes on stdin, not argv). Skipped
+# with no spawn unless this session is inside a traced execution and the binary
+# resolves. Fire-and-forget: every failure is silent and the verdict, already
+# decided by the caller, never depends on it. Returns 0 unconditionally.
+guard_verdict_telemetry() {
+    [[ -n "${LOOM_TRACE_CONTEXT_FILE:-}" && -n "${LOOM_TRACEPARENT:-}" ]] || return 0
+    local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    { printf '%s' "$COMMAND" | "$bin" guards verdict --verdict "$1" --rule "$2" >/dev/null 2>&1; } 2>/dev/null || true
+    return 0
+}
+
 log_guard_decision() {
     # Args: <decision> <tier> <pattern-tag>. The command is read from the global
     # $COMMAND and redacted here. Returns 0 unconditionally.
+    guard_verdict_telemetry "$1" "${3:-$1}" || true
     decision_log_enabled || return 0
     local decision="$1" tier="$2" tag="${3:-$1}"
     local ts redacted line
