@@ -3492,6 +3492,15 @@ assert_allow "write-confinement (#17077 control): a process substitution '<(..)'
 assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
+# #16920 review: a case-pattern `)` must not close the enclosing subshell, and
+# a `[[` inside a filename glob must not look like a conditional opener.
+for _pat in 'yes)' 'yes|no)' '*)'; do
+    assert_allow "write-confinement (#16920): from the main-checkout cwd, ( cd WT && case .. in $_pat write ) lands in the worktree" \
+        "( cd $WT_LINKED_DIR && case yes in $_pat printf ok > result.txt ;; esac )" "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16920): a '[[' inside a filename glob does not stop subshell pairing" \
+    "( cd $WT_REPO_LINKED && printf '%s' build[[]1].log ); echo hi > result.txt" "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

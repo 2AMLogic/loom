@@ -3396,7 +3396,7 @@ BEGIN {
 # (a masked-away `>` can only DROP a write target, never invent a new deny).
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
+function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run, ncase, cpend, cdep, pc, w, k) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted/arith-context ">"/"<" (never a real char)
@@ -3470,7 +3470,10 @@ function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, ade
                 i += 2
                 continue
             }
-            if (c == "[" && i < n && C[i + 1] == "[") {
+            # `[[` opens a conditional only in command position and followed by
+            # whitespace; inside a filename glob (`build[[]1].log`) it is data and
+            # must not leave tdepth stuck open (it would stop paren pairing).
+            if (c == "[" && i + 2 <= n && C[i + 1] == "[" && (C[i + 2] == " " || C[i + 2] == "\t") && (i == 1 || index(" \t\n;&|({", C[i - 1]) > 0)) {
                 tdepth++
                 i += 2
                 continue
@@ -3489,7 +3492,22 @@ function mask_gt(s, paren_end,   parens, depth, n, i, c, mode, SQ, DQ, MASK, ade
             # Pair shell parentheses during the quote-aware walk. The write
             # scanner uses only pairs whose opener it recognized as a group.
             if (!btick && !adepth && !tdepth) {
+                # Track `case ... in ... esac` so a pattern delimiter `)` (one
+                # with no `(` opened since the `in`) is not paired with an
+                # enclosing subshell `(` -- else the subshell ends at the
+                # pattern and its cd is restored too early.
+                if (c ~ /[a-z]/ && (i == 1 || index(" \t\n;&|({)", C[i - 1]) > 0)) {
+                    w = ""
+                    for (k = i; k <= n && C[k] ~ /[a-z]/; k++) w = w C[k]
+                    pc = (k <= n ? C[k] : " ")
+                    if (pc == " " || pc == "\t" || pc == "\n" || pc == ";" || k > n) {
+                        if (w == "case") { ncase++; cpend[ncase] = 1 }
+                        else if (w == "in" && ncase > 0 && cpend[ncase]) { cpend[ncase] = 0; cdep[ncase] = depth }
+                        else if (w == "esac" && ncase > 0 && !cpend[ncase]) ncase--
+                    }
+                }
                 if (c == "(") parens[++depth] = i
+                else if (c == ")" && ncase > 0 && !cpend[ncase] && depth == cdep[ncase]) { }
                 else if (c == ")" && depth > 0) paren_end[parens[depth--]] = i
             }
             i++
