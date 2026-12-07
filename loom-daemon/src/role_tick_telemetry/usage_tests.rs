@@ -15,6 +15,7 @@ fn rows() -> Vec<ModelUsageTotals> {
         cache_write_5m: n,
         cache_write_1h: n,
         output: n * 2,
+        ..ModelUsageTotals::default()
     };
     vec![row("claude-opus-5", 100), row("claude-haiku-4-5", 7)]
 }

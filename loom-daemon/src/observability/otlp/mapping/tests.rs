@@ -101,6 +101,7 @@ fn sweep_completed_envelope_with_tokens_by_model() -> TelemetryEnvelope {
                     cache_write_5m: 500,
                     cache_write_1h: 1_500,
                     output: 6_120,
+                    ..Default::default()
                 },
             ]),
         }),
@@ -1181,6 +1182,7 @@ fn a_steps_role_tick_outcome_carries_its_item_and_token_totals() {
         cache_write_5m: w5,
         cache_write_1h: w1,
         output: o,
+        ..Default::default()
     };
     let mut step = role_tick_outcome_envelope(crate::telemetry::RoleTickResult::Success, None);
     if let TelemetryRecord::RoleTickOutcome(r) = &mut step.record {

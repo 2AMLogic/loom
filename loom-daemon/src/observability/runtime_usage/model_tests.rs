@@ -19,6 +19,7 @@ fn model(name: &str, input: i64, output: i64, read: i64, w5: i64, w1: i64) -> Mo
         cache_write_5m: w5,
         cache_write_1h: w1,
         output,
+        ..ModelUsageTotals::default()
     }
 }
 

@@ -530,6 +530,10 @@ pub use super::transcript_usage::UNATTRIBUTED_MODEL;
 /// no-op for that call site and lets the telemetry schema
 /// (`crate::telemetry::SweepOutcomeRecord`/`SweepCompletedRecord`) reuse
 /// this type directly instead of inventing a parallel wire shape.
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsageTotals {
     pub model: String,
@@ -540,6 +544,15 @@ pub struct ModelUsageTotals {
     pub cache_write_5m: i64,
     pub cache_write_1h: i64,
     pub output: i64,
+    /// Number of deduplicated model turns folded into this row (0 = unmeasured).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub turn_count: u64,
+    /// Cache-read tokens on the session's first observed turn for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_cache_read: Option<i64>,
+    /// Cache-write tokens (5m + 1h) on the session's first observed turn for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_cache_write: Option<i64>,
 }
 
 // --------------------------------------------------------------------------

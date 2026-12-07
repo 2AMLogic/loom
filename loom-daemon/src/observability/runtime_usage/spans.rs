@@ -61,6 +61,13 @@ pub fn per_model(rows: &[ModelUsageTotals]) -> Vec<ModelUsageTotals> {
         entry.cache_read = entry.cache_read.saturating_add(row.cache_read);
         entry.cache_write_5m = entry.cache_write_5m.saturating_add(row.cache_write_5m);
         entry.cache_write_1h = entry.cache_write_1h.saturating_add(row.cache_write_1h);
+        entry.turn_count = entry.turn_count.saturating_add(row.turn_count);
+        if entry.first_turn_cache_read.is_none() {
+            entry.first_turn_cache_read = row.first_turn_cache_read;
+        }
+        if entry.first_turn_cache_write.is_none() {
+            entry.first_turn_cache_write = row.first_turn_cache_write;
+        }
     }
     by_model.into_values().collect()
 }
@@ -128,6 +135,23 @@ pub fn model_usage_spans(
                 for key in CACHE_WRITE_KEYS {
                     attributes.remove(key);
                 }
+            } else if row.cache_write_5m > 0 || row.cache_write_1h > 0 {
+                let ttl = match (row.cache_write_5m > 0, row.cache_write_1h > 0) {
+                    (true, false) => "5m",
+                    (false, true) => "1h",
+                    (true, true) => "mixed",
+                    (false, false) => unreachable!(),
+                };
+                attributes.insert("loom.usage.prompt_cache_ttl".into(), ttl.into());
+            }
+            if row.turn_count > 0 {
+                attributes.insert("loom.usage.turn_count".into(), row.turn_count.to_string());
+            }
+            if let Some(read) = row.first_turn_cache_read {
+                attributes.insert("loom.tokens.first_turn_cache_read".into(), read.to_string());
+            }
+            if let Some(write) = row.first_turn_cache_write {
+                attributes.insert("loom.tokens.first_turn_cache_write".into(), write.to_string());
             }
             attributes.extend(pricing.attributes(row));
             attributes.insert("loom.model".into(), row.model.clone());

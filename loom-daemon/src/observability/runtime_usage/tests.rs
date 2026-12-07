@@ -27,6 +27,7 @@ fn row(input: i64, output: i64, read: i64, w5: i64, w1: i64) -> ModelUsageTotals
         cache_write_5m: w5,
         cache_write_1h: w1,
         output,
+        ..ModelUsageTotals::default()
     }
 }
 
@@ -1027,5 +1028,71 @@ fn an_agy_run_with_no_reason_of_its_own_is_marked_rather_than_silent() {
         } else {
             assert!(missing.is_empty(), "the default is per-runtime: {runtime} stays as it was");
         }
+    }
+}
+
+#[test]
+fn turn_level_cache_metrics_ttl_and_affinity_hit_export_on_usage_span() {
+    use crate::script_helpers::transcript_usage::UsageFold;
+
+    let mut fold = UsageFold::default();
+    fold.add_text(concat!(
+        r#"{"timestamp":"2026-12-07T00:00:01Z","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":50,"cache_read_input_tokens":40000,"cache_creation":{"ephemeral_5m_input_tokens":5000,"ephemeral_1h_input_tokens":0}}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-07T00:00:10Z","message":{"id":"m2","model":"claude-opus-5","usage":{"input_tokens":20,"output_tokens":80,"cache_read_input_tokens":45000,"cache_creation":{"ephemeral_5m_input_tokens":12000,"ephemeral_1h_input_tokens":0}}}}"#,
+        "\n",
+    ));
+    let rows = fold.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].turn_count, 2);
+    assert_eq!(rows[0].first_turn_cache_read, Some(40_000));
+    assert_eq!(rows[0].first_turn_cache_write, Some(5_000));
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exec = "step-judge-99-1700000000";
+    let store = TraceStore::new(root);
+    let saved = store.load_or_create(root, exec).unwrap();
+    let journal = Journal::for_context(&store.path(root, exec));
+    let t0 = Utc::now() - Duration::minutes(2);
+    let run = journal
+        .start(
+            saved.context.child(),
+            Some(&saved.context),
+            SpanName::RuntimeRun,
+            t0,
+            TraceAttributes::from([
+                ("loom.runtime".into(), "claude".into()),
+                ("llm.account".into(), "acct-1".into()),
+                ("loom.tokens.cache_affinity_hit".into(), "true".into()),
+            ]),
+        )
+        .unwrap();
+    journal
+        .finish(&run, t0 + Duration::minutes(1), SpanStatus::Ok, TraceAttributes::new())
+        .unwrap();
+
+    let spans =
+        journal_usage(root, exec, (t0, t0 + Duration::minutes(1)), Some(&rows), Some("claude"))
+            .unwrap();
+    let [usage] = spans.as_slice() else {
+        panic!("expected one usage span: {spans:?}");
+    };
+    assert_eq!(usage.attributes["loom.usage.turn_count"], "2");
+    assert_eq!(usage.attributes["loom.tokens.first_turn_cache_read"], "40000");
+    assert_eq!(usage.attributes["loom.tokens.first_turn_cache_write"], "5000");
+    assert_eq!(usage.attributes["loom.usage.prompt_cache_ttl"], "5m");
+    assert_eq!(usage.attributes["loom.tokens.cache_affinity_hit"], "true");
+    assert_eq!(usage.clone().bounded(), *usage, "cache telemetry survives bounded()");
+
+    let collector = include_str!("../../../../defaults/observability/collector/config.yaml");
+    for key in [
+        "loom.usage.turn_count",
+        "loom.tokens.first_turn_cache_read",
+        "loom.tokens.first_turn_cache_write",
+        "loom.usage.prompt_cache_ttl",
+        "loom.tokens.cache_affinity_hit",
+    ] {
+        assert!(collector.contains(&format!("\"{key}\"")), "collector missing {key}");
     }
 }

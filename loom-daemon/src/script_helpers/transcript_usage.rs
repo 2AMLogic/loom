@@ -260,6 +260,12 @@ pub fn merge_records<'a>(
             service_tier: rec.service_tier.clone(),
             ..ModelUsageTotals::default()
         });
+        if entry.turn_count == 0 {
+            entry.first_turn_cache_read = Some(rec.cache_read);
+            entry.first_turn_cache_write =
+                Some(rec.cache_write_5m.saturating_add(rec.cache_write_1h));
+        }
+        entry.turn_count = entry.turn_count.saturating_add(1);
         entry.input += rec.input;
         entry.cache_read += rec.cache_read;
         entry.cache_write_5m += rec.cache_write_5m;
@@ -283,6 +289,13 @@ pub fn merge_rows(
                 entry.cache_write_5m += row.cache_write_5m;
                 entry.cache_write_1h += row.cache_write_1h;
                 entry.output += row.output;
+                entry.turn_count = entry.turn_count.saturating_add(row.turn_count);
+                if entry.first_turn_cache_read.is_none() {
+                    entry.first_turn_cache_read = row.first_turn_cache_read;
+                }
+                if entry.first_turn_cache_write.is_none() {
+                    entry.first_turn_cache_write = row.first_turn_cache_write;
+                }
             }
             None => {
                 into.insert(key, row);
