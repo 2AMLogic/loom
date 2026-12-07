@@ -34,11 +34,10 @@ use crate::telemetry::kinds::merge_queue_regime::{MergeQueueRegimeRecord, QueueR
 pub enum RunOutcome {
     /// The conclusion was reached and its status confirmed posted.
     Posted(GroupConclusion),
-    /// The conclusion was reached and the commit's newest status already
-    /// carries the same state and description; nothing was written.
+    /// The writer's existing status on this commit confirms the same decision.
     Unchanged(GroupConclusion),
     /// The conclusion was reached but the status write was not confirmed.
-    /// Without a posted `success` GitHub cannot merge the group.
+    /// An earlier `success` on this group SHA may still satisfy the ruleset.
     PostFailed(GroupConclusion, String),
     /// The merge groups could not be read; nothing was posted.
     Unreadable(String),
@@ -125,11 +124,10 @@ fn evaluate(
         }
     };
     let (state, desc) = status_for(&conclusion);
-    // Skip a write that would repeat the newest status (each write is an API
-    // call, and GitHub caps statuses per commit and context). An unreadable
-    // newest status falls through to the write: never skip toward silence.
+    // GitHub caps statuses per commit and context. Only the expected App's
+    // status can confirm its decision; foreign or unreadable evidence requires a write.
     let shown: String = desc.chars().take(STATUS_DESCRIPTION_MAX).collect();
-    let latest = forge.latest_status(commit);
+    let latest = forge.latest_writer_status(commit);
     evidence.prior_success = matches!(latest, Ok(Some((StatusState::Success, _))));
     if matches!(latest, Ok(Some((s, d))) if s == state && d == shown) {
         return RunOutcome::Unchanged(conclusion);
@@ -449,11 +447,9 @@ pub(super) fn signal_rules_unreadable(nwo: &str, err: Option<&str>) {
     }
 }
 
-/// Daemon pass: evaluate every live merge group so a group whose other
-/// checks finished since the last look gets its verdict without waiting for
-/// a workflow. Queue mode only. This is an accelerator: the enforcement is
-/// the required context itself, which stays unreported (blocking) if this
-/// never runs.
+/// The queue-mode daemon evaluates every live group and publishes the
+/// authorization status through the trusted writer or broker. The ruleset
+/// requires this App's status on the group SHA alongside the independent CI checks.
 pub fn tick_groups(gh: &str, forge: &GhLifecycleForge) {
     use super::grants::CommentGrantStore;
     let nwo = forge.nwo();
@@ -536,7 +532,7 @@ mod tests {
         groups: Result<Vec<MergeGroup>, String>,
         post_ok: bool,
         posted: RefCell<Vec<(String, StatusState)>>,
-        /// What `latest_status` reports.
+        /// What the publisher-attributed status read reports.
         latest: Result<Option<(StatusState, String)>, String>,
     }
     impl StatusApi for Fake {
@@ -553,7 +549,7 @@ mod tests {
         fn groups(&self) -> Result<Vec<MergeGroup>, String> {
             self.groups.clone()
         }
-        fn latest_status(&self, _c: &str) -> Result<Option<(StatusState, String)>, String> {
+        fn latest_writer_status(&self, _c: &str) -> Result<Option<(StatusState, String)>, String> {
             self.latest.clone()
         }
     }
@@ -623,6 +619,24 @@ mod tests {
         let f = fake(Ok(vec![group()]), true);
         run_group_check(&s, &f, &ci(CheckState::Success), &good, GC);
         assert_eq!(last(&f), StatusState::Failure);
+    }
+
+    /// #16590: the verdict is a function of the grant store, the live group,
+    /// the required checks and the member facts. Nothing a queued PR edits
+    /// (its workflow, its `.loom/` config) is an input, so with green CI and
+    /// no grant for the exact group under review nothing is authorized.
+    #[test]
+    fn missing_grant_posts_failure_even_with_green_ci() {
+        let f = fake(Ok(vec![group()]), true);
+        let r =
+            run_group_check(&MemoryGrantStore::default(), &f, &ci(CheckState::Success), &good, GC);
+        assert!(matches!(r, RunOutcome::Posted(GroupConclusion::Failure(_))), "{r:?}");
+        assert_eq!(last(&f), StatusState::Failure);
+        assert!(!f
+            .posted
+            .borrow()
+            .iter()
+            .any(|(_, s)| *s == StatusState::Success));
     }
 
     #[test]
@@ -696,13 +710,23 @@ mod tests {
     fn latest_status_parse_picks_newest_for_our_context() {
         let v = json!([
             {"context": "other", "state": "success", "description": "x"},
-            {"context": REQUIRED_CHECK_CONTEXT, "state": "failure", "description": "no"},
-            {"context": REQUIRED_CHECK_CONTEXT, "state": "success", "description": "old"}]);
+            {"context": REQUIRED_CHECK_CONTEXT, "state": "failure", "description": "no",
+             "creator": {"type": "Bot", "login": "writer[bot]"}},
+            {"context": REQUIRED_CHECK_CONTEXT, "state": "success", "description": "old",
+             "creator": {"type": "Bot", "login": "writer[bot]"}}]);
         assert_eq!(
-            super::super::group_github::parse_latest_status(&v).unwrap(),
+            super::super::group_github::parse_latest_status(&v, Some(42), |_| Ok(42)).unwrap(),
             Some((StatusState::Failure, "no".to_string()))
         );
-        assert_eq!(super::super::group_github::parse_latest_status(&json!([])).unwrap(), None);
+        assert_eq!(
+            super::super::group_github::parse_latest_status(
+                &json!([]),
+                Some(42),
+                |_| unreachable!()
+            )
+            .unwrap(),
+            None
+        );
     }
 
     // ---- merge.authorization.evaluated (#12666) ----
@@ -812,13 +836,34 @@ mod tests {
     }
 
     #[test]
-    fn an_identical_status_already_present_is_unchanged_and_confirmed() {
-        let mut f = fake(Ok(vec![group()]), true);
-        f.latest = Ok(Some((StatusState::Success, "authorized".into())));
-        let r = record_of(&f, &ci(CheckState::Success), &granted());
-        assert_eq!(r.reason, "authorized");
-        assert_eq!(r.status_write.as_deref(), Some("unchanged"));
-        assert_eq!(r.status_confirmed, Some(true));
+    fn only_the_expected_app_can_confirm_an_identical_authorization() {
+        use super::super::group_github::parse_latest_status;
+        let bot = json!({"type": "Bot", "login": "publisher[bot]", "id": 99});
+        for (creator, expected, resolved, unchanged) in [
+            (bot.clone(), Some(42), Ok(42), true),
+            (bot.clone(), Some(99), Ok(42), false), // bot user ID is not the App ID
+            (bot.clone(), None, Ok(42), false),
+            (bot, Some(42), Err("App lookup failed".to_owned()), false),
+            (serde_json::Value::Null, Some(42), Ok(42), false),
+            (json!({"type":"User", "login":"publisher"}), Some(42), Ok(42), false),
+        ] {
+            let rows = json!([{"context": REQUIRED_CHECK_CONTEXT, "state": "success",
+                               "description": "authorized", "creator": creator}]);
+            let mut f = fake(Ok(vec![group()]), false);
+            f.latest = parse_latest_status(&rows, expected, |slug| {
+                assert_eq!(slug, "publisher");
+                resolved
+            });
+            let r = record_of(&f, &ci(CheckState::Success), &granted());
+            assert_eq!(r.status_confirmed, Some(unchanged));
+            if unchanged {
+                assert_eq!(r.status_write.as_deref(), Some("unchanged"));
+                assert!(f.posted.borrow().is_empty());
+            } else {
+                assert_eq!(r.status_write.as_deref(), Some("failed"));
+                assert_eq!(&*f.posted.borrow(), &[(GC.into(), StatusState::Success)]);
+            }
+        }
     }
 
     #[test]
@@ -884,9 +929,12 @@ mod tests {
             fn groups(&self) -> Result<Vec<MergeGroup>, String> {
                 self.inner.groups()
             }
-            fn latest_status(&self, c: &str) -> Result<Option<(StatusState, String)>, String> {
+            fn latest_writer_status(
+                &self,
+                c: &str,
+            ) -> Result<Option<(StatusState, String)>, String> {
                 self.latest.set(self.latest.get() + 1);
-                self.inner.latest_status(c)
+                self.inner.latest_writer_status(c)
             }
         }
         struct CountingStates(Cell<u32>);
