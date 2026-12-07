@@ -39,7 +39,10 @@
 //!   record on that marker — a Judge's no-verdict record (#11855), a
 //!   Doctor's when it did not push (#15967) — and the
 //!   record that brings the PR's count at its head to the limit holds the PR
-//!   for the operator (`Ctx::no_change_hold`).
+//!   for the operator (`Ctx::no_change_hold`). A Judge's `--skip-reason
+//!   ci-pending` release on a head that only unreplaced `cancelled` checks
+//!   hold spends that head's one rerun, and parks the PR once the rerun is
+//!   spent (#17037, `cancelled_ci.rs`).
 //! - **reap** (hidden) is `release` on a dead claimant's behalf: the role
 //!   runner runs it for every lease a run it terminated at the timeout
 //!   ceiling still held (#11931, `crate::pr_lease_reap`). A Judge's or a
@@ -92,6 +95,7 @@ use chrono::{DateTime, Utc};
 
 pub(crate) mod activity;
 pub(crate) mod backstop;
+mod cancelled_ci;
 pub(crate) mod renew;
 
 /// First-line prefix of a live PR lease record.
@@ -1718,7 +1722,9 @@ impl Ctx {
     /// another sweep id (#13132). `skip_reason`
     /// is the pass's own `--skip-reason` (#11972): a Judge pass that stood
     /// down for pending CI is not recorded if CI has settled since, only if
-    /// it is stuck ([`backstop::CiState::exempts`]).
+    /// it is stuck ([`backstop::CiState::exempts`]). That same handback on a
+    /// head only unreplaced cancellations hold reruns the checks once, then
+    /// parks the PR ([`Self::cancelled_ci`], #17037).
     pub(crate) fn release(
         &self,
         skip_reason: Option<&str>,
@@ -1897,6 +1903,14 @@ impl Ctx {
         } else {
             "released"
         };
+        // #17037: a Judge's pending-CI handback on a head that only unreplaced
+        // cancellations hold spends the head's one rerun, or parks the PR.
+        // After the rows are released, and never the exit code. A reap is
+        // no pass's own handback and spends nothing.
+        let skip = if reaped.is_none() { skip_reason } else { None };
+        if released > 0 {
+            self.cancelled_ci(skip, pr_state.get().and_then(Option::as_ref));
+        }
         self.say(&release_summary(verb, released, already_released, stopped));
         self.no_change_hold(pr_state.get().and_then(Option::as_ref), &rows, &recorded, reaped);
         (EXIT_HELD, released)
