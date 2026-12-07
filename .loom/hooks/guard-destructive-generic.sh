@@ -3017,7 +3017,14 @@ function cd_argidx(toks, m, cdw,   j, k, w, noopt, non, last, r) {
 function scope_command_home(seg,   off, words, n, j, r) {
     HOME_LOCAL = 0
     HOME_VALUE = ""
-    if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !index(seg, "HOME=")) return
+    # unset HOME makes the next bare cd fail (#16990): the binding cannot
+    # be established, so it is UNPROVEN (a leading dollar sign) from here on.
+    if (seg ~ /^unset[ \t]/) {
+        n = split(seg, words, /[ \t]+/)
+        for (j = 2; j <= n; j++) if (words[j] == "HOME") varmap["HOME"] = "$"
+        return
+    }
+    if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !(index(seg, "HOME=") || index(seg, "HOME+="))) return
     off = skip_assign_words(seg)
     if (!CDW_HOME_PREFIX || off > length(seg)) return
     n = split(mask_ws(substr(seg, off)), words, /[ \t]+/)
@@ -3046,6 +3053,24 @@ function cd_home_arg(home,   h) {
     else return home
     if (h == "" || h == AMBIG || substr(h, 1, 1) == "$") return ""
     return h
+}
+# bare_cd_fails(path) -- 1 when path EXISTS and is not a directory (#16990).
+# An operand-less cd to such a HOME fails with status 1 and leaves the working
+# directory where it was, whether or not a later command runs after it. The
+# one case this proves is an existing non-directory; a missing path stays
+# followed, like every other cd target this scan tracks. The path is passed to
+# test(1) single-quoted with embedded single quotes closed and escaped.
+function bare_cd_fails(path,   q, sq, k, rest) {
+    if (path !~ /^\//) return 0
+    sq = sprintf("%c", 39)
+    q = ""
+    rest = path
+    while ((k = index(rest, sq)) > 0) {
+        q = q substr(rest, 1, k - 1) sq sprintf("%c", 92) sq sq
+        rest = substr(rest, k + 1)
+    }
+    q = sq q rest sq
+    return (system("test -e " q " && ! test -d " q) == 0)
 }
 # cd_split_redirs(s) -- s with one space put before every UNQUOTED redirection
 # operator that bash reads as the start of a new word although no whitespace
@@ -3272,6 +3297,22 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
     vname = substr(word, 1, eqpos - 1)
     vval = substr(word, eqpos + 1)
     vlen = length(vval)
+    if (substr(vname, length(vname)) == "+") {
+        # NAME+=value appends to the binding (#16990). Concatenate onto a
+        # proven earlier value; when the base cannot be established (the
+        # inherited HOME, a command-local HOME, an ambiguous or unexpanded
+        # earlier value) the result is UNPROVEN: a leading dollar sign,
+        # which every consumer treats as not resolvable.
+        vname = substr(vname, 1, length(vname) - 1)
+        if (vlen >= 2 && ((substr(vval, 1, 1) == DQ && substr(vval, vlen, 1) == DQ) || (substr(vval, 1, 1) == SQ && substr(vval, vlen, 1) == SQ)))
+            vval = substr(vval, 2, vlen - 2)
+        if (vname == "HOME" && HOME_LOCAL) { HOME_VALUE = "$"; return }
+        if ((vname in varmap) && varmap[vname] != AMBIG && varmap[vname] != "" && substr(varmap[vname], 1, 1) != "$" && substr(vval, 1, 1) != "$")
+            varmap[vname] = varmap[vname] vval
+        else if ((vname in varmap) || vname == "HOME")
+            varmap[vname] = "$"
+        return
+    }
     if (vlen >= 2) {
         c1 = substr(vval, 1, 1)
         c2 = substr(vval, vlen, 1)
@@ -3319,17 +3360,24 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
-function match_assignword(seg,   n, i, c, mode) {
-    if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
+function match_assignword(seg,   n, i, c, mode, depth) {
+    if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*[+]?=/)) return 0
     n = length(seg)
     i = RSTART + RLENGTH
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+    depth = 0
     while (i <= n) {
         c = substr(seg, i, 1)
         if (mode == 0) {
             if (c == SQ) { mode = 1; i++; continue }
             if (c == DQ) { mode = 2; i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (c == "(") depth++
+            else if (c == ")" && depth > 0) depth--
             if (c == " " || c == "\t") break
+            # #16990: an UNQUOTED redirection operator ends the word exactly
+            # like whitespace does (HOME=/d</dev/null), outside a $(...).
+            if (depth == 0 && (c == "<" || c == ">") && substr(seg, i + 1, 1) != "(") break
             i++
             continue
         }
@@ -6437,7 +6485,10 @@ parse_force_ops() {
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
-                if (cdtok == "") cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
+                if (cdtok == "") {
+                    cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
+                    if (cdtok != "" && bare_cd_fails(cdtok)) continue   # HOME is not a directory: the cd fails, cwd unchanged
+                }
                 if (cdtok == "") curcwd = UNK
                 else {
                     cdunq = strip_cd_quoting(cdtok)
@@ -6659,7 +6710,10 @@ resolve_stash_cwd() {
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 cdtok = CT[CDW_ARGIDX]   # directory operand, options and redirections skipped (#16990)
-                if (cdtok == "") cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
+                if (cdtok == "") {
+                    cdtok = cd_home_arg(home)   # no directory word: bash runs the cd to $HOME
+                    if (cdtok != "" && bare_cd_fails(cdtok)) continue   # HOME is not a directory: the cd fails, cwd unchanged
+                }
                 if (cdtok == "") curcwd = UNK
                 else {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
@@ -12415,8 +12469,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # like `cd ~`. `cd -` runs to the runtime value of $OLDPWD,
                     # and an operand-less cd to a HOME this scan cannot prove:
                     # both leave the cwd UNKNOWN, never the stale one.
-                    if (cdtok == "") cdtok = cd_home_arg(home)
-                    if (cdtok == "") curcwd = UNK
+                    cdhomefail = 0
+                    if (cdtok == "") {
+                        cdtok = cd_home_arg(home)
+                        if (cdtok != "" && bare_cd_fails(cdtok)) { cdtok = ""; cdhomefail = 1 }   # HOME is not a directory: the cd fails, cwd unchanged
+                    }
+                    if (cdtok == "" && !cdhomefail) curcwd = UNK
                 }
                 if (cdtok != "") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT

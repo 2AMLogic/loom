@@ -83,5 +83,37 @@ check_cwd 'cd "a>b"' "$start/\"a>b\""
 check_cwd "cd 'a<b'" "$start/'a<b'"
 check_cwd 'cd a\>b' "$start/a\\>b"
 
+# The effective home changes with the shell variable (#16990): an append is
+# followed, an unset or unprovable one is UNKNOWN.
+check_cwd 'HOME=/fixture/a; HOME+=/b; cd' /fixture/a/b
+check_cwd 'HOME=/fixture/a HOME+=/b cd' "$unknown"
+check_cwd 'HOME+=/b; cd' "$unknown"
+check_cwd 'unset HOME; cd' "$unknown"
+check_cwd 'unset -v HOME; cd' "$unknown"
+# An assignment word ends at an unquoted redirection, glued or not.
+check_cwd 'HOME=/fixture/saved</dev/null; cd' /fixture/saved
+check_cwd 'HOME=/fixture/saved>/dev/null; cd' /fixture/saved
+check_cwd 'HOME=/fixture/saved </dev/null; cd' /fixture/saved
+check_cwd 'X=$(cat</dev/null); HOME=/fixture/saved; cd' /fixture/saved
+# A bare cd to a HOME that exists but is not a directory fails and leaves the
+# working directory where it was, so the commands after it run there. Real
+# files and directories: the fixtures above never touch the filesystem.
+fs=$(mktemp -d)
+trap 'rm -rf "$fs"' EXIT
+mkdir "$fs/dir"
+: >"$fs/file"
+: >"$fs/it's"
+fixture_home=$fs/file
+check_cwd 'cd' "$start"
+check_cwd 'cd 2>/dev/null' "$start"
+fixture_home=$fs/it\'s
+check_cwd 'cd' "$start"
+fixture_home=$fs/dir
+check_cwd 'cd' "$fs/dir"
+fixture_home=/fixture/home
+check_cwd "HOME=$fs/file; cd" "$start"
+check_cwd "HOME=$fs/dir; cd" "$fs/dir"
+check_cwd "HOME=$fs/file cd" "$start"
+
 printf 'Passed: %d  Failed: %d\n' "$passed" "$failed"
 (( failed == 0 ))
