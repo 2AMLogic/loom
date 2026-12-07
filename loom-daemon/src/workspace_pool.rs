@@ -41,11 +41,15 @@
 //! Entries are never evicted. `loom-daemon workspace remove` edits the
 //! machine-level registry file directly and does not reach the pool, so a
 //! removed repo's provisioned registry, reaper and watchdog stay in memory
-//! until the daemon restarts (#16643). An IPC request naming that repo as
-//! `workspace_root` still resolves its pooled registry; the loops that fan out
-//! over [`crate::workspace_registry::WorkspaceRegistry::effective_roots`] no
-//! longer include it. The seeded default workspace is owned by `main`, which
-//! continues serving default-workspace IPC requests.
+//! until the daemon restarts (#16643). `ListSweeps` without `all_workspaces`
+//! and `GetSweepStatus` can still inspect its pooled registry by naming the
+//! repo as `workspace_root`. An explicit `DispatchSweep` for that root returns
+//! `workspace_unregistered` while the root is absent from the registry.
+//! Fan-outs over [`crate::workspace_registry::WorkspaceRegistry::effective_roots`]
+//! use the remaining registered roots, or the daemon's default workspace
+//! when the registry is empty. If the removed root was the sole registration
+//! and the daemon's default workspace, it is still selected by that fallback.
+//! The seeded default workspace is owned by `main`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
