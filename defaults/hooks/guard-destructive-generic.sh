@@ -3051,18 +3051,56 @@ function cd_argidx(toks, m, cdw,   j, k, w, noopt, non, last, r) {
 # shell word expansion and later commands still use the persistent binding.
 # Standalone assignments (including redirections) and declarations such as
 # export continue through the normal variable map.
-function scope_command_home(seg,   off, words, n, j, r) {
+function scope_command_home(seg,   off, words, n, j, r, s, m, w, skipped, rest, wl) {
     HOME_LOCAL = 0
     HOME_VALUE = ""
+    # Redirections are legal anywhere in a simple command, glued or not
+    # (unset</dev/null HOME, >/dev/null HOME=/x): split them off the words and
+    # step over any that LEAD the command to reach its first real word.
+    s = cd_split_redirs(seg)
+    m = mask_ws(s)
+    off = 1
+    skipped = 0
+    for (;;) {
+        while (off <= length(m) && substr(m, off, 1) ~ /[ \t]/) off++
+        if (off > length(m)) return
+        rest = substr(m, off)
+        match(rest, /^[^ \t]+/)
+        wl = RLENGTH
+        r = cd_redir_word(substr(rest, 1, wl))
+        if (r == 0) break
+        off += wl
+        skipped = 1
+        if (r == 1) {
+            while (off <= length(m) && substr(m, off, 1) ~ /[ \t]/) off++
+            if (off > length(m)) return
+            match(substr(m, off), /^[^ \t]+/)
+            off += RLENGTH   # no cd_redir_word call in between: RLENGTH is intact
+        }
+    }
+    if (skipped) seg = substr(s, off)
+    m = substr(m, off)
     # unset HOME makes the next bare cd fail (#16990): the binding cannot
     # be established, so it is UNPROVEN (a leading dollar sign) from here on.
-    if (seg ~ /^unset[ \t]/) {
-        n = split(seg, words, /[ \t]+/)
+    # The command word may be quoted or escaped (\unset, "unset", un\set).
+    n = split(m, words, /[ \t]+/)
+    for (j = 1; j <= n; j++) words[j] = cmdw_unmask(words[j])
+    w = cmdword_static(words[1])
+    if (!CMDW_UNKNOWN && w == "unset") {
         for (j = 2; j <= n; j++) {
+            r = cd_redir_word(words[j])
+            if (r == 1) { j++; continue }
+            if (r == 2) continue
             # "HOME", \HOME: the same variable. An operand that cannot be
             # read statically ($V, backquote, glob) may name HOME: UNPROVEN.
             if (cmdword_static(words[j]) == "HOME" || CMDW_UNKNOWN) varmap["HOME"] = "$"
         }
+        return
+    }
+    # A HOME assignment behind a leading redirection is still performed by
+    # bash, but this scan does not track it: fail closed (UNPROVEN).
+    if (skipped && seg ~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ && (index(seg, "HOME=") || index(seg, "HOME+="))) {
+        varmap["HOME"] = "$"
         return
     }
     if (seg !~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/ || !(index(seg, "HOME=") || index(seg, "HOME+="))) return

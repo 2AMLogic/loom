@@ -134,6 +134,17 @@ done
 check_cwd 'V=HOME; unset $V; cd' "$unknown"
 check_cwd 'unset `echo HOME`; cd' "$unknown"
 check_cwd 'unset HO*; cd' "$unknown"
+# The unset command word may be quoted, escaped or glued to a redirection.
+for cw in '\unset' '"unset"' 'un\set' 'u"n"set' "u'n'set"; do
+    check_cwd "$cw HOME; cd" "$unknown"
+    check_cwd "$cw -v HOME; cd" "$unknown"
+done
+check_cwd 'unset</dev/null HOME; cd' "$unknown"
+check_cwd 'unset -v</dev/null HOME; cd' "$unknown"
+check_cwd 'unset HOME </dev/null; cd' "$unknown"
+# A HOME assignment behind a leading redirection is performed by bash too.
+check_cwd '>/dev/null HOME=@FX@/saved; cd' "$unknown"
+check_cwd '2>/dev/null HOME=/tmp; cd' "$unknown"
 # A directory without the search bit fails the cd too, but permissions are
 # runtime state: UNKNOWN rather than followed (skipped where chmod cannot bite).
 mkdir "$fs/noenter"
