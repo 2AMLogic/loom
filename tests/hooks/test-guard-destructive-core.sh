@@ -655,10 +655,24 @@ assert_allow "#17114: A heredoc to 'cat' followed by '&& time ! bash -n x' on th
 gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
 DOC'
 
-assert_deny "#17114: 'cat <<EOF | ! bash' still denies (a pipeline consumer receives the heredoc)" \
-    'cat <<'"'"'EOF'"'"' | ! bash
+assert_deny "#17114: 'cat <<EOF | if bash; then :; fi' still denies (a pipeline consumer receives the heredoc)" \
+    'cat <<'"'"'EOF'"'"' | if bash; then :; fi
 gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
 EOF'
+
+# A shell separator INSIDE a quoted argument is not an operator (#17114 third
+# review): `grep -F '; then bash'` is a read-only search, not a shell consumer.
+assert_allow "#17114: A quoted '; then bash' grep pattern before a heredoc stays allowed" \
+    'grep -F '"'"'; then bash'"'"' <<'"'"'DOC'"'"'
+example ; then bash
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+DOC'
+
+assert_allow "#17114: A quoted '| bash' grep pattern before a heredoc stays allowed" \
+    'grep -F "| bash" <<'"'"'DOC'"'"'
+example | bash
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+DOC'
 
 # --- #4685: the same literal-@ loss on the `edit` subcommand — real-world
 # evidence is issue #4608's body being corrupted to the literal string

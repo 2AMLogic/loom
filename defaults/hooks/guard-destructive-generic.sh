@@ -4225,6 +4225,31 @@ function _interp_skip_structure(toks, j, m,   kw, rest) {
     }
     return j
 }
+# Replace the separators ; & | that sit inside a quoted span with underscores,
+# so a separator inside a quoted argument (a grep pattern naming a shell word)
+# is not split as an operator (#17114 review). Tracks single and double quotes
+# and a backslash escape outside single quotes; an unterminated quote masks to
+# the end, failing toward fewer splits.
+function _interp_mask_quoted_seps(line,   out, i, c, q, len) {
+    out = ""
+    q = ""
+    len = length(line)
+    for (i = 1; i <= len; i++) {
+        c = substr(line, i, 1)
+        if (q == "") {
+            if (c == "\\" && i < len) { out = out c substr(line, i + 1, 1); i++; continue }
+            if (c == "\047" || c == "\"") q = c
+        } else if (c == q) {
+            q = ""
+        } else if (q == "\"" && c == "\\" && i < len) {
+            out = out c substr(line, i + 1, 1); i++; continue
+        } else if (c ~ /[;&|]/) {
+            c = "_"
+        }
+        out = out c
+    }
+    return out
+}
 function interpreter_opener_kind(line,   n, segs, seps, recv, rest_l, hdfound, i, hd, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
@@ -4235,6 +4260,7 @@ function interpreter_opener_kind(line,   n, segs, seps, recv, rest_l, hdfound, i
     # eval/source/.), "structured" (python[0-9.]*/perl/ruby/node/nodejs),
     # "unresolvable" (fail-closed tail: a command word that resolves to no
     # name at all), or "" (not interpreter-fed).
+    line = _interp_mask_quoted_seps(line)
     n = split(line, segs, /[;&|]+/)
     # The separator that FOLLOWS each segment, recovered by hand (portable
     # awk has no split() separator array): only a pipe hands the heredoc
