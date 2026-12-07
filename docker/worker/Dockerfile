@@ -23,7 +23,23 @@
 # arrive at `docker run` time via volume mounts / env, never at build time.
 # See docker/worker/README.md for the full guarantee list and mount contract.
 
-FROM ubuntu:26.04
+# --- Base image ------------------------------------------------------------
+# The base is a build arg (same shape as docker/session/Dockerfile) so a
+# downstream image that must stay on another Ubuntu LTS builds Loom's
+# Dockerfile at a given commit with a recorded, reproducible
+# `BASE_IMAGE=<digest>` instead of patching the `FROM` line. Release and CI
+# builds do not pass it, so the default — and the published image — is
+# unchanged.
+#
+# An override MUST be Ubuntu-like: this file sets its own `SHELL`, rewrites
+# the deb822 `/etc/apt/sources.list.d/ubuntu.sources` for `APT_MIRROR`, and
+# renames/reuses whatever account already owns uid/gid 1000 (below), all of
+# which assume an Ubuntu base image's layout. `CA_CERTIFICATES_MIN_VERSION`
+# (below) is series-specific: a 24.04 base passes with the current
+# `20260816ubuntu0.24.04.1` floor; re-derive it from the new series' USN fix
+# revision for any other base.
+ARG BASE_IMAGE=ubuntu:26.04
+FROM ${BASE_IMAGE}
 
 # --- Build shell: bash with pipefail (#6409) -------------------------------
 # Docker's default RUN shell is `/bin/sh -c`, where a pipeline's exit status is

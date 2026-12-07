@@ -118,6 +118,12 @@ pub enum SpanName {
     /// from — never the command or the path.
     #[serde(rename = "guard.cargo_target_dir.denied")]
     GuardCargoTargetDirDenied,
+    /// One ask or deny from the generic destructive-command guard (epic
+    /// #17177): an instant span naming the verdict, the rule category, a
+    /// stable rule id and a short hash of the command — never the command,
+    /// its paths or the guard's reason text.
+    #[serde(rename = "guard.verdict")]
+    GuardVerdict,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -165,6 +171,11 @@ pub enum SpanName {
     /// PR, head, key (`ee` / `market`) and outcome.
     #[serde(rename = "ratification_lane.key")]
     RatificationLaneKey,
+    /// One failed ratification-lane marker post the attempt bound counted
+    /// (Issue #15329): an instant span, its own root, naming the repo, PR,
+    /// head and key (`ee` / `market`) of the failure.
+    #[serde(rename = "ratification_lane.post_failed")]
+    RatificationLanePostFailed,
     /// One change to a repo's parked review lane (Issue #15971): an instant
     /// span, its own root, naming the repo, the cause's `ci=` token, how many
     /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
@@ -204,6 +215,7 @@ impl SpanName {
             Self::SafehouseForgeLookupFailed => "safehouse.forge_lookup.failed",
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
+            Self::GuardVerdict => "guard.verdict",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
@@ -214,6 +226,7 @@ impl SpanName {
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
             Self::RatificationLaneTick => "ratification_lane.tick",
             Self::RatificationLaneKey => "ratification_lane.key",
+            Self::RatificationLanePostFailed => "ratification_lane.post_failed",
             Self::ReviewLanePark => "review_lane.park",
         }
     }
@@ -281,6 +294,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.base_sha"
                     | "loom.head_sha"
                     | "loom.role"
+                    | "loom.lane"
                     | "loom.phase"
                     | "loom.attempt"
                     | "loom.attempt.worked"
@@ -337,6 +351,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // #14168: a step's outcome line, countable per
                     // runtime/model/role from the `loom.sweep` close.
                     | "loom.step.outcome.class"
+                    | "loom.step.outcome.effective_class"
                     | "loom.step.outcome.reason"
                     // #14234: whether the forge post-state agreed with it.
                     | "loom.step.outcome.agrees"
@@ -362,6 +377,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 || crate::role_runner::ratification_lane::KEYS.contains(&key.as_str())
                 // #16859: which key and outcome on a `ratification_lane.key`
                 // span; its repo, PR and head ride the generic keys above.
+                // #15329: the same keys on `ratification_lane.post_failed`.
                 || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
