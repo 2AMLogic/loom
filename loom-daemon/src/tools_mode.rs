@@ -6,7 +6,10 @@
 //! have its forge reads shed by [`crate::forge_gateway::enable_cli_reads`]
 //! (`CLI_READER_ONLY`). [`resolve`] is the pure table; the bin applies the
 //! result and only then, on the fleet route, enables the reader routing.
-//! `loom-daemon <name>` never calls this: it ignores `mode`.
+//! `loom-daemon <name>` ignores `mode` for every command but the two curation
+//! workflow writes (#15254): `curation-complete` and
+//! `notify-cleared-blockers` run [`workflow_gate`] from either binary and
+//! differ only in the table's unset row ([`Entry`]).
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -27,6 +30,33 @@ pub enum Route {
     Local,
     /// The fleet gateway / reader pool the dispatcher exported.
     Fleet,
+}
+
+/// Which entry point runs a workflow command (`curation-complete`,
+/// `notify-cleared-blockers`; #14465, #15254). Both share the §7.3 table and
+/// differ in one row: what an unset `mode` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// `loom-tools`: `mode` must resolve. Unset is an error — this binary
+    /// never guesses between session and fleet routing.
+    Tools,
+    /// `loom-daemon <name>`: an unset `mode` is not an error. The entry
+    /// predates the `mode` key and keeps the local route it had (§7.4 step
+    /// 3), so a host that never rendered `mode` is unchanged. An explicit
+    /// `fleet` takes the broker route, and every other refusal in the table
+    /// — a conflict, an invalid value, a fleet mode with no route — refuses
+    /// exactly as it does for `loom-tools`.
+    Daemon,
+}
+
+impl Entry {
+    /// How error text names the binary the operator ran.
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Tools => "loom-tools",
+            Self::Daemon => "loom-daemon",
+        }
+    }
 }
 
 /// A resolved route plus the one-time stderr notes to print.
@@ -60,6 +90,13 @@ pub struct Inputs {
     pub reader_root: Option<OsString>,
 }
 
+impl Inputs {
+    /// Whether neither `LOOM_MODE` nor any config tier names a `mode`.
+    pub fn mode_is_unset(&self) -> bool {
+        self.env_mode.as_deref().is_none_or(str::is_empty) && self.config_mode.is_none()
+    }
+}
+
 fn non_empty(v: &Option<OsString>) -> Option<&OsString> {
     v.as_ref().filter(|v| !v.is_empty())
 }
@@ -70,6 +107,11 @@ fn accepted() -> String {
 
 /// Resolve the route per the §7.3 table. `Err` is the actionable error text.
 pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
+    resolve_for(inputs, "loom-tools")
+}
+
+/// [`resolve`] with the binary the operator ran named in the error text.
+pub fn resolve_for(inputs: &Inputs, tool: &str) -> Result<Resolution, String> {
     let gateway = non_empty(&inputs.gateway_dir);
     let reader = non_empty(&inputs.reader_root);
     let inherited = gateway.is_some() || reader.is_some();
@@ -95,7 +137,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
     let chosen = match (&env_mode, &inputs.config_mode) {
         (Some(e), Some(c)) if e.value != c.value => {
             notes.push(format!(
-                "loom-tools: mode is {:?} from {} but {:?} from {}; {} wins",
+                "{tool}: mode is {:?} from {} but {:?} from {}; {} wins",
                 e.value, e.source, c.value, c.source, e.source
             ));
             Some(e.clone())
@@ -107,19 +149,19 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
     let Some(chosen) = chosen else {
         return Err(if inherited {
             format!(
-                "loom-tools: `mode` is unset but {named_list} {} set in this environment. A fleet \
+                "{tool}: `mode` is unset but {named_list} {} set in this environment. A fleet \
                  session's environment leaked into this shell, or `mode` was never rendered to \
                  this host; not guessing between session and fleet routing. Fix: set \
                  `{MODE_ENV}=session` (or `mode` in .loom-local/local.json) to use your own \
-                 credential, or `unset {}` to drop the inherited routing. Inspect with `loom-tools \
+                 credential, or `unset {}` to drop the inherited routing. Inspect with `{tool} \
                  config get mode`.",
                 if named.len() > 1 { "are" } else { "is" },
                 named.join(" "),
             )
         } else {
             format!(
-                "loom-tools: `mode` is unset. Set it to one of: {} (env `{MODE_ENV}` or the `mode` \
-                 key in .loom-local/local.json). Inspect with `loom-tools config get mode`.",
+                "{tool}: `mode` is unset. Set it to one of: {} (env `{MODE_ENV}` or the `mode` \
+                 key in .loom-local/local.json). Inspect with `{tool} config get mode`.",
                 accepted()
             )
         });
@@ -129,7 +171,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
         "session" | "local-daemon" => {
             if inherited {
                 notes.push(format!(
-                    "loom-tools: ignoring inherited {named_list} (mode is {:?} from {}); they \
+                    "{tool}: ignoring inherited {named_list} (mode is {:?} from {}); they \
                      came from a parent fleet session and are not used for routing",
                     chosen.value, chosen.source
                 ));
@@ -144,7 +186,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
         "fleet" => {
             if !inherited {
                 return Err(format!(
-                    "loom-tools: mode is \"fleet\" (from {}) but neither {GATEWAY_DIR_ENV} nor \
+                    "{tool}: mode is \"fleet\" (from {}) but neither {GATEWAY_DIR_ENV} nor \
                      {READER_ROOT_ENV} is set; no fleet route is configured",
                     chosen.source
                 ));
@@ -152,7 +194,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
             if let Some(dir) = gateway {
                 if !Path::new(dir).is_absolute() || !Path::new(dir).is_dir() {
                     return Err(format!(
-                        "loom-tools: mode is \"fleet\" but {GATEWAY_DIR_ENV}={dir:?} is not an \
+                        "{tool}: mode is \"fleet\" but {GATEWAY_DIR_ENV}={dir:?} is not an \
                          existing absolute directory"
                     ));
                 }
@@ -161,7 +203,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
                 let root = Path::new(root);
                 if !root.is_absolute() || !root.join(".loom").is_dir() {
                     return Err(format!(
-                        "loom-tools: mode is \"fleet\" but {READER_ROOT_ENV}={root:?} is not an \
+                        "{tool}: mode is \"fleet\" but {READER_ROOT_ENV}={root:?} is not an \
                          absolute path with a .loom/ directory"
                     ));
                 }
@@ -174,7 +216,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Resolution, String> {
             })
         }
         other => Err(format!(
-            "loom-tools: invalid mode {other:?} from {}; accepted values: {}",
+            "{tool}: invalid mode {other:?} from {}; accepted values: {}",
             chosen.source,
             accepted()
         )),
@@ -226,7 +268,12 @@ pub fn configure_forge_read_route(repo_root: &Path) -> Result<String, String> {
 }
 
 fn configure_forge_read_resolution(repo_root: &Path) -> Result<Resolution, String> {
-    let resolution = resolve(&inputs_from_env(repo_root))?;
+    Ok(apply(resolve(&inputs_from_env(repo_root))?))
+}
+
+/// Print a resolution's notes, then adopt the fleet routing it chose or
+/// discard the fleet readers a local mode inherited.
+fn apply(resolution: Resolution) -> Resolution {
     for note in &resolution.notes {
         eprintln!("{note}");
     }
@@ -239,7 +286,62 @@ fn configure_forge_read_resolution(repo_root: &Path) -> Result<Resolution, Strin
             }
         }
     }
-    Ok(resolution)
+    resolution
+}
+
+/// Resolve mode and adopt the read routing for a workflow command
+/// (`curation-complete`, `notify-cleared-blockers`; #14465). `writes` names
+/// whether the invocation mutates: only then is a conflicting mode tier a
+/// refusal. Returns whether the fleet route was chosen — the caller then
+/// routes its writes to the scoped curation broker instead of an ambient
+/// `gh` credential. `entry` selects the table's unset row ([`Entry`]).
+///
+/// # Errors
+/// The mode conflicts across tiers, is invalid, names a fleet route this
+/// environment does not carry, or the fleet route has no usable reader.
+pub fn check_workflow_route(root: &Path, writes: bool, entry: Entry) -> anyhow::Result<bool> {
+    if writes
+        && crate::config_resolver::tier_conflicts(root)
+            .iter()
+            .any(|c| c.key == "mode")
+    {
+        anyhow::bail!(
+            "conflicting fleet and workspace mode settings; reconcile them before a workflow write"
+        );
+    }
+    let inputs = inputs_from_env(root);
+    if entry == Entry::Daemon && inputs.mode_is_unset() {
+        return Ok(false);
+    }
+    let resolution = apply(resolve_for(&inputs, entry.tool()).map_err(anyhow::Error::msg)?);
+    if resolution.route == Route::Fleet {
+        anyhow::ensure!(
+            crate::forge_gateway::cli_reads_reader_only(),
+            "no usable fleet read route"
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// [`check_workflow_route`] for a workspace root: the checkout containing
+/// `root`, else `root` itself.
+///
+/// # Errors
+/// See [`check_workflow_route`].
+pub fn workflow_gate(root: &Path, writes: bool, entry: Entry) -> anyhow::Result<bool> {
+    let checkout = crate::repo_root::find_repo_root(root);
+    check_workflow_route(checkout.as_deref().unwrap_or(root), writes, entry)
+}
+
+/// The fleet curation-write broker handle (#14465): resolved by a workflow
+/// command once its gate chose the fleet route, and before any forge read, so
+/// a missing caller key is the actionable error and nothing else runs.
+///
+/// # Errors
+/// The caller key is absent, empty, malformed, or its file is not 0600.
+pub fn curation_broker() -> anyhow::Result<crate::fleet_curation_broker::Broker> {
+    crate::fleet_curation_broker::Broker::resolve_from_env().map_err(anyhow::Error::msg)
 }
 
 /// The selected mode value for a read-only report (`gateway status`,
@@ -379,6 +481,26 @@ mod tests {
         for m in MODES {
             assert!(e.contains(m), "{e}");
         }
+    }
+
+    #[test]
+    fn an_empty_env_mode_counts_as_unset() {
+        assert!(inp(None, None, None).mode_is_unset());
+        assert!(!inp(Some("fleet"), None, None).mode_is_unset());
+        let mut inputs = inp(None, None, None);
+        inputs.env_mode = Some(String::new());
+        assert!(inputs.mode_is_unset());
+    }
+
+    #[test]
+    fn errors_name_the_binary_that_ran() {
+        let inputs = inp(None, None, None);
+        let e = resolve_for(&inputs, "loom-daemon").unwrap_err();
+        assert!(e.starts_with("loom-daemon: `mode` is unset"), "{e}");
+        assert!(e.contains("loom-daemon config get mode"), "{e}");
+        assert!(!e.contains("loom-tools"), "{e}");
+        let e = resolve_for(&inputs, "loom-tools").unwrap_err();
+        assert!(e.starts_with("loom-tools: `mode` is unset"), "{e}");
     }
 
     #[test]
