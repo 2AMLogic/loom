@@ -868,6 +868,150 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the unknown-directory deny names git -C /abs/path as the remedy: $PC_OUT"
 fi
 
+# --- #17159: the directory option of a launcher --------------------------------
+# env changes directory with -C / --chdir and sudo with -D / --chdir, so the
+# command behind them runs in that directory. The walk behind a launcher knew
+# options, durations and the operand of a lone flag, and nothing about which
+# operand relocates the command, so the record carried the cwd of the segment:
+# from a worktree, `env -C "$PRIMARY" git commit -m x` committed in the
+# primary and was allowed. The operand is resolved like a `git -C` operand
+# now: what the scan cannot resolve is the UNKNOWN cwd (#17094). $PRIMARY is
+# unset in the hook's own environment; $WT is bound where a row binds it.
+# Measured against GNU coreutils 9.4 (`env --chdir <dir>`, `env -iC <dir>`,
+# `env --chd=<dir>` and `env -C a -C b` all run the command in the directory
+# named) and sudo 1.9.15 (`-D, --chdir=directory`; its `-C` is --close-from).
+# A. The five reproductions of the issue, and the same option written apart.
+assert_deny_env "env -C \"\$PRIMARY\" git commit from a worktree cwd is denied" "$AGENT" \
+    "env -C \"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "env --chdir=\"\$PRIMARY\" git commit from a worktree cwd is denied" "$AGENT" \
+    "env --chdir=\"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "env -i -C \"\$PRIMARY\" git commit from a worktree cwd is denied" "$AGENT" \
+    "env -i -C \"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "sudo --chdir=\"\$PRIMARY\" git commit from a worktree cwd is denied" "$AGENT" \
+    "sudo --chdir=\"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "timeout 5 env -C \"\$PRIMARY\" git commit from a worktree cwd is denied" "$AGENT" \
+    "timeout 5 env -C \"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "env --chdir \"\$PRIMARY\" (written apart) git commit from a worktree cwd is denied" "$AGENT" \
+    "env --chdir \"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "sudo --chdir \"\$PRIMARY\" (written apart) git commit from a worktree cwd is denied" "$AGENT" \
+    "sudo --chdir \"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "env -C \"\$PRIMARY\" git switch <branch> from a worktree cwd is denied" "$AGENT" \
+    "env -C \"\$PRIMARY\" git switch other" "$PC_WT"
+assert_deny_env "env -C \"\$PRIMARY\" git checkout -b from a worktree cwd is denied" "$AGENT" \
+    "env -C \"\$PRIMARY\" git checkout -b x" "$PC_WT"
+assert_deny_env "env -C \"\$PRIMARY\" gh pr checkout from a worktree cwd is denied" "$AGENT" \
+    "env -C \"\$PRIMARY\" gh pr checkout 7" "$PC_WT"
+assert_deny_env "X=<primary>; env -C \"\$X\" git commit from a worktree cwd is denied" "$AGENT" \
+    "X=$PC_REPO; env -C \"\$X\" git commit -m x" "$PC_WT"
+assert_deny_env "env -C \$(echo <primary>) git commit from a worktree cwd is denied" "$AGENT" \
+    "env -C \$(echo $PC_REPO) git commit -m x" "$PC_WT"
+# B. A directory the scan resolves is judged where the command runs: every
+# deny row that starts in a worktree cwd names the primary, and the reverse.
+assert_deny_env "env -C <primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "env -C $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "env --chdir=<primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "env --chdir=$PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "env --chd=<primary> (an abbreviation) git commit from a worktree cwd is denied" "$AGENT" \
+    "env --chd=$PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "env -C<primary> (attached) git commit from a worktree cwd is denied" "$AGENT" \
+    "env -C$PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "env -C\"<primary>\" (attached, a quoted operand) git commit from a worktree cwd is denied" "$AGENT" \
+    "env -C\"$PC_REPO\" git commit -m x" "$PC_WT"
+assert_deny_env "env \"-C<primary>\" (the whole option one word) git commit from a worktree cwd is denied" "$AGENT" \
+    "env \"-C$PC_REPO\" git commit -m x" "$PC_WT"
+assert_deny_env "env -C\"\$PRIMARY\" (attached, unbound) git commit from a worktree cwd is denied" "$AGENT" \
+    "env -C\"\$PRIMARY\" git commit -m x" "$PC_WT"
+assert_deny_env "env -iC <primary> (a bundle) git commit from a worktree cwd is denied" "$AGENT" \
+    "env -iC $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "sudo -D <primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "sudo -D $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "sudo --chdir <primary> (written apart) git commit from a worktree cwd is denied" "$AGENT" \
+    "sudo --chdir $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "timeout 5 env -C <primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "timeout 5 env -C $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "sudo -u root env -C <primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "sudo -u root env -C $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "nohup env --chdir <primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "nohup env --chdir $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "time env -C <primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "time env -C $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "> /dev/null env -C <primary> git commit from a worktree cwd is denied" "$AGENT" \
+    "> /dev/null env -C $PC_REPO git commit -m x" "$PC_WT"
+assert_deny_env "env -C <primary> gh pr checkout from a worktree cwd is denied" "$AGENT" \
+    "env -C $PC_REPO gh pr checkout 7" "$PC_WT"
+assert_deny_env "env -C <worktree> -C <primary> git commit from a worktree cwd is denied (the last one wins)" "$AGENT" \
+    "env -C $PC_WT -C $PC_REPO git commit -m x" "$PC_WT"
+# A relative operand joins the cwd the launcher is started in. The suite's
+# worktree sits three directories below the primary (.loom/worktrees/issue-1).
+assert_deny_env "env -C ../../.. (relative, up into the primary) git commit from a worktree cwd is denied" "$AGENT" \
+    "env -C ../../.. git commit -m x" "$PC_WT"
+assert_deny_env "cd <primary> && env -C . git commit from a worktree cwd is denied (a relative operand joins the cd)" "$AGENT" \
+    "cd $PC_REPO && env -C . git commit -m x" "$PC_WT"
+assert_allow_env "env -C \"\$PRIMARY\" -C <worktree> git commit from a worktree cwd is allowed (an absolute operand replaces the unknown cwd)" "$AGENT" \
+    "env -C \"\$PRIMARY\" -C $PC_WT git commit -m x" "$PC_WT"
+assert_deny_env "echo \"\$(env -C <primary> git commit -m z)\": the relocation inside a substitution" "$AGENT" \
+    "echo \"\$(env -C $PC_REPO git commit -m z)\"" "$PC_WT"
+assert_deny_env "(env -C <primary> git commit -m z): the relocation inside a group" "$AGENT" \
+    "(env -C $PC_REPO git commit -m z)" "$PC_WT"
+# C. Allowed: the relocation names a worktree, or nothing is relocated.
+assert_allow_env "WT=<worktree>; env -C \"\$WT\" git commit inside a worktree is allowed" "$AGENT" \
+    "WT=$PC_WT; env -C \"\$WT\" git commit -m x" "$PC_WT"
+assert_allow_env "WT=<worktree>; env -C \"\$WT\" git commit from the primary cwd is allowed" "$AGENT" \
+    "WT=$PC_WT; env -C \"\$WT\" git commit -m x" "$PC_REPO"
+assert_allow_env "env -C <worktree> git commit from the primary cwd is allowed" "$AGENT" \
+    "env -C $PC_WT git commit -m x" "$PC_REPO"
+assert_allow_env "env --chdir=<worktree> git commit from the primary cwd is allowed" "$AGENT" \
+    "env --chdir=$PC_WT git commit -m x" "$PC_REPO"
+assert_allow_env "cd <worktree> && env -C . git commit from the primary cwd is allowed (a relative operand joins the cd)" "$AGENT" \
+    "cd $PC_WT && env -C . git commit -m x" "$PC_REPO"
+assert_allow_env "env FOO=bar git commit inside a worktree is allowed" "$AGENT" "env FOO=bar git commit -m x" "$PC_WT"
+assert_allow_env "env -u K V=1 git commit inside a worktree is allowed" "$AGENT" "env -u K V=1 git commit -m x" "$PC_WT"
+assert_allow_env "env -C \"\$PRIMARY\" git status is allowed (read-only)" "$AGENT" "env -C \"\$PRIMARY\" git status" "$PC_WT"
+assert_allow_env "env -C <primary> git status from a worktree cwd is allowed (read-only)" "$AGENT" \
+    "env -C $PC_REPO git status" "$PC_WT"
+assert_allow_env "env -C \"\$PRIMARY\" git commit -h is allowed" "$AGENT" "env -C \"\$PRIMARY\" git commit -h" "$PC_WT"
+assert_allow_env "env -C \"\$PRIMARY\" checkout main is allowed" "$AGENT" "env -C \"\$PRIMARY\" git checkout main" "$PC_WT"
+assert_allow_env "env -C \"\$PRIMARY\" checkout -- <file> is allowed" "$AGENT" \
+    "env -C \"\$PRIMARY\" git checkout -- somefile" "$PC_WT"
+# The relocation is the shell's, not this one: a later command of the line
+# still runs where the segment started.
+assert_deny_env "env -C <worktree> git status && git commit in the primary is denied (the relocation is a child's)" "$AGENT" \
+    "env -C $PC_WT git status && git commit -m x" "$PC_REPO"
+assert_allow_env "env -C <primary> git status && git commit inside a worktree is allowed (the relocation is a child's)" "$AGENT" \
+    "env -C $PC_REPO git status && git commit -m x" "$PC_WT"
+# D. `-C` is a directory option of env only: for sudo it is --close-from, and
+# for doas a config to check. Those operands relocate nothing.
+assert_deny_env "sudo -C 4 git commit in the primary is denied (-C of sudo is --close-from)" "$AGENT" \
+    "sudo -C 4 git commit -m x" "$PC_REPO"
+assert_allow_env "sudo -C 4 git commit inside a worktree is allowed" "$AGENT" "sudo -C 4 git commit -m x" "$PC_WT"
+assert_deny_env "sudo -u \"\$USER\" git commit in the primary is denied (the operand of -u relocates nothing)" "$AGENT" \
+    "sudo -u \"\$USER\" git commit -m x" "$PC_REPO"
+assert_deny_env "doas -C <worktree> git commit in the primary is denied (-C of doas is a config file)" "$AGENT" \
+    "doas -C $PC_WT git commit -m x" "$PC_REPO"
+assert_deny_env "env -uKC git commit in the primary is denied (KC is the operand of -u, not a flag before -C)" "$AGENT" \
+    "env -uKC git commit -m x" "$PC_REPO"
+assert_allow_env "timeout 5 git commit inside a worktree is allowed (no launcher option is read as a directory)" "$AGENT" \
+    "timeout 5 git commit -m x" "$PC_WT"
+assert_allow_env "echo env -C <primary> git commit is allowed (an argument is not the command word)" "$AGENT" \
+    "echo env -C $PC_REPO git commit -m x" "$PC_WT"
+# E. What stays out of scope (limitation 11 of the header), pinned so a change
+# in either direction is deliberate.
+assert_allow_env "env -S\"-C <primary> git commit -m z\" stays out of scope (the string operand of -S, limitation 6)" "$AGENT" \
+    "env -S\"-C $PC_REPO git commit -m z\"" "$PC_WT"
+assert_allow_env "env -\"\$F\" \"\$PRIMARY\" git commit stays out of scope (a flag through a variable the command does not bind)" "$AGENT" \
+    "env -\"\$F\" \"\$PRIMARY\" git commit -m z" "$PC_WT"
+assert_deny_env "F=C; env -\"\$F\" \"\$PRIMARY\" git commit from a worktree cwd is denied (the flag is bound in the same command)" "$AGENT" \
+    "F=C; env -\"\$F\" \"\$PRIMARY\" git commit -m z" "$PC_WT"
+# The deny for an unknown cwd cannot name a checkout; it names env -C among its causes.
+TOTAL=$((TOTAL + 1))
+PC_OUT=$(run_guard_env "$AGENT" "env -C \"\$PRIMARY\" git commit -m x" "$PC_WT") || true
+if echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'cannot resolve' \
+   && echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q -- 'env -C /abs/path'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the unknown-directory deny names env -C /abs/path as the remedy"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the unknown-directory deny names env -C /abs/path as the remedy: $PC_OUT"
+fi
+
 # --- #16138: the cwd tracker blanks a substitution body exactly, and stays
 # linear on single-line bodies. Pinned through the guard's VERDICT rather than
 # by extracting the awk helper by name (#16469), so the suite also runs against

@@ -6486,7 +6486,8 @@ primary_checkout_document_only() {
 # segment: "<cwd>\x1f<subcmd>\x1f<args>" (gh segments carry the subcmd marker
 # "gh-pr-checkout"). Threads a directory change across segments (same as
 # resolve_stash_cwd) -- `cd <dir>`, and since #17149 `pushd` / `popd` -- and a
-# `git -C <dir>` global option (relative -C joins the running cwd). Only a
+# `git -C <dir>` global option (relative -C joins the running cwd), and since
+# #17159 the directory option of a launcher (`env -C <dir> git commit`). Only a
 # segment whose COMMAND WORD is `git`, `gh pr checkout`, `cd`, `pushd` or
 # `popd` counts, so quoted text mentioning `git commit` is inert. The command
 # word is looked for past what may PRECEDE it in its segment (#15523): `(`,
@@ -6559,6 +6560,30 @@ primary_checkout_document_only() {
 #   - the operand of `git -C` is resolved like a cd's directory (pcm_chdir),
 #     so `git -C "$DIR" commit` is the UNKNOWN cwd instead of a directory
 #     that does not exist. An empty `-C ""` moves nowhere, as in git.
+#
+# THE DIRECTORY OPTION OF A LAUNCHER (#17159). A launcher option that changes
+# the directory of the command behind it was an option like any other to the
+# walk -- the operand of a lone flag was stepped over and nothing remembered
+# -- so the record carried the cwd of the segment. From a worktree,
+# `env -C "$PRIMARY" git commit -m x`, `env --chdir="$PRIMARY" git commit
+# -m x`, `env -i -C "$PRIMARY" git commit -m x`, `sudo --chdir="$PRIMARY"
+# git commit -m x` and `timeout 5 env -C "$PRIMARY" git commit -m x`
+# committed in the primary and were allowed; from the primary,
+# `env -C "$WT" git commit -m x` was denied though it commits in the
+# worktree. env relocates with -C / --chdir (GNU coreutils 9.4) and sudo
+# with -D / --chdir (sudo 1.9.15; its -C is --close-from). The operand of
+# each is resolved like the operand of `git -C` (pcm_chdir): a relative one
+# joins the directory the launcher is started in, an absolute one replaces
+# it, one the scan cannot resolve is the UNKNOWN cwd, and several are
+# applied in turn, as env applies them (measured: `env -C /tmp -C / pwd`
+# prints /). Every spelling getopt takes is read: `-C <dir>`, `-C<dir>`, a
+# bundle of flags carrying it (`env -iC <dir>`), `--chdir=<dir>`,
+# `--chdir <dir>` and the abbreviations of the long option (`env --chd=<dir>`).
+# A flag that takes an operand itself ends a bundle for this scan (`env -uKC`
+# unsets KC, and relocates nothing). The option of another launcher
+# relocates nothing: `-C` of sudo is --close-from, of doas a config file.
+# `gh pr checkout` behind such an option is recorded against that directory
+# too. What is still not relocated is limitation 11.
 #
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
@@ -6673,13 +6698,23 @@ primary_checkout_document_only() {
 #      compared by their bytes, so `g''it commit -m z`, `"git" commit -m z`,
 #      `git "commit" -m z` and a launcher built from a variable
 #      (`X="timeout 5"; $X git commit -m z`) are no record. A launcher option
-#      that relocates the command is an option like any other, so the record
-#      carries the cwd of the segment: `env -C "$DIR" git commit -m z`.
+#      that relocates the command used to be an option like any other, so
+#      the record carried the cwd of the segment (`env -C "$DIR" git commit
+#      -m z`) -- until #17159.
 #  10. FAIL-OPEN until #17139 lands, and outside #17149. qsplit() cuts a
 #      segment at the `&` of a dup redirection (`2>&1`, `>&2`, `<&-`), so
 #      `2>&1 cd <primary> && git commit -m x` is read as `2>` followed by
 #      `1 cd <primary>`: the cd is never the command word of its segment.
 #      Every other redirection spelling is stepped over by this walk.
+#  11. FAIL-OPEN, outside #17159. A directory option of a launcher is read
+#      where the walk sees it. Not relocated: the string operand of `env -S`
+#      (limitation 6); a flag written through a variable the command does not
+#      bind (`env -"$F" "$DIR" git commit -m z`, with F=C in the shell of the
+#      agent), which limitation 8 steps over; and the chroot of sudo (`sudo
+#      -R <dir> git commit -m z`, `--chroot=<dir>`), which runs the command
+#      at the root of <dir>. `sudo -i` runs the command in the home directory
+#      of the target user; it was not measured. A launcher with a directory
+#      option other than env and sudo would have to be added to pcm_reloc().
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -7216,6 +7251,92 @@ resolve_primary_mutations() {
         return pcm_chdir(toks[2], cwd)
     }
 
+    # The operand written after `=` in the option word raw (#17159): the
+    # first `=` outside its quotes. Characters inside quotes are data. A `=`
+    # that is only inside quotes (`--"chdir="x`) is still taken for the one
+    # that separates, so what it leaves cannot resolve: the directory is
+    # UNKNOWN, never a directory that does not exist.
+    function pcm_eqarg(raw,    n, C, i, c, q, first) {
+        n = split(raw, C, ""); q = ""; first = 0
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            if (c == "=" && !first) first = i
+            if (q == SQ) { if (c == SQ) q = ""; continue }
+            if (c == "\\") { i++; continue }
+            if (q == DQ) { if (c == DQ) q = ""; continue }
+            if (c == SQ || c == DQ) { q = c; continue }
+            if (c == "=") return substr(raw, i + 1)
+        }
+        return (first ? substr(raw, first + 1) : "")
+    }
+    # The shell word after the one pcm_wordat() last read (its PCM_WE), ""
+    # when there is none. PCM_WE is left that of the word read before.
+    function pcm_nextword(toks, m,    we, w) {
+        we = PCM_WE
+        if (we > m) return ""
+        w = pcm_wordat(toks, m, we)
+        PCM_WE = we
+        return w
+    }
+    # A launcher option that relocates the command behind it (#17159). env
+    # changes directory with -C / --chdir and sudo with -D / --chdir, so the
+    # command behind them runs in that directory and not in the cwd of the
+    # segment -- which is what the record carried: from a worktree,
+    # `env -C "$PRIMARY" git commit -m x` committed in the primary and was
+    # allowed (measured against real bash 5.2.21). Returns 1 when the shell
+    # word raw, resolved to w, is such an option of launcher l, and folds its
+    # operand into PCM_RCWD ("" until one relocates) with the resolver of a
+    # `git -C` operand (pcm_chdir): relative to the cwd the launcher is
+    # started in, else to the directory the last one named, as env applies
+    # several -C in turn (measured). A relative operand joins it, an
+    # absolute one replaces it, one the scan cannot resolve is the UNKNOWN
+    # cwd. PCM_RNEXT is 1 when the operand is the next word (`env -C <dir>`,
+    # `env --chdir <dir>`, `env -iC <dir>`) and 0 when it is written in the
+    # option word (`--chdir=<dir>`, `-C<dir>`).
+    # The short flag counts wherever a bundle of flags carries it (`env -iC
+    # <dir>`), and one that takes an operand itself ends the bundle for this
+    # scan (`env -uKC` unsets KC). It is looked for in the RESOLVED word, so
+    # a quoted flag (`-"C" <dir>`) is the flag; its attached operand is cut
+    # from the word as written. A long option is matched with the
+    # abbreviations getopt_long takes too: any prefix of `--chdir` -- env has
+    # no other option it could name, and for sudo only `--ch` is ambiguous
+    # (`--chroot`), which sudo rejects. `-C` of sudo is --close-from and of
+    # doas a config file: a directory option belongs to its launcher.
+    function pcm_reloc(l, raw, w, toks, m, cwd,    op, flag, argflags, n, W, i, c, k, p, qa) {
+        PCM_RNEXT = 0
+        if ((l != "env" && l != "sudo") || substr(w, 1, 1) != "-") return 0
+        flag = (l == "env" ? "C" : "D")
+        if (substr(w, 1, 2) == "--") {
+            c = index(w, "=")
+            op = (c ? substr(w, 1, c - 1) : w)
+            if (length(op) < 3 || index(op, UNKNOWN) || index("--chdir", op) != 1) return 0
+            if (c) op = pcm_eqarg(raw)
+            else { op = pcm_nextword(toks, m); PCM_RNEXT = 1 }
+        } else {
+            argflags = (l == "env" ? "uS" : "CghpRrtTu")
+            n = split(w, W, "")   # W[i] is character i of w (#16267)
+            for (i = 2; i <= n; i++) {
+                c = W[i]
+                if (c == flag) break
+                if (c == UNKNOWN || index(argflags, c)) return 0
+            }
+            if (i > n) return 0
+            k = i
+            if (k == n) { op = pcm_nextword(toks, m); PCM_RNEXT = 1 }
+            else if (!(p = index(raw, flag))) { PCM_RCWD = PCM_UNK; return 1 }
+            else {
+                # A quote opened before the flag and still open closes behind
+                # the operand (`"-C<dir>"`); one opened after it quotes it.
+                op = substr(raw, p + 1)
+                c = substr(op, length(op), 1)
+                if ((c == DQ || c == SQ) && ((split(substr(raw, 1, p), qa, c) - 1) % 2))
+                    op = substr(op, 1, length(op) - 1)
+            }
+        }
+        PCM_RCWD = pcm_chdir(op, (PCM_RCWD == "" ? cwd : PCM_RCWD))
+        return 1
+    }
+
     # The index of the command word in toks[1..m]: the first `git`, `gh`,
     # `cd`, `pushd` or `popd` past what may precede it. Skipped on the way:
     # assignments, redirections, the shell keywords and the command
@@ -7242,15 +7363,20 @@ resolve_primary_mutations() {
     # with its target (pcm_redirect); pushd and popd are read like cd; and
     # behind a launcher a word that is not literally an option or a duration
     # is resolved (pcm_word) instead of ending the walk.
-    function pcm_cmdidx(toks, m,    j, b, w, prevflag, skipopts) {
-        j = 1; skipopts = 0; PCM_EXT = 0; PCM_CMDUNK = 0; PCM_CMDW = ""
+    # #17159: an option is read as one of the launcher it follows (via, the
+    # last launcher word crossed), and one that relocates the command folds
+    # its directory into PCM_RCWD (pcm_reloc) -- "" until one does. The git /
+    # gh arm of pcm_seg() records its command there. cwd is the directory a
+    # relative operand joins.
+    function pcm_cmdidx(toks, m, cwd,    j, b, w, raw, we, via, prevflag, skipopts) {
+        j = 1; skipopts = 0; PCM_EXT = 0; PCM_CMDUNK = 0; PCM_CMDW = ""; PCM_RCWD = ""
         while (j <= m) {
             b = toks[j]
             if (b == "git" || b == "gh") { PCM_CMDW = b; return j }
             if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j = pcm_wordend(toks, m, j); continue }
             if (pcm_isredirect(b)) { j += pcm_redirect(toks, m, j); continue }
             if (cmd_is_prefix(b)) {
-                if (cmd_is_launcher(b)) PCM_EXT = 1
+                if (cmd_is_launcher(b)) { PCM_EXT = 1; via = b }
                 j++; skipopts = 1; prevflag = 0; continue
             }
             w = cmdword_static(b)
@@ -7273,7 +7399,16 @@ resolve_primary_mutations() {
                 # record nothing. The walk stops only at a resolved word that
                 # is none of those: that is the command (`xargs -I{} echo git
                 # commit`).
-                w = pcm_word(pcm_wordat(toks, m, j), "argument")
+                raw = pcm_wordat(toks, m, j)
+                we = PCM_WE
+                w = pcm_word(raw, "argument")
+                # #17159. An option that relocates the command is read before
+                # the other rules of the walk for the word, as its operand may be
+                # one the scan cannot resolve (`--chdir="$DIR"`). The word
+                # itself is stepped over exactly as before: a lone short flag
+                # or a long flag without `=` takes the next word as its
+                # operand, and so does a bundle that ends in the flag.
+                if (pcm_reloc(via, raw, w, toks, m, cwd)) { prevflag = PCM_RNEXT; j = we; continue }
                 if (index(w, UNKNOWN)) { prevflag = 0; j = PCM_WE; continue }
                 # Only a lone short flag or a long flag without `=` may take
                 # the next word as its operand; `-I{}` and `--signal=TERM`
@@ -7299,7 +7434,7 @@ resolve_primary_mutations() {
         m = split(wseg, toks, /[ \t]+/)
         if (m == 0) return cwd
         for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
-        ci = pcm_cmdidx(toks, m)
+        ci = pcm_cmdidx(toks, m, cwd)
         if (ci == 0) return (PCM_CMDUNK ? PCM_UNK : cwd)
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
@@ -7318,14 +7453,17 @@ resolve_primary_mutations() {
         # `gh [global flags] pr checkout <N>` (#14973, #15003): gh fetches the
         # PR head into the checkout and moves it there. Resolved from the
         # segment cwd (a `cd` prefix threads through above; gh has no -C
-        # option). Emitted with a marker subcmd the caller denies outright.
+        # option), or from the directory the option of a launcher named (#17159).
+        # Emitted with a marker subcmd the caller denies outright.
         if (toks[1] == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
-                printf "%s\037gh-pr-checkout\037\n", cwd
+                printf "%s\037gh-pr-checkout\037\n", (PCM_RCWD == "" ? cwd : PCM_RCWD)
             return cwd
         }
-        gcwd = cwd
+        # #17159: the command runs where the directory option of a launcher put
+        # it (PCM_RCWD), else in the segment cwd.
+        gcwd = (PCM_RCWD == "" ? cwd : PCM_RCWD)
         k = 2
         while (k <= m && toks[k] ~ /^-/) {
             if (toks[k] == "-C" && k < m) {
@@ -16079,6 +16217,15 @@ primary_checkout_registry_protected() {
 # operand is resolved like the directory of a cd, and a word behind a
 # launcher is resolved -- and stepped over when it cannot be. Each used to be
 # allowed.
+# Also denied (#17159): the same mutation behind the directory option of a
+# launcher. The record carried the cwd of the segment, so from a worktree
+# `env -C "$PRIMARY" git commit -m x`, `env --chdir="$PRIMARY" git commit
+# -m x`, `env -i -C "$PRIMARY" git commit -m x`, `sudo --chdir="$PRIMARY"
+# git commit -m x` and `timeout 5 env -C "$PRIMARY" git commit -m x` were
+# allowed, and from the primary `env -C "$WT" git commit -m x` was denied
+# though it commits in the worktree. The operand is resolved like the operand
+# of `git -C` (pcm_chdir), and what cannot be resolved is the UNKNOWN cwd.
+# The first used to be allowed; the second, denied.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
@@ -16212,7 +16359,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
             if [[ "$_pcm_unknown" == true ]]; then
                 # #17094: no checkout can be named -- resolving it is what the
                 # scan could not do -- so the remedy is named instead.
-                deny "Blocked: $COMMAND ($_pcm_cmd in a directory this guard cannot resolve statically — a disguised cd spelling (c\$()d, \${C:-c}d, a command word built from a variable or a glob), a directory named through a variable the command does not bind (cd \"\$DIR\", git -C \"\$DIR\" commit), an option word in a variable (cd \$OPTS <dir>), cd - (\$OLDPWD), or a pushd / popd that moves to an entry of the directory stack (pushd \"\$DIR\", pushd +1, popd). During an agent step that directory is treated as the PRIMARY checkout, which this would move off the default branch or commits onto, holding fleet sync (wrong-branch). Name the directory literally (cd /abs/path && git commit, git -C /abs/path commit), bind it in the same command (D=/abs/path; cd \"\$D\" && git commit), or run git from inside the issue worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
+                deny "Blocked: $COMMAND ($_pcm_cmd in a directory this guard cannot resolve statically — a disguised cd spelling (c\$()d, \${C:-c}d, a command word built from a variable or a glob), a directory named through a variable the command does not bind (cd \"\$DIR\", git -C \"\$DIR\" commit, env -C \"\$DIR\" git commit), an option word in a variable (cd \$OPTS <dir>), cd - (\$OLDPWD), or a pushd / popd that moves to an entry of the directory stack (pushd \"\$DIR\", pushd +1, popd). During an agent step that directory is treated as the PRIMARY checkout, which this would move off the default branch or commits onto, holding fleet sync (wrong-branch). Name the directory literally (cd /abs/path && git commit, git -C /abs/path commit, env -C /abs/path git commit), bind it in the same command (D=/abs/path; cd \"\$D\" && git commit), or run git from inside the issue worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
             fi
             deny "Blocked: $COMMAND ($_pcm_cmd in the PRIMARY checkout $_pcm_top during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi

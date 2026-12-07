@@ -2526,10 +2526,33 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   `git -C /abs/path commit` among its remedies. Still not a record (the
   limitation list in `resolve_primary_mutations()`'s header): a `git` / `gh`
   word or subcommand that is not its literal bytes (`g''it commit`,
-  `"git" commit`, `git "commit"`), and `env -C <dir> git commit`, which
-  relocates the command behind the launcher. A dup redirection before the
-  command word (`2>&1 cd <primary> && git commit`) is cut by `qsplit()` at
+  `"git" commit`, `git "commit"`). A dup redirection before the command
+  word (`2>&1 cd <primary> && git commit`) is cut by `qsplit()` at
   its `&` and stays open until #17139.
+- **Denied, #17159** (the directory option of a launcher): `env` changes
+  directory with `-C` / `--chdir` and `sudo` with `-D` / `--chdir`, so the
+  command behind them runs in that directory and is judged there — the
+  record used to carry the cwd of the segment. `env -C "$PRIMARY" git commit
+  -m x` from a worktree (the variable unbound in the hook's own environment,
+  as a variable of the agent's shell always is) is an **unknown cwd** and
+  denied, as `git -C "$PRIMARY" commit` is; `X=<worktree>; env -C "$X" git
+  commit` is judged in the worktree; and from the primary checkout
+  `env -C <worktree> git commit` is allowed, where it used to be denied. The
+  operand is resolved exactly like a `git -C` operand: a relative one joins
+  the directory the launcher is started in, an absolute one replaces it,
+  and several are applied in turn. Every spelling getopt takes is read:
+  `-C <dir>`, `-C<dir>`, a bundle of flags carrying it (`env -iC <dir>`),
+  `--chdir=<dir>`, `--chdir <dir>` and the abbreviations of the long option
+  (`env --chd=<dir>`). `gh pr checkout` behind such an option is judged
+  there too, and the same option of another launcher relocates nothing
+  (`sudo -C <num>` is `--close-from`). Against an unknown cwd only what a
+  primary checkout itself allows is allowed (above): `env -C "$PRIMARY" git
+  commit -h`, `... git checkout main`, `... git checkout -- <path>` and
+  read-only git stay allowed. The deny names `env -C /abs/path git commit`
+  among its remedies. Still not relocated (limitation 11): the string
+  operand of `env -S`, a flag written through a variable the command does
+  not bind (`env -"$F" "$DIR" git commit`), and the chroot of sudo
+  (`sudo -R <dir>`, `--chroot=<dir>`).
 - **Allowed**: everything inside a linked worktree; anything in a repository
   that is neither the workspace's nor a registered root's (an unregistered
   clone is a stranger, as before); checkout/switch whose target
