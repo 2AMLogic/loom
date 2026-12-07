@@ -12080,7 +12080,7 @@ function emit_redirs(cwd,   j, k, mt, tk, op, closed, rw) {
         # but a redirection TOUCHING it (`>&2>f`, `2>&1>>f`, `<&0>f`) is one
         # whitespace-delimited token: bash opens that file, so skip the dup
         # operand and keep scanning the remainder of the token.
-        while (match(mt, /^[0-9]*[<>]&([0-9]+|-)/) && RLENGTH < length(mt)) {
+        while (match(mt, /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]&([0-9]+|-)/) && RLENGTH < length(mt)) {
             tk = substr(tk, RLENGTH + 1)
             mt = substr(mt, RLENGTH + 1)
         }

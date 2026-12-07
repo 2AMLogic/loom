@@ -3078,7 +3078,7 @@ assert_deny "write-confinement (#17139 control): CWD=linked worktree, plain '>' 
 # A redirection TOUCHING a descriptor duplication sits in the same
 # whitespace-delimited token; the scanner must emit the same target with and
 # without the intervening space (judge finding on #17158).
-for _pair in '2>&1|>' '>&2|>' '2>&1|>>' '<&0|>' '>&2|>>'; do
+for _pair in '2>&1|>' '>&2|>' '2>&1|>>' '<&0|>' '>&2|>>' '{v}>&1|>' '{v}<&0|>' '{v}>&1|>>'; do
     _dup=${_pair%%|*}; _red=${_pair##*|}
     assert_deny_reason_matches "write-confinement (#17139): CWD=linked worktree, 'echo hi ${_dup}${_red}MAIN/evil.sh' (touching) denies naming the target" \
         "echo hi ${_dup}${_red}$WT_REPO_LINKED/evil.sh" \
