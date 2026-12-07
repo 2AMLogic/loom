@@ -58,6 +58,11 @@ pub(super) fn bare_forms(name: &str) -> [String; 2] {
     ]
 }
 
+/// jq's `//` alternative operator treats `null` and `false` as absent.
+fn is_jq_absent(v: &Value) -> bool {
+    matches!(v, Value::Null | Value::Bool(false))
+}
+
 fn is_wired(entries: &[Value], name: &str) -> bool {
     let marker = format!(".loom/hooks/{name}");
     entries
@@ -165,29 +170,45 @@ impl Wiring {
             if !present(&row.name) {
                 continue;
             }
-            let hooks = obj
-                .entry("hooks")
-                .or_insert_with(|| Value::Object(Map::new()));
+            // jq's `// default` treats null and false as absent, so a null
+            // container is initialised exactly as provision-hooks.sh does at
+            // each of the three levels (`.hooks`, `.hooks[event]`, a slot's
+            // `.hooks`); any other wrong type is an error there, so Unusable.
+            let hooks = obj.entry("hooks").or_insert(Value::Null);
+            if is_jq_absent(hooks) {
+                *hooks = Value::Object(Map::new());
+            }
             let Some(hooks) = hooks.as_object_mut() else {
                 return Wired::Unusable("`hooks` is not an object".to_string());
             };
-            let entries = hooks
-                .entry(row.event.as_str())
-                .or_insert_with(|| Value::Array(Vec::new()));
+            let entries = hooks.entry(row.event.as_str()).or_insert(Value::Null);
+            if is_jq_absent(entries) {
+                *entries = Value::Array(Vec::new());
+            }
             let Some(entries) = entries.as_array_mut() else {
                 return Wired::Unusable(format!("`hooks.{}` is not an array", row.event));
             };
-            // The release's matcher slot is selected first, and both the
-            // duplicate check and the in-place upgrade are limited to it, as
-            // provision-hooks.sh's `_phook_merge_one` does: a copy under
-            // another matcher neither suppresses the insertion nor gets
-            // converged.
+            // The release's matcher slot is selected first (by matcher alone,
+            // whatever its hook list holds), and both the duplicate check and
+            // the in-place upgrade are limited to it, as provision-hooks.sh's
+            // `_phook_merge_one` does: a copy under another matcher neither
+            // suppresses the insertion nor gets converged.
             let slot_idx = entries.iter().position(|e| {
-                e.get("matcher").and_then(Value::as_str).unwrap_or("") == row.matcher
-                    && e.get("hooks").is_none_or(Value::is_array)
+                e.get("matcher")
+                    .filter(|m| !is_jq_absent(m))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    == row.matcher
             });
             if let Some(i) = slot_idx {
-                let slot = std::slice::from_mut(&mut entries[i]);
+                let slot = &mut entries[i];
+                if let Some(o) = slot.as_object_mut() {
+                    let list = o.entry("hooks").or_insert(Value::Null);
+                    if is_jq_absent(list) {
+                        *list = Value::Array(Vec::new());
+                    }
+                }
+                let slot = std::slice::from_mut(slot);
                 if is_wired(slot, &row.name) {
                     changed |= row.converge(slot);
                     continue;

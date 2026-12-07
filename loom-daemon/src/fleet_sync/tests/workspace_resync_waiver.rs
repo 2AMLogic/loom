@@ -918,6 +918,26 @@ fn settings_json_is_eligible_when_the_release_moves_a_launcher_to_another_matche
 }
 
 #[test]
+fn settings_json_is_eligible_when_the_base_holds_null_containers_the_installer_initialises() {
+    // jq's `// default` turns a null container into an empty one at each of
+    // the three levels, so the shell installer wires into the existing slot
+    // (or creates the container); the replay must produce the same JSON.
+    for base in [
+        r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":[]}]}}"#,
+        r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":null}]}}"#,
+        r#"{"hooks":{"SessionStart":null}}"#,
+        r#"{"hooks":null}"#,
+    ] {
+        let f = newer_release_pr(base, release_output(base));
+        assert!(
+            matches!(evaluate(&f, 1), Verdict::Eligible { .. }),
+            "{base}: {}",
+            why(&evaluate(&f, 1))
+        );
+    }
+}
+
+#[test]
 fn settings_json_holds_when_the_producer_uses_other_rendering_or_update_rules() {
     // Both releases declare the same data. Change one rule at a time in
     // the Rust writer and the independent shell producer.
