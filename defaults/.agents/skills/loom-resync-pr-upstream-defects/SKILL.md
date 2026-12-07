@@ -76,10 +76,14 @@ _resync_list() {
 
 # _resync_hit <entries> <path> -- succeed when an entry names <path>. Entries
 # may be spelled ".loom/"-relative or repo-relative (#6515), and ".claude/"
-# and ".agents/" paths either way too.
+# and ".agents/" paths either way too. A generated skill has one name more,
+# the installer's own: resync_agent_skills() hands sync_one() the rel
+# "agents-skills/<name>/SKILL.md", so an entry in that spelling names a
+# ".agents/skills/<name>/SKILL.md" path (#17295). No other path gains one.
 _resync_hit() {
-  local e l
-  for e in "$2" "${2#.loom/}" "${2#.claude/}" "${2#.agents/}"; do
+  local e l inst="$2"
+  [[ "$inst" == .agents/skills/* ]] && inst="agents-skills/${inst#.agents/skills/}"
+  for e in "$2" "${2#.loom/}" "${2#.claude/}" "${2#.agents/}" "$inst"; do
     while IFS= read -r l; do [[ "$l" == "$e" ]] && return 0; done <<<"$1"
   done
   return 1
@@ -329,6 +333,22 @@ copy without the marker (a consumer-authored or detached skill), or a missing
 `DIFF_BASE` leaves it `OFF_SURFACE`, and a pin on it keeps it the repo's
 (`REPO_OWNED`); either way it blocks, as before — the bytes proof alone cannot
 tell that removal from a deletion of the repo's own.
+
+**A pin on a generated skill holds in the installer's own spelling too**
+(#17295). `resync_agent_skills()` hands `sync_one()` the rel
+`agents-skills/<name>/SKILL.md`, so that — not the repo-relative path — is the
+form the resync's report prints for a skill and the form
+`.loom/docs/daemon-reference.md` lists as accepted; a consumer who pins a
+forked skill that way does keep the installer off it. `_resync_hit` asked for
+the repo-relative path and its `.agents/`-stripped form alone and never tried
+that one: a modified `.agents/skills/loom-<name>/SKILL.md` under such a pin
+read `PAYLOAD`, and a resync-titled PR that overwrote the fork by hand was
+waived, while the release's own dry-run at the base reports the file `skipped
+(pinned in .loom/resync-ignore)`. `_resync_hit` now tries that spelling for
+`.agents/skills/` paths only, so the file reads `REPO_OWNED`, modified or
+removed, and the PR blocks — as it always did under the repo-relative
+spelling, which the classifier honours and the installer does not (its
+dead-pin report suggests the other form).
 
 ### File it upstream (Judge and Doctor)
 
