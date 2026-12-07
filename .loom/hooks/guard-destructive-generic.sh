@@ -234,9 +234,35 @@ guard_verdict_telemetry() {
     return 0
 }
 
+# Rust guard shadow (epic #17177, ADR 0028): the Rust guard (loom-guard,
+# linked into loom-daemon) judges the same call beside this one and records a
+# `guard.shadow` span when it would act, could not fully read the command, or
+# disagrees with this guard (loom-daemon/src/guard_shadow.rs). This guard
+# stays the enforcer. Installed as an EXIT trap below, only inside a traced
+# execution and unless LOOM_GUARD_RUST_SHADOW is off, so it sees every exit
+# path: deny()/ask() (which set the two globals through log_guard_decision)
+# and every silent allow. It runs after the decision JSON is written, prints
+# nothing (stdout and stderr go to /dev/null), and the binary stops itself at
+# its own deadline (--deadline-ms, 50 ms by default; no timeout(1) on macOS).
+# guards.rustShadow in config is read by the binary, so the default-on case
+# costs no jq here. The original stdin ($INPUT) goes on stdin, never argv.
+_GUARD_BASH_VERDICT=allow
+_GUARD_BASH_RULE=""
+# requires-daemon: guard optional   #17177 — shadow only; an older daemon's "unrecognized subcommand" exit is discarded, so the bash verdict stands and no guard.shadow span is written.
+# shellcheck disable=SC2329  # invoked from the EXIT trap installed below
+rust_guard_shadow() {
+    local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    { printf '%s' "$INPUT" | "$bin" guard bash --shadow \
+        --bash-verdict "$_GUARD_BASH_VERDICT" --bash-rule "$_GUARD_BASH_RULE" >/dev/null 2>&1; } 2>/dev/null || true
+    return 0
+}
+
 log_guard_decision() {
     # Args: <decision> <tier> <pattern-tag>. The command is read from the global
     # $COMMAND and redacted here. Returns 0 unconditionally.
+    _GUARD_BASH_VERDICT="$1"
+    _GUARD_BASH_RULE="${3:-$1}"
     guard_verdict_telemetry "$1" "${3:-$1}" || true
     decision_log_enabled || return 0
     local decision="$1" tier="$2" tag="${3:-$1}"
@@ -279,6 +305,15 @@ trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknow
 
 # Read stdin safely — if cat or jq fails, the ERR trap fires and we allow
 INPUT=$(cat 2>/dev/null) || INPUT=""
+
+# Rust guard shadow (epic #17177): see rust_guard_shadow above. Two env reads,
+# no fork, outside a traced execution or with LOOM_GUARD_RUST_SHADOW off.
+if [[ -n "$INPUT" && -n "${LOOM_TRACE_CONTEXT_FILE:-}" && -n "${LOOM_TRACEPARENT:-}" ]]; then
+    case "${LOOM_GUARD_RUST_SHADOW:-}" in
+        0|false|no|off) ;;
+        *) trap 'rust_guard_shadow' EXIT ;;
+    esac
+fi
 
 # Verify jq is available before attempting to parse
 if ! command -v jq &>/dev/null; then
@@ -12040,6 +12075,54 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         }
     }
 }
+# Bash accepts an fd number, a close (-), or a move (fd followed by an
+# unquoted -). Only stdout also accepts a filename with >&. A leading
+# unquoted - is a close token, so any suffix is not part of a filename.
+function popd_dup_ok(op, raw,   value) {
+    if (raw ~ /^-/) return raw == "-"
+    value = cmdword_static(raw)
+    if (CMDW_UNKNOWN || value == "") return 0
+    if (raw ~ /-$/) return value ~ /^[0-9]+-$/
+    return value ~ /^([0-9]+|-)$/ || op ~ /^(0*1)?>&$/
+}
+# Classify popd after consuming its shell redirections (#16955). Read one
+# operator and operand at a time, so an adjacent redirect starts a new token
+# and a redirect target named -n is never a builtin option. Counts and
+# unrecognized words leave the stack and cwd unknown. Filesystem and fd
+# availability at execution time are outside this syntax check (#16979).
+function popd_form(si, rest,   op, raw, value, nocd, endopts) {
+    while (1) {
+        sub(/^[ \t]+/, "", rest)
+        if (rest == "") return nocd ? "nocd" : "cd"
+        op = ""
+        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
+            op = substr(rest, 1, RLENGTH)
+            rest = substr(rest, RLENGTH + 1)
+            # qsplit cuts >& and <& at the ampersand. Rejoin only when it
+            # immediately follows the operator; a spaced & is a separator.
+            if (rest == "" && op ~ /^[0-9]*[<>]$/ && qsplit_op[si] == "&" && si < n) {
+                op = op "&"
+                rest = segs[++si]
+            }
+            sub(/^[ \t]+/, "", rest)
+        }
+        # One shell word made up of literal, escaped, or quoted pieces.
+        # Preserve quoting for cmdword_static; a metacharacter outside a
+        # word either starts the next redirect or leaves the form unknown.
+        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
+        raw = substr(rest, 1, RLENGTH)
+        rest = substr(rest, RLENGTH + 1)
+        if (op != "") {
+            if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
+        } else {
+            value = cmdword_static(raw)
+            if (CMDW_UNKNOWN) return "other"
+            if (value == "--") endopts = 1
+            else if (value == "-n") { if (!endopts) nocd = 1 }
+            else return "other"
+        }
+    }
+}
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
 # words; a `)` or `{` that merely ENDS a word (a case-item closer `a)`, a
@@ -12167,6 +12250,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12395,9 +12479,33 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
-            # `popd` undoes the most recent `pushd` of THIS command (#12082).
+            # `popd` undoes the most recent `pushd` of THIS command (#12082) --
+            # only the BARE builtin does. The words after it decide whether
+            # bash changes directory at all (popd_form(), #16955): this arm
+            # used to restore the saved cwd for every popd, so after
+            # `pushd d >/dev/null; popd -n` -- which drops a stack entry and
+            # stays in d -- a relative write was judged against the directory
+            # pushd saved while it landed in d.
             if (!testseg[i] && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                pd_form = popd_form(i, substr(seg, 5))
+                if (pd_form == "nocd") {
+                    # `popd -n` never changes directory, so the cwd tracked
+                    # (or re-established by an absolute cd) stays valid even
+                    # when the stack is no longer trusted.
+                    if (!pd_poisoned && pd_depth > 0) pd_depth--
+                } else if (pd_form == "other") {
+                    # A counted popd may have removed ANY stack entry, so the
+                    # tracked stack is as unknown as the cwd: a later bare
+                    # popd of this command can return anywhere. The cwd is
+                    # unknown from the next segment on, and the stack is not
+                    # trusted again for the rest of the command.
+                    pd_poisoned = 1
+                    pend_unknown = 1
+                } else if (pd_poisoned) {
+                    pend_unknown = 1
+                } else if (pd_depth > 0) {
+                    curcwd = pd_stack[pd_depth]; pd_depth--
+                }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -14090,7 +14198,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a popd with an argument this guard cannot place, such as a +N / -N stack count (#16955)), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, use a bare popd or popd -n, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
