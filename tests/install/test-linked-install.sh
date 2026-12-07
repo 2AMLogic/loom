@@ -455,6 +455,44 @@ assert_eq "misdirected link: both directories are still in the channel" "yes" \
   "$([[ -d "$HOST/stable/docs" && -d "$HOST/stable/roles" ]] && echo yes || echo no)"
 assert_eq "misdirected link: the link itself is left as it is" "$HOST/stable/roles" "$(readlink "$C8/.loom/docs")"
 assert_eq "misdirected link: a refused resync writes nothing in the consumer" "$DIRTY" "$(git -C "$C8" status --porcelain)"
+# A healthy verdict needs every link's recorded target read AND compared
+# (#17126): an unavailable reader and a path with no recorded target are
+# refusals, never a pass. Each case redirects one link, so a gate that skipped
+# the comparison would answer 0.
+C9="$WORK/c9"
+make_consumer "$C9" stable
+rm "$C9/.loom/docs" && ln -s "$HOST/stable/roles" "$C9/.loom/docs"
+mkdir -p "$WORK/nolib/lib"
+cp "$REPO_ROOT/defaults/scripts/resync-installed.sh" "$WORK/nolib/"
+for f in "$REPO_ROOT"/defaults/scripts/lib/*.sh; do
+  [[ "$(basename "$f")" = install-metadata-json.sh ]] || cp "$f" "$WORK/nolib/lib/"
+done
+OUT="$(cd "$C9" && "$WORK/nolib/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "shared reader library missing: exit 2" "2" "$RC"
+assert_eq "shared reader library missing: says the targets cannot be checked" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'recorded targets cannot be checked' && echo yes || echo no)"
+OUT="$(cd "$C9" && PATH="$WORK/nojq-bin" "$WORK/nolib/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "shared reader library missing, no jq or Python: exit 2" "2" "$RC"
+# A healthy consumer whose marker lost one link's row from installed_links.
+C10="$WORK/c10"
+make_consumer "$C10" stable
+jq 'del(.installed_links[] | select(.path == ".loom/docs"))' "$C10/.loom/install-metadata.json" \
+  > "$C10/.loom/m.tmp" && mv "$C10/.loom/m.tmp" "$C10/.loom/install-metadata.json"
+OUT="$(cd "$C10" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "healthy link with no recorded target: exit 2" "2" "$RC"
+assert_eq "healthy link with no recorded target: the path is named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF '.loom/docs has no recorded target' && echo yes || echo no)"
+# The same marker with the link redirected (the Judge's partial-read case).
+rm "$C10/.loom/docs" && ln -s "$HOST/stable/roles" "$C10/.loom/docs"
+OUT="$(cd "$C10" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "redirected link with no recorded target: exit 2" "2" "$RC"
+# An empty read: no installed_links at all.
+C11="$WORK/c11"
+make_consumer "$C11" stable
+jq 'del(.installed_links)' "$C11/.loom/install-metadata.json" > "$C11/.loom/m.tmp" \
+  && mv "$C11/.loom/m.tmp" "$C11/.loom/install-metadata.json"
+OUT="$(cd "$C11" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "no recorded targets at all: exit 2" "2" "$RC"
 
 echo ""
 echo "=== 5. verify-install.sh on an intact and a drifted linked consumer ==="
