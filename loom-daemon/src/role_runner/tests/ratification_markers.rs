@@ -1347,6 +1347,233 @@ fn trailing_stop_review_posts_marker_with_raw_text() {
     assert!(ee[0].1.contains("**Overall verdict:** request-changes."), "{}", ee[0].1);
 }
 
+// ---- #16949: the Codex runner's trailer is not review text -------------------
+
+/// The trailer `spawn-codex.sh` writes after the model's final message — the
+/// shape measured on 2026-12-03 (2AMLogic/2am#9312): the CLI's `tokens used`
+/// summary, the launcher's colorized `spawn-codex:` diagnostics (ANSI escapes
+/// in caret notation, as that capture held them), a bash diagnostic from the
+/// launcher script, and the adapter's terminal record.
+const CODEX_TRAILER: &str = "tokens used\n\
+     37,443\n\
+     ^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: session=01a23d51-f5f2-7fa0-bf13-f2021babe003\n\
+     ^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: transcript=/home/ubuntu/.loom/codex-profiles/agent-8/sessions/2026/12/03/rollout-2026-12-03T19-11-51-01a23d51-f5f2-7fa0-bf13-f2021babe003.jsonl\n\
+     ^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: tokens_used=37443\n\
+     /home/ubuntu/GitHub/sg13g2-pll/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n\
+     # LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none\n";
+
+/// The launcher lines that end a codex session, one kind at a time: each is
+/// the first trailer line in some log, so each ends the review alone. The
+/// timestamped diagnostics come in both forms a captured log holds — the
+/// escape byte, and its `^[` caret rendering.
+const CODEX_TRAILER_LINES: [&str; 11] = [
+    "tokens used",
+    "^[[0;34m[2026-12-03T19:14:28Z]^[[0m spawn-codex: session=01a23d51-f5f2-7fa0-bf13-f2021babe003",
+    "\u{1b}[0;34m[2026-12-03T19:14:28Z]\u{1b}[0m spawn-codex: tokens_used=37443",
+    "^[[1;33m[2026-12-03T19:14:28Z]^[[0m WARN spawn-codex: exited 0 but the sandbox refused every shell command",
+    "\u{1b}[0;31m[2026-12-03T19:14:28Z]\u{1b}[0m ERROR spawn-codex: classifier returned an invalid category",
+    "/home/ubuntu/GitHub/sg13g2-pll/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "/home/ubuntu/customer worktree/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "/home/ubuntu/Pat's workspace/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input",
+    "# LOOM_TERMINAL_RESULT v=1 provider=aider account=unknown category=SUCCESS exit_code=0",
+    "# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none",
+];
+
+#[test]
+fn parse_review_ends_at_the_codex_trailer() {
+    for key in [Key::Ee, Key::Market] {
+        let review = valid_review(key);
+        let r = parse_review(key, &format!("{LAUNCHER_NOISE}{review}{CODEX_TRAILER}"))
+            .expect("the verdict still parses");
+        assert_eq!(r.token, key.approving_tokens()[0], "{key:?}");
+        assert_eq!(r.text, review.trim_end(), "{key:?}");
+    }
+}
+
+#[test]
+fn each_codex_trailer_line_ends_the_review_on_its_own() {
+    for key in [Key::Ee, Key::Market] {
+        for line in CODEX_TRAILER_LINES {
+            let out = format!("{}{line}\nwritten after the trailer\n", valid_review(key));
+            let r = parse_review(key, &out).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+            assert_eq!(r.token, key.approving_tokens()[0], "{line:?}");
+            assert_eq!(r.text, valid_review(key).trim_end(), "{line:?}");
+        }
+    }
+}
+
+#[test]
+fn review_prose_that_mentions_the_trailer_words_is_review_text() {
+    // Only a line that is the trailer's shape ends the review; a real
+    // terminal record appended after the final finding still ends extraction.
+    const REAL_TERMINAL_RECORD: &str = "# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 \
+         category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none";
+    for key in [Key::Ee, Key::Market] {
+        for line in [
+            "The runner's `tokens used` count was 50,756.",
+            "tokens used by the session are not a finding.",
+            "- tokens used: 50,756",
+            "`spawn-codex: session=01a23d51-f5f2-7fa0-bf13-f2021babe003` was the launcher's last line.",
+            "spawn-codex: tokens_used=37443 is launcher output, not a finding.",
+            "At [2026-12-03T19:14:28Z] the session ended with no further spawn-codex: line.",
+            "spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input, quoted without its path.",
+            "`customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input`",
+            "- /home/ubuntu/customer worktree/.loom/scripts/spawn-codex.sh: line 1477: warning: ignored null byte",
+            "1. Investigate scripts/spawn-codex.sh: line 1477: warning: ignored null byte in input.",
+            "`# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8` closes the session.",
+            "# LOOM_TERMINAL_RESULT is the record to read",
+            "# LOOM_TERMINAL_RESULT v=4 compatibility",
+            "# LOOM_TERMINAL_RESULT v=4",
+            "# LOOM_TERMINAL_RESULT v=4 provider=codex notes",
+            "# LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 extra",
+        ] {
+            let out = format!(
+                "{}{line}\nlast line of the review\n{REAL_TERMINAL_RECORD}\nwritten after the trailer\n",
+                valid_review(key)
+            );
+            let r = parse_review(key, &out).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+            assert!(r.text.contains(line), "{line:?} is prose: {:?}", r.text);
+            assert!(r.text.ends_with("last line of the review"), "{line:?}: {:?}", r.text);
+            assert!(!r.text.contains("written after the trailer"), "{line:?}: {:?}", r.text);
+        }
+    }
+}
+
+#[test]
+fn parse_review_starts_at_the_heading_however_its_line_begins() {
+    // The measured gluing (2AMLogic/2am#9312): a codex role log is the
+    // reviewer's stdout and the CLI's stderr written into one file, with no
+    // line break where they meet — so the heading follows a source citation,
+    // a table row or a `codex_core` diagnostic on the same line.
+    for (key, token) in [(Key::Ee, "approve"), (Key::Market, "competitive")] {
+        let review = format!(
+            "{} sg13g2-pll\n\n**Overall verdict:** {token}, small and sane.\n\n\
+             ### Sources\n\n\
+             - sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md\n",
+            key.review_heading()
+        );
+        for before in [
+            "- sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md",
+            "| [Design evidence tiers](https://github.com/2AMLogic/klayout-tools/blob/main/docs/design-evidence-tiers.md) | Block kind, verification rules and T1 items 5, 6 and 9 | Corner coverage and reproducibili",
+            "2026-11-30T20:39:49.583479Z ERROR codex_core::session: failed to record rollout items: thread 01a22e2d-3",
+        ] {
+            let out = format!("{LAUNCHER_NOISE}{before}{review}{CODEX_TRAILER}");
+            let r = parse_review(key, &out).unwrap_or_else(|e| panic!("{before:?}: {e}"));
+            assert_eq!(r.token, token, "{key:?}: {before:?}");
+            assert_eq!(r.text, review.trim_end(), "{key:?}: {before:?}");
+        }
+    }
+}
+
+/// A review for `key` of exactly `len` characters: the heading, the verdict
+/// line, a findings paragraph and a `### Sources` section whose last line is
+/// a citation.
+fn sized_review(key: Key, token: &str, len: usize) -> String {
+    let head = format!(
+        "{} sg13g2-pll\n\n**Overall verdict:** {token}, small and sane.\n\n### Findings\n\n",
+        key.review_heading()
+    );
+    let sources = "\n### Sources\n\n\
+                   - sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md\n";
+    let review = format!("{head}{}{sources}", "x".repeat(len - head.len() - sources.len()));
+    assert_eq!(review.chars().count(), len);
+    review
+}
+
+#[test]
+fn a_review_that_fits_posts_one_marker_though_the_log_carries_the_codex_trailer() {
+    // The reproduction from the issue: 3,990 characters fit one part. With
+    // the citation glued onto the heading line and the runner's trailer
+    // after the last source line counted in, the review was posted as two
+    // comments, the second nothing but trailer.
+    const CITATION: &str =
+        "- sky130-pll@ef92ef40 spec/decision-records/DR-007-lock-detector-provisional-contract.md";
+    const SPACED_PATH_TRAILER: &str =
+        "customer worktree/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n\
+         # LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-8 category=SUCCESS exit_code=0 model=gpt-6.2-astra effort=medium tier=none\n";
+    const APOSTROPHE_PATH_TRAILER: &str =
+        "/home/ubuntu/Pat's workspace/.loom/scripts/spawn-codex.sh: line 1477: warning: command substitution: ignored null byte in input\n";
+    let raw_ansi_trailer = CODEX_TRAILER.replace("^[", "\u{1b}");
+    assert!(raw_ansi_trailer.contains("\u{1b}[0;34m") && !raw_ansi_trailer.contains("\u{1b}[["));
+    for trailer in [
+        CODEX_TRAILER.to_string(),
+        raw_ansi_trailer,
+        SPACED_PATH_TRAILER.to_string(),
+        APOSTROPHE_PATH_TRAILER.to_string(),
+    ] {
+        for (key, token, role) in [
+            (Key::Ee, "approve", "ratification-ee"),
+            (Key::Market, "competitive", "ratification-market"),
+        ] {
+            let review = sized_review(key, token, 3_990);
+            let log = format!("{LAUNCHER_NOISE}{CITATION}{review}{trailer}");
+            let (ee, market) = if key == Key::Ee {
+                (log, valid_review(Key::Market))
+            } else {
+                (valid_review(Key::Ee), log)
+            };
+            let mut r = KeyedRunner {
+                ee,
+                market,
+                calls: Vec::new(),
+            };
+            let sink = Sink::default();
+            run_lane(
+                &cfg(),
+                None,
+                "o/r",
+                &Prs {
+                    author: "alice",
+                    listed: 0.into(),
+                },
+                &Instr { fail_market: false },
+                &sink,
+                &mut r,
+            );
+            let posted = sink.posted.borrow().clone();
+            let (marker, continuations) = posted_parts(&posted, role);
+            assert!(continuations.is_empty(), "the review fits one comment: {continuations:?}");
+            assert!(!marker.contains("Review part"), "{marker}");
+            assert_eq!(review_text_of(&marker), review.trim_end(), "{marker}");
+            assert_eq!(scan_markers(&marker)[0].verdict.as_deref(), Some(token));
+            assert_eq!(posted.len(), 2, "one comment per key: {posted:?}");
+            for session_log in [
+                "spawn-codex",
+                "customer worktree",
+                "codex-profiles",
+                "tokens used",
+                "LOOM_TERMINAL_RESULT",
+            ] {
+                assert!(!marker.contains(session_log), "the session's log is posted: {marker}");
+            }
+            let keys = keys_marked(&comments(&sink), HEAD, BLOCK);
+            assert!(keys.contains(&Key::Ee) && keys.contains(&Key::Market), "{keys:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_review_with_the_codex_trailer_still_splits_and_loses_only_the_trailer() {
+    // Genuinely long: it still posts in parts that reassemble the review
+    // exactly, and no part is the trailer.
+    let body = format!("{}\n{CODEX_TRAILER}", "x".repeat(MAX_VERDICT_CHARS + 500));
+    let sink = Sink::default();
+    let results = post_ee_review(&sink, &body);
+    assert_eq!(results[0].1, vec![(Key::Ee, KeyPost::Posted)]);
+    let posted = sink.posted.borrow().clone();
+    let (marker, continuations) =
+        assert_posted_whole(&posted, &ee_review_text(&"x".repeat(MAX_VERDICT_CHARS + 500)));
+    assert_eq!(continuations.len(), 1, "the review alone needs a second part");
+    assert!(marker.contains("Review part 1/2"), "{marker}");
+    assert!(continuations[0].contains("Review part 2/2"), "{}", continuations[0]);
+    for (_, b) in &posted {
+        assert!(!b.contains("spawn-codex"), "trailer posted: {b}");
+        assert!(!b.contains("tokens used"), "trailer posted: {b}");
+        assert!(!b.contains("LOOM_TERMINAL_RESULT"), "trailer posted: {b}");
+    }
+}
+
 fn page(range: std::ops::Range<u32>) -> String {
     serde_json::to_string(&range.map(|n| json!({"number": n})).collect::<Vec<_>>()).unwrap()
 }
