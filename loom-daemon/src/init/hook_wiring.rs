@@ -791,8 +791,15 @@ fn raw(src: &[u8]) -> Option<Result<(String, usize), String>> {
     }
     let open = 2 + hashes;
     let body = &src[open..];
-    let end = (0..body.len())
-        .find(|&k| body[k] == b'"' && body[k + 1..].iter().take(hashes).all(|&c| c == b'#'));
+    let end = (0..body.len()).find(|&k| {
+        body[k] == b'"'
+            && body[k + 1..]
+                .iter()
+                .take(hashes)
+                .filter(|&&c| c == b'#')
+                .count()
+                == hashes
+    });
     match end {
         None => Some(Err("unterminated raw string".to_string())),
         Some(k) => Some(
@@ -828,9 +835,15 @@ fn char_like(src: &[u8]) -> Result<usize, String> {
     let mut i = 1;
     match src.get(i).copied() {
         Some(b'\\') => {
+            let escape = src
+                .get(i + 1)
+                .copied()
+                .ok_or("unterminated character literal")?;
             i += 2;
-            if src[i - 1] == b'u' {
-                i += src[i..]
+            if escape == b'u' {
+                i += src
+                    .get(i..)
+                    .unwrap_or_default()
                     .iter()
                     .take(9)
                     .position(|&c| c == b'}')
@@ -2105,6 +2118,10 @@ mod tests {
             ("const BODY: &str = r##\"unterminated".to_string(), "unterminated"),
             ("const BODY: &str = \"bad \\q escape\";".to_string(), "unsupported escape"),
             ("const BODY: &str = \"short \\x\";".to_string(), "unsupported escape"),
+            ("const BODY: &str = r##\"cut\"#".to_string(), "unterminated raw string"),
+            ("const BODY: &str = r##\"cut\"".to_string(), "unterminated raw string"),
+            ("const X: char = '\\".to_string(), "unterminated character literal"),
+            ("const X: char = '\\u".to_string(), "unterminated character literal"),
             ("/* never closed".to_string(), "unterminated block comment"),
         ] {
             let found = Wiring::parse(&src).expect_err("refused");

@@ -77,7 +77,13 @@ impl Fake {
             blobs: Vec::new(),
             fail_reads: Vec::new(),
             upstream_fail: Vec::new(),
-            upstream_texts: Vec::new(),
+            // The tag's wiring declaration: the named release is authoritative
+            // for settings.json, and this daemon's own source declares the
+            // wiring it writes (#16951).
+            upstream_texts: vec![(
+                "loom-daemon/src/init/hook_wiring.rs".to_string(),
+                include_str!("../../init/hook_wiring.rs").to_string(),
+            )],
             modes: Vec::new(),
             symlinks: Vec::new(),
         }
@@ -865,10 +871,18 @@ fn settings_json_that_is_the_wiring_the_tag_declares_is_eligible_for_an_older_da
     let f = newer_release_pr(&wired, release_output(&wired));
     assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
-    // What this daemon writes is admitted as before, whatever the tag
-    // declares: the release's wiring is added to the proof, not swapped in.
+    // What this daemon writes is NOT enough: the named release is
+    // authoritative, so a head matching the running daemon still holds when
+    // the release would write different wiring (#16951).
     let f = newer_release_pr(&wired, wired.clone());
-    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }));
+    holds(&f, SETTINGS);
+    // ... and when the release's declaration is unreadable or absent.
+    let mut f = settings_pr();
+    f.upstream_fail.push(DECLARATION.to_string());
+    holds(&f, &format!("{DECLARATION} unreadable at v1.2.3"));
+    let mut f = settings_pr();
+    f.upstream_texts.clear();
+    holds(&f, &format!("v1.2.3 has no {DECLARATION}"));
 }
 
 #[test]

@@ -500,13 +500,13 @@ fn defaults_hook(name: &str) -> String {
 /// The daemon that lands a resync is the one the resync updates, so it can
 /// be older than the release the PR installs, and a release that changed the
 /// launcher writes commands this daemon's copy does not produce (#16951).
-/// When the head is not what this daemon writes, the proof recomputes it
-/// once more with the wiring the release declares — its own
+/// The proof therefore recomputes the head
+/// from the base with the wiring the release declares — its own
 /// `hook_wiring.rs` at the tag, read as data and never run — and admits the
-/// head when it is exactly that. What this daemon writes is admitted as
-/// before: the release's wiring is added to the proof, not swapped in. A tag
-/// whose declaration is absent, unreadable or not a declaration is `Err`:
-/// the caller holds the PR.
+/// head only when it is exactly that. This daemon's own wiring is not
+/// consulted, so a match against the running daemon cannot stand in for the
+/// release. A tag whose declaration is absent, unreadable or not a
+/// declaration is `Err`: the caller holds the PR.
 fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
     if base.is_empty() {
         return Err(format!("{SETTINGS} unreadable at base"));
@@ -534,11 +534,9 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
             Err(e) => return Err(format!("{LAUNCHER} unreadable at {tag}: {e}")),
         }
     }
-    let current = Wiring::current();
-    let expected = expectation(src, head, tag, current, &base_text)?;
-    if same_wiring(&head_text, &expected)? {
-        return Ok(());
-    }
+    // The named release is authoritative: its own declaration is read first,
+    // so a head this daemon would also write still holds when the release's
+    // declaration is absent, unreadable or not a declaration (#16951).
     let declared = declared_wiring(src, tag)?;
     let expected = expectation(src, head, tag, &declared, &base_text)?;
     if same_wiring(&head_text, &expected)? {
@@ -577,7 +575,9 @@ fn same_wiring(head: &str, expected: &str) -> Result<bool, String> {
 /// read as data.
 fn declared_wiring(src: &dyn Source, tag: &str) -> Result<Wiring, String> {
     use crate::init::hook_wiring::SOURCE;
-    let not = |why: String| format!("{SETTINGS} is not this daemon's hook wiring and {why}");
+    let not = |why: String| {
+        format!("{SETTINGS} cannot be proved against the release's hook wiring: {why}")
+    };
     match src.upstream_text(Kind::Loom, SOURCE, tag) {
         Ok(Some(text)) => Wiring::parse(&text).map_err(|why| {
             not(format!("{SOURCE} at {tag} does not declare the hook wiring: {why}"))
