@@ -2484,8 +2484,52 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   one is what the scan could not do) and names that remedy instead. Not
   changed by #17094: a cd option word is still read as the directory
   (`cd -P <dir>`, likewise `OPTS=-P; cd $OPTS <dir>`; #17056 places the
-  operand), a cd with no directory word leaves the tracked cwd unchanged, and
-  the `-C` operand is still read raw, so `git -C "$DIR" commit` is not judged.
+  operand), and a cd with no directory word leaves the tracked cwd unchanged.
+  (The `-C` operand was read raw too — `git -C "$DIR" commit` was not judged
+  — until #17149.)
+- **Denied, #17149** (the directory the command really runs in). Four more
+  ways the resolved cwd was not the command's:
+  - the operand of `git -C` is resolved like a cd's directory, so
+    `git -C "$DIR" commit -m x` (the variable unbound in the hook's own
+    environment, as a variable of the agent's shell always is) is an
+    **unknown cwd** and denied instead of being skipped as a directory that
+    does not exist. `X=<worktree>; git -C "$X" commit` is judged in the
+    worktree; `git -C ""` moves nowhere; a relative `-C` joins the cwd it
+    follows and keeps an unknown cwd unknown; an absolute one replaces it.
+  - a redirection may precede the command word: `> /dev/null cd "$PRIMARY" &&
+    git commit -m x`, `2>/dev/null c''d <primary> && git commit -m x`,
+    `timeout 5 >/dev/null git commit -m z`, `<<EOF cd <primary> && ...`. The
+    redirection word and its target are stepped over, a target that is a
+    live command substitution included (`< $(echo f) cd <primary>`,
+    `< <(cat) cd <primary>`); a quoted or escaped `<` / `>` is an ordinary
+    word.
+  - `pushd` and `popd` are read like `cd`. `pushd <dir>` moves to `<dir>`;
+    `pushd -n <dir>` only pushes; `pushd ""` pushes the cwd again and moves
+    nowhere. Every other form moves to an entry of the runtime directory
+    stack and is an unknown cwd: a bare `pushd`, `pushd +N` / `-N` (and
+    `pushd -`, which is `$OLDPWD`), and every `popd` but `popd -n`. So
+    `pushd "$PRIMARY" && git commit` is denied, and `pushd <worktree>
+    >/dev/null && popd >/dev/null && git commit` is denied for its commit.
+  - behind a launcher, a word that is not literally an option or a duration
+    is resolved from a literal assignment earlier in the same command, and a
+    word the scan cannot resolve no longer ends the walk:
+    `timeout "$T" git commit -m z` (T=5 in the agent's shell) and
+    `nice "$N" git commit` are denied in a primary checkout and allowed in a
+    worktree, as `timeout 5 git commit` is. A resolved word that is none of
+    those still ends the walk, so `timeout "$T" echo git commit -m z` is no
+    record. This fails closed only where the unresolved word was the command
+    itself: `timeout "$CMD" git commit -m z` denies though `$CMD` may be the
+    command and `git commit` its arguments.
+  Against an unknown cwd only what a primary checkout itself allows is
+  allowed (above), so `git -C "$PRIMARY" commit -h`, `... checkout main`,
+  `... checkout -- <path>` and read-only git stay allowed. The deny names
+  `git -C /abs/path commit` among its remedies. Still not a record (the
+  limitation list in `resolve_primary_mutations()`'s header): a `git` / `gh`
+  word or subcommand that is not its literal bytes (`g''it commit`,
+  `"git" commit`, `git "commit"`), and `env -C <dir> git commit`, which
+  relocates the command behind the launcher. A dup redirection before the
+  command word (`2>&1 cd <primary> && git commit`) is cut by `qsplit()` at
+  its `&` and stays open until #17139.
 - **Allowed**: everything inside a linked worktree; anything in a repository
   that is neither the workspace's nor a registered root's (an unregistered
   clone is a stranger, as before); checkout/switch whose target
@@ -2645,7 +2689,9 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
 - Tests: `tests/hooks/test-guard-destructive-primary-checkout.sh`, which
   exports `LOOM_WORKSPACES_PATH` to a scratch file so no case ever reads the
   operator's real registry. Its `#17094` block runs every disguised, variable,
-  option-word and `cd -` form against a primary and a worktree target. Its
+  option-word and `cd -` form against a primary and a worktree target, and its
+  `#17149` block the unresolved `-C` operand, a cd behind a redirection,
+  `pushd` / `popd`, and a launcher operand the scan cannot place. Its
   `#16371` block runs the role-runner shape —
   `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME`, no `LOOM_SWEEP_ID`, no
   `LOOM_WORKTREE_PATH` — against every denied and allowed shape, and
