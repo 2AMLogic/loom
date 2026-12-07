@@ -2133,6 +2133,39 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
 }
 
+/// The `.loom` guides are exact copies of `defaults/.loom/<name>` (#16398), so
+/// the strict proof compares their blobs (#16368); a guide off by one byte holds.
+#[test]
+fn the_dotloom_guides_are_proved_as_exact_copies_strict_only() {
+    let guides = [
+        (".loom/CLAUDE.md", "defaults/.loom/CLAUDE.md"),
+        (".loom/AGENTS.md", "defaults/.loom/AGENTS.md"),
+    ];
+    let build = |off: Option<&str>| {
+        let mut f = Fake::ok();
+        for (i, (installed, up)) in guides.iter().enumerate() {
+            let sha = format!("g{}", i + 1);
+            f.files
+                .as_mut()
+                .expect("files")
+                .push(file(installed, &sha, "modified"));
+            let upstream = if off == Some(*up) {
+                format!("{sha}-different")
+            } else {
+                sha
+            };
+            f.upstream.push(((*up).to_string(), upstream));
+        }
+        f.changed = f.files.as_ref().expect("files").len();
+        f
+    };
+    assert!(matches!(evaluate_strict(&build(None), 1), Verdict::Eligible { .. }));
+    for (_, up) in guides {
+        let want = format!("differs from v1.2.3:{up}");
+        assert!(why(&evaluate_strict(&build(Some(up)), 1)).contains(&want), "{up}");
+    }
+}
+
 #[test]
 fn a_single_file_surface_one_byte_off_the_tag_holds_strict() {
     for (installed, up) in SINGLE_FILES {
