@@ -3174,28 +3174,49 @@ unset -f _17139_segments
 #    (measured on that change's head, ff71b820e). What THIS issue fixes is
 #    that the `2>&1` spelling could differ from its control -- a word after
 #    the dup was lost -- so the lockstep is what is pinned, in both states.
+# A verdict is `allow`, `deny|<reason>` or `error|<why>`. A guard that exits
+# non-zero, or prints something that is not a decision object, is an ERROR --
+# never an allow -- so four silent guard failures cannot pass for four
+# matching verdicts. When a row denies, the reason must name the fixture's
+# protected README.md (the target), not merely deny for some other cause.
 _17139_verdict() {
-    local out
-    out=$(run_guard "$1" "$WT_REPO_LINKED") || true
+    local out rc=0 dec
+    out=$(run_guard "$1" "$WT_REPO_LINKED") || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        echo "error|guard exit $rc"
+        return
+    fi
     if [[ -z "$out" ]]; then
         echo allow
-    else
-        printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"'
+        return
     fi
+    dec=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null) || dec=""
+    case "$dec" in
+        deny) printf 'deny|%s\n' "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""')" ;;
+        allow) echo allow ;;
+        *) echo "error|unparseable guard output" ;;
+    esac
+}
+# 0 iff the row is a clean allow, or a deny whose reason names README.md.
+_17139_verdict_ok() {
+    local v="$1"
+    [[ "$v" == allow ]] && return 0
+    [[ "$v" == deny\|* && "${v#deny|}" == *"README.md"* ]]
 }
 _C17139_R1=$(_17139_verdict "cd $_C17139_TMP 2>&1 extra; echo pwned > README.md")
 _C17139_C1=$(_17139_verdict "cd $_C17139_TMP >/dev/null extra; echo pwned > README.md")
 _C17139_R2=$(_17139_verdict "cd $_C17139_TMP 2>&1 $_C17139_TMP-2; echo pwned > README.md")
 _C17139_C2=$(_17139_verdict "cd $_C17139_TMP 2> /dev/null $_C17139_TMP-2; echo pwned > README.md")
 TOTAL=$((TOTAL + 1))
-if [[ -n "$_C17139_R1" && "$_C17139_R1" == "$_C17139_C1" && -n "$_C17139_R2" && "$_C17139_R2" == "$_C17139_C2" ]]; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#17139): CWD=main checkout, 'cd /tmp/x 2>&1 extra; echo pwned > README.md' and its two-directory twin carry the verdict of their '>' controls ($_C17139_C1 / $_C17139_C2)"
+if _17139_verdict_ok "$_C17139_R1" && _17139_verdict_ok "$_C17139_C1" && [[ "${_C17139_R1%%|*}" == "${_C17139_C1%%|*}" ]] && \
+   _17139_verdict_ok "$_C17139_R2" && _17139_verdict_ok "$_C17139_C2" && [[ "${_C17139_R2%%|*}" == "${_C17139_C2%%|*}" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#17139): CWD=main checkout, 'cd /tmp/x 2>&1 extra; echo pwned > README.md' and its two-directory twin carry the verdict of their '>' controls (${_C17139_C1%%|*} / ${_C17139_C2%%|*}; any deny names README.md)"
 else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#17139): the '2>&1 <second operand>' reproductions must carry the verdict of their '>' controls"
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#17139): the '2>&1 <second operand>' reproductions must carry the verdict of their '>' controls, with no guard error and any deny naming README.md"
     echo "       'cd /tmp/x 2>&1 extra' -> ${_C17139_R1:-<no verdict>}, control 'cd /tmp/x >/dev/null extra' -> ${_C17139_C1:-<no verdict>}"
     echo "       'cd /tmp/x 2>&1 /tmp/y' -> ${_C17139_R2:-<no verdict>}, control 'cd /tmp/x 2> /dev/null /tmp/y' -> ${_C17139_C2:-<no verdict>}"
 fi
-unset -f _17139_verdict
+unset -f _17139_verdict _17139_verdict_ok
 unset _C17139_R1 _C17139_C1 _C17139_R2 _C17139_C2
 
 # --- #16826: `&>` / `&>>` (combined stdout+stderr) is an output redirection,
