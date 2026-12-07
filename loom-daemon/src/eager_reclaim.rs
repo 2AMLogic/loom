@@ -1180,6 +1180,7 @@ mod tests {
                     inspection_error: None,
                 }),
                 elapsed: std::time::Duration::from_secs(2),
+                image: None,
             }],
         }
     }
@@ -1301,6 +1302,7 @@ mod tests {
             account: account.into(),
             result: Err(skip),
             elapsed: std::time::Duration::from_millis(12),
+            image: None,
         };
         let stale = |account: &str| {
             skipped(
