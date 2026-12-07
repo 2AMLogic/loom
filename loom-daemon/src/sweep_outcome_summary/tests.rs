@@ -679,6 +679,7 @@ fn weighted_tokens_price_through_the_named_rate_card() {
             cache_write_5m: 1_000,
             cache_write_1h: 2_000,
             output: 4_000,
+            ..ModelUsageTotals::default()
         },
         ModelUsageTotals {
             model: "claude-haiku-4".into(),
@@ -689,6 +690,7 @@ fn weighted_tokens_price_through_the_named_rate_card() {
             cache_write_5m: 0,
             cache_write_1h: 0,
             output: 500,
+            ..ModelUsageTotals::default()
         },
     ]);
     let expected =
@@ -782,6 +784,7 @@ fn merges_per_weighted_token_and_lines_per_merged_pr() {
         cache_write_5m: 0,
         cache_write_1h: 0,
         output: 0,
+        ..ModelUsageTotals::default()
     }]);
     // Second merged PR with NO lines fields — must shrink the mean's
     // denominator, not be averaged in as a zero.
@@ -1044,6 +1047,7 @@ fn two_workspace_fixture_aggregates_across_both_journals() {
         cache_write_5m: 0,
         cache_write_1h: 0,
         output: 10_000,
+        ..ModelUsageTotals::default()
     }]);
     write_envelope(a.path(), day(20), "host-1", &opus);
 
@@ -1194,6 +1198,7 @@ fn group_by_mix_compares_two_mixes_on_merges_bounces_and_cost() {
             cache_write_5m: 0,
             cache_write_1h: 0,
             output: 0,
+            ..ModelUsageTotals::default()
         }]
     }
     fn phase(name: &str, model: &str, input: i64) -> PhaseDuration {
