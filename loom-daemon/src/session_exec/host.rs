@@ -74,7 +74,7 @@ impl Probed {
 /// `$PATH` → fallback resolution. Failure is reported as an io `NotFound`
 /// error so the caller's existing not-found arm (exit 127) fires for a
 /// missing docker and a broken explicit override alike.
-fn probe_program() -> Result<std::path::PathBuf> {
+pub(super) fn probe_program() -> Result<std::path::PathBuf> {
     crate::docker_bin::resolve().map_err(|error| {
         anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, error.to_string()))
     })
@@ -469,11 +469,15 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         Ok(inspect) => preflight(&inspect, &args.workdir),
         Err(_) => Preflight::Unknown,
     };
-    match preflight {
+    // #17083: the launch's pick journal, when its container cannot reach the
+    // host's file. The same inspect says which host directories the container
+    // binds at their own paths.
+    let relay = match preflight {
         Preflight::Ready(state) => {
             if let Some(seat) = seat {
                 seat.bind_launch(&mut args, &state)?;
             }
+            super::journal_relay::Relay::bind(&mut args, &state)
         }
         not_ready @ (Preflight::NotRunning | Preflight::Unknown) => {
             if not_ready == Preflight::NotRunning {
@@ -503,7 +507,7 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
             eprintln!("{}", mount_stale_line(&args.container, &args.workdir, &state));
             return Ok(refusal::REFUSAL_EXIT_CODE);
         }
-    }
+    };
     if probe(
         &[
             "exec",
@@ -535,6 +539,11 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         };
         eprintln!("session-exec: refusing dispatch before start (trigger={trigger})");
         return Ok(143);
+    }
+    // #17083: before anything runs, the container's copy of the pick journal
+    // has its directory, so the run's first journal write finds it.
+    if let Some(relay) = &relay {
+        relay.prepare(&args.container, parent);
     }
     let id = uuid::Uuid::new_v4().to_string();
     // Seats only (Claude #14371 AC7, OpenCode #14370 AC6): Codex output stays
@@ -579,6 +588,12 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         if let Some(status) = child.try_wait()? {
             let drained =
                 matches!(reader_result.recv_timeout(Duration::from_millis(250)), Ok(Ok(())));
+            // #17083: the exec has ended, so the container's copy of the pick
+            // journal is drained into the host's file before this transport
+            // returns — whatever the acknowledgement below then says.
+            if let Some(relay) = &relay {
+                relay.drain(&args.container, parent);
+            }
             if !drained || !clean.load(Ordering::Acquire) {
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.
