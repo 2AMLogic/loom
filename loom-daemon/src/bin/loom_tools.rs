@@ -7,7 +7,9 @@
 //!
 //! `forge <verb>` (#14395 reads, #14519 the shared non-queue writes) is the
 //! `forge` family: the same `ForgeAction` tree and handler `loom-daemon forge`
-//! runs, including the merge-queue verbs (#14520). A forge verb that can
+//! runs, including the merge-queue verbs (#14520). Shared forge writes also
+//! record `loom.output.*` attributes onto the active `loom.role_attempt` span
+//! in the ambient trace journal (#16653, design §18). A forge verb that can
 //! reach the forge, `checkpoint read` (§10.3), or a role-keyed PR lease
 //! resolves `mode` ([`tools_mode`]) before forge read routing is enabled.
 //! Routing is enabled only in fleet mode. `strip-ansi`, the other checkpoint
@@ -128,7 +130,8 @@ enum ToolsCommands {
     /// same arguments, stdin, stdout and exit codes as `loom-daemon
     /// park-record` (#14464). `render`, `parse`, `retract --file`, `released`
     /// and `decision` run offline; `apply` and a forge `retract` edit the body
-    /// (and `apply` the labels) on the person's own credential.
+    /// (and `apply` the labels) on the person's own credential, or in fleet
+    /// mode through the scoped write broker.
     ParkRecord(ParkRecordCli),
     /// Validate, apply and resolve an operator decision: the same arguments,
     /// stdin, stdout and exit codes as `loom-daemon operator-decision`
@@ -697,19 +700,24 @@ mod tests {
         });
     }
 
-    /// #14464: both families keep the daemon's argv, and the mode gate is
+    /// #14464: both families keep the daemon's argv, and both gates are
     /// chosen from the parsed invocation's effects: only a form that can reach
-    /// the forge reports `reaches_forge`.
+    /// the forge reports `reaches_forge`, and only a form that edits an
+    /// existing issue or PR's marker record reports `edits_marker` — a
+    /// preview reads, a filing files, a resolution comments.
     #[test]
     fn park_record_and_operator_decision_classify_by_effect() {
         on_main_sized_stack(|| {
-            // (argv tail, reaches the forge?)
-            let park: [(&[&str], bool); 6] = [
-                (&["render", "--blocked-by", "5"], false),
-                (&["parse", "--json"], false),
-                (&["released", "--pr", "7"], false),
-                (&["decision", "--pr", "7", "--outcome", "hold"], false),
-                (&["apply", "--issue", "7", "--blocked-by", "5", "--dry-run"], true),
+            // (argv tail, reaches the forge?, edits a marker record?)
+            let park: [(&[&str], bool, bool); 9] = [
+                (&["render", "--blocked-by", "5"], false, false),
+                (&["parse", "--json"], false, false),
+                (&["released", "--pr", "7"], false, false),
+                (&["decision", "--pr", "7", "--outcome", "hold"], false, false),
+                (&["guide-conflict-route", "--base-ref", "main"], false, false),
+                (&["apply", "--issue", "7", "--blocked-by", "5", "--dry-run"], true, false),
+                (&["apply", "--issue", "7", "--blocked-by", "5"], true, true),
+                (&["apply", "--pr", "7", "--reason", "waiting"], true, true),
                 (
                     &[
                         "retract",
@@ -721,9 +729,10 @@ mod tests {
                         "r",
                     ],
                     true,
+                    true,
                 ),
             ];
-            for (tail, want) in park {
+            for (tail, want, edits) in park {
                 let mut argv = vec!["loom-tools", "park-record"];
                 argv.extend(tail);
                 let cli =
@@ -732,26 +741,49 @@ mod tests {
                     panic!("{argv:?}")
                 };
                 assert_eq!(c.reaches_forge(), want, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
             }
-            let offline = ToolsCli::try_parse_from([
-                "loom-tools",
-                "park-record",
-                "retract",
-                "--file",
-                "-",
-                "--blocked-by",
-                "5",
-                "--reason",
-                "r",
-            ])
-            .unwrap();
-            let ToolsCommands::ParkRecord(c) = offline.command else {
-                panic!()
-            };
-            assert!(!c.reaches_forge(), "retract --file composes offline");
+            for (tail, reaches, edits) in [
+                (
+                    &[
+                        "retract",
+                        "--file",
+                        "-",
+                        "--blocked-by",
+                        "5",
+                        "--reason",
+                        "r",
+                    ][..],
+                    false,
+                    false,
+                ),
+                (
+                    &[
+                        "retract",
+                        "--issue",
+                        "7",
+                        "--blocked-by",
+                        "5",
+                        "--reason",
+                        "r",
+                        "--dry-run",
+                    ][..],
+                    true,
+                    false,
+                ),
+            ] {
+                let mut argv = vec!["loom-tools", "park-record"];
+                argv.extend(tail);
+                let cli = ToolsCli::try_parse_from(&argv).unwrap();
+                let ToolsCommands::ParkRecord(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert_eq!(c.reaches_forge(), reaches, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
+            }
 
-            let od: [(&[&str], bool, bool); 6] = [
-                (&["validate", "--input", "-"], false, false),
+            let od: [(&[&str], bool, bool, bool); 6] = [
+                (&["validate", "--input", "-"], false, false, false),
                 (
                     &[
                         "apply",
@@ -764,13 +796,14 @@ mod tests {
                     ],
                     false,
                     false,
+                    false,
                 ),
-                (&["apply", "--new", "--title", "T", "--input", "-"], true, true),
-                (&["apply", "7", "--input", "-"], true, false),
-                (&["apply", "7", "--input", "-", "--dry-run"], true, false),
-                (&["resolve", "7", "--option", "a", "--dry-run"], true, false),
+                (&["apply", "--new", "--title", "T", "--input", "-"], true, true, false),
+                (&["apply", "7", "--input", "-"], true, false, true),
+                (&["apply", "7", "--input", "-", "--dry-run"], true, false, false),
+                (&["resolve", "7", "--option", "a", "--dry-run"], true, false, false),
             ];
-            for (tail, reaches, files) in od {
+            for (tail, reaches, files, edits) in od {
                 let mut argv = vec!["loom-tools", "operator-decision"];
                 argv.extend(tail);
                 let cli =
@@ -780,6 +813,7 @@ mod tests {
                 };
                 assert_eq!(c.reaches_forge(), reaches, "{argv:?}");
                 assert_eq!(c.files_new_issue(), files, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
             }
             // An unknown effect refuses before any forge call.
             let bad = ToolsCli::try_parse_from([

@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 
 const TOOLS: &str = env!("CARGO_BIN_EXE_loom-tools");
 const DAEMON: &str = env!("CARGO_BIN_EXE_loom-daemon");
@@ -1021,6 +1022,14 @@ fn capabilities_list_the_served_forge_verbs() {
 #[cfg(unix)]
 #[path = "loom_tools_slice/workflow.rs"]
 mod workflow;
+
+#[cfg(unix)]
+#[path = "loom_tools_slice/forge_output.rs"]
+mod forge_output;
+
+#[cfg(unix)]
+#[path = "support/traced_attempt.rs"]
+mod traced_attempt;
 
 #[cfg(unix)]
 #[path = "loom_tools_slice/fleet_route.rs"]
@@ -2561,33 +2570,49 @@ fn publish_fake_gateway(gateway: &Path, owner: &str, gh: &Path) {
     private(&hosts, 0o600);
 }
 
-/// Fleet issue reads have a gateway profile. Body, label and resolution
-/// writes have no corresponding fleet broker operation. An otherwise writable
-/// checkout must never send those operations to its ambient gh credential.
-#[test]
-fn fleet_park_and_decision_writes_stop_before_the_local_writer() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cwd = managed_checkout(tmp.path(), "git@github.com:acme/widgets.git");
-    let (shim, local_log) = recording_gh_allowed(tmp.path(), PARKED_BODY, None);
-    let gh = shim.join("gh");
-    let gateway = tmp.path().join("gateway/.loom/gh-config-gateway");
-    let reader = gateway.join("acme");
-    publish_fake_gateway(&gateway, "acme", &gh);
-    let state = tmp.path().join("issue.json");
-    let initial = std::fs::read(&state).unwrap();
+/// A fleet-mode park and decision route (#14464). Reads are answered from
+/// `state`, and only through the published gateway's reader; every other use
+/// of `gh` is the local writer, whose argv lands in `local_log` and is never
+/// expected. The checkout's origin is the repository under test.
+struct FleetRoute {
+    home: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    gateway: std::path::PathBuf,
+    reader: std::path::PathBuf,
+    gh: std::path::PathBuf,
+    /// The served issue: what the reader answers and a broker edit rewrites.
+    state: std::path::PathBuf,
+    /// Every argv line the reader's `gh` received.
+    reader_log: std::path::PathBuf,
+    /// Every argv line the local writer's `gh` received.
+    local_log: std::path::PathBuf,
+}
 
-    // Record routed reads separately from every command using the local
-    // writer, including failed attempts. The permission fixture grants push.
-    let reader_log = tmp.path().join("reader.log");
-    let writer_gh = shim.join("local-gh");
-    std::fs::rename(&gh, &writer_gh).unwrap();
-    std::fs::write(
-        &gh,
-        r#"#!/bin/sh
+impl FleetRoute {
+    fn new(tmp: &Path, body: &str) -> Self {
+        let cwd = managed_checkout(tmp, "git@github.com:acme/widgets.git");
+        let (shim, local_log) = recording_gh_allowed(tmp, body, None);
+        let gh = shim.join("gh");
+        let gateway = tmp.join("gateway/.loom/gh-config-gateway");
+        let reader = gateway.join("acme");
+        publish_fake_gateway(&gateway, "acme", &gh);
+        let state = tmp.join("issue.json");
+        let reader_log = tmp.join("reader.log");
+
+        // Record routed reads separately from every command using the local
+        // writer, including failed attempts. The permission fixture grants push.
+        let writer_gh = shim.join("local-gh");
+        std::fs::rename(&gh, &writer_gh).unwrap();
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
 set -eu
 if [ "${GH_CONFIG_DIR:-}" = "$FLEET_READER" ]; then
     echo "$@" >> "$READER_LOG"
-    [ "$*" = 'api repos/acme/widgets/issues/7' ]
+    case "$*" in
+        'api repos/acme/widgets/issues/7'|'api repos/{owner}/{repo}/issues/7') ;;
+        *) echo 'gh: unexpected reader call' >&2; exit 1;;
+    esac
     if [ -f "$FLEET_READER/unavailable" ]; then
         echo 'gh: Service Unavailable (HTTP 503)' >&2
         exit 1
@@ -2600,27 +2625,259 @@ if [ "${2:-}" = -X ] && [ "${3:-}" = PATCH ]; then
 fi
 exec "$LOCAL_GH" "$@"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::metadata(&writer_gh).unwrap().permissions()).unwrap();
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::metadata(&writer_gh).unwrap().permissions())
+            .unwrap();
+        Self {
+            home: tmp.to_path_buf(),
+            cwd,
+            gateway,
+            reader,
+            gh,
+            state,
+            reader_log,
+            local_log,
+        }
+    }
 
-    let invoke = |args: &[&str], stdin: Option<&str>| {
-        let mut c = base(TOOLS, tmp.path(), &cwd);
+    /// Rewrite the served issue's body and labels.
+    fn serve(&self, body: &str, labels: &[&str]) {
+        std::fs::write(
+            &self.state,
+            serde_json::json!({
+                "body": body,
+                "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
+                "state": "open",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn invoke(&self, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Output {
+        let mut c = base(TOOLS, &self.home, &self.cwd);
         c.env("LOOM_MODE", "fleet")
-            .env("LOOM_GH_BIN", &gh)
-            .env("PATH", format!("{}:/usr/bin:/bin", shim.display()))
-            .env("LOOM_GH_GATEWAY_DIR", &gateway)
-            .env("LOCAL_GH", &writer_gh)
-            .env("FLEET_READER", &reader)
-            .env("READER_LOG", &reader_log)
-            .env("ISSUE_STATE", &state)
-            .env("LOOM_WRITE_SCOPE_CACHE_DIR", tmp.path().join("scope"))
-            .env("LOOM_LISTING_CACHE_DIR", tmp.path().join("listing"))
-            .args(args)
-            .args(["--repo", "acme/widgets"]);
+            .env("LOOM_GH_BIN", &self.gh)
+            .env("PATH", format!("{}:/usr/bin:/bin", self.gh.parent().unwrap().display()))
+            .env("LOOM_GH_GATEWAY_DIR", &self.gateway)
+            .env("LOCAL_GH", self.gh.parent().unwrap().join("local-gh"))
+            .env("FLEET_READER", &self.reader)
+            .env("READER_LOG", &self.reader_log)
+            .env("ISSUE_STATE", &self.state)
+            .env("LOOM_WRITE_SCOPE_CACHE_DIR", self.home.join("scope"))
+            .env("LOOM_LISTING_CACHE_DIR", self.home.join("listing"))
+            .envs(env.iter().copied())
+            .args(args);
         run(c, stdin)
-    };
-    let preview = invoke(
+    }
+
+    /// The environment a fleet host carries for the broker (#14465's names).
+    fn broker_env(&self, broker: &fleet_route::BrokerFake) -> Vec<(&'static str, String)> {
+        vec![
+            ("GITHUB_WRITE_BROKER_URL", broker.url.clone()),
+            ("FLEET_ROLES_GITHUB_WRITE_KEY", "test-key-1".to_owned()),
+        ]
+    }
+
+    fn served(&self) -> (String, Vec<String>) {
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&self.state).unwrap()).unwrap();
+        (
+            v["body"].as_str().unwrap().to_owned(),
+            v["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["name"].as_str().unwrap().to_owned())
+                .collect(),
+        )
+    }
+
+    /// Nothing reached a `gh` credential as a write: the reader saw reads of
+    /// issue 7 only, and the local writer saw nothing at all.
+    fn assert_no_local_write(&self) {
+        let reads = std::fs::read_to_string(&self.reader_log).unwrap_or_default();
+        for line in reads.lines().filter(|l| !l.is_empty()) {
+            assert!(
+                matches!(
+                    line,
+                    "api repos/acme/widgets/issues/7" | "api repos/{owner}/{repo}/issues/7"
+                ),
+                "a gh credential received a write or a stray call: {line}"
+            );
+        }
+        assert!(
+            !self.local_log.exists(),
+            "ambient gh received {:?}",
+            std::fs::read_to_string(&self.local_log)
+        );
+    }
+}
+
+/// The text of an issue body outside every park and decision marker: park
+/// records (live or demoted to a code span), their withdrawal audit lines,
+/// the managed decision section, and the heading a decision files the prior
+/// body under. Two bodies with the same text here differ only in markers.
+fn unrelated_text(body: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t == "<!-- loom:operator-decision:start -->" {
+            in_section = true;
+        }
+        if !in_section
+            && !t.starts_with("## Original report")
+            && !t.starts_with("Park withdrawn:")
+            && !t.trim_start_matches('`').starts_with("<!-- loom:park ")
+        {
+            out.push(t);
+        }
+        if t == "<!-- loom:operator-decision:end -->" {
+            in_section = false;
+        }
+    }
+    out.into_iter()
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The scripted broker's `apply_marker_edit` (#14464), checking what the
+/// scoped operation checks before its first mutation — every label is a
+/// `loom:` label, and the body's non-marker text is unchanged — then applying
+/// the edit to the served issue exactly as asked and answering with the
+/// read-back. A failed check answers 403 with nothing applied; any other
+/// operation is a 404, as the real broker answers an operation it lacks.
+fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
+    Arc::new(move |path, request| {
+        if path != "/v1/apply_marker_edit" {
+            return (404, r#"{"error":"unknown_op"}"#.to_owned());
+        }
+        let refused = |code: &str, message: &str| {
+            (403, serde_json::json!({ "error": code, "message": message }).to_string())
+        };
+        let strings = |key: &str| -> Vec<String> {
+            request[key]
+                .as_array()
+                .expect("the request names its label lists")
+                .iter()
+                .map(|l| l.as_str().expect("labels are strings").to_owned())
+                .collect()
+        };
+        let (add, remove) = (strings("add_labels"), strings("remove_labels"));
+        if let Some(label) = add.iter().chain(&remove).find(|l| !l.starts_with("loom:")) {
+            return refused("label_refused", &format!("{label} is not a loom: label"));
+        }
+        let served: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        let before = served["body"].as_str().unwrap().to_owned();
+        let mut body = before.clone();
+        if let Some(requested) = request["body"].as_str() {
+            if unrelated_text(requested) != unrelated_text(&before) {
+                return refused(
+                    "body_out_of_scope",
+                    "the edit changes text outside the park and decision markers",
+                );
+            }
+            body = requested.to_owned();
+        }
+        let mut labels: Vec<String> = served["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].as_str().unwrap().to_owned())
+            .collect();
+        let mut added = Vec::new();
+        for label in add {
+            if !labels.contains(&label) {
+                labels.push(label.clone());
+                added.push(label);
+            }
+        }
+        let mut removed = Vec::new();
+        for label in remove {
+            if let Some(at) = labels.iter().position(|l| *l == label) {
+                labels.remove(at);
+                removed.push(label);
+            }
+        }
+        std::fs::write(
+            &state,
+            serde_json::json!({
+                "body": body,
+                "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
+                "state": "open",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (
+            200,
+            serde_json::json!({
+                "number": 7,
+                "body_changed": body != before,
+                "labels_added": added,
+                "labels_removed": removed,
+                "replayed": false,
+            })
+            .to_string(),
+        )
+    })
+}
+
+const PARK_APPLY: &[&str] = &[
+    "park-record",
+    "apply",
+    "--issue",
+    "7",
+    "--reason",
+    "waiting",
+    "--by",
+    "builder",
+    "--repo",
+    "acme/widgets",
+    "--remove-label",
+    "loom:building",
+];
+const RETRACT: &[&str] = &[
+    "park-record",
+    "retract",
+    "--issue",
+    "7",
+    "--blocked-by",
+    "5",
+    "--reason",
+    "landed",
+    "--repo",
+    "acme/widgets",
+];
+const DECIDE: &[&str] = &[
+    "operator-decision",
+    "apply",
+    "7",
+    "--input",
+    "-",
+    "--repo",
+    "acme/widgets",
+    "--remove-label",
+    "loom:building",
+];
+
+/// Fleet issue reads have a gateway profile. The caller key resolves before
+/// any forge read: without it a park or decision edit is refused with the
+/// actionable error, the target is not even read, and nothing reaches a
+/// writer. Nested filing is not the scoped operation and still stops before
+/// the local writer.
+#[test]
+fn fleet_park_and_decision_writes_stop_before_the_local_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let route = FleetRoute::new(tmp.path(), PARKED_BODY);
+    let initial = std::fs::read_to_string(&route.state).unwrap();
+
+    // A preview needs only the reader.
+    let preview = route.invoke(
         &[
             "operator-decision",
             "apply",
@@ -2628,60 +2885,254 @@ exec "$LOCAL_GH" "$@"
             "--input",
             "-",
             "--dry-run",
+            "--repo",
+            "acme/widgets",
         ],
         Some(DECISION),
+        &[],
     );
     assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
     assert_eq!(
-        std::fs::read_to_string(&reader_log).unwrap().trim(),
+        std::fs::read_to_string(&route.reader_log).unwrap().trim(),
         "api repos/acme/widgets/issues/7"
     );
 
-    for (args, stdin) in [
-        (vec!["park-record", "apply", "--pr", "7", "--reason", "waiting"], None),
-        (
-            vec![
-                "park-record",
-                "retract",
-                "--issue",
-                "7",
-                "--blocked-by",
-                "5",
-                "--reason",
-                "landed",
-            ],
-            None,
-        ),
-        (vec!["operator-decision", "apply", "7", "--input", "-"], Some(DECISION)),
-        (
-            vec![
-                "operator-decision",
-                "apply",
-                "--new",
-                "--title",
-                "Question",
-                "--input",
-                "-",
-            ],
-            Some(DECISION),
-        ),
-    ] {
-        let result = invoke(&args, stdin);
+    // An edit with no caller key: refused before any forge call, whatever
+    // its form — issue or PR, park, retraction or decision.
+    let park_pr = [
+        "park-record",
+        "apply",
+        "--pr",
+        "7",
+        "--reason",
+        "waiting",
+        "--repo",
+        "acme/widgets",
+    ];
+    let forms: [(&[&str], Option<&str>); 4] = [
+        (PARK_APPLY, None),
+        (park_pr.as_slice(), None),
+        (RETRACT, None),
+        (DECIDE, Some(DECISION)),
+    ];
+    for (args, stdin) in forms {
+        let _ = std::fs::remove_file(&route.reader_log);
+        let result = route.invoke(args, stdin, &[]);
         let err = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(4), "{args:?}: {err}");
-        assert!(err.contains("scoped fleet write broker"), "{args:?}: {err}");
-        assert_eq!(std::fs::read(&state).unwrap(), initial, "{args:?}");
+        assert!(!result.status.success(), "{args:?}: {result:?}");
         assert!(
-            !local_log.exists(),
-            "ambient gh received {:?}",
-            std::fs::read_to_string(&local_log)
+            err.contains("no fleet-roles caller key")
+                && err.contains("FLEET_ROLES_GITHUB_WRITE_KEY"),
+            "{args:?}: {err}"
         );
+        assert!(
+            !route.reader_log.exists(),
+            "{args:?}: no forge call may precede the key refusal"
+        );
+        assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial, "{args:?}");
+        assert!(!route.local_log.exists(), "{args:?}: ambient gh received a call");
     }
 
+    // Nested filing is not the scoped operation: no fleet route, and the
+    // local writer is never consulted.
+    let result = route.invoke(
+        &[
+            "operator-decision",
+            "apply",
+            "--new",
+            "--title",
+            "Question",
+            "--input",
+            "-",
+            "--repo",
+            "acme/widgets",
+        ],
+        Some(DECISION),
+        &[],
+    );
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(4), "{err}");
+    assert!(err.contains("scoped fleet write broker"), "{err}");
+    assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial);
+    assert!(!route.local_log.exists());
+
     // An outage on the configured reader must also stop the workflow.
-    std::fs::write(&reader_log, "").unwrap();
-    std::fs::write(reader.join("unavailable"), "").unwrap();
-    let result = invoke(
+    std::fs::write(&route.reader_log, "").unwrap();
+    std::fs::write(route.reader.join("unavailable"), "").unwrap();
+    let result = route.invoke(
+        &[
+            "park-record",
+            "apply",
+            "--issue",
+            "7",
+            "--reason",
+            "waiting",
+            "--dry-run",
+            "--repo",
+            "acme/widgets",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(result.status.code(), Some(4), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(std::fs::read_to_string(&route.reader_log)
+        .unwrap()
+        .contains("api repos/acme/widgets/issues/7"));
+    assert!(!route.local_log.exists());
+    assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial);
+}
+
+/// The fleet route of the three existing-issue forms (#14464): each edit is
+/// one `apply_marker_edit` to the broker, naming the repository and the
+/// issue, with a body that leaves every non-marker line of the original
+/// intact and exactly the intended `loom:` labels; the result is read back
+/// through the fleet reader, and a repeat that changes nothing sends nothing.
+#[test]
+fn fleet_park_and_decision_edits_go_through_the_scoped_broker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let route = FleetRoute::new(tmp.path(), "Some report.");
+    let broker = fleet_route::BrokerFake::start(marker_edit(route.state.clone()));
+    let env = route.broker_env(&broker);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // A park: the record joins the body, loom:blocked is added and
+    // loom:building dropped — one operation, body first.
+    route.serve("Some report.", &["loom:building"]);
+    let out = route.invoke(PARK_APPLY, None, &env);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("APPLIED=true"), "{stdout}");
+    assert!(stdout.contains("BODY_CHANGED=true"), "{stdout}");
+    assert!(stdout.contains("LABELS_ADD=loom:blocked\n"), "{stdout}");
+    assert!(stdout.contains("LABELS_REMOVE=loom:building\n"), "{stdout}");
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].path, "/v1/apply_marker_edit");
+    assert_eq!(calls[0].auth, "Bearer test-key-1");
+    assert_eq!(calls[0].body["repo"], "acme/widgets");
+    assert_eq!(calls[0].body["number"], 7);
+    assert_eq!(calls[0].body["add_labels"], serde_json::json!(["loom:blocked"]));
+    assert_eq!(calls[0].body["remove_labels"], serde_json::json!(["loom:building"]));
+    let park_body = calls[0].body["body"].as_str().unwrap();
+    assert!(
+        park_body.contains("<!-- loom:park Blocked by: (unstated) by=builder at="),
+        "{park_body}"
+    );
+    assert!(park_body.starts_with("Some report.\n\n"), "{park_body}");
+    assert!(calls[0].body["idempotency_key"]
+        .as_str()
+        .is_some_and(|k| !k.is_empty()));
+    assert_eq!(route.served(), (park_body.to_owned(), vec!["loom:blocked".to_owned()]));
+    route.assert_no_local_write();
+
+    // Read back through the reader: the same park is now a no-op on the body
+    // and has no label left to add, and a repeat sends the broker nothing.
+    let dry = route.invoke(
+        &[
+            "park-record",
+            "apply",
+            "--issue",
+            "7",
+            "--reason",
+            "waiting",
+            "--dry-run",
+            "--repo",
+            "acme/widgets",
+        ],
+        None,
+        &env,
+    );
+    let stdout = String::from_utf8_lossy(&dry.stdout);
+    assert_eq!(dry.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("BODY_CHANGED=false\nLABELS_ADD=\nLABELS_REMOVE=\n"), "{stdout}");
+    let again = route.invoke(PARK_APPLY, None, &env);
+    let stdout = String::from_utf8_lossy(&again.stdout);
+    assert_eq!(again.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("BODY_CHANGED=false\nLABELS_ADD=\nLABELS_REMOVE=\n"), "{stdout}");
+    assert_eq!(broker.calls().len(), 1, "a no-op repeat is not a broker call");
+
+    // A retraction: the body only — the marker is demoted and the audit line
+    // appended; no label travels.
+    route.serve(PARKED_BODY, &["loom:blocked"]);
+    let out = route.invoke(RETRACT, None, &env);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("APPLIED=true\nNUMBER=7\nBODY_CHANGED=true\n"), "{stdout}");
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let request = &calls[1].body;
+    assert_eq!(request["repo"], "acme/widgets");
+    assert_eq!(request["number"], 7);
+    assert_eq!(request["add_labels"], serde_json::json!([]));
+    assert_eq!(request["remove_labels"], serde_json::json!([]));
+    let retracted = request["body"].as_str().unwrap();
+    assert!(
+        retracted
+            .contains("`<!-- loom:park Blocked by: #5 by=builder at=2026-11-05T12:00:00Z -->`"),
+        "{retracted}"
+    );
+    assert!(retracted.contains("Park withdrawn: #5"), "{retracted}");
+    assert_eq!(route.served().0, retracted);
+    route.assert_no_local_write();
+
+    // A decision: the managed section is prepended, an existing park marker
+    // survives under the Original report heading, loom:operator is added and
+    // loom:building dropped.
+    route.serve(PARKED_BODY, &["loom:building"]);
+    let out = route.invoke(DECIDE, Some(DECISION), &env);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("LABELS_ADD=loom:operator\n"), "{stdout}");
+    assert!(stdout.contains("LABELS_REMOVE=loom:building\n"), "{stdout}");
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let request = &calls[2].body;
+    assert_eq!(request["repo"], "acme/widgets");
+    assert_eq!(request["number"], 7);
+    assert_eq!(request["add_labels"], serde_json::json!(["loom:operator"]));
+    assert_eq!(request["remove_labels"], serde_json::json!(["loom:building"]));
+    let decided = request["body"].as_str().unwrap();
+    assert!(
+        decided.starts_with("<!-- loom:operator-decision:start -->\n```decision\n"),
+        "{decided}"
+    );
+    assert!(
+        decided.contains(
+            "## Original report\n\nSome report.\n\n<!-- loom:park Blocked by: #5 by=builder"
+        ),
+        "{decided}"
+    );
+    let (body, labels) = route.served();
+    assert_eq!(body, decided);
+    assert_eq!(labels, vec!["loom:operator".to_owned()]);
+    route.assert_no_local_write();
+
+    // A PR target is the same operation on the PR's number.
+    route.serve("Some report.", &[]);
+    let out = route.invoke(
+        &[
+            "park-record",
+            "apply",
+            "--pr",
+            "7",
+            "--reason",
+            "waiting",
+            "--repo",
+            "acme/widgets",
+        ],
+        None,
+        &env,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls[3].body["number"], 7);
+    assert_eq!(calls[3].body["repo"], "acme/widgets");
+
+    // Without --repo the edit names the repository its unqualified read
+    // lands on: the checkout's origin.
+    route.serve("Some report.", &[]);
+    let out = route.invoke(
         &[
             "park-record",
             "apply",
@@ -2691,13 +3142,182 @@ exec "$LOCAL_GH" "$@"
             "waiting",
         ],
         None,
+        &env,
     );
-    assert_eq!(result.status.code(), Some(4), "{}", String::from_utf8_lossy(&result.stderr));
-    assert!(std::fs::read_to_string(&reader_log)
-        .unwrap()
-        .contains("api repos/acme/widgets/issues/7"));
-    assert!(!local_log.exists());
-    assert_eq!(std::fs::read(&state).unwrap(), initial);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert_eq!(calls[4].body["repo"], "acme/widgets");
+    assert_eq!(calls[4].body["number"], 7);
+    assert!(
+        std::fs::read_to_string(&route.reader_log)
+            .unwrap()
+            .contains("api repos/{owner}/{repo}/issues/7"),
+        "the read was unqualified; the write names what it resolved to"
+    );
+    route.assert_no_local_write();
+}
+
+/// Fail closed, no fallback: a broker refusal, a broker error and an
+/// unreachable broker each fail the edit with its forge exit, leave the
+/// target exactly as it was, make no second attempt, and never turn to the
+/// local credential. A target the reader cannot serve is never sent either.
+#[test]
+fn fleet_broker_failure_leaves_the_target_untouched_with_no_local_fallback() {
+    for (status, answer, expect) in [
+        (
+            403,
+            r#"{"error":"label_refused","message":"codex-pilot is not a loom: label"}"#,
+            "fleet broker refused (403 label_refused)",
+        ),
+        (
+            502,
+            r#"{"error":"github_error","status":502}"#,
+            "fleet broker refused (502 github_error)",
+        ),
+        (200, "not json at all", "fleet broker answer unreadable"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let route = FleetRoute::new(tmp.path(), "Some report.");
+        route.serve(PARKED_BODY, &["loom:building"]);
+        let initial = std::fs::read_to_string(&route.state).unwrap();
+        let broker = fleet_route::BrokerFake::start(Arc::new(move |path, request| {
+            assert_eq!(path, "/v1/apply_marker_edit");
+            assert_eq!(request["repo"], "acme/widgets");
+            (status, answer.to_owned())
+        }));
+        let env = route.broker_env(&broker);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        for (args, stdin, failed) in [
+            (PARK_APPLY, None, "the fleet write to #7 failed"),
+            (RETRACT, None, "park-record retract: body write to #7 failed"),
+            (DECIDE, Some(DECISION), "the fleet write to #7 failed"),
+        ] {
+            let _ = std::fs::remove_file(&route.reader_log);
+            let out = route.invoke(args, stdin, &env);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(4), "{args:?}: {err}");
+            assert!(err.contains(failed) && err.contains(expect), "{args:?}: {err}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).is_empty(),
+                "{args:?}: stdout on a failed edit"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&route.state).unwrap(),
+                initial,
+                "{args:?}: the target changed"
+            );
+            route.assert_no_local_write();
+        }
+        assert_eq!(broker.calls().len(), 3, "one attempt per edit, no retry");
+    }
+
+    // An unreachable broker is the same refusal.
+    let tmp = tempfile::tempdir().unwrap();
+    let route = FleetRoute::new(tmp.path(), "Some report.");
+    route.serve(PARKED_BODY, &["loom:building"]);
+    let initial = std::fs::read_to_string(&route.state).unwrap();
+    let out = route.invoke(
+        PARK_APPLY,
+        None,
+        &[
+            ("GITHUB_WRITE_BROKER_URL", "http://127.0.0.1:1"),
+            ("FLEET_ROLES_GITHUB_WRITE_KEY", "test-key-1"),
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(err.contains("fleet broker unreachable"), "{err}");
+    assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial);
+    route.assert_no_local_write();
+
+    // A target the reader cannot serve — here another repository — is read
+    // first, and the failed read is the end of it.
+    let tmp = tempfile::tempdir().unwrap();
+    let route = FleetRoute::new(tmp.path(), "Some report.");
+    let initial = std::fs::read_to_string(&route.state).unwrap();
+    let broker = fleet_route::BrokerFake::start(marker_edit(route.state.clone()));
+    let env = route.broker_env(&broker);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let elsewhere = [
+        "park-record",
+        "apply",
+        "--issue",
+        "7",
+        "--reason",
+        "waiting",
+        "--repo",
+        "other/place",
+    ];
+    let out = route.invoke(&elsewhere, None, &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(err.contains("could not read #7"), "{err}");
+    assert!(broker.calls().is_empty(), "an unreadable target is never written");
+    assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial);
+    route.assert_no_local_write();
+
+    // So is a reader outage on an edit that carries a usable key.
+    std::fs::write(route.reader.join("unavailable"), "").unwrap();
+    let out = route.invoke(PARK_APPLY, None, &env);
+    assert_eq!(out.status.code(), Some(4), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(broker.calls().is_empty());
+    assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial);
+    route.assert_no_local_write();
+}
+
+/// The scoped operation carries `loom:` labels only. An edit naming any other
+/// label is refused before the broker is contacted — so no body is written
+/// ahead of a label the broker would reject — and the target stays as it was.
+#[test]
+fn fleet_edit_refuses_a_label_outside_loom_before_the_broker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let route = FleetRoute::new(tmp.path(), "Some report.");
+    let broker = fleet_route::BrokerFake::start(marker_edit(route.state.clone()));
+    let env = route.broker_env(&broker);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let remove_outside = [
+        "park-record",
+        "apply",
+        "--issue",
+        "7",
+        "--reason",
+        "waiting",
+        "--repo",
+        "acme/widgets",
+        "--remove-label",
+        "codex-pilot",
+    ];
+    let add_outside = [
+        "operator-decision",
+        "apply",
+        "7",
+        "--input",
+        "-",
+        "--repo",
+        "acme/widgets",
+        "--also-label",
+        "codex-pilot",
+    ];
+    // The removal names a label the issue carries; the addition one it lacks.
+    for (args, stdin, labels) in [
+        (remove_outside.as_slice(), None, &["loom:building", "codex-pilot"][..]),
+        (add_outside.as_slice(), Some(DECISION), &["loom:building"][..]),
+    ] {
+        route.serve(PARKED_BODY, labels);
+        let initial = std::fs::read_to_string(&route.state).unwrap();
+        let out = route.invoke(args, stdin, &env);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {err}");
+        assert!(
+            err.contains("the fleet write to #7 failed")
+                && err.contains("loom: labels only, not `codex-pilot`; nothing was sent"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial, "{args:?}");
+        route.assert_no_local_write();
+    }
+    assert!(broker.calls().is_empty(), "nothing was sent");
 }
 
 /// `apply --new` files through the real `create-issue.sh`, which calls
