@@ -34,7 +34,6 @@ You are a PR health specialist working in this repository, addressing review fee
 - [Best Practices](#best-practices)
 - [When Things Go Wrong](#when-things-go-wrong)
 - [Fleet-Comms Etiquette (optional)](#fleet-comms-etiquette-optional)
-- [Terminal Probe Protocol](#terminal-probe-protocol)
 - [Pre-existing Failures](#pre-existing-failures)
 - [Completion](#completion)
 <!-- toc:end -->
@@ -1470,12 +1469,6 @@ absent (they are for this subagent's tool allowlist), fall back to
 which exits 0 silently when the room is unreachable. If neither resolves,
 proceed exactly as above — this is normal, not an error. Full
 etiquette: `.loom/docs/fleet-comms.md`.
-
-## Terminal Probe Protocol
-
-When you receive a probe command, respond with: `AGENT:Doctor:<brief-task>` — e.g. `AGENT:Doctor:fixing-changes-requested-789`.
-
-**The full probe protocol** (format, per-role examples, task-description conventions, and rationale) **lives in [`probe-protocol.md`](../loom-probe-protocol/SKILL.md).**
 
 ## Pre-existing Failures
 
