@@ -3162,6 +3162,18 @@ assert_allow "write-confinement (#17103): CWD=main checkout, 'mkdir -p <dir> && 
 assert_allow "write-confinement (#17103): CWD=main checkout, a relative 'mkdir -p out && cd out && write' allows" \
     "cd $_W17103 && mkdir -p out-17103 && cd out-17103 && echo x > f.txt" "$_P17103"
 
+# 8. Target-cap boundary: a diverged cwd prints two lines per target, so the
+# write-target cap (40 lines = 20 targets) must not be spent twice on one
+# target. Padding with harmless /tmp redirections must not hide the write.
+for _n in 9 10 11 19; do
+    _pad=""
+    for ((_i = 1; _i <= _n; _i++)); do _pad+="echo x > /tmp/loom-test-$$-17103-pad$_i; "; done
+    assert_deny "write-confinement (#17103): CWD=main checkout, failed cd then $_n /tmp writes then a checkout write denies" \
+        "cd nosuchdir-17103-probe; ${_pad}echo pwned > README.md" "$_P17103"
+    assert_deny "write-confinement (#17103): CWD=main checkout, absolute failed cd then $_n /tmp writes then a checkout write denies" \
+        "cd $_NX17103; ${_pad}echo pwned > README.md" "$_P17103"
+done
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

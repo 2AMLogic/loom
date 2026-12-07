@@ -13958,9 +13958,13 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
-    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
+    # Split from `| head -20` (#16331), same reason as RM_TARGETS above. The
+    # cap is 40 LINES, i.e. the same 20 TARGETS as before: once the always-
+    # applied and the certain cwd have diverged (#17103) a target prints two
+    # lines, so a 20-line cap halved the budget (a main-checkout write behind
+    # >= 10 other redirections after a failed `cd` was cut and allowed).
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
+    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -40)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

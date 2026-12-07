@@ -1413,7 +1413,8 @@ failing `pushd` pushes nothing, so a later `popd` has nothing of that command
 to pop. Every write target is judged against that cwd first and, once the two
 have diverged, against the always-applied tracking too, so no earlier verdict
 flips from deny to allow: a missing directory that is created before the `cd`
-runs is still covered. From a linked-worktree cwd the same failed `cd` leaves
+runs is still covered. A diverged target prints two lines, so the write-target
+cap is 40 lines — the same 20 targets as before, not 10. From a linked-worktree cwd the same failed `cd` leaves
 the shell in the worktree, so `cd /nonexistent-dir; echo ok > src/f.txt` still
 allows. Two deliberate limits. A directory the *same command* creates with
 `mkdir` counts as enterable (`mkdir -p d && cd d && echo > f`), which is the
