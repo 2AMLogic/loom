@@ -487,7 +487,10 @@ a local mode does not authorize a managed worker to bypass fleet policy"
 
 The unset-mode errors above are scoped to the **tools** path, as the epic
 says. The daemon and the old `loom-daemon <name>` entry keep their current
-behavior throughout (section 7.4), so no deployed behavior changes.
+behavior throughout (section 7.4), so no deployed behavior changes. One
+carve-out (#15254, section 13.9): `loom-daemon curation-complete` and
+`notify-cleared-blockers` run the same gate, but an unset `mode` is the local
+route they always took there, so this row never refuses them.
 
 ### 7.4 Rollout order (nothing switches before step 4)
 
@@ -497,7 +500,9 @@ behavior throughout (section 7.4), so no deployed behavior changes.
 2. **Verify rendering.** `loom-daemon validate` shows no conflict on any
    managed host; hosts without the key are listed.
 3. **Tools path enforces** (7.3 table) only for `loom-tools` commands.
-   `loom-daemon <name>` ignores `mode`.
+   `loom-daemon <name>` ignores `mode`, except the two curation workflow
+   writes (section 13.9, #15254): they honour an explicit `fleet` and are
+   unchanged while `mode` is unset.
 4. **Existing fleet consumers switch** (roles, stubs) only after step 2 is
    clean for every managed host, so no consumer meets "unset + R".
 5. Local operators opt in by writing `mode` to `local.json`.
@@ -947,9 +952,26 @@ wording but not loom's per-reason bullets; the broker's transition gate
 (`loom:blocked` and none of `loom:operator`/`loom:frozen`/`external`) is
 looser than loom's `unpark_eligible`, so a fleet notification may unpark an
 issue a local run would leave held; and one comment lands per closed
-blocker rather than one comment carrying several markers. Everything else —
-`loom-tools`-only mode resolution, the four read-only hold verbs, the
-dry-run preview — is unchanged.
+blocker rather than one comment carrying several markers.
+
+**Both binaries take the fleet route (#15254).** The fleet runs
+`loom-daemon curation-complete` (the Curator role) and `loom-daemon
+notify-cleared-blockers` (`merge-pr.sh`), and workers do not install
+`loom-tools`, so a route reachable only from `loom-tools` was never
+exercised. The gate is one library function (`tools_mode::workflow_gate`,
+with `tools_mode::Entry::{Tools, Daemon}`); the entries differ in one row
+of 7.3 only. For `loom-daemon` an unset `mode` is the local route, not an
+error: the entry predates the key (7.4 step 3), and the hosts that run these
+two verbs had not rendered one when the route reached this binary
+(loom-crew-6, 2026-12-07: `loom-daemon config get mode` → `found: false`
+with both routing variables set), so the refusal would have stopped every
+curation on such a host. An explicit `fleet` takes the broker route, a
+broker failure fails the command as above, and every other refusal — a
+conflict, an invalid value, a fleet mode with no route or no usable reader —
+is the same from either binary. The broker route therefore engages on a host
+only once its tiers or `LOOM_MODE` say `fleet` (rollout order, 7.4).
+Everything else — mode resolution for every other `loom-daemon` command, the
+four read-only hold verbs, the dry-run preview — is unchanged.
 
 ### 13.10 Phase 3c worktree operations (#14474)
 
