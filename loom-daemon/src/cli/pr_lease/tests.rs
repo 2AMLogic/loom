@@ -578,7 +578,11 @@ const AUTHOR: &str =
 /// and `<dir>/fail_patch_404` fail it as those statuses (#16621). `<dir>/labels` logs every label
 /// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
 /// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
-/// `<dir>/bodies` holds the full body of every POST.
+/// `<dir>/bodies` holds the full body of every POST. `<dir>/reruns` logs each
+/// workflow rerun request (#17037; `<dir>/fail_rerun` fails it with that
+/// file's text as stderr), `<dir>/status` answers the legacy commit-status
+/// read, `<dir>/pullbody` the PR description read and `<dir>/pr_bodies` each
+/// PR description write (`<dir>/fail_pr_patch` fails it as a 403).
 /// Every call runs under a lock, so claimants on several threads see one
 /// consistent comment list, as they would on the forge.
 fn fake_gh(dir: &Path) -> PathBuf {
@@ -595,6 +599,10 @@ case " $* " in
     [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
     [ -f "$D/fail_label_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
     exit 0 ;;
+  *" POST "*"/actions/runs/"*)
+    echo "$*" >> "$D/reruns"
+    if [ -f "$D/fail_rerun" ]; then cat "$D/fail_rerun" >&2; exit 1; fi
+    printf 'HTTP/2.0 201 X\r\n\r\n{{}}' ;;
   *" POST "*)
     [ -f "$D/fail_post_ratelimit" ] && {{
       echo 'gh: API rate limit exceeded for installation ID 151241341 (HTTP 403)' >&2
@@ -620,6 +628,12 @@ case " $* " in
     for a in "$@"; do case "$a" in */issues/comments/*) cid="${{a##*/}}" ;; esac; done
     grep -v "^{{\"id\":$cid," "$D/rows" > "$D/rows.tmp" || true
     mv "$D/rows.tmp" "$D/rows" ;;
+  *" PATCH "*"/pulls/"*)
+    prev=""; body=""
+    for a in "$@"; do [ "$prev" = "-f" ] && body="${{a#body=}}"; prev="$a"; done
+    printf '%s\n--\n' "$body" >> "$D/pr_bodies"
+    [ -f "$D/fail_pr_patch" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
+    exit 0 ;;
   *" PATCH "*)
     echo "$*" >> "$D/patched"
     [ -f "$D/fail_patch" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
@@ -638,7 +652,12 @@ case " $* " in
   *"/check-runs"*) [ -f "$D/checks" ] || exit 1; cat "$D/checks" ;;
   *"/rules/branches/"*) echo "$*" >> "$D/ruled"; [ -f "$D/rules" ] || exit 1; cat "$D/rules" ;;
   *"pulls?state=open"*) cat "$D/prs" 2>/dev/null || echo "" ;;
-  *"/pulls/"*) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
+  *"/pulls/"*)
+    case " $* " in
+      *" --jq .body ") [ -f "$D/pullbody" ] || exit 1; cat "$D/pullbody" ;;
+      *) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
+    esac ;;
+  *"/status"*) [ -f "$D/status" ] || exit 1; cat "$D/status" ;;
   *"/comments"*)
     n=$(cat "$D/reads" 2>/dev/null || echo 0); echo $((n + 1)) > "$D/reads"
     if [ -f "$D/fail_reads" ]; then
@@ -2465,6 +2484,11 @@ mod release_skip;
 
 #[path = "no_change_hold_tests.rs"]
 mod no_change_hold;
+
+// ---- unreplaced cancellations: one rerun per head, then a park (#17037) --
+
+#[path = "cancelled_ci_tests.rs"]
+mod cancelled_ci;
 /// #11950 review: a Champion that claimed with `--step champion_promote`
 /// fences and releases its own lease with plain `--role champion` (default
 /// step `champion_merge`) from the same host and sweep.

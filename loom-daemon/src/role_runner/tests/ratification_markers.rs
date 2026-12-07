@@ -2643,7 +2643,7 @@ fn a_reread_that_cannot_be_read_withholds_the_post_instead_of_minting_blind() {
     let sink = Sink::default();
     let prs = GoesUnreadable {
         inner: feed,
-        readable: 1.into(),
+        readable: 2.into(),
         reads: 0.into(),
     };
     let mut r = KeyedRunner {
@@ -2653,8 +2653,9 @@ fn a_reread_that_cannot_be_read_withholds_the_post_instead_of_minting_blind() {
     };
     let results = run_lane(&cfg(), None, "o/r", &prs, &CountingInstr::default(), &sink, &mut r);
     assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
-    // One read for selection, one before each key's post.
-    assert_eq!(prs.reads.get(), 3);
+    // One read for selection, one before the dispatch, one before each
+    // key's post.
+    assert_eq!(prs.reads.get(), 4);
     for (key, post) in &results[0].1 {
         match post {
             KeyPost::Withheld(WithheldClass::PostFailed, reason) => {
@@ -4318,13 +4319,15 @@ mod bound {
         assert_eq!(rows, expected);
     }
 
+    /// `key_spans_of`'s rows, spelled as literals.
+    fn spelled<const N: usize>(rows: [[&str; 5]; N]) -> Vec<[String; 5]> {
+        rows.into_iter()
+            .map(|row| row.map(str::to_string))
+            .collect()
+    }
+
     #[test]
     fn superseded_post_failed_and_deferred_keys_are_spans_too() {
-        let spelled = |rows: [[&str; 5]; 2]| -> Vec<[String; 5]> {
-            rows.into_iter()
-                .map(|row| row.map(str::to_string))
-                .collect()
-        };
         // A peer's market marker lands during the market session.
         let feed = super::Feed::new();
         let sink = Sink::default();
@@ -4376,6 +4379,300 @@ mod bound {
                 ["o/r", "7", HEAD, "market", "deferred"],
             ])
         );
+    }
+
+    // ---- #16859: a key already marked before the dispatch runs no session ---------
+
+    /// A forge whose comment history changes between selection's read and
+    /// the next one: `seed` runs right before the second read is served.
+    /// Another host's lane, or a hand-run apply, marks a key at this head
+    /// while the candidate waits for its turn in the pass.
+    struct LandsBetween<'a> {
+        inner: super::Feed,
+        seed: &'a dyn Fn(&super::Feed),
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl<'a> LandsBetween<'a> {
+        fn new(seed: &'a dyn Fn(&super::Feed)) -> Self {
+            Self {
+                inner: super::Feed::new(),
+                seed,
+                reads: 0.into(),
+            }
+        }
+    }
+
+    impl PrSource for LandsBetween<'_> {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            self.inner.open_prs()
+        }
+        fn files(
+            &self,
+            pr: u64,
+            hold: &crate::champion_hold::ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            self.inner.files(pr, hold)
+        }
+        fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
+            let read = self.reads.get() + 1;
+            self.reads.set(read);
+            if read == 2 {
+                (self.seed)(&self.inner);
+            }
+            self.inner.trusted_comments(pr)
+        }
+        fn nwo(&self) -> Option<&str> {
+            self.inner.nwo()
+        }
+    }
+
+    /// A trusted marker for `key` at this PR's head, in the canonical grammar.
+    fn seeded(f: &super::Feed, key: Key, verdict: &str) {
+        f.seed_marker(
+            ("fleet-bot[bot]", "NONE"),
+            key.wire(),
+            verdict,
+            HEAD,
+            "o/r#7",
+            crate::role_runner::ratification_dispatch::role_name(key),
+        );
+    }
+
+    #[test]
+    fn a_key_marked_after_selection_runs_no_session() {
+        let bench = Bench::new();
+        let prs = LandsBetween::new(&|f: &super::Feed| {
+            seeded(f, Key::Ee, "approve");
+            seeded(f, Key::Market, "competitive");
+        });
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut first = None;
+        let rows = key_spans_of(|| first = Some(bench.pass(&prs, &mut r, mins(0))));
+        let first = first.unwrap();
+        // Selection's read, then one right before the dispatch would go out.
+        assert_eq!(prs.reads.get(), 2);
+        assert!(r.take().is_empty(), "no session for a key already marked at the head");
+        assert!(bench.instr.fetches.borrow().is_empty(), "no instruction is read");
+        assert_eq!(*bench.instr.visibility.borrow(), 0, "no visibility read");
+        assert!(bench.sink.posted.borrow().is_empty(), "nothing is posted");
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "superseded"],
+                ["o/r", "7", HEAD, "market", "superseded"],
+            ])
+        );
+        assert_eq!((first.held, first.results.len()), (1, 0));
+        let o = TickOutcome::from_pass(&first);
+        assert_eq!(
+            (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
+            ("held", 1, 0, 0, 0, 2)
+        );
+        assert_buckets(&o, &[("ee", "superseded"), ("market", "superseded")]);
+        assert!(bench.records().is_empty(), "nothing ran, so nothing is counted");
+
+        // Both keys now read back marked, so the PR is complete: the next
+        // pass neither reads it nor dispatches for it.
+        prs.inner.head.set(HEAD.into());
+        let second = bench.pass(&prs, &mut r, mins(5));
+        assert!(r.take().is_empty());
+        assert_eq!(prs.reads.get(), 2, "no further comment read");
+        assert_eq!((second.settled, second.held, second.results.len()), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_still_missing_sibling_key_runs_while_the_marked_one_does_not() {
+        let bench = Bench::new();
+        let prs = LandsBetween::new(&|f: &super::Feed| seeded(f, Key::Ee, "request-changes"));
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut pass = None;
+        let rows = key_spans_of(|| pass = Some(bench.pass(&prs, &mut r, mins(0))));
+        let pass = pass.unwrap();
+        assert_eq!(r.take(), [MARKET], "only the still-missing key runs");
+        assert_eq!(*bench.instr.fetches.borrow(), ["market.md"], "only its instructions are read");
+        // Selection's read, the one before the dispatch, and the market
+        // post's own re-read.
+        assert_eq!(prs.reads.get(), 3);
+        match pass.results.as_slice() {
+            [(7, outcomes)] => match outcomes.as_slice() {
+                [(Key::Ee, KeyPost::Superseded(reason)), (Key::Market, KeyPost::Posted)] => {
+                    assert!(reason.contains("verdict=request-changes"), "{reason}");
+                    assert!(reason.contains("reviewer=ratification-ee"), "{reason}");
+                    assert!(reason.contains("no session ran"), "{reason}");
+                }
+                other => panic!("expected ee superseded then market posted, got {other:?}"),
+            },
+            other => panic!("one dispatched candidate, got {other:?}"),
+        }
+        assert_eq!((pass.held, pass.results.len()), (0, 1));
+        let posted = bench.sink.posted.borrow();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].1.starts_with(&format!(
+            "<!-- RATIFY-KEY: market verdict=competitive block=o/r#7 sha={HEAD} "
+        )));
+        drop(posted);
+        let o = TickOutcome::from_pass(&pass);
+        assert_eq!(
+            (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
+            ("ran", 1, 1, 1, 0, 1)
+        );
+        assert_buckets(&o, &[("ee", "superseded"), ("market", "posted")]);
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "superseded"],
+                ["o/r", "7", HEAD, "market", "posted"],
+            ])
+        );
+        assert!(bench.records().is_empty());
+    }
+
+    /// The pre-dispatch check reads what selection reads (#14797): only a
+    /// trusted marker for this key at this head on this PR keeps a session
+    /// back. Anything else is prose or another head's, and ee is reviewed.
+    #[test]
+    fn the_pre_dispatch_check_reads_exactly_what_selection_reads() {
+        let other_head = "f".repeat(40);
+        type Landing<'a> = (&'static str, &'a dyn Fn(&super::Feed), bool);
+        let cases: [Landing; 4] = [
+            (
+                "a legacy marker",
+                &|f: &super::Feed| f.seed_legacy_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None),
+                true,
+            ),
+            (
+                "a marker for a pushed-past head",
+                &|f: &super::Feed| {
+                    f.seed_marker(
+                        ("fleet-bot[bot]", "NONE"),
+                        "ee",
+                        "approve",
+                        &other_head,
+                        "o/r#7",
+                        "ratification-ee",
+                    )
+                },
+                false,
+            ),
+            (
+                "a marker copied from another PR",
+                &|f: &super::Feed| {
+                    f.seed_marker(
+                        ("fleet-bot[bot]", "NONE"),
+                        "ee",
+                        "approve",
+                        HEAD,
+                        "o/r#8",
+                        "ratification-ee",
+                    )
+                },
+                false,
+            ),
+            (
+                "a marker from an untrusted author",
+                &|f: &super::Feed| {
+                    f.seed_marker(
+                        ("stranger[bot]", "NONE"),
+                        "ee",
+                        "approve",
+                        HEAD,
+                        "o/r#7",
+                        "ratification-ee",
+                    )
+                },
+                false,
+            ),
+        ];
+        for (name, seed, dropped) in cases {
+            let prs = LandsBetween::new(seed);
+            let sink = Sink::default();
+            let instr = CountingInstr::default();
+            let mut r = super::MintedMeanwhile {
+                feed: &prs.inner,
+                during: "",
+                seed: &|_: &super::Feed| {},
+                calls: Vec::new(),
+            };
+            let results = run_lane(&cfg(), None, "o/r", &prs, &instr, &sink, &mut r);
+            // Selection's read; the one before the dispatch, which drops ee
+            // or not; then one re-read before each key that ran is posted.
+            let reads = if dropped { 3 } else { 4 };
+            assert_eq!(prs.reads.get(), reads, "{name}");
+            let calls: Vec<&str> = if dropped {
+                vec![MARKET]
+            } else {
+                vec![EE, MARKET]
+            };
+            assert_eq!(r.calls, calls, "{name}");
+            let fetches: Vec<&str> = if dropped {
+                vec!["market.md"]
+            } else {
+                vec!["ee.md", "market.md"]
+            };
+            assert_eq!(*instr.fetches.borrow(), fetches, "{name}: no instruction for a marked key");
+            match (dropped, results[0].1.as_slice()) {
+                (true, [(Key::Ee, KeyPost::Superseded(_)), (Key::Market, KeyPost::Posted)]) => {}
+                (false, [(Key::Ee, KeyPost::Posted), (Key::Market, KeyPost::Posted)]) => {}
+                other => panic!("{name}: {other:?}"),
+            }
+            let posted = sink.posted.borrow();
+            let ee_posts = posted
+                .iter()
+                .filter(|(_, b)| b.starts_with("<!-- RATIFY-KEY: ee "))
+                .count();
+            assert_eq!(ee_posts, usize::from(!dropped), "{name}: {posted:?}");
+        }
+    }
+
+    #[test]
+    fn a_pre_dispatch_reread_that_cannot_be_read_withholds_the_dispatch_without_counting() {
+        let bench = Bench::new();
+        let prs = super::GoesUnreadable {
+            inner: super::Feed::new(),
+            readable: 1.into(),
+            reads: 0.into(),
+        };
+        // Selection's read answers; the one before the dispatch does not.
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut first = None;
+        let rows = key_spans_of(|| first = Some(bench.pass(&prs, &mut r, mins(0))));
+        let first = first.unwrap();
+        assert_eq!(prs.reads.get(), 2);
+        assert!(r.take().is_empty(), "no session on a history it did not read");
+        assert!(bench.instr.fetches.borrow().is_empty(), "no instruction read");
+        assert!(bench.sink.posted.borrow().is_empty(), "nothing posted");
+        assert_eq!((first.held, first.results.len()), (1, 0));
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "post_failed"],
+                ["o/r", "7", HEAD, "market", "post_failed"],
+            ])
+        );
+        let o = TickOutcome::from_pass(&first);
+        assert_eq!(
+            (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
+            ("held", 1, 0, 0, 2, 0)
+        );
+        assert_buckets(&o, &[("ee", "post_failed"), ("market", "post_failed")]);
+        // Like a refused post: the PR backs off, and nothing is counted.
+        assert!(bench.records().is_empty());
+        prs.readable.set(u32::MAX);
+        prs.inner.head.set(HEAD.into());
+        let second = bench.pass(&prs, &mut r, mins(1));
+        assert!(r.take().is_empty(), "backed off: no re-read, no session");
+        assert_eq!(prs.reads.get(), 3, "only selection's read");
+        assert_eq!((second.deferred, second.held), (2, 1));
+        assert_eq!(TickOutcome::from_pass(&second).reason, "held");
+
+        // After the backoff the history reads again, and both keys post.
+        prs.inner.head.set(HEAD.into());
+        let third = bench.pass(&prs, &mut r, mins(16));
+        assert_eq!(r.take(), [EE, MARKET]);
+        assert_eq!(TickOutcome::from_pass(&third).posted, 2);
+        assert_eq!(bench.sink.posted.borrow().len(), 2);
+        assert!(bench.records().is_empty(), "a failed re-read is never counted");
     }
 
     #[test]
