@@ -902,6 +902,56 @@ fn tokens_snapshot_weekly_axis_is_a_separate_gauge_absent_when_unknown() {
     assert_eq!(points[0].value, Some(number_data_point::Value::AsDouble(0.37)));
 }
 
+#[test]
+fn tokens_snapshot_emits_rank_as_separate_gauge_not_series_label() {
+    let mut env = tokens_snapshot_envelope();
+    if let TelemetryRecord::TokensSnapshot(ref mut snapshot) = env.record {
+        snapshot.accounts[0].limit_window_reset_at = Some(ts() + chrono::Duration::hours(5));
+    }
+    let request = build_metrics_request(&[env]).unwrap();
+    let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+
+    // Utilization, reset, and exhausted gauges must never carry mutable `rank`
+    // as a dimension attribute (each rank swap otherwise multiplies series).
+    for name in [
+        "loom.tokens.usage_fraction",
+        "loom.tokens.usage_fraction_weekly",
+        "loom.tokens.limit_window_reset_at",
+        "loom.tokens.seconds_until_reset",
+        "loom.tokens.exhausted",
+    ] {
+        let metric = metrics
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("{name} metric must exist"));
+        let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+            panic!("expected Gauge for {name}");
+        };
+        for point in &gauge.data_points {
+            assert!(
+                !point.attributes.iter().any(|kv| kv.key == "rank"),
+                "{name} must not carry mutable rank as a label: {:?}",
+                point.attributes
+            );
+        }
+    }
+
+    // Rank is still observable as its own per-account gauge, absent when None.
+    let rank_metric = metrics
+        .iter()
+        .find(|m| m.name == "loom.tokens.rank")
+        .expect("loom.tokens.rank metric must exist");
+    let Some(metric::Data::Gauge(gauge)) = &rank_metric.data else {
+        panic!("expected Gauge for loom.tokens.rank");
+    };
+    assert_eq!(gauge.data_points.len(), 1, "only the ranked account emits a rank point");
+    assert_eq!(gauge.data_points[0].value, Some(number_data_point::Value::AsInt(0)));
+    assert!(!gauge.data_points[0]
+        .attributes
+        .iter()
+        .any(|kv| kv.key == "rank"));
+}
+
 /// Issue #11992: the reset instant reaches OTLP as two per-account gauges —
 /// the absolute Unix time and the signed countdown from `captured_at` —
 /// emitted only where the instant is known (agent-2 has none: no point, not 0).
