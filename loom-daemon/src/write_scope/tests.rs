@@ -231,6 +231,40 @@ fn a_fork_checkout_with_an_upstream_remote_is_refused() {
 }
 
 #[test]
+fn an_unqualified_read_names_the_repository_gh_resolves_from_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/me/widgets.git",
+        ],
+    );
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    // `upstream` outranks `origin`, as it does for gh itself.
+    assert_eq!(read_target_in(dir.path(), None).as_deref(), Some("acme/widgets"));
+    // The repository gh is handed wins over every remote.
+    assert_eq!(
+        read_target_in(dir.path(), Some("github.com/other/place")).as_deref(),
+        Some("other/place")
+    );
+    // A directory that is not a checkout has no target.
+    let bare = tempfile::tempdir().unwrap();
+    assert_eq!(read_target_in(bare.path(), None), None);
+}
+
+#[test]
 #[serial_test::serial(write_scope_cache)]
 fn the_cache_answers_repeat_questions_without_a_second_probe() {
     let dir = tempfile::tempdir().unwrap();
@@ -571,6 +605,165 @@ fn an_unanswerable_reprobe_keeps_a_recent_write_but_not_an_old_one() {
     std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
 }
 
+/// Restores what the #17002 tests mutate — the process `TMPDIR` and this
+/// thread's pinned cache root — when dropped, on a failed assertion too: a
+/// leaked `TMPDIR` names a directory that no longer exists, and the next test
+/// in the same process could not create a temp directory of its own.
+struct TmpdirRestore(Option<std::ffi::OsString>);
+
+impl TmpdirRestore {
+    fn hold() -> Self {
+        Self(std::env::var_os("TMPDIR"))
+    }
+}
+
+impl Drop for TmpdirRestore {
+    fn drop(&mut self) {
+        probe::set_test_cache_root(None);
+        match &self.0 {
+            Some(v) => std::env::set_var("TMPDIR", v),
+            None => std::env::remove_var("TMPDIR"),
+        }
+    }
+}
+
+/// A real per-dispatch `TMPDIR`, as both spawners give a session.
+fn dispatch_tmpdir(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// #17002: a dispatched session gets a private `TMPDIR` that is reclaimed
+/// with it, so a WRITE the earlier dispatch verified was buried under that
+/// dispatch's `TMPDIR`, and the next one — whose probe cannot answer because
+/// the installation REST quota is exhausted — had nothing to stand on. The
+/// default cache directory lives at the host-wide temp root instead: under
+/// another `TMPDIR`, with a cold memory cache, the remembered WRITE still
+/// answers for the credential that verified it, and only for it.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_write_remembered_under_another_tmpdir_covers_an_unanswerable_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let _restore = TmpdirRestore::hold();
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+    std::env::remove_var("LOOM_WRITE_SCOPE_TTL_SECS");
+    let host = dir.path().join("host");
+    probe::set_test_cache_root(Some(host.clone()));
+    probe::clear_memory();
+    let hour = std::time::Duration::from_secs(3600);
+    let writer = dir.path().join("cred-writer");
+
+    // The earlier dispatch, under its own `TMPDIR`: WRITE verified two hours
+    // ago — past the TTL, inside the 24 h grace.
+    std::env::set_var("TMPDIR", dispatch_tmpdir(dir.path(), "tmp-earlier-dispatch"));
+    seed_disk_for(Some(&writer), &probe::CacheScope::GitHub, "acme/outage", true, 2 * hour);
+
+    // This dispatch: another `TMPDIR`, a cold memory cache, and a probe that
+    // cannot answer (the installation listing refused for quota).
+    std::env::set_var("TMPDIR", dispatch_tmpdir(dir.path(), "tmp-this-dispatch"));
+    probe::clear_memory();
+    let cannot_answer = || {
+        FakeProbe::new(Permission::Unknown(
+            "installation snapshot unavailable and the repository role is not WRITE".into(),
+        ))
+    };
+    let down = probe::Cached {
+        inner: cannot_answer(),
+        key_dir: Some(writer.clone()),
+    };
+    assert_eq!(down.permission("acme/outage"), Permission::Write);
+    assert_eq!(
+        probe::cache_dir(),
+        host.join("loom-write-scope"),
+        "the directory does not move with a session's TMPDIR"
+    );
+    // Only the credential that verified it is covered.
+    let other = probe::Cached {
+        inner: cannot_answer(),
+        key_dir: Some(dir.path().join("cred-other")),
+    };
+    assert!(matches!(other.permission("acme/outage"), Permission::Unknown(_)));
+    // A live quota that answers "no" is never overridden by an earlier yes.
+    probe::clear_memory();
+    let revoked = probe::Cached {
+        inner: FakeProbe::new(Permission::Insufficient("repository role `pull`".into())),
+        key_dir: Some(writer),
+    };
+    assert!(matches!(revoked.permission("acme/outage"), Permission::Insufficient(_)));
+}
+
+/// #17002, through the real probe: the earlier dispatch verified WRITE from
+/// the installation listing. Two hours on, that listing is refused for quota
+/// and `repos/<nwo>` serves the all-`false` role an App token always gets,
+/// so nothing can answer. Under another `TMPDIR` the WRITE the earlier
+/// dispatch remembered still stands in.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn an_exhausted_installation_quota_is_ridden_out_on_an_earlier_dispatches_write() {
+    use crate::forge_repo_facts::installation::tests::{page, Listing};
+    use crate::forge_repo_facts::test_support::Env;
+    use crate::rate_limit_breaker::{RateLimitBreakerConfig, SharedRateLimitBreaker};
+
+    let env = Env::new(&[]);
+    let fake = Listing::new(env.tmp.path());
+    fake.set("page1", &page(1, &[(1, "acme/outage", true)]));
+    let _restore = TmpdirRestore::hold();
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+    std::env::remove_var("LOOM_WRITE_SCOPE_TTL_SECS");
+    probe::set_test_cache_root(Some(env.tmp.path().join("host")));
+    probe::clear_memory();
+    let cfg = env.tmp.path().join("cfg-writer");
+    let cached = probe::Cached {
+        inner: probe::GhProbe::new(fake.gh.clone(), Some(cfg.clone())),
+        key_dir: Some(cfg.clone()),
+    };
+    let breaker = std::sync::Arc::new(SharedRateLimitBreaker::new(RateLimitBreakerConfig {
+        enabled: true,
+        ..RateLimitBreakerConfig::default()
+    }));
+    crate::rate_limit_breaker::with_test_global(breaker, || {
+        // The earlier dispatch, under its own `TMPDIR`: the listing names it.
+        std::env::set_var("TMPDIR", dispatch_tmpdir(env.tmp.path(), "tmp-earlier-dispatch"));
+        assert_eq!(cached.permission("acme/outage"), Permission::Write);
+        assert_eq!(fake.listing_calls(), 1, "{:?}", fake.calls());
+
+        // Two hours on: the snapshot is stale, the entry is past its TTL...
+        crate::forge_repo_facts::test_support::advance_clock(2 * 3600);
+        let key = probe::cache_key(Some(&cfg), &cached.cache_scope(), "acme/outage").unwrap();
+        let two_hours_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 2 * 3600;
+        let aged =
+            serde_json::json!({"write": true, "detail": "", "at": two_hours_ago, "cred": ""});
+        std::fs::write(probe::cache_dir().join(format!("{key}.json")), aged.to_string()).unwrap();
+        // ...and the installation's REST quota is exhausted, while
+        // `repos/<nwo>` serves the all-`false` role an App token always gets.
+        fake.set("mode", "limited");
+        fake.set("reset", &(chrono::Utc::now().timestamp() + 1800).to_string());
+        fake.set(
+            "repo",
+            r#"{"admin":false,"maintain":false,"push":false,"triage":false,"pull":false}"#,
+        );
+
+        // This dispatch: another `TMPDIR`, a cold memory cache.
+        std::env::set_var("TMPDIR", dispatch_tmpdir(env.tmp.path(), "tmp-this-dispatch"));
+        probe::clear_memory();
+        assert_eq!(cached.permission("acme/outage"), Permission::Write);
+        assert_eq!(fake.listing_calls(), 2, "it did ask the exhausted listing: {:?}", fake.calls());
+
+        // Only the credential that verified it is covered.
+        let other_cfg = env.tmp.path().join("cfg-other");
+        let other = probe::Cached {
+            inner: probe::GhProbe::new(fake.gh.clone(), Some(other_cfg.clone())),
+            key_dir: Some(other_cfg),
+        };
+        assert!(matches!(other.permission("acme/outage"), Permission::Unknown(_)));
+    });
+}
+
 // ---- structural: every daemon write path is scoped -------------------------
 
 /// How a reviewed file's forge writes are scoped.
@@ -866,6 +1059,16 @@ fn daemon_write_paths_are_scoped() {
                 "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
                  `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
                  `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
+        (
+            "cli/pr_lease/cancelled_ci.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "cancelled-check rerun, PR-body park record and note POSTs (#17037): every write \
+                 builds its repo from `Gh::write_repo` (never `{owner}/{repo}` placeholders), \
+                 vetted by `pr_lease::write_target` (`may_write_from`) at every `Gh` \
+                 construction, and returns without a forge call when that vetting refused",
             ),
         ),
         ("cli/lease_release.rs", Gated),
