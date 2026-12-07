@@ -71,11 +71,11 @@
 #                      this is the common case and must stay a no-op.
 #   11 SATISFIED     - out-of-band criteria found AND a current-SHA
 #                      `loom:ac-verified` marker is present. Champion closes.
-#   12 UNVERIFIED    - out-of-band criteria found and NO marker. Champion HOLDS
+#   12 UNVERIFIED    - out-of-band criteria found and NO marker. The daemon HOLDS
 #                      the close (reopening if GitHub already auto-closed) and
 #                      comments, quoting the criteria printed on stdout.
-#   13 STALE-MARKER  - out-of-band criteria found; a marker exists but its SHA is
-#                      not the PR's head. Same HOLD action as 12: the evidence
+#   13 STALE-MARKER  - out-of-band criteria found; the daemon HOLDS: the marker
+#                      exists but its SHA is not the PR's head. The evidence
 #                      describes a tree that is not the one being merged.
 #   1  ERROR         - usage / precondition failure: NO VERDICT (not 12, not 0).
 #                      The classifier could not run, which says nothing about the
