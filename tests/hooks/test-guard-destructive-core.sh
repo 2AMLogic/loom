@@ -643,6 +643,23 @@ gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
 EOF
 fi'
 
+# A shell check AFTER the opener, behind `;` or `&&`, is a separate command and
+# does not receive the heredoc either (#17114 second review).
+assert_allow "#17114: A heredoc to 'cat' followed by '; if bash -n x' on the same line stays allowed" \
+    'cat <<'"'"'DOC'"'"'; if bash -n /dev/null; then :; fi
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+DOC'
+
+assert_allow "#17114: A heredoc to 'cat' followed by '&& time ! bash -n x' on the same line stays allowed" \
+    'cat <<'"'"'DOC'"'"' && time ! bash -n /dev/null
+gh api repos/o/r/issues/1/comments -f body=@/tmp/review.md
+DOC'
+
+assert_deny "#17114: 'cat <<EOF | ! bash' still denies (a pipeline consumer receives the heredoc)" \
+    'cat <<'"'"'EOF'"'"' | ! bash
+gh api repos/o/r/issues/123/comments -f body=@/tmp/review.md
+EOF'
+
 # --- #4685: the same literal-@ loss on the `edit` subcommand — real-world
 # evidence is issue #4608's body being corrupted to the literal string
 # `@/tmp/issue4608_body_new.txt`. The #4523/#4601 rules above are hard-anchored

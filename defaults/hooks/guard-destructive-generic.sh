@@ -4188,7 +4188,7 @@ function _interp_skip_structure(toks, j, m,   kw, rest) {
     }
     return j
 }
-function interpreter_opener_kind(line,   n, segs, i, hd, seg, m, toks, j, base, seen_structured) {
+function interpreter_opener_kind(line,   n, segs, seps, recv, rest_l, hdfound, i, hd, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4199,6 +4199,15 @@ function interpreter_opener_kind(line,   n, segs, i, hd, seg, m, toks, j, base, 
     # "unresolvable" (fail-closed tail: a command word that resolves to no
     # name at all), or "" (not interpreter-fed).
     n = split(line, segs, /[;&|]+/)
+    # The separator that FOLLOWS each segment, recovered by hand (portable
+    # awk has no split() separator array): only a pipe hands the heredoc
+    # (or its output) on to the next segment, `;` `&&` `||` `&` do not.
+    rest_l = line
+    for (i = 1; i < n; i++) {
+        match(rest_l, /[;&|]+/)
+        seps[i] = substr(rest_l, RSTART, RLENGTH)
+        rest_l = substr(rest_l, RSTART + RLENGTH)
+    }
     # The segment that carries the heredoc opener. Shell structure is only
     # skipped from here on: a segment BEFORE it (`if bash -n x; then cat <<EOF`)
     # does not receive the heredoc, so reading its command word through
@@ -4206,7 +4215,14 @@ function interpreter_opener_kind(line,   n, segs, i, hd, seg, m, toks, j, base, 
     # (#17114). No `<<` anywhere (or one the naive split hid) -> hd stays 1,
     # i.e. skip everywhere, failing toward the stricter reading.
     hd = 1
-    for (i = 1; i <= n; i++) if (segs[i] ~ /<</) { hd = i; break }
+    hdfound = 0
+    for (i = 1; i <= n; i++) if (segs[i] ~ /<</) { hd = i; hdfound = 1; break }
+    # Which segments can receive the heredoc: the segment carrying the opener and its
+    # downstream pipeline consumers (`cat <<EOF | if ...`). A segment after
+    # `;` / `&&` / `||` / `&` is a separate command and stays unskipped, so
+    # `cat <<DOC; if bash -n x; then ...` keeps its quoted documentation body
+    # inert (#5181, #17114).
+    for (i = 1; i <= n; i++) recv[i] = !hdfound || (i == hd) || (i > hd && recv[i-1] && (seps[i-1] == "|" || seps[i-1] == "|&"))
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
@@ -4219,7 +4235,7 @@ function interpreter_opener_kind(line,   n, segs, i, hd, seg, m, toks, j, base, 
         # `f() { bash <<EOF` is `bash`. Runs BEFORE the walks below because
         # that structure comes first in the grammar. See
         # _interp_skip_structure() for what is and is not consumed.
-        if (i >= hd) j = _interp_skip_structure(toks, j, m)
+        if (recv[i]) j = _interp_skip_structure(toks, j, m)
         if (j > m) continue
         # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
         # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
@@ -4246,7 +4262,7 @@ function interpreter_opener_kind(line,   n, segs, i, hd, seg, m, toks, j, base, 
         # `time` is a wrapper word above AND a shell keyword, and a keyword
         # may be followed by `!`: `time -p ! bash <<EOF` leaves the `!`
         # behind, so the structure walk runs once more on what is left.
-        if (i >= hd) j = _interp_skip_structure(toks, j, m)
+        if (recv[i]) j = _interp_skip_structure(toks, j, m)
         if (j > m) continue
         base = _interp_basename(toks[j])
         # SHELL-family interpreters treat a heredoc body as genuine SHELL
