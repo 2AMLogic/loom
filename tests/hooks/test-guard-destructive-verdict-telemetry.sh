@@ -48,11 +48,13 @@ chmod +x "$GV_BAD"
 
 # gv_run <bin|-> <command> [extra env assignment...]: run the guard with the
 # trace env set (bin "-" leaves LOOM_DAEMON_SELF_BIN unset). Echoes the output.
+# The Rust guard shadow is off here: it spawns the same binary on every call
+# and has its own suite (test-guard-destructive-rust-shadow.sh).
 gv_run() {
     local bin="$1" cmd="$2"
     shift 2
     local -a envs=(LOOM_TRACE_CONTEXT_FILE="$GV_CTX" LOOM_TRACEPARENT="$GV_TP"
-        GV_ARGV_LOG="$GV_ARGV" LOOM_ROLE=builder "$@")
+        GV_ARGV_LOG="$GV_ARGV" LOOM_ROLE=builder LOOM_GUARD_RUST_SHADOW=0 "$@")
     [[ "$bin" != "-" ]] && envs+=(LOOM_DAEMON_SELF_BIN="$bin")
     make_input "$cmd" "$TEST_REPO" | env "${envs[@]}" "$GUARD" 2>/dev/null || true
 }
