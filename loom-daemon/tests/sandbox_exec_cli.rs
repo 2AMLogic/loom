@@ -9,9 +9,11 @@
 //! stderr line and its stable digest; and that the `unsupported` path runs the
 //! command unsandboxed.
 //!
-//! Skips unless `/sys/kernel/security/lsm` lists `landlock`. The fixture lives
-//! under the cargo target dir, never `/tmp`: `/tmp` is itself a grant, so a
-//! write into a temp dir there would prove nothing about confinement.
+//! Skips unless `/sys/kernel/security/lsm` lists `landlock`, or when the cargo
+//! target dir is under `/tmp`; with `LOOM_TEST_REQUIRE_LANDLOCK` set (CI), each
+//! skip fails instead. The fixture lives under the cargo target dir, never
+//! `/tmp`: `/tmp` is itself a grant, so a write into a temp dir there would
+//! prove nothing about confinement.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -23,6 +25,14 @@ fn bin() -> &'static str {
 }
 
 const SEAM: &str = "LOOM_TEST_SANDBOX_UNSUPPORTED";
+
+/// Opt-in (#17243): when set (any value), [`Fixture::new`] refuses its two
+/// skips — each becomes a failure naming its cause, so a runner kernel that
+/// loses Landlock (or a target dir that moves under `/tmp`) surfaces as six
+/// red tests instead of six silent passes. Set in the `Rust Integration Tests
+/// (N/3)` job in `.github/workflows/ci.yml`; unset on a developer's machine,
+/// whose kernel may legitimately lack Landlock.
+const REQUIRE_LANDLOCK: &str = "LOOM_TEST_REQUIRE_LANDLOCK";
 
 /// `/sys/kernel/security/lsm` lists `landlock`: the kernel has it enabled.
 fn kernel_has_landlock() -> bool {
@@ -78,11 +88,11 @@ struct Fixture {
 
 impl Fixture {
     /// `None` — after saying why — without kernel Landlock, or when the cargo
-    /// target dir is under `/tmp`.
+    /// target dir is under `/tmp`. With [`REQUIRE_LANDLOCK`] set, each skip
+    /// panics instead: a test that asserted nothing must not read as a pass.
     fn new() -> Option<Self> {
         if !kernel_has_landlock() {
-            eprintln!("skipping: the kernel does not list landlock in /sys/kernel/security/lsm");
-            return None;
+            return Self::skip("the kernel does not list landlock in /sys/kernel/security/lsm");
         }
         // Cargo sets `CARGO_TARGET_TMPDIR` for integration tests and creates it
         // under the real target dir (the workspace's, not `<crate>/target`).
@@ -91,11 +101,10 @@ impl Fixture {
             tempfile::tempdir_in(&target_dir).expect("a fixture dir under the cargo target dir");
         let root = keep.path().canonicalize().unwrap();
         if root.starts_with("/tmp") {
-            eprintln!(
-                "skipping: the fixture {} is under /tmp, which the launcher grants",
+            return Self::skip(format!(
+                "the fixture {} is under /tmp, which the launcher grants",
                 root.display()
-            );
-            return None;
+            ));
         }
 
         let repo = root.join("repo");
@@ -162,6 +171,18 @@ impl Fixture {
             outside,
             seed_rev,
         })
+    }
+
+    /// The skip [`Self::new`] is about to take for `reason`: `None` on a
+    /// developer's machine, a panic when [`REQUIRE_LANDLOCK`] is set.
+    fn skip(reason: impl std::fmt::Display) -> Option<Self> {
+        assert!(
+            std::env::var_os(REQUIRE_LANDLOCK).is_none(),
+            "{REQUIRE_LANDLOCK} is set, but {reason}, so this test would pass \
+             without executing its body"
+        );
+        eprintln!("skipping: {reason}");
+        None
     }
 
     fn quoted(path: &Path) -> String {
