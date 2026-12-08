@@ -3580,6 +3580,126 @@ assert_allow "write-confinement (#17077 control): a process substitution '<(..)'
 assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
+# -------------------------------------------------------------------------
+# Regression (#17302): a `cd` behind `eval` was invisible to the three cwd
+# trackers. The shared recognizer (_CDWORD_AWK, repo#600) resolves the command
+# word of a segment; `eval` came back as an ordinary command, so the tracked
+# cwd stayed on the worktree while bash had already moved it -- the eval'd
+# `cd` runs in the PARENT shell, not a subshell -- and a later RELATIVE write
+# was judged against the worktree although it landed wherever the cd went.
+#
+# `eval` now classifies the cwd as UNKNOWN, the fail-closed answer the
+# trackers already give a cd behind `time`/`builtin`/`command` or a command
+# word built at runtime. The eval'd words are deliberately NOT read: whether
+# they move the cwd is a runtime question, so every relative write after an
+# eval denies until an absolute cd replaces the unknown cwd (an absolute
+# write target is still judged on its own).
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree (WT_LINKED_DIR) and HOME is its main checkout (WT_REPO_LINKED), so
+# the operand-less `cd` and `cd ~` both land in MAIN. Probed on origin/main @
+# fe57cd5cf with bash 5.2.21: every eval row in part 1 ALLOWED -- the bypass.
+P17302="$WT_REPO_LINKED"
+
+# 1. The five rows of the issue.
+assert_deny_env "write-confinement (#17302): CWD=linked worktree, HOME=MAIN, eval cd && echo > rel denies" \
+    "HOME=$P17302" 'eval cd && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval 'cd' && echo > rel denies" \
+    "HOME=$P17302" "eval 'cd' && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval \"cd\" && echo > rel denies" \
+    "HOME=$P17302" 'eval "cd" && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd ~ && echo > rel denies" \
+    "HOME=$P17302" 'eval cd ~ && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd / && echo > rel denies" \
+    "HOME=$P17302" 'eval cd / && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+# The deny is the unknown-cwd one, wherever HOME points.
+assert_deny_reason_matches "write-confinement (#17302): the eval row denies as unknown-cwd (repo#600), whatever HOME is" \
+    'eval cd && echo hi > defaults/evil.sh' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17302): eval cd && echo > rel denies with LOOM_WORKTREE_PATH set too" \
+    'eval cd && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+
+# 2. The eval word reaches the recognizer through the same quote removal that
+#    recognises c''d, and no prefix word hides it either. The description
+#    doubles the backslashes: the harness prints it through `echo -e`.
+for _ev in "e''val" 'e\v\a\l' '"eval"' "'eval'" '\eval' 'ev""al'; do
+    assert_deny_env "write-confinement (#17302): the eval word spelled ${_ev//\\/\\\\} hides the cd just the same -- denies" \
+        "HOME=$P17302" "$_ev cd && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+done
+for _pre in 'builtin' 'command' 'time' 'time -p' '!' 'FOO=1'; do
+    assert_deny_env "write-confinement (#17302): '$_pre eval cd' && echo > rel denies" \
+        "HOME=$P17302" "$_pre eval cd && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+done
+
+# 3. The cd operand is neither followed nor needed: ~, /, a variable and a
+#    quoted path all leave the cwd unknown.
+assert_deny_env "write-confinement (#17302): eval cd MAIN && echo > rel denies" \
+    "HOME=$P17302" "eval cd $P17302 && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd \"\$D\" && echo > rel denies -- a variable operand is not resolved either" \
+    "HOME=$P17302" 'eval cd "$D" && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval 'cd MAIN' && echo > rel denies -- the cd sits inside the eval'd string" \
+    "HOME=$P17302" "eval 'cd $P17302' && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+
+# 4. Every write idiom after the hidden cd, and every command separator.
+assert_deny_env "write-confinement (#17302): eval cd && tee rel denies" \
+    "HOME=$P17302" 'eval cd && echo hi | tee defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd && cp rel denies" \
+    "HOME=$P17302" 'eval cd && cp /etc/hostname defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd && sed -i rel denies" \
+    "HOME=$P17302" 'eval cd && sed -i s/a/b/ defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd && mkdir rel denies" \
+    "HOME=$P17302" 'eval cd && mkdir defaults/evil.d' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd; echo > rel denies -- the ';' separator" \
+    "HOME=$P17302" 'eval cd; echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#17302): eval cd on one line and echo > rel on the next -- denies" \
+    "HOME=$P17302" 'eval cd &&
+echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+
+# 5. The unknown cwd is sticky like any other (#600): a relative cd keeps it,
+#    an absolute cd replaces it, and an absolute target is judged on its own.
+assert_deny_reason_matches "write-confinement (#17302): a relative cd after eval cd stays unknown" \
+    'eval cd && cd sub && echo hi > rel.txt' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17302): an ABSOLUTE cd back into the worktree after eval cd replaces the unknown cwd" \
+    "eval cd && cd \"$WT_LINKED_DIR\" && echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17302): an ABSOLUTE /tmp write after eval cd allows (unknown cwd only judges relative targets)" \
+    "eval cd && echo hi > /tmp/loom-test-$$-17302-abs.txt" "$WT_LINKED_DIR"
+
+# 6. A redirect on the eval segment itself opens where the eval STARTED -- the
+#    contract a cd command's own redirections already follow (#600 review).
+assert_deny "write-confinement (#17302): CWD=main checkout, eval 'cd' > rel -- the eval's own redirection opens in MAIN, denies" \
+    "eval 'cd' > rel.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17302): CWD=linked worktree, eval 'cd' > rel -- the redirection opens in the worktree, allows" \
+    "eval 'cd' > rel.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17302): eval 'cd' > rel && echo x > rel2 -- rel2 comes after the cd, denies" \
+    "eval 'cd' > rel.txt && echo x > rel2.txt" "$WT_LINKED_DIR"
+
+# 7. The trade-off is deliberate: the trackers do not read the eval'd words, so
+#    a harmless eval costs a later relative write too (fail closed).
+assert_deny_reason_matches "write-confinement (#17302): an eval whose words never mention cd leaves the cwd unknown as well -- the trackers do not read them" \
+    "eval 'echo harmless' && echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#17302): isolation opted out -- an unknown cwd adds no deny" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" 'eval cd && echo hi > rel.txt' "$WT_LINKED_DIR"
+
+# 8. The controls of the issue keep their verdicts, and `eval` in an argument
+#    position is still inert.
+for _ctl in 'time cd' 'builtin cd' 'command cd'; do
+    assert_deny "write-confinement (#17302 control): $_ctl && echo > rel still denies" \
+        "$_ctl && echo hi > defaults/evil.sh" "$WT_LINKED_DIR"
+done
+assert_deny "write-confinement (#17302 control): C=cd; \$C && echo > rel still denies" \
+    'C=cd; $C && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17302 control): (cd) && echo > rel allows -- a subshell cd does not move the parent" \
+    '(cd) && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+# A subshell opener does not discard the unknown cwd: a write after the hidden
+# cd INSIDE the subshell is judged against it, and the closer still restores.
+assert_deny "write-confinement (#17302): (eval cd; echo > rel) denies -- the write follows the hidden cd inside the subshell" \
+    '(eval cd; echo hi > defaults/evil.sh)' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17302 control): (eval cd) && echo > rel allows -- the eval'd cd runs in a subshell" \
+    '(eval cd) && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17302 control): cd /tmp && echo > /tmp/x allows" \
+    "cd /tmp && echo hi > /tmp/loom-test-$$-17302.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17302 control): eval quoted in an argument is inert -- echo \"eval cd\" > rel allows" \
+    'echo "eval cd" > rel.txt' "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

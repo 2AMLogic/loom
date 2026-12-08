@@ -316,6 +316,10 @@ assert_ask_tag() {
 assert_ask_tag stash-scope:unknown-cwd 'c$()d /tmp && git stash drop' "$PEER_WT1"
 assert_ask_tag stash-scope:main-checkout "c''d $PEER_REPO && git stash drop" "$PEER_WT1"
 LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'c$()d /tmp && git push --force origin HEAD' "$PEER_WT1"
+# #17302: a cd behind eval was an ordinary command to the trackers, so both
+# were judged against the stale worktree cwd (the own-branch push was allowed).
+assert_ask_tag stash-scope:unknown-cwd 'eval cd /tmp && git stash drop' "$PEER_WT1"
+LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'eval cd /tmp && git push --force origin HEAD' "$PEER_WT1"
 
 echo -e "${YELLOW}--- repo#600 review: redirections of a cd command, quoted newlines ---${NC}"
 # A cd command own redirections open in the directory it STARTS in, so they are

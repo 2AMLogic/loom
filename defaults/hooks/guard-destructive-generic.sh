@@ -2657,11 +2657,12 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #         "cd"       a straight-line cd; CDW_IDX is the index of the cd word,
 #                    so the caller reads its argument from toks[CDW_IDX + 1].
 #         "unknown"  the cwd after this segment cannot be known statically:
-#                    the command word itself is ambiguous (see above), or a
-#                    cd sits behind a grouping / conditional / wrapper prefix
+#                    the command word itself is ambiguous (see above), a cd
+#                    sits behind a grouping / conditional / wrapper prefix
 #                    (`(`, `{`, `!`, if/then/elif/else, while/until/do, time,
 #                    builtin, command) whose scope or execution this
-#                    control-flow-insensitive scan cannot follow.
+#                    control-flow-insensitive scan cannot follow, or the
+#                    command word is eval (#17302, see the scope note below).
 #         ""         not a directory change.
 #
 # Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
@@ -2675,11 +2676,15 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # comments that merely mention a disguised cd (`echo "c''d x"`) stay inert.
 #
 # Scope (documented, deliberately NOT a general shell interpreter): popd,
-# eval/source, functions or aliases defined in the same command, cd inside a
+# source, functions or aliases defined in the same command, cd inside a
 # case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
-# modelled by these trackers (repo#601). extract_write_targets() keeps its own
-# #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
-# calls this recognizer, so a grouped cd it already tracks stays tracked.
+# modelled by these trackers (repo#601). eval is not modelled either, but it
+# is never skipped: its words run in the parent shell, so its command word
+# classifies the cwd as unknown (#17302) and a later relative write fails
+# closed instead of being judged against the cwd bash has already left.
+# extract_write_targets() keeps its own #12082 subshell/pushd tracking and
+# strips a leading `(` / `{ ` before it calls this recognizer, so a grouped
+# cd it already tracks stays tracked.
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -2767,6 +2772,10 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
     cls = cmdword_static(w)
     if (CMDW_UNKNOWN) return "unknown"
+    # eval runs its words in the parent shell, so a cd among them moves the
+    # real cwd (#17302). Those words are runtime data to this static scan, so
+    # the cwd is unknown, exactly as for a cd behind a wrapper prefix.
+    if (cls == "eval") return "unknown"
     if (cls != "cd") return ""
     if (pre) return "unknown"
     CDW_IDX = j
