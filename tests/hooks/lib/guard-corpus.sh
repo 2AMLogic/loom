@@ -230,7 +230,7 @@ gc_build_fixture() {
     : >"$r/.loom/worktrees/issue-1/.loom-managed"
     : >"$r/.loom/worktrees/issue-2/.loom-managed"
     ln -s "$r/.loom/worktrees/issue-1" "$r/link-to-wt"
-    mkdir -p "$d/out"
+    mkdir -p "$d/out" "$d/out/repo" "$d/out/sub" "$d/out/GitHub/loom/.loom"
     ln -s "$r" "$d/out/link-to-repo"
     # The write-confinement control rows `cd` into these existing /tmp
     # directories (#16979/#17011/#17066/#17074/#17103/#17139); the guard now
