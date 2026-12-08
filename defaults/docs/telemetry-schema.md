@@ -2198,7 +2198,7 @@ Long-running task liveness (Issue #10414, `observability/ops/liveness.rs`).
 `task_alive` is sampled every 60 s on its own ticker, not on the collector's
 pass. `task_faults` is emitted when a fault happens. The `task` label is a
 fixed daemon loop name: `auto_update`, `ci_telemetry`,
-`github_app_refresh` (#15327) or `role_runner.<role>`. It is never a repo, issue or path.
+`github_app_refresh` (#15327), `work_finder` (#17310) or `role_runner.<role>`. It is never a repo, issue or path.
 
 | Metric | Unit | Labels | Meaning |
 |---|---|---|---|
